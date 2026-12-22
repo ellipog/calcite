@@ -41,7 +41,7 @@ import world.analog_output.{slots_signal}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
 import world.entity_facts.{attribute_max}
-import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, insecure_uuid, push_between}
+import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, PROJECTILE_PORTAL_DELAY, VEHICLE_PORTAL_DELAY, insecure_uuid, push_between}
 import chat.component.{Component}
 import world.combat.{Blame}
 import server.log.{Entry}
@@ -51,7 +51,7 @@ import std.time.{Instant}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, SENSOR_FOOD_TEMPTATIONS, Told, Near, OTHER, PLAYER, Tracker}
-import world.clip.{border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
+import world.clip.{BlockHit, border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.push_ups.{lift_by, shape_bounds}
 import world.rails.{CartOutput, detector_box}
@@ -109,7 +109,7 @@ import world.loot.{Asks, Attacked, LootEntity, LootParams}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Doser, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt}
+import world.thrown.{Doser, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt, pass_by}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -465,6 +465,15 @@ pub struct PearlOwner {
     pub alive: bool
     pub serial: i64
     pub won_game: bool = false
+}
+
+// What a projectile whose tick stopped for plugins to be asked about its hit met, the entity, or
+// none for a block; the chunk it began its tick in, which an ender pearl's ticket reads; and
+// whether they had the hit come to nothing (CAL-2763).
+struct HitAsk {
+    hit: ThrownHit?
+    from: (i32, i32)
+    cancelled: bool = false
 }
 
 /// What an ender pearl that landed took of its owner, not a player, in their level, `pearl_take`
@@ -1096,6 +1105,9 @@ impl MobAttack {
 }
 
 pub enum EntityMail {
+    // What plugins asked for as they heard of a hit, by its place among what the level's to do
+    // once the hit's delivered (CAL-2763).
+    HitOrders(usize)
     Brain(Told)
     Mount(i32, i32, bool)
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
@@ -2736,8 +2748,17 @@ pub struct Entities {
     // `tick_next` goes on with once its level's dealt the hits (CAL-159).
     paused_arrow: usize? = none
     // The fishing hook whose tick stopped at the block it struck, its handle, which the
-    // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491).
+    // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491);
+    // or the thrown item or fireball whose tick stopped at what it hit, `hit_ask` (CAL-2763).
     paused_hook: usize? = none
+    /// Whether plugins are to be asked about what projectiles hit, `projectile_hit`, as its level
+    /// sets it each tick; and the hit of the projectile whose tick stopped for them to be, that
+    /// of `paused_arrow` or `paused_hook` (CAL-2763).
+    pub asks_hits: bool = false
+    hit_ask: HitAsk? = none
+    /// Whether plugins are to be asked about what goes through a portal, `portal_use`, as its level
+    /// sets it each tick (CAL-2763).
+    pub asks_trips: bool = false
     // The boat whose tick stopped as its leash's began, at the end of `Entity.baseTick`, for the
     // knot its leash was saved tied to, its handle, which the next `tick_next` goes on
     // with once its level's got or made the knot (CAL-676, CAL-680).
@@ -4051,6 +4072,7 @@ impl Entities {
         var pending = List<(ArrowHit, (i64, i64)?)>()
         for i in start..hits.len() {
             var h = hits[i]
+            h.asked = i == start
             h.redirect = self.can_redirect(h.target)
             var who = self.remote_impact(h.target) ?? self.impact_uuid(h.target)
             if h.player {
@@ -4061,6 +4083,84 @@ impl Entities {
         }
         self.paused_arrow = none
         self.mail(EntityMail.Arrow(source, uuid, Box(attack), pending))
+    }
+
+    /// Whether a projectile's tick stopped with a hit yet to be dealt in full: for plugins to be
+    /// asked about it, or for its level to deal what a block does of it before it lands (CAL-2763).
+    pub fn hit_waits(self) -> bool {
+        if self.hit_ask != none or self.paused_hook != none {
+            return true
+        }
+        let a = self.stopped_arrow() else return false
+        return a.block_due != none
+    }
+
+    // The arrow whose tick stopped, `paused_arrow`, a copy.
+    fn stopped_arrow(self) -> Arrow? {
+        let at = self.paused_arrow else return none
+        let e = self.stores[self.source(at)].rows[self.offset[at]] else return none
+        let Entity.Arrow(a) = e.value else return none
+        return some(a.copy())
+    }
+
+    /// The arrow whose steps go on, `arrow_on`, as the next `tick_next` resumes it, if one's do: it
+    /// pierces what it hit, or plugins had it fly past (CAL-2763).
+    pub fn arrow_goes_on(self) -> i32? {
+        if self.hit_ask != none {
+            return none
+        }
+        let a = self.stopped_arrow() else return none
+        if a.body.removed or a.block_due != none or a.deflected_now or (a.pierce() <= 0i8 and not a.flies_on) {
+            return none
+        }
+        return some(a.body.id)
+    }
+
+    /// How many notes the owner whose turn it is has sent others this tick, none between turns
+    /// (CAL-2763).
+    pub fn mail_sent(self) -> usize? {
+        let k = self.running else return none
+        return some(self.stores[k].mail.len())
+    }
+
+    /// The hit `hit_waits` of, come to nothing.
+    pub fn cancel_hit(mut self) {
+        if let asked = mut self.hit_ask {
+            asked.cancelled = true
+        }
+    }
+
+    /// The arrow `id` doesn't meet `target` again, as plugins had it fly past; and where `on`, its
+    /// steps go on (CAL-2763).
+    pub fn arrow_passes(mut self, id: i32, target: i32, on: bool) {
+        let ids = self.passed_with(target)
+        var a = self.lend_arrow(id) else return
+        pass_by(mut a.passed, ids)
+        if on {
+            a.flies_on = true
+        }
+        self.give_back_arrow(a)
+    }
+
+    /// Whether the arrow `id` is still here and doesn't fly past `target`, `passed`.
+    pub fn arrow_meets(self, id: i32, target: i32) -> bool {
+        let i = self.at.get(id) else return false
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        let Entity.Arrow(a) = e.value else return false
+        if a.body.removed {
+            return false
+        }
+        let ids = a.passed else return true
+        return not ids.contains(target)
+    }
+
+    // What a projectile that flies past `target` meets none of: it, or every part of the ender
+    // dragon it's a part of (CAL-2763).
+    fn passed_with(self, target: i32) -> List<i32> {
+        if let (dragon, _) = self.part_of(target) {
+            return self.parts_of_dragon(dragon)
+        }
+        return [target]
     }
 
     pub fn continue_arrow(mut self, id: i32) {
@@ -11017,6 +11117,8 @@ impl Entities {
 
     /// Zero-copy check whether entity `id` might need `portal_ways_read` before its tick
     /// (currently inside a portal, or an arrow/thrown projectile/fireball that can enter one).
+    /// Where plugins are asked about trips, a falling block or an end crystal too, which go in the
+    /// tick a portal takes them in (CAL-2763).
     pub fn may_enter_portal(self, id: i32) -> bool {
         let idx = self.at.get(id) else return false
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return false
@@ -11033,10 +11135,10 @@ impl Entities {
                 m.living.body.portal_process != none
             },
             Entity.Cloud(c) => c.body.portal_process != none,
-            Entity.Crystal(c) => c.body.portal_process != none,
+            Entity.Crystal(c) => self.asks_trips or c.body.portal_process != none,
             Entity.Eye(eye) => eye.body.portal_process != none,
             Entity.Tnt(p) => p.body.portal_process != none,
-            Entity.Falling(p) => p.body.portal_process != none,
+            Entity.Falling(p) => self.asks_trips or p.body.portal_process != none,
             Entity.Boat(p) => p.body.portal_process != none,
             Entity.Cart(p) => p.body.portal_process != none,
             Entity.Knot(p) => p.body.portal_process != none,
@@ -11771,6 +11873,46 @@ impl Entities {
             }
         }
         return out
+    }
+
+    /// Whether an end portal out of the End leaves the entity `id` in it: it carries a player who
+    /// hasn't seen the credits, or is the pearl of one, `pearls_kept` (CAL-2763).
+    pub fn kept_in_end(self, id: i32) -> bool {
+        if self.carries_unseen(id) {
+            return true
+        }
+        let i = self.at.get(id) else return false
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        if let Entity.Thrown(p) = e.value {
+            if let u = p.owner {
+                return p.pearl and self.pearls_kept.contains(u)
+            }
+        }
+        return false
+    }
+
+    /// Plugins had the entity `id` not go through the portal it's in or about to be in: it's in
+    /// none, and can't go into one till it's been out of them for its time between portals,
+    /// `portalCooldown`, as if it had gone through (CAL-2763).
+    pub fn refuse_portal(mut self, id: i32) {
+        let i = self.at.get(id) else return
+        let delay = if let e = self.stores[self.source(i)].rows[self.offset[i]] {
+            match e.value! {
+                Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) => PROJECTILE_PORTAL_DELAY,
+                Entity.Boat(_) | Entity.Cart(_) => VEHICLE_PORTAL_DELAY,
+                Entity.Mob(kept) => {
+                    let m = kept.value else panic("empty mob")
+                    m.living.portal_delay
+                },
+                _ => PORTAL_DELAY,
+            }
+        } else {
+            return
+        }
+        var b = self.body_at(id) else return
+        b.portal_process = none
+        b.portal_cooldown = delay
+        self.put_body(id, b)
     }
 
     // Whether a player who hasn't seen the credits, `credits_unseen`, rides the entity `id`
@@ -20228,7 +20370,7 @@ impl Entities {
             return true
         }
         if let hooked_at = self.paused_hook.take() {
-            self.resume_hook(hooked_at, f, m, t, blocks, mut sounds)
+            self.resume_hook(hooked_at, f, m, t, blocks, players, mut sounds)
             return true
         }
         if let knotted_at = self.paused_boat.take() {
@@ -20492,24 +20634,76 @@ impl Entities {
     fn resume_arrow<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
+        let asked = self.hit_ask.take()
         let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
-            Entity.Arrow(a) => self.arrow_on(at, a, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds),
+            Entity.Arrow(a) => {
+                if let ask = asked {
+                    self.arrow_lands(at, a, ask.cancelled, f, t, codecs, blocks, min_y, fast_lava, mut sounds)
+                } else {
+                    self.arrow_on(at, a, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
+                }
+            },
             other => self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(other)),
         }
     }
 
-    // A fishing hook's tick that stopped at the block it struck goes on, `hook_on` (CAL-1366).
-    fn resume_hook<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+    // A fishing hook's tick that stopped at the block it struck goes on, `hook_on` (CAL-1366); or
+    // a thrown item's or a fireball's that stopped at what it hit, once plugins were asked about
+    // it (CAL-2763).
+    fn resume_hook<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
+        let asked = self.hit_ask.take()
         let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
-            Entity.Thrown(p) => self.hook_on(at, p, f, m, t, blocks, mut sounds),
+            Entity.Thrown(p) => {
+                if let ask = asked {
+                    self.thrown_on(at, p, ask, f, m, t, blocks, players, mut sounds)
+                } else {
+                    self.hook_on(at, p, f, m, t, blocks, mut sounds)
+                }
+            },
+            Entity.Fireball(b) => {
+                if let ask = asked {
+                    self.fireball_on(at, b, ask, f, blocks, players, mut sounds)
+                } else {
+                    self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(Entity.Fireball(b)))
+                }
+            },
             other => self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(other)),
         }
+    }
+
+    // Whether plugins are to be asked about what a projectile's way `way` met, the entity `hit`,
+    // else the block there, before it does anything of it: not the world border, nor air
+    // (CAL-2763).
+    fn asks_hit<B: CollisionBlocks>(self, f: Facts, blocks: B, way: BlockHit, hit: ThrownHit?) -> bool {
+        if not self.asks_hits {
+            return false
+        }
+        if hit != none {
+            return true
+        }
+        return not way.missed and not way.border and not f.is_air(blocks.collision_state(way.bx, way.by, way.bz) ?? 0)
+    }
+
+    // The projectile `id` at `i`, back as `e` in the section `key` with what blocks did to it
+    // kept, its tick stopped at what its way `way` met, `ask`, for plugins to be asked about it,
+    // `Shown.HitAsk`, after `heard` of its tick's sounds; the next `tick_next` goes on with it,
+    // `resume_hook` or `resume_arrow` (CAL-2763).
+    fn stop_at_hit(mut self, i: usize, id: i32, e: own Entity, key: i64, way: BlockHit, ask: HitAsk, heard: usize) {
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(e))
+        self.move_section(id, key)
+        let target: i32? = if let h = ask.hit { some(h.target) } else { none }
+        let pos: (i32, i32, i32)? = if target == none { some((way.bx, way.by, way.bz)) } else { none }
+        self.shown.push(Shown.HitAsk(target, pos))
+        self.shown_by.push(id)
+        self.shown_after.push(heard)
+        self.heard = heard
+        self.hit_ask = some(ask)
     }
 
     // A boat's tick that stopped goes on, `boat_on`, what holds its leash found again, the knot
@@ -23882,40 +24076,11 @@ impl Entities {
             let targets = self.bullet_targets(b, owner, players)
             let hit = b.nearest(targets)
             b.bullet_go(f, t, blocks, mut sounds)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not b.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut b.body, mut sounds)
-                    deflected = met
-                }
+            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit) {
+                self.stop_fireball(i, b, hit, sounds.len())
+                return
             }
-            if not b.body.removed and not deflected {
-                if let struck = b.bullet_hit(hit) {
-                    let id = b.body.id
-                    let state = blocks.collision_state(b.way.bx, b.way.by, b.way.bz) ?? 0
-                    // What the block, or the block where it met the world border, does of it first,
-                    // `onHitBlock`'s `onProjectileHit`, its level's to deal (CAL-491).
-                    if hit == none {
-                        if let s = b.block_struck(f, state) {
-                            self.struck_shown(mut b.acted, mut b.acted_after, id, b.body.bounding_box(), s, sounds.len())
-                        }
-                    }
-                    // `Projectile.onHit`'s `PROJECTILE_LAND`, then `destroy`'s `ENTITY_DAMAGE` where
-                    // it is, both made by it (CAL-275), its level's to post after what it hit is
-                    // hurt and given levitation, or its burst's shown (CAL-953).
-                    let by = EventSource { id: id, uuid: some(b.body.uuid), owner: b.owner }
-                    var bullet = struck
-                    bullet.land = some(landing(by, hit, (b.way.bx, b.way.by, b.way.bz), state))
-                    self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
-                    b.acted.clear()
-                    b.acted_after.clear()
-                    self.shown.push(Shown.Fireballed(bullet))
-                    self.shown_by.push(id)
-                    self.shown_after.push(sounds.len())
-                    b.body.removed = true
-                }
-            }
+            self.bullet_met(mut b, hit, false, f, blocks, mut sounds)
             b.bullet_end(target, f, blocks)
         } else if b.too_high(self.max_y) {
             if let high = b.burst_above(self.max_y) {
@@ -23932,26 +24097,126 @@ impl Entities {
             let hit = b.nearest(targets)
             b.go(f, t, blocks, hit, mut sounds)
             b.tick_end(f, t, blocks, min_y, fast_lava, owner, mut sounds)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            // `WindCharge.deflect` refuses while `noDeflectTicks > 0`, before `WindCharge.tick`
-            // decrements it (CAL-1423).
-            var deflected = false
-            if let h = hit {
-                if not b.body.removed {
-                    let (met, reversed) = self.deflects_with(h.target, wind_kind(b.kind), b.kind == WIND_CHARGE and b.no_deflect > 0, mut b.body, mut sounds)
-                    deflected = met
-                    if reversed {
-                        b.acceleration = b.acceleration * 0.5
-                    }
-                }
+            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit) {
+                self.stop_fireball(i, b, hit, sounds.len())
+                return
             }
-            if not deflected {
-                self.fireball_hit(mut b, f, blocks, hit, owner, sounds.len())
-            }
-            if b.no_deflect > 0 {
-                b.no_deflect -= 1
+            self.fireball_met(mut b, hit, false, f, blocks, owner, mut sounds)
+        }
+        self.fireball_done(i, b, sounds.len())
+    }
+
+    // What the shulker's bullet `b` met, `hit` the entity, else a block or the world border, or
+    // nothing (CAL-200); where plugins had that come to nothing, `cancelled`, it goes past the
+    // entity, or is gone at the block without a burst (CAL-2763).
+    fn bullet_met<B: CollisionBlocks>(mut self, b: mut Fireball, hit: ThrownHit?, cancelled: bool, f: Facts, blocks: B, sounds: mut List<EntitySound>) {
+        if cancelled {
+            self.fireball_let_by(mut b, hit)
+            return
+        }
+        // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
+        var deflected = false
+        if let h = hit {
+            if not b.body.removed {
+                let (met, _) = self.deflects(h.target, false, mut b.body, mut sounds)
+                deflected = met
             }
         }
+        if b.body.removed or deflected {
+            return
+        }
+        let struck = b.bullet_hit(hit) else return
+        let id = b.body.id
+        let state = blocks.collision_state(b.way.bx, b.way.by, b.way.bz) ?? 0
+        // What the block, or the block where it met the world border, does of it first,
+        // `onHitBlock`'s `onProjectileHit`, its level's to deal (CAL-491).
+        if hit == none {
+            if let s = b.block_struck(f, state) {
+                self.struck_shown(mut b.acted, mut b.acted_after, id, b.body.bounding_box(), s, sounds.len())
+            }
+        }
+        // `Projectile.onHit`'s `PROJECTILE_LAND`, then `destroy`'s `ENTITY_DAMAGE` where it is,
+        // both made by it (CAL-275), its level's to post after what it hit is hurt and given
+        // levitation, or its burst's shown (CAL-953).
+        let by = EventSource { id: id, uuid: some(b.body.uuid), owner: b.owner }
+        var bullet = struck
+        bullet.land = some(landing(by, hit, (b.way.bx, b.way.by, b.way.bz), state))
+        self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
+        b.acted.clear()
+        b.acted_after.clear()
+        self.shown.push(Shown.Fireballed(bullet))
+        self.shown_by.push(id)
+        self.shown_after.push(sounds.len())
+        b.body.removed = true
+    }
+
+    // What any other fireball or wind charge `b` met, `hit` the entity and `owner` its owner,
+    // `fireball_hit`; where plugins had that come to nothing, `cancelled`, as `bullet_met`
+    // (CAL-2763).
+    fn fireball_met<B: CollisionBlocks>(mut self, b: mut Fireball, hit: ThrownHit?, cancelled: bool, f: Facts, blocks: B, owner: OwnerView?, sounds: mut List<EntitySound>) {
+        // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
+        // `WindCharge.deflect` refuses while `noDeflectTicks > 0`, before `WindCharge.tick`
+        // decrements it (CAL-1423).
+        var deflected = false
+        if cancelled {
+            self.fireball_let_by(mut b, hit)
+        } else if let h = hit {
+            if not b.body.removed {
+                let (met, reversed) = self.deflects_with(h.target, wind_kind(b.kind), b.kind == WIND_CHARGE and b.no_deflect > 0, mut b.body, mut sounds)
+                deflected = met
+                if reversed {
+                    b.acceleration = b.acceleration * 0.5
+                }
+            }
+        }
+        if not cancelled and not deflected {
+            self.fireball_hit(mut b, f, blocks, hit, owner, sounds.len())
+        }
+        if b.no_deflect > 0 {
+            b.no_deflect -= 1
+        }
+    }
+
+    // The hit `hit` of the fireball `b`, a block's where none, come to nothing: past the entity
+    // for good, or gone at the block (CAL-2763).
+    fn fireball_let_by(self, b: mut Fireball, hit: ThrownHit?) {
+        match hit {
+            some(h) => pass_by(mut b.passed, self.passed_with(h.target)),
+            none => b.body.removed = true,
+        }
+    }
+
+    // The fireball `fireball` at `i`, its tick stopped at what it met, `stop_at_hit` (CAL-2763).
+    fn stop_fireball(mut self, i: usize, fireball: own Fireball, hit: ThrownHit?, heard: usize) {
+        var b = fireball
+        let id = b.body.id
+        self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
+        b.acted.clear()
+        b.acted_after.clear()
+        let key = section_key(b.body.x, b.body.y, b.body.z)
+        let way = b.way
+        self.stop_at_hit(i, id, Entity.Fireball(b), key, way, HitAsk { hit: hit, from: (0, 0) }, heard)
+        self.paused_hook = some(i)
+    }
+
+    // The fireball at `i` goes on from what it met, plugins asked about it, `ask` (CAL-2763).
+    fn fireball_on<B: CollisionBlocks>(mut self, i: usize, fireball: own Fireball, ask: HitAsk, f: Facts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var b = fireball
+        if b.kind == SHULKER_BULLET {
+            self.bullet_met(mut b, ask.hit, ask.cancelled, f, blocks, mut sounds)
+            let target = self.homing_of(b.target, players)
+            b.bullet_end(target, f, blocks)
+        } else {
+            let owner = self.owner_of(b.owner, players)
+            self.fireball_met(mut b, ask.hit, ask.cancelled, f, blocks, owner, mut sounds)
+        }
+        self.fireball_done(i, b, sounds.len())
+    }
+
+    // The fireball `fireball` back at `i` with its tick done, `heard` its sounds: what blocks did
+    // to it kept, and it moved into its section, or gone.
+    fn fireball_done(mut self, i: usize, fireball: own Fireball, heard: usize) {
+        var b = fireball
         let id = b.body.id
         self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
         b.acted.clear()
@@ -23959,7 +24224,7 @@ impl Entities {
         let key = section_key(b.body.x, b.body.y, b.body.z)
         let removed = b.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Fireball(b)))
-        self.heard = sounds.len()
+        self.heard = heard
         if removed {
             self.remove(id)
         } else {
@@ -24457,15 +24722,9 @@ impl Entities {
         // wherever they are; one whose owner's dead goes where `ender_pearls_vanish_on_death`
         // has it, its tick passed over, but not while they watch the credits, `wonGame`
         // (CAL-707).
-        let (cx, cz) = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
-        var pearl_owner: PearlOwner? = none
-        if p.pearl {
-            pearl_owner = self.pearl_owner_of(p.owner)
-            if let o = pearl_owner {
-                if not o.alive and not o.won_game and self.pearls_vanish {
-                    p.body.removed = true
-                }
-            }
+        let from = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
+        if self.pearl_vanishes(p) {
+            p.body.removed = true
         }
         if p.spit and not p.body.removed {
             // A llama's spit's own tick, `LlamaSpit.tick` (CAL-201): `Projectile.tick`'s and
@@ -24475,18 +24734,11 @@ impl Entities {
             p.spit_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut sounds)
             let targets = self.thrown_targets(p, owner, players)
             let hit = p.nearest(targets)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not p.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                    deflected = met
-                }
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+                self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                return
             }
-            if not deflected {
-                self.spit_hit(mut p, f, blocks, hit, sounds.len())
-            }
-            p.spit_end(f, blocks)
+            self.thrown_met(mut p, hit, false, f, m, blocks, players, mut sounds)
         } else if p.rocket and not p.body.removed {
             // A firework rocket's own tick, `FireworkRocketEntity.tick` (CAL-214):
             // `Projectile.tick`'s and `baseTick` first, its motion sped up, and what it hits along
@@ -24540,23 +24792,11 @@ impl Entities {
             if p.attached == none {
                 p.rocket_move(f, m, t, blocks, mut sounds)
             }
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not p.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                    deflected = met
-                }
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+                self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                return
             }
-            if deflected {
-                p.body.needs_sync = true
-            } else {
-                self.rocket_hit(mut p, f, m, blocks, players, hit, sounds.len())
-            }
-            if p.rocket_end(mut sounds) {
-                let seen = not p.body.removed
-                self.burst(mut p, f, m, blocks, players, seen, none, sounds.len())
-            }
+            self.thrown_met(mut p, hit, false, f, m, blocks, players, mut sounds)
         } else if p.bobber and not p.body.removed {
             // A fishing hook's own tick, `FishingHook.tick` (CAL-214): its owner, a player among
             // `players` or in another level, `hook_owner` (CAL-680), keeps it where they can still
@@ -24581,57 +24821,17 @@ impl Entities {
             let look = p.hook_start(f, m, t, blocks, min_y, fast_lava, owner, keeps, sky, self.game_time, border, hooked, mut sounds)
             if look == 1 {
                 let targets = self.hook_targets(p, owner, players)
-                match p.nearest(targets) {
-                    some(h) => {
-                        // A breeze it hit turns it back, and it hooks nothing, `hitTargetOrDeflectSelf`
-                        // (CAL-421).
-                        let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                        if not met {
-                            // A projectile of `#redirectable_projectile` it hit sent on first,
-                            // `onRedirectProjectile`, by its owner, then hooked (CAL-416,
-                            // CAL-1358).
-                            if self.redirects(h.target) {
-                                p.acted.push(Acted.Redirected((h.target, p.owner)))
-                                p.acted_after.push(sounds.len())
-                            }
-                            p.set_hooked(some(h.target))
-                            // `Projectile.onHit`'s `PROJECTILE_LAND` at the hit, made by it (CAL-275).
-                            p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, some(h), (p.way.bx, p.way.by, p.way.bz), 0))
-                            p.acted_after.push(sounds.len())
-                        }
-                    },
-                    none => {
-                        let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
-                        if let s = p.hook_hit_block(f, state) {
-                            // What the block does of it, its level's to deal first, `Shown.Struck`,
-                            // after its tick's sounds so far and its particles; it goes on once
-                            // that's dealt, as what it did to the block may change how it moves,
-                            // `hook_on` (CAL-491).
-                            let id = p.body.id
-                            self.spray_shown(mut p)
-                            self.struck_shown(mut p.acted, mut p.acted_after, id, p.body.bounding_box(), s, sounds.len())
-                            let key = section_key(p.body.x, p.body.y, p.body.z)
-                            self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
-                            self.move_section(id, key)
-                            self.heard = sounds.len()
-                            self.paused_hook = some(i)
-                            return
-                        }
-                        // `Projectile.onHit`'s `PROJECTILE_LAND` on the block, made by it, where it
-                        // didn't bounce off the world border (CAL-275).
-                        if not p.way.missed and not p.way.border {
-                            p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
-                            p.acted_after.push(sounds.len())
-                        }
-                    },
+                let hit = p.nearest(targets)
+                if self.asks_hit(f, blocks, p.way, hit) {
+                    self.spray_shown(mut p)
+                    self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                    return
                 }
+                self.hook_met(i, p, hit, false, f, m, t, blocks, mut sounds)
+                return
             }
             if look >= 0 {
-                // The boats about it, which it collides with as it moves, `move(MoverType.SELF)`'s
-                // `getEntityCollisions`, `canBeCollidedWith` (CAL-418).
-                p.body.others = self.boat_boxes_near(p.body)
-                p.hook_end(f, m, t, blocks, mut sounds)
-                p.body.others.clear()
+                self.hook_moves(mut p, f, m, t, blocks, mut sounds)
             }
             self.spray_shown(mut p)
         } else if not p.body.removed {
@@ -24642,18 +24842,144 @@ impl Entities {
             let hit = p.nearest(targets)
             p.go(f, t, blocks, hit, mut sounds)
             p.tick_end(f, t, blocks, min_y, fast_lava, owner, mut sounds)
-            // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
-            var deflected = false
-            if let h = hit {
-                if not p.body.removed {
-                    let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                    deflected = met
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+                self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
+                return
+            }
+            self.thrown_met(mut p, hit, false, f, m, blocks, players, mut sounds)
+        }
+        self.thrown_done(i, p, from, sounds.len())
+    }
+
+    // What the thrown item `p`, no fishing hook, met, `hit` the entity, else a block or the world
+    // border, or nothing, and the rest of its tick after: a breeze it hit turns it back, and it
+    // hits nothing, `hitTargetOrDeflectSelf` (CAL-421); else a llama's spit's hit, `spit_hit`, and
+    // its move; a firework rocket's, `rocket_hit`, and its life; or any other's, `thrown_hit`.
+    // Where plugins had that come to nothing, `cancelled`, it goes past the entity, or is gone at
+    // the block with nothing of it, but a rocket flies on (CAL-2763).
+    fn thrown_met<B: CollisionBlocks>(mut self, p: mut ThrownItem, hit: ThrownHit?, cancelled: bool, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var deflected = false
+        if let h = hit {
+            if cancelled {
+                pass_by(mut p.passed, self.passed_with(h.target))
+            } else if not p.body.removed {
+                let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
+                deflected = met
+            }
+        } else if cancelled and not p.rocket {
+            p.body.removed = true
+        }
+        if p.spit {
+            if not cancelled and not deflected {
+                self.spit_hit(mut p, f, blocks, hit, sounds.len())
+            }
+            p.spit_end(f, blocks)
+        } else if p.rocket {
+            if deflected {
+                p.body.needs_sync = true
+            } else if not cancelled {
+                self.rocket_hit(mut p, f, m, blocks, players, hit, sounds.len())
+            }
+            if p.rocket_end(mut sounds) {
+                let seen = not p.body.removed
+                self.burst(mut p, f, m, blocks, players, seen, none, sounds.len())
+            }
+        } else if not cancelled and not deflected {
+            self.thrown_hit(mut p, f, blocks, hit, sounds.len())
+        }
+    }
+
+    // What the fishing hook at `i` met, `hit` the entity, else a block or the world border, or
+    // nothing, then its move (CAL-214). Where plugins had that come to nothing, `cancelled`, it
+    // goes past the entity, or rests at the block, which does nothing of it (CAL-2763).
+    fn hook_met<B: CollisionBlocks + Rain + Gateways + MobLight>(mut self, i: usize, hook: own ThrownItem, hit: ThrownHit?, cancelled: bool, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        var p = hook
+        if let h = hit {
+            if cancelled {
+                pass_by(mut p.passed, self.passed_with(h.target))
+            } else {
+                // A breeze it hit turns it back, and it hooks nothing, `hitTargetOrDeflectSelf`
+                // (CAL-421).
+                let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
+                if not met {
+                    // A projectile of `#redirectable_projectile` it hit sent on first,
+                    // `onRedirectProjectile`, by its owner, then hooked (CAL-416, CAL-1358).
+                    if self.redirects(h.target) {
+                        p.acted.push(Acted.Redirected((h.target, p.owner)))
+                        p.acted_after.push(sounds.len())
+                    }
+                    p.set_hooked(some(h.target))
+                    // `Projectile.onHit`'s `PROJECTILE_LAND` at the hit, made by it (CAL-275).
+                    p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, some(h), (p.way.bx, p.way.by, p.way.bz), 0))
+                    p.acted_after.push(sounds.len())
                 }
             }
-            if not deflected {
-                self.thrown_hit(mut p, f, blocks, hit, sounds.len())
+        } else {
+            let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
+            if let s = p.hook_hit_block(f, state) {
+                if not cancelled {
+                    // What the block does of it, its level's to deal first, `Shown.Struck`, after
+                    // its tick's sounds so far and its particles; it goes on once that's dealt, as
+                    // what it did to the block may change how it moves, `hook_on` (CAL-491).
+                    let id = p.body.id
+                    self.spray_shown(mut p)
+                    self.struck_shown(mut p.acted, mut p.acted_after, id, p.body.bounding_box(), s, sounds.len())
+                    let key = section_key(p.body.x, p.body.y, p.body.z)
+                    self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
+                    self.move_section(id, key)
+                    self.heard = sounds.len()
+                    self.paused_hook = some(i)
+                    return
+                }
+            }
+            // `Projectile.onHit`'s `PROJECTILE_LAND` on the block, made by it, where it didn't
+            // bounce off the world border (CAL-275).
+            if not p.way.missed and not p.way.border {
+                p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
+                p.acted_after.push(sounds.len())
             }
         }
+        self.hook_moves(mut p, f, m, t, blocks, mut sounds)
+        self.spray_shown(mut p)
+        self.thrown_done(i, p, (0, 0), sounds.len())
+    }
+
+    // The fishing hook `p`'s move, `hook_end`, among the boats about it, which it collides with,
+    // `move(MoverType.SELF)`'s `getEntityCollisions`, `canBeCollidedWith` (CAL-418).
+    fn hook_moves<B: CollisionBlocks + Rain + Gateways + MobLight>(self, p: mut ThrownItem, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        p.body.others = self.boat_boxes_near(p.body)
+        p.hook_end(f, m, t, blocks, mut sounds)
+        p.body.others.clear()
+    }
+
+    // The thrown item `thrown` at `i`, its tick stopped at what it met, `stop_at_hit` (CAL-2763).
+    fn stop_thrown(mut self, i: usize, thrown: own ThrownItem, ask: HitAsk, heard: usize) {
+        var p = thrown
+        let id = p.body.id
+        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+        p.acted.clear()
+        p.acted_after.clear()
+        let key = section_key(p.body.x, p.body.y, p.body.z)
+        let way = p.way
+        self.stop_at_hit(i, id, Entity.Thrown(p), key, way, ask, heard)
+        self.paused_hook = some(i)
+    }
+
+    // The thrown item at `i` goes on from what it met, plugins asked about it, `ask` (CAL-2763).
+    fn thrown_on<B: CollisionBlocks + Rain + Gateways + MobLight>(mut self, i: usize, thrown: own ThrownItem, ask: HitAsk, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var p = thrown
+        if p.bobber {
+            self.hook_met(i, p, ask.hit, ask.cancelled, f, m, t, blocks, mut sounds)
+            return
+        }
+        self.thrown_met(mut p, ask.hit, ask.cancelled, f, m, blocks, players, mut sounds)
+        self.thrown_done(i, p, ask.from, sounds.len())
+    }
+
+    // The end of a thrown item's tick, `thrown` at `i`, which began in the chunk `from`, `heard`
+    // its sounds.
+    fn thrown_done(mut self, i: usize, thrown: own ThrownItem, from: (i32, i32), heard: usize) {
+        var p = thrown
         // Then, still here, its ticket put again about the chunk it's in, `ENDER_PEARL`, where its
         // owner's a player, once its timer's out or it's come into another chunk, `ticketTimer`
         // then its ticket's ticks less one (D579), and it's among their pearls,
@@ -24661,8 +24987,8 @@ impl Entities {
         if p.pearl and not p.body.removed {
             p.ticket_timer -= 1
             let (nx, nz) = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
-            if let o = pearl_owner {
-                if p.ticket_timer <= 0 or nx != cx or nz != cz {
+            if let o = self.pearl_owner_of(p.owner) {
+                if p.ticket_timer <= 0 or (nx, nz) != from {
                     p.registered = o.serial
                     self.pearl_tickets.push((nx, nz))
                     p.ticket_timer = PEARL_TICKET_TICKS - 1
@@ -24676,7 +25002,7 @@ impl Entities {
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let removed = p.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
-        self.heard = sounds.len()
+        self.heard = heard
         if removed {
             self.remove(id)
         } else {
@@ -24704,23 +25030,9 @@ impl Entities {
         let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
         p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
         p.acted_after.push(sounds.len())
-        p.body.others = self.boat_boxes_near(p.body)
-        p.hook_end(f, m, t, blocks, mut sounds)
-        p.body.others.clear()
+        self.hook_moves(mut p, f, m, t, blocks, mut sounds)
         self.spray_shown(mut p)
-        let id = p.body.id
-        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
-        p.acted.clear()
-        p.acted_after.clear()
-        let key = section_key(p.body.x, p.body.y, p.body.z)
-        let removed = p.body.removed
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Thrown(p)))
-        self.heard = sounds.len()
-        if removed {
-            self.remove(id)
-        } else {
-            self.move_section(id, key)
-        }
+        self.thrown_done(i, p, (0, 0), sounds.len())
     }
 
     // The player owning an ender pearl of the UUID `owner`, as `findOwnerIncludingDeadPlayer`
@@ -25372,7 +25684,10 @@ impl Entities {
         // Turned back by what it hit, a breeze, its steps end, pierce as it may (CAL-861).
         let deflected = a.deflected_now
         a.deflected_now = false
-        if not a.body.removed and a.pierce() > 0i8 and not deflected {
+        // On past what plugins had it fly past, where it hit nothing else (CAL-2763).
+        let flies_on = a.flies_on
+        a.flies_on = false
+        if not a.body.removed and (a.pierce() > 0i8 or flies_on) and not deflected {
             let owner = if self.delivering == none { self.owner_of(a.owner, players) } else { none }
             self.arrow_steps(i, a, owner, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
             return
@@ -25391,27 +25706,7 @@ impl Entities {
     fn arrow_steps<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, owner: OwnerView?, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = arrow
         if not a.body.removed {
-            let from = (a.body.x, a.body.y, a.body.z)
-            let end = (a.way.x, a.way.y, a.way.z)
-            // hits covers the whole segment to way, not just the first stop.
-            // Delivery consumed its frozen intersections. Only the remaining
-            // movement and block callbacks can still run, even on another resume.
-            let hits = if self.delivering != none {
-                List<ArrowHit>()
-            } else {
-                let targets = self.targets_of(a, owner, players)
-                a.hits(f, m, blocks, targets, from, end, self.border ?? widest_border())
-            }
-            if hits.is_empty() {
-                a.body.x = a.way.x
-                a.body.y = a.way.y
-                a.body.z = a.way.z
-            } else {
-                a.body.x = hits[0].x
-                a.body.y = hits[0].y
-                a.body.z = hits[0].z
-            }
-            a.step_acts(f, t, blocks, from, mut sounds)
+            let hits = self.arrow_step(mut a, owner, f, m, t, blocks, players, mut sounds)
             a.step_portal(blocks, sounds.len())
             if hits.is_empty() {
                 if not a.body.removed and not a.way.missed and a.way.border {
@@ -25420,32 +25715,12 @@ impl Entities {
                     a.turn_back()
                     a.body.needs_sync = true
                 } else if not a.body.removed and not a.way.missed {
-                    let state = blocks.collision_state(a.way.bx, a.way.by, a.way.bz) ?? 0
-                    if not f.is_air(state) {
-                        if a.struck_by_level(f, state) {
-                            // What the block does of it, its level's to deal first,
-                            // `Shown.Struck`, after its tick's sounds so far; it lands as it goes
-                            // on, `arrow_on` (CAL-159).
-                            let id = a.body.id
-                            self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
-                            a.acted.clear()
-                            a.acted_after.clear()
-                            a.block_due = some(state)
-                            let struck = a.struck_block(state)
-                            let key = section_key(a.body.x, a.body.y, a.body.z)
-                            self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Arrow(a)))
-                            self.move_section(id, key)
-                            self.shown.push(Shown.Struck(struck))
-                            self.shown_by.push(id)
-                            self.shown_after.push(sounds.len())
-                            self.heard = sounds.len()
-                            self.paused_arrow = some(i)
-                            return
-                        }
-                        a.hit_block(state, codecs.state_saved(state), mut sounds)
-                        a.landed(state, sounds.len())
+                    if self.asks_hit(f, blocks, a.way, none) {
+                        self.stop_arrow(i, a, sounds.len())
+                        return
                     }
-                    a.body.needs_sync = true
+                    self.arrow_lands(i, a, false, f, t, codecs, blocks, min_y, fast_lava, mut sounds)
+                    return
                 }
             } else if not a.body.removed and not a.body.no_physics {
                 let id = a.body.id
@@ -25465,6 +25740,80 @@ impl Entities {
         }
         a.tick_end(f, t, blocks, min_y, fast_lava, mut sounds)
         self.arrow_done(i, a, sounds.len())
+    }
+
+    // The arrow `a` moved along its way to the first of what it hits, given, the nearest first, or
+    // to its end, and what the blocks it went through do to it.
+    fn arrow_step<B: CollisionBlocks + Rain + Gateways>(self, a: mut Arrow, owner: OwnerView?, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) -> List<ArrowHit> {
+        let from = (a.body.x, a.body.y, a.body.z)
+        let end = (a.way.x, a.way.y, a.way.z)
+        // hits covers the whole segment to way, not just the first stop.
+        // Delivery consumed its frozen intersections. Only the remaining
+        // movement and block callbacks can still run, even on another resume.
+        let hits = if self.delivering != none {
+            List<ArrowHit>()
+        } else {
+            let targets = self.targets_of(a, owner, players)
+            a.hits(f, m, blocks, targets, from, end, self.border ?? widest_border())
+        }
+        if hits.is_empty() {
+            a.body.x = a.way.x
+            a.body.y = a.way.y
+            a.body.z = a.way.z
+        } else {
+            a.body.x = hits[0].x
+            a.body.y = hits[0].y
+            a.body.z = hits[0].z
+        }
+        a.step_acts(f, t, blocks, from, mut sounds)
+        return hits
+    }
+
+    // The arrow at `i` on the block its way met, where that's still there: what the block does of
+    // it, its level's to deal first, `Shown.Struck`, after its tick's sounds so far, it landing as
+    // it goes on, `arrow_on` (CAL-159); else it lands, `hit_block`, its state kept as `codecs`
+    // save it; then the end of its tick. Where plugins had the hit come to nothing, `cancelled`,
+    // it lands all the same, but the block does nothing of it (CAL-2763).
+    fn arrow_lands<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, cancelled: bool, f: Facts, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+        var a = arrow
+        let state = blocks.collision_state(a.way.bx, a.way.by, a.way.bz) ?? 0
+        if not f.is_air(state) {
+            if not cancelled and a.struck_by_level(f, state) {
+                let id = a.body.id
+                self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
+                a.acted.clear()
+                a.acted_after.clear()
+                a.block_due = some(state)
+                let struck = a.struck_block(state)
+                let key = section_key(a.body.x, a.body.y, a.body.z)
+                self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Arrow(a)))
+                self.move_section(id, key)
+                self.shown.push(Shown.Struck(struck))
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.heard = sounds.len()
+                self.paused_arrow = some(i)
+                return
+            }
+            a.hit_block(state, codecs.state_saved(state), mut sounds)
+            a.landed(state, sounds.len())
+        }
+        a.body.needs_sync = true
+        a.tick_end(f, t, blocks, min_y, fast_lava, mut sounds)
+        self.arrow_done(i, a, sounds.len())
+    }
+
+    // The arrow `arrow` at `i`, its tick stopped at the block it met, `stop_at_hit` (CAL-2763).
+    fn stop_arrow(mut self, i: usize, arrow: own Arrow, heard: usize) {
+        var a = arrow
+        let id = a.body.id
+        self.keep_acted(id, a.body.bounding_box(), a.acted, a.acted_after)
+        a.acted.clear()
+        a.acted_after.clear()
+        let key = section_key(a.body.x, a.body.y, a.body.z)
+        let way = a.way
+        self.stop_at_hit(i, id, Entity.Arrow(a), key, way, HitAsk { hit: none, from: (0, 0) }, heard)
+        self.paused_arrow = some(i)
     }
 
     // The arrow `a` back at `i` with its tick done, `heard` its sounds: what blocks did that its
@@ -31824,6 +32173,97 @@ impl Entities {
         return out
     }
 
+    /// The portal the entity `id` goes through in its step this tick, and where it is as it does,
+    /// none where it goes through none, for plugins to be asked about it before (CAL-2763). What's
+    /// in one as its tick begins goes, `portals_due`, but an arrow in the ground. A projectile that
+    /// moves before its portal takes it, `portals_coming`, is run ahead on a copy up to the first
+    /// entity it hits, `players` among them, which may stop it there; a shulker's bullet, which goes
+    /// through before its hit, to the end of its move, `bullet_go`; a falling block and an end
+    /// crystal, `damage` its hurts, through their whole tick. Where `on`, it's an arrow whose steps
+    /// go on, `arrow_goes_on`.
+    pub fn trip_coming<B: CollisionBlocks + Rain + Gateways>(self, id: i32, on: bool, f: Facts, m: MovementStates, t: BodyFacts, damage: DamageTypes, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>) -> PortalDue? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let border = self.border ?? widest_border()
+        var out = List<PortalDue>()
+        var heard = List<EntitySound>()
+        match e.value! {
+            Entity.Arrow(a) => {
+                var ahead = a.copy()
+                let owner = if self.delivering == none { self.owner_of(a.owner, players) } else { none }
+                if a.body.removed or (not on and not ahead.tick_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut heard)) or ahead.body.removed {
+                    return none
+                }
+                _ = self.arrow_step(mut ahead, owner, f, m, t, blocks, players, mut heard)
+                due_of(mut out, ahead.body, not ahead.body.removed)
+            },
+            Entity.Thrown(p) => {
+                if p.body.removed or self.pearl_vanishes(p) {
+                    return none
+                }
+                if p.rocket or p.spit or p.bobber {
+                    due_of(mut out, p.body, not p.bobber)
+                } else {
+                    var ahead = p.copy()
+                    let owner = self.owner_of(p.owner, players)
+                    ahead.tick_start(f, m, blocks, border, 0)
+                    let hit = ahead.nearest(self.thrown_targets(ahead, owner, players))
+                    ahead.go(f, t, blocks, hit, mut heard)
+                    due_of(mut out, ahead.body, true)
+                }
+            },
+            Entity.Fireball(b) => {
+                if b.body.removed or (b.kind == SHULKER_BULLET and self.peaceful) {
+                    return none
+                }
+                if b.kind == SHULKER_BULLET {
+                    var ahead = b.copy()
+                    ahead.tick_end(f, t, blocks, min_y, fast_lava, self.owner_of(b.owner, players), mut heard)
+                    ahead.bullet_start(self.homing_of(b.target, players), f, m, blocks, border)
+                    ahead.bullet_go(f, t, blocks, mut heard)
+                    return gone_through(b.body, ahead.body)
+                } else if not b.too_high(self.max_y) {
+                    var ahead = b.copy()
+                    let owner = self.owner_of(b.owner, players)
+                    ahead.tick_begin()
+                    ahead.tick_start(f, m, blocks, border)
+                    let hit = ahead.nearest(self.fireball_targets(ahead, owner, players))
+                    ahead.go(f, t, blocks, hit, mut heard)
+                    due_of(mut out, ahead.body, not ahead.body.removed)
+                }
+            },
+            Entity.Falling(p) => {
+                if p.body.removed or p.body.vehicle != none {
+                    return none
+                }
+                var ahead = p.copy()
+                let block = f.block(p.state)
+                ahead.tick(f, m, t, blocks, f.is_air(p.state), f.is_a(block, String("ConcretePowderBlock")), self.the_end, min_y, self.max_y, mut heard)
+                return gone_through(p.body, ahead.body)
+            },
+            Entity.Crystal(c) => {
+                if c.body.removed or c.body.vehicle != none {
+                    return none
+                }
+                var ahead = c.copy()
+                _ = ahead.tick(f, t, damage, blocks, self.fight, mut heard)
+                return gone_through(c.body, ahead.body)
+            },
+            _ => out = self.portals_due(id),
+        }
+        return out.pop()
+    }
+
+    // Whether the ender pearl `p` goes as its owner's dead, `ender_pearls_vanish_on_death`, before
+    // the rest of its tick, but not while they watch the credits, `wonGame` (CAL-707).
+    fn pearl_vanishes(self, p: ThrownItem) -> bool {
+        if not p.pearl or not self.pearls_vanish {
+            return false
+        }
+        let o = self.pearl_owner_of(p.owner) else return false
+        return not o.alive and not o.won_game
+    }
+
     /// The pushes players took since they were last taken, `player_pushes`, which are then
     /// forgotten (CAL-174).
     /// What players threw that mobs took up, since this was last asked (CAL-229).
@@ -36340,6 +36780,17 @@ fn box_of(e: Entity) -> Aabb {
         Entity.Prop(p) => p.body.bounding_box(),
         Entity.Custom(p) => p.body.bounding_box(),
     }
+}
+
+// The portal that took `after`, `before` a tick on, as `portal_goes` leaves a tick more of it,
+// none where none did (CAL-2763).
+fn gone_through(before: Body, after: Body) -> PortalDue? {
+    let p = after.portal_process else return none
+    let had = if let q = before.portal_process { q.time } else { 0 }
+    if p.time <= had {
+        return none
+    }
+    return some(PortalDue { id: after.id, x: after.x, y: after.y, z: after.z, width: after.width, height: after.height, fall: after.fall, portal: p, walks_on_snow: after.walks_on_snow, falling_block: after.falling_block, stands_on_lava: after.stands_on_lava })
 }
 
 // The body's nether portal, where it's in it and may go through it, `allowed`, put in `out`
