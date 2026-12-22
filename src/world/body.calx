@@ -27,11 +27,11 @@ import world.callbacks.{BLOCK_FALL_ON, BLOCK_INSIDE, BLOCK_LAND, BLOCK_STEP_ON, 
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
 import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
-import world.collision.{Aabb, CollisionBlocks, full_block_at}
+import world.collision.{Aabb, CollisionBlocks, counted_in, full_block_at}
 import world.currents.{FlowFacts, InFluids, apply_impulses, current_impulse, fluids_seen_in}
 import world.refs.{EntityRefs}
 import world.inside.{Acted, Collector, GatewayExit, GatewayMove, Gateways, InsideFacts, Movement, PortalProcess, Rain, Travel}
-import world.movement.{Mover, MovementStates, collide_with, moved, swept}
+import world.movement.{Mover, MovementStates, WHO_PLAYER, collide_with, moved, swept}
 import worldgen.facts.{BlockSet, EAST, Facts, NORTH, SOUTH, UP, WEST, step_x, step_y, step_z}
 
 /// A sound an entity played, `Entity.playSound`, where it was: an item's splash as it came into
@@ -216,13 +216,15 @@ impl BodyFacts {
 
 /// A step or a swim an entity that isn't alive made as it moved, for `moved_acts` (CAL-1106): the
 /// state of the block stepped on, or none for a swim; whether it's heard, and whether it's felt,
-/// its `STEP` or `SWIM`; where it was then; and a swim's loudness, as fast as it moved then.
+/// its `STEP` or `SWIM`; where it was then; a swim's loudness, as fast as it moved then; and the
+/// state it sounds like, where the block counts as another, `Facts.counted_as`.
 pub struct Stepped {
     pub state: u32?
     pub heard: bool
     pub felt: bool
     pub at: (f64, f64, f64)
     pub loud: f32 = 0.0f32
+    pub sounds_as: u32? = none
 }
 
 /// An entity's body.
@@ -343,6 +345,10 @@ pub struct Body {
     /// slope, `MinecartCollisionContext`, which it sets for each move (CAL-315).
     pub skip_a: (i32, i32, i32)? = none
     pub skip_b: (i32, i32, i32)? = none
+    /// The block a plugin lets it through, and what it is to one with a `collision_for`,
+    /// `WHO_ITEM` or `WHO_MINECART` (CAL-2676).
+    pub through: (i32, i32, i32)? = none
+    pub who: u8 = 0
     pub first_tick: bool = true
     pub no_gravity: bool = false
     /// Whether it has slow falling, as its living's effects say as it moves, which its gravity
@@ -797,7 +803,7 @@ impl Body {
     /// block as its `falling_block` says (CAL-1293); standing on lava as its `stands_on_lava` does
     /// (CAL-392).
     pub fn mover(self) -> Mover {
-        return Mover { y: self.y, fall: self.fall, descending: self.shift, walks_on_snow: self.walks_on_snow, falling_block: self.falling_block, stands_on_lava: self.stands_on_lava, skip_a: self.skip_a, skip_b: self.skip_b, noclip: self.noclip }
+        return Mover { y: self.y, fall: self.fall, who: if self.player { WHO_PLAYER } else { self.who }, descending: self.shift, walks_on_snow: self.walks_on_snow, falling_block: self.falling_block, stands_on_lava: self.stands_on_lava, skip_a: self.skip_a, skip_b: self.skip_b ?? self.through, noclip: self.noclip }
     }
 
     /// The block it's in, `blockPosition`.
@@ -1089,10 +1095,11 @@ impl Body {
         }
         let same = (sx, sy, sz) == went.effect
         let heard = self.emits_sounds
-        var stepped = self.step_on(f, t, went.effect_state, heard, same)
+        let (ex, ey, ez) = went.effect
+        var stepped = self.step_on(f, t, went.effect_state, heard, same, counted_in(f, blocks, went.effect_state, ex, ey, ez))
         if not same {
             let felt = self.emits_events
-            stepped = self.step_on(f, t, standing, false, felt) or stepped
+            stepped = self.step_on(f, t, standing, false, felt, standing) or stepped
         }
         if stepped {
             self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
@@ -1104,15 +1111,15 @@ impl Body {
 
     // `vibrationAndSoundEffectsFromBlock` on `state` for what isn't alive, which neither crouches
     // nor swims: on the ground, climbing it or on rails, its step kept, `heard` and `felt` as
-    // asked; whether it stepped.
-    fn step_on(mut self, f: Facts, t: BodyFacts, state: u32, heard: bool, felt: bool) -> bool {
+    // asked, sounding like `seen`; whether it stepped.
+    fn step_on(mut self, f: Facts, t: BodyFacts, state: u32, heard: bool, felt: bool, seen: u32) -> bool {
         if f.is_air(state) {
             return false
         }
         if not (self.on_ground or t.climbable_state(f, state) or self.on_rails) {
             return false
         }
-        self.stepped.push(Stepped { state: some(state), heard: heard, felt: felt, at: (self.x, self.y, self.z) })
+        self.stepped.push(Stepped { state: some(state), heard: heard, felt: felt, at: (self.x, self.y, self.z), sounds_as: some(seen) })
         return true
     }
 
@@ -1145,7 +1152,7 @@ impl Body {
             if s.heard {
                 let heard_before = sounds.len()
                 if let state = s.state {
-                    let (name, volume, pitch) = step_sound_of(f, state)
+                    let (name, volume, pitch) = step_sound_of(f, s.sounds_as ?? state)
                     if not name.is_empty() {
                         sounds.push(EntitySound { sound: name, x: x, y: y, z: z, volume: volume * 0.15f32, pitch: pitch, source: self.sound_source })
                     }

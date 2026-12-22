@@ -49,7 +49,7 @@ import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
 import world.vibrations.{post_chunk_reads}
 import world.cloud.{Dose}
-import world.collision.{Aabb, CollisionBlocks, sturdy_block}
+import world.collision.{Aabb, CollisionBlocks, counted_ground, counted_in, sturdy_block}
 import world.living_view.{LivingView}
 import world.combat.{CombatEntry, CombatTracker, OTHER_CLIMBABLE_FALL, WATER_FALL}
 import world.consume_effects.{ConsumeEffect, ConsumeSound, death_effects}
@@ -1769,7 +1769,7 @@ impl LivingFacts {
         if f.in_set(state, t.fences) or f.in_set(state, self.climbable) {
             return false
         }
-        if f.calls_back(state, BODY_CALLBACKS) {
+        if f.calls_back(state, BODY_CALLBACKS) or f.may_count_as(state) or f.collides_by_who(state) {
             return false
         }
         let bidx = usize(blk)
@@ -1844,7 +1844,7 @@ impl LivingFacts {
             }
             fall_kinds.push(fk)
             var bf = 0u8
-            if f.is_a(bid, String("TrapDoorBlock")) {
+            if f.is_trapdoor(bid) {
                 bf = bf | LF_TRAPDOOR
             }
             block_flags.push(bf)
@@ -5321,7 +5321,7 @@ impl Living {
         let friction = if self.body.on_ground {
             let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
             let fmod = if self.cached_attrs_ver == self.attributes.version() { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
-            modified_friction(m.friction_of(f, blocks.collision_state(px, py, pz) ?? 0), fmod)
+            modified_friction(m.friction_of(f, counted_ground(f, blocks, px, py, pz)), fmod)
         } else {
             1.0f32
         }
@@ -5620,8 +5620,9 @@ impl Living {
             self.body.vy = -most
         }
         let (bx, by, bz) = self.body.block()
-        if self.body.vy < 0.0 and self.body.shift and f.block(blocks.collision_state(bx, by, bz) ?? 0) != lf.scaffolding {
-            self.body.vy = 0.0
+        if self.body.vy < 0.0 and self.body.shift {
+            let within = f.block(blocks.collision_state(bx, by, bz) ?? 0)
+            if within != lf.scaffolding and not f.is_scaffold(within) { self.body.vy = 0.0 }
         }
     }
 
@@ -5739,7 +5740,9 @@ impl Living {
             self.body.reset_fall()
             if fell > 0.0 {
                 self.body.ask_block(f, BLOCK_FALL_ON, went.effect, went.effect_state, fell)
-                self.fall_on(lf, f, m, blocks, went.effect_state, went.effect, fell, mut sounds)
+                let (ex, ey, ez) = went.effect
+                let landed_as = counted_in(f, blocks, went.effect_state, ex, ey, ez)
+                self.fall_on(lf, f, m, blocks, landed_as, went.effect, fell, mut sounds)
                 // Its `HIT_GROUND`, of the block it's on, `mainSupportingBlockPos`, or else the one
                 // below it (CAL-275).
                 var landed_on = went.effect_state
@@ -6040,7 +6043,7 @@ impl Living {
         self.impulse_at = none
         let sound = if damage > 4 { self.big_fall.copy() } else { self.small_fall.copy() }
         self.play(mut sounds, sound, 1.0f32, 1.0f32)
-        let below = blocks.collision_state(floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z)) ?? 0
+        let below = counted_ground(f, blocks, floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z))
         if not self.silent() and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
             if not name.is_empty() {
@@ -6075,7 +6078,7 @@ impl Living {
         self.fall_hurt = some(FallHurt { stalagmite: stalagmite, amount: f32.nearest(f64(damage)), heard: sounds.len(), shown: self.shown.len() })
         // Its riders' falls, after its hurt, before its block's fall sound (CAL-282).
         self.show(Shown.PassedFall((fell, modifier, stalagmite)), sounds.len())
-        let below = blocks.collision_state(floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z)) ?? 0
+        let below = counted_ground(f, blocks, floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z))
         if not self.silent() and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
             if not name.is_empty() {
@@ -6115,7 +6118,7 @@ impl Living {
             self.fall_hurt = some(FallHurt { stalagmite: stalagmite, amount: f32.nearest(f64(damage)), fell: fell, heard: sounds.len(), shown: self.shown.len() })
             self.show(Shown.PassedFall((fell, modifier, stalagmite)), sounds.len())
         }
-        let below = blocks.collision_state(floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z)) ?? 0
+        let below = counted_ground(f, blocks, floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z))
         if not self.silent() and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
             if not name.is_empty() {
@@ -6249,16 +6252,18 @@ impl Living {
             return false
         }
         if heard {
+            let (bx, by, bz) = pos
+            let loud_as = counted_in(f, blocks, state, bx, by, bz)
             if self.steps_unheard {
                 // A bee's steps, `Bee.playStepSound`, sound nothing (CAL-177).
             } else if self.body.player {
-                self.player_step(lf, f, blocks, pos, state, mut sounds)
+                self.player_step(lf, f, blocks, pos, loud_as, mut sounds)
             } else if self.step_by_block and self.own_step != none {
                 if not f.is_liquid(state) {
                     // Snow above the block it's on, its sound the snow's, `AbstractHorse.playStepSound`
                     // (CAL-176).
                     let (px, py, pz) = pos
-                    var sounding = state
+                    var sounding = loud_as
                     if let above = blocks.collision_state(px, py + 1, pz) {
                         if f.block_named(String("minecraft:snow")) == some(f.block(above)) {
                             sounding = above
@@ -6298,7 +6303,7 @@ impl Living {
                 }
                 self.play(mut sounds, sound, self.own_step_volume, 1.0f32)
             } else {
-                let (name, volume, pitch) = lf.step_sound(state)
+                let (name, volume, pitch) = lf.step_sound(loud_as)
                 if not name.is_empty() {
                     self.play(mut sounds, name, volume * 0.15f32, pitch)
                 }
@@ -7811,7 +7816,7 @@ pub fn climbable_state(lf: LivingFacts, f: Facts, state: u32, below: u32) -> boo
 }
 
 pub fn open_trapdoor(f: Facts, state: u32) -> bool {
-    return f.is_a(f.block(state), String("TrapDoorBlock")) and f.get_bool(state, String("open"))
+    return f.is_trapdoor(f.block(state)) and f.get_bool(state, String("open"))
 }
 
 /// `computeModifiedFriction`: a friction made less, `1 - (1 - friction) * modifier`, within 0 and 1.

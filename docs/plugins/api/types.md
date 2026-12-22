@@ -309,7 +309,7 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `chunk_load` | 5 | A chunk with block entities of the plugin's is fully loaded. Input: the world's handle as a little-endian `u64`, the chunk's X and Z as little-endian `i32`s, then for each of those block entities its X, Y and Z as little-endian `i32`s and its block state as a little-endian `u32`. |
 | `save` | 6 | The server is about to save everything and runs on: write what changed. No input. |
 | `chunk_unload` | 7 | A chunk with block entities of the plugin's is no longer fully loaded: write what changed in it. Input as for `chunk_load`. |
-| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer 1 if it's handled, or 0. |
+| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer 1 if it's handled, 2 where the block is used although they sneak with something in a hand, which else only has what they hold used, or 0. |
 | `item_use_on` | 9 | A player uses one of the plugin's items on a block that didn't handle it. Input `BlockUseCall`. Answer 1 if it's handled, or 0. |
 | `item_use` | 10 | A player uses what they hold in the air. Input `EntityInteractCall`, with no entity. Answer 1 if it's handled, or 0. |
 | `use_entity` | 11 | A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer 1 if it's handled, or 0. |
@@ -333,6 +333,8 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `block_fit` | 29 | `/setblock` or `/fill` is about to put down one of the plugin's blocks whose definition has the `shape` callback, or a structure just did, `updateFromNeighbourShapes`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`. Answer the state it has among the blocks around it as a little-endian `u32`, or nothing to leave it. Properties the command names keep their values. |
 | `projectile_hit` | 30 | A projectile hit a block, any block, where one of the plugin's has the `projectile` callback. It comes as the step that did it ends: a thrown item is gone by then, and what came of it, though nothing did where the block's definition `absorbs` it. Input: the world's, the projectile's and its owner's handles as little-endian `u64`s, the last 0 where that isn't a player here, X, Y and Z of the block as little-endian `i32`s, its state and the side as little-endian `u32`s, where it hit as three little-endian `f64`s, the projectile's type with its length before it as a little-endian `u32`, then the stack a thrown item or an arrow is, if any. |
 | `block_entity_read` | 31 | The server is about to read one of the plugin's block entities: `/data`, `/clone`, `/loot`, `/execute if`, a player who saves a structure block, picks the block with its data or copies it with F3+I. `live_block_entity_write` what changed in it. A structure block that redstone has save finds what was written last. Input as for `block_fit`. No answer. |
+| `block_mined` | 32 | A player broke a block, right after `mineBlock` wore what they hold and before the block drops anything. Input: the player's and the world's handles as little-endian `u64`s, X, Y and Z as little-endian `i32`s, the state the block had as a little-endian `u32`, 1 as a little-endian `u32` where `mineBlock` was called or 0 in creative, then the stack in their main hand now. No answer. |
+| `entity_hit` | 33 | A player's attack hit a living entity, or a spear's stab did, right before the weapon's `hurtEnemy`: the damage is done, the weapon isn't worn yet. The hand is the weapon's. An armor stand can't be read or changed during the call. Input `EntityInteractCall`. No answer. |
 | `entity_seen` | 40 | A player starts to see an entity whose `live_entity_spawn_data` asked for it. Input `LiveEntityCall`, then the player's handle as a little-endian `u64`. Answer the payload they get with it, or nothing for one who gets no more than any entity's packets. |
 | `entity_dismount` | 41 | A rider left an entity of one of the plugin's types: by itself, by the plugin, or as either was removed. Input `LiveEntityCall` for the vehicle, the rider's handle as a little-endian `u64`, then where the server puts it as a `Vec3`. Answer nothing, or a `Vec3` to put it there instead, a player too. The answer isn't used where the vehicle or the rider is gone by then. One that a live call of the plugin's brought about is `live_event`'s to take before that call ends, and is called after it otherwise. |
 | `entity_save` | 42 | An entity of one of the plugin's types is about to be saved, with its chunk, the world or the player who rides it. Input `LiveEntityCall`. Answer what's kept with it from now on, as `live_entity_keep` takes it, or nothing to leave that as it is. |
@@ -410,6 +412,7 @@ A custom block's callbacks, a bit each, as its definition's `callbacks` names th
 | `before_break` | 32768 | `playerWillDestroy`: a player is breaking it, and it and its block entity are still there. Input `BlockBreakCall`. An answer of 1 has the block stay as the plugin left it, with nothing dropped, as where `removeBlock` changes nothing. |
 | `drops` | 65536 | `getDrops`: it's about to drop what it does, in place of its loot table, where `block_drops` is on. Input `BlockEntityCall`, whose `entity` is who broke it or 0 and whose `amount` is the radius of the explosion that did or 0, then the tool, a stack as live functions take them, or nothing. As a player breaks it, it and its block entity are still there. Otherwise it's asked as the step ends, before the block's own `remove`. Answer each stack to drop, with its length before it as a little-endian `u32`. A call that fails drops what the loot table says. For a break one of a live instance's own calls made, it comes through `live_event`, which takes no answer: the plugin drops the stacks itself. |
 | `pick` | 131072 | `getCloneItemStack`: a player picks it. Input `BlockEntityCall`, whose `entity` is the player and whose `amount` is 1 where its data goes on the stack too, else 0. Answer the stack with its length before it as a little-endian `u32`, or nothing for none. A call that fails picks the state's `picked` item, or else its own. |
+| `open` | 262144 | `DoorBlock.setOpen`: a mob or a wind charge opens or shuts it, a block whose definition has `door`. Input `BlockEntityCall`, whose `entity` is the mob or 0 and whose `amount` is 1 to open it and 0 to shut it. The plugin sets it, plays its sound and makes its game event. Without this callback only its `open` is set. |
 
 ### EntityCallback
 
@@ -425,7 +428,7 @@ A custom entity type's callbacks, a bit each, as its definition's `callbacks` na
 
 ### ItemCallback
 
-A custom item's callbacks, a bit each, as its definition's `callbacks` names them. Each is called as a player acts, on the tick budget.
+A custom item's callbacks, a bit each, as its definition's `callbacks` names them. Each is called as a player acts, and `dispense` as a dispenser's tick ends, on the tick budget.
 
 | Value | Number | Means |
 | --- | --- | --- |
@@ -434,6 +437,7 @@ A custom item's callbacks, a bit each, as its definition's `callbacks` names the
 | `release` | 4 | `releaseUsing`: the player let go of it before its use ended, still holding the same item. Input `ItemUseCall`. Answer 1 where it did something, and its cooldown and `minecraft:use_remainder` come after. |
 | `stacked_on` | 8 | `overrideStackedOnOther`: a player clicked a slot with it on the cursor. Input `ItemClickCall`. Answer nothing for the click's own effect, or what the slot and then the cursor hold instead, each a stack with its length before it as a little-endian `u32`. A change the slot doesn't allow isn't made, and the click does nothing. |
 | `stacked_on_me` | 16 | `overrideOtherStackedOnMe`: a player clicked a slot it's in, with another stack or nothing on the cursor, and that stack didn't take the click. Input and answer as `stacked_on`. |
+| `dispense` | 32 | `DispenseBehavior.execute`: a dispenser picked it to let go of. Input `ItemDispenseCall`. Answer 1 where one of the stack is used up, with a dispenser's sound and smoke; else what its `minecraft:dispense_behavior` says comes of it. |
 
 ### GoalSelector
 
@@ -801,6 +805,7 @@ A number of an entity's that `live_entity_set` sets.
 | `box_width` | 76 | The width of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
 | `box_height` | 77 | The height of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
 | `box_eyes` | 78 | How far a player's eyes are above their feet in place of their pose's, or 0 for that again. It isn't saved. |
+| `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 
 ### LiveSlot
 
@@ -831,6 +836,8 @@ What `live_act` does.
 | `hit_block` | 4 | Starts to break the block, as a left click does, without breaking it. |
 | `break_block` | 5 | Breaks the block with the stack, `ServerPlayerGameMode.destroyBlock`. |
 | `place_only` | 6 | Uses the stack on the block without using the block first. |
+| `use_block` | 7 | Uses the block with the stack, `useItemOn` and then `useWithoutItem`, and nothing after it, whether they sneak or not. |
+| `eat` | 8 | Has the player `entity` eat or drink one of the stack at once, `finishUsingItem`. It does nothing with food they can't eat, or with a stack that's neither. Only `entity` and the kind are read, and what's left over that doesn't fit the stack is the player's. |
 
 ### LiveMenuInput
 
@@ -1052,6 +1059,20 @@ A click in a menu a custom item is asked about, after the 4-byte callback bit. W
 | `slot` | `u32` | 16 | The menu's slot that was clicked. |
 | `button` | `u32` | 20 | 0 for the primary button, 1 for the secondary. |
 | `changeable` | `u32` | 24 | 1 where the player can take what's in the slot and put it back, `allowModification`, else 0. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### ItemDispenseCall
+
+A dispenser about to let go of a custom item, after the 4-byte callback bit. The whole stack in its slot comes after it. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | The dispenser's X. |
+| `y` | `i32` | 12 | The dispenser's Y. |
+| `z` | `i32` | 16 | The dispenser's Z. |
+| `side` | `u32` | 20 | The side it faces, in `Direction` order. |
+| `slot` | `u32` | 24 | The dispenser's slot. |
 | `reserved` | `u32` | 28 | Zero. |
 
 ### BlockUseCall
@@ -1410,7 +1431,7 @@ An entity as it is now. 248 bytes, aligned to 8.
 | `uuid_most` | `u64` | 16 | The most significant half of its UUID. |
 | `uuid_least` | `u64` | 24 | The least significant half of its UUID. |
 | `world` | `u64` | 32 | The world it's in. |
-| `vehicle` | `u64` | 40 | What it rides, or 0. |
+| `vehicle` | `u64` | 40 | What it rides, the ender dragon a part is of, or 0. |
 | `x` | `f64` | 48 | X. |
 | `y` | `f64` | 56 | Y, of its feet. |
 | `z` | `f64` | 64 | Z. |
@@ -1432,7 +1453,7 @@ An entity as it is now. 248 bytes, aligned to 8.
 | `step_height` | `f32` | 172 | How high it steps, `maxUpStep`. |
 | `age` | `i32` | 176 | How many ticks it has lived, or an item entity's age. |
 | `id` | `i32` | 180 | Its network ID. |
-| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it (`PushReaction.IGNORE_ENTITY`; they push every other), 524288 it goes through blocks (`noPhysics`), 1048576 it glides, 2097152 its eyes are in water, 4194304 it's in lava. One that sneaks suppresses bounces too. |
+| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it (`PushReaction.IGNORE_ENTITY`; they push every other), 524288 it goes through blocks (`noPhysics`), 1048576 it glides, 2097152 its eyes are in water, 4194304 it's in lava, 8388608 a part of an ender dragon. One that sneaks suppresses bounces too. |
 | `item` | `u32` | 188 | An item entity's item, its runtime ID, else 0. |
 | `xo` | `f64` | 192 | X as its last tick began. |
 | `yo` | `f64` | 200 | Y as its last tick began. |

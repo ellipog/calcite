@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 347u
+#define CALCITE_V1_FN_COUNT 352u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -330,6 +330,8 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_BLOCK_FIT 29u
 #define CALCITE_V1_LIVE_CALL_PROJECTILE_HIT 30u
 #define CALCITE_V1_LIVE_CALL_BLOCK_ENTITY_READ 31u
+#define CALCITE_V1_LIVE_CALL_BLOCK_MINED 32u
+#define CALCITE_V1_LIVE_CALL_ENTITY_HIT 33u
 #define CALCITE_V1_LIVE_CALL_ENTITY_SEEN 40u
 #define CALCITE_V1_LIVE_CALL_ENTITY_DISMOUNT 41u
 #define CALCITE_V1_LIVE_CALL_ENTITY_SAVE 42u
@@ -372,6 +374,7 @@ extern "C" {
 #define CALCITE_V1_BLOCK_CALLBACK_BEFORE_BREAK 32768u
 #define CALCITE_V1_BLOCK_CALLBACK_DROPS 65536u
 #define CALCITE_V1_BLOCK_CALLBACK_PICK 131072u
+#define CALCITE_V1_BLOCK_CALLBACK_OPEN 262144u
 #define CALCITE_V1_ENTITY_CALLBACK_TICK 1u
 #define CALCITE_V1_ENTITY_CALLBACK_PHYSICS 2u
 #define CALCITE_V1_ENTITY_CALLBACK_COLLIDE 4u
@@ -382,6 +385,7 @@ extern "C" {
 #define CALCITE_V1_ITEM_CALLBACK_RELEASE 4u
 #define CALCITE_V1_ITEM_CALLBACK_STACKED_ON 8u
 #define CALCITE_V1_ITEM_CALLBACK_STACKED_ON_ME 16u
+#define CALCITE_V1_ITEM_CALLBACK_DISPENSE 32u
 #define CALCITE_V1_GOAL_SELECTOR_GOALS 0u
 #define CALCITE_V1_GOAL_SELECTOR_TARGETS 1u
 #define CALCITE_V1_GOAL_PHASE_CAN_USE 0u
@@ -560,6 +564,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_BOX_WIDTH 76u
 #define CALCITE_V1_LIVE_FIELD_BOX_HEIGHT 77u
 #define CALCITE_V1_LIVE_FIELD_BOX_EYES 78u
+#define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -576,6 +581,8 @@ extern "C" {
 #define CALCITE_V1_LIVE_ACT_KIND_HIT_BLOCK 4u
 #define CALCITE_V1_LIVE_ACT_KIND_BREAK_BLOCK 5u
 #define CALCITE_V1_LIVE_ACT_KIND_PLACE_ONLY 6u
+#define CALCITE_V1_LIVE_ACT_KIND_USE_BLOCK 7u
+#define CALCITE_V1_LIVE_ACT_KIND_EAT 8u
 #define CALCITE_V1_LIVE_MENU_INPUT_PICKUP 0u
 #define CALCITE_V1_LIVE_MENU_INPUT_QUICK_MOVE 1u
 #define CALCITE_V1_LIVE_MENU_INPUT_SWAP 2u
@@ -995,6 +1002,27 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, slot) == 16, "CalciteV
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, button) == 20, "CalciteV1ItemClickCall.button is at 20");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, changeable) == 24, "CalciteV1ItemClickCall.changeable is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, reserved) == 28, "CalciteV1ItemClickCall.reserved is at 28");
+
+/* A dispenser about to let go of a custom item, after the 4-byte callback bit. The whole stack in
+ * its slot comes after it.
+ */
+typedef struct CalciteV1ItemDispenseCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t side;
+    uint32_t slot;
+    uint32_t reserved;
+} CalciteV1ItemDispenseCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ItemDispenseCall) == 32, "CalciteV1ItemDispenseCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, world) == 0, "CalciteV1ItemDispenseCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, x) == 8, "CalciteV1ItemDispenseCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, y) == 12, "CalciteV1ItemDispenseCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, z) == 16, "CalciteV1ItemDispenseCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, side) == 20, "CalciteV1ItemDispenseCall.side is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, slot) == 24, "CalciteV1ItemDispenseCall.slot is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, reserved) == 28, "CalciteV1ItemDispenseCall.reserved is at 28");
 
 /* A custom block's `use` callback, after the 4-byte callback bit. */
 typedef struct CalciteV1BlockUseCall {
@@ -2031,6 +2059,11 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_numbered)(void* host, uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
     int32_t (*live_entity_extra)(void* host, uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
     int32_t (*live_entity_watch)(void* host, uint64_t ctx, uint64_t kind, uint32_t what);
+    int32_t (*live_block_projectile)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+    int32_t (*live_entity_attacked)(void* host, uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+    int32_t (*live_entity_event)(void* host, uint64_t ctx, uint64_t entity, uint32_t event);
+    int32_t (*live_tree)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_through)(void* host, uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3215,8 +3248,10 @@ CALCITE_V1_IMPORT("live_light") int32_t calcite_v1_live_light(uint64_t ctx, uint
 CALCITE_V1_IMPORT("live_biome") int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Whether a block state could stand at a position, `canSurvive`. (ID 275) */
 CALCITE_V1_IMPORT("live_survives") int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
-/* The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators. (ID
- * 276)
+/* The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators. An
+ * ender dragon's parts come after the rest, with the `others`: `live_entity`, `live_entity_hurt`,
+ * `live_entity_attacked` and `live_explode` take them, and to all other functions they're gone.
+ * (ID 276)
  */
 CALCITE_V1_IMPORT("live_entities") int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
 /* An entity as it is now. Gives `not_found` once it's gone. (ID 277) */
@@ -3328,10 +3363,11 @@ CALCITE_V1_IMPORT("live_item") int32_t calcite_v1_live_item(uint64_t ctx, uint32
 /* How long an item burns as a furnace's fuel, 0 where it doesn't. (ID 321) */
 CALCITE_V1_IMPORT("live_burn_time") int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
 /* Does what a player would do with a stack in hand, without a player: it uses it, or breaks a
- * block or hits an entity with it. Other plugins aren't asked, and no statistic or advancement
- * comes of it. A use that takes time, as eating or drawing a bow does, only starts: it answers 1
- * and the stack as it was. What a block broken or a mob killed drops lies in the world;
- * `living_drops` comes after the call. (ID 322)
+ * block or hits an entity with it. Other plugins aren't asked, no statistic or advancement comes
+ * of it, what it kills gives no experience, and it doesn't stand in the way of a block it places.
+ * A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack
+ * as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes
+ * after the call. (ID 322)
  */
 CALCITE_V1_IMPORT("live_act") int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* A stack as the game's packets write it, `ItemStack.OPTIONAL_STREAM_CODEC`, for a payload that
@@ -3370,7 +3406,9 @@ CALCITE_V1_IMPORT("live_block_entity_client") int32_t calcite_v1_live_block_enti
  * same call answers it for 100 ticks after that. `not_found` where it leads nowhere. (ID 331)
  */
 CALCITE_V1_IMPORT("live_portal_exit") int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
-/* Gives a living entity an effect at once, a player too, `addEffect`. (ID 332) */
+/* Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all away,
+ * `removeEffect` and `removeAllEffects`. (ID 332)
+ */
 CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
 /* Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there.
  * Nothing happens where there's no fluid to tick. (ID 333)
@@ -3435,6 +3473,33 @@ CALCITE_V1_IMPORT("live_entity_extra") int32_t calcite_v1_live_entity_extra(uint
  * once this call ends. (ID 346)
  */
 CALCITE_V1_IMPORT("live_entity_watch") int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
+/* Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a bell
+ * rings and a chorus flower breaks. How fast the projectile is, whether it burns and what type it
+ * is are read of it. No plugin is told, neither with `projectile_hit` nor with a callback. (ID
+ * 347)
+ */
+CALCITE_V1_IMPORT("live_block_projectile") int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+/* Does what comes after a living entity hurt another besides the damage: the attacker has hurt it
+ * last, `setLastHurtMob`, so their tamed wolves go for it, and what the victim wears and what the
+ * attacker holds do what their enchantments do then, `EnchantmentHelper.doPostAttackEffects`, as
+ * thorns hurt back. Call it after `live_entity_hurt` where that answered 1. (ID 348)
+ */
+CALCITE_V1_IMPORT("live_entity_attacked") int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+/* Sends an entity's event to those who see it, a player it's of too, `broadcastEntityEvent`: 46
+ * for the particles of a teleport, for example. Only clients do something of it. (ID 349)
+ */
+CALCITE_V1_IMPORT("live_entity_event") int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
+/* What a sapling would grow to there, without growing it: its tree is grown in a world of its own,
+ * with the block below the sapling (dirt for any of `#minecraft:dirt`) everywhere below it, those
+ * of its kind among the 8 around it beside it, and air elsewhere, from the world's random, which
+ * goes on as if it had grown. Podzol isn't put anywhere. The first call in a world takes longer,
+ * as it makes what grows trees. (ID 350)
+ */
+CALCITE_V1_IMPORT("live_tree") int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* Lets an entity through a block, which it then doesn't collide with. It's one block at a time,
+ * and isn't saved. (ID 351)
+ */
+CALCITE_V1_IMPORT("live_entity_through") int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

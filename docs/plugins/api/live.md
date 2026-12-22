@@ -596,7 +596,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_entities
 
-The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators.
+The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators. An ender dragon's parts come after the rest, with the `others`: `live_entity`, `live_entity_hurt`, `live_entity_attacked` and `live_explode` take them, and to all other functions they're gone.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1504,7 +1504,7 @@ Returns the count. The ticks.
 
 ## live_act
 
-Does what a player would do with a stack in hand, without a player: it uses it, or breaks a block or hits an entity with it. Other plugins aren't asked, and no statistic or advancement comes of it. A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes after the call.
+Does what a player would do with a stack in hand, without a player: it uses it, or breaks a block or hits an entity with it. Other plugins aren't asked, no statistic or advancement comes of it, what it kills gives no experience, and it doesn't stand in the way of a block it places. A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes after the call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1704,7 +1704,7 @@ Result: [`layout:LivePortalExit`](types.md#liveportalexit). Where it comes out.
 
 ## live_entity_effect
 
-Gives a living entity an effect at once, a player too, `addEffect`.
+Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all away, `removeEffect` and `removeAllEffects`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1717,8 +1717,8 @@ int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity. |
-| `effect` | `str` | The effect's ID. |
-| `ticks` | `i32` | How long it lasts, or -1 for always. |
+| `effect` | `str` | The effect's ID, or nothing for all of them where `ticks` is 0. |
+| `ticks` | `i32` | How long it lasts, -1 for always, or 0 to take it away. |
 | `amplifier` | `i32` | Its level less one, 0 to 255. |
 | `flags` | `u32` | Bits: 1 ambient, as a beacon's, 2 particles, 4 an icon. |
 
@@ -2001,5 +2001,114 @@ int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what)
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | The entity type, one of vanilla's. |
 | `what` | `u32` | Bits of `LiveWatch`, or 0 for none. |
+
+Returns 0 on success.
+
+## live_block_projectile
+
+Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a bell rings and a chorus flower breaks. How fast the projectile is, whether it burns and what type it is are read of it. No plugin is told, neither with `projectile_hit` nor with a callback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | The block's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `side` | `u32` | The side it hit: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where it hit. |
+| `projectile` | [`handle:entity`](README.md#handles) | The projectile, in that world. |
+| `owner` | [`handle:entity`](README.md#handles) | Whose it is, `getOwner`, or 0. May be the null handle. |
+
+Returns the count. 1 if the block is one that does something of a projectile, else 0.
+
+## live_entity_attacked
+
+Does what comes after a living entity hurt another besides the damage: the attacker has hurt it last, `setLastHurtMob`, so their tamed wolves go for it, and what the victim wears and what the attacker holds do what their enchantments do then, `EnchantmentHelper.doPostAttackEffects`, as thorns hurt back. Call it after `live_entity_hurt` where that answered 1.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `victim` | [`handle:entity`](README.md#handles) | What was hurt. |
+| `attacker` | [`handle:entity`](README.md#handles) | Who's behind it, or 0. May be the null handle. |
+| `direct` | [`handle:entity`](README.md#handles) | What dealt it, as a projectile, in the victim's world, or 0 where that's the attacker. May be the null handle. |
+| `damage` | `str` | The damage type's ID. |
+
+Returns 0 on success.
+
+## live_entity_event
+
+Sends an entity's event to those who see it, a player it's of too, `broadcastEntityEvent`: 46 for the particles of a teleport, for example. Only clients do something of it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `event` | `u32` | The event's number, 0 to 127. |
+
+Returns 0 on success.
+
+## live_tree
+
+What a sapling would grow to there, without growing it: its tree is grown in a world of its own, with the block below the sapling (dirt for any of `#minecraft:dirt`) everywhere below it, those of its kind among the 8 around it beside it, and air elsewhere, from the world's random, which goes on as if it had grown. Podzol isn't put anywhere. The first call in a world takes longer, as it makes what grows trees.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | The sapling's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `state` | `u32` | Its block state's runtime ID. |
+
+Result: `bytes`. Each block the tree set, as it was left: its X, Y and Z from the sapling, each a little-endian `i32`, and its state, a little-endian `u32`. Air where the saplings it grew from were. Nothing where none grew.
+
+## live_entity_through
+
+Lets an entity through a block, which it then doesn't collide with. It's one block at a time, and isn't saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `x` | `i32` | The block's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `on` | `bool` | False for no block, wherever the one before was. |
 
 Returns 0 on success.
