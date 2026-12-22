@@ -4,6 +4,8 @@
 /// - **What's asked for.** One `GET` or `HEAD` a connection, of `/<sha1>.zip` or the same under the
 ///   path of `plugin-resource-pack-url`, compared as it was sent, never decoded or made into a file's
 ///   path. Anything else is answered 404, or closed where it isn't a request.
+/// - **A part** of a pack is sent where a `GET` has a `Range` that asks for one, so a download can go on where
+///   it broke off, and who only wants the list of files at a zip's end needn't take all of it.
 /// - **The bytes** are a `Feed`'s, which has the system send them from the file.
 /// - **The limits.** Anyone can connect, so each thing a client can hold on to has one: how long a
 ///   request's head may be and take, how many wait for theirs, how many downloads run, in all and from
@@ -16,8 +18,10 @@
 module server.pack_serving
 
 import plugin.packs.{Pack}
-import server.pack_feed.{Allowance, Body, Fed, Feed, file_body}
+import server.byte_range.{ByteRange, byte_range}
+import server.pack_feed.{Allowance, Body, Fed, Feed, PIECE, file_body}
 import server.proxy.{CLOSE, DATA, FILE, record}
+import std.fs.{read_part}
 import std.net.{Conn, Net}
 
 /// The most bytes a request's head may be: browsers send a few KiB of cookies and hints.
@@ -57,8 +61,9 @@ pub fn asks_http(first: List<u8>) -> bool {
 pub enum Asked {
     /// Its head isn't all here.
     More
-    /// The pack with this SHA-1, or just what a download of it would say.
-    Pack(String, bool)
+    /// The pack with this SHA-1, or just what a download of it would say, and what `Range` says of how
+    /// much of it.
+    Pack(String, bool, String)
     /// Nothing it can have: the HTTP status that says why.
     No(i32)
 }
@@ -87,7 +92,7 @@ impl Request {
     }
 }
 
-// What a whole head asks for. Only its first line counts.
+// What a whole head asks for. Only its first line counts, and `Range`.
 fn asked(head: List<u8>, path: String) -> Asked {
     var end: usize = 0
     while head[end] != 13 { end += 1 }
@@ -97,7 +102,21 @@ fn asked(head: List<u8>, path: String) -> Asked {
     let whole = fields[0] == "GET"
     if not whole and fields[0] != "HEAD" { return Asked.No(405) }
     let hash = hash_at(fields[1], path) ?? hash_at(fields[1], "/") else return Asked.No(404)
-    return Asked.Pack(hash, whole)
+    return Asked.Pack(hash, whole, if whole { range_in(head[end..].copy()) } else { String() })
+}
+
+// The `Range` among the headers in `head`, or an empty one. All of a pack is asked for with two of them, and
+// with `If-Range`, since there's no version here to compare it with.
+fn range_in(head: own List<u8>) -> String {
+    let text = String.from_utf8(head) else return String()
+    var range = String()
+    for line in text.split("\r\n") {
+        let colon = line.find(":") else continue
+        let name = line[..colon].to_lower_root()
+        if name == "if-range" or (name == "range" and not range.is_empty()) { return String() }
+        if name == "range" { range = line[colon + 1..].trim() }
+    }
+    return range
 }
 
 // The SHA-1 in `target`, where it's exactly `path`, 40 lowercase hex digits and `.zip`.
@@ -110,19 +129,24 @@ fn hash_at(target: String, path: String) -> String? {
     return some(target[path.len()..path.len() + 40].copy())
 }
 
-// The answer to a request that gets `pack`, up to its bytes.
-fn answer(pack: Found) -> List<u8> {
-    return "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {pack.size}\r\nContent-Disposition: attachment; filename=\"{pack.file_name}\"\r\nConnection: close\r\n\r\n".to_bytes()
+// The answer to a request that gets `pack`, or the part of it in `range`, up to its bytes.
+fn answer(pack: Found, range: ByteRange) -> List<u8> {
+    let (status, len, more) = match range {
+        ByteRange.Part(first, last) => ("206 Partial Content", u64(last - first + 1), "Content-Range: bytes {first}-{last}/{pack.size}\r\n"),
+        _ => ("200 OK", pack.size, String()),
+    }
+    return "HTTP/1.1 {status}\r\nContent-Type: application/zip\r\nContent-Length: {len}\r\n{more}Accept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"{pack.file_name}\"\r\nConnection: close\r\n\r\n".to_bytes()
 }
 
-// The answer to one that gets nothing.
-fn refusal(status: i32) -> List<u8> {
+// The answer to one that gets nothing. `size` is the pack's, where it asked for a part that isn't there.
+fn refusal(status: i32, size: u64 = 0) -> List<u8> {
     let (reason, more) = match status {
-        400 => ("Bad Request", ""),
-        404 => ("Not Found", ""),
-        405 => ("Method Not Allowed", "Allow: GET, HEAD\r\n"),
-        431 => ("Request Header Fields Too Large", ""),
-        _ => ("Service Unavailable", "Retry-After: 5\r\n"),
+        400 => ("Bad Request", String()),
+        404 => ("Not Found", String()),
+        405 => ("Method Not Allowed", String("Allow: GET, HEAD\r\n")),
+        416 => ("Range Not Satisfiable", "Content-Range: bytes */{size}\r\n"),
+        431 => ("Request Header Fields Too Large", String()),
+        _ => ("Service Unavailable", String("Retry-After: 5\r\n")),
     }
     return "HTTP/1.1 {status} {reason}\r\n{more}Content-Length: 0\r\nConnection: close\r\n\r\n".to_bytes()
 }
@@ -148,6 +172,8 @@ struct Download {
     since: u64
     stage: Stage = Stage.Reading
     request: Request = Request {}
+    // What it said of how much of the pack it wants.
+    range: String = String()
     feed: Feed? = none
     // Whether a client that wouldn't take it all may still have the system holding some.
     cut: bool = false
@@ -220,7 +246,10 @@ impl Downloads {
         if d.stage == Stage.Reading {
             match d.request.push(bytes, path) {
                 Asked.More => {},
-                Asked.Pack(hash, whole) => wanted = some((hash.copy(), whole)),
+                Asked.Pack(hash, whole, range) => {
+                    wanted = some((hash.copy(), whole))
+                    d.range = range.copy()
+                },
                 Asked.No(status) => refuse(net, mut d, status),
             }
             if wanted != none or d.stage != Stage.Reading { d.request = Request {} }
@@ -229,8 +258,8 @@ impl Downloads {
         return wanted
     }
 
-    /// Answers `c`, which asked for `pack`, at `now`: with the pack where it wants the `whole` of
-    /// it, with what a download would say where it doesn't, and with 404 where there's none.
+    /// Answers `c`, which asked for `pack`, at `now`: with the pack, or the part it asked for, where it wants the
+    /// `whole` of it, with what a download would say where it doesn't, and with 404 where there's none.
     pub fn serve(mut self, net: Net?, c: Conn, pack: Found?, whole: bool, now: u64) {
         let slot = c.slot()
         var d = self.slots[slot].take() else return
@@ -239,22 +268,38 @@ impl Downloads {
             if busy {
                 refuse(net, mut d, 503)
             } else if not whole {
-                say(net, d, answer(p))
+                say(net, d, answer(p, ByteRange.All))
                 finish(net, mut d)
-            } else if d.gated {
-                self.hand(net, mut d, p)
-            } else if let feed = Feed.open(p.body, p.size, now) {
-                say(net, d, answer(p))
-                d.feed = some(feed)
-                d.stage = Stage.Sending
-                d.since = now
             } else {
-                refuse(net, mut d, 404)
+                self.start(net, mut d, p, now)
             }
         } else {
             refuse(net, mut d, 404)
         }
         self.slots[slot] = some(d)
+    }
+
+    // Sends `p` on its way, or what `d` wants of it.
+    fn start(self, net: Net?, d: mut Download, p: Found, now: u64) {
+        let range = byte_range(d.range.copy(), usize.wrap(p.size))
+        let (from, end) = match range {
+            ByteRange.All => (0u64, p.size),
+            ByteRange.Part(first, last) => (u64(first), u64(last) + 1),
+            ByteRange.Unsatisfiable => {
+                refuse(net, mut d, 416, p.size)
+                return
+            },
+        }
+        if d.gated {
+            self.hand(net, mut d, p, range)
+        } else if let feed = Feed.part(p.body, from, end, now) {
+            say(net, d, answer(p, range))
+            d.feed = some(feed)
+            d.stage = Stage.Sending
+            d.since = now
+        } else {
+            refuse(net, mut d, 404)
+        }
     }
 
     // Whether the server, or `origin`, has all the downloads it may.
@@ -271,11 +316,24 @@ impl Downloads {
         return all >= MAX_SENDING or (self.per_address > 0 and from_it >= self.per_address)
     }
 
-    // Has the gate send `p`, and close the connection after it.
-    fn hand(self, net: Net?, d: mut Download, p: Found) {
+    // Has the gate send `p`, and close the connection after it. It only knows whole files, so a part goes through it
+    // as the server's own bytes. One longer than a piece would fill the server's memory, and then it's all of the file.
+    fn hand(self, net: Net?, d: mut Download, p: Found, range: ByteRange) {
+        if let ByteRange.Part(first, last) = range {
+            if last - first < usize.wrap(PIECE) {
+                if let bytes = bytes_of(p.body, first, last - first + 1) {
+                    say(net, d, answer(p, range))
+                    say(net, d, bytes)
+                    finish(net, mut d)
+                } else {
+                    refuse(net, mut d, 404)
+                }
+                return
+            }
+        }
         if let Body.File(path) = p.body {
             if self.gate_sends {
-                say(net, d, answer(p))
+                say(net, d, answer(p, ByteRange.All))
                 if let n = net { n.write(d.conn, record(FILE, file_body(path, p.size))) }
                 d.stage = Stage.Handed
                 return
@@ -353,8 +411,19 @@ fn say(net: Net?, d: Download, bytes: List<u8>) {
     if let n = net { n.write(d.conn, if d.gated { record(DATA, bytes) } else { bytes.copy() }) }
 }
 
-fn refuse(net: Net?, d: mut Download, status: i32) {
-    say(net, d, refusal(status))
+// `n` bytes of `body` from byte `from` on, or none if they can't be read.
+fn bytes_of(body: Body, from: usize, n: usize) -> List<u8>? {
+    match body {
+        Body.File(path) => {
+            let ok(bytes) = read_part(path.copy(), u64(from), n) else return none
+            return if bytes.len() == n { some(bytes) } else { none }
+        },
+        Body.Bytes(b) => return some(b.value[from..from + n].copy()),
+    }
+}
+
+fn refuse(net: Net?, d: mut Download, status: i32, size: u64 = 0) {
+    say(net, d, refusal(status, size))
     d.stage = Stage.Closing
     if let n = net { close(n, d.conn, d.gated, REFUSED_LINGER_MS) }
 }
@@ -411,10 +480,25 @@ fn a_request_is_read_as_it_comes() {
     assert(shown(bad.push([b'G', b'E', b'T', b' ', 0xffu8, b' ', 13u8, 10, 13, 10], "/")) == "400", "not text")
 }
 
+@test
+fn a_request_says_how_much_it_wants() {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    for (method, headers, want) in [
+        ("GET", "Range: bytes=0-99", "bytes=0-99"), ("GET", "Host: a\r\nrANGE:bytes=-22 \r\nAccept: */*", "bytes=-22"), ("GET", "Host: a", ""), ("GET", "X-Range: bytes=0-1", ""),
+        ("GET", "Range: bytes=0-1\r\nRange: bytes=5-6", ""), ("GET", "Range: bytes=0-1\r\nIf-Range: \"a\"", ""), ("HEAD", "Range: bytes=0-1", ""),
+    ] {
+        var r = Request {}
+        match r.push("{method} /{sha}.zip HTTP/1.1\r\n{headers}\r\n\r\n".to_bytes(), "/") {
+            Asked.Pack(_, _, range) => assert(range == want, "{method} {headers}: {range}"),
+            _ => panic(headers),
+        }
+    }
+}
+
 fn shown(a: Asked) -> String {
     return match a {
         Asked.More => String("more"),
-        Asked.Pack(hash, whole) => "{hash} {whole}",
+        Asked.Pack(hash, whole, _) => "{hash} {whole}",
         Asked.No(status) => "{status}",
     }
 }

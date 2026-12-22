@@ -230,7 +230,7 @@ fn a_pack_comes_through_the_games_port() {
     let at = rig.ask("GET /{sha}.zip")
     let (status, head, body) = answer(rig.finish(at))
     assert(status == 200 and body == bytes, "{status}, {body.len()} bytes")
-    assert(head == "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 3000001\r\nContent-Disposition: attachment; filename=\"main.zip\"\r\nConnection: close", head)
+    assert(head == "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 3000001\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"main.zip\"\r\nConnection: close", head)
     // It's no player's connection while it runs, and none at all after.
     rig.settle()
     assert(rig.server.open() == 0 and rig.server.pack_downloads() == 0)
@@ -257,6 +257,36 @@ fn a_pack_comes_through_the_games_port() {
     let twice = rig.connect()
     rig.send(twice, "{text}{text}")
     assert(answer(rig.finish(twice)).2 == bytes)
+    rig.end()
+}
+
+fn part_of(sha: String, range: str) -> String {
+    return "GET /{sha}.zip HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: {range}\r\n\r\n"
+}
+
+fn a_part_of_it_can_be_asked_for() {
+    var rig = Rig.new()
+    let bytes = noise(3000001, 41)
+    let sha = rig.publish("main", bytes)
+    // Its end, as one who reads a zip's list of files asks, the rest of a download that broke off, and one byte.
+    for (range, from, end) in [("bytes=-65557", 2934444usize, 3000001usize), ("bytes=1000000-", 1000000, 3000001), ("bytes=7-7", 7, 8), ("bytes=2999999-9999999", 2999999, 3000001), ("bytes=0-", 0, 3000001)] {
+        let at = rig.connect()
+        rig.send(at, part_of(sha, range))
+        let (status, head, body) = answer(rig.finish(at))
+        assert(status == 206 and body == bytes[from..end], "{range}: {status}, {body.len()} bytes")
+        assert(head.contains("\r\nContent-Range: bytes {from}-{end - 1}/3000001\r\n") and head.contains("\r\nContent-Length: {end - from}\r\n"), head)
+    }
+    let past = rig.connect()
+    rig.send(past, part_of(sha, "bytes=3000001-"))
+    let (status, head, body) = answer(rig.finish(past))
+    assert(status == 416 and body.is_empty() and head.contains("\r\nContent-Range: bytes */3000001\r\n"), head)
+    // What isn't one range gets all of it.
+    let several = rig.connect()
+    rig.send(several, part_of(sha, "bytes=0-1,5-6"))
+    let (whole, _, all) = answer(rig.finish(several))
+    assert(whole == 200 and all == bytes)
+    rig.settle()
+    assert(rig.server.open() == 0 and rig.server.pack_downloads() == 0)
     rig.end()
 }
 
@@ -486,7 +516,8 @@ fn a_recording_with_a_download_replays() {
 }
 
 fn the_gate_sends_it_and_goes_on_when_the_server_dies() {
-    for (sends, dies) in [(false, false), (true, false), (true, true)] {
+    // A part of up to a piece needs no gate that knows files. A longer one gets all of it.
+    for (sends, dies, range) in [(false, false, ""), (true, false, ""), (true, true, ""), (false, false, "bytes=-65557"), (true, false, "bytes=5-1048580"), (true, false, "bytes=5-1048581")] {
         let dir = a_folder()
         let gate_net = Net.new()!
         var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
@@ -497,7 +528,8 @@ fn the_gate_sends_it_and_goes_on_when_the_server_dies() {
         rig.server.set_gate_sends(sends)
         let bytes = noise(10000000, 23)
         let sha = rig.publish("main", bytes)
-        let at = rig.ask("GET /{sha}.zip")
+        let at = rig.connect()
+        rig.send(at, if range.is_empty() { "GET /{sha}.zip HTTP/1.1\r\n\r\n" } else { part_of(sha, range) })
         let began = unsafe { Instant.now() }
         var died = false
         while not rig.clients[at].closed {
@@ -519,7 +551,11 @@ fn the_gate_sends_it_and_goes_on_when_the_server_dies() {
             rig.step()
         }
         let (status, _, body) = answer(rig.clients[at].got)
-        if sends {
+        if range == "bytes=-65557" {
+            assert(status == 206 and body == bytes[bytes.len() - 65557..], "{status}, {body.len()} bytes")
+        } else if range == "bytes=5-1048580" {
+            assert(status == 206 and body == bytes[5..1048581], "{status}, {body.len()} bytes")
+        } else if sends {
             assert(status == 200 and body == bytes and died == dies, "{status}, {body.len()} bytes")
         } else {
             assert(status == 503, "a gate that can't send files: {status}")
@@ -581,6 +617,7 @@ fn an_address_alone_is_for_the_games_port() {
 
 pub fn main() {
     a_pack_comes_through_the_games_port()
+    a_part_of_it_can_be_asked_for()
     a_clients_own_http_reads_it()
     everything_else_on_the_port_is_as_before()
     an_address_has_so_many_downloads_at_once()
