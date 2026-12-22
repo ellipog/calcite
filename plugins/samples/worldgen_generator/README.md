@@ -14,6 +14,8 @@ A generator for the whole Overworld: continents and seas, mountain ranges worn d
 worldgen-budget-ms = 5000
 ```
 
+Use 20000 for the `extreme` preset as WASM, which also stops after 2 million instructions for each millisecond of budget.
+
 With `require-trusted-plugins=true`, add `grant = ["events", "persistence", "providers"]` there.
 
 For WASM, run `calx build --target wasm32 --release worldgen_generator.calx -o worldgen_generator.wasm`. Put the module in `plugins/` with `worldgen_generator.toml` beside it, in place of steps 1 to 3.
