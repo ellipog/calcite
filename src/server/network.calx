@@ -122448,19 +122448,50 @@ impl Network {
     }
 
     // The message arguments of `command` as it reads for the player in `con`, each with what was
-    // written for it, which their client signs, `SignableCommand.of` (CAL-165).
+    // written for it, which their client signs, `SignableCommand.of` (CAL-165). A panic as it's
+    // read is contained, as when it's run, and there are none (CAL-2735).
     fn signable_of(mut self, con: Connection, command: String, signed: bool = false) -> List<(String, String)> {
         self.ready_commands()
         var set = self.commands.take() else return List<(String, String)>()
         set.project(con, self.plugin_commands)
-        let out = signable_in(set.tree, command, con.player.level, set.types)
+        let level = con.player.level
+        let test = self.world.settings.contain_test.parse
+        var panicked: Panic? = none
+        var out = List<(String, String)>()
+        match isolate(|| signable_contained(set.tree, command, level, set.types, test)) {
+            ok(o) => { out = o },
+            err(p) => { panicked = some(p) },
+        }
         self.commands = some(set.restore())
+        if let p = panicked {
+            self.signable_panicked(command, p)
+            return out
+        }
         // A signed packet can outlive any number of permission changes or a restart.
         // Recover only names and source text. Execution parses again with live access.
         if signed and out.is_empty() {
-            return signed_spans(self.commands!.tree, command, OWNERS, self.commands!.types)
+            var broke: Panic? = none
+            var spans = List<(String, String)>()
+            if let live = self.commands {
+                match isolate(|| signed_spans(live.tree, command, OWNERS, live.types)) {
+                    ok(o) => { spans = o },
+                    err(p) => { broke = some(p) },
+                }
+            }
+            if let p = broke {
+                self.signable_panicked(command, p)
+            }
+            return spans
         }
         return out
+    }
+
+    // Says that `command`'s message arguments couldn't be looked for, as it panicked (CAL-2735).
+    fn signable_panicked(mut self, command: String, p: Panic) {
+        self.parse_panics.spend(p)
+        for line in contained_report(Site.CommandParse, p, [(String("Signed arguments of"), command.copy())], String("Server thread")) {
+            self.logs.push(line.copy())
+        }
     }
 
     // `createSignedArgumentMismatchException`, then `handleMessageDecodeFailure`: the arguments
@@ -124759,7 +124790,9 @@ impl Network {
                 }
             },
             Action.Steps(original, list, plan, step, modifiers) => {
+                // Nothing else reads its list, so it isn't kept till the queue's done.
                 let sources = self.source_lists[list].copy()
+                self.source_lists[list] = List<Source>()
                 try self.build(original, sources, plan, step, frame, modifiers)
             },
             Action.Run(s, plan, modifiers) => try self.execute_run(s, plan, modifiers),
@@ -124846,9 +124879,11 @@ impl Network {
     fn build(mut self, original: Source, given: own List<Source>, plan: usize, first: usize, frame: usize, given_modifiers: u8) ! Failure {
         var sources = given
         var modifiers = given_modifiers
-        let steps = self.plans[plan].steps.copy()
-        for i in first..steps.len() {
-            if let ExecuteStep.ReturnRun = steps[i] {
+        // Each step's copied as it's come to, not all of them each time: a function's line may have
+        // many thousands of `return run`s, each of which comes back here (CAL-2735).
+        for i in first..self.plans[plan].steps.len() {
+            let step = self.plans[plan].steps[i].copy()
+            if let ExecuteStep.ReturnRun = step {
                 // `ReturnFromCommandCustomModifier`.
                 if sources.is_empty() {
                     if modifiers & RETURNING != 0 {
@@ -124861,19 +124896,19 @@ impl Network {
                 self.queue_next(frame, Action.Steps(original, list, plan, i + 1, modifiers | RETURNING))
                 return
             }
-            if let ExecuteStep.Test(expected, Condition.Function(id, tag)) = steps[i] {
+            if let ExecuteStep.Test(expected, Condition.Function(id, tag)) = step {
                 // `ExecuteIfFunctionCustomModifier`, which forks and isn't counted.
                 self.function_condition(original, sources, expected, id.copy(), tag, plan, i + 1, frame, modifiers | FORKED)
                 return
             }
-            if forks(steps[i]) {
+            if forks(step) {
                 modifiers = modifiers | FORKED
             }
             self.quota -= 1
             let forked = modifiers & FORKED != 0
             var next = List<Source>()
             for s in sources {
-                match self.execute_step(s, steps[i]) {
+                match self.execute_step(s, step) {
                     ok(made) => {
                         if i64.wrap(next.len() + made.len()) >= i64(self.fork_limit) {
                             let limit = Failure.alone(Component.translatable_args(String("command.forkLimit"), [Argument.Number(Tag.Int(self.fork_limit))]))
@@ -125222,38 +125257,44 @@ impl Network {
     // the data stored, its failures ignored, as a player's is, or left as the path left it where
     // the path fails. A chain's first then its second; a function's result said to the source
     // that called it, `commands.function.result`, then told on; or added to a sum.
+    //
+    // Those still to tell are kept in a list, the next one last: a chain is as deep as its command
+    // has `store`s, which in a function's line can be more than the stack holds (CAL-2735).
     fn callback(mut self, at: usize, success: bool, result: i32) ! Failure {
-        if at == 0 {
-            return
-        }
-        let c = self.callbacks[at - 1].copy()
-        match c {
-            Callback.Chain(first, second) => {
-                try self.callback(first, success, result)
-                try self.callback(second, success, result)
-            },
-            Callback.Signal(s, id, back) => {
-                self.success(s, Component.translatable_args(String("commands.function.result"), [Argument.Text(Component.literal(id.to_string())), Argument.Number(Tag.Int(result))]), true)
-                try self.callback(back, success, result)
-            },
-            Callback.Count => {
-                if success {
-                    self.command_successes += 1
-                }
-            },
-            Callback.Add(sum) => {
-                let (_, total) = self.sums[sum]
-                self.sums[sum] = (true, i32.wrap(i64(total) + i64(result)))
-            },
-            Callback.Filter(list, s, expected) => {
-                if (result != 0) == expected {
-                    self.source_lists[list].push(s)
-                }
-            },
-            Callback.Store(stores_result, to) => {
-                let value = if stores_result { result } else if success { 1 } else { 0 }
-                try self.store_value(to, value)
-            },
+        var waiting: List<usize> = [at]
+        while let next = waiting.pop() {
+            if next == 0 {
+                continue
+            }
+            let c = self.callbacks[next - 1].copy()
+            match c {
+                Callback.Chain(first, second) => {
+                    waiting.push(second)
+                    waiting.push(first)
+                },
+                Callback.Signal(s, id, back) => {
+                    self.success(s, Component.translatable_args(String("commands.function.result"), [Argument.Text(Component.literal(id.to_string())), Argument.Number(Tag.Int(result))]), true)
+                    waiting.push(back)
+                },
+                Callback.Count => {
+                    if success {
+                        self.command_successes += 1
+                    }
+                },
+                Callback.Add(sum) => {
+                    let (_, total) = self.sums[sum]
+                    self.sums[sum] = (true, i32.wrap(i64(total) + i64(result)))
+                },
+                Callback.Filter(list, s, expected) => {
+                    if (result != 0) == expected {
+                        self.source_lists[list].push(s)
+                    }
+                },
+                Callback.Store(stores_result, to) => {
+                    let value = if stores_result { result } else if success { 1 } else { 0 }
+                    try self.store_value(to, value)
+                },
+            }
         }
     }
 
@@ -163342,6 +163383,14 @@ fn parse_contained(t: Tree, input: String, level: i32, types: Registry, test: bo
     }
 }
 
+// `signable_in`, or a panic for the test's command, as `parse_contained`.
+fn signable_contained(t: Tree, input: String, level: i32, types: Registry, test: bool) -> List<(String, String)> {
+    if test and input.contains(PARSE_MARKER) {
+        panic("--contain-test: a command panics as its signed arguments are looked for")
+    }
+    return signable_in(t, input, level, types)
+}
+
 // What `parse_contained` gave, as `parse_in` gives it.
 fn parsed_or(got: own Parsed?, failed: own Failure?) -> Parsed ! Failure {
     if let f = failed {
@@ -171287,4 +171336,59 @@ fn ray_forget(con: mut Connection) {
     con.player.ray_away = false
     con.player.ray_ops.clear()
     con.player.ray_gen = 0
+}
+
+// A chain of `execute store`s as long as a function's line can make is told without a call for each,
+// which would overflow the stack, and a line of `return run`s copies its steps once, not once for
+// each (CAL-2735).
+@test
+fn long_lines_run() {
+    let (made, _, _) = connected_server(Net.new()!)
+    var server = made
+    var top = server.add_callback(Callback.Count)
+    for _ in 0..200000 {
+        let next = server.add_callback(Callback.Count)
+        top = server.chain(top, next)
+    }
+    match server.callback(top, true, 1) {
+        ok => {},
+        err(_) => panic("a callback failed"),
+    }
+    assert(server.command_successes == 200001, "{server.command_successes} callbacks were told")
+
+    // The longest line of a function, 2,000,000 characters, has 181,818 `return run`s.
+    var steps = List<ExecuteStep>()
+    for _ in 0..181818 {
+        steps.push(ExecuteStep.ReturnRun)
+    }
+    let source = server.console_source()
+    server.command_successes = 0
+    let back = server.add_callback(Callback.Count)
+    let plan = server.plan_of(Parsed.Execute(steps, ExecuteEnd.Run(Box(Parsed.Return(some(5))))), [], "")
+    let began = unsafe { Instant.now() }
+    server.in_context(source, Action.Command(source, plan), back, none)
+    let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    assert(server.command_successes == 1, "{server.command_successes} returns were told")
+    assert(ms < 20000, "a line of `return run`s took {ms} ms")
+}
+
+// A panic as a command's signed arguments are looked for is contained, as one as it's run is: it's
+// logged, there are none, and the next command's are found (CAL-2735).
+@test
+fn signed_argument_panics_are_contained() {
+    let (made, c, _) = connected_server(Net.new()!)
+    var server = made
+    server.world.settings.contain_test.parse = true
+    let slot = c.slot()
+    var con = server.take_conn(slot)!
+    con.player.level = 4
+    for signed in [false, true] {
+        let logged = server.logs.len()
+        let none_found = server.signable_of(con, "say {PARSE_MARKER}", signed)
+        assert(none_found.is_empty(), "{none_found}")
+        assert(server.logs.len() > logged, "the panic wasn't logged")
+        let found = server.signable_of(con, "say hello there", signed)
+        assert("{found}" == "[(message, hello there)]", "{found}")
+    }
+    server.put_conn(slot, con)
 }
