@@ -1,0 +1,2137 @@
+module jrt.minimessage
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chat.{Click, Contents, Hover, HoverEntity, HoverItem, ITALIC, MARKS, NbtText, Node, Origin, PlayerHead, Style, Translation, BOLD, OBFUSCATED, STRIKETHROUGH, UNDERLINED, color_name, color_text, hex_color, named_color, quoted}
+import jrt.classes.{ARGUMENT_QUEUE_IMPL, HANDLER_RESOLVER, ILLEGAL_ARGUMENT_EXCEPTION, INSERTING_IMPL, MINI_CONTEXT_IMPL, MINI_MESSAGE_IMPL, MINI_MESSAGE_IMPL_BUILDER_IMPL, OBJECT_ARRAY, PARSER_DIRECTIVE, PARSING_EXCEPTION, PRE_PROCESS_TAG_IMPL, SEQUENTIAL_TAG_RESOLVER, SINGLE_RESOLVER, STANDARD_TAG_RESOLVER, STRING_ARRAY, STYLING_TAG_IMPL, TAG_PART, TAG_RESOLVER_BUILDER_IMPL}
+import jrt.component.{click_problem, each, full_key, mix, new_component, node_of, style_from_parts}
+import jrt.data.{Data, Items}
+import jrt.vm.{MESSAGE, Vm, absent}
+
+// MiniMessage. The text is split into tokens, the tags among them that a resolver knows go on a tree,
+// and the tree becomes a component. A tag nobody knows, or one that isn't right, stays text.
+
+enum TokenKind { Text, Open, Close, OpenClose }
+
+struct Token {
+    kind: TokenKind
+    start: usize
+    end: usize
+    /// Where a tag's name and each argument are, with their quotes.
+    parts: List<(usize, usize)> = []
+}
+
+enum Mode { Plain, InTag, Quoted }
+
+// The tokens of `text`, or where it has a `§` code, which MiniMessage refuses unless it's `is_lenient`.
+fn tokenize(text: String, is_lenient: bool) -> List<Token> ! usize {
+    let b = text.to_bytes()
+    var out: List<Token> = []
+    var mode = Mode.Plain
+    var done: usize = 0
+    var open: usize = 0
+    var quote = 0u8
+    var i: usize = 0
+    while i < b.len() {
+        let c = b[i]
+        if not is_lenient and c == 0xC2 and i + 2 < b.len() and b[i + 1] == 0xA7 and is_code(b[i + 2]) {
+            fail i
+        }
+        if c == b'\\' and i + 1 < b.len() {
+            let next = b[i + 1]
+            let is_escaped = match mode {
+                Plain => next == b'<' or next == b'\\',
+                Quoted => next == quote or next == b'\\',
+                InTag => next == b'<',
+            }
+            if is_escaped {
+                if mode == Mode.InTag {
+                    mode = Mode.Plain
+                }
+                i += 2
+                continue
+            }
+        }
+        match mode {
+            Plain => {
+                if c == b'<' {
+                    open = i
+                    mode = Mode.InTag
+                }
+            },
+            InTag => {
+                if c == b'>' {
+                    mode = Mode.Plain
+                    if i > open + 1 {
+                        if done != open {
+                            out.push(Token { kind: TokenKind.Text, start: done, end: open })
+                        }
+                        done = i + 1
+                        out.push(tag_token(b, open, done))
+                    }
+                } else if c == b'<' {
+                    open = i
+                } else if c == b'\'' or c == b'"' {
+                    // A quote that never ends isn't one.
+                    if text[i + 1..].contains("{rune(c)}") {
+                        quote = c
+                        mode = Mode.Quoted
+                    }
+                }
+            },
+            Quoted => {
+                if c == quote {
+                    mode = Mode.InTag
+                }
+            },
+        }
+        i += 1
+        if i == b.len() and mode == Mode.InTag {
+            // This `<` never ended, so what's after it is read again as text, which can have tags.
+            i = open + 1
+            mode = Mode.Plain
+        }
+    }
+    if done < b.len() {
+        out.push(Token { kind: TokenKind.Text, start: done, end: b.len() })
+    }
+    return out
+}
+
+fn is_code(b: u8) -> bool {
+    return "0123456789abcdefklmnorABCDEFKLMNOR".contains("{rune(b & 127)}") and b < 128
+}
+
+fn tag_token(b: List<u8>, open: usize, end: usize) -> Token {
+    var kind = TokenKind.Open
+    var from = open + 1
+    var to = end - 1
+    if b[from] == b'/' {
+        kind = TokenKind.Close
+        from += 1
+    } else if b[to - 1] == b'/' {
+        kind = TokenKind.OpenClose
+        to -= 1
+    }
+    var parts: List<(usize, usize)> = []
+    var start = from
+    var quote = 0u8
+    var i = from
+    while i < to {
+        let c = b[i]
+        if quote != 0 {
+            if c == b'\\' and i + 1 < to and (b[i + 1] == quote or b[i + 1] == b'\\') {
+                i += 1
+            } else if c == quote {
+                quote = 0
+            }
+        } else if c == b'\'' or c == b'"' {
+            quote = c
+        } else if c == b':' and not (i + 2 < b.len() and b[i + 1] == b'/' and b[i + 2] == b'/') {
+            // The `:` of `https://` doesn't end an argument.
+            parts.push((start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push((start, to))
+    return Token { kind: kind, start: open, end: end, parts: parts }
+}
+
+// `text` without the backslash before each `first` or backslash.
+fn unescape(text: String, first: rune) -> String {
+    var out = String()
+    var is_after = false
+    for r in text.runes() {
+        if is_after {
+            if r != first and r != '\\' {
+                out.push('\\')
+            }
+            out.push(r)
+            is_after = false
+        } else if r == '\\' {
+            is_after = true
+        } else {
+            out.push(r)
+        }
+    }
+    if is_after {
+        out.push('\\')
+    }
+    return out
+}
+
+// An argument without its quotes.
+fn unquote(text: String) -> String {
+    if text.len() >= 2 {
+        let first = text.byte_at(0)
+        if (first == b'\'' or first == b'"') and text.byte_at(text.len() - 1) == first {
+            return unescape(text[1..text.len() - 1], rune(first))
+        }
+    }
+    return text.copy()
+}
+
+fn is_tag_name(name: String) -> bool {
+    for (i, b) in name.to_bytes().enumerate() {
+        let is_start = i == 0 and (b == b'!' or b == b'?' or b == b'#')
+        if not is_start and not (b >= b'a' and b <= b'z') and not (b >= b'0' and b <= b'9') and b != b'_' and b != b'-' {
+            return false
+        }
+    }
+    return true
+}
+
+// What a tag does.
+enum Tag {
+    /// Closes every tag.
+    Reset
+    /// Text that's read in its place before anything else.
+    Raw(String)
+    /// A component, and whether what follows goes inside it. A style is empty text that has it.
+    Insert(Node, bool)
+    Color(Coloring)
+}
+
+// A resolver: what gives tags their meaning.
+enum Known {
+    /// A bit for each of the standard tags.
+    Standard(i32)
+    One(String, Tag)
+    /// The names, and a `BiFunction` of the arguments and the context.
+    Handler(List<String>, Ref)
+}
+
+// The standard tags. The last five are the decorations, in the order of `TextDecoration`.
+const HOVER: i32 = 1
+const CLICK: i32 = 2
+const COLOR: i32 = 4
+const KEY: i32 = 8
+const LANG: i32 = 16
+const LANG_OR: i32 = 32
+const INSERT: i32 = 64
+const FONT: i32 = 128
+const GRADIENT: i32 = 256
+const RAINBOW: i32 = 512
+const RESET: i32 = 1024
+const NEWLINE: i32 = 2048
+const TRANSITION: i32 = 4096
+const SELECTOR: i32 = 8192
+const SCORE: i32 = 16384
+const NBT: i32 = 32768
+const SHADOW: i32 = 65536
+const SPRITE: i32 = 131072
+const HEAD: i32 = 262144
+const DECORATION: i32 = 524288
+const DECORATIONS: i32 = 524288 * 31
+const ALL: i32 = 524288 * 32 - 1
+
+const SHORT_MARKS: [str; 5] = ["obf", "b", "st", "u", "i"]
+
+// Which standard tag has this name, or 0.
+fn standard_tag(name: String) -> i32 {
+    return match name {
+        "hover" => HOVER,
+        "click" => CLICK,
+        "color" | "colour" | "c" => COLOR,
+        "key" => KEY,
+        "lang" | "translate" | "tr" => LANG,
+        "lang_or" | "translate_or" | "tr_or" => LANG_OR,
+        "insert" => INSERT,
+        "font" => FONT,
+        "gradient" => GRADIENT,
+        "rainbow" => RAINBOW,
+        "reset" => RESET,
+        "newline" | "br" => NEWLINE,
+        "transition" => TRANSITION,
+        "selector" | "sel" => SELECTOR,
+        "score" => SCORE,
+        "nbt" | "data" => NBT,
+        "shadow" | "!shadow" => SHADOW,
+        "sprite" => SPRITE,
+        "head" => HEAD,
+        _ => if let i = decoration_named(name.trim_prefix("!")) { DECORATION << i32.wrap(i) } else if color_named(name) != none { COLOR } else { 0 },
+    }
+}
+
+fn decoration_named(name: String) -> usize? {
+    if name == "em" {
+        return some(ITALIC)
+    }
+    return MARKS.position(|m| m == name) ?? SHORT_MARKS.position(|m| m == name)
+}
+
+fn color_named(text: String) -> i32? {
+    let name = text.to_lower_root()
+    return match name {
+        "grey" => named_color("gray"),
+        "dark_grey" => named_color("dark_gray"),
+        _ => named_color(name) ?? hex_color(name),
+    }
+}
+
+// A tag's arguments, taken one by one.
+struct Args {
+    all: List<String>
+    at: usize = 0
+}
+
+impl Args {
+    fn next(mut self) -> String? {
+        if self.at >= self.all.len() {
+            return none
+        }
+        self.at += 1
+        return some(self.all[self.at - 1].copy())
+    }
+
+    fn has_next(self) -> bool {
+        return self.at < self.all.len()
+    }
+}
+
+fn is_no(text: String) -> bool {
+    return text == "false" or text == "off"
+}
+
+// A gradient or a rainbow, which colors the text in it a letter at a time.
+struct Coloring {
+    /// A gradient's colors. Empty for a rainbow.
+    colors: List<i32> = []
+    phase: f64 = 0.0
+    is_reversed: bool = false
+    /// The tag and its arguments, to write it again.
+    tag: String
+    args: List<String> = []
+    /// How many letters there are, and which is next.
+    size: i32 = 0
+    index: i32 = 0
+    /// How deep the text is that has a color of its own, or -1. What's inside it keeps that.
+    off: i32 = -1
+}
+
+impl Coloring {
+    fn color(self) -> i32 {
+        if self.colors.is_empty() {
+            let at = if self.is_reversed { self.size - 1 - self.index } else { self.index }
+            let hue = f32.nearest((f64(f32.nearest(at) / f32.nearest(self.size.max(1))) + self.phase / 10.0) % 1.0)
+            return hue_color(hue)
+        }
+        let steps = f64(i32.wrap(self.colors.len()) - 1)
+        let each_step = if self.size == 1 { 0.0 } else { steps / f64(self.size - 1) }
+        let position = f64(self.index) * each_step + self.phase * steps
+        let low = i32.saturate(position.floor())
+        let high = i32.saturate(position.ceil())
+        let n = i32.wrap(self.colors.len())
+        return mix(f32.nearest(position) - f32.nearest(low), self.colors[usize.wrap(low % n)], self.colors[usize.wrap(high % n)])
+    }
+
+    fn color_in(mut self, n: Node, depth: i32) -> Node {
+        var out = self.colored(n, depth)
+        for e in n.extra {
+            out.add(self.color_in(e, depth + 1))
+        }
+        return out
+    }
+
+    // One piece without what's after it.
+    fn colored(mut self, n: Node, depth: i32) -> Node {
+        var out = Node { contents: n.contents.copy(), style: n.style.copy() }
+        if (self.off >= 0 and depth > self.off) or n.style.color != none {
+            if self.off < 0 or depth < self.off {
+                self.off = depth
+            }
+            if let Text(t) = n.contents {
+                self.index += rune_count(t)
+            }
+            return out
+        }
+        self.off = -1
+        match n.contents {
+            Text(t) => {
+                out.contents = Contents.Text("")
+                for r in t.runes() {
+                    var letter = Node.text("{r}")
+                    letter.style.color = some(self.color())
+                    out.add(letter)
+                    self.index += 1
+                }
+            },
+            Virtual(_) => {},
+            _ => {
+                out.style.color = some(self.color())
+                self.index += 1
+            },
+        }
+        return out
+    }
+}
+
+fn rune_count(text: String) -> i32 {
+    var n = 0
+    for _ in text.runes() {
+        n += 1
+    }
+    return n
+}
+
+// How many letters a component has for a gradient. What isn't text counts as one.
+fn letters(n: Node) -> i32 {
+    var count = match n.contents {
+        Text(t) => rune_count(t),
+        Virtual(_) => 0,
+        _ => 1,
+    }
+    for e in n.extra {
+        count += letters(e)
+    }
+    return count
+}
+
+// The brightest color of a hue, from 0 to 1.
+fn hue_color(hue: f32) -> i32 {
+    let h = hue * 6.0
+    let sector = i32.saturate(h.floor())
+    let f = h - h.floor()
+    let up = i32.saturate((1.0f32 - (1.0f32 - f)) * 255.0)
+    let down = i32.saturate((1.0f32 - f) * 255.0)
+    let (r, g, b) = match sector {
+        0 => (255, up, 0),
+        1 => (down, 255, 0),
+        2 => (0, 255, up),
+        3 => (0, down, 255),
+        4 => (up, 0, 255),
+        _ => (255, 0, down),
+    }
+    return r << 16 | g << 8 | b
+}
+
+// A piece of the tree: text, or a tag with what it does. The first is the root, which is neither.
+struct Branch {
+    text: String = ""
+    parts: List<String> = []
+    tag: Tag? = none
+    parent: usize = 0
+    children: List<usize> = []
+    start: usize = 0
+    end: usize = 0
+}
+
+/// Reads and writes MiniMessage with a set of tags.
+pub struct Mini {
+    known: List<Known> = []
+    is_strict: bool = false
+    /// Leaves out the wrapper around a gradient.
+    is_flat: bool = false
+    /// The `MiniMessage` and the resolvers it was given, for a tag's own code. Null where there are none.
+    object: Ref = NULL
+    extra: Ref = NULL
+    before: Ref = NULL
+    after: Ref = NULL
+    /// How many texts it's inside, such as a hover's.
+    depth: i32 = 0
+}
+
+// Text can stand for a tag with that same text in it, without end. Java runs out of stack or memory
+// then, which the server survives. Here that would end the plugin, so these throw first.
+const DEEPEST: i32 = 64
+const LONGEST: usize = 1000000
+
+/// MiniMessage with only its standard tags.
+pub fn standard_mini() -> Mini {
+    return Mini { known: [Known.Standard(ALL)] }
+}
+
+fn refuse<T>(vm: mut Vm, message: String) -> T ! Thrown {
+    fail vm.raise(PARSING_EXCEPTION, message)
+}
+
+// A message with the text and a mark under each of `places`, as MiniMessage's exceptions have.
+fn pointing(message: String, text: String, places: List<(usize, usize)>) -> String {
+    var marks = String()
+    var at: usize = 0
+    for (start, end) in places {
+        let from = text[..start].utf16_len()
+        let to = text[..end].utf16_len()
+        while at < to {
+            marks.push(if at < from { ' ' } else if at == from or at == to - 1 { '^' } else { '~' })
+            at += 1
+        }
+    }
+    return "{message}\n\t{text}\n\t{marks}"
+}
+
+// The tokens of a text that's being read.
+fn tokens(vm: mut Vm, text: String) -> List<Token> ! Thrown {
+    match tokenize(text, false) {
+        ok(all) => return all,
+        err(at) => {
+            let message = "Legacy formatting codes have been detected in a MiniMessage string - this is unsupported behaviour. Please refer to the Adventure documentation (https://docs.papermc.io/adventure/) for more information."
+            return try refuse(mut vm, pointing(message, text, [(at, at + 3)]))
+        },
+    }
+}
+
+impl Mini {
+    fn has(self, name: String) -> bool {
+        return self.known.any(|k| knows(k, name))
+    }
+
+    // The text with every tag that stands for more text replaced by it, over and over.
+    fn expand(self, vm: mut Vm, text: String) -> String ! Thrown {
+        var last = text.copy()
+        for _ in 0..16 {
+            var out = String()
+            for t in try tokens(mut vm, last) {
+                let whole = last[t.start..t.end].copy()
+                var raw: String? = none
+                if t.kind == TokenKind.Open or t.kind == TokenKind.OpenClose {
+                    raw = try self.raw_text(mut vm, last, t)
+                }
+                out.push_str(raw ?? whole)
+            }
+            if out == last {
+                break
+            }
+            if out.len() > LONGEST {
+                return try refuse(mut vm, "Too much text in place of tags")
+            }
+            last = out
+        }
+        return last
+    }
+
+    // The component of a text inside this one.
+    fn read_inside(self, vm: mut Vm, text: String) -> Node ! Thrown {
+        if self.depth >= DEEPEST {
+            return try refuse(mut vm, "Too many tags inside each other's text")
+        }
+        var inner = self.copy()
+        inner.depth += 1
+        return try inner.read(mut vm, text)
+    }
+
+    fn raw_text(self, vm: mut Vm, text: String, t: Token) -> String? ! Thrown {
+        let (from, to) = t.parts[0]
+        let name = text[from..to].to_lower_root()
+        if not is_tag_name(name) {
+            return none
+        }
+        var i = self.known.len()
+        while i > 0 {
+            i -= 1
+            if not knows(self.known[i], name) {
+                continue
+            }
+            if let Standard(_) = self.known[i] {
+                return none
+            }
+            let args = try self.arguments(mut vm, text, t)
+            if let tag = try self.tag_from(mut vm, self.known[i], name, args) {
+                return if let Raw(s) = tag { some(s.copy()) } else { none }
+            }
+        }
+        return none
+    }
+
+    fn arguments(self, vm: mut Vm, text: String, t: Token) -> List<String> ! Thrown {
+        var out: List<String> = []
+        for (from, to) in t.parts[1..] {
+            out.push(try self.expand(mut vm, unquote(text[from..to].copy())))
+        }
+        return out
+    }
+
+    // What the tag does, or `none` if nobody knows it or takes its arguments. The last resolver goes first.
+    fn resolve(self, vm: mut Vm, name: String, args: List<String>) -> Tag? ! Thrown {
+        var i = self.known.len()
+        while i > 0 {
+            i -= 1
+            if knows(self.known[i], name) {
+                if let tag = try self.tag_from(mut vm, self.known[i], name, args) {
+                    return some(tag)
+                }
+            }
+        }
+        return none
+    }
+
+    fn tag_from(self, vm: mut Vm, known: Known, name: String, args: List<String>) -> Tag? ! Thrown {
+        match known {
+            One(_, tag) => return if args.is_empty() { some(tag.copy()) } else { none },
+            Standard(_) => {
+                var given = Args { all: args.copy() }
+                return try self.standard(mut vm, name, mut given)
+            },
+            Handler(_, function) => {
+                let queue = new_arguments(mut vm, args)
+                let context = vm.new_object(MINI_CONTEXT_IMPL)
+                vm.put_r(context, 0, self.object)
+                vm.put_r(context, 1, self.extra)
+                match (vm.hooks.apply_two)(mut vm, function, queue, context) {
+                    ok(made) => return if made == NULL { none } else { some(try read_tag(vm, made)) },
+                    err(e) => {
+                        if let Ex(o) = e {
+                            if vm.is_a(o, PARSING_EXCEPTION) {
+                                return none
+                            }
+                        }
+                        fail e
+                    },
+                }
+            },
+        }
+    }
+
+    // The standard tags.
+    fn standard(self, vm: mut Vm, name: String, args: mut Args) -> Tag? ! Thrown {
+        let kind = standard_tag(name)
+        if kind & DECORATIONS != 0 {
+            let i = decoration_named(name.trim_prefix("!")) else return none
+            if name.starts_with("!") and args.has_next() {
+                return none
+            }
+            var s = Style()
+            s.marks[i] = some(not name.starts_with("!") and not is_no(args.next() ?? "true"))
+            return styling(s)
+        }
+        match kind {
+            COLOR => {
+                let is_long = name == "color" or name == "colour" or name == "c"
+                let given = if is_long { args.next() } else { some(name.copy()) }
+                let color = color_named(given ?? "") else return none
+                return styling(Style { color: some(color) })
+            },
+            SHADOW => return shadow_tag(name, mut args),
+            CLICK => {
+                let action = (args.next() ?? "").to_lower_root()
+                let value = args.next() else return none
+                var click = Click { action: action.copy(), value: value.copy() }
+                match action {
+                    "open_url" | "run_command" | "suggest_command" | "copy_to_clipboard" | "change_page" => {},
+                    "custom" => {
+                        click.value = full_key(value) ?? ""
+                        click.payload = args.next()
+                        if click.value.is_empty() {
+                            return none
+                        }
+                    },
+                    _ => return none,
+                }
+                if click_problem(click) != none {
+                    return none
+                }
+                return styling(Style { click: some(click) })
+            },
+            HOVER => {
+                let hover = (try self.hover_tag(mut vm, mut args)) else return none
+                return styling(Style { hover: some(hover.copy()) })
+            },
+            INSERT => {
+                let text = args.next() else return none
+                return styling(Style { insertion: some(text) })
+            },
+            FONT => {
+                let first = args.next() else return none
+                let second = args.next()
+                let font = full_key(if let value = second { "{first}:{value}" } else { first }) else return none
+                return styling(Style { font: some(font) })
+            },
+            KEY => {
+                let key = args.next() else return none
+                return inserting(Contents.Keybind(key))
+            },
+            LANG | LANG_OR => {
+                let key = args.next() else return none
+                var t = Translation { key: key }
+                if kind == LANG_OR {
+                    let fallback = args.next() else return none
+                    t.fallback = some(fallback)
+                }
+                while let a = args.next() {
+                    t.args.push(try self.read_inside(mut vm, a))
+                }
+                return inserting(Contents.Translatable(t))
+            },
+            SELECTOR => {
+                let pattern = args.next() else return none
+                let separator = try self.boxed(mut vm, args.next())
+                return inserting(Contents.Selector(pattern, separator))
+            },
+            SCORE => {
+                let holder = args.next() else return none
+                let objective = args.next() else return none
+                return inserting(Contents.Score(holder, objective))
+            },
+            NBT => return try self.nbt_tag(mut vm, mut args),
+            SPRITE => {
+                let given = args.next() else return none
+                let first = full_key(given) else return none
+                var sprite = first
+                var atlas = String("minecraft:blocks")
+                if let second = args.next() {
+                    atlas = sprite
+                    let named = full_key(second) else return none
+                    sprite = named
+                }
+                return some(Tag.Insert(Node { contents: Contents.Sprite(atlas, sprite) }, false))
+            },
+            HEAD => return head_tag(mut args),
+            RESET => return if args.has_next() { none } else { some(Tag.Reset) },
+            NEWLINE => return some(Tag.Insert(Node.text("\n"), false)),
+            RAINBOW => {
+                let given = args.next() ?? ""
+                var c = Coloring { is_reversed: given.starts_with("!"), tag: "rainbow" }
+                if not given.is_empty() {
+                    c.args.push(given.copy())
+                }
+                if given != "" and given != "!" {
+                    let phase = i32.parse(given.trim_prefix("!")) else return none
+                    c.phase = f64(phase)
+                }
+                return some(Tag.Color(c))
+            },
+            GRADIENT | TRANSITION => return gradient_tag(kind == TRANSITION, mut args),
+            _ => return none,
+        }
+    }
+
+    fn boxed(self, vm: mut Vm, text: String?) -> Box<Node>? ! Thrown {
+        let s = text else return none
+        // Calx loses the box if `try` fails inside `Box(...)`, so what goes in one is read first.
+        let n = try self.read_inside(mut vm, s)
+        return some(Box(n))
+    }
+
+    fn hover_tag(self, vm: mut Vm, args: mut Args) -> Hover? ! Thrown {
+        let action = (args.next() ?? "").to_lower_root()
+        let value = args.next() else return none
+        match action {
+            "show_text" => {
+                let n = try self.read_inside(mut vm, value)
+                return some(Hover.Text(Box(n)))
+            },
+            "show_item" => {
+                let id = full_key(value) else return none
+                var item = HoverItem { id: id, count: 1 }
+                if let count = args.next() {
+                    let n = i32.parse(count) else return none
+                    item.count = n
+                }
+                // One more is the older format's tag, which Minecraft no longer has a place for.
+                if args.at + 1 != args.all.len() {
+                    while let name = args.next() {
+                        let component = full_key(name) else return none
+                        let given = snbt_json(args.next() ?? "") else return none
+                        item.components.push((component, given))
+                    }
+                }
+                return some(Hover.Item(item))
+            },
+            "show_entity" => {
+                let kind = full_key(value) else return none
+                let uuid = parse_uuid(args.next() ?? "") else return none
+                return some(Hover.Entity(HoverEntity { kind: kind, uuid: uuid, name: try self.boxed(mut vm, args.next()) }))
+            },
+            _ => return none,
+        }
+    }
+
+    fn nbt_tag(self, vm: mut Vm, args: mut Args) -> Tag? ! Thrown {
+        let source = args.next() else return none
+        let given = args.next() else return none
+        let path = args.next() else return none
+        let place = match source {
+            "entity" => some(given),
+            "block" => block_place(given),
+            "storage" => full_key(given),
+            _ => none,
+        }
+        let from = place else return none
+        var n = NbtText { path: path, source: source, from: from }
+        if let next = args.next() {
+            if next.to_lower_root() == "interpret" {
+                n.interpret = true
+            } else {
+                n.separator = try self.boxed(mut vm, some(next))
+                n.interpret = (args.next() ?? "").to_lower_root() == "interpret"
+            }
+        }
+        return inserting(Contents.Nbt(n))
+    }
+
+    // The tree of a text whose tags are expanded.
+    fn tree(self, vm: mut Vm, text: String) -> List<Branch> ! Thrown {
+        var all: List<Branch> = [Branch()]
+        var at: usize = 0
+        for t in try tokens(mut vm, text) {
+            // Text, and any tag that turns out not to be one.
+            var piece = Branch { text: unescape(text[t.start..t.end].copy(), '<'), parent: at, start: t.start, end: t.end }
+            var goes_in = false
+            match t.kind {
+                Text => {},
+                Open | OpenClose => {
+                    let raw_name = text[t.parts[0].0..t.parts[0].1].copy()
+                    let name = raw_name.to_lower_root()
+                    if is_tag_name(name) and self.has(name) {
+                        let args = try self.arguments(mut vm, text, t)
+                        if let tag = try self.resolve(mut vm, name, args) {
+                            if let Reset = tag {
+                                if self.is_strict {
+                                    try refuse<()>(mut vm, pointing("<reset> tags are not allowed when strict mode is enabled", text, [(t.start, t.end)]))
+                                }
+                                at = 0
+                                continue
+                            }
+                            goes_in = t.kind == TokenKind.Open
+                            if let Insert(_, takes_children) = tag {
+                                goes_in = goes_in and takes_children
+                            }
+                            piece.parts = [raw_name]
+                            piece.parts.extend(args)
+                            piece.tag = some(tag.copy())
+                        }
+                    }
+                },
+                Close => {
+                    var parts: List<String> = []
+                    for (from, to) in t.parts {
+                        parts.push(unquote(text[from..to].copy()))
+                    }
+                    let name = parts[0].to_lower_root()
+                    if is_tag_name(name) and self.has(name) {
+                        if let Reset = (try self.resolve(mut vm, name, [])) ?? Tag.Raw("") {
+                            continue
+                        }
+                        // It closes the nearest open tag it fits, and those inside that one.
+                        var open = at
+                        while open != 0 and not closes(parts, all[open].parts) {
+                            open = all[open].parent
+                        }
+                        if open != 0 {
+                            if open != at and self.is_strict {
+                                let message = "Unclosed tag encountered; {all[at].parts[0]} is not closed, because {parts[0]} was closed first."
+                                let places = [(all[open].start, all[open].end), (all[at].start, all[at].end), (t.start, t.end)]
+                                var list: List<(usize, usize)> = []
+                                list.extend(places)
+                                try refuse<()>(mut vm, pointing(message, text, list))
+                            }
+                            at = all[open].parent
+                            continue
+                        }
+                    }
+                },
+            }
+            let made = all.len()
+            all[at].children.push(made)
+            all.push(piece)
+            if goes_in {
+                at = made
+            }
+        }
+        if self.is_strict and at != 0 {
+            var names: List<String> = []
+            var places: List<(usize, usize)> = []
+            while at != 0 {
+                names.insert(0, all[at].parts[0].copy())
+                places.insert(0, (all[at].start, all[at].end))
+                at = all[at].parent
+            }
+            let message = "All tags must be explicitly closed while in strict mode. End of string found with open tags: {names.join(", ")}"
+            try refuse<()>(mut vm, pointing(message, text, places))
+        }
+        return all
+    }
+
+    // The component of a branch and all on it.
+    fn grown(self, tree: List<Branch>, at: usize) -> Node {
+        let b = tree[at].copy()
+        var out = Node.text(b.text)
+        if let tag = b.tag {
+            out = if let Insert(n, _) = tag { n.copy() } else { Node.text("") }
+        }
+        for c in b.children {
+            out.add(self.grown(tree, c))
+        }
+        if let Color(c) = b.tag ?? Tag.Reset {
+            var coloring = c.copy()
+            coloring.size = letters_on(tree, at)
+            let origin = Origin { tag: c.tag.copy(), args: c.args.copy(), inside: Box(out.copy()) }
+            out = coloring.color_in(out, 0)
+            if not self.is_flat {
+                out.contents = Contents.Virtual(origin)
+            }
+        }
+        return out
+    }
+
+    /// The component a text makes.
+    pub fn read(self, vm: mut Vm, input: String) -> Node ! Thrown {
+        var text = input.copy()
+        if self.before != NULL {
+            let given = vm.new_text(text)
+            let changed = try (vm.hooks.apply)(mut vm, self.before, given)
+            text = try vm.text(changed)
+        }
+        let expanded = try self.expand(mut vm, text)
+        let tree = try self.tree(mut vm, expanded)
+        let made = self.grown(tree, 0)
+        if self.after != NULL {
+            let whole = new_component(mut vm, made)
+            let changed = try (vm.hooks.apply)(mut vm, self.after, whole)
+            return try node_of(vm, changed)
+        }
+        return made.compact(none)
+    }
+
+    /// The text with a backslash before each tag it has, also those in quotes.
+    pub fn escape(self, text: String) -> String {
+        let all = match tokenize(text, true) {
+            ok(found) => found,
+            err(_) => return text.copy(),
+        }
+        var out = String()
+        for t in all {
+            if not self.is_known(text, t) {
+                out.push_str(text[t.start..t.end])
+                continue
+            }
+            out.push_str(if t.kind == TokenKind.Close { "\\</" } else { "\\<" })
+            for (i, part) in t.parts.enumerate() {
+                if i > 0 {
+                    out.push(':')
+                }
+                out.push_str(self.escape(text[part.0..part.1].copy()))
+            }
+            out.push_str(if t.kind == TokenKind.OpenClose { "/>" } else { ">" })
+        }
+        return out
+    }
+
+    /// The text without the tags it has.
+    pub fn strip(self, text: String) -> String {
+        let all = match tokenize(text, true) {
+            ok(found) => found,
+            err(_) => return text.copy(),
+        }
+        var out = String()
+        for t in all {
+            if not self.is_known(text, t) {
+                out.push_str(text[t.start..t.end])
+            }
+        }
+        return out
+    }
+
+    fn is_known(self, text: String, t: Token) -> bool {
+        if t.kind == TokenKind.Text {
+            return false
+        }
+        let name = text[t.parts[0].0..t.parts[0].1].to_lower_root()
+        return is_tag_name(name) and self.has(name)
+    }
+
+    /// The component as MiniMessage. Tags open at the end stay open unless it's strict.
+    pub fn write(self, n: Node) -> String {
+        var w = Writing()
+        w.add(n)
+        if self.is_strict {
+            w.flush()
+        }
+        return w.out
+    }
+}
+
+fn knows(k: Known, name: String) -> bool {
+    return match k {
+        Standard(bits) => standard_tag(name) & bits != 0,
+        One(given, _) => given == name,
+        Handler(names, _) => names.contains(name),
+    }
+}
+
+// Whether a closing tag fits an open one: the same name, and the same arguments as far as it has any.
+fn closes(closing: List<String>, open: List<String>) -> bool {
+    if closing.len() > open.len() or closing[0].to_lower_root() != open[0].to_lower_root() {
+        return false
+    }
+    for i in 1..closing.len() {
+        if closing[i] != open[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn letters_on(tree: List<Branch>, at: usize) -> i32 {
+    var n = 0
+    for c in tree[at].children {
+        if let tag = tree[c].tag {
+            if let Insert(value, _) = tag {
+                n += letters(value)
+            }
+        } else {
+            n += rune_count(tree[c].text)
+        }
+        n += letters_on(tree, c)
+    }
+    return n
+}
+
+fn styling(style: own Style) -> Tag? {
+    return some(Tag.Insert(Node.styled(style), true))
+}
+
+fn inserting(contents: own Contents) -> Tag? {
+    return some(Tag.Insert(Node { contents: contents }, true))
+}
+
+fn shadow_tag(name: String, args: mut Args) -> Tag? {
+    if name == "!shadow" {
+        return if args.has_next() { none } else { styling(Style { shadow: some(0) }) }
+    }
+    let given = args.next() else return none
+    if given.starts_with("#") and given.len() == 9 {
+        let v = u32.parse_radix(given[1..], 16) else return none
+        return styling(Style { shadow: some(i32.wrap(v << 24 | v >> 8)) })
+    }
+    let color = color_named(given) else return none
+    let alpha = f32.parse(args.next() ?? "0.25") else return none
+    if not (alpha >= 0.0 and alpha <= 1.0) {
+        return none
+    }
+    return styling(Style { shadow: some(i32.saturate(alpha * 255.0) << 24 | color) })
+}
+
+fn head_tag(args: mut Args) -> Tag? {
+    var h = PlayerHead()
+    if let first = args.next() {
+        if first == "true" or is_no(first) {
+            h.hat = first == "true"
+        } else {
+            if first.contains("/") {
+                let texture = full_key(first) else return none
+                h.texture = texture
+            } else if let uuid = parse_uuid(first) {
+                h.uuid = uuid
+            } else {
+                h.name = first
+            }
+            h.hat = not is_no(args.next() ?? "true")
+        }
+    }
+    return some(Tag.Insert(Node { contents: Contents.Head(h) }, false))
+}
+
+fn gradient_tag(is_transition: bool, args: mut Args) -> Tag? {
+    var colors: List<i32> = []
+    var phase = 0.0
+    let has_args = args.has_next()
+    while let a = args.next() {
+        if not args.has_next() {
+            if let p = f64.parse(a) {
+                if not (p >= -1.0 and p <= 1.0) {
+                    return none
+                }
+                phase = p
+                break
+            }
+        }
+        let color = color_named(a) else return none
+        colors.push(color)
+    }
+    if colors.len() == 1 or (has_args and colors.is_empty() and phase == 0.0 and not args.all.any(|a| f64.parse(a) != none)) {
+        return none
+    }
+    if colors.is_empty() {
+        colors = [0xFFFFFF, 0x000000]
+    }
+    if is_transition {
+        return styling(Style { color: some(transition_color(colors, f32.nearest(phase))) })
+    }
+    var c = Coloring { tag: "gradient" }
+    if colors != [0xFFFFFF, 0x000000] {
+        for color in colors {
+            c.args.push(color_text(color))
+        }
+    }
+    if phase != 0.0 {
+        c.args.push("{phase}")
+    }
+    // A phase below 0 goes through the colors backwards.
+    if phase < 0.0 {
+        phase += 1.0
+        colors.reverse()
+    }
+    c.colors = colors
+    c.phase = phase
+    return some(Tag.Color(c))
+}
+
+fn transition_color(colors: List<i32>, given: f32) -> i32 {
+    let is_backwards = given < 0.0
+    let phase = if is_backwards { 1.0f32 + given } else { given }
+    let count = f32.nearest(colors.len() - 1)
+    let step = 1.0f32 / count
+    for i in 1..colors.len() {
+        let at = f32.nearest(i) * step
+        if at >= phase {
+            let part = 1.0f32 + (phase - at) * count
+            return if is_backwards { mix(part, colors[i], colors[i - 1]) } else { mix(part, colors[i - 1], colors[i]) }
+        }
+    }
+    return colors[0]
+}
+
+/// A UUID as Java's `UUID.fromString` reads it, with its zeros filled in.
+fn parse_uuid(text: String) -> String? {
+    let parts = text.split("-")
+    if parts.len() != 5 {
+        return none
+    }
+    let sizes: [usize; 5] = [8, 4, 4, 4, 12]
+    var out: List<String> = []
+    for (i, p) in parts.enumerate() {
+        let v = i64.parse_radix(p, 16) else return none
+        let digits = "{v:x}".pad_start(16, '0')
+        out.push(digits[16 - sizes[i]..].copy())
+    }
+    return some(out.join("-"))
+}
+
+// A block's place as Adventure writes it: `^1.0 ^2.0 ^3.0` along where something looks, or whole
+// numbers with a `~` before those that count from where it is.
+fn block_place(text: String) -> String? {
+    let words = text.split(" ")
+    if words.len() != 3 {
+        return none
+    }
+    var out: List<String> = []
+    for w in words {
+        if text.starts_with("^") {
+            if not w.starts_with("^") or w.contains("+") or w.ends_with(".") or w.starts_with("^.") {
+                return none
+            }
+            let v = f64.parse(w[1..]) else return none
+            out.push("^{v}")
+        } else {
+            let digits = w.trim_prefix("~")
+            if digits.contains("+") {
+                return none
+            }
+            let v = i32.parse(digits) else return none
+            out.push(if w.starts_with("~") { "~{v}" } else { "{v}" })
+        }
+    }
+    return some(out.join(" "))
+}
+
+// SNBT as JSON, for an item's components: a number loses its type's letter, and Minecraft's own codec
+// for each component gives it the type it needs.
+fn snbt_json(text: String) -> String? {
+    var r = Snbt { text: text.copy(), at: 0 }
+    let v = r.value(0) else return none
+    r.skip()
+    return if r.at == r.text.len() { some(v) } else { none }
+}
+
+struct Snbt {
+    text: String
+    at: usize
+}
+
+impl Snbt {
+    fn peek(self) -> u8 {
+        return if self.at < self.text.len() { self.text.byte_at(self.at) } else { 0u8 }
+    }
+
+    fn skip(mut self) {
+        while self.peek() == b' ' or self.peek() == b'\n' or self.peek() == b'\t' {
+            self.at += 1
+        }
+    }
+
+    fn takes(mut self, b: u8) -> bool {
+        self.skip()
+        if self.peek() != b {
+            return false
+        }
+        self.at += 1
+        return true
+    }
+
+    fn value(mut self, depth: i32) -> String? {
+        if depth > 64 {
+            return none
+        }
+        if self.takes(b'\{') {
+            var parts: List<String> = []
+            while not self.takes(b'\}') {
+                self.skip()
+                let name = self.word() else return none
+                if not self.takes(b':') {
+                    return none
+                }
+                let v = self.value(depth + 1) else return none
+                parts.push("{quoted(name)}:{v}")
+                if not self.takes(b',') {
+                    if not self.takes(b'\}') {
+                        return none
+                    }
+                    break
+                }
+            }
+            return some("\{{parts.join(",")}\}")
+        }
+        if self.takes(b'[') {
+            let rest = self.text[self.at..].copy()
+            if rest.starts_with("B;") or rest.starts_with("I;") or rest.starts_with("L;") {
+                self.at += 2
+            }
+            var parts: List<String> = []
+            while not self.takes(b']') {
+                let v = self.value(depth + 1) else return none
+                parts.push(v)
+                if not self.takes(b',') {
+                    if not self.takes(b']') {
+                        return none
+                    }
+                    break
+                }
+            }
+            return some("[{parts.join(",")}]")
+        }
+        let is_quoted = self.peek() == b'"' or self.peek() == b'\''
+        let w = self.word() else return none
+        if is_quoted {
+            return some(quoted(w))
+        }
+        if w == "true" or w == "false" {
+            return some(w)
+        }
+        let first = w.byte_at(0)
+        if first == b'-' or first == b'+' or first == b'.' or (first >= b'0' and first <= b'9') {
+            let digits = if "bBsSlLfFdD".contains(w[w.len() - 1..]) { w[..w.len() - 1].copy() } else { w.copy() }
+            if let n = i64.parse(digits) {
+                return some("{n}")
+            }
+            if let x = f64.parse(digits) {
+                return some("{x}")
+            }
+        }
+        return some(quoted(w))
+    }
+
+    // Text in quotes, or a word without any.
+    fn word(mut self) -> String? {
+        let q = self.peek()
+        var out = String()
+        if q == b'"' or q == b'\'' {
+            var is_after = false
+            for r in self.text[self.at + 1..].copy().runes() {
+                self.at += "{r}".len()
+                if is_after {
+                    out.push(r)
+                    is_after = false
+                } else if r == '\\' {
+                    is_after = true
+                } else if r == rune(q & 127) {
+                    self.at += 1
+                    return some(out)
+                } else {
+                    out.push(r)
+                }
+            }
+            return none
+        }
+        loop {
+            let b = self.peek()
+            let is_word = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.' or b == b'+'
+            if not is_word and not (b == b':' and out.starts_with("minecraft") and not out.contains(":")) {
+                break
+            }
+            out.push(rune(b & 127))
+            self.at += 1
+        }
+        return if out.is_empty() { none } else { some(out) }
+    }
+}
+
+// Writing. A closing tag waits until something follows it, and is left out if nothing does.
+struct Writing {
+    out: String = ""
+    waiting: List<String> = []
+    /// Whether nothing is in the last tag opened yet, so that it can close itself.
+    is_fresh: bool = false
+}
+
+impl Writing {
+    fn flush(mut self) {
+        for name in self.waiting {
+            if self.is_fresh {
+                self.out.truncate(self.out.len() - 1)
+                self.out.push_str("/>")
+                self.is_fresh = false
+            } else {
+                self.out.push_str("</{argument(name, false)}>")
+            }
+        }
+        self.waiting.clear()
+    }
+
+    fn open(mut self, name: String, args: List<String>) {
+        self.flush()
+        self.out.push_str("<{argument(name, false)}")
+        for a in args {
+            self.out.push_str(":{a}")
+        }
+        self.out.push('>')
+        self.is_fresh = true
+    }
+
+    fn text(mut self, text: String) {
+        if text.is_empty() {
+            return
+        }
+        self.flush()
+        self.out.push_str(text.replace("\\", "\\\\").replace("<", "\\<"))
+        self.is_fresh = false
+    }
+
+    fn add(mut self, n: Node) {
+        if let Text(t) = n.contents {
+            if t == "\n" and n.style.is_empty() and n.extra.is_empty() {
+                self.flush()
+                self.out.push_str("<br>")
+                self.is_fresh = false
+                return
+            }
+        }
+        var opened = self.open_style(n.style)
+        match n.contents {
+            Text(t) => self.text(t),
+            Virtual(o) => {
+                self.open(o.tag, o.args.map(|a| argument(a, false)))
+                self.add(o.inside.value)
+                self.waiting.push(o.tag.copy())
+            },
+            _ => {
+                let (name, args) = content_tag(n.contents)
+                self.open(name, args)
+                opened.push(name)
+            },
+        }
+        if let Virtual(_) = n.contents {
+            // Its pieces are what's in it with the colors put on, so they're written already.
+        } else {
+            for e in n.extra {
+                self.add(e)
+            }
+        }
+        opened.reverse()
+        self.waiting.extend(opened)
+    }
+
+    // Opens a tag for each part of a style, and gives their names.
+    fn open_style(mut self, s: Style) -> List<String> {
+        var names: List<String> = []
+        if let shadow = s.shadow {
+            let rgb = shadow & 0xFFFFFF
+            let alpha = shadow >>> 24
+            if shadow == 0 {
+                names.push("!shadow")
+                self.open("!shadow", [])
+            } else {
+                names.push("shadow")
+                if let name = color_name(rgb) {
+                    self.open("shadow", [String(name), "{f32.nearest(alpha) / 255.0f32}"])
+                } else {
+                    self.open("shadow", ["#{rgb:06X}{alpha:02X}"])
+                }
+            }
+        }
+        for i in [ITALIC, UNDERLINED, STRIKETHROUGH, BOLD, OBFUSCATED] {
+            if let on = s.marks[i] {
+                let name = if on { String(MARKS[i]) } else { "!{MARKS[i]}" }
+                self.open(name, [])
+                names.push(name)
+            }
+        }
+        if let font = s.font {
+            let short = font.trim_prefix("minecraft:").copy()
+            var args: List<String> = []
+            for part in short.split(":") {
+                args.push(argument(part, false))
+            }
+            self.open("font", args)
+            names.push("font")
+        }
+        if let i = s.insertion {
+            self.open("insert", [argument(i, false)])
+            names.push("insert")
+        }
+        if let c = s.color {
+            let name = color_text(c)
+            self.open(name, [])
+            names.push(name)
+        }
+        if let c = s.click {
+            self.open("click", [c.action.copy(), argument(c.value, true)])
+            names.push("click")
+        }
+        if let h = s.hover {
+            self.open("hover", hover_arguments(h))
+            names.push("hover")
+        }
+        return names
+    }
+}
+
+fn written(n: Node) -> String {
+    var w = Writing()
+    w.add(n)
+    return w.out
+}
+
+fn hover_arguments(h: Hover) -> List<String> {
+    match h {
+        Text(n) => return ["show_text", argument(written(n.value), true)],
+        Item(item) => {
+            var args: List<String> = ["show_item", argument(item.id.trim_prefix("minecraft:"), false)]
+            if item.count != 1 or not item.components.is_empty() {
+                args.push("{item.count}")
+            }
+            for (name, value) in item.components {
+                args.push(argument(name.trim_prefix("minecraft:"), false))
+                args.push(argument(value, false))
+            }
+            return args
+        },
+        Entity(e) => {
+            var args: List<String> = ["show_entity", argument(e.kind.trim_prefix("minecraft:"), false), e.uuid.copy()]
+            if let name = e.name {
+                args.push(argument(written(name.value), true))
+            }
+            return args
+        },
+    }
+}
+
+// The tag for contents that aren't text, and its arguments.
+fn content_tag(contents: Contents) -> (String, List<String>) {
+    var args: List<String> = []
+    match contents {
+        Keybind(k) => return ("key", [argument(k, false)]),
+        Translatable(t) => {
+            args.push(argument(t.key, false))
+            if let f = t.fallback {
+                args.push(argument(f, false))
+            }
+            for a in t.args {
+                args.push(argument(written(a), false))
+            }
+            return (if t.fallback == none { "lang" } else { "lang_or" }, args)
+        },
+        Selector(pattern, separator) => {
+            args.push(argument(pattern, false))
+            if let s = separator {
+                args.push(argument(written(s.value), false))
+            }
+            return ("sel", args)
+        },
+        Score(name, objective) => return ("score", [argument(name, false), argument(objective, false)]),
+        Nbt(n) => {
+            args = [n.source.copy(), argument(n.from, false), argument(n.path, false)]
+            if let s = n.separator {
+                args.push(argument(written(s.value), true))
+            }
+            if n.interpret {
+                args.push("interpret")
+            }
+            return ("nbt", args)
+        },
+        Sprite(atlas, sprite) => {
+            if atlas != "minecraft:blocks" {
+                args.push(argument(atlas, false))
+            }
+            args.push(argument(sprite, false))
+            return ("sprite", args)
+        },
+        Head(h) => {
+            let who = if not h.texture.is_empty() { h.texture.trim_prefix("minecraft:").copy() } else if not h.uuid.is_empty() { h.uuid.copy() } else { h.name.copy() }
+            if not who.is_empty() {
+                args.push(argument(who, false))
+            }
+            if not h.hat {
+                args.push("false")
+            }
+            return ("head", args)
+        },
+        Text(_) | Virtual(_) => return ("", args),
+    }
+}
+
+// An argument, in quotes if it has to be or `is_quoted` says so.
+fn argument(text: String, is_quoted: bool) -> String {
+    if text.contains("'") {
+        return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    }
+    if is_quoted or text.contains(">") or text.contains(":") or text.contains(" ") or text.contains("\"") {
+        return "'{text.replace("\\", "\\\\")}'"
+    }
+    return text.copy()
+}
+
+// The classes.
+
+// The places of a `MiniMessage`'s and its builder's references and numbers.
+const TAGS: usize = 0
+const BEFORE: usize = 1
+const AFTER: usize = 2
+const IS_STRICT: usize = 0
+const IS_FLAT: usize = 1
+
+fn mini_of(vm: Vm, this: Ref, extra: Ref) -> Mini ! Thrown {
+    var m = Mini { object: this, extra: extra }
+    let tags = try vm.get_r(this, TAGS)
+    if tags == NULL {
+        m.known.push(Known.Standard(ALL))
+    } else {
+        try read_known(vm, tags, mut m.known)
+    }
+    if extra != NULL {
+        try read_known(vm, extra, mut m.known)
+    }
+    m.before = vm.peek_r(this, BEFORE)
+    m.after = vm.peek_r(this, AFTER)
+    m.is_strict = vm.peek_i(this, IS_STRICT) != 0
+    m.is_flat = vm.peek_i(this, IS_FLAT) != 0
+    return m
+}
+
+// What a `TagResolver`, or an array of them, knows.
+fn read_known(vm: Vm, o: Ref, out: mut List<Known>) ! Thrown {
+    try vm.not_null(o)
+    if vm.is_a(o, SINGLE_RESOLVER) {
+        out.push(Known.One(try vm.text(vm.peek_r(o, 0)), try read_tag(vm, vm.peek_r(o, 1))))
+    } else if vm.is_a(o, STANDARD_TAG_RESOLVER) {
+        out.push(Known.Standard(vm.peek_i(o, 0)))
+    } else if vm.is_a(o, HANDLER_RESOLVER) {
+        var names: List<String> = []
+        for i in 0..try vm.array_length(vm.peek_r(o, 0)) {
+            names.push(try vm.text(try vm.load_r(vm.peek_r(o, 0), i)))
+        }
+        out.push(Known.Handler(names, vm.peek_r(o, 1)))
+    } else {
+        // Copied, since going over the payload in place would be the whole object's.
+        let inside = match vm.objects[usize(o.id)].data {
+            Items(xs) => xs.list.copy(),
+            Refs(xs) => xs.copy(),
+            _ => fail Thrown.BadCast(try vm.class_of(o), SEQUENTIAL_TAG_RESOLVER),
+        }
+        for r in inside {
+            try read_known(vm, r, mut out)
+        }
+    }
+}
+
+fn read_tag(vm: Vm, o: Ref) -> Tag ! Thrown {
+    try vm.not_null(o)
+    if vm.is_a(o, PRE_PROCESS_TAG_IMPL) {
+        return Tag.Raw(try vm.text(vm.peek_r(o, 0)))
+    }
+    if vm.is_a(o, INSERTING_IMPL) {
+        return Tag.Insert(try node_of(vm, vm.peek_r(o, 0)), vm.peek_i(o, 0) != 0)
+    }
+    if vm.is_a(o, STYLING_TAG_IMPL) {
+        return Tag.Insert(try node_of(vm, o), true)
+    }
+    if vm.is_a(o, PARSER_DIRECTIVE) {
+        return Tag.Reset
+    }
+    fail Thrown.BadCast(try vm.class_of(o), INSERTING_IMPL)
+}
+
+// A resolver only the plugin's own code can answer for. Nothing calls that yet.
+fn check_resolver(vm: mut Vm, o: Ref) ! Thrown {
+    try vm.not_null(o)
+    let class = try vm.class_of(o)
+    if [SINGLE_RESOLVER, STANDARD_TAG_RESOLVER, HANDLER_RESOLVER, SEQUENTIAL_TAG_RESOLVER].any(|c| c == class) {
+        return
+    }
+    try absent<()>(mut vm, "net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.resolve of a class of the plugin's")
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.miniMessage()Lnet/kyori/adventure/text/minimessage/MiniMessage;
+pub fn mini_message(vm: mut Vm) -> Ref {
+    return vm.single(MINI_MESSAGE_IMPL)
+}
+
+fn read_with(vm: mut Vm, this: Ref, input: Ref, extra: Ref) -> Ref ! Thrown {
+    let text = try vm.text(input)
+    let m = try mini_of(vm, this, extra)
+    let n = try m.read(mut vm, text)
+    return new_component(mut vm, n)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.deserialize(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/minimessage/MiniMessage.deserialize(Ljava/lang/String;)Lnet/kyori/adventure/text/Component;
+pub fn deserialize(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    return try read_with(mut vm, this, input, NULL)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.deserializeOrNull(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+pub fn deserialize_or_null(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    return if input == NULL { NULL } else { try read_with(mut vm, this, input, NULL) }
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.deserialize(Ljava/lang/String;Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Lnet/kyori/adventure/text/Component;
+pub fn deserialize_with(vm: mut Vm, this: Ref, input: Ref, resolver: Ref) -> Ref ! Thrown {
+    try check_resolver(mut vm, resolver)
+    return try read_with(mut vm, this, input, resolver)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.deserialize(Ljava/lang/String;[Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Lnet/kyori/adventure/text/Component;
+pub fn deserialize_with_all(vm: mut Vm, this: Ref, input: Ref, resolvers: Ref) -> Ref ! Thrown {
+    for r in try each(mut vm, resolvers) {
+        try check_resolver(mut vm, r)
+    }
+    return try read_with(mut vm, this, input, resolvers)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
+//@ net/kyori/adventure/text/minimessage/MiniMessage.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;
+pub fn serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, component)
+    let m = try mini_of(vm, this, NULL)
+    return vm.new_text(m.write(n))
+}
+
+fn escape_with(vm: mut Vm, this: Ref, input: Ref, extra: Ref) -> Ref ! Thrown {
+    let text = try vm.text(input)
+    let m = try mini_of(vm, this, extra)
+    return vm.new_text(m.escape(text))
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.escapeTags(Ljava/lang/String;)Ljava/lang/String;
+pub fn escape_tags(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    return try escape_with(mut vm, this, input, NULL)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.escapeTags(Ljava/lang/String;Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Ljava/lang/String;
+pub fn escape_tags_with(vm: mut Vm, this: Ref, input: Ref, resolver: Ref) -> Ref ! Thrown {
+    try check_resolver(mut vm, resolver)
+    return try escape_with(mut vm, this, input, resolver)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.escapeTags(Ljava/lang/String;[Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Ljava/lang/String;
+pub fn escape_tags_with_all(vm: mut Vm, this: Ref, input: Ref, resolvers: Ref) -> Ref ! Thrown {
+    for r in try each(mut vm, resolvers) {
+        try check_resolver(mut vm, r)
+    }
+    return try escape_with(mut vm, this, input, resolvers)
+}
+
+fn strip_with(vm: mut Vm, this: Ref, input: Ref, extra: Ref) -> Ref ! Thrown {
+    let text = try vm.text(input)
+    let m = try mini_of(vm, this, extra)
+    return vm.new_text(m.strip(text))
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.stripTags(Ljava/lang/String;)Ljava/lang/String;
+pub fn strip_tags(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    return try strip_with(mut vm, this, input, NULL)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.stripTags(Ljava/lang/String;Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Ljava/lang/String;
+pub fn strip_tags_with(vm: mut Vm, this: Ref, input: Ref, resolver: Ref) -> Ref ! Thrown {
+    try check_resolver(mut vm, resolver)
+    return try strip_with(mut vm, this, input, resolver)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.stripTags(Ljava/lang/String;[Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Ljava/lang/String;
+pub fn strip_tags_with_all(vm: mut Vm, this: Ref, input: Ref, resolvers: Ref) -> Ref ! Thrown {
+    for r in try each(mut vm, resolvers) {
+        try check_resolver(mut vm, r)
+    }
+    return try strip_with(mut vm, this, input, resolvers)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.strict()Z
+pub fn is_strict(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_STRICT)) != 0
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.tags()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn mini_tags(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let tags = try vm.get_r(this, TAGS)
+    return if tags == NULL { new_standard(mut vm, ALL) } else { tags }
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.builder()Lnet/kyori/adventure/text/minimessage/MiniMessage$Builder;
+pub fn mini_builder(vm: mut Vm) -> Ref {
+    return vm.new_object(MINI_MESSAGE_IMPL_BUILDER_IMPL)
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.tags(Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Lnet/kyori/adventure/text/minimessage/MiniMessage$Builder;
+pub fn builder_tags(vm: mut Vm, this: Ref, tags: Ref) -> Ref ! Thrown {
+    try check_resolver(mut vm, tags)
+    try vm.set_r(this, TAGS, tags)
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.editTags(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/minimessage/MiniMessage$Builder;
+pub fn builder_edit_tags(vm: mut Vm, this: Ref, consumer: Ref) -> Ref ! Thrown {
+    let had = try mini_tags(mut vm, this)
+    let builder = tag_resolver_builder(mut vm)
+    _ = try resolver_add(mut vm, builder, had)
+    try (vm.hooks.accept)(mut vm, consumer, builder)
+    let made = try resolver_build(mut vm, builder)
+    vm.put_r(this, TAGS, made)
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.strict(Z)Lnet/kyori/adventure/text/minimessage/MiniMessage$Builder;
+pub fn builder_strict(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.set_i(this, IS_STRICT, if on { 1 } else { 0 })
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.emitVirtuals(Z)Lnet/kyori/adventure/text/minimessage/MiniMessage$Builder;
+pub fn builder_emit_virtuals(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.set_i(this, IS_FLAT, if on { 0 } else { 1 })
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.preProcessor(Ljava/util/function/UnaryOperator;)Lnet/kyori/adventure/text/minimessage/MiniMessage$Builder;
+pub fn builder_before(vm: mut Vm, this: Ref, function: Ref) -> Ref ! Thrown {
+    try vm.not_null(function)
+    try vm.set_r(this, BEFORE, function)
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.postProcessor(Ljava/util/function/UnaryOperator;)Lnet/kyori/adventure/text/minimessage/MiniMessage$Builder;
+pub fn builder_after(vm: mut Vm, this: Ref, function: Ref) -> Ref ! Thrown {
+    try vm.not_null(function)
+    try vm.set_r(this, AFTER, function)
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.build()Lnet/kyori/adventure/text/minimessage/MiniMessage;
+//@ net/kyori/adventure/text/minimessage/MiniMessage$Builder.build()Ljava/lang/Object;
+pub fn builder_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(MINI_MESSAGE_IMPL)
+    for i in 0usize..3 {
+        let v = vm.peek_r(this, i)
+        vm.put_r(made, i, v)
+    }
+    for i in 0usize..2 {
+        let v = vm.peek_l(this, i)
+        vm.put_l(made, i, v)
+    }
+    return made
+}
+
+// Placeholders and other resolvers.
+
+// A tag's name, checked as Adventure checks one it's given.
+fn tag_name(vm: mut Vm, name: Ref) -> String ! Thrown {
+    let s = try vm.text(name)
+    if not is_tag_name(s) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Tag name must match pattern [!?#]?[a-z0-9_-]*, was {s}")
+    }
+    return s
+}
+
+fn new_single(vm: mut Vm, name: Ref, tag: Ref) -> Ref ! Thrown {
+    _ = try tag_name(mut vm, name)
+    let made = vm.new_object(SINGLE_RESOLVER)
+    vm.put_r(made, 0, name)
+    vm.put_r(made, 1, tag)
+    return made
+}
+
+fn new_inserting(vm: mut Vm, component: Ref, takes_children: bool) -> Ref ! Thrown {
+    // A builder can change afterwards, so what it has now is kept.
+    let n = try node_of(vm, component)
+    let kept = new_component(mut vm, n)
+    let made = vm.new_object(INSERTING_IMPL)
+    vm.put_r(made, 0, kept)
+    vm.put_i(made, 0, if takes_children { 1 } else { 0 })
+    return made
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/Placeholder.parsed(Ljava/lang/String;Ljava/lang/String;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Single;
+pub fn placeholder_parsed(vm: mut Vm, name: Ref, value: Ref) -> Ref ! Thrown {
+    let tag = try tag_raw(mut vm, value)
+    return try new_single(mut vm, name, tag)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/Placeholder.unparsed(Ljava/lang/String;Ljava/lang/String;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Single;
+pub fn placeholder_unparsed(vm: mut Vm, name: Ref, value: Ref) -> Ref ! Thrown {
+    let text = try vm.text(value)
+    let c = new_component(mut vm, Node.text(text))
+    return try placeholder_component(mut vm, name, c)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/Placeholder.component(Ljava/lang/String;Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Single;
+pub fn placeholder_component(vm: mut Vm, name: Ref, value: Ref) -> Ref ! Thrown {
+    let tag = try new_inserting(mut vm, value, false)
+    return try new_single(mut vm, name, tag)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/Placeholder.styling(Ljava/lang/String;[Lnet/kyori/adventure/text/format/StyleBuilderApplicable;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Single;
+pub fn placeholder_styling(vm: mut Vm, name: Ref, parts: Ref) -> Ref ! Thrown {
+    let tag = try tag_styling(mut vm, parts)
+    return try new_single(mut vm, name, tag)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag.preProcessParsed(Ljava/lang/String;)Lnet/kyori/adventure/text/minimessage/tag/PreProcess;
+pub fn tag_raw(vm: mut Vm, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(value)
+    let made = vm.new_object(PRE_PROCESS_TAG_IMPL)
+    vm.put_r(made, 0, value)
+    return made
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag.inserting(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/minimessage/tag/Tag;
+//@ net/kyori/adventure/text/minimessage/tag/Tag.inserting(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/minimessage/tag/Tag;
+pub fn tag_inserting(vm: mut Vm, component: Ref) -> Ref ! Thrown {
+    return try new_inserting(mut vm, component, true)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag.selfClosingInserting(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/minimessage/tag/Tag;
+//@ net/kyori/adventure/text/minimessage/tag/Tag.selfClosingInserting(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/minimessage/tag/Tag;
+pub fn tag_self_closing(vm: mut Vm, component: Ref) -> Ref ! Thrown {
+    return try new_inserting(mut vm, component, false)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag.styling([Lnet/kyori/adventure/text/format/StyleBuilderApplicable;)Lnet/kyori/adventure/text/minimessage/tag/Tag;
+pub fn tag_styling(vm: mut Vm, parts: Ref) -> Ref ! Thrown {
+    let style = try style_from_parts(mut vm, parts)
+    return vm.new_with(STYLING_TAG_IMPL, Data.Chat(Node.styled(style)))
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/ParserDirective.RESET:Lnet/kyori/adventure/text/minimessage/tag/Tag;
+pub fn reset_directive(vm: mut Vm) -> Ref {
+    return vm.single(PARSER_DIRECTIVE)
+}
+
+fn new_standard(vm: mut Vm, tags: i32) -> Ref {
+    let made = vm.new_object(STANDARD_TAG_RESOLVER)
+    vm.put_i(made, 0, tags)
+    return made
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.standard()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.defaults()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_tags(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, ALL)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.color()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_color(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, COLOR)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.decorations()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_decorations(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, DECORATIONS)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.decorations(Lnet/kyori/adventure/text/format/TextDecoration;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_decoration(vm: mut Vm, decoration: Ref) -> Ref ! Thrown {
+    let i = try vm.get_i(decoration, 0)
+    return new_standard(mut vm, DECORATION << i)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.hoverEvent()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_hover(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, HOVER)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.clickEvent()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_click(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, CLICK)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.keybind()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_keybind(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, KEY)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.translatable()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_translatable(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, LANG)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.translatableFallback()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_translatable_fallback(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, LANG_OR)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.insertion()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_insertion(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, INSERT)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.font()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_font(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, FONT)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.gradient()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_gradient(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, GRADIENT)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.rainbow()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_rainbow(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, RAINBOW)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.transition()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_transition(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, TRANSITION)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.reset()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_reset(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, RESET)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.newline()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_newline(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, NEWLINE)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.selector()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_selector(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, SELECTOR)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.score()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_score(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, SCORE)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.nbt()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_nbt(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, NBT)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.shadowColor()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_shadow(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, SHADOW)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.sprite()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_sprite(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, SPRITE)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/standard/StandardTags.sequentialHead()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn standard_head(vm: mut Vm) -> Ref {
+    return new_standard(mut vm, HEAD)
+}
+
+fn new_sequence(vm: mut Vm, class: i32, all: own List<Ref>) -> Ref {
+    return vm.new_with(class, Data.Items(Items { list: all }))
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.empty()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn empty_resolver(vm: mut Vm) -> Ref {
+    return new_sequence(mut vm, SEQUENTIAL_TAG_RESOLVER, [])
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.resolver(Ljava/lang/String;Lnet/kyori/adventure/text/minimessage/tag/Tag;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Single;
+pub fn resolver_of_tag(vm: mut Vm, name: Ref, tag: Ref) -> Ref ! Thrown {
+    _ = try read_tag(vm, tag)
+    return try new_single(mut vm, name, tag)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.resolver(Ljava/lang/String;Ljava/util/function/BiFunction;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn resolver_of_function(vm: mut Vm, name: Ref, function: Ref) -> Ref ! Thrown {
+    return try new_handler(mut vm, [name], function)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.resolver(Ljava/util/Set;Ljava/util/function/BiFunction;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn resolver_of_names(vm: mut Vm, names: Ref, function: Ref) -> Ref ! Thrown {
+    let all = try each(mut vm, names)
+    return try new_handler(mut vm, all, function)
+}
+
+fn new_handler(vm: mut Vm, names: own List<Ref>, function: Ref) -> Ref ! Thrown {
+    try vm.not_null(function)
+    for n in names {
+        _ = try tag_name(mut vm, n)
+    }
+    let list = vm.new_array_of(STRING_ARRAY, names)
+    let made = vm.new_object(HANDLER_RESOLVER)
+    vm.put_r(made, 0, list)
+    vm.put_r(made, 1, function)
+    return made
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.resolver([Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.resolver(Ljava/lang/Iterable;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn resolver_of_all(vm: mut Vm, resolvers: Ref) -> Ref ! Thrown {
+    let all = try each(mut vm, resolvers)
+    for r in all {
+        try check_resolver(mut vm, r)
+    }
+    return new_sequence(mut vm, SEQUENTIAL_TAG_RESOLVER, all)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.has(Ljava/lang/String;)Z
+pub fn resolver_has(vm: Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    var m = Mini()
+    try read_known(vm, this, mut m.known)
+    return m.has(try vm.text(name))
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver.builder()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder;
+pub fn tag_resolver_builder(vm: mut Vm) -> Ref {
+    return new_sequence(mut vm, TAG_RESOLVER_BUILDER_IMPL, [])
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder.resolver(Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder;
+pub fn resolver_add(vm: mut Vm, this: Ref, resolver: Ref) -> Ref ! Thrown {
+    try check_resolver(mut vm, resolver)
+    try vm.not_null(this)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.push(resolver)
+    }
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder.resolvers([Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder;
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder.resolvers(Ljava/lang/Iterable;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder;
+pub fn resolver_add_all(vm: mut Vm, this: Ref, resolvers: Ref) -> Ref ! Thrown {
+    for r in try each(mut vm, resolvers) {
+        _ = try resolver_add(mut vm, this, r)
+    }
+    return this
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder.tag(Ljava/lang/String;Lnet/kyori/adventure/text/minimessage/tag/Tag;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder;
+pub fn resolver_add_tag(vm: mut Vm, this: Ref, name: Ref, tag: Ref) -> Ref ! Thrown {
+    let made = try resolver_of_tag(mut vm, name, tag)
+    return try resolver_add(mut vm, this, made)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder.tag(Ljava/lang/String;Ljava/util/function/BiFunction;)Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder;
+pub fn resolver_add_function(vm: mut Vm, this: Ref, name: Ref, function: Ref) -> Ref ! Thrown {
+    let made = try resolver_of_function(mut vm, name, function)
+    return try resolver_add(mut vm, this, made)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/TagResolver$Builder.build()Lnet/kyori/adventure/text/minimessage/tag/resolver/TagResolver;
+pub fn resolver_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try vm.items(this)
+    return new_sequence(mut vm, SEQUENTIAL_TAG_RESOLVER, all)
+}
+
+// What a tag's own code is given.
+
+fn new_arguments(vm: mut Vm, args: List<String>) -> Ref {
+    var all: List<Ref> = []
+    for a in args {
+        let text = vm.new_text(a.copy())
+        let part = vm.new_object(TAG_PART)
+        vm.put_r(part, 0, text)
+        all.push(part)
+    }
+    let list = vm.new_array_of(OBJECT_ARRAY, all)
+    let made = vm.new_object(ARGUMENT_QUEUE_IMPL)
+    vm.put_r(made, 0, list)
+    return made
+}
+
+fn queued(vm: mut Vm, this: Ref, takes: bool, message: String) -> Ref ! Thrown {
+    let list = try vm.get_r(this, 0)
+    let at = vm.peek_i(this, 0)
+    if at >= (try vm.array_length(list)) {
+        return try refuse(mut vm, message)
+    }
+    if takes {
+        vm.put_i(this, 0, at + 1)
+    }
+    return try vm.load_r(list, at)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/ArgumentQueue.pop()Lnet/kyori/adventure/text/minimessage/tag/Tag$Argument;
+pub fn queue_pop(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try queued(mut vm, this, true, "Missing argument for this tag!")
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/ArgumentQueue.popOr(Ljava/lang/String;)Lnet/kyori/adventure/text/minimessage/tag/Tag$Argument;
+pub fn queue_pop_or(vm: mut Vm, this: Ref, message: Ref) -> Ref ! Thrown {
+    let text = try vm.text(message)
+    return try queued(mut vm, this, true, text)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/ArgumentQueue.popOr(Ljava/util/function/Supplier;)Lnet/kyori/adventure/text/minimessage/tag/Tag$Argument;
+pub fn queue_pop_or_get(vm: mut Vm, this: Ref, message: Ref) -> Ref ! Thrown {
+    if try queue_has_next(vm, this) {
+        return try queue_pop(mut vm, this)
+    }
+    let given = try (vm.hooks.supply)(mut vm, message)
+    return try queue_pop_or(mut vm, this, given)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/ArgumentQueue.peek()Lnet/kyori/adventure/text/minimessage/tag/Tag$Argument;
+pub fn queue_peek(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return if try queue_has_next(vm, this) { try queued(mut vm, this, false, "") } else { NULL }
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/ArgumentQueue.hasNext()Z
+pub fn queue_has_next(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) < (try vm.array_length(try vm.get_r(this, 0)))
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/resolver/ArgumentQueue.reset()V
+pub fn queue_reset(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, 0, 0)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag$Argument.value()Ljava/lang/String;
+pub fn argument_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag$Argument.lowerValue()Ljava/lang/String;
+pub fn argument_lower_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try vm.text(try vm.get_r(this, 0))
+    return vm.new_text(s.to_lower_root())
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag$Argument.isTrue()Z
+pub fn argument_is_true(vm: Vm, this: Ref) -> bool ! Thrown {
+    let s = try vm.text(try vm.get_r(this, 0))
+    return s == "true" or s == "on"
+}
+
+//@ net/kyori/adventure/text/minimessage/tag/Tag$Argument.isFalse()Z
+pub fn argument_is_false(vm: Vm, this: Ref) -> bool ! Thrown {
+    return is_no(try vm.text(try vm.get_r(this, 0)))
+}
+
+//@ net/kyori/adventure/text/minimessage/Context.deserialize(Ljava/lang/String;)Lnet/kyori/adventure/text/Component;
+pub fn context_deserialize(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    let mini = try vm.get_r(this, 0)
+    let extra = vm.peek_r(this, 1)
+    return try read_with(mut vm, mini, input, extra)
+}
+
+//@ net/kyori/adventure/text/minimessage/Context.newException(Ljava/lang/String;)Lnet/kyori/adventure/text/minimessage/ParsingException;
+pub fn context_exception(vm: mut Vm, _this: Ref, message: Ref) -> Ref ! Thrown {
+    let e = vm.new_object(PARSING_EXCEPTION)
+    vm.put_r(e, MESSAGE, message)
+    return e
+}
+
+//@ net/kyori/adventure/text/minimessage/Context.newException(Ljava/lang/String;Lnet/kyori/adventure/text/minimessage/tag/resolver/ArgumentQueue;)Lnet/kyori/adventure/text/minimessage/ParsingException;
+pub fn context_exception_at(vm: mut Vm, this: Ref, message: Ref, _args: Ref) -> Ref ! Thrown {
+    return try context_exception(mut vm, this, message)
+}

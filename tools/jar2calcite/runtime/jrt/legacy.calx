@@ -1,0 +1,858 @@
+module jrt.legacy
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chat.{BOLD, COLOR_NAMES, COLOR_VALUES, Click, ITALIC, Node, OBFUSCATED, STRIKETHROUGH, Style, UNDERLINED, color_name, hex_color}
+import jrt.chat.{from_json as node_from_json}
+import jrt.classes.{BUNGEE_CHAT_COLOR, CHAT_COLOR, GSON_COMPONENT_SERIALIZER_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, LEGACY_COMPONENT_SERIALIZER_IMPL, LEGACY_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL, NO_SUCH_ELEMENT_EXCEPTION, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL}
+import jrt.component.{BUNGEE_COLORS, CHAT_COLORS, constant, enum_value_of, enum_values, is_link, nearest_color, new_component, node_of}
+import jrt.vm.{Vm, char_text}
+import std.json.{parse}
+
+// Text with `§` codes: what a plugin sends as a String, Adventure's serializers for it, and the two
+// `ChatColor`s.
+
+const CODES: str = "0123456789abcdefklmnor"
+
+// The place in `CODES` of a code's letter, in either case.
+fn code_at(r: rune) -> usize? {
+    let small = if r >= 'A' and r <= 'Z' { rune.try_from(u32(r) + 32) ?? r } else { r }
+    return CODES.find("{small}")
+}
+
+// The decoration a code from `k` to `o` stands for.
+fn mark_for(at: usize) -> usize {
+    return match at {
+        16 => OBFUSCATED,
+        17 => BOLD,
+        18 => STRIKETHROUGH,
+        19 => UNDERLINED,
+        _ => ITALIC,
+    }
+}
+
+// What a plugin sends as a String, as CraftBukkit makes components of it. Each message is an empty
+// component with a piece for each run of text in one style.
+
+/// The messages a String sent to a player becomes, as JSON: one for each line. The Bukkit part sends
+/// each on its own.
+pub fn message_json(vm: mut Vm, text: String) -> List<String> ! Thrown {
+    return (try pieces(mut vm, text, false)).map(|n| n.json())
+}
+
+/// The one component a String becomes where it keeps its line breaks, such as a title or an item's name.
+pub fn text_json(vm: mut Vm, text: String) -> String ! Thrown {
+    return (try pieces(mut vm, text, true))[0].json()
+}
+
+fn pieces(vm: mut Vm, text: String, keeps_lines: bool) -> List<Node> ! Thrown {
+    let all = messages(text, keeps_lines) else fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No value present")
+    return all
+}
+
+/// The messages in `text`, or `none` if it has a hex color with a code in it that isn't a digit.
+pub fn messages(text: String, keeps_lines: bool) -> List<Node>? {
+    let b = text.to_bytes()
+    var m = Messages { out: [Node.text("")] }
+    var hex: String? = none
+    // Whether a color or `§r` has turned the decorations off. The first writes all five as false, and
+    // those after it only the ones that were on, and italic, which is on by itself in an item's lore.
+    var has_reset = false
+    var at: usize = 0
+    while at < b.len() {
+        if b[at] == 0xC2 and at + 2 < b.len() and b[at + 1] == 0xA7 and b[at + 2] < 128 {
+            let letter = rune(b[at + 2])
+            let is_x = letter == 'x' or letter == 'X'
+            let code = code_at(letter)
+            if is_x or code != none {
+                m.end_text(text, at)
+                if is_x {
+                    hex = some("#")
+                } else if let digits = hex.take() {
+                    let more = "{digits}{letter}"
+                    if more.len() < 7 {
+                        hex = some(more)
+                    } else {
+                        let color = hex_color(more) else return none
+                        m.style = plain_style()
+                        m.style.color = some(color)
+                    }
+                } else if let c = code {
+                    if c >= 16 and c < 21 {
+                        m.style.marks[mark_for(c)] = some(true)
+                    } else {
+                        let before = m.style.marks
+                        m.style = if has_reset { Style() } else { plain_style() }
+                        m.style.marks[ITALIC] = some(false)
+                        has_reset = true
+                        if c < 16 {
+                            m.style.color = some(COLOR_VALUES[c])
+                        }
+                        for i in 0usize..5 {
+                            if before[i] ?? false {
+                                m.style.marks[i] = some(false)
+                            }
+                        }
+                    }
+                }
+                m.needs_piece = true
+                at += 3
+                m.done = at
+                continue
+            }
+        }
+        if let end = link_end(b, at, keeps_lines) {
+            m.end_text(text, at)
+            let shown = text[at..end].copy()
+            let url = if shown.starts_with("http://") or shown.starts_with("https://") { shown } else { "http://{shown}" }
+            if is_link(url) {
+                m.style.click = some(Click { action: "open_url", value: url })
+            }
+            m.add(text[at..end].copy())
+            m.style.click = none
+            at = end
+            m.done = at
+            continue
+        }
+        if b[at] == b'\n' and not keeps_lines {
+            m.end_text(text, at)
+            if m.needs_piece {
+                m.add("")
+            }
+            m.is_ended = true
+            at += 1
+            m.done = at
+            continue
+        }
+        at += 1
+    }
+    if m.done < b.len() or m.needs_piece {
+        let rest = text[m.done..].copy()
+        m.add(rest)
+    }
+    return some(m.out)
+}
+
+struct Messages {
+    /// It starts with an empty one, which is what an empty String sends.
+    out: List<Node>
+    style: Style = Style()
+    /// How much of the text is in a piece.
+    done: usize = 0
+    /// Whether a code came after the last text, which gives an empty piece if no more text comes.
+    needs_piece: bool = false
+    /// Whether the next piece starts another message.
+    is_ended: bool = false
+}
+
+impl Messages {
+    fn add(mut self, text: String) {
+        if self.is_ended {
+            self.out.push(Node.text(""))
+            self.is_ended = false
+        }
+        let last = self.out.len() - 1
+        var piece = Node.text(text)
+        piece.style = self.style.copy()
+        self.out[last].extra.push(piece)
+    }
+
+    // The text up to `at`, if there's any that isn't in a piece.
+    fn end_text(mut self, text: String, at: usize) {
+        if at > self.done {
+            let piece = text[self.done..at].copy()
+            self.needs_piece = false
+            self.add(piece)
+            self.done = at
+        }
+    }
+}
+
+fn plain_style() -> Style {
+    return Style { marks: [some(false); 5] }
+}
+
+// Where the link that starts at `at` ends, or `none` if there's none: maybe `http://` or `https://`,
+// two or more letters, digits and `-_.`, a dot, two letters or more, and then all up to a space, a
+// `§` or the line's end, but for one mark right before that.
+fn link_end(b: List<u8>, at: usize, keeps_lines: bool) -> usize? {
+    if not in_host(b[at]) {
+        return none
+    }
+    for scheme in ["https://", "http://", ""] {
+        let from = at + scheme.len()
+        if from > b.len() or (String.from_utf8(b[at..from]) ?? "").to_lower_root() != scheme {
+            continue
+        }
+        var stop = from
+        while stop < b.len() and in_host(b[stop]) {
+            stop += 1
+        }
+        var dot = stop
+        while dot > from + 2 {
+            dot -= 1
+            if b[dot] != b'.' {
+                continue
+            }
+            var ending: usize = 0
+            while ending < 4 and dot + 1 + ending < b.len() and is_letter(b[dot + 1 + ending]) {
+                ending += 1
+            }
+            if ending >= 2 {
+                if let end = address_end(b, dot + 1 + ending, keeps_lines) {
+                    return some(end)
+                }
+            }
+        }
+    }
+    return none
+}
+
+fn address_end(b: List<u8>, from: usize, keeps_lines: bool) -> usize? {
+    var at = from
+    loop {
+        let is_marked = at < b.len() and ".?!,;:".contains("{rune(b[at] & 127)}") and b[at] < 128
+        if (is_marked and ends_address(b, at + 1, keeps_lines)) or ends_address(b, at, keeps_lines) {
+            return some(at)
+        }
+        if at >= b.len() or b[at] == b'\n' or b[at] == b'\r' {
+            return none
+        }
+        at += 1
+    }
+}
+
+fn ends_address(b: List<u8>, at: usize, keeps_lines: bool) -> bool {
+    if at >= b.len() or b[at] == b' ' {
+        return true
+    }
+    if b[at] == b'\n' {
+        return not keeps_lines or at + 1 == b.len()
+    }
+    return b[at] == 0xC2 and at + 1 < b.len() and b[at + 1] == 0xA7
+}
+
+fn is_letter(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z')
+}
+
+fn in_host(b: u8) -> bool {
+    return is_letter(b) or (b >= b'0' and b <= b'9') or b == b'-' or b == b'_' or b == b'.'
+}
+
+// Adventure's `LegacyComponentSerializer`.
+
+/// How one reads and writes: its character, the one before a hex color, whether it writes those
+/// colors, and whether as `x` and a code for each digit.
+pub struct Legacy {
+    pub character: rune = '§'
+    pub hex_character: rune = '#'
+    pub writes_hex: bool = false
+    pub writes_x: bool = false
+}
+
+enum Code {
+    Color(i32)
+    Mark(usize)
+    Reset
+}
+
+impl Legacy {
+    /// The component in a text with codes.
+    pub fn read(self, text: String) -> Node {
+        var runes: List<rune> = []
+        for r in text.runes() {
+            runes.push(r)
+        }
+        // From the end back, so that a color covers only what no other color comes before.
+        var parts: List<Node> = []
+        var current: Node? = none
+        var is_done = false
+        var end = runes.len()
+        var at = runes.len()
+        while at > 0 {
+            at -= 1
+            if runes[at] != self.character or at + 1 >= runes.len() {
+                continue
+            }
+            let (code, before, after) = self.code_in(runes, at) else continue
+            var piece = current.take()
+            if at + after != end {
+                if let had = piece {
+                    if is_done {
+                        parts.push(had)
+                        is_done = false
+                        piece = some(Node.text(""))
+                    } else {
+                        piece = some(Node { contents: Node.text("").contents, extra: [had] })
+                    }
+                }
+                var next = piece ?? Node.text("")
+                next.contents = Node.text(text_of_runes(runes, at + after, end)).contents
+                piece = some(next)
+            }
+            var made = piece ?? Node.text("")
+            if not is_done {
+                match code {
+                    Color(c) => {
+                        made.style.color = made.style.color ?? some(c)
+                        is_done = true
+                    },
+                    Mark(i) => made.style.marks[i] = some(true),
+                    Reset => is_done = true,
+                }
+            }
+            current = some(made)
+            at -= before
+            end = at
+        }
+        if let last = current {
+            parts.push(last)
+        }
+        if parts.len() == 1 and end == 0 {
+            return parts[0].copy()
+        }
+        parts.reverse()
+        var out = Node.text(text_of_runes(runes, 0, end))
+        for p in parts {
+            out.add(p.copy())
+        }
+        return out
+    }
+
+    // The code at `at`, how much before `at` belongs to it, and how much from `at` on.
+    fn code_in(self, runes: List<rune>, at: usize) -> (Code, usize, usize)? {
+        let letter = runes[at + 1]
+        // The last of `§x§R§R§G§G§B§B`, whose digits are codes too.
+        if at >= 12 and runes[at - 12] == self.character and runes[at - 11] == 'x' {
+            var digits = String("#")
+            for i in 0usize..6 {
+                digits.push(runes[at - 9 + i * 2])
+            }
+            if let c = six_digits(digits) {
+                return some((Code.Color(c), 12, 2))
+            }
+        }
+        if letter == self.hex_character and at + 8 <= runes.len() {
+            if let c = six_digits("#{text_of_runes(runes, at + 2, at + 8)}") {
+                return some((Code.Color(c), 0, 8))
+            }
+        }
+        let i = code_at(letter) else return none
+        let code = if i < 16 { Code.Color(COLOR_VALUES[i]) } else if i < 21 { Code.Mark(mark_for(i)) } else { Code.Reset }
+        return some((code, 0, 2))
+    }
+
+    /// A component as text with codes. Only what a code can say is left.
+    pub fn write(self, n: Node) -> String {
+        var runs: List<(String, Style)> = []
+        n.runs(Style(), mut runs)
+        var out = String()
+        var color: i32? = none
+        var marks: [bool; 5] = [false; 5]
+        for (text, style) in runs {
+            let wanted: i32? = if let c = style.color { some(if self.writes_hex { c } else { nearest_color(c) }) } else { none }
+            var loses = false
+            for i in 0usize..5 {
+                loses = loses or (marks[i] and not (style.marks[i] ?? false))
+            }
+            // Nothing turns a decoration off but a color or a reset, which turn them all off.
+            if wanted != color or loses {
+                out.push_str(self.color_code(wanted))
+                marks = [false; 5]
+                color = wanted
+            }
+            for code in 16usize..21 {
+                let i = mark_for(code)
+                if (style.marks[i] ?? false) and not marks[i] {
+                    out.push_str("{self.character}{CODES[code..code + 1]}")
+                    marks[i] = true
+                }
+            }
+            out.push_str(text)
+        }
+        return out
+    }
+
+    fn color_code(self, color: i32?) -> String {
+        let c = color else return "{self.character}r"
+        if let name = color_name(c) {
+            let i = COLOR_NAMES.position(|n| n == name) ?? 0
+            return "{self.character}{CODES[i..i + 1]}"
+        }
+        let digits = "{c:06x}"
+        if not self.writes_x {
+            return "{self.character}{self.hex_character}{digits}"
+        }
+        var out = "{self.character}x"
+        for r in digits.runes() {
+            out.push(self.character)
+            out.push(r)
+        }
+        return out
+    }
+}
+
+// `#` and six digits as a color. `hex_color` would take a sign too.
+fn six_digits(text: String) -> i32? {
+    if text.len() != 7 or text.contains("+") or text.contains("-") {
+        return none
+    }
+    return hex_color(text)
+}
+
+fn text_of_runes(runes: List<rune>, from: usize, to: usize) -> String {
+    var out = String()
+    for i in from..to {
+        out.push(runes[i])
+    }
+    return out
+}
+
+// The places of a serializer's and its builder's numbers.
+const CHARACTER: usize = 0
+const HEX_CHARACTER: usize = 1
+const WRITES_HEX: usize = 2
+const WRITES_X: usize = 3
+
+fn legacy_of(vm: Vm, this: Ref) -> Legacy ! Thrown {
+    let character = try vm.get_i(this, CHARACTER)
+    return Legacy {
+        character: rune.try_from(character) ?? '§',
+        hex_character: rune.try_from(vm.peek_i(this, HEX_CHARACTER)) ?? '#',
+        writes_hex: vm.peek_i(this, WRITES_HEX) != 0,
+        writes_x: vm.peek_i(this, WRITES_X) != 0,
+    }
+}
+
+fn new_legacy(vm: mut Vm, class: i32, character: i32, writes_hex: bool) -> Ref {
+    let made = vm.new_object(class)
+    vm.put_i(made, CHARACTER, character)
+    vm.put_i(made, HEX_CHARACTER, 35)
+    vm.put_i(made, WRITES_HEX, if writes_hex { 1 } else { 0 })
+    vm.put_i(made, WRITES_X, if writes_hex { 1 } else { 0 })
+    return made
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.legacySection()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer;
+pub fn legacy_section(vm: mut Vm) -> Ref {
+    // Paper has its own of these two, which write hex colors as Bungee does.
+    return new_legacy(mut vm, LEGACY_COMPONENT_SERIALIZER_IMPL, 167, true)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.legacyAmpersand()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer;
+pub fn legacy_ampersand(vm: mut Vm) -> Ref {
+    return new_legacy(mut vm, LEGACY_COMPONENT_SERIALIZER_IMPL, 38, true)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.legacy(C)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer;
+pub fn legacy_with(vm: mut Vm, character: u16) -> Ref {
+    return new_legacy(mut vm, LEGACY_COMPONENT_SERIALIZER_IMPL, i32(character), character == 167 or character == 38)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.builder()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn legacy_builder(vm: mut Vm) -> Ref {
+    return new_legacy(mut vm, LEGACY_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL, 167, false)
+}
+
+fn legacy_copy(vm: mut Vm, this: Ref, class: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(class)
+    for i in 0usize..4 {
+        let v = vm.peek_l(this, i)
+        vm.put_l(made, i, v)
+    }
+    return made
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.toBuilder()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn legacy_to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try legacy_copy(mut vm, this, LEGACY_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.build()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer;
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.build()Ljava/lang/Object;
+pub fn legacy_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try legacy_copy(mut vm, this, LEGACY_COMPONENT_SERIALIZER_IMPL)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.character(C)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn legacy_set_character(vm: mut Vm, this: Ref, character: u16) -> Ref ! Thrown {
+    try vm.set_i(this, CHARACTER, i32(character))
+    return this
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.hexCharacter(C)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn legacy_set_hex_character(vm: mut Vm, this: Ref, character: u16) -> Ref ! Thrown {
+    try vm.set_i(this, HEX_CHARACTER, i32(character))
+    return this
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.hexColors()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn legacy_hex_colors(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, WRITES_HEX, 1)
+    return this
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.useUnusualXRepeatedCharacterHexFormat()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn legacy_x_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, WRITES_X, 1)
+    return this
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.deserialize(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.deserialize(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+pub fn legacy_deserialize(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let n = (try legacy_of(vm, this)).read(try vm.text(text))
+    return new_component(mut vm, n)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
+pub fn legacy_serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
+    let s = (try legacy_of(vm, this)).write(try node_of(vm, component))
+    return vm.new_text(s)
+}
+
+// `PlainTextComponentSerializer`.
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.plainText()Lnet/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer;
+pub fn plain_text(vm: mut Vm) -> Ref {
+    return vm.single(PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL)
+}
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
+pub fn plain_serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let n = try node_of(vm, component)
+    return vm.new_text(n.plain())
+}
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.deserialize(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.deserialize(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+pub fn plain_deserialize(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let s = try vm.text(text)
+    return new_component(mut vm, Node.text(s))
+}
+
+// `GsonComponentSerializer`.
+
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.gson()Lnet/kyori/adventure/text/serializer/gson/GsonComponentSerializer;
+pub fn gson(vm: mut Vm) -> Ref {
+    return vm.single(GSON_COMPONENT_SERIALIZER_IMPL)
+}
+
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.colorDownsamplingGson()Lnet/kyori/adventure/text/serializer/gson/GsonComponentSerializer;
+pub fn gson_named_colors(vm: mut Vm) -> Ref {
+    let made = vm.new_object(GSON_COMPONENT_SERIALIZER_IMPL)
+    vm.put_i(made, 0, 1)
+    return made
+}
+
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;
+pub fn gson_serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
+    var n = try node_of(vm, component)
+    if (try vm.get_i(this, 0)) != 0 {
+        name_colors(mut n)
+    }
+    return vm.new_text(n.json())
+}
+
+fn name_colors(n: mut Node) {
+    if let c = n.style.color {
+        n.style.color = some(nearest_color(c))
+    }
+    for i in 0..n.extra.len() {
+        name_colors(mut n.extra[i])
+    }
+}
+
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.deserialize(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.deserialize(Ljava/lang/String;)Lnet/kyori/adventure/text/Component;
+pub fn gson_deserialize(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let s = try vm.text(text)
+    // Gson's classes are another part's, so its exception is only there with that part.
+    let gson_exception = vm.classes.position(|c| c.name == "com/google/gson/JsonParseException")
+    let class = if let i = gson_exception { i32.wrap(i) } else { ILLEGAL_ARGUMENT_EXCEPTION }
+    let v = match parse(s) {
+        ok(tree) => tree,
+        err(e) => fail vm.raise(class, "{e}"),
+    }
+    let n = match node_from_json(v) {
+        ok(node) => node,
+        err(e) => fail vm.raise(class, e),
+    }
+    return new_component(mut vm, n)
+}
+
+// `org.bukkit.ChatColor` and Bungee's, whose constants are in the order of `CODES`.
+
+fn chat_color_names() -> List<String> {
+    var out: List<String> = []
+    for n in COLOR_NAMES {
+        out.push(n.to_upper_root())
+    }
+    out.extend(["MAGIC", "BOLD", "STRIKETHROUGH", "UNDERLINE", "ITALIC", "RESET"])
+    return out
+}
+
+fn chat_color(vm: mut Vm, at: usize) -> Ref {
+    return constant(mut vm, CHAT_COLOR, CHAT_COLORS + at, chat_color_names()[at], i32.wrap(at))
+}
+
+//@ org/bukkit/ChatColor.*:Lorg/bukkit/ChatColor;
+pub fn chat_color_named(vm: mut Vm, name: String) -> Ref {
+    let at = chat_color_names().position(|n| n == name) else return NULL
+    return chat_color(mut vm, at)
+}
+
+//@ org/bukkit/ChatColor.COLOR_CHAR:C
+//@ net/md_5/bungee/api/ChatColor.COLOR_CHAR:C
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.SECTION_CHAR:C
+pub fn color_char() -> u16 {
+    return 167
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.AMPERSAND_CHAR:C
+pub fn ampersand_char() -> u16 {
+    return 38
+}
+
+//@ org/bukkit/ChatColor.values()[Lorg/bukkit/ChatColor;
+pub fn chat_color_values(vm: mut Vm) -> Ref {
+    return enum_values(mut vm, CHAT_COLOR, CHAT_COLORS, chat_color_names(), "[Lorg/bukkit/ChatColor;")
+}
+
+//@ org/bukkit/ChatColor.valueOf(Ljava/lang/String;)Lorg/bukkit/ChatColor;
+pub fn chat_color_value_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try enum_value_of(mut vm, CHAT_COLOR, CHAT_COLORS, chat_color_names(), name)
+}
+
+fn letter_of(vm: Vm, this: Ref) -> rune ! Thrown {
+    return rune(CODES.byte_at(usize.wrap(try vm.get_i(this, 0))))
+}
+
+//@ org/bukkit/ChatColor.getChar()C
+pub fn chat_color_char(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return u16.wrap(u32(try letter_of(vm, this)))
+}
+
+//@ org/bukkit/ChatColor.toString()Ljava/lang/String;
+pub fn chat_color_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let letter = try letter_of(vm, this)
+    return vm.new_text("§{letter}")
+}
+
+//@ org/bukkit/ChatColor.name()Ljava/lang/String;
+pub fn chat_color_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/ChatColor.ordinal()I
+pub fn chat_color_ordinal(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ org/bukkit/ChatColor.isFormat()Z
+pub fn chat_color_is_format(vm: Vm, this: Ref) -> bool ! Thrown {
+    let i = try vm.get_i(this, 0)
+    return i >= 16 and i < 21
+}
+
+//@ org/bukkit/ChatColor.isColor()Z
+pub fn chat_color_is_color(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) < 16
+}
+
+//@ org/bukkit/ChatColor.asBungee()Lnet/md_5/bungee/api/ChatColor;
+pub fn chat_color_as_bungee(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = usize.wrap(try vm.get_i(this, 0))
+    return bungee_color(mut vm, at)
+}
+
+// The place of the code `text` is, which Java compares as it's written.
+fn exact_code(text: String) -> usize? {
+    return if text.len() == 1 { CODES.find(text) } else { none }
+}
+
+//@ org/bukkit/ChatColor.getByChar(C)Lorg/bukkit/ChatColor;
+pub fn chat_color_by_char(vm: mut Vm, letter: u16) -> Ref {
+    let at = exact_code(char_text(i32(letter))) else return NULL
+    return chat_color(mut vm, at)
+}
+
+//@ org/bukkit/ChatColor.getByChar(Ljava/lang/String;)Lorg/bukkit/ChatColor;
+pub fn chat_color_by_text(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let s = try vm.text(text)
+    if s.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Code must have at least one char")
+    }
+    // Only the first character counts, and every code is ASCII.
+    let at = exact_code("{rune(s.byte_at(0) & 127)}") else return NULL
+    return if s.byte_at(0) < 128 { chat_color(mut vm, at) } else { NULL }
+}
+
+//@ org/bukkit/ChatColor.translateAlternateColorCodes(CLjava/lang/String;)Ljava/lang/String;
+//@ net/md_5/bungee/api/ChatColor.translateAlternateColorCodes(CLjava/lang/String;)Ljava/lang/String;
+pub fn translate_codes(vm: mut Vm, character: u16, text: Ref) -> Ref ! Thrown {
+    let s = try vm.text(text)
+    return vm.new_text(translated(s, rune.try_from(character) ?? '&'))
+}
+
+/// `text` with `§` for each `character` before a code, and the code in lower case.
+pub fn translated(text: String, character: rune) -> String {
+    var out = String()
+    var is_after = false
+    for r in text.runes() {
+        if is_after {
+            let small = "{r}".to_lower_root()
+            if code_at(r) != none or small == "x" {
+                out.push_str("§{small}")
+                is_after = false
+                continue
+            }
+            out.push(character)
+            is_after = false
+        }
+        if r == character {
+            is_after = true
+        } else {
+            out.push(r)
+        }
+    }
+    if is_after {
+        out.push(character)
+    }
+    return out
+}
+
+//@ org/bukkit/ChatColor.stripColor(Ljava/lang/String;)Ljava/lang/String;
+//@ net/md_5/bungee/api/ChatColor.stripColor(Ljava/lang/String;)Ljava/lang/String;
+pub fn strip_color(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        return NULL
+    }
+    let s = try vm.text(text)
+    return vm.new_text(stripped(s))
+}
+
+/// `text` without its `§` codes.
+pub fn stripped(text: String) -> String {
+    var out = String()
+    var is_after = false
+    for r in text.runes() {
+        if is_after {
+            is_after = false
+            if code_at(r) != none or r == 'x' or r == 'X' {
+                continue
+            }
+            out.push('§')
+        }
+        if r == '§' {
+            is_after = true
+        } else {
+            out.push(r)
+        }
+    }
+    if is_after {
+        out.push('§')
+    }
+    return out
+}
+
+//@ org/bukkit/ChatColor.getLastColors(Ljava/lang/String;)Ljava/lang/String;
+pub fn last_colors(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let s = try vm.text(text)
+    var runes: List<rune> = []
+    for r in s.runes() {
+        runes.push(r)
+    }
+    var out = String()
+    var at = runes.len()
+    while at > 0 {
+        at -= 1
+        if runes[at] == '§' and at + 1 < runes.len() {
+            if let i = exact_code("{runes[at + 1]}") {
+                out = "§{runes[at + 1]}{out}"
+                if i < 16 or i == 21 {
+                    break
+                }
+            }
+        }
+    }
+    return vm.new_text(out)
+}
+
+// Bungee's, which has hex colors too. The first reference is the name, and the second the text it is.
+
+const BUNGEE_NAMES: [str; 6] = ["obfuscated", "bold", "strikethrough", "underline", "italic", "reset"]
+
+fn bungee_color(vm: mut Vm, at: usize) -> Ref {
+    let name = if at < 16 { COLOR_NAMES[at] } else { BUNGEE_NAMES[at - 16] }
+    let made = constant(mut vm, BUNGEE_CHAT_COLOR, BUNGEE_COLORS + at, name, i32.wrap(at))
+    if vm.peek_r(made, 1) == NULL {
+        let text = vm.new_text("§{CODES[at..at + 1]}")
+        vm.put_r(made, 1, text)
+    }
+    return made
+}
+
+//@ net/md_5/bungee/api/ChatColor.*:Lnet/md_5/bungee/api/ChatColor;
+pub fn bungee_color_named(vm: mut Vm, name: String) -> Ref {
+    let at = chat_color_names().position(|n| n == name) else return NULL
+    return bungee_color(mut vm, at)
+}
+
+//@ net/md_5/bungee/api/ChatColor.of(Ljava/lang/String;)Lnet/md_5/bungee/api/ChatColor;
+pub fn bungee_color_of(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let s = try vm.text(text)
+    if s.starts_with("#") and s.utf16_len() == 7 {
+        let rgb = hex_color(s) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal hex string {s}")
+        var codes = String("§x")
+        for r in s[1..].runes() {
+            codes.push_str("§{r}")
+        }
+        let made = vm.new_object(BUNGEE_CHAT_COLOR)
+        let shown = vm.new_text(codes)
+        vm.put_r(made, 0, text)
+        vm.put_r(made, 1, shown)
+        vm.put_i(made, 0, -1)
+        vm.put_i(made, 1, rgb)
+        return made
+    }
+    let found = bungee_color_named(mut vm, s.to_upper_root())
+    if found == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Could not parse ChatColor {s}")
+    }
+    return found
+}
+
+//@ net/md_5/bungee/api/ChatColor.getByChar(C)Lnet/md_5/bungee/api/ChatColor;
+pub fn bungee_color_by_char(vm: mut Vm, letter: u16) -> Ref {
+    let at = exact_code(char_text(i32(letter))) else return NULL
+    return bungee_color(mut vm, at)
+}
+
+//@ net/md_5/bungee/api/ChatColor.toString()Ljava/lang/String;
+pub fn bungee_color_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ net/md_5/bungee/api/ChatColor.getName()Ljava/lang/String;
+pub fn bungee_color_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/md_5/bungee/api/ChatColor.equals(Ljava/lang/Object;)Z
+pub fn bungee_color_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, BUNGEE_CHAT_COLOR) and (try vm.text(try vm.get_r(this, 1))) == (try vm.text(vm.peek_r(other, 1)))
+}
+
+//@ net/md_5/bungee/api/ChatColor.hashCode()I
+pub fn bungee_color_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    // Java's is `53 * 7 + Objects.hashCode(toString)`.
+    return 371 + (try vm.text(try vm.get_r(this, 1))).java_hash()
+}
