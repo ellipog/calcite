@@ -31,7 +31,7 @@ module server.proxy
 import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ClientInformation, ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
-import protocol.frame.{FrameReader}
+import protocol.frame.{FrameReader, MAX_FRAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.legacy.{Legacy, classify}
 import protocol.login.{ClientboundLoginDisconnect, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
@@ -600,7 +600,8 @@ pub struct Inbound {
     /// `ServerboundLoginAcknowledged`.
     pending_threshold: i32 = -1
     /// Whether it's the old server list ping, which isn't framed, and whether what came didn't
-    /// read, after which nothing more is looked at.
+    /// read, or came before the key and was too much, after which nothing more is looked at or
+    /// kept.
     pub legacy: bool = false
     pub broken: bool = false
     started: bool = false
@@ -658,8 +659,22 @@ impl Inbound {
 
     // Reads the whole packets that came, up to the client's key while the gate hasn't its own.
     fn read(mut self) {
+        self.read_packets()
+        if self.broken {
+            self.decoder = Decoder.new()
+        }
+    }
+
+    fn read_packets(mut self) {
         loop {
             if self.key_sent and not self.keyed {
+                // The server gives the key as soon as it reads what the client sent, and a client
+                // sends nothing more till its login has ended. A translated client may only seem
+                // to have applied the options, as its packets' IDs are its own version's, and then
+                // no key comes (CAL-2743).
+                if self.decoder.waiting() > MOST_GIVEN {
+                    self.broken = true
+                }
                 return
             }
             let body = match self.decoder.next() {
@@ -953,6 +968,10 @@ const CLOSE_MS: u64 = 30000
 /// to be bound or resumed, and to give a new server while the one it went to hasn't answered.
 const MOST_GIVEN: usize = 65536
 
+/// How much of what a client sent may wait for the server that has the client, which reads it each
+/// tick: as much as a server with no gate keeps for a client in play (CAL-2575).
+const MOST_QUEUED: usize = 4 * (MAX_FRAME + 3)
+
 fn ms_since(t: Instant) -> u64 {
     return unsafe { Instant.now() }.nanos_since(t) / 1000000
 }
@@ -1124,6 +1143,15 @@ impl Proxy {
             Stage.Bound => {
                 if let s = g.server {
                     net.write(s, self.read_buf.buf)
+                    if net.queued(s) > MOST_QUEUED {
+                        net.abort(s)
+                        g.stage = Stage.Closing
+                        g.since = unsafe { Instant.now() }
+                        self.end_client(g.client)
+                        self.gated[slot] = some(g)
+                        self.trim_read_buf()
+                        return
+                    }
                 }
                 if not g.answered and g.replayable {
                     if g.given.len() + self.read_buf.buf.len() > MOST_GIVEN {
@@ -1797,8 +1825,13 @@ impl Proxy {
         }
     }
 
-    // Offers a held client to the server that's up, with where its streams are.
+    // Offers a held client to the server that's up, with where its streams are, or lets it go if
+    // what it sent meanwhile didn't read.
     fn resume(mut self, g: mut Gated) {
+        if not g.inbound.sound() {
+            self.send_away(mut g)
+            return
+        }
         var protocol: i32 = 0
         var host = String()
         var port: u16 = 0

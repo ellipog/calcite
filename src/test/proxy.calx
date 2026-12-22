@@ -399,6 +399,30 @@ fn inbound() {
     var old = Inbound.new()
     old.push([0xFEu8, 1])
     check("{old.legacy} {old.sound()}", String("true false"), "an old ping stays legacy")
+
+    // What waits for the key is limited (CAL-2743).
+    var keyless = Inbound.new()
+    keyless.push(stream[..key_end])
+    let most: List<u8> = [7; 65536]
+    keyless.push(most)
+    check("{keyless.broken} {keyless.decoder.waiting()}", String("false 65536"), "the most that waits for the key")
+    keyless.push([7u8])
+    check("{keyless.broken} {keyless.decoder.waiting()}", String("true 0"), "more than may wait for the key")
+    keyless.push(most)
+    keyless.key(secret.copy(), iv.copy())
+    check("{keyless.sound()} {keyless.decoder.waiting()}", String("false 0"), "what comes after that")
+
+    // A client a plugin translates for goes from login to play with no word the gate knows, and a
+    // packet of its own version's play can look like the one the key comes after.
+    var translated = Inbound.new()
+    translated.push(codec.encode(packet_bytes(ClientIntention { protocol_version: 47, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))!)
+    let looks_applied = codec.encode(packet_bytes(ServerboundOptionsApplied {}, State.Login))!
+    var held: usize = 0
+    for _ in 0..100000 {
+        translated.push(looks_applied)
+        held = held.max(translated.decoder.waiting())
+    }
+    check("{held <= 65536} {translated.sound()} {translated.decoder.waiting()}", String("true false 0"), "a translated client in play")
 }
 
 // The register the gate keeps carries the server's stream on: the client reads what the server
@@ -813,6 +837,74 @@ fn waiting_cap() {
     }
     if not run.closed {
         panic("a client past the waiting limit stayed open")
+    }
+}
+
+// What a client sends waits in the gate while its server reads nothing, as in a long tick, up to
+// `MOST_QUEUED`: a client past that is let go, and what waited is dropped (CAL-2743).
+fn unread_by_server() {
+    for (parts, stays) in [(4, true), (40, false)] {
+        let gate_net = Net.new()!
+        var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
+        gate.up = true
+        let other = Net.new()!
+        let client = other.connect(String("127.0.0.1"), gate.port)!
+        // Polled till what it says is sent, then never again, so it reads nothing.
+        let server = Net.new()!
+        var events = List<Event>()
+        // Whether the client has heard from the server, which has it from then on.
+        var bound = false
+        var written = 0
+        var closed = false
+        let began = unsafe { Instant.now() }
+        while not closed and (written < parts or other.queued(client) > 0) {
+            assert(unsafe { Instant.now() }.nanos_since(began) / 1000000 < 20000, "{parts} MB: {written} written, {other.queued(client)} bytes still to go")
+            gate_net.poll(2, mut events)
+            for e in events {
+                _ = gate.handle(e)
+            }
+            for line in gate.lines {
+                let offer = offer_of(line) else continue
+                if let Offer.Client { id, token, .. } = offer {
+                    let conn = server.connect_local(gate.local.copy())!
+                    server.write(conn, gate_hello(id, token))
+                    server.write(conn, record(DATA, [1u8]))
+                    for _ in 0..5 {
+                        server.poll(5, mut events)
+                    }
+                }
+            }
+            gate.lines.clear()
+            gate.tick()
+            if bound and written < parts and other.queued(client) == 0 {
+                let part: List<u8> = [7; 1000000]
+                other.write(client, part)
+                written += 1
+            }
+            other.poll(2, mut events)
+            for e in events {
+                if e == Event.Received(client) {
+                    bound = true
+                }
+                if e == Event.Closed(client) {
+                    closed = true
+                }
+            }
+        }
+        for _ in 0..100 {
+            gate_net.poll(1, mut events)
+            for e in events {
+                _ = gate.handle(e)
+            }
+            gate.tick()
+            other.poll(1, mut events)
+            for e in events {
+                if e == Event.Closed(client) {
+                    closed = true
+                }
+            }
+        }
+        check("{not closed}", "{stays}", "whether a client stays with {parts} MB its server hasn't read")
     }
 }
 
@@ -1311,6 +1403,7 @@ pub fn main() {
     lines()
     through()
     waiting_cap()
+    unread_by_server()
     unread_end()
     bytes_across_shrink_and_handoff()
     println("ok")
