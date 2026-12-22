@@ -305,7 +305,7 @@ import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import protocol.play.{ClientboundInitializeBorder, ClockUpdate, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly, ServerboundPlayerInput}
 import world.clocks.{Clocks, saved_id as clocks_id}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
-import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
+import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER, Told as MobTold}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
@@ -10354,6 +10354,12 @@ pub struct Network {
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
     // `broadcastUniversalAnger`, once its level's entities are back, `put_entities` (CAL-200).
     piglin_alerts: List<PiglinAlert> = List<PiglinAlert>()
+    // The births of this tick's turns with a partner another owner held, for the barrier,
+    // `deliver_births` (CAL-2626).
+    births_due: List<BirthDue> = List<BirthDue>()
+    // The plugin orders of this tick's turns on an entity another owner held, each with the
+    // generation its queue had, for the barrier, `EntityMail.Order` (CAL-2627).
+    plugin_orders_due: List<(u32, EntityOrder)> = List<(u32, EntityOrder)>()
     // Whether a mob's use is under way with its level's entities out, so what it gives the
     // player that has no room in their inventory is held, `held_drops`, `drop_unfit`, for the use
     // to drop where vanilla's `drop` comes in it once they're back, `drop_kept` (CAL-1226).
@@ -18579,8 +18585,9 @@ impl Network {
     }
 
     // Whether a plugin may read or move a row while the level `d`'s split entity tick runs, so it
-    // seals no owner (CAL-2549): where the host says one may, `blocks_entity_seal`, or something
-    // a plugin set waits in the level's queue, or the goals, brains or paths of mobs are still
+    // seals no owner (CAL-2549): where the host says one may, `blocks_entity_seal`, or a live
+    // instance is up, whose `entity_tick` and `entity_dismount` come within the tick and reach
+    // every row (CAL-2676), or something a plugin set waits in the level's queue, or the goals, brains or paths of mobs are still
     // edited as a plugin disabled this tick left them, or a plugin's command may run as an
     // advancement's reward function does in a player's tick. When no advancement rewards a
     // function or loot, `debug_skip_reach` is false, and no player in `d` holds a
@@ -18589,6 +18596,7 @@ impl Network {
     fn plugins_block_seal(mut self, d: usize, debug_skip_reach: bool = false) -> bool {
         var blocks_unguarded = false
         var command_ver = 0u64
+        if not self.live_on.is_empty() { return true }
         if let driver = self.driver.value {
             if self.levels[d].queue.waiting() { return true }
             if not self.goal_table.is_empty() or not self.brain_table.edits.is_empty() or not self.path_table.is_empty() { return true }
@@ -21556,8 +21564,7 @@ impl Network {
     fn refresh_listeners(mut self, d: usize) {
         let es_bx = self.take_entities_box(d)
         if let es = es_bx.value {
-            self.levels[d].listening = es.list.listeners()
-            self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+            self.levels[d].set_listening(es.list.listeners())
         }
         self.put_entities_box_inner(d, es_bx, false)
         self.debug_listeners_moved(d)
@@ -21622,49 +21629,19 @@ impl Network {
             }
         }
         var all = es
-        // Zero-copy fast path (Issue #32): borrow each listener in place via `peek_listener`
-        // without lending/copying 4 KB `Mob`s or allocating `ids`/`kept` when nothing changed.
-        var need_update = false
+        var joins = false
         if let t = ticking {
-            if not all.list.hidden(t) and all.list.has_listener(t) {
-                var known = false
+            if all.list.has_listener(t) and not all.list.hidden(t) {
+                joins = true
                 for l in self.levels[d].listening {
                     if l.id == t {
-                        known = true
+                        joins = false
                         break
                     }
                 }
-                if not known {
-                    need_update = true
-                }
             }
         }
-        if not need_update {
-            for l in self.levels[d].listening {
-                if all.list.hidden(l.id) {
-                    need_update = true
-                    break
-                }
-                let (peeked, moved_peek) = all.list.peek_listener(l.id)
-                if moved_peek and not all.list.remote_entity(l.id) {
-                    need_update = true
-                    break
-                }
-                match peeked {
-                    some(now) => {
-                        if now.x != l.x or now.y != l.y or now.z != l.z or now.busy != l.busy or now.deaf != l.deaf or now.liked != l.liked or now.warden != l.warden or now.section != l.section {
-                            need_update = true
-                            break
-                        }
-                    },
-                    none => {
-                        need_update = true
-                        break
-                    },
-                }
-            }
-        }
-        if not need_update {
+        if not joins and self.listeners_hold(d, mut all.list, true) {
             return all
         }
         var kept = List<EntityListener>()
@@ -21701,8 +21678,8 @@ impl Network {
             }
             all.list.give_back_mob(mob)
         }
-        self.levels[d].listening = kept
-        self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+        self.levels[d].set_listening(kept)
+        all.list.know_listeners(self.levels[d].listening, self.levels[d].listening_edits)
         if moved.is_empty() {
             return all
         }
@@ -21711,6 +21688,68 @@ impl Network {
             self.debug_listener_radii(d, id, radii)
         }
         return self.take_entities(d)
+    }
+
+    // Whether each listener the level `d` has is as its mob in `list` is: none of them hidden, gone
+    // or to be registered in another section, which takes `follow_listeners`' longer way. One that
+    // only changed otherwise, as where it hears from, is made as it is now where `follow`. Only
+    // those whose mobs' rows changed since the last time are looked at (CAL-2665).
+    fn listeners_hold(mut self, d: usize, list: mut Entities, follow: bool) -> bool {
+        let edits = self.levels[d].listening_edits
+        let touched = list.listeners_touched(edits)
+        let known = touched != none
+        var places = List<usize>()
+        if let some_touched = touched {
+            places = some_touched
+            for place in self.levels[d].listening_moved {
+                if not places.contains(place) {
+                    places.push(place)
+                }
+            }
+        } else {
+            for place in 0..self.levels[d].listening.len() {
+                places.push(place)
+            }
+        }
+        var changed = List<(usize, EntityListener)>()
+        for place in places {
+            let l = self.levels[d].listening[place]
+            if list.hidden(l.id) {
+                return false
+            }
+            let (peeked, moved) = list.peek_listener(l.id)
+            if moved and not list.remote_entity(l.id) {
+                return false
+            }
+            let now = peeked else return false
+            if now != l {
+                if not follow {
+                    return false
+                }
+                changed.push((place, now))
+            }
+        }
+        if not changed.is_empty() {
+            self.levels[d].listening_rev += 1u64
+        }
+        for (place, now) in changed {
+            self.levels[d].listening[place] = now
+        }
+        self.levels[d].listening_moved.clear()
+        if known {
+            list.listeners_followed()
+        } else {
+            list.know_listeners(self.levels[d].listening, edits)
+        }
+        if list.check_entities {
+            for l in self.levels[d].listening {
+                let (now, moved) = list.peek_listener(l.id)
+                if now != some(l) or list.hidden(l.id) or (moved and not list.remote_entity(l.id)) {
+                    panic("CALCITE_CHECK_ENTITIES (listeners_hold): {l.id} changed without `touch_listener`")
+                }
+            }
+        }
+        return true
     }
 
     /// For tests (CAL-2623): the listener of the mob `id` in the level `d` registered nowhere yet
@@ -21804,8 +21843,7 @@ impl Network {
             }
             all.list.give_back_mob(mob)
         }
-        self.levels[d].listening = kept
-        self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+        self.levels[d].set_listening(kept)
         self.put_entities(d, all)
         for (id, radii) in moved {
             self.debug_listener_radii_with(d, id, radii, mut con)
@@ -30941,6 +30979,14 @@ impl Network {
         return regions.value.mob_width
     }
 
+    /// For tests: how many times a kept record was held against its mob under
+    /// `CALCITE_CHECK_ENTITIES` in the level `d` (CAL-2665).
+    pub fn kept_records_held(self, d: usize) -> u64 {
+        let eb = self.entities[d] else return 0u64
+        let es = eb.value else panic("empty es")
+        return es.list.records_held
+    }
+
     pub fn mob_views_created(self, d: usize) -> usize {
         let cx_eb_23374 = self.entities[d] else return 0
         let es = cx_eb_23374.value else panic("empty es")
@@ -30977,7 +31023,7 @@ impl Network {
         }
     }
 
-    /// Has every level keep every lent mob's cut copy, as `CALCITE_FREEZE_ALL` does, or skip the
+    /// Has every level keep every mob's cut copy, as `CALCITE_FREEZE_ALL` does, or skip the
     /// census that keeps a copy for mobs another owner names, or widen no row by its own reach,
     /// for tests (CAL-2305).
     pub fn set_mob_skips(mut self, freeze_all: bool, skip_census: bool, skip_reach: bool) {
@@ -31002,7 +31048,7 @@ impl Network {
         return k > 0 and k < 64 and (es.list.last_sealed_mask >> u64(k)) & 1u64 == 1u64
     }
 
-    /// The level `d`'s lent mobs that kept no cut copy so far, and the owners its last split tick
+    /// The level `d`'s mobs that kept no cut copy so far, and the owners its last split tick
     /// sealed (CAL-2305).
     pub fn mob_skips(self, d: usize) -> (u64, usize) {
         let cx_eb = self.entities[d] else return (0u64, 0usize)
@@ -40272,7 +40318,35 @@ impl Network {
             return
         }
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
-        if not self.plugin_entity_is_local(d, id, order) { return }
+        let owner = self.plugin_entity_ticked_by(d, id) else return
+        if self.entities[d]!.value!.list.remote_entity(owner) {
+            // Another owner's row, in an owner's turn: only its owner changes it, so the order waits
+            // for the barrier, in the order it was sent (CAL-2627).
+            self.plugin_orders_due.push((self.levels[d].queue.generation, order.copy()))
+            if let cx_eb = mut self.entities[d] {
+                if let es = mut cx_eb.value { es.list.mail(EntityMail.Order(self.plugin_orders_due.len() - 1)) }
+            }
+            return
+        }
+        self.plugin_entity_act(d, id, order)
+    }
+
+    // The plugin order `n` of `plugin_orders_due` done at the barrier in the level `d`, where its
+    // entity's still there, at the generation its queue had, and then what it queued, as
+    // `drain_queue` does one its own turn may do (CAL-2627).
+    fn deliver_plugin_order(mut self, d: usize, n: usize) {
+        let (generation, order) = self.plugin_orders_due[n].copy()
+        let id = i32.wrap(AbiHandle { raw: order.target }.index())
+        if self.plugin_entity_ticked_by(d, id) == none { return }
+        let outer = self.levels[d].queue.generation
+        self.levels[d].queue.generation = generation
+        self.plugin_entity_act(d, id, order)
+        self.levels[d].queue.generation = outer
+        self.drain_between()
+    }
+
+    // What `order` does to the entity `id` of the level `d`, which isn't a player.
+    fn plugin_entity_act(mut self, d: usize, id: i32, order: EntityOrder) {
         // Where a mob walks and looks, and what it goes for, isn't a change to it, and its hit is
         // one to what it hits.
         let altered: i32? = match order.action {
@@ -40323,13 +40397,15 @@ impl Network {
         }
     }
 
-    fn plugin_entity_is_local(self, d: usize, id: i32, order: EntityOrder) -> bool {
-        let cx_eb = self.entities[d] else return false
-        let es = cx_eb.value else return false
-        let p = es.list.picking(id) else return false
-        let owner = if let (parent, _) = es.list.part_of(id) { parent } else { id }
-        let (cx, cz) = es.list.entity_chunk(owner) ?? (mth_floor(p.x) >> 4, mth_floor(p.z) >> 4)
-        return p.alive and order.owners.value.of(d, cx, cz) == order.region
+    // The entity whose turn ticks the entity `id` of the level `d`, an ender dragon's part's dragon,
+    // else itself, where it's there and alive. An order goes by its row's owner and not by the chunk
+    // it's in, which an earlier order of the call may have changed (CAL-2627).
+    fn plugin_entity_ticked_by(self, d: usize, id: i32) -> i32? {
+        let cx_eb = self.entities[d] else return none
+        let es = cx_eb.value else return none
+        let p = es.list.picking(id) else return none
+        if not p.alive { return none }
+        return if let (parent, _) = es.list.part_of(id) { some(parent) } else { some(id) }
     }
 
     fn plugin_mob_entity_order(mut self, d: usize, id: i32, order: MobOrder) {
@@ -54549,7 +54625,13 @@ impl Network {
                             self.put_entities(d, back)
                         }
                     },
+                    EntityMail.Order(n) => self.deliver_plugin_order(d, n),
                     EntityMail.Brain(told) => {
+                        // `deliver_births` has either villager of a birth that waits for it digest,
+                        // where the birth stands (CAL-2626).
+                        if let MobTold.Digest(x) = told {
+                            if self.births_due.any(|b| b.dim == d and b.b.species == VILLAGER and (b.parent == x or b.b.partner == x)) { continue }
+                        }
                         var sounds = List<EntitySound>()
                         var here = self.take_entities(d)
                         here.list.tell_others([told], shared.value.facts, mut sounds)
@@ -54599,6 +54681,58 @@ impl Network {
         self.shooter_draws.clear()
         self.shooter_gear.clear()
         self.blast_skulls.clear()
+        self.plugin_orders_due.clear()
+        self.deliver_births()
+    }
+
+    // The births that waited for every turn to be done, as another owner held the partner, in the
+    // order their parents tick (CAL-2626). Both parents may have bred in the one tick, each as the
+    // cut had the other, in love, and one mob may be the partner of two: a single owner's turns
+    // have the first breed and the others find it out of love, so theirs are taken back. So is one
+    // whose partner bred with a mob of its own owner's. A villager partner digests as the birth
+    // stands, unless it did in its own turn, breeding too.
+    fn deliver_births(mut self) {
+        if self.births_due.is_empty() { return }
+        var due = self.births_due.copy()
+        self.births_due.clear()
+        due.sort_by(|a, b| (a.dim, a.entered).cmp((b.dim, b.entered)))
+        var spent = List<(usize, i32)>()
+        for a in due {
+            let (d, partner) = (a.dim, a.b.partner)
+            var es = self.take_entities(d)
+            let bred = es.list.is_mob(partner) and es.list.mob(partner).age > 0 and not due.any(|o| o.dim == d and o.parent == partner)
+            if bred or spent.contains((d, a.parent)) or spent.contains((d, partner)) {
+                if let lent = es.list.lend_mob(a.parent) {
+                    var parent = lent
+                    parent.unbred(not spent.contains((d, a.parent)))
+                    es.list.give_back_mob(parent)
+                }
+                self.put_entities(d, es)
+                if let (x, y, z) = a.b.bed {
+                    var pois = self.levels[d].lend_pois()
+                    _ = pois.release(BlockPos { x: x, y: y, z: z })
+                    self.levels[d].give_back_pois(pois)
+                }
+                continue
+            }
+            spent.push((d, a.parent))
+            spent.push((d, partner))
+            if a.b.species == VILLAGER and not due.any(|o| o.dim == d and o.parent == partner and o.entered > a.entered) {
+                if let shared = self.levels[d].shared_env() {
+                    var sounds = List<EntitySound>()
+                    es.list.tell_others([MobTold.Digest(partner)], shared.value.facts, mut sounds)
+                }
+            }
+            es = self.show(es, d, a.parent, Shown.Bred(a.b.copy()))
+            // One that ticks after the parent is a tick on by now in a single owner's turns.
+            if let lent = es.list.lend_mob(partner) {
+                var after = lent
+                if after.living.body.entered > a.entered and after.age == 6000 { after.set_age(5999) }
+                es.list.give_back_mob(after)
+            }
+            self.put_entities(d, es)
+            self.send_level_events(d)
+        }
     }
 
     // Starts the tick of the level `d`'s items (CAL-148).
@@ -54723,7 +54857,7 @@ impl Network {
                 self.observe_shooters(d, mut es)
             }
             es.list.begin_tick()
-            // The owners whose lent mobs keep no cut copy this tick, found before anything writes a
+            // The owners whose mobs keep no cut copy this tick, found before anything writes a
             // row (CAL-2305).
             if split {
                 // A plugin that may move or read any row mid-tick, an enchantment of a data pack's
@@ -56186,33 +56320,7 @@ impl Network {
                 }
                 // A turn that asked for a plugin call isn't quiet: it ends here, for its calls (CAL-2160).
                 if ghast_sync == none and plain_sounds and is_quiet and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() {
-                    var listener_moved = false
-                    if not self.levels[d].listening.is_empty() {
-                        for l in self.levels[d].listening {
-                            if fast_es.list.hidden(l.id) {
-                                listener_moved = true
-                                break
-                            }
-                            let (peeked, moved_peek) = fast_es.list.peek_listener(l.id)
-                            if moved_peek {
-                                listener_moved = true
-                                break
-                            }
-                            match peeked {
-                                some(now) => {
-                                    if now.x != l.x or now.y != l.y or now.z != l.z or now.busy != l.busy or now.deaf != l.deaf or now.liked != l.liked or now.warden != l.warden or now.section != l.section {
-                                        listener_moved = true
-                                        break
-                                    }
-                                },
-                                none => {
-                                    listener_moved = true
-                                    break
-                                },
-                            }
-                        }
-                    }
-                    if not listener_moved {
+                    if self.levels[d].listening.is_empty() or self.listeners_hold(d, mut fast_es.list, false) {
                         if not pending_sounds.is_empty() {
                             _ = self.play_until(d, pending_sounds, 0, pending_sounds.len())
                             self.send_level_events(d)
@@ -57766,6 +57874,7 @@ impl Network {
             // (CAL-604).
             Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
             Shown.IronGolemGift(golem) => return self.shown_iron_golem_gift(es, d, golem),
+            Shown.Murdered(who) => return self.shown_murdered(es, d, id, who),
             Shown.Roared => {
                 self.send_level_events(d)
                 return self.ravager_roar(es, d, id)
@@ -60576,6 +60685,10 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_bred(mut self, es: own LevelEntities, d: usize, id: i32, b: Bred) -> LevelEntities {
         self.send_level_events(d)
+        if es.list.remote_entity(b.partner) and es.list.is_mob(id) {
+            self.births_due.push(BirthDue { dim: d, entered: es.list.mob(id).living.body.entered, parent: id, b: b.copy() })
+            return es
+        }
         self.put_entities(d, es)
         if let lf = self.living_facts.take() {
             self.bred(d, id, b, lf)
@@ -62499,8 +62612,10 @@ impl Network {
         if let lent = all.list.lend_mob(id) {
             var a = lent
             for i in 0..a.near.len() {
-                if a.near[i].id == target {
-                    a.near[i].alive = alive
+                if a.near[i].value.id == target {
+                    var n = a.near[i].value
+                    n.alive = alive
+                    a.near[i] = Shared(n)
                 }
             }
             all.list.give_back_mob(a)
@@ -63759,11 +63874,10 @@ impl Network {
         if let lent = all.list.lend_mob(id) {
             var mob = lent
             for i in 0..mob.prey.len() {
-                if mob.prey[i].id == s.target {
-                    match now {
-                        some(f) => mob.prey[i] = f.copy(),
-                        none => mob.prey[i].dead = true,
-                    }
+                if mob.prey[i].value.id == s.target {
+                    var seen = now.copy() ?? mob.prey[i].value.copy()
+                    seen.dead = seen.dead or now == none
+                    mob.prey[i] = Shared(seen)
                 }
             }
             mob.hurt_mob(s.target)
@@ -75969,6 +76083,55 @@ impl Network {
         return some((dr.phase, target, dr.nearest_crystal))
     }
 
+    /// For tests (CAL-2626): how many tickets the bed at `pos` of the level `d` has free, one taken
+    /// first where `take`.
+    pub fn bed_tickets(mut self, d: usize, pos: BlockPos, take: bool) -> i32 {
+        var pois = self.levels[d].lend_pois()
+        if take {
+            _ = pois.take(types_of(1u32 << u32.wrap(HOME)), some(pos), pos, 1)
+        }
+        let bed = pois.record_at(pos) else panic("no bed at {pos.x} {pos.y} {pos.z}")
+        self.levels[d].give_back_pois(pois)
+        return bed.free_tickets
+    }
+
+    /// For tests (CAL-2626): the brain of the mob `id` of the level `d` has only `other` in view.
+    pub fn stage_view(mut self, d: usize, id: i32, other: i32) {
+        var es = self.take_entities(d)
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            mob.have_in_view(other)
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
+    }
+
+    /// For tests (CAL-2626): the villager `id` of the level `d` tells `other` to digest as its turn
+    /// ends, as `VillagerMakeLove.tick` has it.
+    pub fn stage_digest(mut self, d: usize, id: i32, other: i32) {
+        var es = self.take_entities(d)
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            mob.told.push(MobTold.Digest(other))
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
+    }
+
+    /// For tests (CAL-2626): the mob `id` of the level `d` breeds with `partner`, as its brain has it do
+    /// at the time it drew, and shows it in its next turn.
+    pub fn stage_breeding(mut self, d: usize, id: i32, partner: i32) {
+        var es = self.take_entities(d)
+        let with = es.list.kin_of_mob(partner, es.list.mob(partner), id, true)
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            mob.breed(with, 0)
+            es.list.give_back_mob(mob)
+        }
+        es.bump_see_mut()
+        self.put_entities(d, es)
+    }
+
     /// For tests (CAL-2625): the end crystal `id` of the level `d` broken without its explosion in
     /// the turn of the owner holding `turn_of`, by the player `by` where that's some, else by
     /// nothing, as a hit breaks it, `hurtServer`: gone, then its fight told.
@@ -77057,7 +77220,9 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let held = self.movement.take() else return es
         var mine = es
-        var repriced = List<i32>()
+        var witnesses = List<i32>()
+        // In an owner's turn, another's villagers are seen as the cut has them (CAL-2626).
+        let view = mine.list.callback_view()
         match self.living_facts {
             some(lf) => {
                 for w in villager.visible_living() {
@@ -77068,21 +77233,44 @@ impl Network {
                     if not villager.sees_visible(near, f, held, self.levels[d]) {
                         continue
                     }
-                    var witness = mine.list.lend_mob(w) else continue
-                    self.tell_trader_hero(mut witness)
-                    if witness.heard_killed(who) {
-                        repriced.push(w)
-                    }
-                    mine.list.give_back_mob(witness)
+                    witnesses.push(w)
                 }
             },
             none => {},
         }
+        mine.list.restore_view(view)
         self.movement = some(held)
+        var repriced = List<i32>()
+        for w in witnesses {
+            if mine.list.defer_own(w, Shown.Murdered(who)) {
+                continue
+            }
+            if self.heard_murder(mut mine, w, who) {
+                repriced.push(w)
+            }
+        }
         for w in repriced {
             mine = self.repriced_for(mine, d, w)
         }
         return mine
+    }
+
+    // The witness `w` of the murder of a villager by `who` told of it, `heard_killed`, and whether
+    // its offers were priced again for them.
+    fn heard_murder(self, all: mut LevelEntities, w: i32, who: (i64, i64)) -> bool {
+        var witness = all.list.lend_mob(w) else return false
+        self.tell_trader_hero(mut witness)
+        let again = witness.heard_killed(who)
+        all.list.give_back_mob(witness)
+        return again
+    }
+
+    // `show_one`'s `Shown.Murdered`: a witness another owner's villager was murdered before, told
+    // at the barrier (CAL-2626).
+    fn shown_murdered(mut self, es: own LevelEntities, d: usize, id: i32, who: (i64, i64)) -> LevelEntities {
+        self.send_level_events(d)
+        var all = es
+        return if self.heard_murder(mut all, id, who) { self.repriced_for(all, d, id) } else { all }
     }
 
     // `Villager.die` of the villager `mob`, lent out of `es` in the level `d`, killed by the
@@ -78516,7 +78704,8 @@ impl Network {
             some(p) => {
                 var partner = p
                 their_cause = partner.love_cause()
-                partner_seen = some(partner.seen_whole())
+                // As it was before a breeding of its own in the same tick, taken back (CAL-2626).
+                partner_seen = some(if let bs = partner.bred_seen.take() { bs.value.copy() } else { partner.seen_whole() })
                 // A panda's pick of its genes for the baby, as it drew it (CAL-201).
                 if b.species == PANDA {
                     panda_theirs = partner.panda_picked()
@@ -89968,8 +90157,8 @@ impl Network {
         }
         self.put_entities(d, es)
         if not gone_listeners.is_empty() {
-            self.levels[d].listening = self.levels[d].listening.filter(|l| not gone_listeners.contains(l.id))
-            self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+            let left = self.levels[d].listening.filter(|l| not gone_listeners.contains(l.id))
+            self.levels[d].set_listening(left)
         }
         for (id, tr) in removed {
             self.bar_gone(tr.seen_by, tr.bar)
@@ -90004,8 +90193,8 @@ impl Network {
         }
         self.put_entities(d, es)
         if had_mob {
-            self.levels[d].listening = self.levels[d].listening.filter(|l| l.id != id)
-            self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+            let left = self.levels[d].listening.filter(|l| l.id != id)
+            self.levels[d].set_listening(left)
         }
         if let tr = dropped {
             self.bar_gone(tr.seen_by, tr.bar)
@@ -90232,8 +90421,7 @@ impl Network {
                 }
             }
             if not already {
-                self.levels[d].listening.push(l)
-                self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+                self.levels[d].add_listener(l)
             }
         }
         if let radii = listener_radii {
@@ -95806,8 +95994,7 @@ impl Network {
         // next looks at its entities' listeners after their ticks, `refresh_listeners` (CAL-955).
         if listens {
             if let l = mb.listener() {
-                self.levels[d].listening.push(l)
-                self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+                self.levels[d].add_listener(l)
             }
         }
         let radii = match mb.living.listening.copy() {
@@ -95903,8 +96090,7 @@ impl Network {
         // next looks at its entities' listeners after their ticks, `refresh_listeners` (CAL-955).
         if listens {
             if let l = mb.listener() {
-                self.levels[d].listening.push(l)
-                self.levels[d].listening_rev = self.levels[d].listening_rev.wrapping_add(1u64)
+                self.levels[d].add_listener(l)
             }
         }
         let radii = match mb.living.listening.copy() {
@@ -125647,7 +125833,7 @@ impl Network {
         out.push_str("\"lines_total\":{since.lines},\"shown_total\":{since.shows},\"hidden_total\":{since.hides},\"far_sections_shown_now\":{far_shown},")
         out.push_str("\"watched_now\":{watched},\"watch_bytes_now\":{watch_bytes},\"players_watched_now\":{watching},\"reach_bytes_now\":{reach_bytes},\"reveal_cache_bytes_now\":{reveal_bytes},\"terrain_bytes_now\":{terrain_bytes},\"terrain_sections_kept_now\":{kept_sections},\"terrain_bricks_kept_now\":{kept_bricks},")
         out.push_str("\"chunks_encoded_total\":{self.sending.codec_chunks},\"codec_ns_total\":{self.sending.codec_ns},\"codec_hide_ns_total\":{self.sending.codec_hide_ns},\"chunk_bytes_encoded_total\":{self.sending.codec_bytes},")
-        out.push_str("\"bytes_sent_total\":{self.sending.wire_bytes},\"packets_sent_total\":{self.sending.sent_packets},\"chunk_packets_sent_total\":{since.chunk_packets},\"chunk_bytes_sent_total\":{self.sending.chunk_wire},")
+        out.push_str("\"bytes_sent_total\":{self.sending.wire_bytes},\"chunk_packets_sent_total\":{since.chunk_packets},\"chunk_bytes_sent_total\":{self.sending.chunk_wire},")
         out.push_str("\"xray_packets_sent_total\":{xray_packets},\"xray_bytes_sent_total\":{xray_bytes},\"reveal_packets_total\":{since.reveal_packets},\"show_packets_total\":{since.show_packets},\"hide_packets_total\":{since.hide_packets},\"block_entity_updates_total\":{since.entity_updates},")
         out.push_str("\"ray_changed_ops_total\":{since.changed_ops},\"ray_changed_ops_suppressed_total\":{since.changed_quiet},\"ray_block_changes_skipped_total\":{changes_skipped},\"reveal_waited_full_total\":{since.waited_full},")
         out.push_str("\"hidden_changes_disguised_total\":{disguised},\"hidden_changes_resent_total\":{since.disguised_resent},\"hidden_changes_resent_late_total\":{since.disguised_late},")
@@ -165291,6 +165477,15 @@ struct PiglinAlert {
     saw: Near? = none
 }
 
+// What the breeding of the mob `parent` of the level `dim`, which came into it as `entered`, asks
+// of that level, once every owner's turn is done, as another owner held its partner (CAL-2626).
+struct BirthDue {
+    dim: usize
+    entered: u64
+    parent: i32
+    b: Bred
+}
+
 // Whether `id` is another owner's row of `list` while an owner's turn runs, which only its own
 // owner lends (CAL-2568, CAL-2572).
 fn held_elsewhere(list: Entities, id: i32) -> bool {
@@ -165806,11 +166001,10 @@ fn custom_name_of(living: Living) -> Component? {
 fn refresh_struck_prey(mob: mut Mob, entities: Entities, target: i32) {
     let now = if entities.is_mob(target) { some(entities.mob_follower(entities.mob(target))) } else { none }
     for i in 0..mob.prey.len() {
-        if mob.prey[i].id == target {
-            match now {
-                some(f) => mob.prey[i] = f.copy(),
-                none => mob.prey[i].dead = true,
-            }
+        if mob.prey[i].value.id == target {
+            var seen = now.copy() ?? mob.prey[i].value.copy()
+            seen.dead = seen.dead or now == none
+            mob.prey[i] = Shared(seen)
         }
     }
 }

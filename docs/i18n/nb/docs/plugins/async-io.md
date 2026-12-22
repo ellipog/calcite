@@ -65,10 +65,7 @@ Bare den globale instansen kan starte `async_udp_listen`. De andre kallene virke
 | `async_result(op)` | Henter resultatet fra inndataloggen. `@io` leser det for deg. For en enkeltoperasjon er resultatet tilgjengelig til neste innsamling, for en socket til neste melding. Bruk `kit.result`. | `pending` før operasjonen er ferdig, `stale_handle` når den er borte, og `not_found` for operasjoner som tilhører en annen plugin. |
 | `async_cancel(op)` | Avbryter en operasjon eller lukker en socket. Resultater som kommer senere, forkastes. Bruk `kit.cancel_io`. | `stale_handle` når operasjonen er borte, og `not_found` hvis den tilhører en annen plugin. |
 
-I den globale instansen gir `async_send`, `async_result` og `async_cancel` disse feilene med en gang. I en region vet ikke hosten hvilke operasjoner som startet i denne ticken før regionene møtes ved barrieren. Derfor skjer kontrollen senere.
-
-- `async_send` og `async_cancel` gir bare to feil med en gang, `bad_handle` hvis handlet ikke viser til en operasjon, og `not_found` hvis en annen plugin eier operasjonen. Ellers lykkes kallet. Ved barrieren sender hosten dataene eller avbryter operasjonen hvis den tilhører pluginen og, ved sending, er en åpen socket. Ellers forkaster hosten forespørselen uten å gi noe resultat.
-- For en operasjon startet i denne regionen i samme tick gir `async_result` feilen `stale_handle` i stedet for `pending` fram til barrieren.
+`async_send`, `async_result` og `async_cancel` gir disse feilene med en gang, også i en region, og alle tre gir `bad_handle` for et handle som ikke viser til en operasjon. Det en region ber om, skjer ved barrieren, men pluginens kall ser det før det: kallet selv med en gang, og alle senere kall når det har lyktes. En operasjon som ble startet i denne ticken, er `pending`, en socket som ble åpnet i denne ticken, godtar sendinger, og en avbrutt operasjon gir `stale_handle`. Hvis en socket er lukket når barrieren kommer, forkastes sendingene som ventet på den, og serveren logger en advarsel.
 
 ## Opptak og avspilling {#recording-and-replay}
 

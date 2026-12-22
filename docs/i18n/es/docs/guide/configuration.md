@@ -156,11 +156,10 @@ Una compilación Legacy x86-64-v2 (consulta [Descargar una compilación nightly]
 
 El descubrimiento de versiones consulta `https://calcitemc.com/api/releases.json` para evitar el límite de la API de GitHub en IPs de hosting compartido, mientras que los archivos y sumas SHA-256 se descargan directamente desde GitHub Releases.
 
-Tres ajustes de `calcite.properties` lo ejecutan por sí solo:
+Solo `upgrade` pasa a una versión más reciente de Minecraft. `update` puede ejecutarse por sí solo, con dos ajustes de `calcite.properties`:
 
 - `auto-update` es `check` por defecto, que avisa en la consola cuando hay una compilación más reciente. `apply` la instala, y `off` no hace ninguna de las dos cosas. Lo comprueba 15 segundos después del arranque y cada 6 horas a partir de ahí. Si la variable de entorno `CI` o `GITHUB_ACTIONS` está definida, queda desactivado.
 - `auto-update-when` es `anytime` por defecto. Con `empty`, `apply` espera a que no haya nadie conectado.
-- `auto-upgrade` todavía no hace nada. Usa `upgrade` para pasar a una versión más reciente de Minecraft.
 
 Desde RCON, `update` y `upgrade` necesitan `restart-into-from-rcon=true`; `update check` y `upgrade check` no.
 

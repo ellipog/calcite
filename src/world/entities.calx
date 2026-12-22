@@ -95,8 +95,8 @@ import world.menu.{Mount, count_of, same_components, same_held_components, same_
 import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
-import world.mob.{ALLAY, AXOLOTL, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
-import world.mob.{SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
+import world.mob.{ALLAY, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
+import world.mob.{SPECIES_TOP, SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel, SentBlock}
@@ -652,13 +652,13 @@ struct EntityStore {
     mail: List<(EntityMail, usize?)> = List<(EntityMail, usize?)>()
     worker: bool = false
     yielded: Box<MobEffect>? = none
-    // The lent mobs that kept no cut copy this tick, as no other owner can read them (CAL-2305),
+    // The mobs that kept no cut copy this tick, as no other owner can read them (CAL-2305),
     // and one more than each one's place there by row, 0 for the rest.
     skipped: List<SkippedRow> = List<SkippedRow>()
     skip_at: List<usize> = List<usize>()
 }
 
-// What a full scan reads of a lent mob with no cut copy: its identity at the cut (CAL-2305).
+// What a full scan reads of a mob with no cut copy: its identity at the cut (CAL-2305).
 struct SkippedRow {
     off: usize
     uuid: (i64, i64)
@@ -1102,6 +1102,8 @@ pub enum EntityMail {
     Skull(i32, (i64, i64), Box<LootParams>)
     Shooter(i32, (i64, i64), Box<ShooterEffect>)
     Area(i32, (i64, i64), Box<AreaEffect>)
+    // A plugin's order on another owner's row, by its place among those the network keeps.
+    Order(usize)
 }
 
 // A redirect without a direction still transfers ownership.
@@ -1301,7 +1303,7 @@ pub fn worker_mob(a: Mob) -> bool {
     return a.living.sleeping == none and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING
 }
 
-// Whether a lent mob of its kind may keep no cut copy (CAL-2305): not one a level-wide list by
+// Whether a mob of its kind may keep no cut copy (CAL-2305): not one a level-wide list by
 // kind holds, which other owners' turns walk by ID (wardens, cats, chickens, creakings, copper
 // and iron golems, llamas, the rabbits and turtles cats hunt, endermites, and what collides as a
 // block), nor a raider, which its raid reads, nor a boss, whose fight the level reads.
@@ -1834,6 +1836,35 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     return r
 }
 
+// The sections a search box takes in, both ends included.
+struct SectionSpan {
+    x0: i32
+    y0: i32
+    z0: i32
+    x1: i32
+    y1: i32
+    z1: i32
+}
+
+// The sections with mobs of one species, each with how many it has, and each section's place here.
+struct SpeciesSections {
+    counts: List<(i64, i32)> = List<(i64, i32)>()
+    place: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+}
+
+impl SectionSpan {
+    fn sections(self) -> i64 {
+        return (i64(self.x1) - i64(self.x0) + 1) * (i64(self.y1) - i64(self.y0) + 1) * (i64(self.z1) - i64(self.z0) + 1)
+    }
+
+    fn holds(self, key: i64) -> bool {
+        let x = i32.wrap(key >> 42)
+        let z = i32.wrap((key << 22) >> 42)
+        let y = i32.wrap((key << 44) >> 44)
+        return x >= self.x0 and x <= self.x1 and z >= self.z0 and z <= self.z1 and y >= self.y0 and y <= self.y1
+    }
+}
+
 // The x and z a set of rows spans, each widened by how far it may move (CAL-2305); `wild` where
 // one of them was NaN or infinite, as motion or a reach read from a save may be, which spans
 // nothing it could be told apart from (CAL-2591).
@@ -2247,6 +2278,9 @@ pub struct Entities {
     shot_cause: usize? = none
     at: Handles = Handles()
     by_uuid: Map<(i64, i64), i32> = Map<(i64, i64), i32>()
+    // Whether an entity may be here that `by_uuid` doesn't have: one that came gone, or with the
+    // UUID of another here (CAL-2665). `begin_tick` finds out whether it still is.
+    uuids_untold: bool = false
     empty: usize = 0
     // The entities in each section, by `SectionPos.asLong`, in the order they came into it, and
     // the section each is in.
@@ -2264,10 +2298,39 @@ pub struct Entities {
     chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
     // Parallel non-player section indices so non-player queries (`any_pushable_in`, `any_pickup_in`,
     // `found_in` without `PLAYERS`) skip all players in O(1) while preserving exact section order.
-    non_player_sections: OpenHashMap<i64, List<(i32, usize)>> = OpenHashMap<i64, List<(i32, usize)>>()
+    // Each row is an entity's ID, its species (`NOT_MOB` for one that's no mob, `UNSORTED` for one
+    // not known yet) and its place in `home`.
+    non_player_sections: OpenHashMap<i64, List<(i32, i32, usize)>> = OpenHashMap<i64, List<(i32, i32, usize)>>()
     np_section_pos: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     np_section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     non_player_chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
+    // By species, the sections with mobs of it in `non_player_sections` and how many each has, and
+    // the species with any, so a search for a few species skips every other section (CAL-2665).
+    species_sections: List<SpeciesSections> = List<SpeciesSections>()
+    species_here: List<i32> = List<i32>()
+    // By handle, a mob or armor stand as the others see it, `seen_as`, and the `seen_tick` that
+    // holds for, 0 once its row has changed since; and the game time `seen_tick` is of (CAL-2665).
+    seen: List<Shared<Follower>?> = List<Shared<Follower>?>()
+    seen_at: List<u64> = List<u64>()
+    seen_tick: u64 = 1
+    // By handle, a mob or armor stand as a brain reads it, `near_as`, and the `seen_tick` that holds
+    // for; and the last search of `brain_near` each was found by, and that of the latest.
+    nears: List<Shared<Near>?> = List<Shared<Near>?>()
+    nears_at: List<u64> = List<u64>()
+    near_marks: List<u64> = List<u64>()
+    near_mark: u64 = 0
+    seen_time: i64 = 0
+    /// Under `CALCITE_CHECK_ENTITIES`, how many times a kept record was held against its mob.
+    pub records_held: u64 = 0
+    // The level's listeners, `Level.listening`, as they were last found to be as their mobs are,
+    // `know_listeners` (CAL-2665): each one's row; by row, its place among them and one more, 0 for
+    // another's; those whose rows changed since; and the `listening_edits` that's of, none where
+    // it's no longer so.
+    listener_rows: List<usize> = List<usize>()
+    listener_place: List<u32> = List<u32>()
+    listener_stale: List<bool> = List<bool>()
+    listener_moves: List<usize> = List<usize>()
+    listeners_known: u64? = none
     // A crossing projectile queries nonlocal rows at their sections at the cut.
     // Sparse overlays record only sections/chunks mutated during a split tick.
     cut_active: bool = false
@@ -2310,7 +2373,7 @@ pub struct Entities {
     /// tick dropped there, for tests (CAL-2642).
     pub pool_drops: u64 = 0
     pub widest_drops: usize = 0
-    /// How many lent mobs kept no cut copy since the level began, and how many owners the last
+    /// How many mobs kept no cut copy since the level began, and how many owners the last
     /// split tick sealed, for tests (CAL-2305).
     pub skips: u64 = 0
     pub last_sealed: usize = 0
@@ -2358,7 +2421,6 @@ pub struct Entities {
     creaking_ids: List<i32> = List<i32>()
     copper_golem_ids: List<i32> = List<i32>()
     iron_golem_ids: List<i32> = List<i32>()
-    cat_prey_ids: List<i32> = List<i32>()
     near_players_ready: bool = false
     near_players_x: List<f64> = List<f64>()
     near_players_y: List<f64> = List<f64>()
@@ -2372,7 +2434,7 @@ pub struct Entities {
     player_idx_ready: bool = false
     villager_player_nears_ready: bool = false
     villager_player_nears_kind: i32 = -1
-    villager_player_nears: List<Near> = List<Near>()
+    villager_player_nears: List<Shared<Near>> = List<Shared<Near>>()
     player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     player_idx_fast: List<i32> = List<i32>()
     player_push_boxes: List<Aabb?> = List<Aabb?>()
@@ -2381,7 +2443,6 @@ pub struct Entities {
     kept_list: usize = 0
     own_lists: List<bool> = List<bool>()
     item_ids: OpenHashSet<i32> = OpenHashSet<i32>()
-    endermite_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
@@ -2881,7 +2942,7 @@ impl Entities {
     }
 
     fn frozen_store_for(self, k: usize, off: usize, site: str) -> usize {
-        // A lent mob that kept no cut copy has nothing at the cut to give, and its live row isn't
+        // A mob that kept no cut copy has nothing at the cut to give, and its live row isn't
         // what the cut held, so a read of it stops the server rather than give either (CAL-2305).
         if self.skipping and self.skip_marked(k, off) {
             panic("CAL-2305 ({site}): owner {k} row {off} kept no cut copy, as no other owner could read it, but one did")
@@ -2929,6 +2990,7 @@ impl Entities {
     }
 
     fn ensure_frozen_handle(mut self, i: usize) {
+        self.unsee(i)
         if self.cut_active {
             let k = self.home[i]
             let off = self.offset[i]
@@ -3030,10 +3092,85 @@ impl Entities {
         if i < self.hot.len() {
             self.hot[i].valid = false
         }
+        self.unsee(i)
+    }
+
+    // The row `i` changes, so what's kept of how others see it is no longer so (CAL-2665).
+    fn unsee(mut self, i: usize) {
+        if i < self.seen_at.len() {
+            self.seen_at[i] = 0
+        }
+        if i < self.nears_at.len() {
+            self.nears_at[i] = 0
+        }
+        self.touch_listener(i)
+    }
+
+    // `unsee` of every row, as where handles move or what rows are read with changes (CAL-2665).
+    fn unsee_all(mut self) {
+        self.seen_tick += 1
+        self.listeners_known = none
+    }
+
+    // The row `i` changes, or the section it's in: where it's a listener's, its level looks at it
+    // again (CAL-2665).
+    fn touch_listener(mut self, i: usize) {
+        if i < self.listener_place.len() and self.listener_place[i] != 0 {
+            let place = usize(self.listener_place[i]) - 1
+            if not self.listener_stale[place] {
+                self.listener_stale[place] = true
+                self.listener_moves.push(place)
+            }
+        }
+    }
+
+    /// The level's listeners are `listening`, each as its mob here is, as of its `listening_edits`
+    /// `edits` (CAL-2665). Not kept in a split tick, whose owners each see their own.
+    pub fn know_listeners(mut self, listening: List<EntityListener>, edits: u64) {
+        for i in self.listener_rows {
+            self.listener_place[i] = 0
+        }
+        self.listener_rows.clear()
+        self.listener_stale.clear()
+        self.listener_moves.clear()
+        self.listeners_known = none
+        if self.cut_active {
+            return
+        }
+        for l in listening {
+            let i = self.at.get(l.id) else return
+            while self.listener_place.len() <= i {
+                self.listener_place.push(0)
+            }
+            if self.listener_place[i] != 0 {
+                return
+            }
+            self.listener_rows.push(i)
+            self.listener_stale.push(false)
+            self.listener_place[i] = u32.wrap(self.listener_rows.len())
+        }
+        self.listeners_known = some(edits)
+    }
+
+    /// The places among the level's listeners of those whose rows changed since `know_listeners`
+    /// or `listeners_followed`; none where they aren't known as of `edits`.
+    pub fn listeners_touched(self, edits: u64) -> List<usize>? {
+        if self.cut_active or self.listeners_known != some(edits) {
+            return none
+        }
+        return some(self.listener_moves.copy())
+    }
+
+    /// Those `listeners_touched` gives are as their mobs are again.
+    pub fn listeners_followed(mut self) {
+        for place in self.listener_moves {
+            self.listener_stale[place] = false
+        }
+        self.listener_moves.clear()
     }
 
     fn refresh_hot_at(mut self, i: usize) {
-        if i >= self.hot.len() or self.cut_active {
+        if i >= self.hot.len() {
             return
         }
         let old_has_sec = self.hot[i].has_sec
@@ -3069,12 +3206,12 @@ impl Entities {
         return some((i, taken))
     }
 
-    // Whether owner `k`'s row `off` is a lent mob that kept no cut copy this tick (CAL-2305).
+    // Whether owner `k`'s row `off` is a mob that kept no cut copy this tick (CAL-2305).
     fn skip_marked(self, k: usize, off: usize) -> bool {
         return off < self.stores[k].skip_at.len() and self.stores[k].skip_at[off] != 0usize
     }
 
-    // What a read of the row `i` at the cut finds of it where it's a lent mob that kept no cut
+    // What a read of the row `i` at the cut finds of it where it's a mob that kept no cut
     // copy: its identity as the cut held it, which full scans by UUID go by (CAL-2305).
     fn skipped_read(self, i: usize) -> SkippedRow? {
         if not self.skipping {
@@ -3085,13 +3222,13 @@ impl Entities {
         if not self.skip_marked(k, off) {
             return none
         }
-        if self.commanding or not ((self.at.reader != none and self.running != some(k)) or self.shot_cause == some(i)) {
+        if not self.reads_cut(i) {
             return none
         }
         return some(self.stores[k].skipped[self.stores[k].skip_at[off] - 1usize])
     }
 
-    // `source` for a scan that only matches what a lent mob with no cut copy can't be: none for
+    // `source` for a scan that only matches what a mob with no cut copy can't be: none for
     // such a row, which the scan passes over (CAL-2305).
     fn scan_source(self, i: usize) -> usize? {
         if self.skipped_read(i) != none {
@@ -3100,8 +3237,8 @@ impl Entities {
         return some(self.source(i))
     }
 
-    // `take_live_row` for a lent mob's turn, keeping no cut copy where its owner is sealed this
-    // tick and the row has none yet: no other owner's turn reads it (CAL-2305).
+    // `take_live_row` for a mob's turn, lent or not, keeping no cut copy where its owner is sealed
+    // this tick and the row has none yet: no other owner's turn reads it (CAL-2305).
     fn lend_live_row(mut self, i: usize) -> Box<Entity?>? {
         let k = self.home[i]
         let off = self.offset[i]
@@ -3127,8 +3264,24 @@ impl Entities {
         return some(row)
     }
 
-    // Whether owner `k`'s row `off`, about to be lent, may keep no cut copy: its owner is sealed,
-    // the cut held it and nothing copied it yet, and it's a mob of a kind no level-wide list or
+    // `take_live_row` for a turn on the tick thread: a mob that may be lent keeps no cut copy where a
+    // lent one wouldn't (CAL-2722). Where one region alone has mobs none are lent, however many
+    // workers there are.
+    fn take_turn_row<W: Wearing>(mut self, i: usize, items: W) -> Box<Entity?>? {
+        var lendable = false
+        if self.sealed_owner(self.home[i]) {
+            if let row = self.stores[self.home[i]].rows[self.offset[i]] {
+                if let Entity.Mob(__mb) = row.value {
+                    let m = __mb.value else panic("empty mob")
+                    lendable = self.may_lend(m, items)
+                }
+            }
+        }
+        return if lendable { self.lend_live_row(i) } else { self.take_live_row(i) }
+    }
+
+    // Whether owner `k`'s row `off`, about to have its turn, may keep no cut copy: its owner is
+    // sealed, the cut held it and nothing copied it yet, and it's a mob of a kind no level-wide list or
     // global turn reads by ID (CAL-2305).
     fn skippable(self, k: usize, off: usize) -> bool {
         if not self.cut_active or self.freeze_all or self.debug_eager_cut {
@@ -3147,7 +3300,7 @@ impl Entities {
     }
 
     /// Seals, as the split tick's cut begins and before anything writes a row, each owner whose
-    /// lent mobs no other owner's turn can read this tick, so their turns keep no cut copy
+    /// mobs no other owner's turn can read this tick, so their turns keep no cut copy
     /// (CAL-2305). An owner is sealed where its rows are at least `SEAL_GAP` blocks across x or z
     /// from every other owner's acting rows that tick and the players homed there, each row
     /// widened by its motion and what its turn may reach past the gap, `row_reach`, those of each
@@ -3325,12 +3478,12 @@ impl Entities {
         _ = self.unseal_named(none, refs, player_uuids, left)
     }
 
-    /// Whether owner `k`'s lent mobs keep no cut copy this tick (CAL-2305).
+    /// Whether owner `k`'s mobs keep no cut copy this tick (CAL-2305).
     pub fn sealed_owner(self, k: usize) -> bool {
         return k < self.sealed.len() and self.sealed[k]
     }
 
-    /// How many lent mobs kept no cut copy this tick (CAL-2305).
+    /// How many mobs kept no cut copy this tick (CAL-2305).
     pub fn skipped_count(self) -> usize {
         var n: usize = 0
         for k in 0..self.width {
@@ -3480,7 +3633,7 @@ impl Entities {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): store {k} cut_len {cut_len} != oracle len {oracle.value.stores[k].len()}")
             }
             for off in 0..self.stores[k].rows.len() {
-                // A lent mob that kept no cut copy has none to check (CAL-2305).
+                // A mob that kept no cut copy has none to check (CAL-2305).
                 if self.skip_marked(k, off) {
                     continue
                 }
@@ -3541,10 +3694,66 @@ impl Entities {
     // (commands, saves, tracking) runs between turns and sees committed state.
     fn source(self, i: usize) -> usize {
         let k = self.home[i]
-        if not self.commanding and ((self.at.reader != none and self.running != some(k)) or self.shot_cause == some(i)) {
+        if self.reads_cut(i) {
             return self.frozen_store_for(k, self.offset[i], "source")
         }
         return k
+    }
+
+    // Whether a read of the row `i` finds it as the cut held it, not its live row.
+    fn reads_cut(self, i: usize) -> bool {
+        return not self.commanding and ((self.at.reader != none and self.running != some(self.home[i])) or self.shot_cause == some(i))
+    }
+
+    // Whether the hot row `i`, where it's valid, may answer for a read of the row: it follows the
+    // live row, so not where `source` gives the cut's (CAL-2677).
+    fn reads_hot(self, i: usize) -> bool {
+        return i < self.hot.len() and not (self.cut_active and self.reads_cut(i))
+    }
+
+    /// Whether a read of the entity `id` now goes by its hot row, for a test (CAL-2677).
+    pub fn reads_hot_for_test(self, id: i32) -> bool {
+        let i = self.at.get(id) else return false
+        return self.reads_hot(i) and self.hot[i].valid
+    }
+
+    // The row `i` was pushed in place, `Entity.push`, so its tracker is to send it.
+    fn hot_pushed(mut self, i: usize) {
+        if i < self.hot.len() {
+            self.hot[i].needs_sync = true
+            self.hot[i].falling_clean = false
+        }
+    }
+
+    // With CALCITE_CHECK_ENTITIES set, stops the server where a valid hot row isn't what its live
+    // row makes (CAL-2677). One may ask for a send its row doesn't need.
+    fn check_hot(self, phase: str) {
+        if not self.check_entities {
+            return
+        }
+        for i in 0..self.hot.len() {
+            var had = self.hot[i]
+            if not had.valid {
+                continue
+            }
+            let row = self.stores[self.home[i]].rows[self.offset[i]] else panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is valid with no live row")
+            var now = hot_of_entity(row.value!)
+            if had.needs_sync {
+                had.needs_sync = now.needs_sync
+            }
+            if not had.falling_clean {
+                had.falling_clean = now.falling_clean
+            }
+            had.iso_pure = now.iso_pure
+            had.iso_wide = now.iso_wide
+            let at = self.section_of.get(now.entity_id)
+            now.has_sec = at != none
+            now.sec_key = at ?? had.sec_key
+            // One at a NaN place equals nothing, itself included.
+            if had != now and now == now {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is {had}, its live row makes {now}")
+            }
+        }
     }
 
     pub fn set_check_entities(mut self, on: bool) {
@@ -3887,6 +4096,7 @@ impl Entities {
         if self.cut_active {
             panic("Entities.migrate called during an active tick cut")
         }
+        self.unsee_all()
         var next = List<EntityStore>()
         for _ in 0..size {
             next.push(EntityStore())
@@ -3969,6 +4179,7 @@ impl Entities {
     pub fn end_owner(mut self) {
         let k = self.running.take() else return
         self.stores[k].cursor = self.cursor
+        self.check_hot("end_owner")
         if self.oracle != none {
             self.verify_oracle("end_owner")
         }
@@ -4008,6 +4219,20 @@ impl Entities {
         return any_worn_enchanted(m.located_worn, items)
     }
 
+    // Whether the mob `a` may be lent to a worker, whatever its chunk and its paths: a `worker_mob`
+    // in no portal, with no enchanted gear, no gear at all as a sulfur cube, and no plugin's claim on
+    // its combat.
+    fn may_lend<W: Wearing>(self, a: Mob, items: W) -> bool {
+        if a.living.body.portal_process != none {
+            return false
+        }
+        let has_equip = wears_any(a.living.equipment) or wears_any(a.located_worn)
+        if has_equip and (a.species == SULFUR_CUBE or any_worn_enchanted(a.living.equipment, items) or any_worn_enchanted(a.located_worn, items)) {
+            return false
+        }
+        return worker_mob(a) and not self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS)
+    }
+
     /// Combined single-lookup head inspection for an owner queue:
     /// returns `(0u8, 0)` when idle, `(1u8, id)` when worker-eligible, or `(2u8, id)` when coordinator-only.
     pub fn inspect_head<B: EntityTicking, W: Wearing>(self, before: u64, blocks: B, items: W, physics: bool, paths: bool) -> (u8, i32) {
@@ -4025,14 +4250,7 @@ impl Entities {
         if paths and blocks.serial_paths(a.living.kind) {
             return (2u8, id)
         }
-        if a.living.body.portal_process != none {
-            return (2u8, id)
-        }
-        let has_equip = wears_any(a.living.equipment) or wears_any(a.located_worn)
-        if has_equip and (a.species == SULFUR_CUBE or any_worn_enchanted(a.living.equipment, items) or any_worn_enchanted(a.located_worn, items)) {
-            return (2u8, id)
-        }
-        if not worker_mob(a) or self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS) or (physics and blocks.serial_travel(a.living.kind)) {
+        if not self.may_lend(a, items) or (physics and blocks.serial_travel(a.living.kind)) {
             return (2u8, id)
         }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
@@ -4111,6 +4329,9 @@ impl Entities {
         }
         self.stores[k].rows[self.offset[i]] = row
         var effect = ctx.stores[0].yielded.take()!
+        if settled(effect.value.pause) {
+            self.refresh_hot_at(i)
+        }
         effect.value.at = i
         if let info = sample {
             effect.value.sample = some((info, elapsed))
@@ -4528,6 +4749,9 @@ impl Entities {
         let id = p.body.id
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let place = self.home.len()
+        if p.body.removed or self.by_uuid.contains(p.body.uuid) {
+            self.uuids_untold = true
+        }
         if not p.body.removed {
             self.by_uuid.insert(p.body.uuid, id)
         }
@@ -6463,9 +6687,8 @@ impl Entities {
     /// `requiresCustomPersistence`, in the order they came, as `createState` counts them.
     pub fn counted(self) -> List<(i32, i32, f64, f64, f64, i32)> {
         var out = List<(i32, i32, f64, f64, f64, i32)>()
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid {
                     if h.counted_mob {
@@ -6680,6 +6903,9 @@ impl Entities {
             known.remove(k)
         }
         self.accessible = some(known)
+        if not had_set or open != was {
+            self.listeners_known = none
+        }
         if not had_set {
             self.hopper_gen += 1
             self.sec_moved_all = true
@@ -6858,6 +7084,39 @@ impl Entities {
     /// The entity here of the UUID `uuid`, which isn't a player, by its ID, where it isn't gone,
     /// as `getEntity` finds it (CAL-165).
     pub fn id_of_uuid(self, uuid: (i64, i64)) -> i32? {
+        if self.uuids_untold {
+            return self.id_of_uuid_among_all(uuid)
+        }
+        let found = self.id_of_uuid_told(uuid)
+        if self.check_entities {
+            let all = self.id_of_uuid_among_all(uuid)
+            if found != all {
+                panic("CALCITE_CHECK_ENTITIES (id_of_uuid): {found} by the index, {all} among all")
+            }
+        }
+        return found
+    }
+
+    // `id_of_uuid` by `by_uuid`, which has everyone here (CAL-2665).
+    fn id_of_uuid_told(self, uuid: (i64, i64)) -> i32? {
+        if let id = self.by_uuid.get(uuid) {
+            if let row = self.at.get(id) {
+                var here = false
+                if let s = self.skipped_read(row) {
+                    here = s.uuid == uuid and not s.removed
+                } else if let e = self.stores[self.source(row)].rows[self.offset[row]] {
+                    let b = body_of(e.value!)
+                    here = b.uuid == uuid and not b.removed
+                }
+                if here and not self.hidden(id) {
+                    return some(id)
+                }
+            }
+        }
+        return self.departed_id(uuid)
+    }
+
+    fn id_of_uuid_among_all(self, uuid: (i64, i64)) -> i32? {
         for id in self.in_arrival_order() {
             if self.players_in.contains(id) {
                 continue
@@ -8077,6 +8336,9 @@ impl Entities {
         let id = p.body.id
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let place = self.home.len()
+        if p.body.removed or self.by_uuid.contains(p.body.uuid) {
+            self.uuids_untold = true
+        }
         if not p.body.removed {
             self.by_uuid.insert(p.body.uuid, id)
         }
@@ -8529,6 +8791,56 @@ impl Entities {
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Fangs(p)))
     }
 
+    // Whether `by_uuid` has every entity here by its UUID.
+    fn uuids_all_told(self) -> bool {
+        for (id, row) in self.at.live {
+            let e = self.stores[self.home[row]].rows[self.offset[row]] else return false
+            if self.by_uuid.get(body_of(e.value!).uuid) != some(id) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // The rows, from the first up to the second, that may hold the entity of the UUID `uuid`, so
+    // that looking for it goes through no others: its own, none where there's none here, and
+    // every one where `by_uuid` can't say (CAL-2665). One gone since the cut is still in its row
+    // for the other owners.
+    fn uuid_rows(self, uuid: (i64, i64)) -> (usize, usize) {
+        let (first, end) = self.uuid_rows_told(uuid)
+        if self.check_entities {
+            for row in 0..self.home.len() {
+                if row >= first and row < end {
+                    continue
+                }
+                let there = if let s = self.skipped_read(row) { s.uuid } else if let e = self.stores[self.source(row)].rows[self.offset[row]] { body_of(e.value!).uuid } else { continue }
+                if there == uuid {
+                    panic("CALCITE_CHECK_ENTITIES (uuid_rows): row {row} has {uuid} and {first}..{end} was told")
+                }
+            }
+        }
+        return (first, end)
+    }
+
+    fn uuid_rows_told(self, uuid: (i64, i64)) -> (usize, usize) {
+        if self.uuids_untold {
+            return (0, self.home.len())
+        }
+        let gone = self.at.departed_uuid.get(uuid)
+        if let id = self.by_uuid.get(uuid) {
+            // One of the same UUID that went since the cut may have its row before.
+            if gone != none {
+                return (0, self.home.len())
+            }
+            let row = self.at.get(id) else return (0, self.home.len())
+            return (row, row + 1)
+        }
+        if let (_, row) = gone {
+            return (row, row + 1)
+        }
+        return (0, 0)
+    }
+
     /// The living entity of the UUID `uuid` here, a mob or an armor stand, not gone, by its ID,
     /// as `EntityReference.getLivingEntity` finds an owner (CAL-200).
     pub fn living_by_uuid(self, uuid: (i64, i64)) -> i32? {
@@ -8536,7 +8848,8 @@ impl Entities {
             let id = self.id_with_uuid(uuid) else return none
             return if self.is_mob(id) or self.is_stand(id) { some(id) } else { none }
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(uuid)
+        for row in first..end {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(__mb90) => {
@@ -8812,12 +9125,6 @@ impl Entities {
                 self.item_ids.insert(id)
                 self.non_mob_source_ids.push(id)
             },
-            Entity.Mob(__mb94) => {
-                let m = __mb94.value else panic("empty mob")
-                if m.species == ENDERMITE {
-                    self.endermite_ids.insert(id)
-                }
-            },
             Entity.Cart(_) => self.hopper_gen += 1,
             Entity.Boat(_) => self.hopper_gen += 1,
             Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) | Entity.Stand(_) | Entity.Hanging(_) | Entity.Knot(_) => {
@@ -8842,16 +9149,6 @@ impl Entities {
         }
         if is_iron_golem and not self.iron_golem_ids.contains(id) {
             self.iron_golem_ids.push(id)
-        }
-        let is_cat_prey = match e {
-            Entity.Mob(__mb95) => {
-                let m = __mb95.value else panic("empty mob")
-                m.species == RABBIT or m.species == TURTLE
-            },
-            _ => false,
-        }
-        if is_cat_prey and not self.cat_prey_ids.contains(id) {
-            self.cat_prey_ids.push(id)
         }
         if is_llama and not self.llama_ids.contains(id) {
             self.llama_ids.push(id)
@@ -8905,6 +9202,7 @@ impl Entities {
         if not new_body.removed {
             var replace = true
             if let prev_id = self.by_uuid.get(new_body.uuid) {
+                self.uuids_untold = true
                 if let prev_idx = self.at.get(prev_id) {
                     if let prev_e = self.stores[self.source(prev_idx)].rows[self.offset[prev_idx]] {
                         if not removed_of(prev_e.value!) {
@@ -8916,6 +9214,8 @@ impl Entities {
             if replace {
                 self.by_uuid.insert(new_body.uuid, id)
             }
+        } else {
+            self.uuids_untold = true
         }
         let hot_entry = hot_of_entity(e)
         self.at.put_live(id, place)
@@ -9104,7 +9404,6 @@ impl Entities {
             self.items_gone.insert(id, item_stack)
         }
         self.item_ids.remove(id)
-        self.endermite_ids.remove(id)
         if self.iron_golem_ids.contains(id) {
             var kept_golems = List<i32>()
             for g in self.iron_golem_ids {
@@ -9113,15 +9412,6 @@ impl Entities {
                 }
             }
             self.iron_golem_ids = kept_golems
-        }
-        if self.cat_prey_ids.contains(id) {
-            var kept_cp = List<i32>()
-            for g in self.cat_prey_ids {
-                if g != id {
-                    kept_cp.push(g)
-                }
-            }
-            self.cat_prey_ids = kept_cp
         }
         if let u = owned_by {
             if not self.unloading {
@@ -9275,7 +9565,7 @@ impl Entities {
             }
         }
         self.invalidate_hot(i)
-        // A lent mob that kept no cut copy keeps none as it goes; the departed lookups above still
+        // A mob that kept no cut copy keeps none as it goes; the departed lookups above still
         // find it, and stop at it as any read of it at the cut does (CAL-2305).
         if existed_at_cut and self.stores[self.width + k].rows[off] == none and not (self.skipping and self.skip_marked(k, off)) {
             if let removed_bx = self.stores[k].rows[off].take() {
@@ -9546,7 +9836,8 @@ impl Entities {
             if found {
                 continue
             }
-            for n in a.near {
+            for held in a.near {
+                let n = held.value
                 if n.id == w and n.species == PLAYER {
                     var last = n
                     last.alive = false
@@ -9752,7 +10043,7 @@ impl Entities {
         } else if not self.plugin_goal_ids.is_empty() {
             self.plugin_goal_ids.remove(id)
         }
-        if not self.cut_active and i < self.hot.len() {
+        if i < self.hot.len() {
             if let e = bx.value {
                 if let Entity.Mob(__mb107) = e {
                     let m = __mb107.value else panic("empty mob")
@@ -9810,7 +10101,7 @@ impl Entities {
         } else if not self.plugin_goal_ids.is_empty() {
             self.plugin_goal_ids.remove(id)
         }
-        if not self.cut_active and i < self.hot.len() {
+        if i < self.hot.len() {
             let old_has_sec = self.hot[i].has_sec
             let old_sec_key = self.hot[i].sec_key
             var he = hot_of_entity(wrapped)
@@ -10324,7 +10615,7 @@ impl Entities {
         var out = List<i32>()
         for key in secs {
             if let ids = self.non_player_sections.find(key) {
-                for (id, _) in ids {
+                for (id, _, _) in ids {
                     if id != i32.MIN {
                         out.push(id)
                     }
@@ -10343,7 +10634,7 @@ impl Entities {
                 }
             }
             let sec = self.non_player_sections.find(sec_key) else continue
-            for (id, _) in sec {
+            for (id, _, _) in sec {
                 if id == i32.MIN {
                     continue
                 }
@@ -10748,7 +11039,7 @@ impl Entities {
     /// (`needs_sync`, plus `effects_dirty` for living entities), for fast-skipping idle trackers.
     pub fn track_state(self, id: i32) -> (i32, i32, i32, bool)? {
         let idx = self.at.get(id) else return none
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 return some((i32.saturate(h.x.floor()) >> 4, i32.saturate(h.y.floor()) >> 4, i32.saturate(h.z.floor()) >> 4, h.needs_sync))
@@ -11300,7 +11591,7 @@ impl Entities {
             }
             let idx = self.at.get(id) else continue
             let tr_sec_changed = tr.section_changed
-            if not self.cut_active and idx < self.hot.len() {
+            if self.reads_hot(idx) {
                 let h = self.hot[idx]
                 if h.valid {
                     if not tr_sec_changed and not ticking and not h.needs_sync {
@@ -12052,7 +12343,7 @@ impl Entities {
     /// Whether a player touching mob `id` can have any effect (pufferfish, sulfur cube, or hurting slime).
     pub fn mob_touch_needed(self, id: i32) -> bool {
         let idx = self.at.get(id) else return false
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 return h.can_player_touch
@@ -12089,7 +12380,7 @@ impl Entities {
     /// Combined `(x, z, needs_settle)` lookup for `items_see` fast scan.
     pub fn track_place(self, id: i32) -> (f64, f64, bool)? {
         let idx = self.at.get(id) else return none
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
@@ -12104,7 +12395,7 @@ impl Entities {
 
     /// Fast `(x, z, needs_settle)` lookup using a cached `Entities.hot` index hint.
     pub fn track_place_hint(self, id: i32, hint: mut usize) -> (f64, f64, bool)? {
-        if not self.cut_active and hint < self.hot.len() {
+        if self.reads_hot(hint) {
             let h = self.hot[hint]
             if h.valid and h.entity_id == id {
                 let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
@@ -12113,7 +12404,7 @@ impl Entities {
         }
         let idx = self.at.get(id) else return none
         hint = idx
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 let needs = not h.removed and (not h.has_sec or h.sec_key != h.pos_sec_key)
@@ -16146,11 +16437,13 @@ impl Entities {
                 push_in_place(mut ent, x, y, z)
             }
         }
+        self.hot_pushed(i)
     }
 
     pub fn push_tnt_free(mut self, id: i32, x: f64, y: f64, z: f64) -> bool {
         let i = self.at.get(id) else return true
         self.ensure_frozen_handle(i)
+        self.hot_pushed(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 if let Entity.Tnt(p) = mut ent {
@@ -16168,6 +16461,7 @@ impl Entities {
     pub fn push_tnt_free_at(mut self, idx: usize, id: i32, x: f64, y: f64, z: f64) -> bool {
         if idx < self.home.len() {
             self.ensure_frozen_handle(idx)
+            self.hot_pushed(idx)
             if let bx = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let ent = mut bx.value {
                     if let Entity.Tnt(p) = mut ent {
@@ -17228,7 +17522,7 @@ impl Entities {
                     let sec = self.non_player_sections.find(key) else continue
                     var acc_checked = false
                     var acc_ok = false
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                             continue
                         }
@@ -17241,7 +17535,7 @@ impl Entities {
                             continue
                         }
                         var hit = false
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17302,7 +17596,7 @@ impl Entities {
                         continue
                     }
                     let sec = self.non_player_sections.find(key) else continue
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                             continue
                         }
@@ -17314,7 +17608,7 @@ impl Entities {
                         if not all_local and self.nonlocal(idx) {
                             continue
                         }
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17374,7 +17668,7 @@ impl Entities {
                     if not self.chunk_accessible(ck) {
                         continue
                     }
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if has_thrown and self.thrown_off.contains(id) {
                             continue
                         }
@@ -17386,7 +17680,7 @@ impl Entities {
                         if not all_local and self.nonlocal(idx) {
                             continue
                         }
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (1 | 2 | 8 | 16)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17439,7 +17733,7 @@ impl Entities {
                         continue
                     }
                     let sec = self.non_player_sections.find(key) else continue
-                    for (id, cached_idx) in sec {
+                    for (id, _, cached_idx) in sec {
                         if has_thrown and self.thrown_off.contains(id) {
                             continue
                         }
@@ -17451,7 +17745,7 @@ impl Entities {
                         if not all_local and self.nonlocal(idx) {
                             continue
                         }
-                        if not self.cut_active and idx < self.hot.len() {
+                        if self.reads_hot(idx) {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (1 | 2 | 8 | 16)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
@@ -17654,8 +17948,8 @@ impl Entities {
         }
     }
 
-    fn scan_found_section_np(self, sec: List<(i32, usize)>, b: Aabb, except: i32, kinds: i32, has_thrown: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
-        for (id, cached_idx) in sec {
+    fn scan_found_section_np(self, sec: List<(i32, i32, usize)>, b: Aabb, except: i32, kinds: i32, has_thrown: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
+        for (id, _, cached_idx) in sec {
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
             }
@@ -17667,7 +17961,7 @@ impl Entities {
             if not all_local and self.nonlocal(idx) {
                 continue
             }
-            if not self.cut_active and idx < self.hot.len() {
+            if self.reads_hot(idx) {
                 let h = self.hot[idx]
                 if h.valid {
                     if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
@@ -17716,9 +18010,9 @@ impl Entities {
     }
 
     fn resolve_section_idx(self, id: i32, cached_idx: u32) -> usize? {
-        if not self.cut_active and self.at.reader == none and cached_idx != u32.MAX {
+        if cached_idx != u32.MAX {
             let ci = usize(cached_idx)
-            if ci < self.hot.len() and self.hot[ci].valid and self.hot[ci].entity_id == id {
+            if self.reads_hot(ci) and self.hot[ci].valid and self.hot[ci].entity_id == id {
                 return some(ci)
             }
         }
@@ -17794,7 +18088,7 @@ impl Entities {
         if nonlocal != remote {
             return
         }
-        if not self.cut_active and idx < self.hot.len() {
+        if self.reads_hot(idx) {
             let h = self.hot[idx]
             if h.valid {
                 if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
@@ -18017,6 +18311,7 @@ impl Entities {
         }
         self.team_rules = rules
         self.player_teams = players
+        self.unsee_all()
         if need_team_pass {
             for i in 0..self.home.len() {
                 var same = true
@@ -18258,6 +18553,10 @@ impl Entities {
 
     /// Starts a tick of the entities there are now.
     pub fn begin_tick(mut self) {
+        self.unsee_all()
+        if self.uuids_untold {
+            self.uuids_untold = not self.uuids_all_told()
+        }
         self.end_stuck = none
         if not self.check_entities_init {
             self.check_entities_init = true
@@ -18275,14 +18574,14 @@ impl Entities {
         self.iso_early_ran = false
         self.iso_late_ran = false
         self.iso_done.clear()
-        if self.width == 1 {
-            for i in 0..self.hot.len() {
-                if not self.hot[i].valid {
-                    self.refresh_hot_at(i)
-                }
+        for i in 0..self.hot.len() {
+            if not self.hot[i].valid {
+                self.refresh_hot_at(i)
             }
         }
+        self.check_hot("begin_tick")
         if self.width > 1 {
+            self.unsee_all()
             self.cut_active = true
             self.cut_chunks_saved.clear()
             self.cut_sections_saved.clear()
@@ -18411,15 +18710,6 @@ impl Entities {
             }
         }
         self.iron_golem_ids.truncate(wig)
-        var wcp: usize = 0
-        for i in 0..self.cat_prey_ids.len() {
-            let cid = self.cat_prey_ids[i]
-            if self.at.contains(cid) {
-                self.cat_prey_ids[wcp] = cid
-                wcp += 1
-            }
-        }
-        self.cat_prey_ids.truncate(wcp)
         var wch: usize = 0
         for i in 0..self.chicken_ids.len() {
             let cid = self.chicken_ids[i]
@@ -18722,7 +19012,7 @@ impl Entities {
     // 0 where it isn't known, and its ID in its low half, which a crash report names it by, as
     // vanilla's `Entity Type` and `Entity ID` (CAL-1048).
     fn enter(mut self, i: usize) {
-        if self.crash_test == none and not self.cut_active and i < self.hot.len() {
+        if self.crash_test == none and self.reads_hot(i) {
             let h = self.hot[i]
             if h.valid and h.kind_bit == 8 and h.species >= 0 and h.species < 4096 {
                 let pos = BlockPos { x: i32.saturate(h.x.floor()), y: i32.saturate(h.y.floor()), z: i32.saturate(h.z.floor()) }.pack()
@@ -19307,7 +19597,7 @@ impl Entities {
             var found_res: (i32, bool, i32, i32, i32, usize)? = none
             var stop_now = false
             var hot_handled = false
-            if not self.cut_active and not need_type and ci < self.hot.len() {
+            if self.reads_hot(ci) and not need_type {
                 let h = self.hot[ci]
                 if h.valid {
                     if h.entered >= before {
@@ -19392,7 +19682,7 @@ impl Entities {
                         if not can_skip {
                             var slow = false
                             var slow_done = false
-                            if not self.cut_active and ci < self.hot.len() {
+                            if self.reads_hot(ci) {
                                 let h = self.hot[ci]
                                 if h.valid and h.fast_not_slow {
                                     slow_done = true
@@ -19422,7 +19712,7 @@ impl Entities {
     }
 
     fn classify_fast_row(self, id: i32, idx: usize, need_type: bool, codecs: ItemCodecs) -> (i32, bool, i32, i32, i32, usize)? {
-        if not self.cut_active and not need_type and idx < self.hot.len() {
+        if self.reads_hot(idx) and not need_type {
             let h = self.hot[idx]
             if h.valid and h.fast_not_slow {
                 return some((id, false, -1, i32.saturate(h.x.floor()) >> 4, i32.saturate(h.z.floor()) >> 4, idx))
@@ -20030,7 +20320,7 @@ impl Entities {
         let next_id = self.scheduled(self.cursor) else return false
         let i = self.at[next_id]
         self.enter(i)
-        let early_stop = if not self.cut_active and i < self.hot.len() and self.hot[i].valid {
+        let early_stop = if self.reads_hot(i) and self.hot[i].valid {
             self.hot[i].entered >= before
         } else {
             match self.stores[self.source(i)].rows[self.offset[i]] {
@@ -20050,7 +20340,7 @@ impl Entities {
         if self.stuck == some(next_id) {
             self.stuck = none
         }
-        let need_open = if not self.cut_active and i < self.hot.len() and self.hot[i].valid {
+        let need_open = if self.reads_hot(i) and self.hot[i].valid {
             let h = self.hot[i]
             if h.kind_bit == 32 {
                 true
@@ -20114,7 +20404,7 @@ impl Entities {
                 return true
             }
         }
-        var held_bx = self.take_live_row(i) else return false
+        var held_bx = self.take_turn_row(i, codecs) else return false
         if need_open {
             if let e = mut held_bx.value {
                 open_in_place(mut e, open, end_open, self.pearls_kept)
@@ -23327,6 +23617,7 @@ impl Entities {
             }
             if has_no_passengers {
                 self.ensure_frozen_handle(oidx)
+                self.hot_pushed(oidx)
                 if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -23443,6 +23734,8 @@ impl Entities {
         var new_fast = false
         var new_veh = false
         var new_has_own_box = false
+        var new_portal = false
+        var new_end = false
         if let ent = mut bx.value {
             if let Entity.Falling(p) = mut ent {
                 was_falling = true
@@ -23500,6 +23793,8 @@ impl Entities {
                 new_fast = p.body.portal_process == none
                 new_veh = p.body.vehicle != none
                 new_has_own_box = p.body.own_box != none
+                new_portal = p.body.portal_open
+                new_end = p.body.end_open
                 if lands and p.body.moved_away {
                     self.fell_away.push(p.copy())
                 }
@@ -23513,7 +23808,7 @@ impl Entities {
         if removed {
             self.remove(id)
         } else {
-            if not self.cut_active and i < self.hot.len() {
+            if i < self.hot.len() {
                 if new_has_own_box {
                     self.refresh_hot_at(i)
                 } else {
@@ -23524,6 +23819,8 @@ impl Entities {
                     self.hot[i].falling_clean = new_clean
                     self.hot[i].fast_not_slow = new_fast
                     self.hot[i].has_vehicle = new_veh
+                    self.hot[i].portal_open = new_portal
+                    self.hot[i].end_open = new_end
                     self.hot[i].pos_sec_key = key
                     self.hot[i].x = new_x
                     self.hot[i].y = new_y
@@ -23921,7 +24218,8 @@ impl Entities {
             let id = self.id_with_uuid(u) else return none
             return self.homing_at(id)
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(u)
+        for row in first..end {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(__mb307) => {
@@ -25273,13 +25571,21 @@ impl Entities {
         if victim == a.living.body.id {
             return not a.living.body.removed and a.living.health() > 0.0f32
         }
-        if self.is_mob(victim) {
-            let m = self.mob(victim)
-            return not m.living.body.removed and m.living.health() > 0.0f32
-        }
-        if self.is_stand(victim) {
-            let s = self.stand(victim)
-            return not s.living.body.removed and s.living.health() > 0.0f32
+        // Read where it is, not from a copy of the whole mob (CAL-2665).
+        if let row = self.at.get(victim) {
+            if let e = self.stores[self.source(row)].rows[self.offset[row]] {
+                match e.value! {
+                    Entity.Mob(boxed) => {
+                        let m = boxed.value else panic("empty mob")
+                        return not m.living.body.removed and m.living.health() > 0.0f32
+                    },
+                    Entity.Stand(boxed) => {
+                        let s = boxed.value else panic("empty stand")
+                        return not s.living.body.removed and s.living.health() > 0.0f32
+                    },
+                    _ => {},
+                }
+            }
         }
         for p in players {
             if p.id == victim {
@@ -25325,9 +25631,8 @@ impl Entities {
         var hurters = List<(i64, i64)>()
         var seeking = List<(i32, (i32, i32, i32))>()
         var has_thrown = false
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid and not h.begin_scan_interesting {
                     continue
@@ -25371,9 +25676,8 @@ impl Entities {
     pub fn targets_away(mut self) -> List<i32> {
         var out = List<i32>()
         self.dependency_rows += self.home.len()
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid and not h.has_target {
                     continue
@@ -25406,9 +25710,8 @@ impl Entities {
     pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
-        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
-            if use_hot {
+            if self.reads_hot(row) {
                 let h = self.hot[row]
                 if h.valid and not h.owner_away_maybe {
                     continue
@@ -25576,7 +25879,8 @@ impl Entities {
                 return some(OwnerView { id: p.id, bounds: bounds, player: true, team: p.side.team, friendly_fire: p.friendly_fire, eye: (p.x, p.y + f64(p.eyes), p.z), returnable: not p.dead and not p.spectator, stack: stack })
             }
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(u)
+        for row in first..end {
             if let s = self.skipped_read(row) {
                 if s.uuid != u or s.removed {
                     continue
@@ -26263,7 +26567,8 @@ impl Entities {
                 return some(player_holding(Held { id: p.id, uuid: u, player: true, object: p.object }, p))
             }
         }
-        for row in 0..self.home.len() {
+        let (first, end) = self.uuid_rows(u)
+        for row in first..end {
             if let s = self.skipped_read(row) {
                 if s.uuid != u or s.removed {
                     continue
@@ -26335,7 +26640,7 @@ impl Entities {
                 },
                 _ => none,
             }
-            if not self.cut_active and i < self.hot.len() {
+            if i < self.hot.len() {
                 if let MobPause.FastSlime((_, fkey, _)) = paused {
                     if let ev_h = bx.value {
                         if let Entity.Mob(__mb343) = ev_h {
@@ -26344,14 +26649,7 @@ impl Entities {
                         }
                     }
                 } else {
-                    let do_hot = match paused {
-                        none => true,
-                        some(MobPause.PutBack((_, do_rm))) => not do_rm,
-                        some(MobPause.DonePlain(_)) => true,
-                        some(MobPause.Done(d)) => not d.value.removed and not d.value.moved_away and not d.value.converting,
-                        _ => false,
-                    }
-                    if do_hot {
+                    if settled(paused) {
                         if let ev_h = bx.value {
                             if let Entity.Mob(__mb344) = ev_h {
                                 let mh = __mb344.value else panic("empty mob")
@@ -26648,14 +26946,13 @@ impl Entities {
             if sec.len() == 1usize and sec[0].0 == id {
                 return true
             }
-            if not self.cut_active and self.thrown_off.is_empty() and (self.running == none or self.commanding) {
-                let hlen = self.hot.len()
+            if self.thrown_off.is_empty() {
                 var all_hot_clear = true
-                for (oid, cached_idx) in sec {
+                for (oid, _, cached_idx) in sec {
                     if oid == id {
                         continue
                     }
-                    if cached_idx < hlen {
+                    if self.reads_hot(cached_idx) {
                         let h = self.hot[cached_idx]
                         if h.valid {
                             if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > bb.min_x and h.min_x < bb.max_x and h.max_z > bb.min_z and h.min_z < bb.max_z and h.max_y > bb.min_y and h.min_y < bb.max_y {
@@ -26831,7 +27128,7 @@ impl Entities {
         self.villager_player_nears.clear()
         self.villager_player_nears.reserve(players.len())
         for pi in 0..players.len() {
-            self.villager_player_nears.push(player_near_flags(players[pi], kind, false, false, false, false, false))
+            self.villager_player_nears.push(Shared(player_near_tagged(players[pi], kind, PlayerTags {})))
         }
         self.villager_player_nears_kind = kind
         self.villager_player_nears_ready = true
@@ -27100,29 +27397,29 @@ impl Entities {
             if a.wants_prey() and (not a.no_ai() or a.species == PUFFERFISH or a.species == TRADER_LLAMA or a.species == WITHER_BOSS) {
                 a.prey = self.prey_near(a, lf)
                 if let wanted = a.target {
-                    if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.id == wanted) {
+                    if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
                         for p in self.away {
                             if p.id == wanted {
-                                a.prey.push(p.copy())
+                                a.prey.push(Shared(p.copy()))
                             }
                         }
                     }
                 }
                 if let wanted = a.defended() {
-                    if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.id == wanted) {
+                    if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
                         for p in self.away {
                             if p.id == wanted {
-                                a.prey.push(p.copy())
+                                a.prey.push(Shared(p.copy()))
                             }
                         }
                     }
                 }
                 if squid_kind(a.species) {
                     if let who = a.living.hurt_by_mob {
-                        if not players.any(|q| q.uuid == some(who)) and not a.prey.any(|q| q.uuid == some(who)) {
+                        if not players.any(|q| q.uuid == some(who)) and not a.prey.any(|q| q.value.uuid == some(who)) {
                             for p in self.away {
                                 if p.uuid == some(who) {
-                                    a.prey.push(p.copy())
+                                    a.prey.push(Shared(p.copy()))
                                 }
                             }
                         }
@@ -27327,39 +27624,39 @@ impl Entities {
             if let o = a.owner_in(players) {
                 for foe in [o.hurt_by, o.hurt_mob] {
                     let wanted = foe else continue
-                    if wanted == id or not self.at.contains(wanted) or a.prey.any(|p| p.id == wanted) {
+                    if wanted == id or not self.at.contains(wanted) or a.prey.any(|p| p.value.id == wanted) {
                         continue
                     }
                     let slot = self.stores[self.source(self.at[wanted])].rows[self.offset[self.at[wanted]]] else continue
                     let Entity.Mob(__mb351) = slot.value else continue
                     let m2 = __mb351.value else panic("empty mob")
-                    a.prey.push(self.mob_follower(m2))
+                    a.prey.push(Shared(self.mob_follower(m2)))
                 }
             }
             if let wanted = a.target {
-                if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.id == wanted) {
+                if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
                     for p in self.away {
                         if p.id == wanted {
-                            a.prey.push(p.copy())
+                            a.prey.push(Shared(p.copy()))
                         }
                     }
                 }
             }
             if let wanted = a.defended() {
-                if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.id == wanted) {
+                if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
                     for p in self.away {
                         if p.id == wanted {
-                            a.prey.push(p.copy())
+                            a.prey.push(Shared(p.copy()))
                         }
                     }
                 }
             }
             if squid_kind(a.species) {
                 if let who = a.living.hurt_by_mob {
-                    if not players.any(|q| q.uuid == some(who)) and not a.prey.any(|q| q.uuid == some(who)) {
+                    if not players.any(|q| q.uuid == some(who)) and not a.prey.any(|q| q.value.uuid == some(who)) {
                         for p in self.away {
                             if p.uuid == some(who) {
-                                a.prey.push(p.copy())
+                                a.prey.push(Shared(p.copy()))
                             }
                         }
                     }
@@ -27387,6 +27684,16 @@ impl Entities {
                 a.near_went = self.hurt_by_went(a, lf, players)
                 a.near_away = self.trackers_away(a, lf, players)
                 a.near = self.brain_near(a, lf, players)
+                a.check_near = self.check_entities
+                if self.check_entities {
+                    var ids = Set<i32>()
+                    for n in a.near {
+                        if ids.contains(n.value.id) {
+                            panic("CALCITE_CHECK_ENTITIES (brain_near): {id} has {n.value.id} near it twice")
+                        }
+                        ids.insert(n.value.id)
+                    }
+                }
                 if a.species == WARDEN {
                     a.vibration_owners_away = self.warden_owners_away(a)
                 }
@@ -28023,6 +28330,37 @@ impl Entities {
         return bred
     }
 
+    // What a held brain read of `was` near it, where it is and how it looks now, and dead or gone
+    // where it is.
+    fn near_since(self, was: Near, players: List<Follower>) -> Near {
+        var n = was
+        if not self.contains(n.id) and not players.any(|p| p.id == n.id) {
+            n.alive = false
+            n.gone = true
+            return n
+        }
+        if not n.alive {
+            return n
+        }
+        if self.is_mob(n.id) {
+            if not self.mob_alive(n.id) {
+                n.alive = false
+            }
+        } else if players.any(|p| p.id == n.id and p.dead) {
+            n.alive = false
+        }
+        if let eyes = self.mob_eyes(n.id) {
+            n.eyes = eyes
+        }
+        if let (x, y, z, bounds) = self.mob_place(n.id) {
+            n.x = x
+            n.y = y
+            n.z = z
+            n.bounds = bounds
+        }
+        return n
+    }
+
     // Stage 6: `tick_rest` in place on `a: mut Mob`, returning `MobPause` for `tick_mob_box` to
     // put `Box<Entity?>` back and run post-put-back callbacks (CAL-589).
     fn tick_mob_rest_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, entered: bool, bred_before: bool, after_squid: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> MobPause {
@@ -28035,42 +28373,7 @@ impl Entities {
         let crossbows = a.species == PIGLIN
         if not after_squid and brained and a.brain_held() {
             for k in 0..a.near.len() {
-                if not self.contains(a.near[k].id) {
-                    var player = false
-                    for p in players {
-                        if p.id == a.near[k].id {
-                            player = true
-                        }
-                    }
-                    if not player {
-                        a.near[k].alive = false
-                        a.near[k].gone = true
-                        continue
-                    }
-                }
-                if not a.near[k].alive {
-                    continue
-                }
-                if self.is_mob(a.near[k].id) {
-                    if not self.mob_alive(a.near[k].id) {
-                        a.near[k].alive = false
-                    }
-                } else {
-                    for p in players {
-                        if p.id == a.near[k].id and p.dead {
-                            a.near[k].alive = false
-                        }
-                    }
-                }
-                if let eyes = self.mob_eyes(a.near[k].id) {
-                    a.near[k].eyes = eyes
-                }
-                if let (x, y, z, bounds) = self.mob_place(a.near[k].id) {
-                    a.near[k].x = x
-                    a.near[k].y = y
-                    a.near[k].z = z
-                    a.near[k].bounds = bounds
-                }
+                a.near[k] = Shared(self.near_since(a.near[k].value, players))
             }
         }
         a.level_random = self.level_random.take()
@@ -29047,10 +29350,10 @@ impl Entities {
                 if let h = hurter {
                     var known = false
                     for p in o.prey {
-                        known = known or p.id == target
+                        known = known or p.value.id == target
                     }
                     if not known {
-                        o.prey.push(h.copy())
+                        o.prey.push(Shared(h.copy()))
                     }
                 }
                 o.alerted_to(target, players)
@@ -29128,10 +29431,10 @@ impl Entities {
                 if let h = hurter {
                     var known = false
                     for p in o.prey {
-                        known = known or p.id == target
+                        known = known or p.value.id == target
                     }
                     if not known {
-                        o.prey.push(h.copy())
+                        o.prey.push(Shared(h.copy()))
                     }
                 }
                 o.shouted_at(target, aggressive, players)
@@ -29188,7 +29491,7 @@ impl Entities {
 
     // What the mob `o`, of ID `id`, is to another's goals, `Kin`; `me` the ID of the mob ticking,
     // taken out of the level, and whether it's alive, as a school's leader may be (CAL-178).
-    fn kin_of_mob(self, id: i32, o: Mob, me: i32, me_alive: bool) -> Kin {
+    pub fn kin_of_mob(self, id: i32, o: Mob, me: i32, me_alive: bool) -> Kin {
         var follower = false
         if let l = o.leader {
             follower = if l == me { me_alive } else { self.mob_alive(l) }
@@ -29281,12 +29584,205 @@ impl Entities {
         return some(self.kin_of_mob(l, o, a.living.body.id, a.living.alive()))
     }
 
+    // The IDs `prey_near` gives the mob `a`, in the order it gives them, `wide` its box grown by
+    // its reach. `found` goes through the sections in the ascending order of their keys, and in
+    // each in the order its entities came, so going through only those that hold a species `a` may
+    // want or a mob it already has to do with, in that order, finds the same ones (CAL-2665).
+    fn prey_ids(self, a: Mob, wide: Aabb) -> List<i32> {
+        let me = a.living.body.id
+        let hurt_uuid = a.living.hurt_by_mob
+        // Those kept whatever their species, where they're in reach.
+        var kept = if a.has_pinned_prey() { a.pinned_prey() } else { List<i32>() }
+        for other in [a.owner_target, a.wololo, a.offered_to] {
+            if let id = other {
+                kept.push(id)
+            }
+        }
+        var trader_holder: i32? = none
+        if a.species == TRADER_LLAMA {
+            if let h = a.leash_holder() {
+                if not h.player and h.knot == none {
+                    trader_holder = some(h.id)
+                    kept.push(h.id)
+                }
+            }
+        }
+        let hurter = if let who = hurt_uuid { self.mob_with_uuid(who) } else { none }
+        if let id = hurter {
+            kept.push(id)
+        }
+        var ids = List<i32>()
+        self.push_prey_in(a, wide, kept, mut ids)
+        if let t = a.target {
+            if t != me and self.at.contains(t) and not ids.contains(t) {
+                ids.push(t)
+            }
+        }
+        // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
+        for t in a.ordered_prey() {
+            if t != me and self.at.contains(t) and not ids.contains(t) {
+                ids.push(t)
+            }
+        }
+        // An iron golem's `offered_to`, the one it offers a flower to, is `OfferFlowerGoal`'s
+        // `entity` (CAL-1257).
+        for other in [a.ranged_target(), a.owner_target, a.wololo, trader_holder, a.offered_to] {
+            let id = other else continue
+            if id != me and self.at.contains(id) and not ids.contains(id) {
+                ids.push(id)
+            }
+        }
+        if let id = hurter {
+            if id != me and not ids.contains(id) {
+                ids.push(id)
+            }
+        }
+        return ids
+    }
+
+    // The mob here of the UUID `who`, whoever's, even one gone this tick whose row is still here.
+    fn mob_with_uuid(self, who: (i64, i64)) -> i32? {
+        if let id = self.by_uuid.get(who) {
+            if let row = self.at.get(id) {
+                if self.mob_row_is(row, who) == some(id) {
+                    return some(id)
+                }
+            }
+        }
+        // A player's is no mob's.
+        if self.online_players.contains(who) {
+            return none
+        }
+        let (first, end) = self.uuid_rows(who)
+        for row in first..end {
+            if let id = self.mob_row_is(row, who) {
+                return some(id)
+            }
+        }
+        return none
+    }
+
+    // The ID of the mob at `row` where its UUID is `who`.
+    fn mob_row_is(self, row: usize, who: (i64, i64)) -> i32? {
+        if let s = self.skipped_read(row) {
+            if s.uuid != who {
+                return none
+            }
+        }
+        let e = self.stores[self.source(row)].rows[self.offset[row]] else return none
+        let Entity.Mob(boxed) = e.value else return none
+        let o = boxed.value else panic("empty mob")
+        return if o.living.body.uuid == who { some(o.living.body.id) } else { none }
+    }
+
+    // Adds to `ids` the mobs other than `a` whose boxes meet `wide`, of a species it may want or
+    // among `kept`, as `found` finds them and in its order.
+    fn push_prey_in(self, a: Mob, wide: Aabb, kept: List<i32>, ids: mut List<i32>) {
+        let reach = SectionSpan {
+            x0: section(wide.min_x - 2.0),
+            y0: section(wide.min_y - 4.0),
+            z0: section(wide.min_z - 2.0),
+            x1: section(wide.max_x + 2.0),
+            y1: section(wide.max_y),
+            z1: section(wide.max_z + 2.0),
+        }
+        var wanted = List<usize>()
+        var listed = 0i64
+        for species in self.species_here {
+            if species == UNSORTED or a.prey_wants_species(species) {
+                let s = usize.wrap(species)
+                wanted.push(s)
+                listed += i64.wrap(self.species_sections[s].counts.len())
+            }
+        }
+        var keys = List<i64>()
+        // Species with more sections than are in reach: those in reach are gone through instead.
+        if listed > reach.sections() {
+            for sx in reach.x0..=reach.x1 {
+                for sz in reach.z0..=reach.z1 {
+                    let secs = self.non_player_chunk_sections.find(ChunkPos { x: sx, z: sz }.pack()) else continue
+                    for key in secs {
+                        if reach.holds(key) {
+                            keys.push(key)
+                        }
+                    }
+                }
+            }
+        } else {
+            for s in wanted {
+                for (key, _) in self.species_sections[s].counts {
+                    if reach.holds(key) {
+                        keys.push(key)
+                    }
+                }
+            }
+        }
+        for id in kept {
+            // A player's section isn't looked through for them: they're no mob.
+            if self.at.contains(id) {
+                if let key = self.section_of.get(id) {
+                    if reach.holds(key) {
+                        keys.push(key)
+                    }
+                }
+            }
+        }
+        if keys.is_empty() {
+            return
+        }
+        if keys.len() > 1 {
+            keys.sort()
+        }
+        let me = a.living.body.id
+        let has_thrown = not self.thrown_off.is_empty()
+        let all_local = self.running == none or self.commanding
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if (i > 0 and keys[i - 1] == key) or not self.chunk_accessible(section_chunk(key).pack()) {
+                continue
+            }
+            let sec = self.non_player_sections.find(key) else continue
+            for (id, species, cached_row) in sec {
+                if species == NOT_MOB or id == me {
+                    continue
+                }
+                let named = kept.contains(id)
+                if not named and species != UNSORTED and not a.prey_wants_species(species) {
+                    continue
+                }
+                if has_thrown and self.thrown_off.contains(id) {
+                    continue
+                }
+                let row = if cached_row == usize(u32.MAX) { self.at.get(id) ?? cached_row } else { cached_row }
+                if row == usize(u32.MAX) or (not all_local and self.nonlocal(row)) {
+                    continue
+                }
+                var in_box = false
+                if not self.cut_active and row < self.hot.len() {
+                    let h = self.hot[row]
+                    if h.valid {
+                        if not (h.min_x < wide.max_x and h.max_x > wide.min_x and h.min_z < wide.max_z and h.max_z > wide.min_z and h.min_y < wide.max_y and h.max_y > wide.min_y) {
+                            continue
+                        }
+                        in_box = true
+                    }
+                }
+                let slot = self.stores[self.source(row)].rows[self.offset[row]] else continue
+                let Entity.Mob(boxed) = slot.value else continue
+                let o = boxed.value else panic("empty mob")
+                if (in_box or mob_intersects(o.living.body, wide)) and (named or a.prey_wants_species(o.species)) {
+                    ids.push(id)
+                }
+            }
+        }
+    }
+
     // The other mobs the mob `a` may take up as its target this tick, or has as one, or that hurt
     // it, as they are to it (CAL-244): those whose boxes meet its own grown by its follow range
     // each way, as `found` finds them, the level's order, which `getEntitiesOfClass` has; then its
     // target and the mob that hurt it wherever they are in the level, as vanilla holds them, which
     // a target goal may keep or take up out of that reach.
-    pub fn prey_near(self, a: Mob, lf: LivingFacts) -> List<Follower> {
+    pub fn prey_near(mut self, a: Mob, lf: LivingFacts) -> List<Shared<Follower>> {
         // An evoker's as far as 16 off, for the vexes it counts and the sheep it may turn red
         // (CAL-200); a wolf's as far as 24, for the llamas it flees, `WolfAvoidEntityGoal`
         // (CAL-201); a fox's as far as 32, for the one who hurt whom it trusts, as far as its
@@ -29298,279 +29794,21 @@ impl Entities {
         let b = a.living.body.bounding_box()
         let wide = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
         let me = a.living.body.id
-        let hurt_uuid = a.living.hurt_by_mob
-        let owner_t = a.owner_target
-        let wololo = a.wololo
-        let offered = a.offered_to
-        var trader_holder: i32? = none
-        if a.species == TRADER_LLAMA {
-            if let h = a.leash_holder() {
-                if not h.player and h.knot == none {
-                    trader_holder = some(h.id)
-                }
-            }
-        }
-        var hurt_found = false
-        var ids = List<i32>()
-        var used_golem_fast = false
-        let is_cube = cube_kind(a.species)
-        let is_cat = a.species == CAT
-        if not self.cut_active and (is_cube or is_cat) and hurt_uuid == none and owner_t == none and wololo == none and offered == none and trader_holder == none {
-            var mob_pinned = false
-            if a.has_pinned_prey() {
-                for pid in a.pinned_prey() {
-                    if self.at.contains(pid) {
-                        mob_pinned = true
-                        break
-                    }
-                }
-            }
-            if not mob_pinned {
-                if is_cat {
-                    if self.cat_prey_ids.is_empty() {
-                        return List<Follower>()
-                    }
-                    let x0 = section(wide.min_x - 2.0)
-                    let y0 = section(wide.min_y - 4.0)
-                    let z0 = section(wide.min_z - 2.0)
-                    let x1 = section(wide.max_x + 2.0)
-                    let y1 = section(wide.max_y + 0.0)
-                    let z1 = section(wide.max_z + 2.0)
-                    var hit_id: i32 = -1
-                    var hits: usize = 0
-                    let has_thrown = not self.thrown_off.is_empty()
-                    for cid in self.cat_prey_ids {
-                        if cid == me or (has_thrown and self.thrown_off.contains(cid)) {
-                            continue
-                        }
-                        let sk = self.section_of.get(cid) else continue
-                        let gc = section_chunk(sk)
-                        let sy = i32.wrap((sk << 44) >> 44)
-                        if gc.x < x0 or gc.x > x1 or gc.z < z0 or gc.z > z1 or sy < y0 or sy > y1 {
-                            continue
-                        }
-                        if not self.chunk_accessible(gc.pack()) {
-                            continue
-                        }
-                        let idx = self.at.get(cid) else continue
-                        if self.nonlocal(idx) {
-                            continue
-                        }
-                        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                        if let Entity.Mob(__mb380) = slot.value {
-                            let o = __mb380.value else panic("empty mob")
-                            if (o.species == RABBIT or o.species == TURTLE) and mob_intersects(o.living.body, wide) {
-                                hit_id = cid
-                                hits += 1
-                                if hits >= 2 {
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if hits == 0 {
-                        return List<Follower>()
-                    } else if hits == 1 {
-                        ids.push(hit_id)
-                        used_golem_fast = true
-                    }
-                } else {
-                    if self.iron_golem_ids.is_empty() {
-                        return List<Follower>()
-                    }
-                    let x0 = section(wide.min_x - 2.0)
-                    let y0 = section(wide.min_y - 4.0)
-                    let z0 = section(wide.min_z - 2.0)
-                    let x1 = section(wide.max_x + 2.0)
-                    let y1 = section(wide.max_y + 0.0)
-                    let z1 = section(wide.max_z + 2.0)
-                    var hit_id: i32 = -1
-                    var hits: usize = 0
-                    let has_thrown = not self.thrown_off.is_empty()
-                    for gid in self.iron_golem_ids {
-                        if gid == me or (has_thrown and self.thrown_off.contains(gid)) {
-                            continue
-                        }
-                        let sk = self.section_of.get(gid) else continue
-                        let gc = section_chunk(sk)
-                        let sy = i32.wrap((sk << 44) >> 44)
-                        if gc.x < x0 or gc.x > x1 or gc.z < z0 or gc.z > z1 or sy < y0 or sy > y1 {
-                            continue
-                        }
-                        if not self.chunk_accessible(gc.pack()) {
-                            continue
-                        }
-                        let idx = self.at.get(gid) else continue
-                        if self.nonlocal(idx) {
-                            continue
-                        }
-                        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                        if let Entity.Mob(__mb381) = slot.value {
-                            let o = __mb381.value else panic("empty mob")
-                            if o.species == IRON_GOLEM and mob_intersects(o.living.body, wide) {
-                                hit_id = gid
-                                hits += 1
-                                if hits >= 2 {
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if hits == 0 {
-                        return List<Follower>()
-                    } else if hits == 1 {
-                        ids.push(hit_id)
-                        used_golem_fast = true
-                    }
-                }
-            }
-        }
-        let pinned = if used_golem_fast { List<i32>() } else { a.pinned_prey() }
-        let has_pinned = not pinned.is_empty()
-        let need_gossip_golem = a.prey_needs_gossip_golem()
-        let codecs = lf.loot.copy()
-        var out = List<Follower>()
-        var direct_out = false
-        // An Enderman looks only for endermites unless a goal or an attacker
-        // gives it another target. Keep the ordered search for split-region views.
-        let no_endermites = a.species == ENDERMAN and not self.cut_active and self.endermite_ids.is_empty() and not a.seeks_golems and hurt_uuid == none and not has_pinned and owner_t == none and wololo == none and offered == none
-        if not used_golem_fast and not no_endermites and not self.non_player_sections.is_empty() {
-            if not self.cut_active and self.at.reader == none and not self.hot.is_empty() {
-                direct_out = true
-                let x0 = section(wide.min_x - 2.0)
-                let y0 = section(wide.min_y - 4.0)
-                let z0 = section(wide.min_z - 2.0)
-                let x1 = section(wide.max_x + 2.0)
-                let y1 = section(wide.max_y + 0.0)
-                let z1 = section(wide.max_z + 2.0)
-                let has_thrown = not self.thrown_off.is_empty()
-                let all_local = self.running == none or self.commanding
-                let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
-                let pos_z0 = if z0 < 0 { 0 } else { z0 }
-                let neg_z1 = if z1 >= 0 { -1 } else { z1 }
-                for sx in x0..=x1 {
-                    for pass in 0..2 {
-                        let zs = if pass == 0 { pos_z0 } else { z0 }
-                        let ze = if pass == 0 { z1 } else { neg_z1 }
-                        if zs > ze {
-                            continue
-                        }
-                        for sz in zs..=ze {
-                            let ck = ChunkPos { x: sx, z: sz }.pack()
-                            if y0 == y1 {
-                                let sec = self.non_player_sections.find(pack(sx, y0, sz)) else continue
-                                if not self.chunk_accessible(ck) {
-                                    continue
-                                }
-                                self.scan_prey_section(sec, a, wide, me, hurt_uuid, pinned, has_pinned, owner_t, wololo, offered, trader_holder, need_gossip_golem, lf, has_thrown, all_local, plain_source, mut hurt_found, mut out)
-                            } else {
-                                let secs = self.non_player_chunk_sections.find(ck) else continue
-                                if not self.chunk_accessible(ck) {
-                                    continue
-                                }
-                                for key in secs {
-                                    let sy = i32.wrap((key << 44) >> 44)
-                                    if sy < y0 or sy > y1 {
-                                        continue
-                                    }
-                                    let sec = self.non_player_sections.find(key) else continue
-                                    self.scan_prey_section(sec, a, wide, me, hurt_uuid, pinned, has_pinned, owner_t, wololo, offered, trader_holder, need_gossip_golem, lf, has_thrown, all_local, plain_source, mut hurt_found, mut out)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                for cand in self.found(wide, me, 8) {
-                    let idx = self.at.get(cand) else continue
-                    let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                    let keep = match slot.value! {
-                        Entity.Mob(__mb382) => {
-                            let o = __mb382.value else panic("empty mob")
-                            let is_hurt = hurt_uuid != none and hurt_uuid == some(o.living.body.uuid)
-                            if is_hurt {
-                                hurt_found = true
-                            }
-                            a.prey_wants_species(o.species) or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand) or is_hurt
-                        },
-                        _ => true,
-                    }
-                    if keep {
-                        ids.push(cand)
-                    }
-                }
-            }
-        }
-        if let t = a.target {
-            if t != me and self.at.contains(t) and not (direct_out and follower_list_contains(out, t)) and not ids.contains(t) {
-                ids.push(t)
-            }
-        }
-        // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
-        for t in a.ordered_prey() {
-            if t != me and self.at.contains(t) and not (direct_out and follower_list_contains(out, t)) and not ids.contains(t) {
-                ids.push(t)
-            }
-        }
-        if let rt = a.ranged_target() {
-            if rt != me and self.at.contains(rt) and not (direct_out and follower_list_contains(out, rt)) and not ids.contains(rt) {
-                ids.push(rt)
-            }
-        }
-        if let t = owner_t {
-            if t != me and self.at.contains(t) and not (direct_out and follower_list_contains(out, t)) and not ids.contains(t) {
-                ids.push(t)
-            }
-        }
-        if let w = wololo {
-            if w != me and self.at.contains(w) and not (direct_out and follower_list_contains(out, w)) and not ids.contains(w) {
-                ids.push(w)
-            }
-        }
-        if let hid = trader_holder {
-            if hid != me and self.at.contains(hid) and not (direct_out and follower_list_contains(out, hid)) and not ids.contains(hid) {
-                ids.push(hid)
-            }
-        }
-        // An iron golem's, the one it offers a flower to, `OfferFlowerGoal`'s `entity` (CAL-1257).
-        if let o = offered {
-            if o != me and self.at.contains(o) and not (direct_out and follower_list_contains(out, o)) and not ids.contains(o) {
-                ids.push(o)
-            }
-        }
-        if not hurt_found {
-            if let who = hurt_uuid {
-                for row in 0..self.home.len() {
-                    if let s = self.skipped_read(row) {
-                        if s.uuid != who {
-                            continue
-                        }
-                    }
-                    let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-                    let Entity.Mob(__mb383) = e.value else continue
-                    let o = __mb383.value else panic("empty mob")
-                    let id = o.living.body.id
-                    if o.living.body.uuid == who and id != me and not (direct_out and follower_list_contains(out, id)) and not ids.contains(id) {
-                        ids.push(id)
-                        break
-                    }
-                }
-            }
-        }
+        var ids = self.prey_ids(a, wide)
         // A pufferfish's armor stands too, which puff it up, `PufferfishPuffGoal` (CAL-201), and a
         // fox's, which alert it, `FoxAlertableEntitiesSelector` (CAL-311): one seen, not invisible,
         // and no marker, `canBeSeenByAnyone`, else as one dead; one a mob may see as an enemy where
         // it's seen and not invulnerable too, `canBeSeenAsEnemy`.
         if a.species == PUFFERFISH or a.species == FOX {
             for id in self.found(wide, me, 4) {
-                if not (direct_out and follower_list_contains(out, id)) and not ids.contains(id) {
+                if not ids.contains(id) {
                     ids.push(id)
                 }
             }
         } else if a.species == IRON_GOLEM {
             if let candidates = lf.iron_golem_gift_candidates {
                 for id in self.found(wide, me, 4) {
-                    if (direct_out and follower_list_contains(out, id)) or ids.contains(id) {
+                    if ids.contains(id) {
                         continue
                     }
                     let idx = self.at.get(id) else continue
@@ -29584,145 +29822,86 @@ impl Entities {
                 }
             }
         }
-        if ids.is_empty() and out.is_empty() {
-            return out
+        if ids.is_empty() {
+            return List<Shared<Follower>>()
         }
-        // What each wears that hides it from some mobs, `getVisibilityPercent`'s `MOB_VISIBILITY`,
-        // as a player's does (CAL-1088).
-        if not ids.is_empty() {
-            out.reserve(out.len() + ids.len())
-            for id in ids {
-                let idx = self.at.get(id) else continue
-                let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                if let Entity.Stand(__sb389) = slot.value {
-                    let s = __sb389.value else panic("empty stand")
-                    let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
-                    var p = Follower { id: id, x: s.living.body.x, y: s.living.body.y, z: s.living.body.z, eyes: s.living.body.eyes, spectator: false, dead: not seen, bounds: some(s.living.body.bounding_box()), mob: true, kind: s.living.kind, enemy: seen and not s.living.body.invulnerable, height: s.living.body.height, uuid: some(s.living.body.uuid), side: self.stand_side(s.living.body.uuid) }
-                    if wears_any(s.living.equipment) {
-                        if let l = codecs.copy() {
-                            p.masks = worn_masks(l.value.items, s.living.equipment.copy())
-                        }
-                    }
-                    out.push(p)
-                } else if let Entity.Mob(__mb390) = slot.value {
-                    let o = __mb390.value else panic("empty mob")
-                    var p = o.follower_at_prey(self.game_time, need_gossip_golem)
-                    p.hitbox = self.riding_hitbox(o.living.body.id, o.living.body.vehicle, o.living.body.bounding_box())
-                    if wears_any(o.living.equipment) {
-                        if let l = codecs.copy() {
-                            p.masks = worn_masks(l.value.items, o.living.equipment.copy())
-                        }
-                    }
-                    out.push(p)
-                }
+        var out = List<Shared<Follower>>()
+        out.reserve(ids.len())
+        for id in ids {
+            if let p = self.seen_as(id, lf) {
+                out.push(p)
             }
         }
         if a.target == some(me) or a.ranged_target() == some(me) {
-            var self_p = a.follower_at_prey(self.game_time, need_gossip_golem)
-            self_p.hitbox = self.riding_hitbox(a.living.body.id, a.living.body.vehicle, a.living.body.bounding_box())
-            if wears_any(a.living.equipment) {
-                if let l = codecs.copy() {
+            var self_p = self.mob_follower(a)
+            if let l = lf.loot.copy() {
+                if wears_any(a.living.equipment) {
                     self_p.masks = worn_masks(l.value.items, a.living.equipment.copy())
                 }
             }
-            out.push(self_p)
+            out.push(Shared(self_p))
         }
         return out
     }
 
-    fn scan_prey_section(self, sec: List<(i32, usize)>, a: Mob, wide: Aabb, me: i32, hurt_uuid: (i64, i64)?, pinned: List<i32>, has_pinned: bool, owner_t: i32?, wololo: i32?, offered: i32?, trader_holder: i32?, need_gossip_golem: bool, lf: LivingFacts, has_thrown: bool, all_local: bool, plain_source: bool, hurt_found: mut bool, out: mut List<Follower>) {
-        for (cand, cached_idx) in sec {
-            if cand == i32.MIN or cand == me or (has_thrown and self.thrown_off.contains(cand)) {
-                continue
-            }
-            var idx = cached_idx
-            if idx == usize(u32.MAX) or idx >= self.hot.len() or not self.hot[idx].valid or self.hot[idx].entity_id != cand {
-                let f_idx = self.at.get(cand) else continue
-                idx = f_idx
-            }
-            if not all_local and self.nonlocal(idx) {
-                continue
-            }
-            var hot_checked = false
-            if idx < self.hot.len() {
-                let h = self.hot[idx]
-                if h.valid and h.entity_id == cand {
-                    hot_checked = true
-                    if h.kind_bit != 8 {
-                        continue
-                    }
-                    if not (h.min_x < wide.max_x and h.max_x > wide.min_x and h.min_z < wide.max_z and h.max_z > wide.min_z and h.min_y < wide.max_y and h.max_y > wide.min_y) {
-                        continue
-                    }
-                    let is_hurt_hot = match hurt_uuid {
-                        some(hu) => hu.0 == h.uuid_most and hu.1 == h.uuid_least,
-                        none => false,
-                    }
-                    let want_hot = a.prey_wants_species(h.species) or is_hurt_hot or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand)
-                    if not want_hot {
-                        continue
-                    }
-                }
-            }
-            let store = if plain_source { self.home[idx] } else { self.source(idx) }
-            let slot = self.stores[store].rows[self.offset[idx]] else continue
-            let Entity.Mob(__mb382) = slot.value else continue
-            let o = __mb382.value else panic("empty mob")
-            if not hot_checked and not mob_intersects(o.living.body, wide) {
-                continue
-            }
-            let is_hurt = match hurt_uuid {
-                some(hu) => hu == o.living.body.uuid,
-                none => false,
-            }
-            if is_hurt {
-                hurt_found = true
-            }
-            let keep = a.prey_wants_species(o.species) or (has_pinned and pinned.contains(cand)) or owner_t == some(cand) or wololo == some(cand) or offered == some(cand) or trader_holder == some(cand) or is_hurt
-            if keep {
-                var p = o.follower_at_prey(self.game_time, need_gossip_golem)
-                p.hitbox = self.riding_hitbox(o.living.body.id, o.living.body.vehicle, o.living.body.bounding_box())
-                if wears_any(o.living.equipment) {
-                    if let l = lf.loot.copy() {
-                        p.masks = worn_masks(l.value.items, o.living.equipment.copy())
-                    }
-                }
-                out.push(p)
-            }
+    // The mob or armor stand `id` as the others see it, `seen_now`, kept for all that look for it
+    // till its row changes, `unsee`, or the tick ends (CAL-2665). One that rides something is seen
+    // anew each time, as its hitbox is where that seats it, and so is one read as a split tick's
+    // cut held it, `source`, as its owner's turns see it as it is now.
+    fn seen_as(mut self, id: i32, lf: LivingFacts) -> Shared<Follower>? {
+        let i = self.at.get(id) else return none
+        if self.source(i) != self.home[i] {
+            let (now, _) = self.seen_now(id, lf) else return none
+            return some(Shared(now))
         }
+        if self.seen_time != self.game_time {
+            self.seen_time = self.game_time
+            self.unsee_all()
+        }
+        if i < self.seen_at.len() and self.seen_at[i] == self.seen_tick {
+            if self.check_entities {
+                self.records_held += 1u64
+                self.check_seen(i, id, lf)
+            }
+            return self.seen[i].copy()
+        }
+        let (now, rides) = self.seen_now(id, lf) else return none
+        let p = Shared(now)
+        if not rides {
+            while self.seen_at.len() <= i {
+                self.seen.push(none)
+                self.seen_at.push(0)
+            }
+            self.seen[i] = some(p.copy())
+            self.seen_at[i] = self.seen_tick
+        }
+        return some(p)
     }
 
-    // `visibility_to` for an already-borrowed mob `o`, avoiding redundant `self.at` lookup (CAL-589).
-    fn visibility_of_mob(self, o: Mob, kind: i32, lf: LivingFacts) -> f64 {
-        let flags = i32(o.living.data.byte(SHARED_FLAGS))
-        let worn = wears_any(o.living.equipment)
-        if flags & INVISIBLE_FLAG == 0 and not worn {
-            return 1.0
-        }
-        var p = self.mob_follower(o)
+    // The mob or armor stand `id` as the others see it now, `living_follower`, with what it wears
+    // that hides it from some mobs, `getVisibilityPercent`'s `MOB_VISIBILITY`, as a player's does
+    // (CAL-1088), and whether it rides something.
+    fn seen_now(self, id: i32, lf: LivingFacts) -> (Follower, bool)? {
+        let found = self.living_follower(id) else return none
+        var p = found
         if let l = lf.loot.copy() {
-            if worn {
-                p.masks = worn_masks(l.value.items, o.living.equipment.copy())
+            if self.has_worn(id) {
+                p.masks = worn_masks(l.value.items, self.worn_of(id))
             }
         }
-        return p.visibility(kind)
+        let i = self.at[id]
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let (_, vehicle, _) = riding_of(slot.value!)
+        return some((p, vehicle != none))
     }
 
-    // `visibility_to` for an already-borrowed armor stand `s` (CAL-589).
-    fn visibility_of_stand(self, s: ArmorStand, id: i32, kind: i32, lf: LivingFacts) -> f64 {
-        let flags = i32(s.living.data.byte(SHARED_FLAGS))
-        let worn = wears_any(s.living.equipment)
-        if flags & INVISIBLE_FLAG == 0 and not worn {
-            return 1.0
+    // Under `CALCITE_CHECK_ENTITIES`, that what's kept of the row `i`, `id`'s, is how it's seen now.
+    fn check_seen(self, i: usize, id: i32, lf: LivingFacts) {
+        let (now, _) = self.seen_now(id, lf) else panic("CALCITE_CHECK_ENTITIES (seen_as): {id} is kept but gone")
+        let kept = self.seen[i].copy() else panic("CALCITE_CHECK_ENTITIES (seen_as): nothing is kept of {id}")
+        if kept.value != now {
+            panic("CALCITE_CHECK_ENTITIES (seen_as): {id} changed without `unsee`")
         }
-        let seen = not s.marker() and flags & INVISIBLE_FLAG == 0
-        var p = Follower { id: id, x: s.living.body.x, y: s.living.body.y, z: s.living.body.z, eyes: s.living.body.eyes, spectator: false, dead: not seen, bounds: some(s.living.body.bounding_box()), mob: true, kind: s.living.kind, enemy: seen and not s.living.body.invulnerable, height: s.living.body.height, uuid: some(s.living.body.uuid), side: self.stand_side(s.living.body.uuid) }
-        if let l = lf.loot.copy() {
-            if worn {
-                p.masks = worn_masks(l.value.items, s.living.equipment.copy())
-            }
-        }
-        return p.visibility(kind)
     }
 
     // Whether the mob or armor stand `id` wears any non-empty equipment slot.
@@ -29802,280 +29981,110 @@ impl Entities {
     // finds them, each player in its place in its section among the rest (CAL-190, CAL-938), then
     // those its memories hold, `watched`, wherever they are in the level, then the level's other
     // players, in their order.
-    pub fn brain_near(self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Near> {
+    pub fn brain_near(mut self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Shared<Near>> {
         let id = a.living.body.id
-        let follow = a.living.cached_follow_range_val(lf)
-        let b = a.living.body.bounding_box()
-        let wide = Aabb { min_x: b.min_x - follow, min_y: b.min_y - follow, min_z: b.min_z - follow, max_x: b.max_x + follow, max_y: b.max_y + follow, max_z: b.max_z + follow }
-        let scan_all = a.living_sensor_due() or a.species == WARDEN or a.species == GOAT or nautilus_kind(a.species)
+        // Every player where any sensor that reads what's near is due; the mobs and stands its box
+        // meets only where one reads the whole box, else those its memories hold (CAL-2665).
+        let scan_all = a.box_sensor_due() or a.species == WARDEN or a.species == GOAT or nautilus_kind(a.species)
         // FollowTemptation needs the player on the tick the food sensor finds them.
-        let need_all_players = scan_all or a.species == ALLAY or (not players.is_empty() and a.with_live_brain(|brain| brain.sensor_soon(SENSOR_FOOD_TEMPTATIONS)) == some(true))
+        let need_all_players = scan_all or a.living_sensor_due() or a.species == ALLAY or (not players.is_empty() and a.with_live_brain(|brain| brain.sensor_soon(SENSOR_FOOD_TEMPTATIONS)) == some(true))
         let shared_nl = a.nearest_living_shared()
         let scalars = a.watched_scalar()
         let wu = a.watched_uuids()
         let nl_len = if let nl = shared_nl { nl.value.len() } else { 0usize }
         if not need_all_players and a.living.last_damage == none and a.living.hurt_by_mob == none {
             if nl_len == 0usize and scalars.is_empty() and wu.is_empty() {
-                return List<Near>()
+                return List<Shared<Near>>()
             }
         }
         // Its own job site's dimension, which another's must share to compete for it,
         // `GlobalPos.equals` (CAL-713).
         let site_dimension = a.job_site_dimension() ?? self.dimension.copy()
         let kind = i32.wrap(a.living.kind)
-        let need_frog = a.species == FROG
-        let need_axolotl = a.species == AXOLOTL
-        let need_nautilus = nautilus_kind(a.species)
-        let need_followable = a.species != VILLAGER
-        let p_ax_h = need_axolotl and lf.axolotl_hostiles.contains(lf.player_kind)
-        let p_ax_p = need_axolotl and lf.axolotl_prey.contains(lf.player_kind)
-        let p_frog = need_frog and lf.frog_food.contains(lf.player_kind)
-        let p_fol = need_followable and lf.followable_friendly.contains(lf.player_kind)
-        let p_naut = need_nautilus and lf.nautilus_hostiles.contains(lf.player_kind)
-        let use_shared_idx = self.player_idx_ready
-        let use_villager_p_cache = a.species == VILLAGER and self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len()
-        let p_fast_len = self.player_idx_fast.len()
-        var out = List<Near>()
+        let tags = PlayerTags.of(lf)
+        // Each row once, by the stamp this search leaves on it.
+        self.near_mark += 1
+        while self.near_marks.len() < self.offset.len() {
+            self.near_marks.push(0)
+        }
+        var out = List<Shared<Near>>()
         var watched_player_ids = List<i32>()
         var watched_player_uuids = List<(i64, i64)>()
         var placed_mask: List<bool> = if need_all_players { [false; players.len()] } else { List<bool>() }
         if scan_all {
-            var ids = self.found(wide, id, 12 | PLAYERS)
-            var seen_ids = OpenHashSet<i32>()
-            for o in ids {
-                seen_ids.insert(o)
-            }
-            if let nl = shared_nl {
-                for w in nl.value {
-                    if w != id and self.at.contains(w) and not seen_ids.contains(w) {
-                        seen_ids.insert(w)
-                        ids.push(w)
-                    }
-                }
-            }
-            for w in scalars {
-                if w != id and self.at.contains(w) and not seen_ids.contains(w) {
-                    seen_ids.insert(w)
-                    ids.push(w)
-                }
-            }
-            var hurt_added = false
-            if let d = a.living.last_damage {
-                if d.cause >= 0 and d.cause != id {
-                    if self.at.contains(d.cause) {
-                        if not seen_ids.contains(d.cause) {
-                            seen_ids.insert(d.cause)
-                            ids.push(d.cause)
-                        }
-                        if a.living.hurt_by_mob != none and d.mob == a.living.hurt_by_mob {
-                            hurt_added = true
-                        }
-                    }
-                } else if a.living.hurt_by_mob != none and d.player == a.living.hurt_by_mob {
-                    hurt_added = true
-                }
-            }
-            if not hurt_added {
-                if let u = a.living.hurt_by_mob {
-                    if let w = self.id_of_uuid(u) {
-                        if w != id and not seen_ids.contains(w) {
-                            seen_ids.insert(w)
-                            ids.push(w)
-                        }
-                    }
-                }
-            }
-            for u in wu {
-                if let w = self.id_of_uuid(u) {
-                    if w != id and not seen_ids.contains(w) {
-                        seen_ids.insert(w)
-                        ids.push(w)
-                    }
-                }
-            }
+            let follow = a.living.cached_follow_range_val(lf)
+            let b = a.living.body.bounding_box()
+            let wide = Aabb { min_x: b.min_x - follow, min_y: b.min_y - follow, min_z: b.min_z - follow, max_x: b.max_x + follow, max_y: b.max_y + follow, max_z: b.max_z + follow }
+            let ids = self.found(wide, id, 12 | PLAYERS)
             out.reserve(ids.len() + players.len())
-            let use_player_map = not use_shared_idx and players.len() > 8 and not ids.is_empty()
-            var player_idx = OpenHashMap<i32, usize>()
-            if use_player_map {
-                for pi in 0..players.len() {
-                    player_idx.insert(players[pi].id, pi)
-                }
-            }
             for o in ids {
                 if self.players_in.contains(o) {
                     // A player whose box meets it in its place in its section, as
                     // `getEntitiesOfClass` finds it, so one as near as a mob is before or after it as
                     // the sections have them (CAL-938).
-                    if use_shared_idx {
-                        var pi_opt: usize? = none
-                        if o >= 0 and usize.wrap(o) < p_fast_len {
-                            let raw = self.player_idx_fast[usize.wrap(o)]
-                            if raw >= 0 {
-                                pi_opt = some(usize.wrap(raw))
-                            }
-                        } else {
-                            pi_opt = self.player_idx_by_id.get(o)
-                        }
-                        if let pi = pi_opt {
-                            let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
-                            if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
-                                if use_villager_p_cache {
-                                    out.push(self.villager_player_nears[pi])
-                                } else {
-                                    out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                                }
-                                if need_all_players {
-                                    placed_mask[pi] = true
-                                }
-                            }
-                        }
-                    } else if use_player_map {
-                        if let pi = player_idx.get(o) {
-                            let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
-                            if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
-                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                                if need_all_players {
-                                    placed_mask[pi] = true
-                                }
-                            }
-                        }
-                    } else {
-                        for pi in 0..players.len() {
-                            if players[pi].id != o {
-                                continue
-                            }
-                            let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
-                            if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
-                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                                if need_all_players {
-                                    placed_mask[pi] = true
-                                }
-                            }
+                    if let pi = self.player_index(o, players) {
+                        let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
+                        if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
+                            out.push(self.player_near_of(pi, players, a.species, kind, tags))
+                            placed_mask[pi] = true
                         }
                     }
                     continue
                 }
                 let idx = self.at.get(o) else continue
-                self.push_brain_near_entity(o, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
+                self.push_near(o, idx, site_dimension, kind, lf, mut out)
             }
         } else {
-            // Avoid allocating `seen_ids` for the common case where `watched_scalar()` is small.
-            let use_seen = scalars.len() > 8
-            var seen_ids = OpenHashSet<i32>()
-            var extra_ids = List<i32>()
             out.reserve(nl_len + scalars.len() + if need_all_players { players.len() } else { 0usize })
-            if let nl = shared_nl {
-                for o in nl.value {
-                    if o == id {
-                        continue
-                    }
-                    if use_seen {
-                        if seen_ids.contains(o) {
-                            continue
-                        }
-                        seen_ids.insert(o)
-                    }
-                    if let idx = self.at.get(o) {
-                        self.push_brain_near_entity(o, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                    } else if not need_all_players and self.players_in.contains(o) and not watched_player_ids.contains(o) {
-                        watched_player_ids.push(o)
-                    }
-                }
-            }
-            for w in scalars {
-                if w == id {
+        }
+        if let nl = shared_nl {
+            for o in nl.value {
+                if o == id {
                     continue
                 }
-                if let idx = self.at.get(w) {
-                    if use_seen {
-                        if not seen_ids.contains(w) {
-                            seen_ids.insert(w)
-                            self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                        }
-                    } else if not nl_contains(shared_nl, w) and not extra_ids.contains(w) {
-                        extra_ids.push(w)
-                        self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                    }
-                } else if not need_all_players and self.players_in.contains(w) {
-                    if use_seen {
-                        if not seen_ids.contains(w) {
-                            seen_ids.insert(w)
-                            watched_player_ids.push(w)
-                        }
-                    } else if not watched_player_ids.contains(w) {
-                        watched_player_ids.push(w)
-                    }
+                if let idx = self.at.get(o) {
+                    self.push_near(o, idx, site_dimension, kind, lf, mut out)
+                } else if not need_all_players and self.players_in.contains(o) and not watched_player_ids.contains(o) {
+                    watched_player_ids.push(o)
                 }
             }
-            var hurt_added = false
-            if let d = a.living.last_damage {
-                if d.cause >= 0 and d.cause != id {
-                    if let idx = self.at.get(d.cause) {
-                        if use_seen {
-                            if not seen_ids.contains(d.cause) {
-                                seen_ids.insert(d.cause)
-                                self.push_brain_near_entity(d.cause, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                            }
-                        } else if not nl_contains(shared_nl, d.cause) and not extra_ids.contains(d.cause) {
-                            extra_ids.push(d.cause)
-                            self.push_brain_near_entity(d.cause, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                        }
-                        if a.living.hurt_by_mob != none and d.mob == a.living.hurt_by_mob {
-                            hurt_added = true
-                        }
-                    } else if not need_all_players and self.players_in.contains(d.cause) {
-                        if use_seen {
-                            if not seen_ids.contains(d.cause) {
-                                seen_ids.insert(d.cause)
-                                watched_player_ids.push(d.cause)
-                            }
-                        } else if not watched_player_ids.contains(d.cause) {
-                            watched_player_ids.push(d.cause)
-                        }
-                    }
-                } else if a.living.hurt_by_mob != none and d.player == a.living.hurt_by_mob {
-                    hurt_added = true
-                    if not need_all_players {
-                        if let u = a.living.hurt_by_mob {
-                            watched_player_uuids.push(u)
-                        }
-                    }
-                }
+        }
+        for w in scalars {
+            if w == id {
+                continue
             }
-            if not hurt_added {
-                if let u = a.living.hurt_by_mob {
-                    if let w = self.id_of_uuid(u) {
-                        if w != id {
-                            if let idx = self.at.get(w) {
-                                if use_seen {
-                                    if not seen_ids.contains(w) {
-                                        seen_ids.insert(w)
-                                        self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                                    }
-                                } else if not nl_contains(shared_nl, w) and not extra_ids.contains(w) {
-                                    extra_ids.push(w)
-                                    self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                                }
-                            }
-                        }
-                    } else if not need_all_players {
+            if let idx = self.at.get(w) {
+                self.push_near(w, idx, site_dimension, kind, lf, mut out)
+            } else if not need_all_players and self.players_in.contains(w) and not watched_player_ids.contains(w) {
+                watched_player_ids.push(w)
+            }
+        }
+        var hurt_added = false
+        if let d = a.living.last_damage {
+            if d.cause >= 0 and d.cause != id {
+                if let idx = self.at.get(d.cause) {
+                    self.push_near(d.cause, idx, site_dimension, kind, lf, mut out)
+                    if a.living.hurt_by_mob != none and d.mob == a.living.hurt_by_mob {
+                        hurt_added = true
+                    }
+                } else if not need_all_players and self.players_in.contains(d.cause) and not watched_player_ids.contains(d.cause) {
+                    watched_player_ids.push(d.cause)
+                }
+            } else if a.living.hurt_by_mob != none and d.player == a.living.hurt_by_mob {
+                hurt_added = true
+                if not need_all_players {
+                    if let u = a.living.hurt_by_mob {
                         watched_player_uuids.push(u)
                     }
                 }
             }
-            for u in wu {
+        }
+        if not hurt_added {
+            if let u = a.living.hurt_by_mob {
                 if let w = self.id_of_uuid(u) {
                     if w != id {
                         if let idx = self.at.get(w) {
-                            if use_seen {
-                                if not seen_ids.contains(w) {
-                                    seen_ids.insert(w)
-                                    self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                                }
-                            } else if not nl_contains(shared_nl, w) and not extra_ids.contains(w) {
-                                extra_ids.push(w)
-                                self.push_brain_near_entity(w, idx, site_dimension, kind, need_frog, need_axolotl, need_nautilus, need_followable, lf, mut out)
-                            }
+                            self.push_near(w, idx, site_dimension, kind, lf, mut out)
                         }
                     }
                 } else if not need_all_players {
@@ -30083,87 +30092,37 @@ impl Entities {
                 }
             }
         }
+        for u in wu {
+            if let w = self.id_of_uuid(u) {
+                if w != id {
+                    if let idx = self.at.get(w) {
+                        self.push_near(w, idx, site_dimension, kind, lf, mut out)
+                    }
+                }
+            } else if not need_all_players {
+                watched_player_uuids.push(u)
+            }
+        }
         if need_all_players {
             for pi in 0..players.len() {
                 if not placed_mask[pi] {
-                    if use_villager_p_cache {
-                        out.push(self.villager_player_nears[pi])
-                    } else {
-                        out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                    }
+                    out.push(self.player_near_of(pi, players, a.species, kind, tags))
                 }
             }
-        } else if watched_player_uuids.is_empty() {
-            for wid in watched_player_ids {
-                if use_shared_idx {
-                    var pi_opt: usize? = none
-                    if wid >= 0 and usize.wrap(wid) < p_fast_len {
-                        let raw = self.player_idx_fast[usize.wrap(wid)]
-                        if raw >= 0 {
-                            pi_opt = some(usize.wrap(raw))
-                        }
-                    } else {
-                        pi_opt = self.player_idx_by_id.get(wid)
-                    }
-                    if let pi = pi_opt {
-                        if use_villager_p_cache {
-                            out.push(self.villager_player_nears[pi])
-                        } else {
-                            out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                        }
-                    }
-                } else {
-                    for pi in 0..players.len() {
-                        if players[pi].id == wid {
-                            if use_villager_p_cache {
-                                out.push(self.villager_player_nears[pi])
-                            } else {
-                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                            }
-                            break
-                        }
-                    }
-                }
+            return out
+        }
+        var placed = List<usize>()
+        for wid in watched_player_ids {
+            if let pi = self.player_index(wid, players) {
+                placed.push(pi)
+                out.push(self.player_near_of(pi, players, a.species, kind, tags))
             }
-        } else {
-            var added_p = OpenHashSet<i32>()
-            for wid in watched_player_ids {
-                if use_shared_idx {
-                    if let pi = self.player_idx_by_id.get(wid) {
-                        if not added_p.contains(wid) {
-                            added_p.insert(wid)
-                            if use_villager_p_cache {
-                                out.push(self.villager_player_nears[pi])
-                            } else {
-                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                            }
-                        }
-                    }
-                } else {
-                    for pi in 0..players.len() {
-                        if players[pi].id == wid {
-                            if not added_p.contains(wid) {
-                                added_p.insert(wid)
-                                if use_villager_p_cache {
-                                    out.push(self.villager_player_nears[pi])
-                                } else {
-                                    out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                                }
-                            }
-                            break
-                        }
-                    }
-                }
-            }
+        }
+        if not watched_player_uuids.is_empty() {
             for pi in 0..players.len() {
                 if let pu = players[pi].uuid {
-                    if watched_player_uuids.contains(pu) and not added_p.contains(players[pi].id) {
-                        added_p.insert(players[pi].id)
-                        if use_villager_p_cache {
-                            out.push(self.villager_player_nears[pi])
-                        } else {
-                            out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
-                        }
+                    if watched_player_uuids.contains(pu) and not placed.contains(pi) {
+                        out.push(self.player_near_of(pi, players, a.species, kind, tags))
                     }
                 }
             }
@@ -30171,13 +30130,111 @@ impl Entities {
         return out
     }
 
-    fn push_brain_near_entity(self, o: i32, idx: usize, site_dimension: String, kind: i32, need_frog: bool, need_axolotl: bool, need_nautilus: bool, need_followable: bool, lf: LivingFacts, out: mut List<Near>) {
-        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return
-        match slot.value! {
+    // Where the player `id` is among `players`, by their index where it's made, none where they
+    // aren't.
+    fn player_index(self, id: i32, players: List<Follower>) -> usize? {
+        if self.player_idx_ready {
+            if id >= 0 and usize.wrap(id) < self.player_idx_fast.len() {
+                let raw = self.player_idx_fast[usize.wrap(id)]
+                return if raw >= 0 { some(usize.wrap(raw)) } else { none }
+            }
+            return self.player_idx_by_id.get(id)
+        }
+        for pi in 0..players.len() {
+            if players[pi].id == id {
+                return some(pi)
+            }
+        }
+        return none
+    }
+
+    // What a brain mob of the species and kind reads of the player at `pi`, `Near`: a villager's
+    // kept for all of them.
+    fn player_near_of(self, pi: usize, players: List<Follower>, species: i32, kind: i32, tags: PlayerTags) -> Shared<Near> {
+        if species == VILLAGER and self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len() {
+            return self.villager_player_nears[pi].copy()
+        }
+        return Shared(player_near_tagged(players[pi], kind, tags))
+    }
+
+    // What the brain of a mob of the kind `kind` reads of the mob or armor stand `o` in the row
+    // `idx`, onto `out`, where this search hasn't put it there yet, `near_mark`.
+    fn push_near(mut self, o: i32, idx: usize, site_dimension: String, kind: i32, lf: LivingFacts, out: mut List<Shared<Near>>) {
+        if self.near_marks[idx] == self.near_mark {
+            return
+        }
+        self.near_marks[idx] = self.near_mark
+        if let n = self.near_as(o, idx, site_dimension, kind, lf) {
+            out.push(n)
+        }
+    }
+
+    // What a brain reads of the mob or armor stand `o` in the row `idx`, `near_now`, kept as
+    // `seen_as` keeps what targeting reads (CAL-2665): for all that look for it till its row
+    // changes, `unsee`, or the tick ends, but one that rides something and one read as a split
+    // tick's cut held it made anew. It's made as from a job site in this level, and in plain sight; what hangs
+    // on who looks, its job site for one whose own is in another dimension and how visible it is
+    // where it's invisible or wears something, `getVisibilityPercent` (CAL-1197), is put on a copy.
+    fn near_as(mut self, o: i32, idx: usize, site_dimension: String, kind: i32, lf: LivingFacts) -> Shared<Near>? {
+        var p = self.near_kept(o, idx, lf) else return none
+        if p.value.job_site != none and site_dimension != self.dimension {
+            let mine = self.near_now(o, idx, site_dimension, lf) else return none
+            p = Shared(mine)
+        }
+        if p.value.hides {
+            let seen = self.seen_as(o, lf) else return some(p)
+            let visibility = seen.value.visibility(kind)
+            if visibility != 1.0 {
+                var mine = p.value
+                mine.visibility = visibility
+                return some(Shared(mine))
+            }
+        }
+        return some(p)
+    }
+
+    fn near_kept(mut self, o: i32, idx: usize, lf: LivingFacts) -> Shared<Near>? {
+        if self.source(idx) != self.home[idx] {
+            let now = self.near_now(o, idx, self.dimension, lf) else return none
+            return some(Shared(now))
+        }
+        if self.seen_time != self.game_time {
+            self.seen_time = self.game_time
+            self.unsee_all()
+        }
+        if idx < self.nears_at.len() and self.nears_at[idx] == self.seen_tick {
+            if self.check_entities {
+                self.records_held += 1u64
+                let now = self.near_now(o, idx, self.dimension, lf) else panic("CALCITE_CHECK_ENTITIES (near_as): {o} is kept but gone")
+                let kept = self.nears[idx].copy() else panic("CALCITE_CHECK_ENTITIES (near_as): nothing is kept of {o}")
+                if kept.value != now {
+                    panic("CALCITE_CHECK_ENTITIES (near_as): {o} changed without `unsee`")
+                }
+            }
+            return self.nears[idx].copy()
+        }
+        let now = self.near_now(o, idx, self.dimension, lf) else return none
+        let p = Shared(now)
+        if not now.passenger {
+            while self.nears_at.len() <= idx {
+                self.nears.push(none)
+                self.nears_at.push(0)
+            }
+            self.nears[idx] = some(p.copy())
+            self.nears_at[idx] = self.seen_tick
+        }
+        return some(p)
+    }
+
+    // What a brain reads of the mob or armor stand `o` in the row `idx` now, in plain sight, by a
+    // mob whose job site is in the dimension `site_dimension`.
+    fn near_now(self, o: i32, idx: usize, site_dimension: String, lf: LivingFacts) -> Near? {
+        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
+        return match slot.value! {
             Entity.Mob(__mb392) => {
                 let e = __mb392.value else panic("empty mob")
                 let (profession, xp, site, here, seeks) = if e.species == VILLAGER { e.job_seen(site_dimension) } else { (0, 0, none, false, false) }
-                out.push(Near {
+                some(Near {
                     id: o,
                     uuid: e.living.body.uuid,
                     species: e.species,
@@ -30197,8 +30254,8 @@ impl Entities {
                     panicking: e.panicking(),
                     in_love: e.in_love > 0,
                     variant: e.breed_variant(),
-                    horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: need_frog and lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
-                    axolotl_hostile: need_axolotl and lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: need_axolotl and lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: need_nautilus and lf.nautilus_hostiles.contains(e.living.kind), followable: need_followable and lf.followable_friendly.contains(e.living.kind),
+                    horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
+                    axolotl_hostile: lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: lf.axolotl_prey.contains(e.living.kind), nautilus_hostile: lf.nautilus_hostiles.contains(e.living.kind), followable: lf.followable_friendly.contains(e.living.kind),
                     category: e.category,
                     profession: profession,
                     villager_xp: xp,
@@ -30218,16 +30275,16 @@ impl Entities {
                     in_water: e.living.body.in_water,
                     head_y_rot: e.living.y_head_rot,
                     side: e.allegiance(),
-                    // How visible it is to this mob, `getVisibilityPercent` (CAL-1197).
-                    visibility: self.visibility_of_mob(e, kind, lf),
+                    hides: i32(e.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG != 0 or wears_any(e.living.equipment),
                 })
             },
             Entity.Stand(__sb393) => {
                 let s = __sb393.value else panic("empty stand")
                 // Seen, not invisible and no marker, `ArmorStand.canBeSeenByAnyone`, and an
                 // enemy where it's seen and not invulnerable, `canBeSeenAsEnemy` (CAL-1197).
-                let seen = not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0
-                out.push(Near {
+                let invisible = i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG != 0
+                let seen = not s.marker() and not invisible
+                some(Near {
                     id: o,
                     uuid: s.living.body.uuid,
                     species: OTHER,
@@ -30240,16 +30297,16 @@ impl Entities {
                     seen: seen,
                     enemy: seen and not s.living.body.invulnerable and s.living.invulnerable_time <= 0,
                     invulnerable: s.living.body.invulnerable or s.living.invulnerable_time > 0,
-                    visibility: self.visibility_of_stand(s, o, kind, lf),
                     side: self.stand_side(s.living.body.uuid),
                     axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
                     axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
                     frog_food: lf.frog_food.contains(s.living.kind),
                     followable: lf.followable_friendly.contains(s.living.kind),
                     nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
+                    hides: invisible or wears_any(s.living.equipment),
                 })
             },
-            _ => {},
+            _ => none,
         }
     }
 
@@ -30288,7 +30345,8 @@ impl Entities {
             if found {
                 continue
             }
-            for n in a.near {
+            for held in a.near {
+                let n = held.value
                 if n.id == id and n.species == PLAYER {
                     var last = n
                     last.alive = false
@@ -30318,9 +30376,10 @@ impl Entities {
 
     // Each villager among `near`, by ID, with when it last gossiped and what it's heard, which a
     // villager gossiping with one in its tick reads, `Villager.gossip` (CAL-1022).
-    fn gossip_near(self, near: List<Near>, ax: f64, ay: f64, az: f64, bounded: bool) -> List<(i32, i64, Gossips)> {
+    fn gossip_near(self, near: List<Shared<Near>>, ax: f64, ay: f64, az: f64, bounded: bool) -> List<(i32, i64, Gossips)> {
         var out = List<(i32, i64, Gossips)>()
-        for n in near {
+        for held in near {
+            let n = held.value
             if n.species != VILLAGER {
                 continue
             }
@@ -30870,6 +30929,7 @@ impl Entities {
             var pushed_player: (f64, f64)? = none
             var found_mob = false
             self.ensure_frozen_handle(midx)
+            self.hot_pushed(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -31222,6 +31282,7 @@ impl Entities {
     fn push_checked(mut self, idx: usize, xa: f64, za: f64) -> bool {
         let range = self.sensor_range
         self.ensure_frozen_handle(idx)
+        self.hot_pushed(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let value = mut slot.value {
                 match mut value {
@@ -31246,6 +31307,9 @@ impl Entities {
         let range = self.sensor_range
         var result: bool? = none
         self.ensure_frozen_handle(idx)
+        if push != none {
+            self.hot_pushed(idx)
+        }
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -31502,6 +31566,7 @@ impl Entities {
             let range = self.sensor_range
             var player_push: (f64, f64)? = none
             self.ensure_frozen_handle(oidx)
+            self.hot_pushed(oidx)
             if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -32080,6 +32145,10 @@ impl Entities {
         var fast_old_key: i64 = 0
         var fast_sync = false
         var fast_removed = false
+        var fast_no_portal = false
+        var fast_veh = false
+        var fast_portal = false
+        var fast_end = false
         if let ent = mut bx.value {
             if let Entity.Item(e) = mut ent {
                 was_item = true
@@ -32124,6 +32193,10 @@ impl Entities {
                     fast_z = e.body.z
                     fast_sync = e.body.needs_sync
                     fast_removed = e.body.removed
+                    fast_no_portal = e.body.portal_process == none
+                    fast_veh = e.body.vehicle != none
+                    fast_portal = e.body.portal_open
+                    fast_end = e.body.end_open
                 }
             }
         }
@@ -32148,7 +32221,12 @@ impl Entities {
                     self.hot[i].max_y = fast_y + f64(0.25f32)
                     self.hot[i].min_z = fast_z - half
                     self.hot[i].max_z = fast_z + half
+                    self.hot[i].pos_sec_key = key
                     self.hot[i].needs_sync = fast_sync
+                    self.hot[i].fast_not_slow = fast_no_portal
+                    self.hot[i].has_vehicle = fast_veh
+                    self.hot[i].portal_open = fast_portal
+                    self.hot[i].end_open = fast_end
                     self.hot[i].valid = true
                 }
                 if key != fast_old_key or not self.merge_boxes.is_empty() {
@@ -33772,6 +33850,7 @@ impl Entities {
             self.cut_sections_saved.clear()
             self.left_section.clear()
             self.cut_active = false
+            self.unsee_all()
             self.skipping = false
             self.last_sealed = 0usize
             self.last_sealed_mask = 0u64
@@ -33997,7 +34076,7 @@ impl Entities {
                             continue
                         }
                         let sec = self.non_player_sections.find(key) else continue
-                        for (id, cached_idx) in sec {
+                        for (id, _, cached_idx) in sec {
                             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                                 continue
                             }
@@ -34254,7 +34333,7 @@ impl Entities {
         if not is_player {
             let np_idx = ent_idx ?? usize(u32.MAX)
             if not self.non_player_sections.contains(key) {
-                self.non_player_sections.insert(key, List<(i32, usize)>())
+                self.non_player_sections.insert(key, List<(i32, i32, usize)>())
                 let k = section_chunk(key).pack()
                 if not self.non_player_chunk_sections.contains(k) {
                     self.non_player_chunk_sections.insert(k, List<i64>())
@@ -34265,7 +34344,9 @@ impl Entities {
                 }
             }
             self.np_section_pos.insert(id, self.non_player_sections[key].len())
-            self.non_player_sections[key].push((id, np_idx))
+            let species = self.section_species(np_idx)
+            self.non_player_sections[key].push((id, species, np_idx))
+            self.species_into(species, key)
             self.np_section_live.insert(key, (self.np_section_live.get(key) ?? 0usize) + 1usize)
         }
         self.section_of.insert(id, key)
@@ -34274,6 +34355,7 @@ impl Entities {
                 self.sec_moved_ids.push(id)
             }
             if let hi = ent_idx {
+                self.touch_listener(hi)
                 if hi < self.hot.len() {
                     self.hot[hi].has_sec = true
                     self.hot[hi].sec_key = key
@@ -34357,7 +34439,9 @@ impl Entities {
         if let np_index = self.np_section_pos.remove(id) {
             if self.non_player_sections.contains(key) {
                 if np_index < self.non_player_sections[key].len() and self.non_player_sections[key][np_index].0 == id {
-                    self.non_player_sections[key][np_index] = (i32.MIN, usize(u32.MAX))
+                    let species = self.non_player_sections[key][np_index].1
+                    self.non_player_sections[key][np_index] = (i32.MIN, NOT_MOB, usize(u32.MAX))
+                    self.species_out(species, key)
                 }
                 let np_live = (self.np_section_live.get(key) ?? 1usize) - 1usize
                 if np_live == 0usize {
@@ -34381,12 +34465,12 @@ impl Entities {
                     self.np_section_live.insert(key, np_live)
                     let nplen = self.non_player_sections[key].len()
                     if nplen >= 64usize and nplen >= np_live * 2usize {
-                        var compacted = List<(i32, usize)>()
+                        var compacted = List<(i32, i32, usize)>()
                         compacted.reserve(np_live)
-                        for (other, oidx) in self.non_player_sections[key] {
+                        for (other, species, oidx) in self.non_player_sections[key] {
                             if other != i32.MIN {
                                 self.np_section_pos.insert(other, compacted.len())
-                                compacted.push((other, oidx))
+                                compacted.push((other, species, oidx))
                             }
                         }
                         self.non_player_sections.insert(key, compacted)
@@ -34396,8 +34480,64 @@ impl Entities {
         }
     }
 
+    // The species `non_player_sections` keeps for the entity at `row`.
+    fn section_species(self, row: usize) -> i32 {
+        if row >= self.hot.len() {
+            return UNSORTED
+        }
+        let h = self.hot[row]
+        if h.kind_bit == 8 {
+            return if h.species >= 0 { h.species } else { UNSORTED }
+        }
+        return if h.kind_bit == 0 { UNSORTED } else { NOT_MOB }
+    }
+
+    // Counts a mob of `species` into the section `key`.
+    fn species_into(mut self, species: i32, key: i64) {
+        if species < 0 {
+            return
+        }
+        let s = usize.wrap(species)
+        while self.species_sections.len() <= s {
+            self.species_sections.push(SpeciesSections {})
+        }
+        if let i = self.species_sections[s].place.get(key) {
+            self.species_sections[s].counts[i].1 += 1
+            return
+        }
+        if self.species_sections[s].counts.is_empty() {
+            self.species_here.push(species)
+        }
+        self.species_sections[s].place.insert(key, self.species_sections[s].counts.len())
+        self.species_sections[s].counts.push((key, 1))
+    }
+
+    // Counts a mob of `species` out of the section `key`.
+    fn species_out(mut self, species: i32, key: i64) {
+        if species < 0 {
+            return
+        }
+        let s = usize.wrap(species)
+        let i = self.species_sections[s].place.get(key) else return
+        self.species_sections[s].counts[i].1 -= 1
+        if self.species_sections[s].counts[i].1 > 0 {
+            return
+        }
+        _ = self.species_sections[s].place.remove(key)
+        // The last takes its place.
+        let last = self.species_sections[s].counts.pop()!
+        if last.0 != key {
+            self.species_sections[s].counts[i] = last
+            self.species_sections[s].place.insert(last.0, i)
+        }
+        if self.species_sections[s].counts.is_empty() {
+            self.species_here = self.species_here.filter(|other| other != species)
+        }
+    }
+
     // Drops the empty places in place, keeping insertion order and allocated capacity.
     fn compact(mut self) {
+        self.unsee_all()
         var w: usize = 0
         self.at.clear_live()
         for i in 0..self.home.len() {
@@ -34440,7 +34580,7 @@ impl Entities {
                 if id == i32.MIN {
                     continue
                 }
-                sec[j].1 = self.at.get(id) ?? usize(u32.MAX)
+                sec[j].2 = self.at.get(id) ?? usize(u32.MAX)
             }
         }
     }
@@ -35968,6 +36108,17 @@ enum MobPause {
     FastSlime((i32, i64, bool))
     DonePlain((i32, i32, bool, bool, bool, i64))
     Done(Box<MobDone>)
+}
+
+// Whether a mob whose turn left off at `paused` stays as its row has it, so its hot row can be made.
+fn settled(paused: MobPause?) -> bool {
+    return match paused {
+        none => true,
+        some(MobPause.PutBack((_, do_rm))) => not do_rm,
+        some(MobPause.DonePlain(_)) => true,
+        some(MobPause.Done(d)) => not d.value.removed and not d.value.moved_away and not d.value.converting,
+        _ => false,
+    }
 }
 
 // Minimal vehicle body snapshot for `seat_info` without copying `Body` (CAL-589).
@@ -37682,20 +37833,6 @@ fn live_section_copy(ids: List<(i32, u32)>) -> List<i32> {
     return out
 }
 
-fn follower_list_contains(list: List<Follower>, id: i32) -> bool {
-    for p in list {
-        if p.id == id {
-            return true
-        }
-    }
-    return false
-}
-
-fn nl_contains(nl: Shared<List<i32>>?, id: i32) -> bool {
-    let list = nl else return false
-    return list.value.contains(id)
-}
-
 fn equipment_all_none(equip: List<Tag?>) -> bool {
     for s in equip {
         if s != none {
@@ -37963,6 +38100,11 @@ pub const BOATS: i32 = 131072
 /// The kinds `Entities.found` gives leash knots and evoker fangs by (CAL-489).
 pub const KNOTS: i32 = 2048
 pub const FANGS: i32 = 8192
+
+// The species `non_player_sections` keeps for an entity that's no mob, and for one whose place it
+// didn't know as it came, which every search for a species looks at (CAL-2665).
+const NOT_MOB: i32 = -1
+const UNSORTED: i32 = SPECIES_TOP
 
 // The kind `Entities.found` gives a mob lent out of the level by, as it ticks (CAL-201).
 const LENT: i32 = 16384
@@ -38442,10 +38584,26 @@ fn saved_at(m: JavaHashMap<String, Tag>, key: str) -> Tag {
 // What a brain mob of the kind `kind` reads of the player `p` near it, `Near`, its living facts
 // `lf` saying how the player's type tags have it (CAL-160).
 fn player_near(p: Follower, kind: i32, lf: LivingFacts) -> Near {
-    return player_near_flags(p, kind, lf.axolotl_hostiles.contains(lf.player_kind), lf.axolotl_prey.contains(lf.player_kind), lf.frog_food.contains(lf.player_kind), lf.followable_friendly.contains(lf.player_kind), lf.nautilus_hostiles.contains(lf.player_kind))
+    return player_near_tagged(p, kind, PlayerTags.of(lf))
 }
 
-fn player_near_flags(p: Follower, kind: i32, axolotl_hostile: bool, axolotl_prey: bool, frog_food: bool, followable: bool, nautilus_hostile: bool) -> Near {
+// Which of the type tags that brains read of what's near them the player's type is in.
+struct PlayerTags {
+    axolotl_hostile: bool = false
+    axolotl_prey: bool = false
+    frog_food: bool = false
+    followable: bool = false
+    nautilus_hostile: bool = false
+}
+
+impl PlayerTags {
+    fn of(lf: LivingFacts) -> PlayerTags {
+        let kind = lf.player_kind
+        return PlayerTags { axolotl_hostile: lf.axolotl_hostiles.contains(kind), axolotl_prey: lf.axolotl_prey.contains(kind), frog_food: lf.frog_food.contains(kind), followable: lf.followable_friendly.contains(kind), nautilus_hostile: lf.nautilus_hostiles.contains(kind) }
+    }
+}
+
+fn player_near_tagged(p: Follower, kind: i32, tags: PlayerTags) -> Near {
     let point = Aabb { min_x: p.x, min_y: p.y, min_z: p.z, max_x: p.x, max_y: p.y, max_z: p.z }
     return Near {
         id: p.id,
@@ -38475,11 +38633,11 @@ fn player_near_flags(p: Follower, kind: i32, axolotl_hostile: bool, axolotl_prey
         hero: p.effects.contains(HERO_OF_THE_VILLAGE),
         in_water: p.in_water,
         creative: p.creative,
-        axolotl_hostile: axolotl_hostile,
-        axolotl_prey: axolotl_prey,
-        frog_food: frog_food,
-        followable: followable,
-        nautilus_hostile: nautilus_hostile,
+        axolotl_hostile: tags.axolotl_hostile,
+        axolotl_prey: tags.axolotl_prey,
+        frog_food: tags.frog_food,
+        followable: tags.followable,
+        nautilus_hostile: tags.nautilus_hostile,
         head_y_rot: p.y_rot,
         side: p.side,
     }

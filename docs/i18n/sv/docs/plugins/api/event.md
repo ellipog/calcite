@@ -62,7 +62,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## event_set_field
 
-Ändrar ett av den aktuella händelsens ändringsbara fält, som senare hanterare ser, och för en pluginhändelse även dess utlösare. Returnerar `denied` i en hanterare för `observe`, för en pluginhändelses skrivskyddade fält, eller för ett fält som inte längre kan ändras, som en `block_break`s `drops` när en del har spawnat. För en pluginhändelse returneras `not_found` för ett fält som dess schema inte anger och `bad_argument` för ett värde vars NBT-tagg skiljer sig från fältets.
+Ändrar ett av den aktuella händelsens ändringsbara fält, som senare hanterare ser, och för en pluginhändelse även dess utlösare. Returnerar `denied` i en hanterare för `observe`, för en pluginhändelses skrivskyddade fält, eller för ett fält som inte längre kan ändras, som en `block_break`s `drops` när en del har spawnat. För en inbyggd händelse returneras `bad_argument` för ett värde av fel typ eller utanför fältets gränser, och för ett föremål, ensamt eller i en lista, som är ogiltigt eller inte kan sparas, till exempel för att det saknar `id`, är okänt eller har för djupt nästlade data. `drops` i `block_break` kan inte heller ha ett verktyg utan hållbarhet kvar. För en pluginhändelse returneras `not_found` för ett fält som dess schema inte anger och `bad_argument` för ett värde vars NBT-tagg skiljer sig från fältets.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

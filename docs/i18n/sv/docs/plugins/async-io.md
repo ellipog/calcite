@@ -65,10 +65,7 @@ Bara den globala instansen kan starta `async_udp_listen`. De övriga anropen fun
 | `async_result(op)` | Resultatet som indataloggen spelade in. `@io` läser det åt dig. En engångsåtgärds varar till nästa insamling, en sockets till dess nästa meddelande. `kit.result` omsluter det. | `pending` innan den slutförs. `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
 | `async_cancel(op)` | Avbryter en åtgärd eller stänger en socket. Ett resultat som kommer efteråt kastas. `kit.cancel_io` omsluter det. | `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
 
-Från den globala instansen ger `async_send`, `async_result` och `async_cancel` de här felen direkt. I en region känner värden inte till åtgärderna som startats den ticken förrän vid barriären, så den kontrollerar senare:
-
-- `async_send` och `async_cancel` misslyckas direkt bara med `bad_handle` för ett handtag som inte är en åtgärd och `not_found` för en annan plugins åtgärd, och lyckas annars. Vid barriären skickar värden bytena eller avbryter om åtgärden är pluginens och, för en sändning, en öppen socket. Om inte, kastar den begäran utan resultat.
-- `async_result` ger `stale_handle`, inte `pending`, för en åtgärd som startats i den regionen den här ticken, fram till barriären.
+`async_send`, `async_result` och `async_cancel` ger de här felen direkt, även i en region, och alla tre ger `bad_handle` för ett handtag som inte hör till en åtgärd. Det en region ber om sker vid barriären, men pluginens anrop ser det innan dess: anropet självt direkt, och alla senare när det har lyckats. En åtgärd som startats den här ticken är `pending`, en socket som öppnats den här ticken tar emot sändningar och en avbruten åtgärd ger `stale_handle`. Om en socket har stängts när barriären kommer kastas sändningarna som väntade på den, och servern loggar en varning.
 
 ## Inspelning och uppspelning {#recording-and-replay}
 

@@ -6,13 +6,13 @@
 import { useState, type FormEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { hostOf } from '@/lib/store/safe';
-import { BIO_MAX, NAME_MAX, profileProblems, type Profile as ProfileValue, type ProfileField } from '@/lib/store/studio';
+import { BIO_MAX, NAME_MAX, profileProblems, refusedProfileField, type Profile as ProfileValue, type ProfileField } from '@/lib/store/studio';
 import { Problems, Requirement } from '../admin/shell';
 import { Avatar } from '../avatar';
 import { useStore } from '../context';
 import { CreatorName } from '../creator-name';
 import { WorkHead } from '../workspace';
-import { useStudio } from './shell';
+import { because, useStudio } from './shell';
 
 export function Profile() {
 	const { d } = useStore();
@@ -32,7 +32,12 @@ export function Profile() {
 		setWrong(new Set(problems.map((p) => p.field)));
 		await run(async () => {
 			if (problems.length) throw new Problems(problems.map((p) => fill(s.problems[p.kind], { field: f[p.field], n: p.max ?? 0 })));
-			await saveProfile(next);
+			await saveProfile(next).catch((refused: unknown) => {
+				const at = refusedProfileField(refused);
+				if (!at) throw refused;
+				setWrong(new Set([at]));
+				throw new Problems([because(fill(s.problems.format, { field: f[at] }), refused)]);
+			});
 			setDraft(null);
 			return s.profileSaved;
 		});
