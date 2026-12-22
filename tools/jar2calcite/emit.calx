@@ -20,6 +20,9 @@ pub struct Written {
     pub functions: usize
 }
 
+// About what the library has of the stack where it calls the plugin.
+const CALLED_BACK: i32 = 384
+
 struct Call {
     text: String
     fails: bool
@@ -50,6 +53,10 @@ struct Writer {
     records: List<(String, List<Member>)> = []
     /// Temporaries that can't be null.
     sure: Set<i32> = Set()
+    /// What it takes of the stack, if it can call itself again by some way, or 0.
+    deep: i32 = 0
+    /// The blocks its loops start at.
+    starts: Set<i32> = Set()
     indent: str = "    "
 }
 
@@ -310,6 +317,7 @@ impl Writer {
             self.line("    ok(_v) => {open}_v{close},")
             self.line("    err(_e) => \{")
             self.line("        _ex = try _vm.landed(_e)")
+            self.level("        ")
             self.line("        _pc = {to}")
             self.line("        continue")
             self.line("    \},")
@@ -329,10 +337,50 @@ impl Writer {
             let to = self.landing_block(landing)
             self.line("if let err(_e) = {c.text} \{")
             self.line("    _ex = try _vm.landed(_e)")
+            self.level("    ")
             self.line("    _pc = {to}")
             self.line("    continue")
             self.line("\}")
         }
+    }
+
+    // What it called has thrown, and may have been deeper.
+    fn level(mut self, space: str) {
+        if self.deep > 0 {
+            self.line("{space}_vm.back(_deep)")
+        }
+    }
+
+    // The method is over.
+    fn leave(mut self) {
+        if self.deep > 0 {
+            let bytes = self.deep
+            self.line("_vm.back(_deep - {bytes})")
+        }
+    }
+
+    // Whether anything the method calls can come back to it. The library's functions that change the
+    // machine can call the plugin's.
+    fn can_recur(self) -> bool {
+        for b in self.body.blocks {
+            for s in b.stmts {
+                match s.op {
+                    Call(how, m, _) => {
+                        if not self.p.is_exact(how, m) {
+                            return true
+                        }
+                        match self.p.exact_target(m.owner, m.name, m.desc) {
+                            Function(_) | Lambda(_) => return true,
+                            Library(f) => if f.vm == VmUse.Changes { return true },
+                            Nothing => {},
+                        }
+                    },
+                    Concat(_, _, _, types) => if types.any(|t| kind_of(t) == Kind.R) { return true },
+                    _ => {},
+                }
+            }
+        }
+        return false
     }
 
     fn give(mut self, s: Stmt, c: Call) {
@@ -375,6 +423,18 @@ impl Writer {
             names.push("_{if changes { "p" } else { "l" }}{n}{letter(k)}")
         }
         self.header(f.name, kinds, names, sig.result)
+        // About what WebAssembly's compiler gives a frame with so many values.
+        let values = self.body.params.len() + self.body.locals.len() + self.body.slots.len()
+        let temporaries: usize = if self.body.uses.len() > 64 { 64 } else { self.body.uses.len() }
+        self.deep = if self.can_recur() { 96 + i32.wrap(values * 8 + temporaries * 4) } else { 0 }
+        self.starts = loop_starts(self.body.blocks)
+        if self.deep > 0 {
+            let bytes = self.deep
+            self.line("let _deep = try _vm.deeper({bytes})")
+        }
+        if not self.starts.is_empty() {
+            self.line("let _from = _vm.began()")
+        }
         for (n, k) in self.body.locals.copy() {
             let start = if self.body.params.contains((n, k)) { "_p{n}{letter(k)}" } else { String(empty_value(k)) }
             if start == "NULL" {
@@ -414,6 +474,9 @@ impl Writer {
             self.indent = "        "
             self.line("{n} => \{")
             self.indent = "            "
+            if self.starts.contains(i32.wrap(n)) {
+                self.clean()
+            }
             try self.block(b, sig.result)
             self.indent = "        "
             self.line("\},")
@@ -442,6 +505,28 @@ impl Writer {
         self.line("    \}")
         self.line("\}")
         self.out.push_str("\}\n")
+    }
+
+    // A loop frees what it made and no longer has, once that's much. Every reference in a local goes
+    // along. A temporary never lasts from one block to the next.
+    fn clean(mut self) {
+        var held: List<String> = []
+        for (n, k) in self.body.locals {
+            if k == Kind.R {
+                held.push("_l{n}r")
+            }
+        }
+        for (n, k) in self.body.slots {
+            if k == Kind.R {
+                held.push("_s{n}r")
+            }
+        }
+        if not self.body.landings.is_empty() {
+            held.push("_ex")
+        }
+        self.line("if _vm.is_full() \{")
+        self.line("    _vm.clean(_from, [{held.join(", ")}])")
+        self.line("\}")
     }
 
     fn block(mut self, b: Block, result: String) ! String {
@@ -485,9 +570,11 @@ impl Writer {
             },
             Return(some(v)) => {
                 let text = self.val(v)
+                self.leave()
                 self.line("return {text}")
             },
             Return(none) => {
+                self.leave()
                 if self.loops or result != "V" {
                     self.line("return")
                 }
@@ -600,7 +687,7 @@ impl Writer {
                 let id = self.p.class_id(name)
                 self.class_ready(some(id), s.landing)
                 self.sure.insert(s.dst)
-                self.give(s, plain_call("_vm.new_object({id})"))
+                self.give(s, may_fail("_vm.create({id})"))
             },
             NewArray(of, n) => {
                 let size = self.val(n)
@@ -965,16 +1052,36 @@ impl Writer {
         self.indent = "        "
         for (t, ids) in some_of {
             let c = self.target_call(t, sig, names, "")
-            self.arm(ids.map(|i| "{i}").join(" | "), c, sig.result)
+            self.arm(ids.map(|i| "{i}").join(" | "), c, sig.result, is_generated(t))
         }
         let rest = self.target_call(other, sig, names, "{call.owner}.{call.name}{call.desc}")
-        self.arm("_", rest, sig.result)
+        self.arm("_", rest, sig.result, is_generated(other))
         self.indent = "    "
         self.line("\}")
         self.out.push_str("\}\n")
     }
 
-    fn arm(mut self, pattern: String, c: Call, result: String) {
+    fn arm(mut self, pattern: String, c: Call, result: String, generated: bool) {
+        if generated {
+            // This is how the library calls the plugin, so it counts what the library has of the stack
+            // too. The library may catch what the plugin throws, and call it again.
+            self.line("{pattern} => \{")
+            self.line("    let _deep = (try _vm.deeper({CALLED_BACK})) - {CALLED_BACK}")
+            self.line("    match {c.text} \{")
+            self.line(if result == "V" { "        ok => _vm.back(_deep)," } else { "        ok(_v) => \{" })
+            if result != "V" {
+                self.line("            _vm.back(_deep)")
+                self.line("            return _v")
+                self.line("        \},")
+            }
+            self.line("        err(_e) => \{")
+            self.line("            _vm.back(_deep)")
+            self.line("            fail _e")
+            self.line("        \},")
+            self.line("    \}")
+            self.line("\},")
+            return
+        }
         let head = if c.fails { "try " } else { "" }
         if result == "V" {
             let is_absent = c.text.starts_with("absent<")
@@ -1011,7 +1118,7 @@ impl Writer {
                         let f = try self.library_function("java/lang/String.valueOf(Ljava/lang/Object;)Ljava/lang/String;")
                         let shown_ref = self.library_call(f, "Ljava/lang/String;", [v])
                         let name = self.checked(shown_ref, s.landing)
-                        self.checked(may_fail("_vm.text({name})"), s.landing)
+                        self.checked(may_fail("_vm.piece({name})"), s.landing)
                     },
                     _ => v,
                 }
@@ -1027,7 +1134,7 @@ impl Writer {
             }
         }
         self.sure.insert(s.dst)
-        self.give(s, plain_call("_vm.new_text(\"{out}\")"))
+        self.give(s, may_fail("_vm.join(\"{out}\")"))
     }
 
     // Sets a class's static fields up before the first use of it. The method being written runs in
@@ -1403,6 +1510,36 @@ impl Writer {
 // Whether a class's name has only what javac and most compilers give one.
 fn is_ordinary(name: String) -> bool {
     return not name.is_empty() and name.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'/' or b == b'$' or b == b'_' or b == b'-' or b == b'[' or b == b';')
+}
+
+// The blocks a later one goes back to.
+fn loop_starts(blocks: List<Block>) -> Set<i32> {
+    var out: Set<i32> = Set()
+    for (i, b) in blocks.enumerate() {
+        let next: List<i32> = match b.end {
+            Goto(to) => [to],
+            If(_, _, _, yes, no) => [yes, no],
+            Switch(_, cases, other) => {
+                var all = cases.map(|c| c.1)
+                all.push(other)
+                all
+            },
+            _ => [],
+        }
+        for to in next {
+            if to >= 0 and to <= i32.wrap(i) {
+                out.insert(to)
+            }
+        }
+    }
+    return out
+}
+
+fn is_generated(t: Target) -> bool {
+    return match t {
+        Function(_) | Lambda(_) => true,
+        _ => false,
+    }
 }
 
 fn same(a: Target, b: Target) -> bool {
