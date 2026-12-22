@@ -52,12 +52,13 @@ import std.net.{Net}
 import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest}
+import storage.held.{Contents}
 import storage.players.{PlayerFiles}
 import storage.pin.{pin_first, pin_read}
 import storage.section_delta.{SectionState, read_section_state}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Recovery, journal_files, preview_pinned_recovery, provider_record, read_journal, read_section_journal, recover_through, shared_provider_record, shared_section_record, spatial_key}
 import storage.world.{gzipped}
-import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRead, RecordKind, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
@@ -93,6 +94,17 @@ extern "C" {
 }
 
 const CURRENT: u64 = 0x0900000000000000
+
+// Takes far more than 5 ms of CPU time, and far less than what a recovery's call has.
+fn busy() -> u64 {
+    var x: u64 = 88172645463325252
+    for _ in 0..50000000 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+    }
+    return x
+}
 
 fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
     if input.len() < 8 { return -80 }
@@ -192,6 +204,7 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         if key == 2 { return abi.invocation_output(ctx, [3, 0, 4, 0, 0, 0, 98, 117, 115, 121]) }
         if key == 3 { return -93 }
         let handle = if key == 9 { current } else { key }
+        if abi.storage_file_remove(ctx, handle, "slow-once") == 0 and busy() == 0 { return -94 }
         let file = if input[8] == 2 { "poi" } else { "record" }
         var bytes = List<u8>()
         var size = 0u64
@@ -1592,7 +1605,7 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
         } else {
             let flushed = parity_records(root, "{players}-old/{player_file}")
             check(flushed[..3] == expected[..3] and flushed[3] != expected[3], "provider-flushed/player-failed cut was not reached")
-            for cut in ["flushed", "rewind", "torn"] {
+            for cut in ["flushed", "rewind", "torn", "slow"] {
                 let restart = "{dir}/crash-restart-{cut}"
                 let copied = "{restart}/world"
                 copy_dir_all(world, copied)!
@@ -1609,13 +1622,21 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
                 if cut == "torn" {
                     write_bytes("{copied}/{PARITY_ROOT}/storage/testmod/record", old[1][..18].copy())!
                 }
-                var recovery = PinnedRecovery.new(factory.copy(), copied, pin.world.copy())
+                // One read that takes far longer than the provider's calls have in play (CAL-2855).
+                let slow_once = "{copied}/{PARITY_ROOT}/storage/testmod/slow-once"
+                var given = factory.copy()
+                if cut == "slow" {
+                    given.budgets.worldgen_ms = 5
+                    write_bytes(slow_once.copy(), [1u8])!
+                }
+                var recovery = PinnedRecovery.new(given, copied, pin.world.copy())
                 var recovered = List<Entry>()
                 let result = recover_through("{restart}/rescue", copied, "world", id, "2026-12-16_05-00-02", none, Locale.En, mut recovery, mut recovered)
                 if let Recovery.Done(_) = result {} else {
                     let backend = if wasm { "WASM" } else { "native" }
                     panic("{backend} provider crash cut {cut} did not recover: {result}, {recovered}")
                 }
+                check(not is_file(slow_once), "the provider had no slow read in crash cut {cut}")
                 check(parity_records("{copied}/{PARITY_ROOT}/storage/testmod", "{blocked}/{player_file}") == expected, "crash cut {cut} differs from synced chunk, entity, POI or player state")
             }
         }
@@ -2033,10 +2054,10 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     var changed = read_section_state(saved[20..].copy())!
     check(changed.revision == 2 and delta.matches(changed), "wire delta readback")
     changed.metadata.insert("clock", [1u8])
-    check(section_checkpoint.write_sections(section_pos, changed.copy(), mut lines) == none, "wire metadata-only write")
+    check(section_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(changed.copy()), mut lines) == Checkpointed.Saved, "wire metadata-only write")
     write_bytes("{root}/conflict-once", [])!
     _ = changed.metadata.remove("clock")
-    check(section_checkpoint.write_sections(section_pos, changed.copy(), mut lines) == none, "wire conflict snapshot retry")
+    check(section_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(changed.copy()), mut lines) == Checkpointed.Saved, "wire conflict snapshot retry")
     let section_chain = source.snapshot(section_id)!
     check(section_chain.len() == 4 and section_chain[2].sections!.sections.is_empty() and section_chain[3].sections!.snapshot, "wire journal did not keep metadata-only edit and fenced snapshot retry")
     let final_sections = read("{root}/section")!
