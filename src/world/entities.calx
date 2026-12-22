@@ -713,6 +713,16 @@ struct MobCopy {
 /// would cost (CAL-2642).
 pub const CUT_DROP_POOL_MIN: usize = 32
 
+/// An entity as `Entities.owned_rows` gives it: where `linked`, the entity it rides or is led by may
+/// say whose it is, and its chunk is still to be asked for.
+pub struct OwnedRow {
+    pub id: i32
+    pub owner: usize
+    pub chunk_x: i32
+    pub chunk_z: i32
+    pub linked: bool
+}
+
 fn freeze_entity_row(row: own Box<Entity?>) -> (Box<Entity?>, Box<Entity?>) {
     var rows = FrozenEntityRows { live: row, frozen: Box<Entity?>(none) }
     let e = rows.live.value.take() ?? panic("empty entity box")
@@ -2289,6 +2299,9 @@ pub struct Entities {
     // region and a row in that region, never to a second live copy.
     home: List<usize> = List<usize>()
     offset: List<usize> = List<usize>()
+    // By handle, the hot row of each: what the walks over every entity read of its row, kept from one
+    // tick to the next, by default and split (CAL-2768). So whatever changes a row, in a turn or
+    // between ticks, takes its hot row away, `invalidate_hot`, or makes it again.
     hot: List<EntityHot> = List<EntityHot>()
     stores: List<EntityStore> = [EntityStore()]
     free_boxes: List<Box<Entity?>> = List<Box<Entity?>>()
@@ -3225,6 +3238,23 @@ impl Entities {
         next.has_sec = old_has_sec
         next.sec_key = old_sec_key
         self.hot[i] = next
+    }
+
+    /// Test-only: makes the hot row of each row that has none (`some(true)`) or takes every one away
+    /// (`some(false)`), and gives how many rows have one then (CAL-2768).
+    pub fn hot_rows(mut self, made: bool?) -> usize {
+        var known = 0usize
+        for i in 0..self.hot.len() {
+            if made == some(false) {
+                self.hot[i].valid = false
+            } else if made == some(true) and not self.hot[i].valid {
+                self.refresh_hot_at(i)
+            }
+            if self.hot[i].valid {
+                known += 1
+            }
+        }
+        return known
     }
 
     fn take_live_row(mut self, i: usize) -> Box<Entity?>? {
@@ -6731,6 +6761,7 @@ impl Entities {
     /// The category, type and place of each mob that needn't stay, `isPersistenceRequired` and
     /// `requiresCustomPersistence`, in the order they came, as `createState` counts them.
     pub fn counted(self) -> List<(i32, i32, f64, f64, f64, i32)> {
+        self.check_hot("counted")
         var out = List<(i32, i32, f64, f64, f64, i32)>()
         for row in 0..self.home.len() {
             if self.reads_hot(row) {
@@ -6807,8 +6838,19 @@ impl Entities {
     /// marker, each end crystal, and primed TNT (CAL-182); and each falling block, boat and
     /// minecart, `FallingBlockEntity`'s, `AbstractBoat`'s and `AbstractMinecart`'s (CAL-530).
     pub fn blocking(self) -> List<Aabb> {
+        self.check_hot("blocking")
         var out = List<Aabb>()
         for row in 0..self.home.len() {
+            if self.reads_hot(row) {
+                let h = self.hot[row]
+                // An armor stand's box is its entity's to give, as a marker has none.
+                if h.valid and h.kind_bit != 4 {
+                    if h.kind_bit & HOT_BLOCKING != 0 and not h.removed {
+                        out.push(Aabb { min_x: h.min_x, min_y: h.min_y, min_z: h.min_z, max_x: h.max_x, max_y: h.max_y, max_z: h.max_z })
+                    }
+                    continue
+                }
+            }
             if let e = self.stores[self.source(row)].rows[self.offset[row]] {
                 if let box = entity_blocking_box(e.value!) {
                     out.push(box)
@@ -7180,6 +7222,28 @@ impl Entities {
         return self.departed_id(uuid)
     }
 
+    /// Each entity in the order they came with its owner, its chunk, and whether it may be its
+    /// vehicle's or its leash holder's to place, which `entity_chunk_and_link` gives: so what the
+    /// barrier asks of every entity comes from the hot rows in turn (CAL-2768).
+    pub fn owned_rows(self) -> List<OwnedRow> {
+        self.check_hot("owned_rows")
+        var out = List<OwnedRow>()
+        out.reserve(self.home.len())
+        for row in 0..self.home.len() {
+            if self.reads_hot(row) {
+                let h = self.hot[row]
+                if h.valid {
+                    out.push(OwnedRow { id: h.entity_id, owner: self.home[row], chunk_x: i32.saturate(h.x.floor()) >> 4, chunk_z: i32.saturate(h.z.floor()) >> 4, linked: h.has_vehicle or h.led })
+                    continue
+                }
+            }
+            if let e = self.stores[self.source(row)].rows[self.offset[row]] {
+                out.push(OwnedRow { id: id_of(e.value!), owner: self.home[row], chunk_x: 0, chunk_z: 0, linked: true })
+            }
+        }
+        return out
+    }
+
     /// Their IDs, in the order they came.
     pub fn ids(self) -> List<i32> {
         var out = List<i32>()
@@ -7208,8 +7272,12 @@ impl Entities {
     pub fn unhomed_ids(self, homes: Map<i32, usize>) -> List<i32> {
         var out = List<i32>()
         for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-            let id = id_of(e.value!)
+            let id = if self.reads_hot(row) and self.hot[row].valid {
+                self.hot[row].entity_id
+            } else {
+                let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+                id_of(e.value!)
+            }
             if not homes.contains(id) {
                 out.push(id)
             }
@@ -16345,6 +16413,10 @@ impl Entities {
             }
         }
         self.hot_pushed(i)
+        // A mob pushed down may fall too fast now to tick in a parallel wave (CAL-2768).
+        if y < 0.0 and i < self.hot.len() {
+            self.hot[i].iso_pure = false
+        }
     }
 
     pub fn push_tnt_free(mut self, id: i32, x: f64, y: f64, z: f64) -> bool {
@@ -33559,9 +33631,6 @@ impl Entities {
                 }
                 self.sealed[sk] = false
             }
-            for hi in 0..self.hot.len() {
-                self.hot[hi].valid = false
-            }
             // Every cut copy the tick made is taken out of the frozen stores and dropped together
             // once they're all out (CAL-2642).
             for k in 0..self.width {
@@ -36709,11 +36778,17 @@ fn section(v: f64) -> i32 {
     return i32.saturate(v.floor()) >> 4
 }
 
+// The kinds, by `EntityHot.kind_bit`, whose boxes block building whatever else they are,
+// `entity_blocking_box`: mobs, end crystals, primed TNT, falling blocks, boats and minecarts.
+const HOT_BLOCKING: i32 = 8 | 128 | 1024 | FALLING | BOATS | CARTS
+
 // Body.bounding_box().intersects for a section scan. Ordinary dimensions already
 // give ordered endpoints, and most neighbours miss on the horizontal axes.
 struct EntityHot {
     valid: bool = false
     kind_bit: i32 = 0
+    // Whether it's led by another, `getLeashHolder`, as a mob or a boat may be (CAL-2768).
+    led: bool = false
     removed: bool = false
     needs_sync: bool = false
     falling_clean: bool = false
@@ -36846,6 +36921,7 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.max_x = m.living.body.x + half
     h.max_y = m.living.body.y + f64(m.living.body.height)
     h.max_z = m.living.body.z + half
+    h.led = m.leash_holder() != none
     h.counted_mob = not m.persistence_required
     h.has_target = false
     h.owner_away_maybe = false
@@ -36892,6 +36968,7 @@ fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
         h.max_y = bottom + f64(m.living.body.height)
         h.max_z = m.living.body.z + half
     }
+    h.led = m.leash_holder() != none
     h.counted_mob = not m.persistence_required and not m.custom_persistence() and not m.living.body.removed
     h.has_target = m.target != none or m.species == IRON_GOLEM
     h.owner_away_maybe = m.tamable() or ((m.ai_claimed or m.ai_wrapped) and m.equine()) or m.species == WARDEN
@@ -36915,6 +36992,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
                 m.living.body.needs_sync or m.living.effects_dirty,
                 m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment),
             )
+            h.led = m.leash_holder() != none
             h.counted_mob = not m.persistence_required and not m.custom_persistence() and not m.living.body.removed
             h.has_target = m.target != none or m.species == IRON_GOLEM
             h.owner_away_maybe = m.tamable() or ((m.ai_claimed or m.ai_wrapped) and m.equine()) or m.species == WARDEN
@@ -36961,7 +37039,11 @@ fn hot_of_entity(e: Entity) -> EntityHot {
             h.falling_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
             h
         },
-        Entity.Boat(p) => hot_from_body(p.body, BOATS, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Boat(p) => {
+            var h = hot_from_body(p.body, BOATS, p.body.needs_sync, p.body.portal_process == none)
+            h.led = p.leash_holder() != none
+            h
+        },
         Entity.Cart(p) => hot_from_body(p.body, CARTS, p.body.needs_sync, p.body.portal_process == none),
         Entity.Knot(p) => hot_from_body(p.body, 2048, p.body.needs_sync, p.body.portal_process == none),
         Entity.Hanging(p) => hot_from_body(p.body, HANGING, p.body.needs_sync, p.body.portal_process == none),
