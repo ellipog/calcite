@@ -1,13 +1,15 @@
 /// Checks `connection_resend`: the client is sent its inventory once more at once, and every chunk it
 /// has, nearest first, with what they hold by then, while it keeps them. So what changes in them is sent
-/// meanwhile, and no entity in them is taken away. The next player to join is sent theirs once.
+/// meanwhile, and no entity in them is taken away.
 module test.resend
 
 import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockUpdate}
 import protocol.state.{Bound, State}
-import protocol.wire.{Reader}
+import protocol.wire.{Reader, Writer}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, load_vanilla_data, one_player, stopped}
+import test.anti_xray_audit.{read_sent}
+import test.support.hostile.{Rig, load_vanilla_data, named, one_player, stopped}
 import world.pos.{ChunkPos}
 
 pub fn main() {
@@ -16,7 +18,7 @@ pub fn main() {
     let (made, c) = one_player(v, rsa, String("resend"), String("User"), disable_spawns: true)
     var rig = made
     let before = rig.clients[c].seen.len()
-    rig.console("summon cow 3.5 -60 3.5 \{NoAI:1b\}")
+    rig.console("summon cow 20.5 -60 20.5 \{NoAI:1b\}")
     rig.tick_n(40)
     assert(rig.clients[c].seen.len() > before, "the cow wasn't seen")
 
@@ -27,16 +29,23 @@ pub fn main() {
     let quiet = kept(mut rig, c)
     assert(chunks(quiet).is_empty() and inventories(quiet) == 0, "a chunk or the inventory was sent without being asked for")
 
+    // A slow client, so that the far chunks are still to come after a tick.
+    slow(mut rig, c)
+    rig.tick()
     let id = rig.clients[c].id
     rig.server.resend_for_test(id)
     rig.clients[c].play_bytes = some([])
-    rig.console("setblock 5 -60 5 stone")
-    var ticks = 0
     rig.tick()
-    assert(inventories(rig.clients[c].play_bytes.copy() ?? []) == 1, "the inventory wasn't sent at once")
+    let first = rig.clients[c].play_bytes.copy() ?? panic("nothing was kept")
+    let far = ChunkPos { x: 2, z: 2 }
+    assert(inventories(first) == 1, "the inventory wasn't sent at once")
+    assert(not chunks(first).is_empty() and not chunks(first).contains(far), "the first tick sent {chunks(first)}")
+    rig.console("setblock 37 -60 37 stone")
+    var ticks = 0
     while rig.server.chunks_to_resend_for_test(id) != some(0usize) {
         ticks += 1
         assert(ticks < 200, "after {ticks} ticks {rig.server.chunks_to_resend_for_test(id) ?? 0} chunks are still to be sent")
+        slow(mut rig, c)
         rig.tick()
     }
     rig.tick()
@@ -56,7 +65,10 @@ pub fn main() {
     for name in ["remove_entities", "forget_level_chunk"] {
         assert(not told.contains(String(name)), "the client lost something meanwhile: {told}")
     }
-    assert(told.contains(String("block_update")), "a block changed meanwhile and the client wasn't told: {told}")
+    // The client still has the chunk in which a block changed, so it's told of that, and the chunk
+    // comes with it.
+    assert(changed(sent, 37, -60, 37) == [1], "a block changed meanwhile and the client wasn't told: {told}")
+    assert(block(sent, 37, -60, 37) == 1, "the chunk came without the block that changed")
 
     // Once is once.
     rig.clients[c].play_bytes = some([])
@@ -71,6 +83,45 @@ fn kept(rig: mut Rig, c: usize) -> List<(i32, List<u8>)> {
     let out = rig.clients[c].play_bytes.copy() ?? panic("nothing was kept")
     rig.clients[c].play_bytes = none
     return out
+}
+
+// The client has every batch of chunks, and wants two chunks a tick from now on.
+fn slow(rig: mut Rig, c: usize) {
+    for _ in 0..8 {
+        var w = Writer.new()
+        w.f32(2.0f32)
+        rig.send(c, named(String("chunk_batch_received"), w))
+    }
+}
+
+// What `packets` say the block at `x`, `y` and `z` became, in order.
+fn changed(packets: List<(i32, List<u8>)>, x: i32, y: i32, z: i32) -> List<i32> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<i32>()
+    for (p, bytes) in packets {
+        if names[usize.wrap(p)] == "block_update" {
+            var r = Reader.new(bytes.copy())
+            let u = ClientboundBlockUpdate.read(mut r)!
+            if u.pos.x == x and u.pos.y == y and u.pos.z == z { out.push(u.state) }
+        }
+    }
+    return out
+}
+
+// The block at `x`, `y` and `z` in its chunk among `packets`.
+fn block(packets: List<(i32, List<u8>)>, x: i32, y: i32, z: i32) -> u32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let at = ChunkPos { x: x >> 4, z: z >> 4 }
+    for p in packets {
+        if names[usize.wrap(p.0)] == "level_chunk_with_light" and chunks([p.copy()]) == [at] {
+            var w = Writer.new()
+            w.varint(p.0)
+            w.raw(p.1)
+            let up = y + 64
+            return read_sent(w.into_bytes(), 65536).sections[usize.wrap(up >> 4)][usize.wrap(((up & 15) << 8) | ((z & 15) << 4) | (x & 15))]
+        }
+    }
+    panic("chunk {at.x}, {at.z} wasn't sent")
 }
 
 // How many of `packets` hold all of the player's inventory.

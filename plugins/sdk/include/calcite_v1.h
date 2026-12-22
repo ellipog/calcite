@@ -2763,7 +2763,7 @@ CALCITE_V1_IMPORT("player_show_experience") int32_t calcite_v1_player_show_exper
 /* Sends a translated client the chunks and items it has once more, for one that's shown them
  * otherwise from now on, such as when it has taken a resource pack. After a successful call they
  * go nearest first, at the pace the client takes chunks, in the room the chunks it's still to get
- * leave. The items of its inventory, and of the menu it has open, go at once. Each is a
+ * leave. The items of its inventory, and of the menu it has open, go at once. Each chunk is a
  * `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin as a
  * frame like any other. The client keeps its chunks meanwhile, so what changes and moves in them
  * is sent as before. Chunks more than 33 from the player on either axis aren't sent again. A call
