@@ -1310,6 +1310,8 @@ enum Ask {
     Send(String, u64, List<u8>)
     Cancel(String, u64)
     Pack(u64, String, u32, String, String, u32, List<u8>)
+    // One that's refused, as those that wait hold too much, without what it was to be made from.
+    BigPack(u64, String, u32, String, String)
     Withdraw(String, String)
 }
 
@@ -1331,6 +1333,7 @@ pub struct IoQueue {
     global: bool = false
     prior: usize = 0
     prior_listeners: usize = 0
+    prior_pack_bytes: u64 = 0
     origins: List<(u64, u64)> = []
     slot: u32
     count: u32
@@ -1367,6 +1370,7 @@ impl IoQueue {
                 Ask.File(h, _, _, _, _, _) => (h, other),
                 Ask.Sql(h, _, _, _, _) => (h, other),
                 Ask.Pack(h, _, _, _, _, _, _) => (h, other),
+                Ask.BigPack(h, _, _, _, _) => (h, other),
                 Ask.Send(_, _, _) => continue,
                 Ask.Withdraw(_, _) => continue,
             }
@@ -1397,6 +1401,7 @@ impl IoQueue {
         self.count = parent.count
         self.prior = parent.queued_of(plugin)
         self.prior_listeners = parent.queued_listeners_of(plugin)
+        self.prior_pack_bytes = parent.pack_bytes_of(plugin)
         self.player = player
     }
 
@@ -1444,6 +1449,17 @@ impl IoQueue {
         return self.prior_listeners + active.len()
     }
 
+    // The bytes `plugin` gave to make packs from.
+    fn pack_bytes_of(self, plugin: String) -> u64 {
+        var n = self.prior_pack_bytes
+        for ask in self.asks {
+            if let Ask.Pack(_, owner, _, _, _, _, data) = ask {
+                if owner == plugin { n += u64(data.len()) }
+            }
+        }
+        return n
+    }
+
     /// Forget requests and quota, but never reuse handles across a reload.
     pub fn drop_plugin(mut self, plugin: String) {
         _ = self.queued.remove(plugin.copy())
@@ -1455,6 +1471,7 @@ impl IoQueue {
             Ask.Send(p, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
             Ask.Pack(_, p, _, _, _, _, _) => p != plugin,
+            Ask.BigPack(_, p, _, _, _) => p != plugin,
             Ask.Withdraw(p, _) => p != plugin,
         })
     }
@@ -1812,7 +1829,8 @@ impl AsyncIo {
         if let q = mut queue {
             let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
             q.note(plugin)
-            q.asks.push(Ask.Pack(h, plugin.copy(), callback, name.copy(), shown, source, data.copy()))
+            let waiting = self.pack_bytes_of(plugin) + q.pack_bytes_of(plugin) + u64(data.len())
+            q.asks.push(if waiting > MAX_PACK_WAITING { Ask.BigPack(h, plugin.copy(), callback, name.copy(), shown) } else { Ask.Pack(h, plugin.copy(), callback, name.copy(), shown, source, data.copy()) })
             return (STATUS_OK, h)
         }
         let h = self.mint() else return (STATUS_DENIED, 0)
@@ -2214,6 +2232,12 @@ impl AsyncIo {
                         self.start_pack(h, plugin, cb, name, file_name, source, data)
                     }
                 },
+                Ask.BigPack(h, plugin, cb, name, file_name) => {
+                    if self.ops.contains(h) {
+                        continue
+                    }
+                    self.refuse_pack(h, plugin, cb, name, file_name)
+                },
                 Ask.Withdraw(plugin, name) => self.submit(0, Submission.Withdraw(plugin.copy(), name.copy())),
             }
         }
@@ -2250,14 +2274,18 @@ impl AsyncIo {
 
     fn start_pack(mut self, h: u64, plugin: String, callback: u32, name: String, file_name: String, source: u32, data: List<u8>) {
         if self.pack_bytes_of(plugin) + u64(data.len()) > MAX_PACK_WAITING {
-            self.fail_start(h, plugin, callback, false, "the plugin's packs waiting to be made hold over {MAX_PACK_WAITING} bytes")
-            self.ops[h].pack = some((name.copy(), file_name.copy()))
+            self.refuse_pack(h, plugin, callback, name, file_name)
             return
         }
         self.add(h, plugin, callback, false)
         self.ops[h].pack = some((name.copy(), file_name.copy()))
         self.ops[h].pack_bytes = u64(data.len())
         self.submit(h, Submission.Pack(source, data.copy()))
+    }
+
+    fn refuse_pack(mut self, h: u64, plugin: String, callback: u32, name: String, file_name: String) {
+        self.fail_start(h, plugin, callback, false, "the plugin's packs waiting to be made hold over {MAX_PACK_WAITING} bytes")
+        self.ops[h].pack = some((name.copy(), file_name.copy()))
     }
 
     // Puts up the pack `h` made, from its result, which is the log's on a replay, and gives the

@@ -35,7 +35,7 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 
 Pack links はリソースパックを公開し、プレイヤーにリンクを渡します。`/pack` でパックが一覧表示され、クリックするとブラウザーでダウンロードできます。コマンドには `packlink.use` を使います。
 
-`packlink/` で [`packlink.calx`](packlink/packlink.calx) を `calx build --plugin packlink.calx` または `calx build --target wasm32 packlink.calx` でビルドし、バイナリを [`packlink.toml`](packlink/packlink.toml) と同じ場所に置きます。完成済みの zip、または `pack.mcmeta` を含むフォルダーを `plugins/packlink/files/` に入れ、その名前を `plugins/packlink/config.toml` に書きます（例: `packs = ["blocks.zip", "sounds"]`）。プレイヤーはゲームのポートからダウンロードします。[リソースパック](../../docs/plugins/resource-packs.md)を参照してください。
+`packlink/` で [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) を `calx build --plugin packlink.calx` または `calx build --target wasm32 packlink.calx` でビルドし、バイナリを [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml) と同じ場所に置きます。完成済みの zip、または `pack.mcmeta` を含むフォルダーを `plugins/packlink/files/` に入れ、その名前を `plugins/packlink/config.toml` に書きます（例: `packs = ["blocks.zip", "sounds"]`）。プレイヤーはゲームのポートからダウンロードします。[リソースパック](../../docs/plugins/resource-packs.md)を参照してください。
 
 ## MOD クライアントの実例 {#modded-client-showcase}
 

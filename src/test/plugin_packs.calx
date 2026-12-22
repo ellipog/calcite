@@ -6,7 +6,7 @@ module test.plugin_packs
 import plugin.abi_v1.{PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK}
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MemoryTape}
 import plugin.carry.{Carried}
-import plugin.packs.{MAX_PACKS, Pack}
+import plugin.packs.{MAX_PACK, MAX_PACKS, Pack}
 import plugin.reload.{prune_folders}
 import plugin.services.{PostSnapshot}
 import std.bytes.{hex}
@@ -253,6 +253,28 @@ fn a_region_publishes_and_takes_back_at_the_barrier() {
     var tape = MemoryTape.recording()
     let got = next(mut io, mut tape)
     assert(got[0].op == op and the(io, "second").file_name == "Second.zip")
+
+    // What waits for the barrier may hold only so much, and the rest fail without being kept.
+    var full: IoQueue? = some(IoQueue.new(4))
+    var big: List<u8> = [1]
+    while u64(big.len()) < MAX_PACK {
+        let half = big.copy()
+        big.extend(half)
+    }
+    for name in ["a", "b", "c", "d"] { assert(io.publish(mut full, String("demo"), String(name), PACK_SOURCE_ZIP, big, String(), 9).0 == STATUS_OK) }
+    if let q = mut full { io.adopt(mut q) }
+    var failed: usize = 0
+    var seen: usize = 0
+    while seen < 4 {
+        for c in next(mut io, mut tape) {
+            seen += 1
+            if field(c, "error").contains("waiting to be made") {
+                assert(field(c, "name") == "c" or field(c, "name") == "d", field(c, "name"))
+                failed += 1
+            }
+        }
+    }
+    assert(failed == 2, "{failed} were over")
     io.stop()
     place.clean()
 }
@@ -345,6 +367,16 @@ fn a_hot_restart_takes_the_packs_over() {
     prune_folders(place.cache(), String())
     assert(exists(file.copy()), "the old process's lock didn't keep the copies")
     heir.release()
+    // The old one ends as a host does, its plugins unloaded first.
+    before.packs.hand_over()
+    before.drop_plugin(String("demo"))
+    before.drop_plugin(String("away"))
+    before.stop()
+    assert(read(file.copy())! == zip and exists(left.file.copy()), "the old process took the copies with it")
+    // Its lock went too, and the new one takes it in a while.
+    for _ in 0..200 { heir.packs.keep_lock() }
+    prune_folders(place.cache(), String())
+    assert(exists(file.copy()), "the new process has no lock on the copies")
     _ = published(mut heir, "main", PACK_SOURCE_ZIP, a_zip([("pack.mcmeta", META), ("new", "")]))
     assert(gone(file) and exists(the(heir, "main").file.copy()))
     heir.stop()

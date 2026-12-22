@@ -35,7 +35,7 @@ Supply drop coloca baús com saque perto de jogadores conectados e remove os que
 
 O Pack links publica pacotes de recursos e dá aos jogadores links para baixá-los. `/pack` lista os pacotes, e um clique baixa o pacote no navegador. O comando usa `packlink.use`.
 
-Compile [`packlink.calx`](packlink/packlink.calx) em `packlink/` com `calx build --plugin packlink.calx` ou `calx build --target wasm32 packlink.calx`. Instale o binário ao lado de [`packlink.toml`](packlink/packlink.toml). Coloque zips prontos, ou pastas com um `pack.mcmeta`, em `plugins/packlink/files/`, e escreva os nomes em `plugins/packlink/config.toml`, por exemplo `packs = ["blocks.zip", "sounds"]`. Os jogadores baixam pela própria porta do jogo. Veja [Pacotes de recursos](../../docs/plugins/resource-packs.md).
+Compile [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) em `packlink/` com `calx build --plugin packlink.calx` ou `calx build --target wasm32 packlink.calx`. Instale o binário ao lado de [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Coloque zips prontos, ou pastas com um `pack.mcmeta`, em `plugins/packlink/files/`, e escreva os nomes em `plugins/packlink/config.toml`, por exemplo `packs = ["blocks.zip", "sounds"]`. Os jogadores baixam pela própria porta do jogo. Veja [Pacotes de recursos](../../docs/plugins/resource-packs.md).
 
 ## Demonstração para clientes com mods {#modded-client-showcase}
 

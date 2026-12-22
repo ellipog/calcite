@@ -243,6 +243,7 @@ Plugins can give players resource packs in two ways.
 - **Tunnels and other TCP proxies:** These need no setup if they pass connections on unchanged. If they make all players seem to come from one IP address, raise `plugin-resource-pack-downloads-per-address` or set it to `0`.
 - **Bandwidth:** Downloads share the server's connection with the game. All of them together get at most 80 MiB per second, and at most 256 run at once. This is the limit that protects the server. The one per address only keeps one client from taking every place.
 - **Restarts:** With `crash-keep-players` on, a download goes on through a hot restart. Without it the download is cut, and the player has to start it again.
+- **Access:** The game's port sends packs over plain HTTP, and anyone who has a pack's address can download it.
 
 **Packs made from plugins' `assets/` folders** need a listener of their own. Set both `plugin-resource-pack-bind` (for example, `127.0.0.1:8660`) and `plugin-resource-pack-url` (for example, `https://packs.example.org/`) in `calcite.properties` to serve plugin assets. Both are empty by default. The bind address is local to the server; the URL must be reachable by players. If using a reverse proxy, forward the URL's path unchanged to the listener.
 

@@ -243,6 +243,7 @@ Pluginer kan ge spelarna resurspaket på två sätt.
 - **Tunnlar och andra TCP-proxyer:** Du behöver inte ställa in något om de skickar anslutningarna vidare oförändrade. Om alla spelare ser ut att komma från samma IP-adress höjer du `plugin-resource-pack-downloads-per-address` eller sätter den till `0`.
 - **Bandbredd:** Nedladdningarna delar serverns anslutning med spelet. Tillsammans får de högst 80 MiB per sekund, och högst 256 kan pågå samtidigt. Det är den gränsen som skyddar servern. Gränsen per adress hindrar bara en enskild klient från att ta alla platser.
 - **Omstarter:** När `crash-keep-players` är på fortsätter en nedladdning genom en hot restart. Annars bryts den, och spelaren måste börja om.
+- **Åtkomst:** Spelets port skickar paketen över HTTP utan kryptering, och alla som har adressen till ett paket kan ladda ner det.
 
 **Paket som görs av pluginernas `assets/`-mappar** behöver en egen adress att lyssna på. Sätt både `plugin-resource-pack-bind` (till exempel `127.0.0.1:8660`) och `plugin-resource-pack-url` (till exempel `https://packs.example.org/`) i `calcite.properties` för att servera pluginernas resurser. Båda är tomma som standard. Bindadressen är lokal för servern; URL:en måste gå att nå för spelarna. Om du använder en omvänd proxy, vidarebefordra URL:ens sökväg oförändrad till lyssnaren.
 

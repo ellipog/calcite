@@ -243,6 +243,7 @@ Os plugins podem dar pacotes de recursos aos jogadores de duas formas.
 - **Túneis e outros proxies TCP:** Não é preciso configurar nada se eles repassam as conexões sem alterá-las. Se fizerem todos os jogadores parecerem vir de um mesmo endereço IP, aumente `plugin-resource-pack-downloads-per-address` ou use `0`.
 - **Largura de banda:** Os downloads dividem a conexão do servidor com o jogo. Somados, recebem no máximo 80 MiB por segundo, e até 256 podem ocorrer ao mesmo tempo. É esse o limite que protege o servidor. O limite por endereço só impede que um cliente ocupe todas as vagas.
 - **Reinícios:** Com `crash-keep-players` ativado, um download continua durante um reinício sem queda. Sem ele, o download é cortado e o jogador precisa começar de novo.
+- **Acesso:** A porta do jogo envia os pacotes por HTTP sem criptografia, e quem tiver o endereço de um pacote pode baixá-lo.
 
 **Os pacotes feitos das pastas `assets/` dos plugins** precisam de um endereço de escuta próprio. Para servir os recursos dos plugins, configure `plugin-resource-pack-bind` (por exemplo, `127.0.0.1:8660`) e `plugin-resource-pack-url` (por exemplo, `https://packs.example.org/`) em `calcite.properties`. Ambos ficam vazios por padrão. O endereço de escuta é local ao servidor; a URL deve estar acessível aos jogadores. Se usar um proxy reverso, encaminhe o caminho da URL sem alterá-lo.
 

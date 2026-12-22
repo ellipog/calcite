@@ -10,8 +10,9 @@ import std.bytes.{put_u64_be, u64_be}
 import std.fs.{File, open_read}
 import std.net.{Conn, Net}
 
-// How much of a pack is given to the system in one go, and how much of it may wait there.
-const PIECE: u64 = 262144
+// How much of a pack is given to the system in one go, and how much of it may wait there. Each piece
+// that waits has a handle of the file's of its own, so there are few.
+const PIECE: u64 = 1048576
 const MOST_QUEUED: u64 = 2097152
 // The most bytes a second all downloads take together, and in one step.
 const RATE: u64 = 83886080
@@ -105,7 +106,8 @@ impl Feed {
 
 /// How much all feeds may give together, by how long it's been.
 pub struct Allowance {
-    room: u64 = 0
+    // Under 0 where a whole piece took more than there was, which the time after makes up for.
+    room: i64 = 0
     at: u64 = 0
     /// Which of those that send is first the next time: the one after the last that got any.
     pub turn: usize = 0
@@ -115,10 +117,11 @@ impl Allowance {
     /// How much each of `n` feeds may give at `now`, in ns: its share of what there is, but at least
     /// a piece, till `spend` has used it up.
     pub fn share(mut self, n: usize, now: u64) -> u64 {
-        let since = now.saturating_sub(self.at).min(1000000000)
-        self.at = now
-        self.room = (self.room + since / 1000 * RATE / 1000000).min(MOST_STEP)
-        return PIECE.max(self.room / u64(n.max(1)))
+        let since = now.saturating_sub(self.at)
+        // What's under a microsecond counts the next time.
+        self.at = if since >= 1000000000 { now } else { self.at + since / 1000 * 1000 }
+        self.room = (self.room + i64.wrap(since.min(1000000000) / 1000 * RATE / 1000000)).min(i64.wrap(MOST_STEP))
+        return PIECE.max(u64.wrap(self.room.max(0)) / u64(n.max(1)))
     }
 
     pub fn left(self) -> bool {
@@ -126,7 +129,7 @@ impl Allowance {
     }
 
     pub fn spend(mut self, n: u64) {
-        self.room = self.room.saturating_sub(n)
+        self.room -= i64.wrap(n)
     }
 }
 
@@ -161,6 +164,25 @@ fn the_allowance_is_shared_and_runs_out() {
     a.spend(MOST_STEP)
     assert(not a.left() and a.share(1, second) == PIECE and not a.left(), "nothing more in the same moment")
     assert(a.share(4, second + 10000000) == PIECE and a.left(), "10 ms gives under a piece each")
+    a.spend(RATE / 100)
+    assert(a.share(1, second + 50000000) == RATE * 40 / 1000)
+}
+
+@test
+fn asked_often_the_allowance_is_no_more() {
+    var a = Allowance {}
+    let second: u64 = 1000000000
+    _ = a.share(1, second)
     a.spend(MOST_STEP)
-    assert(a.share(2, second + 50000000) == RATE * 40 / 1000 / 2)
+    var given: u64 = 0
+    // Every 1.5 microseconds for a tenth of a second, each time a whole piece where there's any room.
+    for i in 1..66667u64 {
+        _ = a.share(1, second + i * 1500)
+        if a.left() {
+            a.spend(PIECE)
+            given += PIECE
+        }
+    }
+    let due = RATE / 10
+    assert(given <= due + PIECE and given + 2 * PIECE >= due, "{given} bytes, where {due} are due")
 }
