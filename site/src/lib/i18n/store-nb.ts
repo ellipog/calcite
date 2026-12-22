@@ -384,7 +384,6 @@ export const STORE_NB: StoreDict = {
 			commands: 'Kommandoer',
 			trailer: 'Video',
 			authors: 'Opprinnelige utviklere',
-			translations: 'Oversettelser',
 			description: 'Beskrivelse',
 		},
 		problems: {

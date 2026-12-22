@@ -389,7 +389,6 @@ export const STORE_PT: StoreDict = {
 			commands: 'Comandos',
 			trailer: 'Vídeo',
 			authors: 'Autores originais',
-			translations: 'Traduções',
 			description: 'Descrição',
 		},
 		problems: {

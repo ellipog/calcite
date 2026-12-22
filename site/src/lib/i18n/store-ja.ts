@@ -384,7 +384,6 @@ export const STORE_JA: StoreDict = {
 			commands: 'コマンド',
 			trailer: '動画',
 			authors: '元の作者',
-			translations: '翻訳',
 			description: '説明',
 		},
 		problems: {

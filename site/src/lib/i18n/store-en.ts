@@ -756,7 +756,6 @@ export const STORE_EN: StoreDict = {
 			commands: 'Commands',
 			trailer: 'Video',
 			authors: 'Original authors',
-			translations: 'Translations',
 			description: 'Description',
 		},
 		problems: {

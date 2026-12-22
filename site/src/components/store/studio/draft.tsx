@@ -37,10 +37,14 @@ import { useStore } from '../context';
 import { WorkHead } from '../workspace';
 import { useStudio } from './shell';
 
-export function problemLine(d: StoreDict, p: DraftProblem): string {
+/** `language` names the one a wrong translation is in. */
+export function problemLine(d: StoreDict, p: DraftProblem, language?: string): string {
 	const s = d.studio;
-	return fill(s.problems[p.kind], { field: s.fields[p.field], n: p.max ?? 0 });
+	const field = s.fields[p.field];
+	return fill(s.problems[p.kind], { field: language ? `${field} (${language})` : field, n: p.max ?? 0 });
 }
+
+const wrongKey = (field: DraftField, translation?: Locale) => (translation ? `${translation}.${field}` : field);
 
 function Copy({ text }: { text: string }) {
 	const { d } = useStore();
@@ -153,14 +157,15 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	const dirty = isDirty(edits);
 	const [leaving, setLeaving] = useState<string | null>(null);
 	useLeaveGuard(dirty, setLeaving);
-	const [wrong, setWrong] = useState<Set<DraftField>>(new Set());
+	const [wrong, setWrong] = useState<Set<string>>(new Set());
 	const [language, setLanguage] = useState<Locale>(locale);
+	const translations = useRef<HTMLDetailsElement>(null);
 	const change = (field: string, next: (x: DraftEdit) => DraftEdit) => setEdits((e) => withEdit(e, field, next(currentOf(e))));
 	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => change(key, (x) => ({ ...x, draft: { ...x.draft, [key]: value } }));
 	const setTags = (tags: string) => change('tags', (x) => ({ ...x, tags }));
 	const setAuthors = (authors: string) => change('authors', (x) => ({ ...x, authors }));
 	const setCommands = (commands: string) => change('commands', (x) => ({ ...x, commands }));
-	const invalid = (field: DraftField) => (wrong.has(field) ? true : undefined);
+	const invalid = (field: DraftField, translation?: Locale) => (wrong.has(wrongKey(field, translation)) ? true : undefined);
 	const setTranslation = (field: 'name' | 'summary' | 'description', value: string) => {
 		change(`translations.${language}.${field}`, (x) => ({
 			...x,
@@ -171,14 +176,20 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 
 	async function submit(e: FormEvent) {
 		e.preventDefault();
-		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
+		const next = { ...draft, tags: listOf(tags.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
 		// what was typed for a port before switching to a plugin, no longer shown
 		if (!fixedId && !next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], permission: '' });
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
-		setWrong(new Set(problems.map((p) => p.field)));
+		setWrong(new Set(problems.map((p) => wrongKey(p.field, p.locale))));
+		// only one language's translations are on screen, and none while the section is closed
+		const translated = problems.find((p) => p.locale)?.locale;
+		if (translated) {
+			setLanguage(translated);
+			if (translations.current) translations.current.open = true;
+		}
 		await run(async () => {
-			if (problems.length) throw new Problems(problems.map((p) => problemLine(d, p)));
+			if (problems.length) throw new Problems(problems.map((p) => problemLine(d, p, p.locale && languages.of(p.locale))));
 			const saved = await saveDraft(next);
 			setEdits(editsOf(editOf(saved)));
 			if (!fixedId) router.push(href(studioPath(next.id, 'listing')));
@@ -281,24 +292,24 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 					{text('trailer', false, { type: 'url', placeholder: 'https://' })}
 					<label>
 						{s.description} <Requirement required={false} />
-						<textarea name="description" className="long" value={draft.description} onChange={(e) => set('description', e.target.value)} />
+						<textarea name="description" className="long" value={draft.description} aria-invalid={invalid('description')} onChange={(e) => set('description', e.target.value)} />
 					</label>
-					<details>
+					<details ref={translations}>
 						<summary>{s.translations}</summary>
 						<select className="field" aria-label={s.translations} value={language} onChange={(e) => setLanguage(e.target.value as Locale)}>
 							{LOCALES.map((code) => <option key={code} value={code}>{languages.of(code)}</option>)}
 						</select>
 						<label>
 							{f.name} <Requirement required={false} />
-							<input value={draft.translations[language]?.name ?? ''} maxLength={TRANSLATED_NAME_MAX} onChange={(e) => setTranslation('name', e.target.value)} />
+							<input value={draft.translations[language]?.name ?? ''} maxLength={TRANSLATED_NAME_MAX} aria-invalid={invalid('name', language)} onChange={(e) => setTranslation('name', e.target.value)} />
 						</label>
 						<label>
 							{f.summary} <Requirement required={false} />
-							<textarea rows={2} value={draft.translations[language]?.summary ?? ''} maxLength={SUMMARY_MAX} onChange={(e) => setTranslation('summary', e.target.value.replace(/\n/g, ' '))} />
+							<textarea rows={2} value={draft.translations[language]?.summary ?? ''} maxLength={SUMMARY_MAX} aria-invalid={invalid('summary', language)} onChange={(e) => setTranslation('summary', e.target.value.replace(/\n/g, ' '))} />
 						</label>
 						<label>
 							{s.description} <Requirement required={false} />
-							<textarea className="long" value={draft.translations[language]?.description ?? ''} maxLength={DESCRIPTION_MAX} onChange={(e) => setTranslation('description', e.target.value)} />
+							<textarea className="long" value={draft.translations[language]?.description ?? ''} maxLength={DESCRIPTION_MAX} aria-invalid={invalid('description', language)} onChange={(e) => setTranslation('description', e.target.value)} />
 						</label>
 					</details>
 					<div className="form-actions">

@@ -435,7 +435,7 @@ test('a draft the directory would refuse names the field instead of being sent',
 	assert.deepEqual(draftProblems(port({ authors: ['Ann', heart] }), cats), [{ field: 'authors', kind: 'hidden' }]);
 	assert.deepEqual(draftProblems(draft({ commands: ['/tea \u200B'] }), cats), [{ field: 'commands', kind: 'hidden' }]);
 	for (const field of ['name', 'summary', 'description'] as const) {
-		assert.deepEqual(draftProblems(draft({ translations: { ja: { [field]: heart } } }), cats), [{ field: 'translations', kind: 'hidden' }]);
+		assert.deepEqual(draftProblems(draft({ translations: { es: { [field]: 'Té' }, ja: { [field]: heart } } }), cats), [{ field, kind: 'hidden', locale: 'ja' }]);
 	}
 	assert.deepEqual(draftProblems(draft({ summary: 'Tea\nand cups' }), cats), [{ field: 'summary', kind: 'hidden' }], 'a summary is one line');
 	const lines = 'Tea \u{1F375}\n\t\\ cups\r\n';

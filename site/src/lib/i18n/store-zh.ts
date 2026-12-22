@@ -384,7 +384,6 @@ export const STORE_ZH: StoreDict = {
 			commands: '命令',
 			trailer: '视频',
 			authors: '原作者',
-			translations: '翻译',
 			description: '描述',
 		},
 		problems: {

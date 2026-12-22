@@ -4,6 +4,7 @@
 // draft listing stays a draft until its table goes into a bundle. Everything a publisher or the
 // server wrote stays text.
 
+import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
 import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type Translations } from './listing';
@@ -375,8 +376,9 @@ export function isLink(s: string): boolean {
  *  page: a link with a path, and not a download. */
 export const isPageLink = (s: string) => isLink(s) && s.slice(8).includes('/') && !/\.(jar|zip)$/i.test(s);
 
-export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer' | 'authors' | 'translations';
-export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands' | 'link' | 'hidden'; max?: number };
+export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer' | 'authors';
+/** What's wrong with a field, or with its translation into `locale`. */
+export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands' | 'link' | 'hidden'; max?: number; locale?: Locale };
 
 const chars = (s: string) => [...s].length;
 
@@ -420,8 +422,12 @@ export function draftProblems(d: Draft, categories: string[], taken: string[] = 
 	if (hasHidden(authors)) out.push({ field: 'authors', kind: 'hidden' });
 	if (hasHidden(d.description, true)) out.push({ field: 'description', kind: 'hidden' });
 	if (d.commands.some((c) => hasHidden(c))) out.push({ field: 'commands', kind: 'hidden' });
-	const translated = Object.values(translationsOf(d.translations));
-	if (translated.some((t) => hasHidden(t.name ?? '') || hasHidden(t.summary ?? '') || hasHidden(t.description ?? '', true))) out.push({ field: 'translations', kind: 'hidden' });
+	const translated = translationsOf(d.translations);
+	for (const locale of LOCALES) {
+		for (const field of ['name', 'summary', 'description'] as const) {
+			if (hasHidden(translated[locale]?.[field] ?? '', field === 'description')) out.push({ field, kind: 'hidden', locale });
+		}
+	}
 	return out;
 }
 
