@@ -39,7 +39,7 @@ Bare en rollback starter serveren på nytt av seg selv. Ellers bruker du `/resta
 
 ## Før du installerer {#before-you-install}
 
-- **Andre plugins den trenger**, installeres sammen med den og nevnes først. Har ikke butikken en versjon som passer serveren din, installeres ingenting.
+- **Andre plugins den trenger**, installeres sammen med den, i versjoner som fungerer sammen, og nevnes først. Finnes det ingen versjoner som passer både serveren din og hverandre, installeres ingenting.
 - **Hva den ber om**, får du vite før filen legges inn. Ved en oppdatering nevnes bare det versjonen du har, ikke ba om.
 - **Med `require-trusted-plugins=true`** sier serveren fra hvis pluginen ikke lastes inn før du legger den til i `trusted-plugins`, eller hvilke rettigheter du må gi den. Se [Plugins](configuration.md#plugins).
 
