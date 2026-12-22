@@ -2448,4 +2448,108 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
     return t->plugin_limits(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 325u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_info) + sizeof(t->menu_info) || t->menu_info == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_info(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 326u || (size_t)t->struct_size < offsetof(CalciteHostV1, inventory_find) + sizeof(t->inventory_find) || t->inventory_find == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->inventory_find(t->host, ctx, holder_ptr, holder_len, out);
+}
+
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 327u || (size_t)t->struct_size < offsetof(CalciteHostV1, inventory_read) + sizeof(t->inventory_read) || t->inventory_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->inventory_read(t->host, ctx, inventory, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 328u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_open) + sizeof(t->menu_open) || t->menu_open == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_open(t->host, ctx, player, menu_ptr, menu_len, title_ptr, title_len, over_ptr, over_len, items_ptr, items_len, out);
+}
+
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 329u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_close) + sizeof(t->menu_close) || t->menu_close == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_close(t->host, ctx, player);
+}
+
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 330u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_set_title) + sizeof(t->menu_set_title) || t->menu_set_title == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_set_title(t->host, ctx, player, title_ptr, title_len);
+}
+
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 331u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_refresh) + sizeof(t->menu_refresh) || t->menu_refresh == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_refresh(t->host, ctx, player);
+}
+
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 332u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_property) + sizeof(t->menu_property) || t->menu_property == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_property(t->host, ctx, player, property, out);
+}
+
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 333u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_set_property) + sizeof(t->menu_set_property) || t->menu_set_property == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->menu_set_property(t->host, ctx, player, property, value);
+}
+
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 334u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_select_slot) + sizeof(t->player_select_slot) || t->player_select_slot == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_select_slot(t->host, ctx, player, slot);
+}
+
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 335u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_cooldown) + sizeof(t->player_cooldown) || t->player_cooldown == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_cooldown(t->host, ctx, player, group_ptr, group_len);
+}
+
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 336u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_cooldown) + sizeof(t->player_set_cooldown) || t->player_set_cooldown == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_cooldown(t->host, ctx, player, group_ptr, group_len, ticks);
+}
+
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 337u || (size_t)t->struct_size < offsetof(CalciteHostV1, container_revision) + sizeof(t->container_revision) || t->container_revision == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->container_revision(t->host, ctx, container, out);
+}
+
 #endif

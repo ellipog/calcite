@@ -1215,3 +1215,61 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | 音高，1 为正常。 |
 
 成功时返回 0。
+
+## player_select_slot
+
+让玩家手持快捷栏的另一个栏位。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `slot` | `i32` | 栏位，0 到 8。 |
+
+成功时返回 0。
+
+## player_cooldown
+
+玩家要等多久才能再次使用一组物品。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `group` | `str` | 组：物品的 ID，或其 `use_cooldown` 中的组。 |
+
+返回数量。 游戏刻数，无需等待则为 0。
+
+## player_set_cooldown
+
+设置玩家要等多久才能再次使用一组物品。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `group` | `str` | 组：物品的 ID，或其 `use_cooldown` 中的组。 |
+| `ticks` | `i32` | 游戏刻数，0 表示结束等待。 |
+
+成功时返回 0。

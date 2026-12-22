@@ -303,6 +303,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
+| `menu` | `i64` | 否 | 菜单的编号，即 `menu_info` 给出的编号。 可选。 |
+| `accepts` | `bool` | 否 | 栏位是否接受点击要放入的物品：光标上的物品，或交换时另一栏位中的物品。在窗口外时省略。 可选。 |
+| `gives` | `bool` | 否 | 玩家是否可以拿走栏位中的物品。 可选。 |
+| `most` | `i32` | 否 | 栏位最多能放下多少个点击要放入的物品。 可选。 |
 
 ## container_open
 
@@ -317,6 +321,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 容器所在的方块。如果容器没有对应方块（例如实体的容器），则省略。 可选。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+| `info` | `nbt` | 否 | 打开后 `menu_info` 对该菜单给出的内容，虚拟菜单则省略。 可选。 |
+| `title` | `text` | 是 | 玩家看到的标题。 可选。 |
 
 ## container_close
 
@@ -330,6 +336,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单给出过的内容。 可选。 |
+| `reason` | `str` | 否 | 关闭的原因：`player`、因打开另一个菜单的 `open_new`、`plugin`、`cant_use`、`death`、`teleport`、`disconnect` 或 `unknown`。 可选。 |
 
 ## craft_item
 
@@ -1218,3 +1226,46 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `old_level` | `i32` | 否 | 之前的等级。 |
 | `new_level` | `i32` | 否 | 现在的等级。 |
+
+## menu_drag
+
+玩家在菜单的栏位上拖动一堆物品后松开，物品尚未放入。只有一个栏位也算。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `menu` | `i64` | 否 | 菜单的编号，即 `menu_info` 给出的编号。 |
+| `kind` | `i32` | 否 | 0 为平均分配，1 为每个栏位一个，2 为创造模式下每个栏位一整堆。 |
+| `slots` | `nbt` | 否 | 每个栏位将拥有的物品，以菜单中的编号为键。 |
+| `carried` | `item` | 否 | 光标上的物品堆。 可选。 |
+| `left` | `item` | 是 | 留在光标上的物品，没有则省略。 可选。 |
+
+## creative_slot
+
+创造模式的玩家从创造菜单把一堆物品放入物品栏，或丢出一堆。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `slot` | `i32` | 否 | 其物品栏菜单中的栏位，丢出时为 -1。 |
+| `item` | `item` | 是 | 物品堆，清空栏位时省略。 可选。 |
+
+## inventory_close
+
+玩家关闭了自己的物品栏，合成格中的物品尚未放回。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |

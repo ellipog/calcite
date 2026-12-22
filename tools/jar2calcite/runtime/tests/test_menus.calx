@@ -3,10 +3,14 @@ import code.{start}
 import jrt.bags.{Bag}
 import jrt.bukkit_text.{plain}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{EVENT_PRIORITY, INVENTORY_CLOSE_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, OBJECT}
+import jrt.classes.{EVENT_PRIORITY, INVENTORY_CLICK_EVENT, INVENTORY_CLOSE_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, OBJECT}
+import jrt.clicks.{Clicked, action_name, click_name}
+import jrt.clicks as clicked
 import jrt.enums_bukkit.{constant_name, known}
 import jrt.events
 import jrt.inventories
+import jrt.happenings.{Happening, Reply}
+import jrt.menu_events
 import jrt.menus
 import jrt.object.{text_of}
 import jrt.outside.{Uuid}
@@ -15,6 +19,7 @@ import jrt.plugins
 import jrt.slots.{new_item, stacks_in}
 import jrt.stack.{Stack}
 import jrt.vm.{Vm}
+import std.nbt.{Tag}
 
 const PLUGIN_YML: str = ##"
     name: Menus
@@ -27,7 +32,96 @@ fn main() {
     refusing()
     slot_numbers()
     shared()
+    clicks()
+    clicks_through()
     println("menus: all passed")
+}
+
+fn stack(text: str) -> Stack {
+    let (id, count) = text.split_once("*") else return Stack()
+    return Stack.new("minecraft:{id}", i32.parse(count)!)
+}
+
+/// What Bukkit calls a click and what it does, by the kind, the button and the slot, what's in the slot,
+/// on the cursor and in the hotbar, and whether the slot takes it, whether it gives, and how many fit.
+fn clicks() {
+    for (kind, button, slot, there, held, other, accepts, gives, most, want) in [
+        (0, 0, 3, "stone*10", "", "", true, true, 0, "LEFT PICKUP_ALL"),
+        (0, 1, 3, "stone*10", "", "", true, true, 0, "RIGHT PICKUP_HALF"),
+        (0, 0, 3, "stone*99", "", "", true, true, 0, "LEFT PICKUP_SOME"),
+        (0, 0, 3, "", "stone*10", "", true, true, 64, "LEFT PLACE_ALL"),
+        (0, 1, 3, "", "stone*10", "", true, true, 64, "RIGHT PLACE_ONE"),
+        (0, 0, 3, "stone*60", "stone*10", "", true, true, 64, "LEFT PLACE_SOME"),
+        (0, 0, 3, "stone*63", "stone*10", "", true, true, 64, "LEFT PLACE_ONE"),
+        (0, 0, 3, "stone*64", "stone*10", "", true, true, 64, "LEFT NOTHING"),
+        (0, 0, 3, "dirt*1", "stone*10", "", true, true, 64, "LEFT SWAP_WITH_CURSOR"),
+        (0, 0, 3, "dirt*1", "stone*10", "", true, true, 1, "LEFT NOTHING"),
+        (0, 0, 3, "", "stone*10", "", false, true, 64, "LEFT NOTHING"),
+        // A crafting result goes onto the same thing on the cursor, if all of it fits.
+        (0, 0, 0, "stone*4", "stone*10", "", false, true, 64, "LEFT PICKUP_ALL"),
+        (0, 0, 0, "stone*4", "stone*62", "", false, true, 64, "LEFT NOTHING"),
+        (0, 0, 0, "stone*4", "", "", false, false, 64, "LEFT NOTHING"),
+        (0, 0, -999, "", "stone*10", "", false, false, 0, "LEFT DROP_ALL_CURSOR"),
+        (0, 1, -999, "", "stone*10", "", false, false, 0, "RIGHT DROP_ONE_CURSOR"),
+        (0, 0, -999, "", "", "", false, false, 0, "LEFT NOTHING"),
+        (0, 0, -1, "", "stone*10", "", false, false, 0, "WINDOW_BORDER_LEFT NOTHING"),
+        (1, 0, 3, "stone*10", "", "", true, true, 0, "SHIFT_LEFT MOVE_TO_OTHER_INVENTORY"),
+        (1, 1, 3, "", "", "", true, true, 0, "SHIFT_RIGHT NOTHING"),
+        (2, 3, 3, "stone*10", "", "", true, true, 0, "NUMBER_KEY HOTBAR_SWAP"),
+        (2, 3, 3, "", "", "stone*1", true, true, 64, "NUMBER_KEY HOTBAR_SWAP"),
+        (2, 3, 3, "", "", "", true, true, 64, "NUMBER_KEY NOTHING"),
+        (2, 40, 3, "stone*10", "", "dirt*1", false, true, 0, "SWAP_OFFHAND NOTHING"),
+        (3, 2, 3, "stone*10", "", "", true, true, 0, "MIDDLE CLONE_STACK"),
+        (4, 0, 3, "stone*10", "", "", true, true, 0, "DROP DROP_ONE_SLOT"),
+        (4, 1, 3, "stone*10", "", "", true, true, 0, "CONTROL_DROP DROP_ALL_SLOT"),
+        (4, 0, 3, "stone*10", "dirt*1", "", true, true, 0, "DROP NOTHING"),
+        (6, 0, 3, "", "stone*10", "", true, true, 64, "DOUBLE_CLICK COLLECT_TO_CURSOR"),
+        (0, 5, 3, "stone*10", "", "", true, true, 0, "UNKNOWN UNKNOWN"),
+    ] {
+        let c = Clicked { kind: kind, button: button, slot: slot, there: stack(there), held: stack(held), other: stack(other), accepts: accepts, gives: gives, most: most, creative: true }
+        let got = "{click_name(c)} {action_name(c)}"
+        assert(got == want, "click {kind} {button} {slot} on {there} with {held}: {got}, not {want}")
+    }
+}
+
+fn on_click(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let slot = vm.peek_i(event, 3)
+    let action = try constant_name(vm, vm.peek_r(event, 4))
+    let kind = try constant_name(vm, vm.peek_r(event, 2))
+    vm.host.bags.done.push("{slot} {kind} {action}")
+    if slot == 0 {
+        try clicked.set_cancelled(mut vm, event, true)
+    }
+    // A listener that changes what's there does it before the click goes on.
+    if slot == 1 {
+        let dirt = new_item(mut vm, Stack.new("minecraft:dirt", 7))
+        try clicked.set_current_item(mut vm, event, dirt)
+    }
+}
+
+fn click(vm: mut Vm, slot: i32) -> Reply {
+    var fields = LinkedMap<String, Tag>()
+    for (name, value) in [("player", Tag.Long(1)), ("slot", Tag.Int(slot)), ("button", Tag.Int(0)), ("action", Tag.Int(0)), ("accepts", Tag.Byte(1)), ("gives", Tag.Byte(1)), ("most", Tag.Int(64))] {
+        fields.insert(String(name), value.copy())
+    }
+    var reply = Reply()
+    menu_events.clicked(mut vm, Happening { fields: fields }, mut reply)
+    return reply
+}
+
+/// A click as the server tells of it, all the way to a listener and back.
+fn clicks_through() {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    let made = named(mut vm, "Clicks")
+    put(mut vm, made, 0, "minecraft:stone", 5)
+    put(mut vm, made, 1, "minecraft:stone", 5)
+    _ = menus.open_inventory(mut vm, ann, made)!
+    listen(mut vm, INVENTORY_CLICK_EVENT, on_click)
+    _ = done(mut vm)
+    assert(click(mut vm, 0).cancelled == some(true), "a click a listener stops")
+    assert(click(mut vm, 1).cancelled == none, "one it lets through")
+    same_lines(done(mut vm), ["0 CONTAINER PICKUP_ALL", "1 CONTAINER PICKUP_ALL", "container 1 1 \{count:7,id:\"minecraft:dirt\"\}"], "both were heard")
 }
 
 // A machine with a plugin that's enabled, the overworld, Ann and Bob.
@@ -68,7 +162,7 @@ fn done(vm: mut Vm) -> List<String> {
 
 /// A line with its title as plain text. The title comes third, before what's opened.
 fn without_json(line: String) -> String {
-    let at = line.find("\{") else return line.copy()
+    let at = (if line.starts_with("open") { line.find("\{") } else { none }) else return line.copy()
     let end = line.find_last("\}") else return line.copy()
     return "{line[..at]}{plain(line[at..end + 1].copy())}{line[end + 1..]}"
 }

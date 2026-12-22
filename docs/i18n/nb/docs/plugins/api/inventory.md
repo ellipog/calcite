@@ -257,3 +257,191 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | En NBT-struktur med opptil 32 ID-er og 16 linjer per ID, 256 UTF-8-byte per linje og 8192 byte totalt. En tom liste skjuler beskrivelsen. Send null byte for å fjerne endringene. |
 
 Returnerer 0 når kallet lykkes.
+
+## menu_info
+
+Menyen en spiller har åpen, med det dette kallet har endret på den. Spillerens eget inventar er også en, med tallet 0.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Resultat: `bytes`. En NBT-samling: `number`, et nytt for hver åpning, `menu`, ID-en til menytypen, `inventory` for spillerens eget eller `mount` for et dyrs, `size`, plassene over spillerens egne, `slots`, alle sammen, og `title`. De den har: `container`, pluginens egen, `world` og `pos` for blokken, `entity`, og `of`, ID-en til blokken eller enhetstypen.
+
+## inventory_find
+
+Inventaret til alt som har et. Det som legges i det, gjelder når kallet er ferdig. `not_found` hvis det ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `holder` | `bytes` | En NBT-samling med én av disse, en referanse: `player`, `ender_chest` for en spiller, `menu` for en spiller, som har alle plassene i det spilleren har åpent og pekeren sist, `entity`, eller `equipment` for en enhet, 8 plasser fra hovedhånden til salen. Eller `container`, tallet til en av pluginens egne som noen har åpen, eller `block`, posisjonen, med `world`. |
+
+Resultat: [`handle:inventory`](README.md#handles). Inventaret, for dette kallet.
+
+## inventory_read
+
+Alle plassene i et inventar på én gang.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventaret. |
+
+Resultat: `bytes`. En NBT-liste med en gjenstandsstabel for hver plass, og en tom samling for en som er tom.
+
+## menu_open
+
+Åpner en meny for en spiller når kallet er ferdig, hvis ikke en `container_open`-behandler avbryter det. Klikk flytter gjenstander i den som i alle andre. Spillere som åpner samme beholder, deler den, og den er borte når den siste lukker den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `menu` | `str` | ID-en til menytypen, eller tom for å gå etter blokken eller enheten. |
+| `title` | `bytes` | Tittelen som en NBT-tekstkomponent, eller tom for menyens egen. |
+| `over` | `bytes` | Hva den viser, som for `inventory_find`: `player`, `ender_chest`, `entity`, `block` eller `container`, med et tall pluginen velger for en ny. Tom for en meny som virker av seg selv, slik som en ambolt. `station`, en posisjon i spillerens verden, er det samme ved den blokken, og den lukkes langt derfra hvis ikke `stay` er 1. |
+| `items` | `bytes` | Det en ny beholder eller en meny som virker av seg selv, starter med, slik `inventory_read` gir det, eller tom for ingenting. |
+
+Resultat: `i64`. Tallet til menyen, som `menu_info` har når den er åpen.
+
+## menu_close
+
+Lukker menyen en spiller har åpen når kallet er ferdig.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Returnerer 0 når kallet lykkes.
+
+## menu_set_title
+
+Endrer tittelen på menyen en spiller har åpen, som sendes til spilleren på nytt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `title` | `bytes` | Tittelen, som en NBT-tekstkomponent. |
+
+Returnerer 0 når kallet lykkes.
+
+## menu_refresh
+
+Sender en spiller alt i inventaret og menyen de har åpen på nytt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+
+Returnerer 0 når kallet lykkes.
+
+## menu_property
+
+Et av tallene en meny viser utenom gjenstandene, for eksempel hvor langt pilen i en smelteovn er kommet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `property` | `i32` | Plassen, som i protokollen. |
+
+Resultat: `i32`. Tallet, 0 hvis menyen ikke har noe der.
+
+## menu_set_property
+
+Endrer et av disse tallene. I en meny som holder på det, slik som kostnaden på en ambolt, gjelder det. I andre er det bare spilleren som ser det, til serveren neste gang sender sitt eget.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `property` | `i32` | Plassen, som i protokollen. |
+| `value` | `i32` | Tallet. |
+
+Returnerer 0 når kallet lykkes.
+
+## container_revision
+
+Forteller om en av pluginens beholdere er endret, uten å lese den. `not_found` hvis ingen har den åpen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `container` | `i64` | Tallet til beholderen. |
+
+Resultat: `i64`. Et tall som vokser for hver endring.

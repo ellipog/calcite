@@ -303,6 +303,10 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
+| `menu` | `i64` | nej | Menyns tal, så som `menu_info` ger det. Valfritt. |
+| `accepts` | `bool` | nej | Om platsen tar emot det som klicket skulle lägga där: det på muspekaren eller, vid ett byte, det i den andra platsen. Utelämnas utanför fönstret. Valfritt. |
+| `gives` | `bool` | nej | Om spelaren får ta det som ligger i platsen. Valfritt. |
+| `most` | `i32` | nej | Hur många av det som klicket skulle lägga där platsen rymmer. Valfritt. |
 
 ## container_open
 
@@ -317,6 +321,8 @@ En spelare håller på att öppna en behållare.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Behållarens block, utelämnat för en behållare utan block, som en entitets. Valfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
+| `info` | `nbt` | nej | Det `menu_info` kommer att säga om menyn, utelämnat för en virtuell. Valfritt. |
+| `title` | `text` | ja | Titeln som spelaren ser. Valfritt. |
 
 ## container_close
 
@@ -330,6 +336,8 @@ En spelare stängde en behållare.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
+| `info` | `nbt` | nej | Det `menu_info` sade om menyn. Valfritt. |
+| `reason` | `str` | nej | Varför den stängdes: `player`, `open_new` för en annan meny, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` eller `unknown`. Valfritt. |
 
 ## craft_item
 
@@ -1218,3 +1226,46 @@ En spelares nivå är inte längre den som plugins senast kände till, oavsett o
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `old_level` | `i32` | nej | Nivån innan. |
 | `new_level` | `i32` | nej | Nivån nu. |
+
+## menu_drag
+
+En spelare släppte efter att ha dragit en stapel över platserna i en meny, innan den läggs i dem. En enda plats räknas också.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `menu` | `i64` | nej | Menyns tal, så som `menu_info` ger det. |
+| `kind` | `i32` | nej | 0 för att fördela den jämnt, 1 för ett i varje, 2 för en full stapel i varje i kreativt läge. |
+| `slots` | `nbt` | nej | Det varje plats skulle ha, efter dess nummer i menyn. |
+| `carried` | `item` | nej | Stapeln på muspekaren. Valfritt. |
+| `left` | `item` | ja | Det som blir kvar på muspekaren, utelämnat för ingenting. Valfritt. |
+
+## creative_slot
+
+En spelare i kreativt läge lägger en stapel i sitt inventarie, eller släpper en, från den kreativa menyn.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen i inventariets meny, eller -1 för att släppa den. |
+| `item` | `item` | ja | Stapeln, utelämnad för att tömma platsen. Valfritt. |
+
+## inventory_close
+
+En spelare stängde sitt eget inventarie, innan det som ligger i tillverkningsrutnätet läggs tillbaka.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |

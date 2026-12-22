@@ -36,6 +36,7 @@ import plugin.abi_v1.{WorldBorderState, WorldInfo}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
+import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, after_ops, bag_named, sized, slots_after, slots_tag, view_tag, works_alone}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, PluginLimits, Uuid}
@@ -1372,6 +1373,8 @@ pub struct Effects {
     pub grant: InventoryGrant? = none
     pub container_slots: List<(usize, Tag?)> = []
     pub virtual_inventories: List<VirtualInventoryOpen> = []
+    /// What the call did to menus and to inventories other than players' own, in call order (CAL-2835).
+    pub menus: List<MenuOp> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
@@ -1912,6 +1915,10 @@ pub struct Bindings {
     pub ordered: Shared<List<EntityOrder>>? = none
     /// What loads a chunk for such a call while the server waits.
     pub chunks: dyn LentChunks? = none
+    /// The menus players have open and what's in them, for such a call (CAL-2835), and what the calls
+    /// before it did to them that the server hasn't yet.
+    pub menus: dyn LentMenus? = none
+    pub menu_ops: Shared<List<MenuOp>>? = none
     /// The address of the loader's own service clock, 0 for none, as on a set clock: what the time
     /// of data folder calls is kept off, for a call no other service clock times and for the end of
     /// the tick (CAL-2839).
@@ -2204,6 +2211,8 @@ pub struct CoreState {
     // serials (which start at one in every host). Only current grants resolve.
     next_inventory: u64 = 0
     inventory_grants: List<(AbiHandle, u64)> = []
+    // Those `inventory_find` gave, each with its slots as they were before this call (CAL-2835).
+    bags: List<(AbiHandle, BagKey, List<Tag?>)> = []
     scratch: Map<u64, List<u8>> = Map<u64, List<u8>>()
     scratch_left: usize = 0
     input: List<u8> = List<u8>()
@@ -2326,6 +2335,7 @@ impl CoreState {
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.bags.is_empty() { self.bags.clear() }
         self.scratch_left = EFFECT_BYTES
         self.effect_most = if load { LOAD_EFFECT_BYTES } else { EFFECT_BYTES }
         self.effect_left = self.effect_most
@@ -2357,6 +2367,7 @@ impl CoreState {
         if self.stage_random != none { self.stage_random = none }
         self.live = 0
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.bags.is_empty() { self.bags.clear() }
         if not self.scratch.is_empty() { self.scratch.clear() }
         if self.kept_set {
             self.kept.clear()
@@ -2684,6 +2695,7 @@ fn absorb(into: mut Effects, from: Routed) {
     }
     into.inventory.extend(from.effects.inventory)
     into.virtual_inventories.extend(from.effects.virtual_inventories)
+    into.menus.extend(from.effects.menus)
     into.posts.extend(from.effects.posts)
     into.blocks.extend(from.effects.blocks)
     if from.effects.invalidate { into.invalidate = true }
@@ -3296,6 +3308,141 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, true)
         return player
+    }
+
+    // What a call in the server scope reads of menus, and what the calls before it did to them
+    // (CAL-2835).
+    fn lent_menus(self) -> (dyn LentMenus, List<MenuOp>) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var found: (dyn LentMenus, List<MenuOp>)? = none
+        if let b = s.value.bindings {
+            if let lent = b.menus {
+                if b.whole and not b.serving and b.subject == none and b.mob == none {
+                    var before = List<MenuOp>()
+                    if let ops = b.menu_ops { before = ops.value.copy() }
+                    found = some((lent.copy(), before))
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let view = found else fail STATUS_WRONG_PHASE
+        return view
+    }
+
+    // What this call did to menus so far.
+    fn menu_ops(self) -> List<MenuOp> {
+        var s = unsafe { state_at(self.state) }
+        var ops = List<MenuOp>()
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            ops = e.value.menus.copy()
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return ops
+    }
+
+    fn queue_menu(self, op: own MenuOp, bytes: usize) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.menus.push(op)
+        return leave(s, e, STATUS_OK)
+    }
+
+    // The menu a player has open, as this call left it.
+    fn menu_of(self, player: AbiHandle) -> MenuView ! i32 {
+        let p = try self.local_player(player, true)
+        if p.departing { fail STATUS_STALE_HANDLE }
+        let (lent, before) = try self.lent_menus()
+        var ops = before
+        ops.extend(self.menu_ops())
+        let view = after_ops(lent.menu(player.raw), player.raw, ops) else fail STATUS_STALE_HANDLE
+        return view
+    }
+
+    // The slot of the bag `inventory` names in `bags`, or none if `inventory_find` didn't give it.
+    fn bag_at(self, inventory: AbiHandle) -> usize? {
+        let s = unsafe { state_at(self.state) }
+        let at = s.value.bags.position(|b| b.0 == inventory)
+        unsafe { _ = s.into_ptr() }
+        return at
+    }
+
+    // A bag's slots, or one of them, with what this call put in them.
+    fn bag_slots(self, at: usize) -> List<Tag?> {
+        let s = unsafe { state_at(self.state) }
+        let (_, bag, slots) = s.value.bags[at].copy()
+        unsafe { _ = s.into_ptr() }
+        return slots_after(some(slots), bag, self.menu_ops()) ?? List<Tag?>()
+    }
+
+    fn bag_slot(self, at: usize, slot: u32) -> (i32, Tag?) {
+        var s = unsafe { state_at(self.state) }
+        var held: Tag? = none
+        var status = STATUS_BAD_ARGUMENT
+        if usize(slot) < s.value.bags[at].2.len() {
+            status = STATUS_OK
+            held = s.value.bags[at].2[usize(slot)].copy()
+            if s.value.effects != 0 {
+                let e = s.value.changes()
+                for op in e.value.menus {
+                    if let MenuOp.Put(bag, n, stack) = op {
+                        if n == i32.wrap(slot) and bag == s.value.bags[at].1 { held = stack.copy() }
+                    }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return (status, held)
+    }
+
+    // A text component a plugin passes, none for no bytes, and what it takes of the effect budget.
+    fn menu_title(self, title: List<u8>) -> (Component?, usize) ! i32 {
+        if title.is_empty() { return (none, 0) }
+        let (component, bytes) = try virtual_title(title, self.item_codecs())
+        return (some(component), bytes)
+    }
+
+    // The stacks of a list `inventory_read` would give.
+    fn read_slots(self, items: List<u8>) -> List<Tag?> ! i32 {
+        var out = List<Tag?>()
+        if items.is_empty() { return out }
+        let ok(tag) = component_tag(items) else fail STATUS_BAD_LAYOUT
+        let Tag.List(stacks) = tag else fail STATUS_BAD_ARGUMENT
+        if stacks.len() > 256 { fail STATUS_BAD_ARGUMENT }
+        let codecs = self.item_codecs()
+        for raw in stacks {
+            let Tag.Compound(m) = raw else fail STATUS_BAD_ARGUMENT
+            if m.is_empty() {
+                out.push(none)
+                continue
+            }
+            var bytes = List<u8>()
+            if let err(_) = raw.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+            let (status, stack) = read_stack(bytes, codecs.copy())
+            if status != STATUS_OK { fail status }
+            out.push(stack)
+        }
+        return out
+    }
+
+    // Whether what a bag names is there, for a call that opens or reads it.
+    fn check_bag(self, bag: BagKey) -> i32 {
+        let player = match bag {
+            BagKey.Player(raw) => raw,
+            BagKey.Ender(raw) => raw,
+            BagKey.Menu(raw) => raw,
+            _ => return STATUS_OK,
+        }
+        if let err(e) = self.local_player(AbiHandle { raw: player }, true) { return e }
+        return STATUS_OK
+    }
+
+    fn container_owner(self) -> (u32, u64, i64) ! i32 {
+        let grant = self.menu_grant() else fail STATUS_WRONG_PHASE
+        return grant
     }
 
     fn inventory_snapshot(self, inventory: AbiHandle) -> Shared<List<Tag?>>? {
@@ -5126,6 +5273,7 @@ impl HostV1 for CoreHost {
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
         if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
+        if let at = self.bag_at(inventory) { return i32.wrap(self.bag_slots(at).len()) }
         if let (_, size, _) = self.virtual_inventory(inventory) { return i32.wrap(size) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
@@ -5144,6 +5292,10 @@ impl HostV1 for CoreHost {
                 unsafe { _ = e.into_ptr() }
             }
             unsafe { _ = s.into_ptr() }
+            item
+        } else if let at = self.bag_at(inventory) {
+            let (status, item) = self.bag_slot(at, slot)
+            if status != STATUS_OK { return status }
             item
         } else if let (_, size, item) = self.virtual_inventory(inventory, some(slot)) {
             if usize(slot) >= size { return STATUS_BAD_ARGUMENT }
@@ -5183,6 +5335,15 @@ impl HostV1 for CoreHost {
             e.value.container_slots.push((usize(slot), stack))
             return leave(s, e, STATUS_OK)
         }
+        if let at = self.bag_at(inventory) {
+            let state = unsafe { state_at(self.state) }
+            let (_, bag, had) = state.value.bags[at].copy()
+            unsafe { _ = state.into_ptr() }
+            if usize(slot) >= had.len() { return STATUS_BAD_ARGUMENT }
+            let (read, stack) = read_stack(item, self.item_codecs())
+            if read != STATUS_OK { return read }
+            return self.queue_menu(MenuOp.Put(bag, i32.wrap(slot), stack), item.len())
+        }
         if let (index, size, _) = self.virtual_inventory(inventory) {
             let decoded: (i32, Tag?) = if usize(slot) >= size {
                 (STATUS_BAD_ARGUMENT, none)
@@ -5218,6 +5379,196 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(item.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
         return leave(s, e, STATUS_OK)
+    }
+
+    fn menu_info(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        out.clear()
+        return if let err(_) = view_tag(view).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn inventory_find(mut self, ctx: CtxToken, holder: List<u8>, out: mut AbiHandle) -> i32 {
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        let (owner, epoch, _) = match self.container_owner() { ok(v) => v, err(e) => return e }
+        let ok(named) = component_tag(holder) else return STATUS_BAD_LAYOUT
+        let bag = bag_named(named, (owner, epoch)) else return STATUS_BAD_ARGUMENT
+        let status = self.check_bag(bag)
+        if status != STATUS_OK { return status }
+        if let BagKey.Player(raw) = bag { return self.player_inventory(ctx, AbiHandle { raw: raw }, mut out) }
+        var s = unsafe { state_at(self.state) }
+        for (handle, held, _) in s.value.bags {
+            if held == bag { out = handle }
+        }
+        unsafe { _ = s.into_ptr() }
+        if out.raw != 0 { return STATUS_OK }
+        // What the calls before this one did is in what it starts from, and so are the slots of a
+        // menu this one opened.
+        var ops = before
+        for op in self.menu_ops() {
+            if let MenuOp.Open(_) = op { ops.push(op.copy()) }
+        }
+        let slots = slots_after(lent.slots(bag), bag, ops) else return STATUS_NOT_FOUND
+        s = unsafe { state_at(self.state) }
+        s.value.next_inventory = (s.value.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        out = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(s.value.next_inventory), u32.wrap(s.value.next_inventory >> 32))
+        s.value.bags.push((out, bag, slots))
+        unsafe { _ = s.into_ptr() }
+        return STATUS_OK
+    }
+
+    fn inventory_read(mut self, ctx: CtxToken, inventory: AbiHandle, out: mut List<u8>) -> i32 {
+        var slots = List<Tag?>()
+        if let at = self.bag_at(inventory) {
+            slots = self.bag_slots(at)
+        } else {
+            let size = self.inventory_size(ctx, inventory)
+            if size < 0 { return size }
+            for n in 0..size {
+                var bytes = List<u8>()
+                let status = self.inventory_get(ctx, inventory, u32.wrap(n), mut bytes)
+                if status != STATUS_OK { return status }
+                let stack: Tag? = if bytes.is_empty() { none } else if let ok(t) = component_tag(bytes) { some(t) } else { return STATUS_INTERNAL }
+                slots.push(stack)
+            }
+        }
+        out.clear()
+        return if let err(_) = slots_tag(slots).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn menu_open(mut self, ctx: CtxToken, player: AbiHandle, menu: String, title: List<u8>, over: List<u8>, items: List<u8>, out: mut i64) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let (owner, epoch, serial) = match self.container_owner() { ok(v) => v, err(e) => return e }
+        let (shown, bytes) = match self.menu_title(title) { ok(v) => v, err(e) => return e }
+        let slots = match self.read_slots(items) { ok(v) => v, err(e) => return e }
+        var source = MenuSource.Station(none, true)
+        if not over.is_empty() {
+            let ok(named) = component_tag(over) else return STATUS_BAD_LAYOUT
+            if let bag = bag_named(named, (owner, epoch)) {
+                if let BagKey.Menu(_) = bag { return STATUS_BAD_ARGUMENT }
+                if let BagKey.Gear(_) = bag { return STATUS_BAD_ARGUMENT }
+                let status = self.check_bag(bag)
+                if status != STATUS_OK { return status }
+                source = MenuSource.Bag(bag)
+            } else {
+                let Tag.Compound(m) = named else return STATUS_BAD_ARGUMENT
+                let Tag.IntArray(at) = m.find("station")?.copy() ?? Tag.End else return STATUS_BAD_ARGUMENT
+                if at.len() != 3 { return STATUS_BAD_ARGUMENT }
+                source = MenuSource.Station(some((at[0], at[1], at[2])), (m.find("stay")?.number_int() ?? 0) != 0)
+            }
+        }
+        let by_itself = match source {
+            MenuSource.Station(_, _) => true,
+            MenuSource.Bag(BagKey.Block(_, _, _, _)) => false,
+            MenuSource.Bag(BagKey.Entity(_)) => false,
+            _ => {
+                if sized(menu, 0) == none { return STATUS_UNSUPPORTED }
+                false
+            },
+        }
+        if by_itself and not works_alone(menu) { return STATUS_UNSUPPORTED }
+        // A menu's numbers are after the call's own, past those of its virtual menus.
+        var opened = 0
+        for op in self.menu_ops() {
+            if let MenuOp.Open(_) = op { opened += 1 }
+        }
+        if opened >= 32767 { return STATUS_BUDGET_EXCEEDED }
+        out = serial + 32768 + i64(opened)
+        // Every slot of theirs is another's now.
+        var s = unsafe { state_at(self.state) }
+        s.value.bags = s.value.bags.filter(|b| b.1 != BagKey.Menu(player.raw))
+        unsafe { _ = s.into_ptr() }
+        var kept = slots
+        if let size = sized(menu, 0) {
+            while kept.len() < size { kept.push(none) }
+            kept.truncate(size)
+        }
+        return self.queue_menu(MenuOp.Open(MenuOpening { player: player.raw, number: out, menu: menu.copy(), title: shown, source: source, items: kept }), bytes + items.len())
+    }
+
+    fn menu_close(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        return if view.number == 0 { STATUS_OK } else { self.queue_menu(MenuOp.Close(player.raw), 0) }
+    }
+
+    fn menu_set_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        let (component, bytes) = match virtual_title(title, self.item_codecs()) { ok(v) => v, err(e) => return e }
+        return if view.number == 0 or view.menu == "mount" { STATUS_UNSUPPORTED } else { self.queue_menu(MenuOp.Title(player.raw, component), bytes) }
+    }
+
+    fn menu_refresh(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        if let err(e) = self.menu_of(player) { return e }
+        return self.queue_menu(MenuOp.Refresh(player.raw), 0)
+    }
+
+    fn menu_property(mut self, ctx: CtxToken, player: AbiHandle, property: i32, out: mut i32) -> i32 {
+        if let err(e) = self.menu_of(player) { return e }
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        out = lent.property(player.raw, property)
+        var ops = before
+        ops.extend(self.menu_ops())
+        for op in ops {
+            match op {
+                MenuOp.Property(who, which, value) => if who == player.raw and which == property { out = value },
+                MenuOp.Open(o) => if o.player == player.raw { out = 0 },
+                _ => {},
+            }
+        }
+        return STATUS_OK
+    }
+
+    fn menu_set_property(mut self, ctx: CtxToken, player: AbiHandle, property: i32, value: i32) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        if property < 0 or property > 32767 or value < -32768 or value > 65535 { return STATUS_BAD_ARGUMENT }
+        return if view.number == 0 { STATUS_UNSUPPORTED } else { self.queue_menu(MenuOp.Property(player.raw, property, value), 0) }
+    }
+
+    fn player_select_slot(mut self, ctx: CtxToken, player: AbiHandle, slot: i32) -> i32 {
+        if slot < 0 or slot > 8 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.menu_of(player) { return e }
+        return self.queue_menu(MenuOp.Hold(player.raw, slot), 0)
+    }
+
+    fn player_cooldown(mut self, ctx: CtxToken, player: AbiHandle, group: String) -> i32 {
+        if let err(e) = self.menu_of(player) { return e }
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        var left = lent.cooldown(player.raw, group)
+        var ops = before
+        ops.extend(self.menu_ops())
+        for op in ops {
+            if let MenuOp.Cooldown(who, name, ticks) = op {
+                if who == player.raw and name == group { left = ticks }
+            }
+        }
+        return left.max(0)
+    }
+
+    fn player_set_cooldown(mut self, ctx: CtxToken, player: AbiHandle, group: String, ticks: i32) -> i32 {
+        if ticks < 0 { return STATUS_BAD_ARGUMENT }
+        if let err(_) = Identifier.parse(group) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.menu_of(player) { return e }
+        return self.queue_menu(MenuOp.Cooldown(player.raw, group.copy(), ticks), group.len())
+    }
+
+    fn container_revision(mut self, ctx: CtxToken, container: i64, out: mut i64) -> i32 {
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        let (owner, epoch, _) = match self.container_owner() { ok(v) => v, err(e) => return e }
+        let key = (owner, epoch, container)
+        let now = lent.revision(key)
+        var ops = before
+        ops.extend(self.menu_ops())
+        var is_there = now != none
+        out = now ?? 0
+        for op in ops {
+            match op {
+                MenuOp.Open(o) => if o.source == MenuSource.Bag(BagKey.Container(owner, epoch, container)) { is_there = true },
+                // One that's waiting to be put counts, so the number grows here too.
+                MenuOp.Put(bag, _, _) => if bag == BagKey.Container(owner, epoch, container) { out += 1 },
+                _ => {},
+            }
+        }
+        return if is_there { STATUS_OK } else { STATUS_NOT_FOUND }
     }
 
     fn inventory_open_virtual(mut self, ctx: CtxToken, player: AbiHandle, menu: AbiHandle, title: List<u8>, out: mut AbiHandle) -> i32 {

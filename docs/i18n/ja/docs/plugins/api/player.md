@@ -1215,3 +1215,61 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | 音の高さ。通常は 1。 |
 
 成功時は 0 を返します。
+
+## player_select_slot
+
+プレイヤーにホットバーの別のスロットを持たせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `slot` | `i32` | 0から8までのスロット。 |
+
+成功時は 0 を返します。
+
+## player_cooldown
+
+プレイヤーがアイテムのグループをもう一度使えるまでの時間。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `group` | `str` | グループ: アイテムのID、または`use_cooldown`にあるもの。 |
+
+件数を返します。 ティック数。待たなくてよければ0。
+
+## player_set_cooldown
+
+プレイヤーがアイテムのグループをもう一度使えるまでの時間を設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `group` | `str` | グループ: アイテムのID、または`use_cooldown`にあるもの。 |
+| `ticks` | `i32` | ティック数。0なら待ち時間を終わらせます。 |
+
+成功時は 0 を返します。

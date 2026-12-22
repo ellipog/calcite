@@ -257,3 +257,191 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | NBT 复合标签，最多 32 个 ID，每个 ID 最多 16 行，每行最多 256 个 UTF-8 字节，共 8192 字节。空列表隐藏说明，零字节清除全部覆盖。 |
 
 成功时返回 0。
+
+## menu_info
+
+玩家打开的菜单，包含本次调用对它的更改。玩家自己的物品栏也算一个，编号为 0。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`number`，每次打开都不同；`menu`，菜单类型的 ID，玩家自己的为 `inventory`，动物的为 `mount`；`size`，玩家自己栏位上方的栏位数；`slots`，全部栏位数；以及 `title`。有则包含：`container`，插件自己的容器；方块的 `world` 和 `pos`；`entity`；以及 `of`，方块或实体类型的 ID。
+
+## inventory_find
+
+任何拥有物品栏的对象的物品栏。放入的内容在调用返回时生效。没有则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `holder` | `bytes` | 一个 NBT 复合标签，包含以下之一的句柄：`player`；玩家的 `ender_chest`；玩家的 `menu`，包含其打开的菜单的所有栏位，光标在最后；`entity`；或实体的 `equipment`，从主手到鞍共 8 个栏位。或者 `container`，本插件自己的、有人打开着的容器的编号；或者 `block`，它的位置，并附上它的 `world`。 |
+
+结果： [`handle:inventory`](README.md#handles). 物品栏，仅限本次调用。
+
+## inventory_read
+
+一次读取物品栏的所有栏位。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | 物品栏。 |
+
+结果： `bytes`. 一个 NBT 列表，每个栏位一个物品堆，空栏位为空的复合标签。
+
+## menu_open
+
+在调用返回时为玩家打开菜单，除非 `container_open` 处理程序取消它。点击会像其他菜单一样移动其中的物品。打开同一容器的玩家共享它，最后一人关闭后它就消失。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `menu` | `str` | 菜单类型的 ID，留空则由方块或实体决定。 |
+| `title` | `bytes` | 标题，NBT 文本组件，留空则用它自己的。 |
+| `over` | `bytes` | 它显示的内容，与 `inventory_find` 相同：`player`、`ender_chest`、`entity`、`block` 或 `container`，新容器可用插件自选的任意编号。对铁砧这类自行工作的菜单则留空。`station`，玩家所在世界中的一个位置，表示在该方块处打开同样的菜单，除非 `stay` 为 1，否则离开那里就会关闭。 |
+| `items` | `bytes` | 新容器或自行工作的菜单一开始包含的物品，格式与 `inventory_read` 给出的相同，留空则什么都没有。 |
+
+结果： `i64`. 菜单的编号，打开后 `menu_info` 会给出它。
+
+## menu_close
+
+在调用返回时关闭玩家打开的菜单。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+成功时返回 0。
+
+## menu_set_title
+
+更改玩家打开的菜单的标题，并重新发送给玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `title` | `bytes` | 标题，NBT 文本组件。 |
+
+成功时返回 0。
+
+## menu_refresh
+
+把玩家物品栏和所打开菜单中的全部内容重新发送给玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+成功时返回 0。
+
+## menu_property
+
+菜单除物品外显示的数值之一，例如熔炉箭头的进度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `property` | `i32` | 它的位置，与协议中相同。 |
+
+结果： `i32`. 数值，如果菜单在那里没有则为 0。
+
+## menu_set_property
+
+更改其中一个数值。在会保存它的菜单中，例如铁砧的花费，它会真正生效。在其他菜单中只有玩家能看到，直到服务器下次发送自己的数值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `property` | `i32` | 它的位置，与协议中相同。 |
+| `value` | `i32` | 数值。 |
+
+成功时返回 0。
+
+## container_revision
+
+说明本插件的某个容器是否有变化，而无需读取它。没有人打开它时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `container` | `i64` | 它的编号。 |
+
+结果： `i64`. 每次变化都会增大的数字。

@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 301u
+#define CALCITE_V1_FN_COUNT 338u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -528,6 +528,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 #define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
+#define CALCITE_V1_EVENT_MENU_DRAG 120u
+#define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
+#define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1540,6 +1543,20 @@ typedef struct CalciteHostV1 {
     int32_t (*world_sound)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*permission_check_default)(void* host, uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
     int32_t (*plugin_limits)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_301[24];
+    int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+    int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*menu_open)(void* host, uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+    int32_t (*menu_close)(void* host, uint64_t ctx, uint64_t player);
+    int32_t (*menu_set_title)(void* host, uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+    int32_t (*menu_refresh)(void* host, uint64_t ctx, uint64_t player);
+    int32_t (*menu_property)(void* host, uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+    int32_t (*menu_set_property)(void* host, uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+    int32_t (*player_select_slot)(void* host, uint64_t ctx, uint64_t player, int32_t slot);
+    int32_t (*player_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+    int32_t (*player_set_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+    int32_t (*container_revision)(void* host, uint64_t ctx, int64_t container, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2961,6 +2978,45 @@ CALCITE_V1_IMPORT("permission_check_default") int32_t calcite_v1_permission_chec
  * loads and reports running out in its own way, before the server stops it. (ID 300)
  */
 CALCITE_V1_IMPORT("plugin_limits") int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The menu a player has open, with what this call changed of it. Their own inventory is one too,
+ * with the number 0. (ID 325)
+ */
+CALCITE_V1_IMPORT("menu_info") int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* The inventory of anything that has one. What's put in it applies when the call returns.
+ * `not_found` if there's none. (ID 326)
+ */
+CALCITE_V1_IMPORT("inventory_find") int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+/* Every slot of an inventory at once. (ID 327) */
+CALCITE_V1_IMPORT("inventory_read") int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+/* Opens a menu for a player when the call returns, unless a `container_open` handler cancels it.
+ * Clicks move items in it as in any other. Players who open the same container share it, and it's
+ * gone once the last one closes it. (ID 328)
+ */
+CALCITE_V1_IMPORT("menu_open") int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+/* Closes the menu a player has open when the call returns. (ID 329) */
+CALCITE_V1_IMPORT("menu_close") int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+/* Changes the title of the menu a player has open, which is sent to them again. (ID 330) */
+CALCITE_V1_IMPORT("menu_set_title") int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+/* Sends a player everything in their inventory and the menu they have open again. (ID 331) */
+CALCITE_V1_IMPORT("menu_refresh") int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+/* One of the numbers a menu shows besides its items, such as how far a furnace's arrow is. (ID
+ * 332)
+ */
+CALCITE_V1_IMPORT("menu_property") int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+/* Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, it counts. In
+ * another only the player sees it, until the server next sends its own. (ID 333)
+ */
+CALCITE_V1_IMPORT("menu_set_property") int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+/* Has a player hold another slot of their hotbar. (ID 334) */
+CALCITE_V1_IMPORT("player_select_slot") int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+/* How long a player must wait to use a group of items again. (ID 335) */
+CALCITE_V1_IMPORT("player_cooldown") int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+/* Sets how long a player must wait to use a group of items again. (ID 336) */
+CALCITE_V1_IMPORT("player_set_cooldown") int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+/* Tells whether one of this plugin's containers changed, without reading it. `not_found` if nobody
+ * has it open. (ID 337)
+ */
+CALCITE_V1_IMPORT("container_revision") int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

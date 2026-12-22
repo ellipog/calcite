@@ -303,6 +303,10 @@ En spiller klikket i en åpen beholder eller i inventaret sitt. Dette omfatter o
 | `button` | `i32` | nei | Museknappen eller tasten for hotbaren. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
 | `carried` | `item` | nei | Stabelen på markøren. Utelates hvis den er tom. Valgfritt. |
+| `menu` | `i64` | nei | Tallet til menyen, slik `menu_info` gir det. Valgfritt. |
+| `accepts` | `bool` | nei | Om plassen tar imot det klikket ville lagt der: det på pekeren eller, ved et bytte, det i den andre plassen. Utelates utenfor vinduet. Valgfritt. |
+| `gives` | `bool` | nei | Om spilleren kan ta det som ligger i plassen. Valgfritt. |
+| `most` | `i32` | nei | Hvor mange av det klikket ville lagt der, plassen har rom til. Valgfritt. |
 
 ## container_open
 
@@ -317,6 +321,8 @@ En spiller åpner en beholder.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `pos` | `block_pos` | nei | Blokken til beholderen. Utelates for beholdere uten blokk, for eksempel en entitets beholder. Valgfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nei | Beholderens inventar. |
+| `info` | `nbt` | nei | Det `menu_info` kommer til å si om menyen, utelatt for en virtuell. Valgfritt. |
+| `title` | `text` | ja | Tittelen spilleren ser. Valgfritt. |
 
 ## container_close
 
@@ -330,6 +336,8 @@ En spiller lukket en beholder.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nei | Beholderens inventar. |
+| `info` | `nbt` | nei | Det `menu_info` sa om menyen. Valgfritt. |
+| `reason` | `str` | nei | Hvorfor den ble lukket: `player`, `open_new` for en annen meny, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` eller `unknown`. Valgfritt. |
 
 ## craft_item
 
@@ -1218,3 +1226,46 @@ Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett år
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `old_level` | `i32` | nei | Det forrige nivået. |
 | `new_level` | `i32` | nei | Nivået nå. |
+
+## menu_drag
+
+En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den legges i dem. Én plass teller også.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `menu` | `i64` | nei | Tallet til menyen, slik `menu_info` gir det. |
+| `kind` | `i32` | nei | 0 for å fordele den jevnt, 1 for én i hver, 2 for en full stabel i hver i kreativ modus. |
+| `slots` | `nbt` | nei | Det hver plass ville hatt, etter nummeret i menyen. |
+| `carried` | `item` | nei | Stabelen på pekeren. Valgfritt. |
+| `left` | `item` | ja | Det som blir igjen på pekeren, utelatt for ingenting. Valgfritt. |
+
+## creative_slot
+
+En spiller i kreativ modus legger en stabel i inventaret sitt, eller slipper en, fra den kreative menyen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Plassen i menyen til inventaret, eller -1 for å slippe den. |
+| `item` | `item` | ja | Stabelen, utelatt for å tømme plassen. Valgfritt. |
+
+## inventory_close
+
+En spiller lukket sitt eget inventar, før det som ligger i håndverksrutenettet, legges tilbake.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |

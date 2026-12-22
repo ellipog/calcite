@@ -303,6 +303,10 @@ Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive 
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
 | `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
+| `menu` | `i64` | não | O número do menu, como `menu_info` o dá. Opcional. |
+| `accepts` | `bool` | não | Se o espaço aceita o que o clique poria ali: o que está no cursor ou, em uma troca, no outro espaço. Omitido fora da janela. Opcional. |
+| `gives` | `bool` | não | Se o jogador pode pegar o que está no espaço. Opcional. |
+| `most` | `i32` | não | Quantos do que o clique poria ali cabem no espaço. Opcional. |
 
 ## container_open
 
@@ -317,6 +321,8 @@ Um jogador está abrindo um contêiner.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | O bloco do contêiner. É omitido se não houver bloco, como no contêiner de uma entidade. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
+| `info` | `nbt` | não | O que `menu_info` dirá do menu, omitido para um virtual. Opcional. |
+| `title` | `text` | sim | O título que o jogador vê. Opcional. |
 
 ## container_close
 
@@ -330,6 +336,8 @@ Um jogador fechou um contêiner.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
+| `info` | `nbt` | não | O que `menu_info` dizia do menu. Opcional. |
+| `reason` | `str` | não | Por que fechou: `player`, `open_new` por outro menu, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` ou `unknown`. Opcional. |
 
 ## craft_item
 
@@ -1218,3 +1226,46 @@ O nível de um jogador não é mais o último que os plugins conheciam, seja qua
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `old_level` | `i32` | não | O nível anterior. |
 | `new_level` | `i32` | não | O nível atual. |
+
+## menu_drag
+
+Um jogador soltou depois de arrastar uma pilha pelos espaços de um menu, antes de ela ser posta neles. Um só espaço também conta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `menu` | `i64` | não | O número do menu, como `menu_info` o dá. |
+| `kind` | `i32` | não | 0 para dividir por igual, 1 para um em cada, 2 para uma pilha cheia em cada no modo criativo. |
+| `slots` | `nbt` | não | O que cada espaço teria, pelo número no menu. |
+| `carried` | `item` | não | A pilha no cursor. Opcional. |
+| `left` | `item` | sim | O que fica no cursor, omitido para nada. Opcional. |
+
+## creative_slot
+
+Um jogador no modo criativo põe uma pilha no inventário, ou solta uma, pelo menu criativo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O espaço do menu do inventário dele, ou -1 para soltar. |
+| `item` | `item` | sim | A pilha, omitida para esvaziar o espaço. Opcional. |
+
+## inventory_close
+
+Um jogador fechou o próprio inventário, antes de voltar o que está na grade de criação.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |

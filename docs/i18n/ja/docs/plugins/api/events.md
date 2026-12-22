@@ -303,6 +303,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
+| `menu` | `i64` | いいえ | メニューの番号。`menu_info`が返すものです。 省略できます。 |
+| `accepts` | `bool` | いいえ | クリックで置かれるものをスロットが受け取るか。置かれるのはカーソルのもの、入れ替えならもう一方のスロットのものです。ウィンドウの外では省かれます。 省略できます。 |
+| `gives` | `bool` | いいえ | プレイヤーがスロットの中身を取れるか。 省略できます。 |
+| `most` | `i32` | いいえ | クリックで置かれるものがスロットにいくつまで入るか。 省略できます。 |
 
 ## container_open
 
@@ -317,6 +321,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `pos` | `block_pos` | いいえ | コンテナのブロック。エンティティのコンテナなど、ブロックがない場合は省略されます。 省略できます。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
+| `info` | `nbt` | いいえ | 開いたあと`menu_info`がメニューについて返すもの。仮想のメニューでは省かれます。 省略できます。 |
+| `title` | `text` | はい | プレイヤーに見えるタイトル。 省略できます。 |
 
 ## container_close
 
@@ -330,6 +336,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
+| `info` | `nbt` | いいえ | `menu_info`がメニューについて返していたもの。 省略できます。 |
+| `reason` | `str` | いいえ | 閉じた理由: `player`、別のメニューを開いた`open_new`、`plugin`、`cant_use`、`death`、`teleport`、`disconnect`、`unknown`。 省略できます。 |
 
 ## craft_item
 
@@ -1218,3 +1226,46 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `old_level` | `i32` | いいえ | 以前のレベル。 |
 | `new_level` | `i32` | いいえ | 現在のレベル。 |
+
+## menu_drag
+
+プレイヤーがメニューのスロットの上でスタックをドラッグして放し、まだ置かれる前。スロットが1つだけでも発生します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `menu` | `i64` | いいえ | メニューの番号。`menu_info`が返すものです。 |
+| `kind` | `i32` | いいえ | 0は均等に分ける、1は1個ずつ、2はクリエイティブモードで満タンのスタックを1つずつ。 |
+| `slots` | `nbt` | いいえ | メニューでの番号ごとの、各スロットに入るもの。 |
+| `carried` | `item` | いいえ | カーソルのスタック。 省略できます。 |
+| `left` | `item` | はい | カーソルに残るもの。何もなければ省かれます。 省略できます。 |
+
+## creative_slot
+
+クリエイティブモードのプレイヤーが、クリエイティブメニューからインベントリにスタックを入れるか、落とします。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `slot` | `i32` | いいえ | インベントリのメニューのスロット。落とすときは-1。 |
+| `item` | `item` | はい | スタック。スロットを空にするときは省かれます。 省略できます。 |
+
+## inventory_close
+
+プレイヤーが自分のインベントリを閉じ、クラフトグリッドの中身が戻る前。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |

@@ -1215,3 +1215,61 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Pitch, 1 for normal. |
 
 Returns 0 on success.
+
+## player_select_slot
+
+Has a player hold another slot of their hotbar.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `slot` | `i32` | The slot, 0 to 8. |
+
+Returns 0 on success.
+
+## player_cooldown
+
+How long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+
+Returns the count. Ticks, 0 if they needn't.
+
+## player_set_cooldown
+
+Sets how long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+| `ticks` | `i32` | Ticks, or 0 to end it. |
+
+Returns 0 on success.

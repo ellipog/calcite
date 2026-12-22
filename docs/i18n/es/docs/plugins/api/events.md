@@ -303,6 +303,10 @@ Un jugador hizo clic en un contenedor abierto o en su inventario, incluidos los 
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
 | `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
+| `menu` | `i64` | no | El número del menú, como lo da `menu_info`. Opcional. |
+| `accepts` | `bool` | no | Si la ranura acepta lo que el clic pondría en ella: lo que hay en el cursor o, en un intercambio, en la otra ranura. Se omite fuera de la ventana. Opcional. |
+| `gives` | `bool` | no | Si el jugador puede tomar lo que hay en la ranura. Opcional. |
+| `most` | `i32` | no | Cuántos de lo que el clic pondría ahí caben en la ranura. Opcional. |
 
 ## container_open
 
@@ -317,6 +321,8 @@ Un jugador está abriendo un contenedor.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El bloque del contenedor. Se omite si no tiene bloque, como el contenedor de una entidad. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
+| `info` | `nbt` | no | Lo que `menu_info` dirá del menú; se omite para uno virtual. Opcional. |
+| `title` | `text` | sí | El título que ve el jugador. Opcional. |
 
 ## container_close
 
@@ -330,6 +336,8 @@ Un jugador cerró un contenedor.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
+| `info` | `nbt` | no | Lo que `menu_info` decía del menú. Opcional. |
+| `reason` | `str` | no | Por qué se cerró: `player`, `open_new` por otro menú, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` o `unknown`. Opcional. |
 
 ## craft_item
 
@@ -1218,3 +1226,46 @@ El nivel de un jugador ya no es el último que conocían los plugins, sea cual s
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `old_level` | `i32` | no | El nivel anterior. |
 | `new_level` | `i32` | no | El nivel actual. |
+
+## menu_drag
+
+Un jugador soltó tras arrastrar una pila por las ranuras de un menú, antes de que se ponga en ellas. También cuenta con una sola ranura.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `menu` | `i64` | no | El número del menú, como lo da `menu_info`. |
+| `kind` | `i32` | no | 0 para repartirla por igual, 1 para una en cada ranura, 2 para una pila llena en cada una en modo creativo. |
+| `slots` | `nbt` | no | Lo que tendría cada ranura, por su número en el menú. |
+| `carried` | `item` | no | La pila del cursor. Opcional. |
+| `left` | `item` | sí | Lo que queda en el cursor; se omite si no queda nada. Opcional. |
+
+## creative_slot
+
+Un jugador en modo creativo pone una pila en su inventario, o suelta una, desde el menú creativo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La ranura del menú de su inventario, o -1 para soltarla. |
+| `item` | `item` | sí | La pila; se omite para vaciar la ranura. Opcional. |
+
+## inventory_close
+
+Un jugador cerró su propio inventario, antes de que vuelva lo que hay en su cuadrícula de fabricación.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |

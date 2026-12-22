@@ -1215,3 +1215,61 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Tonhöjd, 1 för normal. |
 
 Returnerar 0 vid framgång.
+
+## player_select_slot
+
+Får en spelare att hålla en annan plats i snabbfältet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `slot` | `i32` | Platsen, 0 till 8. |
+
+Returnerar 0 vid framgång.
+
+## player_cooldown
+
+Hur länge en spelare måste vänta innan en grupp föremål kan användas igen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `group` | `str` | Gruppen: ett föremåls ID, eller den i dess `use_cooldown`. |
+
+Returnerar antalet. Tick, 0 om spelaren inte behöver vänta.
+
+## player_set_cooldown
+
+Sätter hur länge en spelare måste vänta innan en grupp föremål kan användas igen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `group` | `str` | Gruppen: ett föremåls ID, eller den i dess `use_cooldown`. |
+| `ticks` | `i32` | Tick, eller 0 för att avsluta väntetiden. |
+
+Returnerar 0 vid framgång.

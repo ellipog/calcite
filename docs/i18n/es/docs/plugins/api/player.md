@@ -1215,3 +1215,61 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Tono, 1 para el normal. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_select_slot
+
+Hace que un jugador sostenga otra ranura de su barra rápida.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `slot` | `i32` | La ranura, de 0 a 8. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_cooldown
+
+Cuánto debe esperar un jugador para volver a usar un grupo de objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `group` | `str` | El grupo: el ID de un objeto, o el de su `use_cooldown`. |
+
+Devuelve la cantidad. Ticks, 0 si no tiene que esperar.
+
+## player_set_cooldown
+
+Fija cuánto debe esperar un jugador para volver a usar un grupo de objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `group` | `str` | El grupo: el ID de un objeto, o el de su `use_cooldown`. |
+| `ticks` | `i32` | Ticks, o 0 para terminar la espera. |
+
+Devuelve 0 si la operación se completa correctamente.

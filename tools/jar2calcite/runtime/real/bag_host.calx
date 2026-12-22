@@ -1,0 +1,444 @@
+module jrt.bag_host
+
+import calcite.{AbiError, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_WORLD, Entity, Inventory, LIFETIME_SAVED, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Vec3, World, Uuid as ServerUuid}
+import calcite.abi
+import calcite.kit.{from_bytes, to_bytes}
+import jrt.bags.{Bag, Keeper, MenuInfo, Station, menu_from}
+import jrt.outside.{Uuid}
+import jrt.stack.{Stack}
+import jrt.wire.{component_bytes}
+import std.java.math.{PI, cos, sin}
+import std.nbt.{Tag}
+
+// Inventories, menus and items on Calcite's plugin SDK, with the same functions as the stand-in in
+// `jrt/bag_host.calx`, which says what each is for. The server shows what this call did so far, so
+// nothing is kept here but what takes a call to find out and doesn't change.
+
+/// The record plugins' values are kept in, which Bukkit has in an entity's `BukkitValues`.
+const VALUES: str = "bukkit:values"
+
+pub struct BagHost {
+    token: u64 = 0
+    /// The worlds, each by its handle.
+    worlds: List<(u64, String)> = []
+    /// The inventories found in this call, by `key_of`.
+    found: Map<String, Inventory> = Map()
+    /// The hotbar slot each player holds, once the plugin changed it in this call.
+    hands: Map<String, i32> = Map()
+    /// The revision each of the plugin's containers had when it was last read.
+    seen: Map<i64, i64> = Map()
+    /// The components items have of their own, by `minecraft:bread food`.
+    defaults: Map<String, Tag?> = Map()
+    /// What the server has refused, so it's only said once.
+    refused: Set<String> = Set()
+}
+
+/// What a bag goes by in `found`.
+pub fn key_of(bag: Bag) -> String {
+    return match bag {
+        Player(who) => "player {who.text()}",
+        Ender(who) => "ender {who.text()}",
+        Menu(who) => "menu {who.text()}",
+        Block(world, x, y, z) => "block {world} {x} {y} {z}",
+        Entity(who) => "entity {who.text()}",
+        Gear(who) => "gear {who.text()}",
+        Container(number) => "container {number}",
+    }
+}
+
+fn long(raw: u64) -> Tag {
+    return Tag.Long(i64.wrap(raw))
+}
+
+fn compound(fields: List<(str, Tag)>) -> Tag {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    for (name, value) in fields {
+        out.insert(String(name), value.copy())
+    }
+    return Tag.Compound(out)
+}
+
+/// A stack as the server takes it, and no bytes for none.
+fn stack_bytes(stack: Stack?) -> List<u8> {
+    let s = stack.copy() ?? Stack()
+    return if let tag = s.to_nbt() { to_bytes(tag) } else { [] }
+}
+
+fn stack_from(tag: Tag) -> Stack? {
+    let s = Stack.from_nbt(tag)
+    return if s.is_empty() { none } else { some(s) }
+}
+
+/// Slots as `inventory_read` has them.
+fn slot_bytes(slots: List<Stack?>) -> List<u8> {
+    if slots.all(|s| s == none) {
+        return []
+    }
+    var all: List<Tag> = []
+    for s in slots {
+        let there = s.copy() ?? Stack()
+        all.push(there.to_nbt() ?? Tag.Compound(LinkedMap()))
+    }
+    return to_bytes(Tag.List(all))
+}
+
+fn field(tag: Tag, name: str) -> Tag {
+    if let Compound(all) = tag {
+        if let t = all.find(name) {
+            return t.copy()
+        }
+    }
+    return Tag.End
+}
+
+
+impl BagHost {
+    /// Starts a call from the server, as `Host.begin` does.
+    pub fn begin(mut self, token: u64, worlds: List<(u64, String)>) {
+        self.token = token
+        self.worlds = worlds.copy()
+        self.found.clear()
+        self.hands.clear()
+    }
+
+    fn ctx(self) -> ServerCtx {
+        return ServerCtx { token: self.token }
+    }
+
+    fn player(self, who: Uuid) -> Player? {
+        let id = ServerUuid { most: u64.wrap(who.most), least: u64.wrap(who.least) }
+        return if let ok(p) = self.ctx().player_by_uuid(id) { some(p) } else { none }
+    }
+
+    fn entity(self, who: Uuid) -> Entity? {
+        let id = ServerUuid { most: u64.wrap(who.most), least: u64.wrap(who.least) }
+        return if let ok(e) = self.ctx().entity_by_uuid(id) { some(e) } else { none }
+    }
+
+    // Says once that the server refused something. What's about a player or an entity that's gone does
+    // nothing on Paper either, without a word.
+    fn did(mut self, what: str, code: i32) {
+        if code >= 0 or code == STATUS_STALE_HANDLE or code == STATUS_NOT_FOUND or self.refused.contains(what) {
+            return
+        }
+        self.refused.insert(String(what))
+        _ = abi.log(self.token, LOG_LEVEL_WARN, "The server refused {what}: {AbiError { code: code }.name()}")
+    }
+
+    // A number from 0 up to 1.
+    fn chance(self) -> f64 {
+        return if let ok(n) = self.ctx().random_u64() { f64(i32.wrap(n & 65535)) / 65536.0 } else { 0.5 }
+    }
+
+    fn world(self, id: String) -> u64? {
+        let at = self.worlds.position(|w| w.1 == id) else return none
+        return some(self.worlds[at].0)
+    }
+
+    fn uuid_of(self, raw: i64) -> Uuid? {
+        let ok(s) = self.ctx().entity_snapshot(Entity { raw: u64.wrap(raw) }) else return none
+        return some(Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) })
+    }
+
+    /// What the server calls a bag, or `none` for one whose player, entity or world is gone.
+    fn name_of(self, bag: Bag) -> Tag? {
+        let (kind, raw) = match bag {
+            Player(who) => ("player", self.player_raw(who)),
+            Ender(who) => ("ender_chest", self.player_raw(who)),
+            Menu(who) => ("menu", self.player_raw(who)),
+            Entity(who) => ("entity", self.entity_raw(who)),
+            Gear(who) => ("equipment", self.entity_raw(who)),
+            Block(world, x, y, z) => {
+                let there = self.world(world) else return none
+                return some(compound([("block", Tag.IntArray([x, y, z])), ("world", long(there))]))
+            },
+            Container(number) => ("container", u64.wrap(number)),
+        }
+        return if raw == 0 { none } else { some(compound([(kind, long(raw))])) }
+    }
+
+    fn player_raw(self, who: Uuid) -> u64 {
+        return if let p = self.player(who) { p.raw } else { 0 }
+    }
+
+    fn entity_raw(self, who: Uuid) -> u64 {
+        if let p = self.player(who) {
+            return if let ok(e) = self.ctx().player_entity(p) { e.raw } else { 0 }
+        }
+        return if let e = self.entity(who) { e.raw } else { 0 }
+    }
+
+    fn find(mut self, bag: Bag) -> Inventory? {
+        let key = key_of(bag)
+        if let had = self.found.find(key) {
+            return some(Inventory { raw: had.raw })
+        }
+        let name = self.name_of(bag) else return none
+        let ok(made) = self.ctx().inventory_find(to_bytes(name)) else return none
+        self.found.insert(key, Inventory { raw: made.raw })
+        return some(made)
+    }
+
+    pub fn size(mut self, bag: Bag) -> i32? {
+        let there = self.find(bag) else return none
+        return if let ok(n) = self.ctx().inventory_size(there) { some(n) } else { none }
+    }
+
+    pub fn slot(mut self, bag: Bag, at: i32) -> Stack? {
+        let there = self.find(bag) else return none
+        let ok(bytes) = self.ctx().inventory_get(there, u32.wrap(at)) else return none
+        let ok(tag) = from_bytes(bytes) else return none
+        return stack_from(tag)
+    }
+
+    pub fn slots(mut self, bag: Bag) -> List<Stack?> {
+        let there = self.find(bag) else return []
+        let ok(bytes) = self.ctx().inventory_read(there) else return []
+        let ok(List(all)) = from_bytes(bytes) else return []
+        return all.map(|t| stack_from(t))
+    }
+
+    pub fn put(mut self, bag: Bag, at: i32, stack: Stack?) {
+        let there = self.find(bag) else return
+        let code = if let err(e) = self.ctx().inventory_set(there, u32.wrap(at), stack_bytes(stack)) { e.code } else { 0 }
+        self.did("inventory_set", code)
+    }
+
+    pub fn menu(self, who: Uuid) -> MenuInfo? {
+        let p = self.player(who) else return none
+        let ok(bytes) = self.ctx().menu_info(p) else return none
+        let ok(tag) = from_bytes(bytes) else return none
+        return some(menu_from(tag, |raw: u64| self.world_named(raw), |raw: u64| self.uuid_of(i64.wrap(raw))))
+    }
+
+    fn world_named(self, raw: u64) -> String? {
+        let at = self.worlds.position(|w| w.0 == raw) else return none
+        return some(self.worlds[at].1.copy())
+    }
+
+    fn open_over(mut self, who: Uuid, menu: String, title: List<u8>, over: List<u8>, slots: List<Stack?>) -> i64 {
+        let p = self.player(who) else return 0
+        // Another menu's slots have another handle.
+        _ = self.found.remove(key_of(Bag.Menu(who)))
+        return if let ok(number) = self.ctx().menu_open(p, menu, title, over, slot_bytes(slots)) { number } else { 0 }
+    }
+
+    pub fn open(mut self, who: Uuid, bag: Bag, menu: String, title: String, slots: List<Stack?>) -> i64 {
+        let name = self.name_of(bag) else return 0
+        return self.open_over(who, menu, component_bytes(title), to_bytes(name), slots)
+    }
+
+    pub fn open_station(mut self, who: Uuid, station: Station) -> i64 {
+        let title = if let t = station.title { component_bytes(t) } else { [] }
+        if let e = station.entity {
+            let name = self.name_of(Bag.Entity(e)) else return 0
+            return self.open_over(who, "", title, to_bytes(name), [])
+        }
+        let (world, x, y, z) = station.block.copy() else return self.open_over(who, station.menu, title, [], station.slots)
+        if works_alone(station.menu) {
+            let at = compound([("station", Tag.IntArray([x, y, z])), ("stay", Tag.Byte(if station.strict { 0 } else { 1 }))])
+            return self.open_over(who, station.menu, title, to_bytes(at), station.slots)
+        }
+        let name = self.name_of(Bag.Block(world, x, y, z)) else return 0
+        return self.open_over(who, "", title, to_bytes(name), [])
+    }
+
+    pub fn close(mut self, who: Uuid) {
+        let p = self.player(who) else return
+        _ = self.found.remove(key_of(Bag.Menu(who)))
+        let code = if let err(e) = self.ctx().menu_close(p) { e.code } else { 0 }
+        self.did("menu_close", code)
+    }
+
+    pub fn retitle(mut self, who: Uuid, title: String) {
+        let p = self.player(who) else return
+        let code = if let err(e) = self.ctx().menu_set_title(p, component_bytes(title)) { e.code } else { 0 }
+        self.did("menu_set_title", code)
+    }
+
+    pub fn resend(mut self, who: Uuid) {
+        let p = self.player(who) else return
+        let code = if let err(e) = self.ctx().menu_refresh(p) { e.code } else { 0 }
+        self.did("menu_refresh", code)
+    }
+
+    pub fn cursor(mut self, who: Uuid) -> Stack? {
+        let last = (self.size(Bag.Menu(who)) ?? 0) - 1
+        return if last < 0 { none } else { self.slot(Bag.Menu(who), last) }
+    }
+
+    pub fn set_cursor(mut self, who: Uuid, stack: Stack?) {
+        let last = (self.size(Bag.Menu(who)) ?? 0) - 1
+        if last >= 0 {
+            self.put(Bag.Menu(who), last, stack)
+        }
+    }
+
+    pub fn property(self, who: Uuid, which: i32) -> i32 {
+        let p = self.player(who) else return 0
+        return if let ok(n) = self.ctx().menu_property(p, which) { n } else { 0 }
+    }
+
+    pub fn set_property(mut self, who: Uuid, which: i32, value: i32) {
+        let p = self.player(who) else return
+        let code = if let err(e) = self.ctx().menu_set_property(p, which, value) { e.code } else { 0 }
+        self.did("menu_set_property", code)
+    }
+
+    pub fn toss(self, who: Uuid, stack: Stack, randomly: bool) -> Uuid? {
+        let p = self.player(who) else return none
+        let ok(at) = self.ctx().player_location(p) else return none
+        let ok(kind) = self.ctx().id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item") else return none
+        // As a player throws one: from a little below the eyes, the way they look.
+        let turn = f64(at.yaw) * PI / 180.0
+        let tilt = f64(at.pitch) * PI / 180.0
+        let flat = cos(tilt) * 0.3
+        let motion: List<Tag> = if randomly {
+            let angle = self.chance() * 2.0 * PI
+            let speed = self.chance() * 0.5
+            [Tag.Double(-sin(angle) * speed), Tag.Double(0.2), Tag.Double(cos(angle) * speed)]
+        } else {
+            [Tag.Double(-sin(turn) * flat), Tag.Double(-sin(tilt) * 0.3 + 0.1), Tag.Double(cos(turn) * flat)]
+        }
+        let item = stack.to_nbt() else return none
+        let nbt = compound([("Item", item), ("PickupDelay", Tag.Short(40)), ("Motion", Tag.List(motion)), ("Thrower", Tag.IntArray([i32.wrap(who.most >> 32), i32.wrap(who.most), i32.wrap(who.least >> 32), i32.wrap(who.least)]))])
+        let ok(made) = self.ctx().entity_spawn(World { raw: at.world }, kind, Vec3 { x: at.x, y: at.y + 1.32, z: at.z }, to_bytes(nbt)) else return none
+        return self.uuid_of(i64.wrap(made.raw))
+    }
+
+    pub fn changes(mut self, number: i64) -> List<Stack?>? {
+        let ok(now) = self.ctx().container_revision(number) else return none
+        if self.seen.get(number) == some(now) {
+            return none
+        }
+        self.seen.insert(number, now)
+        return some(self.slots(Bag.Container(number)))
+    }
+
+    pub fn viewers(self, bag: Bag) -> List<Uuid> {
+        var out: List<Uuid> = []
+        let ok(all) = self.ctx().server_players() else return out
+        for info in all {
+            let who = Uuid { most: i64.wrap(info.uuid_most), least: i64.wrap(info.uuid_least) }
+            let m = self.menu(who) else continue
+            let sees = match bag {
+                Container(number) => m.container == number and number != 0,
+                Block(world, x, y, z) => m.block == some((world.copy(), x, y, z)),
+                Entity(entity) => m.entity == some(entity),
+                Ender(owner) => m.of == "minecraft:ender_chest" and owner == who,
+                _ => false,
+            }
+            if sees {
+                out.push(who)
+            }
+        }
+        return out
+    }
+
+    pub fn hand(self, who: Uuid) -> i32 {
+        if let now = self.hands.get(who.text()) {
+            return now
+        }
+        let p = self.player(who) else return 0
+        return if let ok(n) = self.ctx().player_selected_slot(p) { i32.wrap(n) } else { 0 }
+    }
+
+    pub fn set_hand(mut self, who: Uuid, slot: i32) {
+        let p = self.player(who) else return
+        let code = if let err(e) = self.ctx().player_select_slot(p, slot) { e.code } else { 0 }
+        self.hands.insert(who.text(), slot)
+        self.did("player_select_slot", code)
+    }
+
+    // What a record is of, its key and its name: a block's is its chunk's.
+    fn record(self, by: Keeper) -> (u32, u64, String)? {
+        let (owner, key, name) = match by {
+            Entity(who) => (DATA_OWNER_ENTITY, self.entity_raw(who), String(VALUES)),
+            World(id) => (DATA_OWNER_WORLD, self.world(id) ?? 0, String(VALUES)),
+            Chunk(id, x, z) => (DATA_OWNER_CHUNK, self.chunk_raw(id, x, z), String(VALUES)),
+            Block(id, x, y, z) => (DATA_OWNER_CHUNK, self.chunk_raw(id, x >> 4, z >> 4), "{VALUES}/{x}/{y}/{z}"),
+        }
+        return if key == 0 { none } else { some((owner, key, name)) }
+    }
+
+    fn chunk_raw(self, id: String, x: i32, z: i32) -> u64 {
+        let world = self.world(id) else return 0
+        return if let ok(chunk) = self.ctx().chunk_at(World { raw: world }, x, z) { chunk.raw } else { 0 }
+    }
+
+    pub fn kept(self, by: Keeper) -> LinkedMap<String, Tag> {
+        let (owner, key, name) = self.record(by) else return LinkedMap()
+        let ok(bytes) = self.ctx().data_read(owner, key, LIFETIME_SAVED, name) else return LinkedMap()
+        let ok(Compound(all)) = from_bytes(bytes) else return LinkedMap()
+        return all
+    }
+
+    pub fn keep(mut self, by: Keeper, values: LinkedMap<String, Tag>) {
+        let (owner, key, name) = self.record(by) else return
+        if values.is_empty() {
+            let code = if let err(e) = self.ctx().data_remove(owner, key, LIFETIME_SAVED, name) { e.code } else { 0 }
+            self.did("data_remove", code)
+            return
+        }
+        let code = if let err(e) = self.ctx().data_write(owner, key, LIFETIME_SAVED, name, to_bytes(Tag.Compound(values.copy()))) { e.code } else { 0 }
+        self.did("data_write", code)
+    }
+
+    pub fn skin(self, who: Uuid) -> (String, String?)? {
+        let p = self.player(who) else return none
+        let ok(bytes) = self.ctx().player_skin(p) else return none
+        let ok(tag) = from_bytes(bytes) else return none
+        let String(value) = field(tag, "value") else return none
+        let signature = if let String(s) = field(tag, "signature") { some(s) } else { none }
+        return some((value, signature))
+    }
+
+    pub fn set_skin(mut self, who: Uuid, to: (String, String?)?) {
+        let p = self.player(who) else return
+        let (value, signature) = to.copy() else {
+            let code = if let err(e) = self.ctx().player_reset_skin(p) { e.code } else { 0 }
+            self.did("player_reset_skin", code)
+            return
+        }
+        var skin: List<(str, Tag)> = [("value", Tag.String(value))]
+        if let s = signature {
+            skin.push(("signature", Tag.String(s)))
+        }
+        let code = if let err(e) = self.ctx().player_set_skin(p, to_bytes(compound(skin))) { e.code } else { 0 }
+        self.did("player_set_skin", code)
+    }
+
+    pub fn default(mut self, id: String, component: String) -> Tag? {
+        let key = "{id} {component}"
+        if let had = self.defaults.find(key) {
+            return had.copy()
+        }
+        var made: Tag? = none
+        if let ok(kind) = self.ctx().id_resolve(REGISTRY_DATA_COMPONENT_TYPE, if component.contains(":") { component.copy() } else { "minecraft:{component}" }) {
+            let stack = compound([("id", Tag.String(id.copy())), ("count", Tag.Int(1))])
+            if let ok(bytes) = self.ctx().item_component(to_bytes(stack), kind) {
+                if let ok(tag) = from_bytes(bytes) {
+                    made = some(tag)
+                }
+            }
+        }
+        self.defaults.insert(key, made.copy())
+        return made
+    }
+
+    pub fn cooldown(self, who: Uuid, group: String) -> i32 {
+        let p = self.player(who) else return 0
+        return if let ok(n) = self.ctx().player_cooldown(p, group) { n } else { 0 }
+    }
+
+    pub fn set_cooldown(mut self, who: Uuid, group: String, ticks: i32) {
+        let p = self.player(who) else return
+        let code = if let err(e) = self.ctx().player_set_cooldown(p, group, ticks) { e.code } else { 0 }
+        self.did("player_set_cooldown", code)
+    }
+}
+
+/// Whether a menu of this type works by itself, as `plugin.menus` in the server says.
+fn works_alone(menu: String) -> bool {
+    return ["minecraft:crafting", "minecraft:enchantment", "minecraft:anvil", "minecraft:grindstone", "minecraft:smithing", "minecraft:loom", "minecraft:cartography_table", "minecraft:stonecutter"].any(|m| menu == m)
+}

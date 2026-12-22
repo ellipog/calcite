@@ -303,6 +303,10 @@ A player clicked in an open container or their inventory, a virtual container in
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
 | `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
+| `menu` | `i64` | no | The menu's number, as `menu_info` gives it. Optional. |
+| `accepts` | `bool` | no | Whether the slot takes what the click would put there: what's on the cursor or, for a swap, in the other slot. Left out outside the window. Optional. |
+| `gives` | `bool` | no | Whether the player may take what's in the slot. Optional. |
+| `most` | `i32` | no | How many of what the click would put there the slot can hold. Optional. |
 
 ## container_open
 
@@ -317,6 +321,8 @@ A player is opening a container.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The container's block, left out for one without a block, such as an entity's. Optional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory. |
+| `info` | `nbt` | no | What `menu_info` will say of the menu, left out for a virtual one. Optional. |
+| `title` | `text` | yes | The title the player sees. Optional. |
 
 ## container_close
 
@@ -330,6 +336,8 @@ A player closed a container.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory. |
+| `info` | `nbt` | no | What `menu_info` said of the menu. Optional. |
+| `reason` | `str` | no | Why it closed: `player`, `open_new` for another menu, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` or `unknown`. Optional. |
 
 ## craft_item
 
@@ -1218,3 +1226,46 @@ A player's level is no longer what plugins last knew, whatever changed it: exper
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `old_level` | `i32` | no | The level before. |
 | `new_level` | `i32` | no | The level now. |
+
+## menu_drag
+
+A player let go after dragging a stack over the slots of a menu, before it's put in them. One slot counts too.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `menu` | `i64` | no | The menu's number, as `menu_info` gives it. |
+| `kind` | `i32` | no | 0 to share it out evenly, 1 for one in each, 2 for a full stack in each in creative mode. |
+| `slots` | `nbt` | no | What each slot would have, by its number in the menu. |
+| `carried` | `item` | no | The stack on the cursor. Optional. |
+| `left` | `item` | yes | What stays on the cursor, left out for nothing. Optional. |
+
+## creative_slot
+
+A player in creative mode puts a stack in their inventory, or drops one, from the creative menu.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot of their inventory's menu, or -1 to drop it. |
+| `item` | `item` | yes | The stack, left out to empty the slot. Optional. |
+
+## inventory_close
+
+A player closed their own inventory, before what's in its crafting grid goes back.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |

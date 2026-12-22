@@ -1215,3 +1215,61 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Tonehøyde, 1 for normal. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_select_slot
+
+Får en spiller til å holde en annen plass på hurtiglinjen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `slot` | `i32` | Plassen, 0 til 8. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_cooldown
+
+Hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `group` | `str` | Gruppen: ID-en til en gjenstand, eller den i `use_cooldown`. |
+
+Returnerer antallet. Tick, 0 hvis spilleren ikke må vente.
+
+## player_set_cooldown
+
+Setter hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `group` | `str` | Gruppen: ID-en til en gjenstand, eller den i `use_cooldown`. |
+| `ticks` | `i32` | Tick, eller 0 for å avslutte ventetiden. |
+
+Returnerer 0 når kallet lykkes.
