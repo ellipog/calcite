@@ -51,6 +51,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
 | [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
+| [`item-component-depth.md`](item-component-depth.md) | exploit | An item a client sends with components nested past 64 deep ends its connection |
 | [`jvm-server-properties.md`](jvm-server-properties.md) | platform | JVM-only `use-native-transport` and `enable-jmx-monitoring` flags are parsed and ignored |
 | [`lists-kept.md`](lists-kept.md) | bug | A player list that can't be read is left as it is, where vanilla writes what it read over it |
 | [`locate-biome-nearest.md`](locate-biome-nearest.md) | feature | `locate biome` finds the nearest anywhere, at the biome's edge, and in the dimension that has it |
