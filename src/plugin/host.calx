@@ -53,7 +53,7 @@ import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFAC
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
@@ -106,6 +106,7 @@ import world.brain.{BrainEdit}
 import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, brain_driven, goal_driven, queue_order, species_named}
 import worldgen.facts.{Facts}
 import world.states.{ExtraBlock, StateCodec}
+import world.player_status.{MAX_XP_LEVEL, xp_spendable}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -781,6 +782,12 @@ pub enum PlayerChange {
     Heal(u64, f32)
     // Experience points, as `/xp add <player> <points> points` gives them.
     Experience(u64, i32)
+    // Levels, as `/xp add <player> <levels> levels` gives them.
+    ExperienceLevels(u64, i32)
+    // Their level, bar and total in place of what they had.
+    SetExperience(u64, ExperienceStatus)
+    // What their client alone shows.
+    ShowExperience(u64, ExperienceStatus)
     Visibility(u64, u64, u32, i64, i32)
     Food(u64, FoodStatus)
     Title(u64, List<u8>, List<u8>, i32, i32, i32)
@@ -795,9 +802,9 @@ pub enum PlayerChange {
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
-    // A positive level cost and submitting reload epoch travel with the request until the move succeeds.
-    TeleportCost(u64, Location, u64, i32)
-    HandoffCost(u64, Location, u64, i32)
+    // A positive fare and submitting reload epoch travel with the request until the move succeeds.
+    TeleportCost(u64, Location, u64, Fare)
+    HandoffCost(u64, Location, u64, Fare)
     // A `GameMode`, as `/gamemode` sets it.
     Mode(u64, GameType)
     // A system message as NBT text, over the hotbar where the flag says so.
@@ -809,6 +816,22 @@ pub enum PlayerChange {
     MerchantReset(u64)
 }
 
+/// What a paid teleport takes: whole levels, whatever they're worth, or points.
+pub enum Fare {
+    Levels(i32)
+    Points(i32)
+}
+
+impl Fare {
+    /// Whether a player at `level` with `progress` of the next can pay it.
+    pub fn covered(self, level: i32, progress: f32) -> bool {
+        return match self {
+            Fare.Levels(n) => level >= n,
+            Fare.Points(n) => xp_spendable(level, progress) >= i64(n),
+        }
+    }
+}
+
 pub enum PacketFx {
     Sound(String, f32, f32)
     Particles(String, Vec3, i32, f32)
@@ -816,6 +839,11 @@ pub enum PacketFx {
 
 /// The longest host name `player_transfer` takes, in bytes: the packet's string limit.
 pub const MAX_TRANSFER_HOST: usize = 32767
+
+// A level, bar and total a player could have: the bar short of full, as a full one is a level.
+fn valid_experience(s: ExperienceStatus) -> bool {
+    return s.level >= 0 and s.level <= MAX_XP_LEVEL and s.progress >= 0.0f32 and s.progress < 1.0f32 and s.total >= 0
+}
 
 fn valid_team(name: String) -> bool {
     if name.is_empty() or name.len() > 16 { return false }
@@ -1443,6 +1471,10 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 // A brewing stand sends both clocks in signed shorts.
                 let Tag.Int(ticks) = tag else fail STATUS_BAD_ARGUMENT
                 if ticks < 1 or ticks > 32767 { fail STATUS_BAD_ARGUMENT }
+            }
+            if call.event == EVENT_PLAYER_EXPERIENCE_GAIN {
+                let Tag.Int(amount) = tag else fail STATUS_BAD_ARGUMENT
+                if amount < 0 { fail STATUS_BAD_ARGUMENT }
             }
             if call.event == EVENT_ENTITY_HEAL {
                 let Tag.Float(amount) = tag else fail STATUS_BAD_ARGUMENT
@@ -4214,6 +4246,67 @@ fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
 }
 
 impl CoreHost {
+    // Moves the player to `to`, `player_teleport`'s, for `fare` where there's one above 0.
+    fn travel(self, player: AbiHandle, to: Location, fare: Fare?) -> i32 {
+        let world = AbiHandle { raw: to.world }
+        if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        let price = match fare {
+            some(f) => match f {
+                Fare.Levels(n) => n,
+                Fare.Points(n) => n,
+            },
+            none => 0,
+        }
+        if price < 0 { return STATUS_BAD_ARGUMENT }
+        if not (to.x.is_finite() and to.y.is_finite() and to.z.is_finite() and to.yaw.is_finite() and to.pitch.is_finite()) {
+            return STATUS_BAD_ARGUMENT
+        }
+        if to.x < -30000000.0 or to.x >= 30000000.0 or to.z < -30000000.0 or to.z >= 30000000.0 or to.y < -20000000.0 or to.y >= 20000000.0 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        // Neither an immediate move nor a barrier handoff can run after disconnect or death.
+        if p.removed or p.waiting_for_respawn or p.departing { return STATUS_STALE_HANDLE }
+        let worlds = self.worlds() else return STATUS_STALE_HANDLE
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+        if price > 0 {
+            let xp = p.experience else return STATUS_WRONG_PHASE
+            if not fare!.covered(xp.level, xp.progress) { return STATUS_DENIED }
+        }
+        var s = unsafe { state_at(self.state) }
+        if let event = s.value.event() {
+            if event.event == EVENT_PLAYER_TELEPORT {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        }
+        let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
+        let local = if let owners = layout {
+            p.info.world == to.world and owners.value.of(dim, floor(to.x) >> 4, floor(to.z) >> 4) == p.region
+        } else { false }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        // A paid move can still fail its live balance check. Project neither
+        // the move nor the debit while the request is pending.
+        if price > 0 {
+            let epoch = s.value.reload_epoch
+            if local {
+                e.value.players.push(PlayerChange.TeleportCost(player.raw, to, epoch, fare!))
+            } else {
+                e.value.players.push(PlayerChange.HandoffCost(player.raw, to, epoch, fare!))
+            }
+        } else if local {
+            let change = PlayerChange.Teleport(player.raw, to)
+            if let current = mut s.value.bindings { current.project_player(change) }
+            e.value.players.push(change)
+        } else {
+            e.value.players.push(PlayerChange.Handoff(player.raw, to))
+        }
+        return leave(s, e, STATUS_OK)
+    }
+
     // The world a call of the plugin's own may watch, guard or edit, and what reads it.
     fn own_world(self, world: AbiHandle) -> (dyn LentWorlds, usize, String) ! i32 {
         let s = unsafe { state_at(self.state) }
@@ -4672,60 +4765,15 @@ impl HostV1 for CoreHost {
     }
 
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
-        return self.player_teleport_cost(ctx, player, to, 0)
+        return self.travel(player, to, none)
     }
 
     fn player_teleport_cost(mut self, ctx: CtxToken, player: AbiHandle, to: Location, levels: i32) -> i32 {
-        let world = AbiHandle { raw: to.world }
-        if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
-        if levels < 0 { return STATUS_BAD_ARGUMENT }
-        if not (to.x.is_finite() and to.y.is_finite() and to.z.is_finite() and to.yaw.is_finite() and to.pitch.is_finite()) {
-            return STATUS_BAD_ARGUMENT
-        }
-        if to.x < -30000000.0 or to.x >= 30000000.0 or to.z < -30000000.0 or to.z >= 30000000.0 or to.y < -20000000.0 or to.y >= 20000000.0 {
-            return STATUS_BAD_ARGUMENT
-        }
-        let (mob, _) = self.mob_phase()
-        if mob { return STATUS_WRONG_PHASE }
-        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
-        // Neither an immediate move nor a barrier handoff can run after disconnect or death.
-        if p.removed or p.waiting_for_respawn or p.departing { return STATUS_STALE_HANDLE }
-        let worlds = self.worlds() else return STATUS_STALE_HANDLE
-        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
-        if levels > 0 {
-            let xp = p.experience else return STATUS_WRONG_PHASE
-            if xp.level < levels { return STATUS_DENIED }
-        }
-        var s = unsafe { state_at(self.state) }
-        if let event = s.value.event() {
-            if event.event == EVENT_PLAYER_TELEPORT {
-                unsafe { _ = s.into_ptr() }
-                return STATUS_DENIED
-            }
-        }
-        let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
-        let local = if let owners = layout {
-            p.info.world == to.world and owners.value.of(dim, floor(to.x) >> 4, floor(to.z) >> 4) == p.region
-        } else { false }
-        if not s.value.reserve(0) { return exhausted(s) }
-        var e = s.value.changes()
-        // A paid move can still fail its live balance check. Project neither
-        // the move nor the debit while the request is pending.
-        if levels > 0 {
-            let epoch = s.value.reload_epoch
-            if local {
-                e.value.players.push(PlayerChange.TeleportCost(player.raw, to, epoch, levels))
-            } else {
-                e.value.players.push(PlayerChange.HandoffCost(player.raw, to, epoch, levels))
-            }
-        } else if local {
-            let change = PlayerChange.Teleport(player.raw, to)
-            if let current = mut s.value.bindings { current.project_player(change) }
-            e.value.players.push(change)
-        } else {
-            e.value.players.push(PlayerChange.Handoff(player.raw, to))
-        }
-        return leave(s, e, STATUS_OK)
+        return self.travel(player, to, some(Fare.Levels(levels)))
+    }
+
+    fn player_teleport_cost_points(mut self, ctx: CtxToken, player: AbiHandle, to: Location, points: i32) -> i32 {
+        return self.travel(player, to, some(Fare.Points(points)))
     }
 
     // Queued as the other player changes are: once the call's done, `player_transfer` fires as it
@@ -4757,6 +4805,23 @@ impl HostV1 for CoreHost {
     fn player_give_experience(mut self, ctx: CtxToken, player: AbiHandle, points: i32) -> i32 {
         if let err(e) = self.local_player(player, true) { return e }
         return self.queue_player(PlayerChange.Experience(player.raw, points), 0, some(player))
+    }
+
+    fn player_give_levels(mut self, ctx: CtxToken, player: AbiHandle, levels: i32) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.ExperienceLevels(player.raw, levels), 0, some(player))
+    }
+
+    fn player_set_experience(mut self, ctx: CtxToken, player: AbiHandle, experience: ExperienceStatus) -> i32 {
+        if not valid_experience(experience) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.SetExperience(player.raw, experience), 0, some(player))
+    }
+
+    fn player_show_experience(mut self, ctx: CtxToken, player: AbiHandle, level: i32, progress: f32) -> i32 {
+        if level < 0 or not (progress >= 0.0f32 and progress <= 1.0f32) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.ShowExperience(player.raw, ExperienceStatus { level: level, progress: progress }), 0, some(player))
     }
 
     fn player_visibility_profile(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {

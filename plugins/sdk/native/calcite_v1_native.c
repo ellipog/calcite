@@ -2200,4 +2200,36 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
     return t->connection_use_once(t->host, ctx, connection, on);
 }
 
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 270u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_teleport_cost_points) + sizeof(t->player_teleport_cost_points) || t->player_teleport_cost_points == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_teleport_cost_points(t->host, ctx, player, to_ptr, to_len, points);
+}
+
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 271u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_give_levels) + sizeof(t->player_give_levels) || t->player_give_levels == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_give_levels(t->host, ctx, player, levels);
+}
+
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 272u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_experience) + sizeof(t->player_set_experience) || t->player_set_experience == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_experience(t->host, ctx, player, experience_ptr, experience_len);
+}
+
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 273u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_show_experience) + sizeof(t->player_show_experience) || t->player_show_experience == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_show_experience(t->host, ctx, player, level, progress);
+}
+
 #endif

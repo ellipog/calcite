@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 14u
-#define CALCITE_V1_ABI_VERSION 0x1000eu
-#define CALCITE_V1_FN_COUNT 270u
+#define CALCITE_V1_ABI_MINOR 15u
+#define CALCITE_V1_ABI_VERSION 0x1000fu
+#define CALCITE_V1_FN_COUNT 274u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -501,6 +501,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PISTON_COMMITTED 75u
 #define CALCITE_V1_EVENT_PLAYER_ATTACK_ENTITY 76u
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
+#define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
+#define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1449,6 +1451,10 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_server_steers)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
     int32_t (*connection_clicks_by_item)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
     int32_t (*connection_use_once)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    int32_t (*player_teleport_cost_points)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+    int32_t (*player_give_levels)(void* host, uint64_t ctx, uint64_t player, int32_t levels);
+    int32_t (*player_set_experience)(void* host, uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+    int32_t (*player_show_experience)(void* host, uint64_t ctx, uint64_t player, int32_t level, float progress);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2730,6 +2736,25 @@ CALCITE_V1_IMPORT("connection_clicks_by_item") int32_t calcite_v1_connection_cli
  * 269)
  */
 CALCITE_V1_IMPORT("connection_use_once") int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+/* `player_teleport_cost` with a price in experience points, which are worth the same at every
+ * level. The player can spend the points up to their level and those in their bar, not the stored
+ * total. The points are taken only when the move succeeds. Zero uses `player_teleport`. (ID 270)
+ */
+CALCITE_V1_IMPORT("player_teleport_cost_points") int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+/* Gives a living player in this region whole levels after a successful call, as `/xp add <player>
+ * <levels> levels` does. The bar keeps how full it is. (ID 271)
+ */
+CALCITE_V1_IMPORT("player_give_levels") int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+/* Replaces a living player's level, bar and stored total after a successful call and sends them to
+ * the client. What `player_experience` read earlier puts that experience back exactly. Plays no
+ * level-up sound. (ID 272)
+ */
+CALCITE_V1_IMPORT("player_set_experience") int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+/* Shows a player another level and bar, such as a countdown, without changing their experience. It
+ * stays until their real experience is next sent, as when it changes or they respawn. Show what
+ * `player_experience` reads to put it back. (ID 273)
+ */
+CALCITE_V1_IMPORT("player_show_experience") int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

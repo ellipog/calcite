@@ -1189,3 +1189,31 @@ Um jogador está em outras caixas etiquetadas do `world_guards_set` deste plugin
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo em que está agora, onde ficam as caixas em que entrou. |
 | `change` | `nbt` | não | Um compound com dois arrays de inteiros de etiquetas: `entered` (em que entrou) e `left` (de que saiu). Estas podem ser do mundo em que estava antes. |
+
+## player_experience_gain
+
+Um jogador está prestes a ganhar experiência de um orbe ou de uma colheita recebida com `instant_xp`, depois que Remendo pegou a parte dele. Se cancelado, o jogador não ganha nada e o orbe é consumido mesmo assim. Comandos, progressos e plugins não o disparam.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `amount` | `i32` | sim | Pontos de experiência, no mínimo 0. |
+| `reason` | `str` | não | De onde vêm: `orb` ou `mining`. |
+
+## player_level_change
+
+O nível de um jogador não é mais o último que os plugins conheciam, seja qual for a causa: experiência, encantamento, uma bigorna, um comando, um plugin ou renascer sem ele. Chega na próxima barreira de plugins, com as mudanças intermediárias reunidas em uma só. Entrar no servidor não o dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `old_level` | `i32` | não | O nível anterior. |
+| `new_level` | `i32` | não | O nível atual. |

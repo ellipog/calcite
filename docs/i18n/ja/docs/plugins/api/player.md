@@ -1078,3 +1078,81 @@ int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t wea
 | `weather` | `i32` | 0 は晴れ、1 は雨、2 は雷雨、-1 はワールドの天気です。 |
 
 成功時は 0 を返します。
+
+## player_teleport_cost_points
+
+料金を経験値ポイントで支払う `player_teleport_cost` です。ポイントの価値はどのレベルでも同じです。使えるのは現在のレベルまでのポイントと経験値バーの分で、保存済みの合計値ではありません。移動が成功したときだけ消費します。ゼロなら `player_teleport` を使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `to` | [`layout:Location`](types.md#location) | 移動先。 |
+| `points` | `i32` | 消費するポイント数。負の値は `bad_argument` を返します。 |
+
+成功時は 0 を返します。
+
+## player_give_levels
+
+呼び出しに成功すると、このリージョンの生存中のプレイヤーにレベルを与えます。`/xp add <プレイヤー> <レベル> levels` と同じです。経験値バーの割合は変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `levels` | `i32` | 加えるレベル数。負の値ならレベルを減らします。現在より多く減らすと、レベル 0 でバーが空になります。 |
+
+成功時は 0 を返します。
+
+## player_set_experience
+
+呼び出しに成功すると、生存中のプレイヤーのレベル、経験値バー、保存済みの合計値を置き換え、クライアントに送ります。以前に `player_experience` で読んだ値を渡すと、そのまま元に戻ります。レベルアップの音は鳴りません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | レベルは 0 から 238609311、進行度は 0 以上 1 未満、合計は 0 以上。 |
+
+成功時は 0 を返します。
+
+## player_show_experience
+
+経験値を変えずに、カウントダウンなど別のレベルとバーをプレイヤーに表示します。経験値の変化やリスポーンなどで実際の経験値が次に送られるまで残ります。元に戻すには `player_experience` で読んだ値を表示します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `level` | `i32` | 表示するレベル。0 以上。0 なら数字は表示されません。 |
+| `progress` | `f32` | 表示するバーの割合。0 から 1。 |
+
+成功時は 0 を返します。

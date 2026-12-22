@@ -1189,3 +1189,31 @@ A player is in other tagged boxes of this plugin's own `world_guards_set` than a
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | no | The world they're in now, where the boxes they entered are. |
 | `change` | `nbt` | no | A compound of two int arrays of tags: `entered` and `left`. The boxes left may be of the world they were in before. |
+
+## player_experience_gain
+
+A player is about to gain experience from an orb or from a harvest collected with `instant_xp`, after Mending took its share. Cancelling gives none, and the orb is still used up. Commands, advancements and plugins don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `amount` | `i32` | yes | Experience points, at least 0. |
+| `reason` | `str` | no | Where they come from: `orb` or `mining`. |
+
+## player_level_change
+
+A player's level is no longer what plugins last knew, whatever changed it: experience, enchanting, an anvil, a command, a plugin, or respawning without it. Delivered at the next plugin barrier, with changes in between joined into one. Joining doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old_level` | `i32` | no | The level before. |
+| `new_level` | `i32` | no | The level now. |

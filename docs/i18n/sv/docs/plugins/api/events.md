@@ -1189,3 +1189,31 @@ En spelare är i andra märkta boxar från denna plugins egen `world_guards_set`
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen de är i nu, där boxarna de gick in i finns. |
 | `change` | `nbt` | nej | En compound med två heltalsarrayer av märken: `entered` och `left`. Boxarna i `left` kan vara i världen de var i tidigare. |
+
+## player_experience_gain
+
+En spelare ska just få erfarenhet från ett klot eller från en skörd med `instant_xp`, efter att Lagning tagit sin del. Avbryts den får spelaren inget, men klotet förbrukas ändå. Kommandon, framsteg och plugins utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `amount` | `i32` | ja | Erfarenhetspoäng, minst 0. |
+| `reason` | `str` | nej | Var de kommer från: `orb` eller `mining`. |
+
+## player_level_change
+
+En spelares nivå är inte längre den som plugins senast kände till, oavsett orsak: erfarenhet, förtrollning, ett städ, ett kommando, ett plugin eller att återuppstå utan den. Levereras vid nästa pluginbarriär, med ändringar däremellan sammanslagna till en. Att ansluta utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `old_level` | `i32` | nej | Nivån innan. |
+| `new_level` | `i32` | nej | Nivån nu. |

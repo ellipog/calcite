@@ -1078,3 +1078,81 @@ int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t wea
 | `weather` | `i32` | 0 klart, 1 regn, 2 åska eller -1 för världens. |
 
 Returnerar 0 vid framgång.
+
+## player_teleport_cost_points
+
+`player_teleport_cost` med priset i erfarenhetspoäng, som är värda lika mycket på alla nivåer. Spelaren kan använda poängen upp till sin nivå och dem i mätaren, inte den lagrade summan. Poängen dras bara när förflyttningen lyckas. Noll använder `player_teleport`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `to` | [`layout:Location`](types.md#location) | Vart. |
+| `points` | `i32` | Poäng att dra. En negativ kostnad returnerar `bad_argument`. |
+
+Returnerar 0 vid framgång.
+
+## player_give_levels
+
+Ger en levande spelare i den här regionen hela nivåer efter ett lyckat anrop, som `/xp add <player> <levels> levels` gör. Mätaren är lika full som förut.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `levels` | `i32` | Nivåer att lägga till. Ett negativt antal tar bort nivåer. Tas fler bort än spelaren har blir det nivå 0 och en tom mätare. |
+
+Returnerar 0 vid framgång.
+
+## player_set_experience
+
+Ersätter en levande spelares nivå, mätare och lagrade summa efter ett lyckat anrop och skickar dem till klienten. Det `player_experience` läste tidigare återställs exakt. Spelar inget nivåljud.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | Nivå från 0 till 238609311, andel från 0 och under 1, och en summa på minst 0. |
+
+Returnerar 0 vid framgång.
+
+## player_show_experience
+
+Visar en spelare en annan nivå och mätare, till exempel en nedräkning, utan att ändra spelarens erfarenhet. Det ligger kvar tills den verkliga erfarenheten skickas nästa gång, som när den ändras eller spelaren återuppstår. Visa det `player_experience` läser för att återställa den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `level` | `i32` | Nivån som visas, minst 0. Med 0 visas ingen siffra. |
+| `progress` | `f32` | Hur full mätaren visas, från 0 till 1. |
+
+Returnerar 0 vid framgång.
