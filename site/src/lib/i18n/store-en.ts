@@ -498,6 +498,7 @@ export const STORE_EN: StoreDict = {
 		mine_from_origin: 'Keeps mining for a player who has moved away, up to 16 blocks from the first block',
 		mining_observer: 'Reads what players mine and what anti-xray shows them nearby',
 		visibility_control: 'Makes anti-xray stricter for a player for a while',
+		data_folder: 'Reads and writes one folder in plugins, such as its old Java folder',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

@@ -59,6 +59,8 @@ import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
 import plugin.abi_v1.{SCOPE_STORAGE}
+import plugin.abi_v1.{DataFolderStat}
+import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget}
 import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, field_fits, valid_console_line}
 import plugin.crafting.{RecipeReader}
@@ -1793,6 +1795,10 @@ pub struct Bindings {
     /// The address of the loader's nesting cell, 0 for none: the wall time of the plugin calls
     /// made so far inside the call running, which `invoke` takes off its self time (CAL-1733).
     pub nest: u64 = 0
+    /// The address of the loader's own service clock, 0 for none, as on a set clock: what the time
+    /// of data folder calls is kept off, for a call no other service clock times and for the end of
+    /// the tick (CAL-2839).
+    pub folder_clock: u64 = 0
     /// Whether this is a service's call.
     pub serving: bool = false
     pub query_service: bool = false
@@ -2070,6 +2076,8 @@ pub struct CoreState {
     kept: List<u8> = List<u8>()
     kept_set: bool = false
     error: List<u8> = List<u8>()
+    // Whether the call under way said why it failed itself.
+    said: bool = false
     storage_failure: String? = none
     // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
     logs: List<u8> = List<u8>()
@@ -2096,6 +2104,7 @@ extern "C" fn calcite_deadline_interrupted(interrupt: u64) -> i32
 extern "C" fn calcite_storage_thread() -> u64
 extern "C" fn cx_fuel_out()
 extern "C" fn cx_clock_ns() -> u64
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
 
 pub fn arm_native_deadline(state: u64, deadline: NativeDeadline) {
     if state == 0 { return }
@@ -3273,6 +3282,37 @@ impl CoreHost {
         if reached { s.value.reached = true }
         unsafe { _ = s.into_ptr() }
         return got
+    }
+
+    // Does what the plugin asks of its data folder, with the time that takes kept off its budgets,
+    // and its callers' where it's a service (CAL-2839). A failure's words are `last_error`'s.
+    fn data_folder(self, ask: FolderAsk) -> FolderAnswer {
+        if self.sensing() { return FolderAnswer { status: STATUS_WRONG_PHASE } }
+        let (at, token) = self.services() else return FolderAnswer { status: STATUS_UNSUPPORTED }
+        let wall = unsafe { cx_clock_ns() }
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var h = unsafe { services_at(at) }
+        let answer = h.value.data_folder(token, ask)
+        unsafe { _ = h.into_ptr() }
+        var s = unsafe { state_at(self.state) }
+        var clocks = List<u64>()
+        if let b = s.value.bindings {
+            // On a set clock no time passes in the host, so there's none to give back.
+            if b.folder_clock != 0 {
+                clocks.push(b.folder_clock)
+                if b.service_clock != 0 { clocks.push(b.service_clock) }
+            }
+        }
+        if answer.status < 0 and not answer.why.is_empty() {
+            s.value.error.clear()
+            s.value.error.extend(answer.why.to_bytes())
+            s.value.said = true
+        }
+        unsafe { _ = s.into_ptr() }
+        if not clocks.is_empty() {
+            off_budget(clocks, unsafe { cx_clock_ns() }.saturating_sub(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
+        return answer
     }
 
     // The clock a call running ahead on a worker reads, none for any other (CAL-1801). One that
@@ -8366,6 +8406,52 @@ impl HostV1 for CoreHost {
         return status
     }
 
+    fn data_folder_read(mut self, ctx: CtxToken, path: String, out: mut List<u8>) -> i32 {
+        _ = ctx
+        let answer = self.data_folder(FolderAsk.Read(path.copy()))
+        out = answer.data
+        return answer.status
+    }
+
+    fn data_folder_write(mut self, ctx: CtxToken, path: String, data: List<u8>) -> i32 {
+        _ = ctx
+        return self.data_folder(FolderAsk.Write(path.copy(), data.copy())).status
+    }
+
+    fn data_folder_append(mut self, ctx: CtxToken, path: String, data: List<u8>) -> i32 {
+        _ = ctx
+        return self.data_folder(FolderAsk.Append(path.copy(), data.copy())).status
+    }
+
+    fn data_folder_stat(mut self, ctx: CtxToken, path: String, out: mut DataFolderStat) -> i32 {
+        _ = ctx
+        let answer = self.data_folder(FolderAsk.Stat(path.copy()))
+        if let stat = answer.stat { out = stat }
+        return answer.status
+    }
+
+    fn data_folder_list(mut self, ctx: CtxToken, path: String, out: mut String) -> i32 {
+        _ = ctx
+        let answer = self.data_folder(FolderAsk.List(path.copy()))
+        out = String.from_utf8(answer.data) ?? String()
+        return answer.status
+    }
+
+    fn data_folder_make(mut self, ctx: CtxToken, path: String) -> i32 {
+        _ = ctx
+        return self.data_folder(FolderAsk.Make(path.copy())).status
+    }
+
+    fn data_folder_remove(mut self, ctx: CtxToken, path: String) -> i32 {
+        _ = ctx
+        return self.data_folder(FolderAsk.Remove(path.copy())).status
+    }
+
+    fn data_folder_rename(mut self, ctx: CtxToken, from: String, to: String) -> i32 {
+        _ = ctx
+        return self.data_folder(FolderAsk.Rename(from.copy(), to.copy())).status
+    }
+
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
@@ -8650,8 +8736,11 @@ impl NativeCtx {
             let name = if let info = fn_info(id) { info.name } else { "unknown" }
             let message = "{name}: {status_name(status)}"
             var s = unsafe { state_at(self.state) }
-            s.value.error.clear()
-            s.value.error.extend(message.to_bytes())
+            if not s.value.said {
+                s.value.error.clear()
+                s.value.error.extend(message.to_bytes())
+            }
+            s.value.said = false
             unsafe {
                 _ = s.into_ptr()
             }

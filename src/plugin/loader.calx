@@ -28,7 +28,7 @@ module plugin.loader
 
 import chat.component.{Component}
 import chat.language.{Language}
-import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE}
+import plugin.abi_v1.{CAP_DATA_FOLDER, EVENT_PLAYER_LEVEL_CHANGE, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
@@ -129,7 +129,7 @@ import server.world_opens.{OpenRequest}
 import std.env.{os}
 import std.fs.{FileLock, kind as file_kind, list, make_dir_all, read_text, remove_dir_all, temp_dir, write}
 import std.panic.{Panic, isolate, pop_context}
-import std.path.{join}
+import std.path.{file_name, join}
 import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -267,6 +267,10 @@ pub enum Problem {
     Duplicate(String)
     /// Another plugin, by ID, uses the same native library mapping.
     DuplicateLibrary(String)
+    /// The data folder it names is another plugin's, given with that plugin's ID (CAL-2839).
+    FolderTaken(String, String)
+    /// The data folder it names is one in `plugins/` that a source plugin is built from.
+    FolderBuilt(String)
     /// It was built for this `calcite_v1` major and minor version.
     Api(u32, u32)
     /// Its declared protocols don't include the server's.
@@ -704,6 +708,7 @@ fn ahead_bindings(b: own Bindings, clock: AheadCall) -> Bindings {
     out.event = none
     out.region_entities = none
     out.service_clock = 0
+    out.folder_clock = 0
     out.nest = 0
     out.clocks = 0
     out.load_clocks = 0
@@ -3847,6 +3852,8 @@ pub struct PluginHost {
     // The wall time of the plugin calls nested in the one running, in a box of its own so the
     // address `bindings.nest` holds stays put (CAL-1733).
     nest: Box<[u64; 1]>? = none
+    // The service clock `Bindings.folder_clock` points at, laid out as `invoke_routed` has its own.
+    folder_clock: Box<[u64; 5]>? = none
     // The clock calls are timed on, which each guard has a copy of, a set clock's time and thread
     // CPU time, and the last reading of the CPU clock, each in a box of its own so the address the
     // copies read stays put (CAL-2049, CAL-1967).
@@ -4059,7 +4066,7 @@ impl PluginHost {
         var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.replays = host.settings.replays or tape.tape_replays()
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS) | (1u64 << FEATURE_DATA_FOLDER)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -4070,6 +4077,9 @@ impl PluginHost {
             let p = Box([0u64]).into_ptr()
             host.bindings.nest = u64(p.addr())
             host.nest = some(p.to_box())
+            let f = Box([0u64, 0, 0, 0, 0]).into_ptr()
+            host.bindings.folder_clock = u64(f.addr())
+            host.folder_clock = some(f.to_box())
             let m = Box([0u64, 0]).into_ptr()
             host.call_clock = host.call_clock.marked(u64(m.addr()))
             host.cpu_mark = some(m.to_box())
@@ -4234,6 +4244,9 @@ impl PluginHost {
             }
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, auto_elevated: d.auto_elevated.copy(), wasm_missed: pick == WasmPick.Native })
         }
+        for i in 0..out.len() {
+            if let p = folder_problem(i, out, seen, found) { out[i].problem = some(p) }
+        }
         if peek_native {
             for id in self.settings.wasm_only {
                 if id != "*" and not seen.contains(id.copy()) {
@@ -4342,7 +4355,10 @@ impl PluginHost {
         }
         guard.reports_out = self.reports_out.copy()
         if native != none and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
-        unsafe { guard.use_call_clock(self.call_clock) }
+        unsafe {
+            guard.use_call_clock(self.call_clock)
+            guard.use_folder_clock(self.bindings.folder_clock)
+        }
         if self.clocks != none or self.settings.terrain_inputs { guard.input_time(self.tick_ns) }
         var backend = Backend.None
         var runtime = String("native")
@@ -4418,6 +4434,7 @@ impl PluginHost {
                 if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
                     self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
                 }
+                if let folder = c.manifest.data_folder { s.value.folders.open(id, folder) }
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -4438,7 +4455,7 @@ impl PluginHost {
         }
         if ok_load {
             if self.settings.resource_assets {
-                p.local_pack_hash = local_data_hash(self.settings.dir, id)
+                p.local_pack_hash = if p.manifest.writes_own_folder() { some(String()) } else { local_data_hash(self.settings.dir, id) }
                 match snapshot_assets(p.artifact) {
                     ok(a) => p.assets = a,
                     err(e) => self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, "resource pack assets: {e}")),
@@ -6932,6 +6949,7 @@ impl PluginHost {
                 self.bindings.plugin = u32.wrap(i)
                 let id = self.plugins[i].manifest.id.copy()
                 let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
+                if let s = mut self.services { s.value.folders.begin_load(id) }
                 var bindings = self.bindings.copy()
                 bindings.unrouted = true
                 bindings.worlds = worlds.copy()
@@ -7057,6 +7075,7 @@ impl PluginHost {
         }
         if let l = self.language { services.language = l.copy() }
         services.player_files = tape.player_file_tape()
+        services.folders.tape = tape.data_folder_tape()
         var clock = List<u8>()
         // Keep ordinary starts byte-identical. A replay has no parent or control socket.
         if not replay {
@@ -7282,6 +7301,7 @@ impl PluginHost {
         var token: CtxToken? = none
         if let s = mut self.services {
             token = some(s.value.begin(id, scope, region, load, input, some(self.bindings.region_player), command))
+            if load { s.value.folders.begin_load(id) }
         }
         let t = token else return none
         self.bindings.services = self.services_at
@@ -7773,6 +7793,8 @@ impl PluginHost {
         if let s = mut self.services {
             link.keep_player_files(s.value.player_files.kept)
             s.value.player_files.kept.clear()
+            link.keep_data_folders(s.value.folders.tape.kept)
+            s.value.folders.tape.kept.clear()
         }
     }
 
@@ -7785,7 +7807,7 @@ impl PluginHost {
                 return some("the replay did not read plugin player file {replay[next].key}")
             }
         }
-        return none
+        return s.value.folders.problem()
     }
 
     fn route_tape(mut self) {
@@ -7858,7 +7880,13 @@ impl PluginHost {
             self.set_time = some(p.to_box())
         }
         self.call_clock.forget()
-        for p in mut self.plugins { unsafe { p.guard.use_call_clock(self.call_clock) } }
+        self.bindings.folder_clock = 0
+        for p in mut self.plugins {
+            unsafe {
+                p.guard.use_call_clock(self.call_clock)
+                p.guard.use_folder_clock(0)
+            }
+        }
     }
 
     /// On a set clock, has the host's thread wait `stall_ns` to run as each call into plugin `id`
@@ -7891,6 +7919,12 @@ impl PluginHost {
         }
         if let s = mut self.services { return s.value.cut(mut tape) }
         return []
+    }
+
+    /// Tests only: has the disk take `ns` over each data folder call from now on.
+    pub fn slow_data_folders_for_test(mut self, ns: u64) {
+        let s = mut self.services else panic("no plugin services")
+        s.value.folders.slow_ns = ns
     }
 
     pub fn pause_io_worker_for_test(mut self) -> Sender<bool> {
@@ -8559,9 +8593,12 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
         }
     }
     let status_faults = entry == Entry.Call and statuses_fault
+    // A call that routes no services has no clock of its own to keep data folder calls' time off
+    // its budget, so it's on the loader's (CAL-2839).
+    let service_clock = if bindings.service_clock == 0 and p.manifest.data_folder != none { bindings.folder_clock } else { bindings.service_clock }
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
-    let clock = if budget == Budget.Service { routed_clock(bindings.service_clock) } else { bindings.service_clock }
+    let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
     return match mut p.backend {
         Backend.Native(lib) => {
             let state = lib.attach(bindings, p.reload_epoch)
@@ -8570,14 +8607,14 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let out = match entry {
                 Entry.Load => {
                     let at = lib.load_entry()
-                    p.guard.run(handler, budget, status_faults, || run_entry(at, token), state, loading: true)
+                    p.guard.run(handler, budget, status_faults, || run_entry(at, token), state, loading: true, service_clock: service_clock)
                 },
                 Entry.Unload => {
                     let at = lib.unload_entry()
                     if at == 0 {
                         Outcome { status: some(0), fault: none, micros: 0 }
                     } else {
-                        p.guard.run(handler, budget, status_faults, || run_entry(at, token), state)
+                        p.guard.run(handler, budget, status_faults, || run_entry(at, token), state, service_clock: service_clock)
                     }
                 },
                 Entry.Call => {
@@ -8585,7 +8622,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                     let frame = if scope == SCOPE_NET and kind == CALL_KIND_FRAME and bindings.net.connection_heap and lib.frame_root != 0 {
                         some(FrameCall { connection: bindings.net.connection, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call })
                     } else { none }
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -8609,8 +8646,9 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             push_plugin_context(p.manifest.id, handler)
             let start = p.guard.begin_call(budget)
             let nested = clock_ns(clock)
-            let cpu_clock = fault_cpu_clock(bindings.service_clock)
+            let cpu_clock = fault_cpu_clock(service_clock)
             let cpu_before = clock_ns(cpu_clock)
+            wasm.limits.folder_clock = bindings.folder_clock
             // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
             wasm.limits.cpu_floor = if p.guard.call_on_wall() { u64.MAX } else { start.cpu }
             wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else if budget == Budget.Frame or budget == Budget.InboundFrame { p.guard.backstop_left_ns(budget) } else { 0u64 }
@@ -8653,6 +8691,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.cpu_floor = wall_floor(p.guard.call_on_wall())
             wasm.limits.backstop_ns = 0
             wasm.limits.tick_cutoff_ns = 0
+            wasm.limits.folder_clock = 0
             wasm.limits.replay_import = -1
             wasm.limits.replay_cutoff = false
             wasm.limits.trace_timing = false
@@ -8759,6 +8798,29 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
     return out
+}
+
+// Why candidate `i` can't have the data folder it names, or none: it's the folder of another plugin
+// in `plugins/`, loaded or not, or of its sources, whatever the case of its letters, as some disks
+// take one for the other. Two plugins that name one folder are both refused, since which was first
+// would decide whose old data the other gets (CAL-2839). A plugin that isn't granted the capability
+// has no folder, so an operator settles it with `deny`.
+fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>) -> Problem? {
+    let mask = 1u64 << u64(CAP_DATA_FOLDER)
+    let mine = all[i].manifest.data_folder else return none
+    if all[i].granted & mask == 0 { return none }
+    let folded = mine.to_lower_root()
+    if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
+    for a in found {
+        if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
+    }
+    for (j, other) in all.enumerate() {
+        if j == i or other.granted & mask == 0 { continue }
+        if let theirs = other.manifest.data_folder {
+            if theirs.to_lower_root() == folded { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
+        }
+    }
+    return none
 }
 
 // How a plugin's stats count a call that ended with `fault`.
@@ -8970,7 +9032,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
         }
     }
     if c.problem == none and s.resource_assets {
-        r.local_pack_hash = local_data_hash(s.dir, id)
+        r.local_pack_hash = if c.manifest.writes_own_folder() { some(String()) } else { local_data_hash(s.dir, id) }
         match snapshot_assets(c.artifact) {
             ok(a) => r.assets = a,
             err(e) => c.problem = some(Problem.LoadFailed("resource pack assets: {e}")),
@@ -9240,7 +9302,10 @@ impl PluginHost {
         guard.reports = self.settings.reports.copy()
         guard.reports_out = self.reports_out.copy()
         if native and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
-        unsafe { guard.use_call_clock(self.call_clock) }
+        unsafe {
+            guard.use_call_clock(self.call_clock)
+            guard.use_folder_clock(self.bindings.folder_clock)
+        }
         if self.call_clock.is_set() { guard.keep_call_times(self.plugins[i].guard) }
         if self.clocks != none or self.settings.terrain_inputs { guard.input_time(self.tick_ns) }
 
@@ -9570,6 +9635,8 @@ impl PluginHost {
         if r.granted != self.plugins[i].granted or r.trusted != self.plugins[i].trusted {
             return some(Problem.ReloadCapabilities)
         }
+        // Only a start checks it against every other plugin's.
+        if m.data_folder != self.plugins[i].manifest.data_folder { return some(Problem.ReloadRestart) }
         if a.data_hash != self.plugins[i].artifact.data_hash or (self.settings.resource_assets and (r.local_pack_hash == none or r.local_pack_hash != self.plugins[i].local_pack_hash)) {
             return some(Problem.ReloadPacks)
         }
@@ -9604,6 +9671,7 @@ impl PluginHost {
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
+        if let s = mut self.services { s.value.folders.begin_load(id) }
         var bindings = self.bindings.copy()
         bindings.unrouted = true
         if not self.dimensions.is_empty() { bindings.worlds = some(Shared(self.dimensions.copy())) }
