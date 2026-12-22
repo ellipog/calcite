@@ -1,0 +1,376 @@
+module bench.region_order
+
+// How much sooner the work the regions share could end, worked out from what each region costs
+// (CAL-1605).
+//
+//     calx run --release bench/region_order.calx
+//     calx run --release bench/region_order.calx -- CONSOLE...
+//
+// Without files, one region is heavy and the others are light, and the cost of a light region, or of
+// one mob, is 1. Waking the threads and handing out the work cost nothing there, so the server takes
+// longer than each of these.
+//
+// With the consoles of servers that ran with `CALCITE_WEATHER_LOAN_AUDIT` while profiled, it's what
+// their regions did cost, in ms a tick.
+
+import std.env.{args}
+import std.fs.{read_text}
+import bench.kit.{mean_f64, percentile_f64}
+
+const REGIONS: usize = 64
+const THREADS: [usize; 3] = [4, 8, 16]
+
+// The soonest any order can end: the heaviest region takes that long alone, and the threads can't
+// share the work better than evenly.
+pub fn limit(costs: List<f64>, threads: usize) -> f64 {
+    var heaviest = 0.0
+    var total = 0.0
+    for cost in costs {
+        heaviest = heaviest.max(cost)
+        total += cost
+    }
+    return heaviest.max(total / f64.nearest(threads))
+}
+
+// When a `parallel for` over `costs` ends on `threads` threads, an iteration a chunk, as Calx's pool
+// shares them out: each thread starts with an equal run of them, in order, and one that runs out
+// takes half of what's left of another's, from the end, looking first where it last found some.
+pub fn pool_end(costs: List<f64>, threads: usize) -> f64 {
+    let slots = threads.min(costs.len()).max(1)
+    var from = List<usize>()
+    var to = List<usize>()
+    for t in 0..slots {
+        from.push((costs.len() * t + slots - 1) / slots)
+        to.push((costs.len() * (t + 1) + slots - 1) / slots)
+    }
+    var clocks: List<f64> = [0.0; slots]
+    var victims: List<usize> = [0; slots]
+    var out: List<bool> = [false; slots]
+    loop {
+        // The thread that's free first acts next.
+        var next: usize? = none
+        for t in 0..slots {
+            if out[t] { continue }
+            if next == none or clocks[t] < clocks[next!] { next = some(t) }
+        }
+        let t = next else break
+        if from[t] < to[t] {
+            clocks[t] += costs[from[t]]
+            from[t] += 1
+            continue
+        }
+        var found = false
+        for k in 0..slots {
+            let v = (victims[t] + k) % slots
+            if v == t or from[v] >= to[v] { continue }
+            let middle = to[v] - (to[v] - from[v] + 1) / 2
+            from[t] = middle
+            to[t] = to[v]
+            to[v] = middle
+            victims[t] = v
+            found = true
+            break
+        }
+        if not found { out[t] = true }
+    }
+    var end = 0.0
+    for clock in clocks { end = end.max(clock) }
+    return end
+}
+
+// The heavy region at `place` among the light ones, after the global actor, which has nothing to do.
+fn uneven(heavy: f64, place: usize) -> List<f64> {
+    var costs: List<f64> = [0.0]
+    for r in 0..REGIONS { costs.push(if r == place { heavy } else { 1.0 }) }
+    return costs
+}
+
+// Today's mob rounds, which take a mob from each region that has one and end together. Once only one
+// region has any left, its mobs run one after another on the tick thread.
+pub fn rounds_end(mobs: List<usize>, threads: usize) -> f64 {
+    var end = 0.0
+    var round: usize = 0
+    loop {
+        var ready: usize = 0
+        var most: usize = 0
+        for n in mobs {
+            if n > round { ready += 1 }
+            most = most.max(n)
+        }
+        if ready == 0 { return end }
+        if ready == 1 { return end + f64.nearest(most - round) }
+        end += pool_end([1.0; ready], threads)
+        round += 1
+    }
+}
+
+fn percent(saved: f64, of: f64) -> String {
+    return "{saved / of * 100.0:.1}%"
+}
+
+// The waves of one kind in a tick, in ms: how long they took in all, the soonest they could have ended
+// in any order, how long the workers' turns took, and the workers.
+struct Waves {
+    count: f64 = 0.0
+    took: f64 = 0.0
+    least: f64 = 0.0
+    busy: f64 = 0.0
+    workers: usize = 1
+}
+
+const WAVES: [str; 3] = ["mob", "random", "spawn"]
+
+// The kinds of work in src/server/wave_audit.calx, which says what each is.
+const WORK: [str; 7] = ["mobs", "after", "tick-thread", "alone", "random", "spawning", "scheduled"]
+const WORK_MOBS: usize = 0
+const WORK_AFTER: usize = 1
+const WORK_TICK_THREAD: usize = 2
+const WORK_ALONE: usize = 3
+const WORK_RANDOM: usize = 4
+const WORK_SPAWNING: usize = 5
+
+// The work each of `WAVES` does.
+const WAVE_WORK: [usize; 3] = [WORK_MOBS, WORK_RANDOM, WORK_SPAWNING]
+
+// A tick of an audited server, in ms: the whole tick, its waves by the kinds of `WAVES`, and what each
+// region cost by the kinds of `WORK`.
+struct Audited {
+    ms: f64 = 0.0
+    waves: List<Waves> = [Waves {}; 3]
+    costs: List<Map<u32, f64>> = []
+}
+
+impl Audited {
+    fn total(self, kind: usize) -> f64 {
+        var sum = 0.0
+        for (_, ms) in self.costs[kind] { sum += ms }
+        return sum
+    }
+
+    fn cost(self, kind: usize, region: u32) -> f64 {
+        return self.costs[kind].get(region) ?? 0.0
+    }
+
+    // How long the regions' mobs held up the tick: the rounds, and what ran of them on the tick thread.
+    fn mobs_took(self) -> f64 {
+        return self.waves[0].took + self.total(WORK_AFTER) + self.total(WORK_TICK_THREAD) + self.total(WORK_ALONE)
+    }
+
+    // The least that could be if a region needn't wait for the others between two of its mobs, with what
+    // the tick thread has to run left as it is.
+    fn mobs_least(self) -> f64 {
+        var costs = List<f64>()
+        for (region, ms) in self.costs[WORK_MOBS] { costs.push(ms + self.cost(WORK_ALONE, region)) }
+        for (region, ms) in self.costs[WORK_ALONE] {
+            if not self.costs[WORK_MOBS].contains(region) { costs.push(ms) }
+        }
+        return limit(costs, self.waves[0].workers) + self.total(WORK_AFTER) + self.total(WORK_TICK_THREAD)
+    }
+
+    // The most the best order could save in every loop over the regions. With no more of them than
+    // workers, each starts at once in any order.
+    fn order_saves(self) -> f64 {
+        var sum = 0.0
+        for (k, wave) in self.waves.enumerate() {
+            if self.costs[WAVE_WORK[k]].len() > wave.workers { sum += (wave.took - wave.least).max(0.0) }
+        }
+        return sum
+    }
+}
+
+fn wave_at(name: String) -> usize {
+    for (i, one) in WAVES.enumerate() {
+        if name == one { return i }
+    }
+    panic("unknown wave: {name}")
+}
+
+fn work_at(name: String) -> usize {
+    for (i, one) in WORK.enumerate() {
+        if name == one { return i }
+    }
+    panic("unknown work: {name}")
+}
+
+fn no_costs() -> Audited {
+    var tick = Audited {}
+    for _ in WORK { tick.costs.push(Map<u32, f64>()) }
+    return tick
+}
+
+fn ms_of(text: String) -> f64 {
+    return f64.parse(text)! / 1000000.0
+}
+
+// The ticks the audit's lines in `text` have mobs for. The profiler has to run for those. A tick the
+// server was stopped in is left out.
+fn audited(text: String) -> List<Audited> {
+    var ticks = LinkedMap<String, Audited>()
+    for line in text.lines() {
+        let at = line.find("audit-") else continue
+        let words = line[at..].split_whitespace()
+        if words[0] != "audit-weather-tick" and words[0] != "audit-wave" and words[0] != "audit-regions" { continue }
+        var fields = Map<String, String>()
+        for word in words {
+            if let eq = word.find("=") { fields.insert(word[..eq].copy(), word[eq + 1..].copy()) }
+        }
+        let number = fields["tick"].copy()
+        if not ticks.contains(number) { ticks.insert(number.copy(), no_costs()) }
+        let tick = mut ticks.find(number) else continue
+        if words[0] == "audit-weather-tick" {
+            tick.ms = ms_of(fields["wall"].copy())
+        } else if words[0] == "audit-wave" {
+            tick.waves[wave_at(fields["kind"].copy())] = Waves { count: f64.parse(fields["waves"])!, took: ms_of(fields["dispatch"].copy()), least: ms_of(fields["least"].copy()), busy: ms_of(fields["wall"].copy()), workers: usize.parse(fields["workers"])! }
+        } else {
+            let kind = work_at(fields["kind"].copy())
+            for pair in fields["costs"].split(",") {
+                let colon = pair.find(":")!
+                tick.costs[kind].insert(u32.parse(pair[..colon])!, ms_of(pair[colon + 1..].copy()))
+            }
+        }
+    }
+    var out = List<Audited>()
+    for (_, tick) in ticks {
+        if tick.ms > 0.0 and tick.ms < 1000.0 and not tick.costs[WORK_MOBS].is_empty() { out.push(tick.copy()) }
+    }
+    return out
+}
+
+// The region whose mobs cost the most over the ticks.
+fn heavy_region(ticks: List<Audited>) -> u32 {
+    var sums = Map<u32, f64>()
+    for tick in ticks {
+        for kind in [WORK_MOBS, WORK_AFTER, WORK_TICK_THREAD, WORK_ALONE] {
+            for (region, ms) in tick.costs[kind] { sums.insert(region, (sums.get(region) ?? 0.0) + ms) }
+        }
+    }
+    var most: u32 = 0
+    for (region, ms) in sums {
+        let best = sums.get(most) ?? -1.0
+        if ms > best or (ms == best and region < most) { most = region }
+    }
+    return most
+}
+
+fn average<F: Fn(Audited) -> f64>(ticks: List<Audited>, pick: F) -> f64 {
+    return mean_f64(ticks.map(|t| pick(t)))
+}
+
+fn say(ticks: List<Audited>) {
+    let whole = average(ticks, |t| t.ms)
+    let p95 = percentile_f64(ticks.map(|t| t.ms), 0.95)
+    println("{ticks.len()} ticks, {whole:.1} ms on average, p95 {p95:.1}")
+    println("loop      waves    took   least   the workers wait")
+    for (k, name) in WAVES.enumerate() {
+        let took = average(ticks, |t| t.waves[k].took)
+        let waits = average(ticks, |t| f64.nearest(t.waves[k].workers) * t.waves[k].took - t.waves[k].busy)
+        let all = average(ticks, |t| f64.nearest(t.waves[k].workers) * t.waves[k].took)
+        println("{name:<8}  {average(ticks, |t| t.waves[k].count):>5.1}  {took:>6.2}  {average(ticks, |t| t.waves[k].least):>6.2}  {percent(waits, all.max(0.000001)):>16}")
+    }
+    let ordered = percentile_f64(ticks.map(|t| t.ms - t.order_saves()), 0.95)
+    println("another order in those loops: at most {average(ticks, |t| t.order_saves()):.2} ms, {percent(average(ticks, |t| t.order_saves()), whole)} of the tick, and {percent(p95 - ordered, p95)} of its p95")
+    let mobs = average(ticks, |t| t.mobs_took())
+    let least = average(ticks, |t| t.mobs_least())
+    let roundless = percentile_f64(ticks.map(|t| t.ms - (t.mobs_took() - t.mobs_least()).max(0.0)), 0.95)
+    println("the regions' mobs: {mobs:.2} ms, at least {least:.2} without waiting for each round, {percent(mobs - least, whole)} of the tick, and {percent(p95 - roundless, p95)} of its p95")
+    let heavy = heavy_region(ticks)
+    println("work         region {heavy}   the others, each")
+    for (kind, name) in WORK.enumerate() {
+        let others = average(ticks, |t| (t.total(kind) - t.cost(kind, heavy)) / f64.nearest((t.costs[WORK_MOBS].len() - 1).max(1)))
+        println("{name:<11}  {average(ticks, |t| t.cost(kind, heavy)):>8.3}   {others:>16.3}")
+    }
+}
+
+pub fn main() {
+    let files = args()
+    if not files.is_empty() {
+        for file in files {
+            println(file)
+            say(audited(read_text(file.copy())!!))
+        }
+        return
+    }
+    println("One loop, an item a region: {REGIONS} regions, one of them HEAVY times the others")
+    println("threads  heavy   limit   today: mean   worst   most to gain: mean   worst   heaviest first")
+    for threads in THREADS {
+        for heavy in [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
+            let least = limit(uneven(heavy, 0), threads)
+            var sum = 0.0
+            var worst = 0.0
+            for place in 0..REGIONS {
+                let end = pool_end(uneven(heavy, place), threads)
+                sum += end
+                worst = worst.max(end)
+            }
+            let mean = sum / f64.nearest(REGIONS)
+            let sorted = pool_end(uneven(heavy, 0), threads)
+            println("{threads:>7}  {heavy:>5.0}  {least:>6.1}  {mean:>12.1}  {worst:>6.1}  {percent(mean - least, mean):>19}  {percent(worst - least, worst):>6}  {sorted:>15.1}")
+        }
+    }
+    println("")
+    println("Mob rounds: 63 regions of LIGHT mobs and one of HEAVY")
+    println("threads  light  heavy   limit   today   alone at the end   most to gain")
+    for threads in THREADS {
+        for light in [8usize, 16] {
+            for heavy in [8usize, 32, 64, 128, 256, 512] {
+                if heavy < light { continue }
+                var mobs: List<usize> = [light; REGIONS]
+                mobs[0] = heavy
+                var costs = List<f64>()
+                for n in mobs { costs.push(f64.nearest(n)) }
+                let least = limit(costs, threads)
+                let today = rounds_end(mobs, threads)
+                let alone = f64.nearest(heavy - light)
+                println("{threads:>7}  {light:>5}  {heavy:>5}  {least:>6.1}  {today:>6.1}  {percent(alone, today):>17}  {percent(today - least, today):>13}")
+            }
+        }
+    }
+}
+
+@test
+fn an_even_loop_ends_at_its_limit() {
+    let costs: List<f64> = [1.0; 64]
+    assert(limit(costs, 8) == 8.0 and pool_end(costs, 8) == 8.0)
+    assert(pool_end(costs, 1) == 64.0)
+}
+
+@test
+fn the_heaviest_region_bounds_the_loop() {
+    // First of the second thread's two, it starts at once. Last of them, it waits for the other.
+    assert(pool_end([1.0, 1.0, 9.0, 1.0], 2) == 9.0)
+    assert(pool_end([1.0, 1.0, 1.0, 9.0], 2) == 10.0)
+    assert(limit([1.0, 1.0, 1.0, 9.0], 2) == 9.0)
+}
+
+@test
+fn an_audited_tick_gives_its_limits() {
+    let lines = [
+        "[12:00:00] audit-weather-tick tick=5 wall=60000000",
+        "audit-wave tick=5 kind=mob waves=2 turns=4 dispatch=12000000 ready=0 latest=0 cpu=16000000 wall=16000000 join=0 least=10000000 workers=2",
+        "audit-regions tick=5 kind=mobs costs=3:6000000,9:10000000",
+        "audit-wave tick=5 kind=random waves=1 turns=3 dispatch=9000000 ready=0 latest=0 cpu=12000000 wall=12000000 join=0 least=6000000 workers=2",
+        "audit-regions tick=5 kind=random costs=3:4000000,5:4000000,9:4000000",
+        "audit-regions tick=5 kind=after costs=3:1000000,9:1000000",
+        "audit-regions tick=5 kind=alone costs=9:20000000",
+        "audit-weather-tick tick=6 wall=9000000000",
+        "audit-regions tick=6 kind=mobs costs=3:6000000",
+        "audit-weather-tick tick=7 wall=50000000",
+    ]
+    let ticks = audited(lines.join("\n"))
+    // The second was stopped, and the third had no mobs.
+    assert(ticks.len() == 1 and ticks[0].ms == 60.0)
+    // 12 for the rounds, 2 after them and 20 alone; at the least 30 for region 9, and the 2 after.
+    assert(ticks[0].mobs_took() == 34.0 and ticks[0].mobs_least() == 32.0)
+    // Two workers have each of the two regions' mobs to themselves, but not the three regions' random
+    // ticks.
+    assert(ticks[0].order_saves() == 3.0 and heavy_region(ticks) == 9)
+}
+
+@test
+fn a_region_with_the_last_mobs_finishes_alone() {
+    // Two rounds of two mobs on two threads, then three mobs one after another.
+    assert(rounds_end([2, 5], 2) == 5.0)
+    // On one thread, every mob in turn.
+    assert(rounds_end([2, 5], 1) == 7.0)
+    assert(rounds_end([], 4) == 0.0)
+}
