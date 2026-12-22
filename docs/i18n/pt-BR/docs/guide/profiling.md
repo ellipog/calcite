@@ -37,7 +37,7 @@ Ao parar:
 
 - O relatório completo é salvo localmente em `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - A menos que você passe `--local` ou defina `profile-upload=false` em `calcite.properties`, o Calcite envia uma cópia comprimida com gzip em segundo plano (sem nunca bloquear um tick) para `profile-url` (por padrão, `https://calcitemc.com`) e mostra um link clicável.
-- Por padrão, os perfis enviados são **temporários**: qualquer pessoa com a URL aleatória pode ler o link enquanto ele está aberto (por até 2 horas), e a primeira aba do navegador que o abre é dona da sessão e a apaga 15 segundos depois de ser fechada. Um link que ninguém abre é apagado depois de 15 minutos. Clique em **Share for 24h** no visualizador (ou rode `/profile stop --share`) para criar um link que qualquer pessoa pode ler e que dura 24 horas.
+- Por padrão, os perfis enviados são **temporários**: qualquer pessoa com a URL aleatória pode ler o link enquanto ele está aberto (por até 2 horas), e a primeira aba do navegador que o abre é dona da sessão e a apaga 15 segundos depois de ser fechada. Um link que ninguém abre é apagado depois de 15 minutos. Clique em **Compartilhar por 24 horas** no visualizador (ou rode `/profile stop --share`) para criar um link que qualquer pessoa pode ler e que dura 24 horas.
 - Os perfis nunca incluem nomes de jogadores, UUIDs nem endereços IP. Eles incluem coordenadas de chunks movimentados, IDs de dimensões, IDs de funções de datapacks, dados de sistema, CPU e RAM e o commit do servidor.
 - Eles também dizem com o que o servidor rodou: sua compilação, com o commit, a branch e se havia alterações locais, o nome do processador, se ele detectou que estava em um contêiner, quantas threads cada grupo tem, e as configurações e regras do jogo que afetam a velocidade. Nenhuma configuração que contenha texto livre, um caminho, um endereço ou uma porta é incluída, nem o nome do mundo. Os pacotes de dados do vanilla aparecem pelo nome, e os outros são apenas contados.
 
@@ -98,7 +98,7 @@ O modo de replay determinístico do Calcite pode rodar com o profiler embutido:
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Arraste `before.calcite-profile.json` para `calcitemc.com/profile` e clique em **Compare file** com `after.calcite-profile.json` para ver as diferenças exatas por fase e por entidade com as mesmas entradas.
+Arraste `before.calcite-profile.json` para `calcitemc.com/profile` e clique em **Comparar com um arquivo** com `after.calcite-profile.json` para ver as diferenças exatas por fase e por entidade com as mesmas entradas.
 
 ## Avisos de sobrecarga {#overload-warnings}
 

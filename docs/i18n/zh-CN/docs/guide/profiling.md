@@ -37,7 +37,7 @@ Calcite 还会测量填满游戏刻其余时间的步骤，例如轮到各插件
 
 - 完整报告保存在本地的 `debug/profiling/calcite-<timestamp>.calcite-profile.json`。
 - 除非使用了 `--local`，或在 `calcite.properties` 中设置了 `profile-upload=false`，否则 Calcite 会在后台（绝不阻塞游戏刻）将 gzip 压缩后的副本上传到 `profile-url`（默认 `https://calcitemc.com`），并输出一个可点击的链接。
-- 上传的报告默认是**临时**的：在链接有效期间（最长 2 小时），任何知道这个随机 URL 的人都可以查看；最先打开它的浏览器标签页拥有该会话，关闭 15 秒后报告即被删除。无人打开的链接会在 15 分钟后删除。在查看器中点击 **Share for 24h**（或执行 `/profile stop --share`），可以生成一个任何人都能查看、有效期 24 小时的链接。
+- 上传的报告默认是**临时**的：在链接有效期间（最长 2 小时），任何知道这个随机 URL 的人都可以查看；最先打开它的浏览器标签页拥有该会话，关闭 15 秒后报告即被删除。无人打开的链接会在 15 分钟后删除。在查看器中点击 **分享 24 小时**（或执行 `/profile stop --share`），可以生成一个任何人都能查看、有效期 24 小时的链接。
 - 报告绝不包含玩家名称、UUID 或 IP 地址，但会包含繁忙区块的坐标、维度 ID、数据包函数 ID、操作系统、CPU 与内存数量，以及服务端的提交。
 - 报告还会说明服务器的运行条件：构建信息（提交、分支以及是否有本地改动）、处理器名称、是否检测到在容器中运行、各线程池的线程数，以及影响速度的设置和游戏规则。含有自由文本、路径、地址或端口的设置绝不会包含在内，世界名称也不会。原版数据包会列出名称，其他数据包只计数量。
 
@@ -98,7 +98,7 @@ Calcite 的确定性回放模式可以配合内置性能分析器运行：
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-将 `before.calcite-profile.json` 拖到 `calcitemc.com/profile`，再点击 **Compare file** 选择 `after.calcite-profile.json`，即可查看相同输入下各阶段和各类实体的精确差异。
+将 `before.calcite-profile.json` 拖到 `calcitemc.com/profile`，再点击 **与文件对比** 选择 `after.calcite-profile.json`，即可查看相同输入下各阶段和各类实体的精确差异。
 
 ## 过载警告说明 {#overload-warnings}
 
