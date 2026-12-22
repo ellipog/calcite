@@ -1083,8 +1083,8 @@ pub enum Done {
     ProviderReadFailed(ChunkPos, List<Entry>, ChunkRead)
     ProviderLookFailed(ChunkPos, ChunkRead)
     /// The IO thread has written every chunk it was handed and closed the region files, as the
-    /// server stops, and what it logged doing it, and whether what it wrote is durable: false only
-    /// where an instance's store failed its last flush (CAL-1882).
+    /// server stops, and what it logged doing it, and whether its store has all of it: false where
+    /// a chunk's last save failed (CAL-2827), or its store's last flush or sync (CAL-1882).
     Closed(List<Entry>, bool)
     /// What the generator found saved of the chunk the first time it looked, as the server
     /// records it for a replay's generator to find (CAL-114): what it read, or `none` where it
@@ -4515,14 +4515,17 @@ impl IoState {
             sreply.send(base_good and (not gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
         }
         var logged = List<Entry>()
-        // An instance's last flush failing loses what it was handed; Anvil's writes are the
-        // system's once written (CAL-1882).
-        var flushed = true
+        // A save that failed, with no later one of its chunk that worked, is only in the journal
+        // (CAL-2827), and so is what an instance's last flush or a sync of Anvil's couldn't keep
+        // (CAL-1882). An instance's flush that works covers the ones before it, but a close of Anvil's
+        // that works says nothing of a sync that failed before. What a failed journal held back is
+        // written above.
+        var flushed = self.failed_writes.is_empty() and not (self.storage.is_anvil() and self.sync_failed)
         let why = if self.release_on_close { self.storage.close() } else { self.storage.drain() }
         if let e = why {
             logged.extend(self.storage.untold())
             logged.push(Entry.error("Failed to close the region files: {e}"))
-            flushed = not self.release_on_close and self.storage.is_anvil()
+            flushed = false
         }
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
@@ -11075,7 +11078,7 @@ impl ChunkJobs {
                 // Told as the IO thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the region files: {why}").on(io_thread())]
-                self.to_done.send(Done.Closed(lines, not self.release_on_close and self.unstarted_anvil()))
+                self.to_done.send(Done.Closed(lines, false))
                 self.waker.wake()
             }
             return
@@ -11285,9 +11288,8 @@ impl ChunkJobs {
         return why
     }
 
-    // Whether the store the IO thread would have had is Anvil's, or there's none: a close of
-    // Anvil's that failed lost nothing written, as its writes are the system's once written
-    // (CAL-1882).
+    // Whether the store the IO thread would have had is Anvil's, or there's none: a seal of Anvil's
+    // lets go of its files even where that failed (CAL-1886).
     fn unstarted_anvil(self) -> bool {
         if let s = self.storage {
             return s.is_anvil()
