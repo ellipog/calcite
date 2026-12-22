@@ -7,6 +7,45 @@ description: Download a nightly build or build from source, start a server, and 
 
 There's no release of Calcite yet. You can download a nightly build, or build it from source, which is one command once Calx is installed.
 
+## Install it with one command
+
+On Windows, open PowerShell from the Start menu and paste:
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+On Linux, in a terminal:
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+It downloads the newest nightly for your processor, checks its SHA-256, and asks for the folder, the server's name, your Minecraft name, who may join and whether you agree to Minecraft's EULA. Enter keeps the suggested answer, and saying yes to more settings adds the game mode, difficulty, world type, seed, player limit, view distance and port. If another server already uses port 25565, it offers the next free one. At the end it shows the address to join with, or says why the server couldn't start. The bar at the bottom of the server's window comes from [`console-dashboard`](console.md#the-dashboard). [Playing with friends](friends.md) says how others reach it.
+
+- On Windows, the server goes in `calcite` in your user folder, with a shortcut on the desktop and in the Start menu. It needs no administrator rights.
+- On Linux, it goes in `~/calcite`, and it can run in the background with systemd and start with the machine. `~/calcite/manage` starts and stops it, follows its log and runs console commands. As root, the server gets a user of its own, `calcite`, and a system service with its files in `/opt/calcite`, and the command is `sudo /usr/local/bin/calcite`.
+
+Run the same command again to update the program. Your world, settings, player lists and plugins are never replaced. Or type `update` in the server's console. If you say yes to automatic updates, new builds for the same Minecraft version go in while nobody is online. A new Minecraft version never does by itself, since plugins and data packs may not work with it: `upgrade` moves to one ([Updates and upgrades](configuration.md#updates-and-upgrades)).
+
+To set it up without questions, or with any setting of `server.properties`, give it options. `--help` on Linux, or the top of [the Windows script](https://calcitemc.com/install.ps1), lists them:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+```
+
+To uninstall, run `~/calcite/manage uninstall` on Linux. On Windows, stop the server and open `uninstall.cmd` in its folder, or run this, with `-Dir` and the folder if you picked another one:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall
+```
+
+Both then ask whether to delete the world, settings and plugins too, and keep them unless you type `delete`.
+
 ## Download a nightly
 
 Each night the newest commit on `main` whose tests passed is built for Windows, Linux and macOS (x86-64 and ARM64) as a dated prerelease (`nightly-YYYY-MM-DD`, kept for 30 days) with an automatic changelog. [calcitemc.com/download](https://calcitemc.com/download) has the latest and recent builds, and [GitHub Releases](https://github.com/ellipog/calcite/releases) holds every release's commit, changelog and checksums. Stable latest-nightly addresses stay the same from night to night:
@@ -92,7 +131,9 @@ cd server
 
 On Windows, run `.\start.cmd` from the archive instead of `calcite.exe`. Keep both files together so the script can restore the executable after an interrupted update. If your service or panel needs an executable, run the script through `cmd.exe /c`. For an existing install, copy the script from a newer Windows archive; the in-server updater does not install it.
 
-The first time, it writes `server.properties` with every setting vanilla has, at vanilla's default except `white-list`, which is off, and `eula.txt`, and stops, as vanilla does. To agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA), set `eula=true` in `eula.txt`, and start it again. Then it:
+On a new server, `start.cmd` first asks the installer's questions, the EULA among them, and then starts it. With arguments, or without a keyboard, as under a service or a panel, it asks nothing. Opened with a double-click, its window stays for a minute after the server stops, so you can read why.
+
+Started any other way, the first time it writes `server.properties` with every setting vanilla has, at vanilla's default except `white-list`, which is off, and `eula.txt`, and stops, as vanilla does. To agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA), set `eula=true` in `eula.txt`, and start it again. Then it:
 
 - writes `calcite.properties` with Calcite's own settings ([Configuration](configuration.md));
 - reads vanilla's data from Minecraft's client jar: from the game, if Mojang's launcher, Prism Launcher or the Modrinth App has installed it, or else by downloading only the 5.6 MB of the jar that hold it from Mojang, checked against its pinned hash and kept in `cache/`;
@@ -125,6 +166,8 @@ The whitelist is off by default (`white-list=false`), so anyone can join right a
   ```
 
 Console commands save the lists right away; if you edit `whitelist.json` by hand, run `whitelist reload` or restart the server. Operators go in `ops.json` the same way, with a `level`; `pregen` needs level 4, or the console.
+
+[Playing with friends](friends.md) covers other computers at home and friends over the internet.
 
 ## Join
 

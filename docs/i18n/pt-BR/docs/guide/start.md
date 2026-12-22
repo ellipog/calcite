@@ -7,6 +7,45 @@ description: Baixe uma build nightly ou compile do código-fonte, inicie um serv
 
 Ainda não saiu nenhuma versão do Calcite. Você pode baixar uma build nightly ou compilar a partir do código-fonte, o que é um único comando depois de instalar o Calx.
 
+## Instalar com um comando {#install-it-with-one-command}
+
+No Windows, abra o PowerShell pelo menu Iniciar e cole:
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+No Linux, em um terminal:
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+Ele baixa a nightly mais recente para o seu processador, confere o SHA-256 e pergunta a pasta, o nome do servidor, o seu nome no Minecraft, quem pode entrar e se você aceita o EULA do Minecraft. Enter mantém a resposta sugerida, e quem quiser mudar mais coisas também escolhe o modo de jogo, a dificuldade, o tipo de mundo, a seed, o limite de jogadores, a distância de visão e a porta. Se outro servidor já usa a porta 25565, ele sugere a próxima livre. No final, ele mostra o endereço para entrar, ou diz por que o servidor não conseguiu iniciar. A barra na parte de baixo da janela do servidor vem de [`console-dashboard`](console.md#the-dashboard). [Jogar com amigos](friends.md) explica como os outros chegam até ele. As perguntas são em inglês.
+
+- No Windows, o servidor fica em `calcite`, na sua pasta de usuário, com um atalho na área de trabalho e no menu Iniciar. Não precisa de direitos de administrador.
+- No Linux, fica em `~/calcite`, e pode rodar em segundo plano com o systemd e iniciar junto com a máquina. O `~/calcite/manage` inicia e para o servidor, acompanha o log e executa comandos do console. Como root, o servidor ganha um usuário próprio, `calcite`, e um serviço do sistema com os arquivos em `/opt/calcite`, e o comando é `sudo /usr/local/bin/calcite`.
+
+Rode o mesmo comando de novo para atualizar o programa. Seu mundo, as configurações, as listas de jogadores e os plugins nunca são substituídos. Ou digite `update` no console do servidor. Se você aceitar as atualizações automáticas, as novas builds para a mesma versão do Minecraft são instaladas quando ninguém está online. Uma versão nova do Minecraft nunca é instalada sozinha, porque plugins e pacotes de dados podem não funcionar com ela: para mudar, use `upgrade` ([Atualizações e upgrades](configuration.md#updates-and-upgrades)).
+
+Para configurar sem perguntas, ou com qualquer opção do `server.properties`, passe parâmetros. O `--help` no Linux, ou o começo [do script do Windows](https://calcitemc.com/install.ps1), lista todos:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+```
+
+Para desinstalar, rode `~/calcite/manage uninstall` no Linux. No Windows, pare o servidor e abra o `uninstall.cmd` na pasta dele, ou rode isto, com `-Dir` e a pasta se você escolheu outra:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall
+```
+
+Depois, os dois perguntam se você também quer apagar o mundo, as configurações e os plugins, e só apagam se você digitar `delete`.
+
 ## Baixar uma build nightly {#download-a-nightly}
 
 Toda noite, o commit mais recente da `main` cujos testes passaram é compilado para Windows, Linux e macOS (x86-64 e ARM64) como uma pré-release datada (`nightly-YYYY-MM-DD`, mantida por 30 dias), com um changelog automático. [calcitemc.com/download](https://calcitemc.com/download) tem a última build e as recentes, e o [GitHub Releases](https://github.com/ellipog/calcite/releases) guarda o commit, o changelog e os checksums de cada release. Os links da última build nightly não mudam de uma noite para a outra:
@@ -92,7 +131,9 @@ cd server
 
 No Windows, execute o `.\start.cmd` do arquivo compactado em vez de `calcite.exe`. Mantenha os dois arquivos juntos para que o script possa restaurar o executável após uma atualização interrompida. Se o serviço ou painel exigir um executável, rode o script com `cmd.exe /c`. Em uma instalação existente, copie o script de um arquivo mais recente para Windows, pois o atualizador do servidor não o instala.
 
-Na primeira vez, ele escreve o `server.properties` com todas as configurações que o vanilla tem, no valor padrão do vanilla, exceto `white-list`, que vem desligada, e o `eula.txt`, e para, como o vanilla. Para aceitar o [EULA do Minecraft](https://aka.ms/MinecraftEULA), coloque `eula=true` no `eula.txt` e inicie de novo. Então ele:
+Em um servidor novo, o `start.cmd` primeiro faz as perguntas do instalador, incluindo a do EULA, e depois inicia o servidor. Com argumentos, ou sem teclado, como em um serviço ou painel, ele não pergunta nada. Aberto com dois cliques, a janela continua por um minuto depois que o servidor para, para você ler o motivo.
+
+Iniciado de outra forma, na primeira vez, ele escreve o `server.properties` com todas as configurações que o vanilla tem, no valor padrão do vanilla, exceto `white-list`, que vem desligada, e o `eula.txt`, e para, como o vanilla. Para aceitar o [EULA do Minecraft](https://aka.ms/MinecraftEULA), coloque `eula=true` no `eula.txt` e inicie de novo. Então ele:
 
 - escreve `calcite.properties` com as configurações do próprio Calcite ([Configuração](configuration.md));
 - lê os dados do vanilla do jar do cliente do Minecraft: do jogo, se o launcher da Mojang, o Prism Launcher ou o Modrinth App o tiver instalado, ou, senão, baixando da Mojang só os 5.6 MB do jar que guardam esses dados, conferidos com o hash fixo e mantidos em `cache/`;
@@ -125,6 +166,8 @@ A whitelist vem desligada por padrão (`white-list=false`), então qualquer um p
   ```
 
 Os comandos do console salvam as listas na hora; se você editar o `whitelist.json` à mão, rode `whitelist reload` ou reinicie o servidor. Os operadores entram no `ops.json` da mesma forma, com um `level`; o `pregen` exige nível 4, ou o console.
+
+[Jogar com amigos](friends.md) trata dos outros computadores de casa e dos amigos pela internet.
 
 ## Entrar {#join}
 

@@ -7,6 +7,45 @@ description: Ladda ner en nightly-version eller bygg från källkoden, starta en
 
 Det finns ingen utgåva av Calcite ännu. Du kan ladda ner en nightly-version eller bygga den från källkoden, vilket är ett enda kommando när Calx är installerat.
 
+## Installera med ett kommando {#install-it-with-one-command}
+
+På Windows öppnar du PowerShell från Start-menyn och klistrar in:
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+På Linux, i en terminal:
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+Det laddar ner den senaste nightlyn för din processor, kontrollerar dess SHA-256 och frågar efter mappen, serverns namn, ditt Minecraft-namn, vilka som får ansluta och om du godkänner Minecrafts EULA. Enter behåller det föreslagna svaret, och vill du ändra mer frågar det också efter spelläge, svårighetsgrad, världstyp, seed, spelargräns, synavstånd och port. Om en annan server redan använder port 25565 föreslår det nästa lediga. Till sist visar det adressen att ansluta till, eller säger varför servern inte kunde starta. Raden längst ner i serverns fönster kommer från [`console-dashboard`](console.md#the-dashboard). [Spela med vänner](friends.md) förklarar hur andra når servern. Frågorna är på engelska.
+
+- På Windows hamnar servern i `calcite` i din användarmapp, med en genväg på skrivbordet och i Start-menyn. Den behöver inga administratörsrättigheter.
+- På Linux hamnar den i `~/calcite`, och den kan köras i bakgrunden med systemd och starta med datorn. `~/calcite/manage` startar och stoppar den, följer loggen och kör konsolkommandon. Som root får servern en egen användare, `calcite`, och en systemtjänst med filerna i `/opt/calcite`, och kommandot är `sudo /usr/local/bin/calcite`.
+
+Kör samma kommando igen för att uppdatera programmet. Din värld, dina inställningar, spelarlistor och plugins ersätts aldrig. Du kan också skriva `update` i serverns konsol. Om du säger ja till automatiska uppdateringar installeras nya versioner av Calcite för samma Minecraft-version när ingen är inne. En ny Minecraft-version installeras aldrig av sig själv, eftersom plugins och datapaket kanske inte fungerar med den: `upgrade` byter till en ny ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)).
+
+Vill du installera utan frågor, eller med valfri inställning ur `server.properties`, ger du det flaggor. `--help` på Linux, eller början av [Windows-skriptet](https://calcitemc.com/install.ps1), listar dem:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+```
+
+För att avinstallera kör du `~/calcite/manage uninstall` på Linux. På Windows stoppar du servern och öppnar `uninstall.cmd` i dess mapp, eller kör det här, med `-Dir` och mappen om du valde en annan:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall
+```
+
+Båda frågar sedan om världen, inställningarna och pluginerna också ska raderas, och behåller dem om du inte skriver `delete`.
+
 ## Ladda ner en nightly {#download-a-nightly}
 
 Varje natt byggs den senaste commit på `main` som klarade testerna för Windows, Linux och macOS (x86-64 och ARM64) som en daterad förhandsversion (`nightly-YYYY-MM-DD`, som sparas i 30 dagar) med en automatisk ändringslogg. [calcitemc.com/download](https://calcitemc.com/sv/download) har den senaste och nyligen byggda versioner, och [GitHub Releases](https://github.com/ellipog/calcite/releases) har varje versions commit, ändringslogg och kontrollsummor. De fasta adresserna till den senaste nightly-versionen är desamma från natt till natt:
@@ -92,7 +131,9 @@ cd server
 
 På Windows kör du `.\start.cmd` från arkivet i stället för `calcite.exe`. Håll ihop båda filerna så att skriptet kan återställa den körbara filen efter en avbruten uppdatering. Om din tjänst eller panel behöver en körbar fil, kör skriptet genom `cmd.exe /c`. För en befintlig installation, kopiera skriptet från ett nyare Windows-arkiv; uppdateraren i servern installerar det inte.
 
-Första gången skriver den `server.properties` med alla inställningar som vanilla har, med vanillas standardvärden utom för `white-list`, som är av, och `eula.txt`, och stoppar, som vanilla. För att godkänna [Minecrafts EULA](https://aka.ms/MinecraftEULA), sätt `eula=true` i `eula.txt` och starta den igen. Sedan:
+På en ny server ställer `start.cmd` först installationens frågor, även den om EULA:n, och startar den sedan. Med argument, eller utan tangentbord som under en tjänst eller panel, frågar den ingenting. Öppnar du den med ett dubbelklick står fönstret kvar en minut efter att servern har stoppat, så att du hinner läsa varför.
+
+Startas den på annat sätt skriver den första gången `server.properties` med alla inställningar som vanilla har, med vanillas standardvärden utom för `white-list`, som är av, och `eula.txt`, och stoppar, som vanilla. För att godkänna [Minecrafts EULA](https://aka.ms/MinecraftEULA), sätt `eula=true` i `eula.txt` och starta den igen. Sedan:
 
 - skriver den `calcite.properties` med Calcites egna inställningar ([Inställningar](configuration.md))
 - läser den vanillas data från Minecrafts klient-jar: från spelet, om Mojangs launcher, Prism Launcher eller Modrinth-appen har installerat det, och annars genom att ladda ner bara de 5,6 MB av jar-filen som innehåller datan från Mojang, kontrollerade mot den fastlåsta hashen och sparade i `cache/`
@@ -125,6 +166,8 @@ Vitlistan är avstängd som standard (`white-list=false`), så vem som helst kan
   ```
 
 Konsolkommandon sparar listorna direkt. Om du redigerar `whitelist.json` för hand, kör `whitelist reload` eller starta om servern. Operatörer läggs i `ops.json` på samma sätt, med en `level`; `pregen` kräver nivå 4, eller konsolen.
+
+[Spela med vänner](friends.md) handlar om andra datorer hemma och vänner över internet.
 
 ## Anslut {#join}
 

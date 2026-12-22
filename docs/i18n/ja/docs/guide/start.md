@@ -7,6 +7,45 @@ description: ナイトリービルドのダウンロードまたはソースか�
 
 Calcite の正式リリースはまだありません。ナイトリービルドをダウンロードするか、ソースからビルドして利用できます。Calx をインストールすれば、ビルドはコマンド 1 つです。
 
+## コマンド 1 つでインストール {#install-it-with-one-command}
+
+Windows では、スタートメニューから PowerShell を開いて次を貼り付けます。
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+Linux では、ターミナルで次を実行します。
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+お使いのプロセッサ向けの最新ナイトリーをダウンロードして SHA-256 を検証し、インストール先のフォルダー、サーバー名、あなたの Minecraft 名、参加を許可する相手、Minecraft の EULA に同意するかを質問します。Enter を押すと提案された値をそのまま使います。さらに設定を変更する場合は、ゲームモード、難易度、ワールドタイプ、シード値、最大人数、描画距離、ポートも選べます。ポート 25565 が別のサーバーに使われている場合は、次の空きポートを提案します。最後に参加用のアドレスが表示され、サーバーを起動できなかった場合はその理由が表示されます。サーバーのウィンドウ下部のバーは [`console-dashboard`](console.md#the-dashboard) で設定します。ほかの人が接続する方法は[フレンドと遊ぶ](friends.md)を参照してください。質問は英語で表示されます。
+
+- Windows では、ユーザーフォルダ内の `calcite` にサーバーが置かれ、デスクトップとスタートメニューにショートカットが作られます。管理者権限は不要です。
+- Linux では `~/calcite` に置かれ、systemd でバックグラウンド動作させたり、マシンと同時に起動させたりできます。`~/calcite/manage` で起動と停止、ログの表示、コンソールコマンドの実行ができます。root で実行した場合は、専用ユーザー `calcite` とシステムサービスが作られ、ファイルは `/opt/calcite` に置かれます。コマンドは `sudo /usr/local/bin/calcite` です。
+
+プログラムを更新するには、同じコマンドをもう一度実行します。ワールド、設定、プレイヤーリスト、プラグインが置き換えられることはありません。サーバーのコンソールで `update` と入力しても更新できます。自動更新を有効にすると、同じ Minecraft バージョン向けの新しいビルドが、誰も接続していないときに適用されます。プラグインやデータパックが動かなくなる可能性があるため、新しい Minecraft バージョンへ自動で移行することはありません。移行するには `upgrade` を使います（[アップデートとアップグレード](configuration.md#updates-and-upgrades)）。
+
+質問なしで設定する場合や、`server.properties` の任意の項目を指定する場合は、オプションを渡します。一覧は、Linux では `--help`、Windows では[スクリプト](https://calcitemc.com/install.ps1)の先頭にあります。
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+```
+
+アンインストールするには、Linux では `~/calcite/manage uninstall` を実行します。Windows ではサーバーを停止してから、サーバーのフォルダにある `uninstall.cmd` を開くか、次を実行します。別のフォルダを選んだ場合は `-Dir` でそのフォルダを指定します。
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall
+```
+
+どちらもその後、ワールド、設定、プラグインも削除するかを質問します。`delete` と入力しない限り削除されません。
+
 ## ナイトリービルドをダウンロード {#download-a-nightly}
 
 毎晩、テストを通過した `main` の最新コミットが Windows、Linux、macOS（x86-64 および ARM64）向けに日付付きプレリリース（`nightly-YYYY-MM-DD`、30 日間保持）と自動変更履歴付きでビルドされます。[calcitemc.com/download](https://calcitemc.com/download) に最新・最近のビルドがあり、[GitHub Releases](https://github.com/ellipog/calcite/releases) で各ビルドのコミット、変更履歴、チェックサムを確認できます。最新ナイトリーの固定 URL は毎日同じです。
@@ -92,7 +131,9 @@ cd server
 
 Windows では、`calcite.exe` を直接実行せず、アーカイブに含まれる `.\start.cmd` を実行してください。更新が中断されたときに実行ファイルを復元できるよう、両方のファイルを同じフォルダに置いてください。サービスやパネルが実行ファイルを必要とする場合は、`cmd.exe /c` でスクリプトを実行します。既存の環境では、新しい Windows アーカイブからスクリプトをコピーしてください。サーバー内のアップデーターはスクリプトをインストールしません。
 
-初回起動時はバニラと同様に、バニラの全設定をバニラのデフォルト値（`white-list` だけは無効）で書き込んだ `server.properties` と `eula.txt` を生成して終了します。[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意する場合は `eula.txt` に `eula=true` を設定して再度起動してください。その後、以下を行います。
+新しいサーバーでは、`start.cmd` がまず EULA を含むインストーラーと同じ質問をし、その後サーバーを起動します。引数を付けた場合や、サービスやパネルのようにキーボードがない場合は何も質問しません。ダブルクリックで開いた場合は、サーバーの停止後も 1 分間ウィンドウが残るので、停止した理由を確認できます。
+
+それ以外の方法で起動した場合、初回はバニラと同様に、バニラの全設定をバニラのデフォルト値（`white-list` だけは無効）で書き込んだ `server.properties` と `eula.txt` を生成して終了します。[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意する場合は `eula.txt` に `eula=true` を設定して再度起動してください。その後、以下を行います。
 
 - Calcite 独自の設定を記した `calcite.properties` を生成する（[設定](configuration.md)）
 - Minecraft のクライアント jar からバニラデータを読み込む（Mojang のランチャー、Prism Launcher、Modrinth App でインストール済みのゲームがあればそこから読み込み、なければ jar 内の該当する 5.6 MB のみを Mojang からダウンロードし、固定ハッシュを検証した上で `cache/` に保存します）
@@ -125,6 +166,8 @@ Windows では、`calcite.exe` を直接実行せず、アーカイブに含ま�
   ```
 
 コンソールコマンドは即座にリストへ保存されます。`whitelist.json` を手動で編集した場合は `whitelist reload` を実行するかサーバーを再起動してください。OP は同様に `level` を指定して `ops.json` に記載します。`pregen` にはレベル 4 またはコンソールからの実行が必要です。
+
+家庭内のほかのコンピューターやインターネット越しのフレンドについては、[フレンドと遊ぶ](friends.md)を参照してください。
 
 ## 参加する {#join}
 

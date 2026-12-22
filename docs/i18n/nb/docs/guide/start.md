@@ -7,6 +7,45 @@ description: Last ned en nightly-versjon eller bygg fra kildekoden, start en ser
 
 Calcite har ingen utgivelse ennå. Du kan laste ned en nightly-versjon eller bygge den fra kildekoden. Det siste er én kommando når Calx er installert.
 
+## Installer med én kommando {#install-it-with-one-command}
+
+På Windows åpner du PowerShell fra Start-menyen og limer inn:
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+På Linux, i en terminal:
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+Den laster ned den nyeste nightlyen for prosessoren din, kontrollerer SHA-256-summen og spør om mappen, serverens navn, Minecraft-navnet ditt, hvem som får koble til, og om du godtar Minecrafts EULA. Enter beholder det foreslåtte svaret, og vil du endre mer, spør den også om spillmodus, vanskelighetsgrad, verdenstype, seed, spillergrense, synsavstand og port. Bruker en annen server allerede port 25565, foreslår den neste ledige. Til slutt viser den adressen du kobler til med, eller sier hvorfor serveren ikke kunne starte. Linjen nederst i serverens vindu kommer fra [`console-dashboard`](console.md#the-dashboard). [Spill med venner](friends.md) forklarer hvordan andre når serveren. Spørsmålene er på engelsk.
+
+- På Windows havner serveren i `calcite` i brukermappen din, med en snarvei på skrivebordet og i Start-menyen. Den trenger ikke administratorrettigheter.
+- På Linux havner den i `~/calcite`, og den kan kjøre i bakgrunnen med systemd og starte sammen med maskinen. `~/calcite/manage` starter og stopper den, følger loggen og kjører konsollkommandoer. Som root får serveren sin egen bruker, `calcite`, og en systemtjeneste med filene i `/opt/calcite`, og kommandoen er `sudo /usr/local/bin/calcite`.
+
+Kjør den samme kommandoen igjen for å oppdatere programmet. Verdenen, innstillingene, spillerlistene og pluginene dine blir aldri erstattet. Du kan også skrive `update` i serverens konsoll. Sier du ja til automatiske oppdateringer, installeres nye versjoner av Calcite for samme Minecraft-versjon mens ingen er pålogget. En ny Minecraft-versjon installeres aldri av seg selv, siden plugins og datapakker kanskje ikke virker med den: `upgrade` bytter til en ny ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)).
+
+Vil du sette den opp uten spørsmål, eller med en hvilken som helst innstilling fra `server.properties`, gir du den valg. `--help` på Linux, eller toppen av [Windows-skriptet](https://calcitemc.com/install.ps1), lister dem opp:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Dir D:\server -Set max-players=8,gamemode=creative
+```
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh -s -- --dir ~/server --set max-players=8 --set gamemode=creative
+```
+
+For å avinstallere kjører du `~/calcite/manage uninstall` på Linux. På Windows stopper du serveren og åpner `uninstall.cmd` i mappen, eller kjører dette, med `-Dir` og mappen hvis du valgte en annen:
+
+```powershell
+& ([scriptblock]::Create((irm https://calcitemc.com/install.ps1))) -Uninstall
+```
+
+Begge spør så om verdenen, innstillingene og pluginene også skal slettes, og beholder dem hvis du ikke skriver `delete`.
+
 ## Last ned en nightly {#download-a-nightly}
 
 Hver natt bygges den nyeste commiten på `main` som besto testene, for Windows, Linux og macOS (x86-64 og ARM64). Den legges ut som en datert forhåndsutgivelse (`nightly-YYYY-MM-DD`, som beholdes i 30 dager) med automatisk endringslogg. [calcitemc.com/download](https://calcitemc.com/nb/download) har den nyeste og de siste versjonene, og [GitHub Releases](https://github.com/ellipog/calcite/releases) har commit, endringslogg og sjekksummer for hver utgivelse. Disse faste adressene peker alltid på den nyeste nightly-versjonen:
@@ -92,7 +131,9 @@ cd server
 
 På Windows starter du serveren med `.\start.cmd` fra arkivet i stedet for å kjøre `calcite.exe` direkte. La begge filene ligge i samme mappe, slik at skriptet kan gjenopprette programfilen hvis en oppdatering blir avbrutt. Krever tjenesten eller panelet ditt en kjørbar fil, kan du starte skriptet med `cmd.exe /c`. Har du allerede installert serveren, kopierer du skriptet fra et nyere Windows-arkiv. Oppdateringsfunksjonen i serveren installerer det ikke.
 
-Første gang skriver den `eula.txt` og `server.properties`, som får alle innstillingene vanilla har, med vanillas standardverdier. Unntaket er `white-list`, som er av. Så stopper serveren, slik vanilla gjør. Godtar du [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen), skriver du `eula=true` i `eula.txt` og starter den på nytt. Da gjør den dette:
+På en ny server stiller `start.cmd` først spørsmålene fra installasjonen, også det om EULA-en, og starter den så. Med argumenter, eller uten tastatur, som under en tjeneste eller et panel, spør den ikke om noe. Åpner du den med et dobbeltklikk, blir vinduet stående i et minutt etter at serveren har stoppet, så du kan lese hvorfor.
+
+Startes den på en annen måte, skriver den første gang `eula.txt` og `server.properties`, som får alle innstillingene vanilla har, med vanillas standardverdier. Unntaket er `white-list`, som er av. Så stopper serveren, slik vanilla gjør. Godtar du [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen), skriver du `eula=true` i `eula.txt` og starter den på nytt. Da gjør den dette:
 
 - skriver `calcite.properties` med Calcites egne innstillinger ([Konfigurasjon](configuration.md))
 - leser vanillas data fra jar-filen til Minecraft-klienten: fra spillet, hvis Mojangs launcher, Prism Launcher eller Modrinth App har installert det, og ellers ved å laste ned fra Mojang bare de 5,6 MB av jar-filen som inneholder dataene, sjekket mot en fast hash og lagret i `cache/`
@@ -125,6 +166,8 @@ Hvitelisten er av som standard (`white-list=false`), så hvem som helst kan kobl
   ```
 
 Konsollkommandoene lagrer listene med en gang. Redigerer du `whitelist.json` for hånd, kjører du `whitelist reload` eller starter serveren på nytt. Operatører legges inn i `ops.json` på samme måte, med et `level`. `pregen` krever nivå 4, eller konsollen.
+
+[Spill med venner](friends.md) tar for seg andre datamaskiner hjemme og venner over internett.
 
 ## Koble til {#join}
 
