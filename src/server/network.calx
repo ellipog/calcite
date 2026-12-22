@@ -224,6 +224,9 @@ import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as p
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, gate_turns_away, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
+import server.cpu_probe.{cpu_model, in_container}
+import server.profile_facts.{BuildFacts, Fact, RunFacts, is_on, live_settings, pack_facts, pool_facts, rule_facts}
+import server.threads.{here as thread_plan}
 import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
@@ -244,7 +247,7 @@ import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{Save, Saving}
+import server.saving.{Save, Saving, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -10034,6 +10037,9 @@ pub struct Network {
     perf: PerfRun? = none
     // Built-in profiler, flight recorder, live tick monitor, and background uploads (CAL-1546).
     profiler: Profiler = Profiler()
+    // What the server was built from and the settings it started with, for a profile (CAL-2869).
+    built: BuildFacts = BuildFacts()
+    start_facts: List<Fact> = List<Fact>()
     profile_source: (Source, i32?)? = none
     monitor_source: (Source, i32?)? = none
     profile_uploads: List<(Source, i32?, ProfileUpload, String)> = List<(Source, i32?, ProfileUpload, String)>()
@@ -11216,6 +11222,13 @@ impl Network {
         }
         self.profiler.spike_threshold_ns = u64.wrap(spike_ms.max(10)) * 1000000
         _ = self.profiler.sample_cpu()
+    }
+
+    /// What the server was built from and the settings it started with, `start_settings`, which a
+    /// profile says (CAL-2869).
+    pub fn describe_to_profiles(mut self, built: own BuildFacts, settings: own List<Fact>) {
+        self.built = built
+        self.start_facts = settings
     }
 
     /// Starts a CLI `--profile FILE` session (for live runs or deterministic replays, CAL-1546).
@@ -125375,11 +125388,40 @@ impl Network {
         }
     }
 
+    // What the server runs with as a profile ends (CAL-2869).
+    fn run_facts(self) -> RunFacts {
+        var settings = self.start_facts.copy()
+        settings.extend(live_settings(self.world.settings, self.pause_when_empty))
+        let (packs, others) = pack_facts(self.enabled_packs())
+        var bulk = false
+        for d in self.all_levels() {
+            bulk = bulk or self.levels[d].in_gen_bulk()
+        }
+        // They start with the first player who needs them.
+        let rays = self.has_rays() or (is_on(settings, "hide-ores") and is_on(settings, "hide-ores-raycast"))
+        return RunFacts {
+            build: self.built.copy(),
+            cpu_model: cpu_model(),
+            container: in_container(),
+            pools: pool_facts(thread_plan(self.world.settings.chunk_workers), bulk, self.sending.most_threads(), if rays { RAY_THREADS } else { 0usize }, SAVE_WRITERS),
+            settings: settings,
+            game_rules: rule_facts(self.world.game_rules),
+            packs: packs,
+            other_packs: others,
+        }
+    }
+
+    // The commit the server was built from in 7 characters, or `dev` where the build doesn't say.
+    fn built_commit(self) -> String {
+        let known = short_commit()
+        return if known == "dev" and self.built.commit.len() >= 7 { self.built.commit[..7].copy() } else { known }
+    }
+
     fn profile_snapshot(self) -> ServerSnapshot {
         let (dims, ent_counts, be_counts, chunk_e, chunk_be, be_names) = self.world_counts(true)
         return ServerSnapshot {
             mc_version: game_version(),
-            calcite_commit: short_commit(),
+            calcite_commit: self.built_commit(),
             calcite_tag: String(BUILD_TAG),
             tick_rate: f64(self.tick_rate.rate),
             view_distance: self.world.settings.view_distance,
@@ -125397,6 +125439,7 @@ impl Network {
             plugins: self.plugin_rows(),
             plugin_pending: self.plugins_pending(),
             xray: self.xray_report(Locale.En),
+            run: self.run_facts(),
         }
     }
 
