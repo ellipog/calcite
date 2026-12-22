@@ -38,6 +38,9 @@ pub const EDIT_HEAD_BYTES: usize = 64
 /// The most bytes one plugin's edits hold in one world, those waiting and what they replaced.
 pub const MAX_EDIT_BYTES: usize = 67108864
 
+/// How many of those an edit takes besides its rows, so that many small ones are held to it too.
+pub const JOB_BYTES: usize = 256
+
 /// The most blocks one edit changes in a tick, and all of a world's do.
 pub const MAX_EDIT_RATE: i32 = 65536
 
@@ -237,18 +240,14 @@ impl EditJob {
         self.tail = some((r.x, r.y, r.z, r.expect, r.state, 1))
     }
 
-    /// Whether what it gives back takes all the room its plugin has.
-    pub fn is_full(self) -> bool {
-        return self.held() >= MAX_EDIT_BYTES
-    }
-
-    fn held(self) -> usize {
-        return self.rows.len() + self.undo.len() + self.undo_at.len() * 4
+    /// How many bytes it holds of rows still to do and of what it gives back.
+    pub fn held(self) -> usize {
+        return self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() + self.undo_at.len() * 4
     }
 
     // Its outcome, then what undoes it from the `from`th row back on, the last changed first, or
     // what it copied from there on, as many as fit in `room` bytes and `most` rows once it has
-    // ended.
+    // ended. A row that takes more than `room` by itself comes alone.
     fn page(self, from: i64, most: usize, room: usize) -> List<u8> {
         let count = i64.wrap(self.undo_at.len())
         var next = from.max(0).min(count)
@@ -259,7 +258,7 @@ impl EditJob {
                 let i = usize.wrap(if self.copying != none { next } else { count - 1 - next })
                 let start = usize(self.undo_at[i])
                 let end = if i + 1 < self.undo_at.len() { usize(self.undo_at[i + 1]) } else { self.undo.len() }
-                if EDIT_HEAD_BYTES + body.len() + end - start > room { break }
+                if taken > 0 and EDIT_HEAD_BYTES + body.len() + end - start > room { break }
                 for b in start..end { body.push(self.undo[b]) }
                 next += 1
                 taken += 1
@@ -291,10 +290,10 @@ impl Edits {
         return self.jobs.is_empty()
     }
 
-    /// How many more bytes `plugin` may queue here.
+    /// How many more bytes `plugin`'s edits may hold here.
     pub fn room(self, plugin: String) -> usize {
         var held: usize = 0
-        for j in self.jobs { if j.plugin == plugin { held += j.held() } }
+        for j in self.jobs { if j.plugin == plugin { held += JOB_BYTES + j.held() } }
         return if held >= MAX_EDIT_BYTES { 0 } else { MAX_EDIT_BYTES - held }
     }
 
@@ -368,6 +367,27 @@ fn an_undo_comes_back_last_first_and_only_once_done() {
     assert(not edits.is_empty() and edits.working() == 0, "kept")
     edits.expire(100 + EDIT_KEPT_TICKS)
     assert(edits.is_empty(), "expired")
+}
+
+@test
+fn edits_are_held_to_what_is_left_to_do_and_undo() {
+    var rows = List<u8>()
+    for x in 0..4 { put_row(mut rows, EditRow { x: x * 2, y: 1, z: 1, state: 2 }) }
+    var edits = Edits()
+    edits.jobs.push(EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: rows.copy(), total: 4 })
+    assert(edits.room("ward") == MAX_EDIT_BYTES - JOB_BYTES - rows.len() and edits.room("other") == MAX_EDIT_BYTES, "a plugin's own")
+    edits.jobs[0].at = EDIT_BYTES * 3
+    assert(edits.jobs[0].held() == EDIT_BYTES, "rows done still count")
+    // A row that takes more than a page by itself comes alone, so it can be read at all.
+    var big = List<u8>()
+    for _ in 0..200 { big.push(7) }
+    edits.jobs[0].replaced(EditRow { x: 0, y: 1, z: 1, state: 1, data: big.copy() })
+    edits.jobs[0].replaced(EditRow { x: 2, y: 1, z: 1, state: 1 })
+    edits.end("ward", 1, 5)
+    let first = edits.page("ward", 1, 0, 10, 100)!
+    assert(row_at(first, EDIT_HEAD_BYTES)!.0.x == 2 and first.len() == EDIT_HEAD_BYTES + EDIT_BYTES, "the big one waits")
+    let second = edits.page("ward", 1, 1, 10, 100)!
+    assert(row_at(second, EDIT_HEAD_BYTES)!.0.data == big, "the big one alone")
 }
 
 @test

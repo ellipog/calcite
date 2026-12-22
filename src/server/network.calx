@@ -332,7 +332,7 @@ import world.cooldowns.{ItemCooldowns, cooldown_ticks}
 import world.effects.{ActiveEffect, BLINDNESS, FREEZING, OOZING, WEAKNESS, WIND_CHARGED, DARKNESS, Details, SPEED, SLOWNESS, BAD_OMEN, HERO_OF_THE_VILLAGE, RAID_OMEN, DOLPHINS_GRACE, GLOWING, HUNGER, NAUSEA, POISON, effect_id, effect_names, contents_color, potion_effects, BREATH_OF_THE_NAUTILUS, TRIAL_OMEN, CONDUIT_POWER, FIRE_RESISTANCE, HASTE, INFESTED, INSTANT_DAMAGE, INSTANT_HEALTH, JUMP_BOOST, LEVITATION, MINING_FATIGUE, NO_HURT, REGENERATION, RESISTANCE, SLOW_FALLING, WATER_BREATHING, WITHER, WITHER_HURT, contents_effects, jump_boost_power}
 import world.player_effects.{EffectEvent, PlayerEffects}
 import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, armor_share, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
-import world.bucket.{Poured, empty_contents, pickup_block}
+import world.bucket.{Poured, empty_contents, pickup_block, pours_into}
 import world.clip.{BlockHit, border_collides, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
 import world.vibrations.{EntityListener, Hearing}
@@ -428,7 +428,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
 import world.guards.{Guards}
-import world.world_causes.{ACT_BREAK, ACT_BUILD, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_MOB_SPAWN, ACT_OPEN, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
+import world.world_causes.{ACT_BREAK, ACT_BUILD, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_MOB_SPAWN, ACT_OPEN, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -2691,7 +2691,7 @@ impl LentWorlds for LentLevels {
     fn changes(self, dim: usize, from: i64, most: usize) -> List<u8>? {
         let lent = self.level(dim) else return none
         let level = unsafe { level_at(lent.at) }
-        let page = if level.value.changes.on { level.value.changes.page(from, most, PLUGIN_PAGE) } else { none }
+        let page = if level.value.changes.on { some(level.value.changes.page(from, most, PLUGIN_PAGE)) } else { none }
         unsafe { _ = level.into_ptr() }
         return page
     }
@@ -33796,6 +33796,7 @@ impl Network {
             next.terrain_tickets = old.host.terrain_tickets.copy()
             next.adopt_protection(old.host)
             next.edits.extend(old.host.edits)
+            next.edits_ended.extend(old.host.edits_ended)
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
@@ -38560,6 +38561,8 @@ impl Network {
             let key = self.world.dims[d].id.to_string()
             if let saving = mut self.saving { saving.retire_provider(key) }
         }
+        let gone = self.plugin_world_handle(d)
+        if let driver = mut self.driver.value { driver.host.forget_world(gone) }
         _ = self.dynamic_handles.remove(d)
         self.world.dims[d].inactive = true
         self.world.dims[d].context = none
@@ -72478,7 +72481,7 @@ impl Network {
     // changed is returned for the rays to be traced again with.
     fn screen_blast(mut self, d: usize, f: Facts, e: Explosion, cause: ChangeCause, pending: mut ExpPending, ask: bool) -> f32? {
         // Air breaks into nothing, so only fire would tell the difference.
-        if pending.all_air and not ask { return some(e.radius) }
+        if pending.all_air and not ask and (not e.fire or self.levels[d].guards_idle(cause.kind)) { return some(e.radius) }
         var places = pending.positions()
         let count = places.len()
         if not self.levels[d].guards_idle(cause.kind) {
@@ -72487,6 +72490,10 @@ impl Network {
                 if not self.levels[d].guarded(cause.kind, p.x, p.y, p.z, cause.from) { kept.push(p) }
             }
             places = kept
+        }
+        // A player's wind charge opens doors and flips levers, which is their using them.
+        if e.triggers() and e.by_player and not self.levels[d].guards_idle(ACT_USE) {
+            places.retain(|p| self.levels[d].refuse_player(ACT_USE, p.x, p.y, p.z, e.indirect) == none)
         }
         if ask {
             var solid = List<BlockPos>()
@@ -72578,6 +72585,14 @@ impl Network {
         return out
     }
 
+    // `EXPLODE` at the middle of `e`, made by what it came from.
+    fn post_blast(mut self, d: usize, f: Facts, e: Explosion, by: EventSource) {
+        match post(f, mut self.levels[d], String("minecraft:explode"), e.x, e.y, e.z, by, none) {
+            ok => {},
+            err(thrown) => self.levels[d].unimplemented(thrown.message),
+        }
+    }
+
     fn explode_as(mut self, d: usize, given: Explosion, source: Damage, look: BlastLook, silent: bool, cause: ChangeCause?) {
         var e = given.copy()
         let shared = self.levels[d].shared_env() else return
@@ -72586,10 +72601,9 @@ impl Network {
         if by.uuid == none {
             by.uuid = e.source_uuid
         }
-        match post(f, mut self.levels[d], String("minecraft:explode"), e.x, e.y, e.z, by, none) {
-            ok => {},
-            err(thrown) => self.levels[d].unimplemented(thrown.message),
-        }
+        // Heard once plugins had their say where any listens, as one they cancel makes no sound.
+        let ask = cause != none and self.plugins_listen(EVENT_EXPLOSION)
+        if not ask { self.post_blast(d, f, e, by) }
         // Its rays, a block one reads in a chunk that isn't full loaded there and then, as
         // `getBlockState` on the server's thread waits for it, `read_now`, the ray going on once
         // it's full (CAL-699); where it can't be, the rest read it as air, which is said.
@@ -72603,11 +72617,11 @@ impl Network {
         }
         var pending = self.levels[d].exp_take_pending(mut rays)
         if let laid = cause {
-            let ask = self.plugins_listen(EVENT_EXPLOSION)
             let power = self.screen_blast(d, f, e, laid, mut pending, ask) else {
                 self.levels[d].clear_exp_cache()
                 return
             }
+            if ask { self.post_blast(d, f, e, by) }
             if power != e.radius {
                 self.levels[d].clear_exp_cache()
                 e.radius = power
@@ -88351,7 +88365,11 @@ impl Network {
     }
 
     fn register_item(mut self, es: mut LevelEntities, d: usize, e: own ItemEntity, except: i32?) {
-        if self.levels[d].changes.items { self.note_item_made(d, e) }
+        if self.levels[d].changes.items {
+            // After what became of others before it.
+            self.levels[d].note_items(es.list.take_item_notes())
+            self.note_item_made(d, e)
+        }
         self.entries += 1
         var item = e
         item.body.entered = self.entries
@@ -95057,8 +95075,9 @@ impl Network {
         if left < org and self.levels[d].changes.items {
             let taker = player_id(con)
             let cause = ChangeCause { kind: CAUSE_PLAYER, actor: some((taker.most, taker.least)), by: String("minecraft:player") }
+            self.levels[d].note_items(es.list.take_item_notes())
             self.levels[d].note_items([ItemNote { what: CHANGE_ITEM_TAKEN, at: (mth_floor(e.body.x), mth_floor(e.body.y), mth_floor(e.body.z)), item: item_uuid, stack: with_count(e_stack.copy(), org - left) ?? e_stack.copy(), cause: cause }])
-            es.list.taken_whole = id
+            if added { es.list.taken_whole = id }
         }
         let receipt = if watched and left < org {
             pickup_snapshot(con, item_uuid, e_stack, before, left)
@@ -99266,7 +99285,7 @@ impl Network {
             // A menu opened or a portal used is `CONSUME`, which neither swings their arm nor
             // resets their attack strength (CAL-1353).
             if let o = found {
-                if self.barred(mut con, ACT_OPEN, x, y, z) { return false }
+                if self.half_barred(mut con, ACT_OPEN, f, state, x, y, z, true) { return false }
                 _ = self.open_container(mut con, o, some((x, y, z)))
                 self.quiet_use = true
                 return true
@@ -99291,7 +99310,7 @@ impl Network {
         let reads = f.is_a(f.block(state), String("LecternBlock")) and f.get_bool(state, "has_book")
         if not suppressed and not reads {
             if let act = block_act(p, f.block(state), held != none, held != none and p.block_of(self.item_number(stack_item(held))) != none) {
-                if self.barred(mut con, act, x, y, z) {
+                if self.half_barred(mut con, act, f, state, x, y, z, true) {
                     // A door's other half, which their client moved too.
                     self.send_block_in(mut con, d, f, x, y + 1, z)
                     self.send_block_in(mut con, d, f, x, y - 1, z)
@@ -104057,6 +104076,10 @@ impl Network {
                 let ahead = c.horizontal_direction()
                 places.push((c.x + step_x(ahead), c.y, c.z + step_z(ahead)))
             }
+            // A chest that would join another opens it, and a hopper below empties both.
+            if f.is_a(block, "ChestBlock") {
+                if let joined = other_half(f, original, c.x, c.y, c.z) { places.push(joined) }
+            }
             for (x, y, z) in places {
                 if self.barred(mut con, ACT_BUILD, x, y, z) {
                     for (bx, by, bz) in places { self.send_block_in(mut con, d, f, bx, by, bz) }
@@ -104991,6 +105014,12 @@ impl Network {
             self.logs.push(Entry.warn("Player {player_name(con)} just tried to change non-editable sign"))
             return
         }
+        // A guard set since they opened it keeps the text there was.
+        if self.barred(mut con, ACT_BUILD, x, y, z) {
+            _ = self.levels[d].sign_editors.remove(k)
+            self.levels[d].block_updated(x, y, z)
+            return
+        }
         let key = if s.slot == 1 { "front_text" } else { "back_text" }
         let Tag.Compound(side) = m[key].copy() else return
         let filtering = con.information.text_filtering_enabled
@@ -105522,7 +105551,8 @@ impl Network {
                 self.send_block(mut con, f, x, y, z)
                 return
             }
-            if self.barred(mut con, ACT_BREAK, x, y, z) {
+            let there = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+            if self.half_barred(mut con, ACT_BREAK, f, there, x, y, z, false) {
                 self.send_block(mut con, f, x, y, z)
                 self.send_kept_entity(mut con, f, x, y, z)
                 return
@@ -105874,7 +105904,7 @@ impl Network {
     }
 
     // The next `most` blocks of the `i`th edit in the level `d`, or as far as the chunks it needs are loaded,
-    // asking for those it isn't at yet.
+    // asking for those it isn't at yet. It stops for good where what undoes it finds no more room.
     fn go_on_editing(mut self, d: usize, i: usize, share: i32) {
         self.give_env(d)
         let shared = self.levels[d].shared_env() else return
@@ -105895,8 +105925,13 @@ impl Network {
         var row = FillRow {}
         var left = most
         var moods = List<ChunkPos>()
+        let room = self.edit_limit(d, i)
         while left > 0 {
             let (r, next) = row_at(self.levels[d].edits.jobs[i].rows, self.levels[d].edits.jobs[i].at) else break
+            if self.levels[d].edits.jobs[i].keep and self.levels[d].edits.jobs[i].held() >= room {
+                self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
+                break
+            }
             if r.kind == ROW_ADD or r.kind == ROW_REMOVE or r.kind == ROW_BIOME {
                 row.valid = false
                 let known = r.x >= -30000000 and r.x < 30000000 and r.z >= -30000000 and r.z < 30000000
@@ -105986,7 +106021,15 @@ impl Network {
             self.renavigate(d)
             self.heard_now(d)
         }
-        if self.levels[d].edits.jobs[i].at >= self.levels[d].edits.jobs[i].rows.len() { self.levels[d].edits.jobs[i].finish(EDIT_DONE, self.world.game_time) }
+        if self.levels[d].edits.jobs[i].phase < EDIT_DONE and self.levels[d].edits.jobs[i].at >= self.levels[d].edits.jobs[i].rows.len() {
+            self.levels[d].edits.jobs[i].finish(EDIT_DONE, self.world.game_time)
+        }
+    }
+
+    // How many bytes the `i`th edit in the level `d` may hold before its plugin's edits there have
+    // no more room.
+    fn edit_limit(self, d: usize, i: usize) -> usize {
+        return self.levels[d].edits.jobs[i].held() + self.levels[d].edits.room(self.levels[d].edits.jobs[i].plugin)
     }
 
     // Sends the biomes of the chunk at `pos` to those who have it.
@@ -106065,9 +106108,18 @@ impl Network {
                 self.levels[d].edits.jobs[i].conflicts += 1
                 return
             }
-            let held = self.take_entities(d)
-            let all = self.gone_now(held, d, id)
-            self.put_entities(d, all)
+            // What rides it goes with it, as the row that brings it back has them, but players.
+            var going = List<i32>()
+            if let bx = self.entities[d] {
+                if let all = bx.value { going = all.list.riders_under(id) }
+            }
+            going.retain(|rider| self.slot_of_entity(rider) == none)
+            going.push(id)
+            for one in going {
+                let held = self.take_entities(d)
+                let all = self.gone_now(held, d, one)
+                self.put_entities(d, all)
+            }
             self.show_outside_tick(d)
             self.levels[d].edits.jobs[i].changed += 1
             self.levels[d].edits.jobs[i].replaced(back)
@@ -106112,6 +106164,7 @@ impl Network {
         self.levels[d].edits.jobs[i].phase = EDIT_RUNNING
         var left = self.levels[d].edits.jobs[i].rate.min(share)
         let ((x0, y0, z0), (x1, y1, z1)) = (here.min, here.max)
+        let limit = self.edit_limit(d, i)
         while left > 0 {
             let (cx, cz) = here.chunk
             let pos = ChunkPos { x: cx, z: cz }
@@ -106122,7 +106175,7 @@ impl Network {
             let (west, east) = (x0.max(cx * 16), x1.min(cx * 16 + 15))
             let (north, south) = (z0.max(cz * 16), z1.min(cz * 16 + 15))
             var (x, y, z) = here.next
-            while left > 0 and y <= y1 {
+            while left > 0 and y <= y1 and self.levels[d].edits.jobs[i].held() < limit {
                 left -= 1
                 let state = self.levels[d].state_here(x, y, z) ?? f.ids.air_state
                 var data = List<u8>()
@@ -106144,7 +106197,7 @@ impl Network {
                 }
             }
             here.next = (x, y, z)
-            if self.levels[d].edits.jobs[i].is_full() {
+            if self.levels[d].edits.jobs[i].held() >= limit {
                 self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
                 return
             }
@@ -106225,12 +106278,13 @@ impl Network {
         var into = self.levels[d].edits.jobs[i].into
         for _ in 0..256 {
             let (r, next) = row_at(self.levels[d].edits.jobs[i].rows, at) else break
-            var x = r.x + into
-            let end = if r.kind == ROW_BIOME { r.x + 1 } else { r.x + r.count }
-            while x < end and wanted.len() < 8 {
-                let need = (x >> 4, r.z >> 4)
+            // Blocks past the world's edge have no chunk to wait for.
+            var x = (i64(r.x) + i64(into)).max(-30000000)
+            let end = (i64(r.x) + (if r.kind == ROW_BIOME { 1i64 } else { i64(r.count) })).min(30000000)
+            while x < end and r.z >= -30000000 and r.z < 30000000 and wanted.len() < 8 {
+                let need = (i32.wrap(x >> 4), r.z >> 4)
                 if not wanted.contains(need) { wanted.push(need) }
-                x = (need.0 + 1) * 16
+                x = ((x >> 4) + 1) * 16
             }
             at = next
             into = 0
@@ -107397,7 +107451,9 @@ impl Network {
             return false
         }
         // One a plugin mines for them, or a box put there as they dug.
-        if self.kept_from(con, ACT_BREAK, x, y, z) {
+        var guarded = self.kept_from(con, ACT_BREAK, x, y, z)
+        if let (hx, hy, hz) = paired_half(f, state, x, y, z, false) { guarded = guarded or self.kept_from(con, ACT_BREAK, hx, hy, hz) }
+        if guarded {
             cancelled = true
             if attempt.origin == 0 { self.reject_break(mut con, f, x, y, z, delayed) }
             return false
@@ -115344,7 +115400,7 @@ impl Network {
     fn may_attack(mut self, con: mut Connection, id: i32) -> bool {
         if not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) or id == con.player.entity_id { return true }
         let d = con.player.dim
-        if not self.living_ready(d) or not self.entity_interact_in_reach(con, d, id) { return true }
+        if not self.living_ready(d) or not self.entity_interact_in_reach(con, d, id) or not self.charged(con) { return true }
         return self.attack_let(mut con, d, id)
     }
 
@@ -115370,6 +115426,14 @@ impl Network {
         }
         if (act == ACT_BUILD or act == ACT_OPEN or act == ACT_USE_ENTITY) and con.player.container == none { self.send_inventory(mut con) }
         return true
+    }
+
+    // `barred` of the block `state` at `x`, `y`, `z` or of its other half, `paired_half`.
+    fn half_barred(mut self, con: mut Connection, act: i32, f: Facts, state: u32, x: i32, y: i32, z: i32, opened: bool) -> bool {
+        if self.barred(mut con, act, x, y, z) { return true }
+        if self.levels[con.player.dim].guards_idle(act) { return false }
+        let (hx, hy, hz) = paired_half(f, state, x, y, z, opened) else return false
+        return self.barred(mut con, act, hx, hy, hz)
     }
 
     // `barred`, with nothing shown them, for what they do without meaning to or many times over.
@@ -117965,7 +118029,10 @@ impl Network {
             self.task_begun()
             self.sequences_to(con.player.dim)
             self.playing_slot = some(slot)
+            let d = con.player.dim
+            let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLAYER, actor: event_source_of(con).uuid, by: String("minecraft:player") })
             self.update_sign_text(mut con, s, lines)
+            self.levels[d].end_cause(was)
             self.playing_slot = none
             self.task_ended()
         }
@@ -118751,6 +118818,38 @@ impl Network {
         return out
     }
 
+    // Whose changes to the level `d` a command from `source` makes: its player's, or the player's
+    // whose packet it came with, or its command block's.
+    fn command_cause(self, source: Source, d: usize) -> ChangeCause {
+        var cause = ChangeCause { kind: CAUSE_COMMAND }
+        match source.output {
+            Output.Block(dim, x, y, z) => {
+                cause.by = "minecraft:command_block"
+                if dim == d { cause.from = some((x, y, z)) }
+                return cause
+            },
+            Output.Cart(_, _) => {
+                cause.by = "minecraft:command_block_minecart"
+                return cause
+            },
+            _ => {},
+        }
+        if let slot = source.entity {
+            if slot < self.connections.len() {
+                if let held = self.connections[slot] {
+                    let con = held.value else panic("empty conn")
+                    cause.actor = event_source_of(con).uuid
+                }
+            }
+        }
+        // Whoever's packet is being handled is out of their slot.
+        for level in self.levels {
+            if cause.actor == none and level.causing and level.changes.cause.kind == CAUSE_PLAYER { cause.actor = level.changes.cause.actor }
+        }
+        if cause.actor != none { cause.by = "minecraft:player" }
+        return cause
+    }
+
     // Runs `input` from `source`, as `Commands.performCommand`: read against the commands the
     // source's permission level lets it use, then run, or its failure told to the source.
     // `signed` is the messages the player signed for its message arguments (CAL-165).
@@ -118771,10 +118870,7 @@ impl Network {
         var was = List<(usize, ChangeCause)>()
         for d in 0..self.levels.len() {
             if not self.levels[d].causing { continue }
-            var cause = self.levels[d].changes.cause.copy()
-            if cause.kind != CAUSE_PLAYER { cause = ChangeCause {} }
-            cause.kind = CAUSE_COMMAND
-            if let outer = self.levels[d].begin_cause(cause) { was.push((d, outer)) }
+            if let outer = self.levels[d].begin_cause(self.command_cause(source, d)) { was.push((d, outer)) }
         }
         self.run_command_in(source, input, signed)
         for (d, outer) in was { self.levels[d].end_cause(some(outer.copy())) }
@@ -146752,7 +146848,8 @@ impl Network {
         }
         let creative = con.player.mode == GameType.Creative
         if not self.levels[d].guards_idle(ACT_BUILD) {
-            let here = empty or (not lava and item != "minecraft:sulfur_cube_bucket" and f.liquid_container(f.block(clicked)))
+            // Beside a block that holds water where that takes no more or they sneak, as it's poured.
+            let here = empty or (not lava and item != "minecraft:sulfur_cube_bucket" and f.liquid_container(f.block(clicked)) and pours_into(f, clicked, false, con.player.shift, creative))
             let (tx, ty, tz) = if here { (x, y, z) } else { (x + step_x(hit.face), y + step_y(hit.face), z + step_z(hit.face)) }
             if self.barred(mut con, ACT_BUILD, tx, ty, tz) {
                 self.send_block_in(mut con, d, f, tx, ty, tz)
@@ -147261,6 +147358,14 @@ impl Network {
         return true
     }
 
+    // Lays what bone meal grows from the block at `x`, `y`, `z` to growth, still the player's.
+    fn growth_begins(mut self, d: usize, x: i32, y: i32, z: i32) -> ChangeCause? {
+        var cause = self.levels[d].changes.cause.copy()
+        cause.kind = CAUSE_GROWTH
+        cause.from = some((x, y, z))
+        return self.levels[d].begin_cause(cause)
+    }
+
     // `BoneMealItem.useOn` of the bone meal `held` in the player's hand `hand` on the block `c`
     // (CAL-381): the block clicked grown, `growCrop`, its particles shown, level event 1505 with
     // 15, one used but where they have infinite materials, and their `ITEM_USED`. Else, against a
@@ -147271,7 +147376,12 @@ impl Network {
         let shared = self.levels[d].shared_env() else return false
         let ticks = self.world.random_ticks.take() else return false
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
+        if self.levels[d].guarded(CAUSE_GROWTH, x, y, z, some((x, y, z))) {
+            self.world.random_ticks = some(ticks)
+            return false
+        }
         let lent_maps = self.maps_acquire(d)
+        let was = self.growth_begins(d, x, y, z)
         let meal = match grow_crop(shared.value, ticks, mut self.levels[d], x, y, z) {
             ok(m) => m,
             err(thrown) => {
@@ -147279,6 +147389,7 @@ impl Network {
                 Meal.No
             },
         }
+        self.levels[d].end_cause(was)
         self.maps_release(d, lent_maps)
         self.world.random_ticks = some(ticks)
         // What it dropped, a flower bed's or a tall flower's, is added as it's popped, before the
@@ -147295,8 +147406,10 @@ impl Network {
             if not (match sturdy_at(shared.value, self.levels[d], x, y, z, c.face) { ok(b) => b, err(_) => false }) {
                 return false
             }
+            if self.levels[d].guarded(CAUSE_GROWTH, wx, wy, wz, some((wx, wy, wz))) { return false }
             let water_ticks = self.world.random_ticks.take() else return false
             let lent_water_maps = self.maps_acquire(d)
+            let was_water = self.growth_begins(d, wx, wy, wz)
             let grew = match grow_water_plant(shared.value, water_ticks, mut self.levels[d], wx, wy, wz, some(c.face)) {
                 ok(g) => g,
                 err(thrown) => {
@@ -147304,6 +147417,7 @@ impl Network {
                     false
                 },
             }
+            self.levels[d].end_cause(was_water)
             self.maps_release(d, lent_water_maps)
             self.world.random_ticks = some(water_ticks)
             self.make_drops_for(mut con)
@@ -160165,13 +160279,29 @@ fn use_act(list: Entities, id: i32, sneaking: bool) -> (i32, (i32, i32, i32))? {
     return some((act, (mth_floor(x), mth_floor(y), mth_floor(z))))
 }
 
+// Where the other half of the door, tall plant or bed `state` at `x`, `y`, `z` is, which goes with
+// it, or, `opened`, that of a double chest, whose two halves open as one; none for a block that's
+// whole.
+fn paired_half(f: Facts, state: u32, x: i32, y: i32, z: i32, opened: bool) -> (i32, i32, i32)? {
+    let block = f.block(state)
+    if f.is_a(block, "DoorBlock") or f.is_a(block, "DoublePlantBlock") {
+        return some((x, if f.get_name(state, "half") == some(String("upper")) { y - 1 } else { y + 1 }, z))
+    }
+    if f.is_a(block, "AbstractBedBlock") {
+        let ok(facing) = facing_of(f, state) else return none
+        let toward = if f.get_name(state, "part") == some(String("head")) { opposite(facing) } else { facing }
+        return some((x + step_x(toward), y, z + step_z(toward)))
+    }
+    return if opened and f.is_a(block, "ChestBlock") { other_half(f, state, x, y, z) } else { none }
+}
+
 // What a player's use of the block `block` is to a guard, holding anything or, `placing`, a block;
 // none where using it does nothing they'd be kept from.
 fn block_act(p: PlaceFacts, block: u32, holding: bool, placing: bool) -> i32? {
     match p.use_class(block) {
         "DoorBlock" | "TrapDoorBlock" | "FenceGateBlock" | "ButtonBlock" | "LeverBlock" | "BellBlock" | "AbstractBedBlock" | "RespawnAnchorBlock" | "CraftingTableBlock" | "EnchantingTableBlock" | "AnvilBlock" | "StonecutterBlock" | "GrindstoneBlock" | "LoomBlock" | "CartographyTableBlock" | "SmithingTableBlock" | "EnderChestBlock" => return some(ACT_USE),
         "ChestBlock" | "BarrelBlock" | "ShulkerBoxBlock" | "AbstractFurnaceBlock" | "BrewingStandBlock" | "HopperBlock" | "DispenserBlock" | "CrafterBlock" | "BeaconBlock" | "LecternBlock" | "JukeboxBlock" | "ChiseledBookShelfBlock" | "DecoratedPotBlock" => return some(ACT_OPEN),
-        "CakeBlock" | "CandleCakeBlock" | "CaveVinesBlock" | "CaveVinesPlantBlock" | "SweetBerryBushBlock" | "ComposterBlock" | "FlowerPotBlock" | "NoteBlock" | "RepeaterBlock" | "ComparatorBlock" | "DaylightDetectorBlock" | "DragonEggBlock" | "RedstoneWireBlock" | "SignBlock" => return some(ACT_BUILD),
+        "CakeBlock" | "CandleCakeBlock" | "CaveVinesBlock" | "CaveVinesPlantBlock" | "SweetBerryBushBlock" | "ComposterBlock" | "FlowerPotBlock" | "NoteBlock" | "RepeaterBlock" | "ComparatorBlock" | "DaylightDetectorBlock" | "DragonEggBlock" | "RedstoneWireBlock" | "SignBlock" | "LightBlock" => return some(ACT_BUILD),
         _ => {},
     }
     match p.use_item_class(block) {

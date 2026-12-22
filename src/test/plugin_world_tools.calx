@@ -8,7 +8,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundUseItem, ServerboundUseItemOn}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
@@ -441,6 +441,8 @@ fn cause_scenes(rig: mut Rig) {
         "setblock <-1> -60 24 stone", "setblock <0> -60 23 stone", "setblock <0> -60 25 stone",
         "summon creeper <0>.5 -60 34.5 \{ignited:1b,Fuse:1s,NoAI:1b\}", "setblock <1> -60 34 dirt",
         "summon end_crystal <0>.5 -60 44.5", "setblock <1> -60 44 dirt",
+        // Nothing here breaks, but it all may burn.
+        "fill <-3> -61 53 <3> -61 59 bedrock", "summon fireball <0>.5 -58 56.5 \{Motion:[0d,-1d,0d],ExplosionPower:2b\}",
     ])
     rig.console("damage @e[type=end_crystal,x=24,y=-60,z=44,distance=..3,limit=1] 1")
     rig.console("damage @e[type=end_crystal,x=-24,y=-60,z=44,distance=..3,limit=1] 1")
@@ -465,6 +467,7 @@ fn cause_scenes(rig: mut Rig) {
     good = scene(mut rig, tallies, "freeze", 24, 0, -61, 14, "water") and good
     good = scene(mut rig, tallies, "creeper", 5, 1, -60, 34, "dirt") and good
     good = scene(mut rig, tallies, "crystal", 8, 1, -60, 44, "dirt") and good
+    good = scene(mut rig, tallies, "a fireball's fire", 6, 0, -60, 56, "air", 2) and good
     both(mut rig, [
         "fill <-4> -61 -60 <4> -50 60 air", "fill <-4> -61 -60 <4> -61 60 stone",
         "fill <1> -60 0 <1> -58 0 oak_planks", "setblock <0> -61 0 netherrack", "setblock <0> -60 0 fire",
@@ -533,6 +536,22 @@ fn try_test(rig: mut Rig, command: String) -> bool {
 fn use_on(rig: mut Rig, steve: usize, x: i32, y: i32, z: i32) {
     rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 7 }, State.Play))
     rig.tick_n(2)
+}
+
+// The number of the window using the block opens, 0 for none.
+fn opened(rig: mut Rig, steve: usize, x: i32, y: i32, z: i32) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[steve].play_bytes = some([])
+    use_on(mut rig, steve, x, y, z)
+    var window = 0
+    if let packets = rig.clients[steve].play_bytes {
+        for (id, body) in packets {
+            var r = Reader.new(body.copy())
+            if names[usize.wrap(id)] == "open_screen" { window = r.varint()! }
+        }
+    }
+    rig.clients[steve].play_bytes = none
+    return window
 }
 
 fn step_to(rig: mut Rig, steve: usize, to: (f64, f64, f64), flags: u8) {
@@ -676,7 +695,6 @@ fn claim_scenes(rig: mut Rig, steve: usize) {
     holds(mut rig, 0, -60, 30, "red_bed")
 
     // Anyone may read a lectern's book there, and not take it.
-    let names = packet_names(State.Play, Bound.Clientbound)
     for (x, want) in [(-12, true), (12, false)] {
         rig.console("tp Steve {x}.5 -60 32.5")
         rig.accept_pending(steve)
@@ -684,16 +702,7 @@ fn claim_scenes(rig: mut Rig, steve: usize) {
         rig.console("setblock {x} -60 34 lectern[has_book=true]\{Book:\{id:\"minecraft:writable_book\",count:1,components:\{\"minecraft:writable_book_content\":\{pages:[\"a\",\"b\"]\}\}\}\}")
         rig.console("item replace entity Steve weapon.mainhand with air")
         rig.tick_n(2)
-        rig.clients[steve].play_bytes = some([])
-        use_on(mut rig, steve, x, -60, 34)
-        var window = 0
-        if let packets = rig.clients[steve].play_bytes {
-            for (id, body) in packets {
-                var r = Reader.new(body.copy())
-                if names[usize.wrap(id)] == "open_screen" { window = r.varint()! }
-            }
-        }
-        rig.clients[steve].play_bytes = none
+        let window = opened(mut rig, steve, x, -60, 34)
         assert(window > 0, "the lectern at {x} didn't open")
         rig.send(steve, packet(ServerboundContainerButtonClick { container_id: window, button_id: 3 }, State.Play))
         rig.tick_n(2)
@@ -718,6 +727,74 @@ fn claim_scenes(rig: mut Rig, steve: usize) {
     holds(mut rig, -4, -60, 10, "air")
     _ = expect(mut rig, String("warding 0"), String("warded 0"))
     rig.console("item replace entity Steve weapon.mainhand with air")
+}
+
+// What a player does from out of a box to what is in it too: half a bed broken, half a chest
+// opened or put down by another, a bucket emptied past a block, and a wind charge at a lever.
+fn edge_scenes(rig: mut Rig, steve: usize) {
+    for (turn, free) in [(0, false), (2, true)] {
+        _ = expect(mut rig, "claiming {turn}", "claimed {turn}")
+        rig.console("fill -6 -61 26 6 -56 40 air")
+        rig.console("fill -6 -61 26 6 -61 40 stone")
+        rig.console("setblock -1 -60 34 red_bed[part=head,facing=west]")
+        rig.console("setblock 0 -60 34 red_bed[part=foot,facing=west]")
+        rig.console("setblock -1 -60 36 chest[type=left]")
+        rig.console("setblock 0 -60 36 chest[type=right]")
+        rig.console("setblock -1 -60 38 chest")
+        rig.console("tp Steve 2.5 -60 35.5 0 0")
+        rig.accept_pending(steve)
+        rig.console("item replace entity Steve weapon.mainhand with chest")
+        rig.tick_n(2)
+        let window = opened(mut rig, steve, 0, -60, 36)
+        assert((window > 0) == free, "half a chest by claim {turn}")
+        if window > 0 { rig.send(steve, packet(ServerboundContainerClose { container_id: window }, State.Play)) }
+        use_on(mut rig, steve, 0, -61, 38)
+        holds(mut rig, 0, -60, 38, if free { "chest[type=right]" } else { "air" })
+        rig.send(steve, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 34 }, direction: 1u8, sequence: 5 }, State.Play))
+        rig.tick_n(2)
+        holds(mut rig, -1, -60, 34, if free { "air" } else { "red_bed" })
+
+        // Sneaking, a bucket isn't emptied into the slab but beside it.
+        rig.console("setblock 0 -60 30 oak_slab")
+        rig.console("tp Steve -2.5 -60 30.5")
+        rig.accept_pending(steve)
+        rig.console("item replace entity Steve weapon.mainhand with water_bucket")
+        rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+        rig.tick_n(2)
+        rig.send(steve, packet(ServerboundUseItem { hand: 0, sequence: 6, y_rot: -90.0f32, x_rot: 30.0f32 }, State.Play))
+        rig.tick_n(2)
+        rig.send(steve, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+        holds(mut rig, 0, -60, 30, "oak_slab[waterlogged=false]")
+        holds(mut rig, -1, -60, 30, if free { "water" } else { "air" })
+        rig.console("fill -6 -60 28 6 -56 32 air")
+
+        rig.console("setblock -4 -60 28 lever[face=floor]")
+        rig.console("summon wind_charge -3.5 -58.5 28.5 \{Tags:[mine]\}")
+        rig.console("data modify entity @e[tag=mine,limit=1] Owner set from entity Steve UUID")
+        rig.console("data modify entity @e[tag=mine,limit=1] Motion set value [0d,-1d,0d]")
+        rig.tick_n(6)
+        holds(mut rig, -4, -60, 28, if free { "lever[powered=true]" } else { "lever[powered=false]" })
+    }
+
+    // Bone meal grows nothing where growth is refused, and what it grows is growth by the player.
+    _ = expect(mut rig, String("warding 5"), String("warded 2"))
+    let from = log_end(mut rig)
+    for x in [-3, 3] {
+        rig.console("setblock {x} -61 30 farmland")
+        rig.console("setblock {x} -60 30 wheat")
+        rig.console("tp Steve {x}.5 -60 32.5")
+        rig.accept_pending(steve)
+        rig.console("item replace entity Steve weapon.mainhand with bone_meal 2")
+        rig.tick_n(2)
+        use_on(mut rig, steve, x, -60, 30)
+        holds(mut rig, x, -60, 30, "wheat")
+        assert(try_test(mut rig, "execute if block {x} -60 30 wheat[age=0]") == (x < 0), "bone meal at {x}")
+    }
+    let grown = asked(mut rig, "changes {from} -60")
+    assert(grown.contains("3,30 k0 c21 actor") and not grown.contains("-3,30 k0 c21"), "the growth: {grown}")
+    _ = expect(mut rig, String("warding 0"), String("warded 0"))
+    rig.console("item replace entity Steve weapon.mainhand with air")
+    rig.console("fill -6 -61 26 6 -56 40 air")
 }
 
 // The number the next change gets, everything before it read.
@@ -763,6 +840,17 @@ fn item_scenes(rig: mut Rig, steve: usize) {
     }
     let sunk = asked(mut rig, "changes {from} -61")
     assert(sunk.contains("14,3 k4 c19 minecraft:hopper"), "the hopper: {sunk}")
+
+    // What a hopper leaves of a stack is still there to be lost.
+    let full = "\{Slot:0b,id:\"minecraft:dirt\",count:63\},\{Slot:1b,id:\"minecraft:stone\",count:64\},\{Slot:2b,id:\"minecraft:stone\",count:64\},\{Slot:3b,id:\"minecraft:stone\",count:64\},\{Slot:4b,id:\"minecraft:stone\",count:64\}"
+    rig.console("setblock 8 -61 17 hopper\{Items:[{full}]\}")
+    rig.console("summon item 8.5 -60 17.5 \{Item:\{id:\"minecraft:dirt\",count:3\}\}")
+    let part = log_end(mut rig)
+    rig.tick_n(30)
+    rig.console("kill @e[type=item,x=8,y=-61,z=17,distance=..3]")
+    let lost = asked(mut rig, "changes {part} -61")
+    let (_, after) = lost.split_once("8,17 k4 c19 minecraft:hopper") else panic("the full hopper: {lost}")
+    assert(after.contains("8,17 k6 c3"), "what it left: {lost}")
 
     // What a blast drops and what it destroys are both its doing.
     rig.console("setblock 5 -60 10 dirt")
@@ -815,6 +903,15 @@ fn copy_scenes(rig: mut Rig, steve: usize) {
     for what in ["entity @e[{there},type=!item]", "biome {to + 33} -52 33 desert", "block {to + 45} -52 45 gold_block"] {
         assert(not try_test(mut rig, "execute if {what}"), "still {what}")
     }
+    // Undoing that brings back the cow with its rider, and only once each.
+    let redo = number_in(expect(mut rig, "unpaint {back}", String("undoing ")), "undoing ")
+    let redone = finish(mut rig, redo)
+    assert(redone.contains("conflicts 0 failed 0"), redone)
+    let rides = answer(mut rig, "execute as @e[type=chicken,tag=rider,{there}] on vehicle if entity @s[type=cow]")
+    assert(rides.contains("passed"), "the rider: {rides}")
+    let riders = answer(mut rig, "execute if entity @e[type=chicken,{there}]")
+    assert(riders.contains("Count: 1"), "riders: {riders}")
+    rig.console("kill @e[{there},type=!item]")
     rig.console("forceload remove all")
 
     // Long lines take few rows, going and coming back.
@@ -870,13 +967,19 @@ fn hit_scenes(rig: mut Rig, steve: usize) {
     // A plugin cancels an explosion, takes its power, or keeps its blocks; one left alone breaks.
     rig.console("forceload add 40 0 90 15")
     rig.tick_n(40)
+    rig.console("setblock 45 -60 5 sculk_sensor")
+    rig.console("setblock 85 -60 5 sculk_sensor")
+    rig.tick_n(2)
     for x in [50, 60, 70, 80] {
         rig.console("setblock {x + 1} -60 5 dirt")
         rig.console("summon tnt {x}.5 -60 5.5 \{fuse:1\}")
     }
-    rig.tick_n(5)
+    rig.tick_n(12)
     for x in [50, 60, 70] { holds(mut rig, x + 1, -60, 5, "dirt") }
     holds(mut rig, 81, -60, 5, "air")
+    // One that never went off isn't heard.
+    holds(mut rig, 45, -60, 5, "sculk_sensor[sculk_sensor_phase=inactive]")
+    holds(mut rig, 85, -60, 5, "sculk_sensor[sculk_sensor_phase=active]")
 }
 
 fn host_in(dir: String, replays: bool) -> PluginHost {
@@ -1031,6 +1134,17 @@ fn run(dir: String) {
     assert(log.contains("2,2 k0 c1 actor"), "the player's break: {log}")
     assert(log.contains("4,2 k2 c3 s5 false>true"), "the slot: {log}")
 
+    // Two commands in one tick are told apart though nothing came of both together, and one a
+    // player runs is theirs.
+    let start = log_end(mut rig)
+    rig.console("item replace block 4 -60 2 container.6 with diamond 3")
+    rig.console("item replace block 4 -60 2 container.6 with air")
+    rig.send(steve, packet(ServerboundChatCommand { command: String("setblock 5 -60 2 stone") }, State.Play))
+    rig.tick_n(3)
+    let both_ways = asked(mut rig, "changes {start} -60")
+    assert(both_ways.contains("4,2 k2 c3 s6 false>true; 4,2 k2 c3 s6 true>false"), "both commands: {both_ways}")
+    assert(both_ways.contains("5,2 k0 c3 actor minecraft:player"), "the player's command: {both_ways}")
+
     // TNT breaks what's outside the ward and not what's inside, and the event says what it was.
     _ = expect(mut rig, String("warding 1"), String("warded 1"))
     rig.tick_n(2)
@@ -1117,6 +1231,7 @@ fn run(dir: String) {
     cause_scenes(mut rig)
     hit_scenes(mut rig, steve)
     claim_scenes(mut rig, steve)
+    edge_scenes(mut rig, steve)
     item_scenes(mut rig, steve)
     copy_scenes(mut rig, steve)
     rig.console("kill @e[type=!player]")

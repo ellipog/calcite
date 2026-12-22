@@ -67,7 +67,7 @@ import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_RO
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
-import world.edits.{Copying, EditJob, MAX_COPY, MAX_EDIT_RATE, count_rows}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
 import world.guards.{GuardSet, read_guards}
 import world.chunk.{Chunk}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
@@ -1644,6 +1644,8 @@ pub struct Bindings {
     pub restoring: (String, usize)? = none
     /// The number of the first edit this top-level call may queue; 0 where it may queue none.
     pub edit_serial: i64 = 0
+    /// The bytes of the edits the plugin's calls before this one queued since the last tick, by world.
+    pub edits_waiting: List<(u64, usize)> = []
     /// The worlds the plugin watches the changes of.
     pub watching: List<u64> = []
     pub secondary_break: bool = false
@@ -4074,6 +4076,22 @@ impl CoreHost {
     }
 }
 
+// How many of `room` bytes of edits a call may still queue in `world`: `queued` are its own so far,
+// and `waiting` what its plugin queued since the last tick.
+fn edits_left(room: usize, waiting: List<(u64, usize)>, queued: List<(u64, EditJob)>, world: u64) -> usize {
+    var held = JOB_BYTES
+    for (at, bytes) in waiting { if at == world { held += bytes } }
+    for (at, job) in queued { if at == world { held += JOB_BYTES + job.rows.len() } }
+    return if held >= room { 0 } else { room - held }
+}
+
+@test
+fn edits_queued_before_the_next_tick_take_room() {
+    let queued: List<(u64, EditJob)> = [(1u64, EditJob { id: 2, plugin: "ward", flags: 0, rate: 1, rows: [1, 2, 3], total: 1 }), (2u64, EditJob { id: 3, plugin: "ward", flags: 0, rate: 1, rows: [1], total: 1 })]
+    assert(edits_left(4000, [(1, 1000), (2, 5000)], queued, 1) == 4000 - 1000 - 3 - 2 * JOB_BYTES)
+    assert(edits_left(4000, [(1, 1000), (2, 5000)], queued, 2) == 0 and edits_left(4000, [], [], 3) == 4000 - JOB_BYTES)
+}
+
 impl HostV1 for CoreHost {
     fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -5726,11 +5744,8 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         var e = s.value.changes()
-        var staged: usize = 0
-        for (at, job) in e.value.edits {
-            if at == world.raw { staged += job.rows.len() }
-        }
-        if e.value.edits.len() >= MAX_CALL_EDITS or staged + rows.len() > levels.edit_room(dim, id) or not s.value.reserve(rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        if e.value.edits.len() >= MAX_CALL_EDITS or rows.len() > left or not s.value.reserve(rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         out = serial + i64.wrap(e.value.edits.len())
         let actor: (i64, i64)? = if actor_most == 0 and actor_least == 0 { none } else { some((actor_most, actor_least)) }
         e.value.edits.push((world.raw, EditJob { id: out, plugin: id, actor: actor, flags: i32.wrap(flags & 0x3FF), rate: rate, rows: rows.copy(), total: total, keep: flags & 0x80000000 == 0 }))
@@ -5756,7 +5771,8 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         var e = s.value.changes()
-        if e.value.edits.len() >= MAX_CALL_EDITS or levels.edit_room(dim, id) == 0 or not s.value.reserve(64) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        if e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         out = serial + i64.wrap(e.value.edits.len())
         let area = Copying { min: (box.min_x, box.min_y, box.min_z), max: (box.max_x, box.max_y, box.max_z), kinds: kinds, chunk: (box.min_x >> 4, box.min_z >> 4), next: (box.min_x, box.min_y, box.min_z) }
         e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: rate, rows: [], total: floor_blocks * tall, copying: some(area) }))
