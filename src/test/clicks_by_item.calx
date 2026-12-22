@@ -1,0 +1,121 @@
+/// Checks what `connection_clicks_by_item` turns on: a click that gives a stack no components isn't
+/// answered with that stack again where its item and count are right, and is where they aren't, or
+/// where it gives any component; and what a click moves is the server's own stack, name and all.
+module test.clicks_by_item
+
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, one_player, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let stone = network_id(v, "item", "minecraft:stone")
+    let dirt = network_id(v, "item", "minecraft:dirt")
+    let name = network_id(v, "data_component_type", "minecraft:custom_name")
+    let (made, c) = one_player(v, rsa, String("clicks-by-item"), String("Clicker"), disable_spawns: true)
+    var rig = made
+
+    // A plain stack's right either way.
+    assert(moved(mut rig, c, "stone", stone, 3, []) == "", "a plain stack was sent again")
+    // A named one is sent again, as the client seems to have a plain one.
+    let named_stone = "stone[custom_name=\"Kept\"]"
+    assert(moved(mut rig, c, named_stone, stone, 3, []) == "cursor slot", "a named stack said to be plain")
+
+    let id = rig.clients[c].id
+    rig.server.set_clicks_by_item_for_test(id, true)
+    assert(moved(mut rig, c, named_stone, stone, 3, []) == "", "a named stack of unknown components was sent again")
+    assert(moved(mut rig, c, named_stone, stone, 2, []) == "cursor slot", "a named stack of another count")
+    assert(moved(mut rig, c, named_stone, dirt, 3, []) == "cursor slot", "a named stack said to be another item")
+    // Given any component, it's compared in full, so a hash that isn't its own is put right.
+    assert(moved(mut rig, c, named_stone, stone, 3, [name]) == "cursor slot", "a named stack with another name's hash")
+    // Taking one away says something of them too.
+    assert(moved(mut rig, c, named_stone, stone, 3, [], [name]) == "cursor slot", "a named stack said to have had its name taken away")
+
+    rig.server.set_clicks_by_item_for_test(id, false)
+    assert(moved(mut rig, c, named_stone, stone, 3, []) == "cursor slot", "a named stack said to be plain, off again")
+    stopped(mut rig)
+    println("ok")
+}
+
+// The network ID of `name` in the built-in `registry`.
+fn network_id(v: Vanilla, registry: str, name: str) -> i32 {
+    let at = v.registries.value.find_builtin(String(registry)) ?? panic("no registry {registry}")
+    return v.registries.value.builtin[at].id_named(String(name)) ?? panic("no {name}")
+}
+
+// Which of the cursor and the slot it's put in the player's sent again, as they take 3 of `given`
+// from their first hotbar slot and put it in their second, their client saying that each click
+// moves a stack of `item`, `count` and the components `types`, each with a hash of 1, with `removed`
+// taken away.
+fn moved(rig: mut Rig, c: usize, given: str, item: i32, count: i32, types: List<i32>, removed: List<i32> = []) -> String {
+    rig.console("clear Clicker")
+    rig.console("item replace entity Clicker hotbar.0 with minecraft:{given} 3")
+    rig.tick()
+    rig.clients[c].play_bytes = some([])
+    // Nothing's in the slot now, and the stack's on the cursor.
+    var taken = Writer.new()
+    taken.varint(1)
+    taken.i16(36i16)
+    taken.bool(false)
+    put_stack(mut taken, item, count, types, removed)
+    click(mut rig, c, 36i16, taken)
+    var again = sent(rig, c, "set_cursor_item")
+    // The stack's in the next slot, and nothing's on the cursor.
+    var put = Writer.new()
+    put.varint(1)
+    put.i16(37i16)
+    put_stack(mut put, item, count, types, removed)
+    put.bool(false)
+    click(mut rig, c, 37i16, put)
+    if sent(rig, c, "container_set_slot") != "" {
+        again = if again == "" { String("slot") } else { "{again} slot" }
+    }
+    rig.clients[c].play_bytes = none
+    // What moved is what the server had.
+    let kept = answer(mut rig, "execute if items entity Clicker hotbar.1 minecraft:{given}")
+    assert(kept.contains("Test passed") and kept.contains("3"), "{given} didn't move whole: {kept}")
+    return again
+}
+
+// `HashedStack.STREAM_CODEC`, each of `types` set to a value of the hash 1, and each of `removed`
+// taken away.
+fn put_stack(w: mut Writer, item: i32, count: i32, types: List<i32>, removed: List<i32>) {
+    w.bool(true)
+    w.varint(item)
+    w.varint(count)
+    w.varint(i32.wrap(types.len()))
+    for t in types {
+        w.varint(t)
+        w.i32(1)
+    }
+    w.varint(i32.wrap(removed.len()))
+    for t in removed { w.varint(t) }
+}
+
+// A left click on `slot` of the player's own menu, with the state they were last told.
+fn click(rig: mut Rig, c: usize, slot: i16, changed: own Writer) {
+    var w = Writer.new()
+    w.varint(0)
+    w.varint(rig.server.menu_state_for_test(rig.clients[c].id) ?? panic("no player"))
+    w.i16(slot)
+    w.i8(0i8)
+    w.varint(0)
+    w.raw(changed.into_bytes())
+    rig.send(c, named(String("container_click"), w))
+    rig.tick()
+}
+
+// "cursor" or "slot" where the player's been sent the packet `name` since the packets were kept.
+fn sent(rig: Rig, c: usize, name: str) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let kept = rig.clients[c].play_bytes else panic("the packets weren't kept")
+    for (id_of, _) in kept {
+        if names[usize.wrap(id_of)] == name {
+            return String(if name == "set_cursor_item" { "cursor" } else { "slot" })
+        }
+    }
+    return String("")
+}

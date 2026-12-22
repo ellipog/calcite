@@ -1039,3 +1039,120 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `ticks` | `i32` | 租约时长，1 至 1200 服务器刻，清除时为 0。 |
 
 成功时返回 0。
+
+## player_set_time
+
+调用成功后，按玩家所在世界的默认时钟，向一名玩家显示其专属的时间。服务器和其他玩家不受影响。持续到再次设置、玩家离开、服务器重启，或插件停止或重新加载。如果两个插件都设置了，以最后一次为准。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `mode` | `i32` | 0 为世界时间，1 将其固定在 `ticks`，2 比世界时间快 `ticks`。 |
+| `ticks` | `i32` | 时钟刻，一天为 24,000，仅模式 2 可小于零。模式 0 忽略此值。 |
+
+成功时返回 0。
+
+## player_set_weather
+
+调用成功后，在有天气的世界中向一名玩家显示其专属的天气。服务器和其他玩家不受影响，闪电仍会照常落下。持续时间与 `player_set_time` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `weather` | `i32` | 0 晴天，1 下雨，2 雷暴，-1 为世界天气。 |
+
+成功时返回 0。
+
+## player_teleport_cost_points
+
+以经验值点数计价的 `player_teleport_cost`，点数在任何等级价值都相同。玩家可以花费达到当前等级所需的点数和经验条中的点数，而不是已保存的总量。仅在移动成功时扣除。费用为零时使用 `player_teleport`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 目的地。 |
+| `points` | `i32` | 要扣除的点数。负值会返回 `bad_argument`。 |
+
+成功时返回 0。
+
+## player_give_levels
+
+调用成功后为本区域内仍存活的玩家增加整数等级，效果与 `/xp add <玩家> <等级> levels` 相同。经验条的填充比例不变。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `levels` | `i32` | 要增加的等级数。负数会扣除等级。扣除超过现有等级时，等级变为 0 且经验条清空。 |
+
+成功时返回 0。
+
+## player_set_experience
+
+调用成功后替换存活玩家的等级、经验条和已保存的总量，并发送给客户端。传入先前由 `player_experience` 读取的值即可原样恢复。不会播放升级音效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | 等级为 0 到 238609311，进度不小于 0 且小于 1，总量不小于 0。 |
+
+成功时返回 0。
+
+## player_show_experience
+
+向玩家显示另一个等级和经验条，例如倒计时，而不改变其经验。显示会保留到下次发送真实经验为止，例如经验变化或玩家重生时。显示 `player_experience` 读取的值即可恢复。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `level` | `i32` | 显示的等级，不小于 0。为 0 时不显示数字。 |
+| `progress` | `f32` | 经验条显示的填充比例，从 0 到 1。 |
+
+成功时返回 0。

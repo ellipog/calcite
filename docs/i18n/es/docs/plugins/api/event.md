@@ -62,7 +62,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## event_set_field
 
-Cambia un campo mutable del evento actual. Los manejadores posteriores ven el cambio y, si es un evento de plugin, quien lo dispara también. Devuelve `denied` en un manejador `observe`, para un campo de solo lectura de un evento de plugin o para un campo que ya no se puede cambiar, como `drops` de `block_break` una vez aparecido algún objeto. Para un evento de plugin devuelve `not_found` si el esquema no contiene el campo y `bad_argument` si la etiqueta NBT no coincide con la del campo.
+Cambia un campo mutable del evento actual. Los manejadores posteriores ven el cambio y, si es un evento de plugin, quien lo dispara también. Devuelve `denied` en un manejador `observe`, para un campo de solo lectura de un evento de plugin o para un campo que ya no se puede cambiar, como `drops` de `block_break` una vez aparecido algún objeto. Para un evento integrado devuelve `bad_argument` si el valor es de otro tipo o está fuera del rango del campo, y también si un objeto, solo o en una lista, no es válido o no se puede guardar, como uno sin `id`, uno desconocido o uno con datos anidados a demasiada profundidad. Los `drops` de `block_break` tampoco pueden incluir una herramienta sin durabilidad restante. Para un evento de plugin devuelve `not_found` si el esquema no contiene el campo y `bad_argument` si la etiqueta NBT no coincide con la del campo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

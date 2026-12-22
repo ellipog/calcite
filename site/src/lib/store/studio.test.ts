@@ -389,13 +389,57 @@ test('a draft is checked as the directory checks its table', () => {
 	assert.deepEqual(draftProblems(draft({ summary: '字'.repeat(256) }), cats), [], 'characters, not bytes');
 	assert.deepEqual(draftProblems(draft({ tags: ['a', 'b', 'c', 'd', 'e', 'f'] }), cats), [{ field: 'tags', kind: 'tags', max: 5 }]);
 	assert.deepEqual(draftProblems(draft({ tags: ['Tea'] }), cats), [{ field: 'tags', kind: 'format' }]);
-	assert.deepEqual(draftProblems(draft({ source: 'http://example.org/x' }), cats), [{ field: 'source', kind: 'format' }]);
 	assert.deepEqual(draftProblems(draft({ calcite: '1.0' }), cats), [{ field: 'calcite', kind: 'format' }]);
 	assert.deepEqual(draftProblems(draft({ description: 'x'.repeat(20001) }), cats), [{ field: 'description', kind: 'long', max: 20000 }]);
 	assert.deepEqual(
 		draftProblems(draft({ port: true }), cats).map((p) => p.field),
-		['upstream', 'projectPage', 'permission'],
+		['authors', 'upstream', 'projectPage', 'permission'],
 	);
+});
+
+test('a draft the directory would refuse names the field instead of being sent', () => {
+	const cats = ['utility'];
+	const port = (over: Partial<Draft> = {}) =>
+		draft({ port: true, upstream: 'Old Teacup', projectPage: 'https://example.org/mod/teacup', authors: ['Ann', 'Bo'], permission: 'MIT', ...over });
+	assert.deepEqual(draftProblems(port(), cats), []);
+	// a port credits its original authors, and a plugin has none to credit
+	assert.equal(fieldsOf(port({ authors: [] })).authors, null);
+	assert.deepEqual(draftProblems(port({ authors: [] }), cats), [{ field: 'authors', kind: 'required' }]);
+	assert.deepEqual(draftProblems(draft({ authors: [] }), cats), []);
+	// the directory keeps them as one text, joined
+	assert.deepEqual(draftProblems(port({ authors: ['a'.repeat(127), 'b'.repeat(127)] }), cats), []);
+	assert.deepEqual(draftProblems(port({ authors: ['a'.repeat(127), 'b'.repeat(128)] }), cats), [{ field: 'authors', kind: 'long', max: 256 }]);
+	for (const field of ['upstream', 'permission'] as const) {
+		assert.deepEqual(draftProblems(port({ [field]: 'x'.repeat(257) }), cats), [{ field, kind: 'long', max: 256 }]);
+	}
+
+	const refused = ['http://example.org/x', 'https://example.org/x#readme', 'https://example.org/x?tab=readme', 'https://example.org:8443/x', 'https://localhost/x', `https://example.org/${'a'.repeat(237)}`];
+	for (const field of ['source', 'homepage', 'issues'] as const) {
+		for (const link of refused) assert.deepEqual(draftProblems(draft({ [field]: link }), cats), [{ field, kind: 'link' }], link);
+		for (const link of ['https://example.org', ' https://example.org/x ', ' ']) assert.deepEqual(draftProblems(draft({ [field]: link }), cats), [], link);
+	}
+	for (const link of [...refused, 'https://example.org', 'https://example.org/x.jar']) {
+		assert.deepEqual(draftProblems(port({ projectPage: link }), cats), [{ field: 'projectPage', kind: 'link' }], link);
+	}
+
+	// a pasted space around a link goes when it's saved
+	const spaced = port({ projectPage: ' https://example.org/mod/teacup ', trailer: ' https://example.org/trailer ' });
+	assert.deepEqual(draftProblems(spaced, cats), []);
+	assert.deepEqual([fieldsOf(spaced).upstream, fieldsOf(spaced).trailer], ['https://example.org/mod/teacup', 'https://example.org/trailer']);
+
+	// invisible characters, such as the one that ends the red heart emoji
+	const heart = '\u2764\uFE0F';
+	for (const field of ['name', 'summary', 'license', 'description', 'upstream', 'permission'] as const) {
+		assert.deepEqual(draftProblems(port({ [field]: `Tea ${heart}` }), cats), [{ field, kind: 'hidden' }]);
+	}
+	assert.deepEqual(draftProblems(port({ authors: ['Ann', heart] }), cats), [{ field: 'authors', kind: 'hidden' }]);
+	assert.deepEqual(draftProblems(draft({ commands: ['/tea \u200B'] }), cats), [{ field: 'commands', kind: 'hidden' }]);
+	for (const field of ['name', 'summary', 'description'] as const) {
+		assert.deepEqual(draftProblems(draft({ translations: { es: { [field]: 'Té' }, ja: { [field]: heart } } }), cats), [{ field, kind: 'hidden', locale: 'ja' }]);
+	}
+	assert.deepEqual(draftProblems(draft({ summary: 'Tea\nand cups' }), cats), [{ field: 'summary', kind: 'hidden' }], 'a summary is one line');
+	const lines = 'Tea \u{1F375}\n\t\\ cups\r\n';
+	assert.deepEqual(draftProblems(draft({ description: lines, translations: { ja: { description: lines } } }), cats), []);
 });
 
 test('a draft makes the [directory] table packaging.md describes', () => {
@@ -430,6 +474,10 @@ test('a profile takes https links and an X handle', () => {
 		profileProblems({ name: 'x'.repeat(101), bio: 'x'.repeat(301), website: 'javascript:alert(1)', discord: 'http://discord.gg/x', x: 'no spaces' }).map((p) => p.field),
 		['name', 'bio', 'website', 'discord', 'x'],
 	);
+	const p = emptyProfile();
+	for (const field of ['website', 'discord'] as const) assert.deepEqual(profileProblems({ ...p, [field]: 'https://example.org/x?y=1' }), [{ field, kind: 'link' }]);
+	for (const field of ['name', 'bio'] as const) assert.deepEqual(profileProblems({ ...p, [field]: 'Ann \u200B' }), [{ field, kind: 'hidden' }]);
+	assert.deepEqual(profileProblems({ ...p, bio: 'Tea\nand cups' }), []);
 });
 
 test('performance counts by UTC day, beside the period before', () => {
@@ -625,7 +673,7 @@ test('a draft carries its commands and trailer into the table and back', () => {
 		'https://example.org/a b',
 		`https://example.org/${'a'.repeat(240)}`,
 	]) {
-		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'format' }], t);
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'link' }], t);
 		assert.equal(isPageLink(t), false, t);
 	}
 	for (const t of ['https://example.org/trailer', 'https://www.example.org/watch%20it/a-b_c~d', `https://example.org/${'a'.repeat(236)}`]) {
@@ -644,6 +692,7 @@ test('the publishing page lists the stdio agent, the tools and no placeholder to
 	const studio = {
 		token: 'tok',
 		account: { provider: 'github' as const, account_id: '1' },
+		verified: false,
 		uploads: [],
 		projects: [],
 		drafts: [],
@@ -669,6 +718,7 @@ test('a creator key shows when it was made, and an upload a short hash', () => {
 	const studio = {
 		token: 'tok',
 		account: { provider: 'github' as const, account_id: '1' },
+		verified: false,
 		uploads: [],
 		projects: [],
 		drafts: [],

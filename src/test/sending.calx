@@ -6,7 +6,7 @@
 /// encoded again at the connection's threshold.
 module test.sending
 
-import protocol.codec.{Codec, Encoder, preframe_plain, preframe_plain_into}
+import protocol.codec.{Codec, Encoder, frame_packet_for, preframe_plain, preframe_plain_into}
 import protocol.compression.{compress}
 import protocol.frame.{MAX_FRAME}
 import server.link.{Link}
@@ -175,6 +175,10 @@ pub fn main() {
     test_preframed_fallback_order_and_raw(net, port, secret)
     test_codec_thread_cap(net, port)
     test_gated_push_plain(net, port, secret)
+    test_encrypted_frames(net, port)
+    test_encrypted_frames_handed(net, port)
+    test_encrypted_record_edge(net, port)
+    test_small_batch_edge(net, port)
     println("ok")
 }
 
@@ -277,7 +281,7 @@ fn test_preframed_fallback_order_and_raw(net: Net, port: u16, secret: List<u8>) 
     sending.dispatch(conn, mut out, mut problems, link)
     check("{sending.threads()} {sending.away()}", "0 0")
 
-    // Mid-stream compression + threshold mismatch + no sync zlib + mid-stream encryption fallback.
+    // Mid-stream compression + threshold mismatch + no sync zlib + mid-stream encryption.
     check("{out.push_preframed(f1_neg1, p1.len(), -1)}", "true")
     out.start_compression(64)
     // Old threshold (-1) and threshold 0 must now be rejected before dispatch.
@@ -289,10 +293,9 @@ fn test_preframed_fallback_order_and_raw(net: Net, port: u16, secret: List<u8>) 
     check("{out.push_preframed(f2_64, p7.len(), 64)}", "false")
     out.shared_packet(Shared(p7.copy()))
     out.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
-    // Immediately after start_encryption (before dispatch), push_preframed must reject and fall back.
+    // Right after start_encryption, before the dispatch, push_preframed takes it for the encoder.
     let f8_64 = preframe_plain(p8, 64)!
-    check("{out.push_preframed(f8_64, p8.len(), 64)}", "false")
-    out.shared_packet(Shared(p8.copy()))
+    check("{out.push_preframed(f8_64, p8.len(), 64)}", "true")
     out.end()
     // After end(), push_preframed must reject.
     check("{out.push_preframed(f8_64, p8.len(), 64)}", "false")
@@ -406,13 +409,14 @@ fn test_preframed_fallback_order_and_raw(net: Net, port: u16, secret: List<u8>) 
     enc_crypt.start_compression(64)
     enc_crypt.start_encryption(secret.copy(), secret.copy())
     var handed_crypt = Outbox.from_handed(enc_crypt.handed())!
-    check("{handed_crypt.push_preframed(f1_64, p1.len(), 64)}", "false")
+    check("{handed_crypt.is_fast_plain()}", "(true, false, 64, false)")
+    check("{handed_crypt.push_preframed(f1_64, p1.len(), 64)}", "true")
 
     // 4. Gated outbox accepts push_preframed, wraps pre-existing raw_buf on set_gated(true),
     // and matches Enveloped gate wire bytes across plain_inline, DATA_SPLIT, and Codec handoff.
     test_gated_fast_paths(net, port, secret)
 
-    // 5. Mixed-viewer fanout (plain matching, encrypted fallback, threshold mismatch fallback)
+    // 5. Mixed-viewer fanout (plain and encrypted matching, threshold mismatch fallback)
     // plus Link.record -> Link.replay parity.
     test_fanout_replay(net, port, secret)
 }
@@ -504,8 +508,7 @@ fn test_gated_fast_paths(net: Net, port: u16, secret: List<u8>) {
     check("{out_fast.push_preframed(f2_64, p2.len(), 64)}", "true")
     out_fast.shared_packet(Shared(p7.copy()))
     out_fast.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
-    check("{out_fast.push_preframed(f8_64, p8.len(), 64)}", "false")
-    out_fast.shared_packet(Shared(p8.copy()))
+    check("{out_fast.push_preframed(f8_64, p8.len(), 64)}", "true")
     out_fast.end()
     check("{out_fast.push_preframed(f8_64, p8.len(), 64)}", "false")
     sending_fast.dispatch(conn_fast, mut out_fast, mut problems, link)
@@ -748,7 +751,8 @@ fn test_gated_fast_paths(net: Net, port: u16, secret: List<u8>) {
     enc_hc.start_encryption(secret.copy(), secret.copy())
     var handed_gc = Outbox.from_handed(enc_hc.handed())!
     handed_gc.set_gated(true)
-    check("{handed_gc.push_preframed(f2_64, p2.len(), 64)}", "false")
+    check("{handed_gc.is_fast_plain()}", "(true, false, 64, true)")
+    check("{handed_gc.push_preframed(f2_64, p2.len(), 64)}", "true")
 
     // 4f. Mixed steps + push_preframed exact DATA_SPLIT boundary (5 + 59 + 1040 * 252 = 262144)
     // in both inline dispatch and worker dispatch, matching Enveloped byte-for-byte.
@@ -877,7 +881,7 @@ fn test_fanout_replay(net: Net, port: u16, secret: List<u8>) {
 
     var sh_small: Shared<List<u8>>? = none
     check("{fanout_send(ca, mut oa, small, small_f, 64, mut sh_small, mut rec)}", "true")
-    check("{fanout_send(cb, mut ob, small, small_f, 64, mut sh_small, mut rec)}", "false")
+    check("{fanout_send(cb, mut ob, small, small_f, 64, mut sh_small, mut rec)}", "true")
     check("{fanout_send(cc, mut oc, small, small_f, 64, mut sh_small, mut rec)}", "false")
     var sh_big: Shared<List<u8>>? = none
     check("{fanout_send(ca, mut oa, big, big_f, 64, mut sh_big, mut rec)}", "false")
@@ -973,7 +977,7 @@ fn test_fanout_replay(net: Net, port: u16, secret: List<u8>) {
     rep_sending.dispatch(cc, mut roc, mut probs, rep)
     var rsh_small: Shared<List<u8>>? = none
     check("{fanout_send(ca, mut roa, small, small_f, 64, mut rsh_small, mut rep)}", "true")
-    check("{fanout_send(cb, mut rob, small, small_f, 64, mut rsh_small, mut rep)}", "false")
+    check("{fanout_send(cb, mut rob, small, small_f, 64, mut rsh_small, mut rep)}", "true")
     check("{fanout_send(cc, mut roc, small, small_f, 64, mut rsh_small, mut rep)}", "false")
     var rsh_big: Shared<List<u8>>? = none
     check("{fanout_send(ca, mut roa, big, big_f, 64, mut rsh_big, mut rep)}", "false")
@@ -1136,8 +1140,7 @@ fn test_codec_thread_cap(net: Net, port: u16) {
     check("{op.push_plain(p5)}", "true")
     let key: List<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     op.start_encryption(key.copy(), key.copy(), key.copy(), key.copy())
-    check("{op.push_plain(p6)}", "false")
-    op.packet(p6.copy())
+    check("{op.push_plain(p6)}", "true")
     op.end()
     sp.dispatch(ps, mut op, mut probs, link)
     var rplain = List<u8>()
@@ -1339,8 +1342,7 @@ fn test_gated_push_plain(net: Net, port: u16, secret: List<u8>) {
     o_fast.record(PHASE, [4u8])
     check("{o_fast.push_plain(q5)}", "true")
     o_fast.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
-    check("{o_fast.push_plain(q6)}", "false")
-    o_fast.packet(q6.copy())
+    check("{o_fast.push_plain(q6)}", "true")
     o_fast.end()
     check("{o_fast.push_plain(q1)}", "false")
     s_fast.dispatch(c_fast, mut o_fast, mut problems, link)
@@ -1477,14 +1479,14 @@ fn test_gated_push_plain(net: Net, port: u16, secret: List<u8>) {
     check(shown(dec_handed.next()!!), "71x64")
     check(shown(dec_handed.next()!!), "72x10")
     check("{dec_handed.next()!}", "none")
-    // Carried on encrypted: refused, with nothing left queued.
+    // Carried on encrypted: taken, and left for the encoder.
     var enc_c = Encoder.new()
     enc_c.start_compression(64)
     enc_c.start_encryption(secret.copy(), secret.copy())
     var handed_c = Outbox.from_handed(enc_c.handed())!
     handed_c.set_gated(true)
-    check("{handed_c.push_plain(packet(73, 10))}", "false")
-    check("{handed_c.waiting()} {handed_c.settled()}", "false true")
+    check("{handed_c.push_plain(packet(73, 10))}", "true")
+    check("{handed_c.waiting()} {handed_c.settled()}", "true false")
 
     // 5. A packet too long to frame is refused on an empty gated outbox, which queues nothing for
     // it: no empty `Data` record goes before the close.
@@ -1545,4 +1547,354 @@ fn gated_inline_wire(net: Net, port: u16, encoded: bool) -> List<u8> {
     let wire = drain_gated_closed(net, client, conn, mut sending, mut out, mut problems, link)
     check("{problems.len()}", "0")
     return wire
+}
+
+// One connection under test: what's queued for it, in order, and what its client has been sent.
+struct Stream {
+    net: Net
+    conn: Conn
+    client: Conn
+    link: Link
+    sending: Sending
+    out: Outbox
+    // Whether everything's queued as a packet, to be encoded as a batch, as `--contain-test codec`
+    // has it: what the bytes are to be.
+    encoded: bool
+    threshold: i32 = -1
+    problems: List<String> = List<String>()
+    queued: List<List<u8>> = List<List<u8>>()
+    wire: List<u8> = List<u8>()
+    closed: bool = false
+}
+
+impl Stream {
+    fn open(net: Net, port: u16, gated: bool, encoded: bool) -> Stream {
+        let (conn, client) = accept_pair(net, port)
+        var sending = Sending.new()
+        sending.contain_test = encoded
+        let out = if gated { Outbox.through_gate() } else { Outbox.new() }
+        return Stream { net: net, conn: conn, client: client, link: Link.live(net), sending: sending, out: out, encoded: encoded }
+    }
+
+    // `p`, shorter than the threshold, as a packet for this player alone is sent.
+    fn small(mut self, p: List<u8>) {
+        self.queued.push(p.copy())
+        gated_push(mut self.out, self.encoded, p)
+    }
+
+    // `p` as a packet for the encoder, as one long enough to compress is.
+    fn packet(mut self, p: List<u8>) {
+        self.queued.push(p.copy())
+        self.out.packet(p.copy())
+    }
+
+    // `ps`, framed together, and compressed where they're long enough, as what every player who
+    // sees an entity is sent of it is: copied in where `way` is 0, from past a gate's header where
+    // it's 1, and shared where it's 2.
+    fn framed(mut self, ps: List<List<u8>>, way: usize) {
+        var frames: List<u8> = if way == 1 { [9u8, 9, 9, 9, 9] } else { List<u8>() }
+        var scratch = List<u8>()
+        for p in ps {
+            self.queued.push(p.copy())
+            if self.encoded {
+                self.out.packet(p.copy())
+            }
+            frame_packet_for(p, self.threshold, mut frames, mut scratch)!
+        }
+        if self.encoded {
+            return
+        }
+        let took = match way {
+            0 => self.out.push_preframed_wire(frames, self.threshold),
+            1 => self.out.push_preframed_wire_slice(frames, 5, self.threshold),
+            _ => self.out.push_shared_preframed(Shared(frames), self.threshold),
+        }
+        check("{took}", "true")
+    }
+
+    fn flush(mut self) {
+        self.sending.dispatch(self.conn, mut self.out, mut self.problems, self.link)
+    }
+
+    // Where its encoder is, and whether anything's left to send.
+    fn at(self) -> String {
+        return "{self.sending.away()} away, settled {self.out.settled()}"
+    }
+
+    // Goes on till no batch is on a codec thread and nothing's queued, or till the client's closed
+    // where it's `ending`.
+    fn settle(mut self, ending: bool = false) {
+        var events = List<Event>()
+        var polls = 0
+        while (if ending { not self.closed } else { self.sending.away() > 0 or not self.out.settled() }) {
+            polls += 1
+            if polls > 2000 {
+                panic("the stream never settled: {self.at()}")
+            }
+            self.net.poll(25, mut events)
+            for e in events {
+                match e {
+                    Event.Received(c) if c == self.client => _ = self.net.read(c, mut self.wire),
+                    Event.Closed(c) if c == self.client => self.closed = true,
+                    _ => {},
+                }
+            }
+            var back = self.sending.take_done()
+            while let e = back.pop() {
+                self.sending.arrived(e, mut self.out, mut self.problems, self.link)
+            }
+        }
+    }
+
+    // Ends the connection, and gives all its client was sent.
+    fn ended(mut self) -> List<u8> {
+        self.out.end()
+        self.flush()
+        self.settle(ending: true)
+        check("{self.problems}", "[]")
+        return self.wire.copy()
+    }
+}
+
+// A key or an IV: 16 bytes from `first` on.
+fn cipher_part(first: u8) -> List<u8> {
+    var part = List<u8>()
+    for i in 0u8..16 {
+        part.push(first + i)
+    }
+    return part
+}
+
+// A stream whose encryption starts partway, after its compression where `threshold` isn't negative:
+// batches encrypted here and on codec threads, small and big ones, one of them more than a gate's
+// record holds, and packets queued while the encoder's away.
+fn encrypted_stream(net: Net, port: u16, gated: bool, encoded: bool, threshold: i32) -> Stream {
+    var s = Stream.open(net, port, gated, encoded)
+    s.small(packet(1, 12))
+    s.framed([packet(2, 14), packet(3, 16)], 0)
+    if threshold >= 0 {
+        s.out.start_compression(threshold)
+        s.threshold = threshold
+    }
+    s.small(packet(4, 18))
+    // Encryption starts between two packets of one batch.
+    s.out.start_encryption(cipher_part(1), cipher_part(21), cipher_part(41), cipher_part(61))
+    // What's queued for it can be framed already, but never goes to the socket past the encoder.
+    check("{s.out.is_fast_plain()}", "(true, false, {threshold}, {gated})")
+    s.small(packet(5, 20))
+    s.framed([packet(6, 22), packet(7, 24)], 1)
+    s.flush()
+    s.settle()
+    check("{s.out.is_fast_plain()}", "(true, false, {threshold}, {gated})")
+
+    // A few bytes, all framed already, are encrypted here.
+    s.small(packet(8, 9))
+    s.framed([packet(9, 10), packet(10, 11)], 0)
+    check(s.at(), "0 away, settled false")
+    s.flush()
+    check(s.at(), "0 away, settled true")
+
+    // Both sides of the threshold, 64, framed and not, about a record.
+    s.framed([packet(11, 63), packet(12, 64), packet(13, 65)], 0)
+    s.small(packet(14, 63))
+    s.packet(packet(15, 64))
+    s.out.record(PHASE, [4u8])
+    s.small(packet(16, 1))
+    s.framed([packet(17, 300), packet(18, 400)], 2)
+    var short = List<List<u8>>()
+    for i in 0u8..8 {
+        short.push(packet(180 + i, 50))
+    }
+    s.framed(short, 2)
+    s.small(packet(19, 2))
+    s.flush()
+    s.settle()
+
+    // More than is encrypted here, then more than a small batch, each on a codec thread.
+    for count in [30usize, 500] {
+        for i in 0usize..count {
+            s.framed([packet(u8.wrap(20 + i % 50), 40), packet(u8.wrap(70 + i % 50), 7)], i % 2)
+        }
+        s.flush()
+        check(s.at(), "1 away, settled false")
+        // Queued while the encoder's away, which a flush leaves till it's back.
+        s.small(packet(121, 30))
+        s.framed([packet(122, 31), packet(123, 500)], 2)
+        s.flush()
+        s.out.record(PHASE, [3u8])
+        s.small(packet(124, 33))
+        s.flush()
+        check(s.at(), "1 away, settled false")
+        s.settle()
+    }
+
+    // More than is encrypted here, but flushed at once, so never handed over.
+    for i in 0u8..100 {
+        s.framed([packet(130 + i, 50)], 0)
+    }
+    s.out.flush_now()
+    s.flush()
+    check(s.at(), "0 away, settled true")
+
+    // More than two of a gate's records hold, in frames of many lengths, so each split falls
+    // inside a buffer of frames, where one ends.
+    for part in 0usize..20 {
+        var many = List<List<u8>>()
+        for i in 0usize..1000 {
+            many.push(packet(u8.wrap(1 + i % 250), 1 + (i * 7 + part) % 63))
+        }
+        s.framed(many, if part % 3 == 2 { 2 } else { 0 })
+    }
+    s.small(packet(251, 3))
+    s.flush()
+    s.settle()
+    return s
+}
+
+// What a client reads of `wire`, turning its codec on where the server did: compression,
+// where there's any, after 3 packets, and encryption after 1 more. Where it's `gated` the gate's
+// records are taken off first, as the gate does.
+fn read_back(wire: List<u8>, gated: bool, threshold: i32) -> List<List<u8>> {
+    var bytes = List<u8>()
+    if gated {
+        for (kind, body) in gate_records(wire) {
+            if kind == DATA {
+                bytes.extend(body)
+            }
+        }
+    } else {
+        bytes = wire.copy()
+    }
+    var codec = Codec.new()
+    codec.push(bytes)
+    var got = List<List<u8>>()
+    for _ in 0..3 {
+        got.push(codec.next()!!)
+    }
+    if threshold >= 0 {
+        codec.start_compression(threshold)
+    }
+    got.push(codec.next()!!)
+    codec.start_encryption(cipher_part(1), cipher_part(21), cipher_part(41), cipher_part(61))
+    while let p = codec.next()! {
+        got.push(p)
+    }
+    check("{codec.peek().len()}", "0")
+    return got
+}
+
+// Packets framed once for every player who's sent them, on a connection that's encrypted
+// (CAL-1873): its client is sent the same bytes, in the same gate's records, as where every packet
+// goes through the encoder on its own, and reads each in order.
+fn test_encrypted_frames(net: Net, port: u16) {
+    for gated in [false, true] {
+        for threshold in [-1, 64] {
+            var fast = encrypted_stream(net, port, gated, false, threshold)
+            let wire = fast.ended()
+            var slow = encrypted_stream(net, port, gated, true, threshold)
+            check("{wire == slow.ended()}", "true")
+            check("{fast.queued == slow.queued}", "true")
+            check("{read_back(wire, gated, threshold) == fast.queued}", "true")
+            if gated {
+                var full = 0
+                for (kind, body) in gate_records(wire) {
+                    if kind == DATA and body.len() + 5 >= DATA_SPLIT {
+                        full += 1
+                    }
+                }
+                check("{full}", "2")
+            }
+        }
+    }
+}
+
+// Frames that fill a gate's record to the byte, or come just short of it, with more to encrypt after
+// them (CAL-1873): the record ends where it does when every packet goes through the encoder.
+fn test_encrypted_record_edge(net: Net, port: u16) {
+    for size in [DATA_SPLIT - 6, DATA_SPLIT - 5, DATA_SPLIT - 1, DATA_SPLIT] {
+        var wires = List<List<u8>>()
+        for encoded in [false, true] {
+            var s = Stream.open(net, port, true, encoded)
+            s.out.start_encryption(cipher_part(1), cipher_part(21), cipher_part(41), cipher_part(61))
+            s.flush()
+            s.settle()
+            // Each frame is its packet and one byte for the length.
+            var ps = List<List<u8>>()
+            var left = size
+            while left > 120 {
+                ps.push(packet(1, 60))
+                left -= 61
+            }
+            ps.push(packet(2, left - 1))
+            s.framed(ps, 0)
+            s.packet(packet(3, 20))
+            s.framed([packet(4, 21), packet(5, 22)], 0)
+            s.flush()
+            s.settle()
+            wires.push(s.ended())
+        }
+        check("{size}: {wires[0] == wires[1]}", "{size}: true")
+    }
+}
+
+// A batch that's more than a small one only with the gate's header, which isn't part of it
+// (CAL-1873): it goes to a codec thread that's running, as the first batch the server hands over.
+fn test_small_batch_edge(net: Net, port: u16) {
+    for encrypted in [false, true] {
+        for size in [SMALL_BATCH - 5, SMALL_BATCH - 4, SMALL_BATCH, SMALL_BATCH + 1] {
+            var s = Stream.open(net, port, true, false)
+            s.out.start_compression(64)
+            s.threshold = 64
+            if encrypted {
+                s.out.start_encryption(cipher_part(1), cipher_part(21), cipher_part(41), cipher_part(61))
+            }
+            s.flush()
+            check(s.at(), "0 away, settled true")
+            // One packet for the encoder to compress, then frames, each its packet and two bytes for
+            // the lengths.
+            s.packet(packet(1, 100))
+            var ps = List<List<u8>>()
+            var left = size - 100
+            while left > 55 {
+                ps.push(packet(2, 48))
+                left -= 50
+            }
+            ps.push(packet(3, left - 2))
+            s.framed(ps, 0)
+            s.flush()
+            check(s.at(), "1 away, settled false")
+            s.settle()
+            _ = s.ended()
+        }
+    }
+}
+
+// A hot restart of an encrypted connection sent packets framed already (CAL-1873): it waits for
+// what's framed, whose bytes aren't the cipher's yet, then the new process's encoder goes on where
+// the old one's stopped, and the client reads every packet, in order.
+fn test_encrypted_frames_handed(net: Net, port: u16) {
+    for gated in [false, true] {
+        for threshold in [-1, 64] {
+            var s = encrypted_stream(net, port, gated, false, threshold)
+            s.framed([packet(31, 40), packet(32, 41)], 0)
+            check(s.at(), "0 away, settled false")
+            s.flush()
+            check(s.at(), "0 away, settled true")
+            s.out = Outbox.from_handed(s.out.handed()!)!
+            s.out.set_gated(gated)
+            s.sending = Sending.new()
+            check("{s.out.is_fast_plain()}", "(true, false, {threshold}, {gated})")
+            s.framed([packet(33, 42), packet(34, 43)], 0)
+            s.small(packet(35, 44))
+            s.flush()
+            for i in 0u8..60 {
+                s.framed([packet(36 + i, 45)], 0)
+            }
+            s.flush()
+            s.settle()
+            s.small(packet(97, 46))
+            let wire = s.ended()
+            check("{read_back(wire, gated, threshold) == s.queued}", "true")
+        }
+    }
 }

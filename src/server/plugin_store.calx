@@ -42,6 +42,9 @@ pub const PAGE_SIZE: usize = 8
 const VERSIONS_SHOWN: usize = 8
 // The longest summary the store takes, in bytes, which `/plugin info` shows whole.
 const SUMMARY_MAX: usize = 256
+// How many plans an install or an update tries before it's refused, or before an update of everything
+// takes only the newest of what it brings along.
+const PLANS_TRIED: usize = 100
 
 /// What became of a plugin the server had when it started, or that was reloaded since.
 pub enum PluginState {
@@ -329,6 +332,54 @@ fn needs(r: Release, minecraft: String) -> List<(String, String)> {
     return out
 }
 
+// Which releases a plan leaves out among those it brings along, as plans with them couldn't go in
+// (CAL-2698).
+struct Narrowed {
+    // The versions a plugin has to be at, by its ID.
+    at: List<(String, VersionReq)> = List<(String, VersionReq)>()
+    // What no release of a plugin may need: its ID, the other plugin's and the versions.
+    without: List<(String, String, String)> = List<(String, String, String)>()
+}
+
+impl Narrowed {
+    fn holds(self, id: String) -> bool {
+        for (held, _) in self.at {
+            if held == id { return true }
+        }
+        return false
+    }
+
+    fn allows(self, r: Release, minecraft: String) -> bool {
+        for (id, req) in self.at {
+            if id != r.id { continue }
+            let v = match Version.parse(r.version.copy()) { ok(v) => v, err(_) => return false }
+            if not req.matches(v) { return false }
+        }
+        for (id, dep, req) in self.without {
+            if id == r.id and needs(r, minecraft.copy()).contains((dep.copy(), req.copy())) { return false }
+        }
+        return true
+    }
+
+    // The plans to try after one of this that `r` refused. Every plan this allows that can go in is
+    // among those they allow, as either what was needed is at a version that does, or what needed it
+    // is a release that doesn't.
+    fn after(self, r: Refused) -> List<Narrowed> {
+        var out = List<Narrowed>()
+        if let dep = r.at {
+            var next = self.copy()
+            next.at.push(dep.copy())
+            out.push(next)
+        }
+        if let need = r.without {
+            var next = self.copy()
+            next.without.push(need.copy())
+            out.push(next)
+        }
+        return out
+    }
+}
+
 /// A checked index's releases, for the Minecraft version this server runs.
 pub struct Shelf {
     pub releases: List<Release>
@@ -353,12 +404,34 @@ impl Shelf {
     /// The release of `id` this server would take: the newest that runs here, at a version `req`
     /// takes, published after `after`.
     pub fn pick(self, id: String, req: VersionReq?, after: i64 = 0) -> Release? {
+        return self.pick_within(id, req, after, Narrowed {})
+    }
+
+    // Whether the store has what `r` needs of each plugin `within` holds to some versions. A release
+    // that's refused for certain isn't worth a plan.
+    fn can_have(self, r: Release, within: Narrowed) -> bool {
+        for (dep, req_text) in needs(r, self.minecraft.copy()) {
+            if not within.holds(dep.copy()) { continue }
+            let req = match VersionReq.parse(req_text.copy()) { ok(q) => q, err(_) => return false }
+            var found = false
+            for d in self.versions(dep.copy()) {
+                let v = match Version.parse(d.version.copy()) { ok(v) => v, err(_) => continue }
+                found = found or (req.matches(v) and runs_here(d, self.minecraft.copy()) and within.allows(d, self.minecraft.copy()))
+            }
+            if not found { return false }
+        }
+        return true
+    }
+
+    // `pick`, among the releases `within` allows.
+    fn pick_within(self, id: String, req: VersionReq?, after: i64, within: Narrowed) -> Release? {
         for r in self.versions(id) {
-            if r.order <= after or not runs_here(r, self.minecraft.copy()) { continue }
+            if r.order <= after or not runs_here(r, self.minecraft.copy()) or not within.allows(r, self.minecraft.copy()) { continue }
             if let want = req {
                 let v = match Version.parse(r.version.copy()) { ok(v) => v, err(_) => continue }
                 if not want.matches(v) { continue }
             }
+            if not self.can_have(r, within) { continue }
             return some(r.copy())
         }
         return none
@@ -467,6 +540,10 @@ impl PlanProblem {
 struct Refused {
     root: String
     why: PlanProblem
+    // What the next plans rule out: `at` keeps what was needed to versions that fit, and `without`
+    // drops the releases with that need. Each is only for a plugin that's brought along.
+    at: (String, VersionReq)? = none
+    without: (String, String, String)? = none
 }
 
 fn step_of(steps: List<Step>, id: String) -> Step? {
@@ -478,18 +555,21 @@ fn step_of(steps: List<Step>, id: String) -> Step? {
 
 // `wanted`, and after them the plugins they need that aren't installed, each at the newest version
 // that fits, or why they can't go in: a need that can't be met, or an installed plugin that the
-// new versions would break. An installed plugin that wasn't asked for is never changed.
-fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>) -> List<Step> ! Refused {
+// new versions would break. An installed plugin that wasn't asked for is never changed. Those it
+// brings along are ones `within` allows.
+fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>, within: Narrowed) -> List<Step> ! Refused {
     var steps = wanted.copy()
     var i: usize = 0
     while i < steps.len() {
         let s = steps[i].copy()
+        let asked_for = i < wanted.len()
         i += 1
         for (dep, req_text) in needs(s.release, shelf.minecraft.copy()) {
             let shown_req = shown(req_text.copy())
+            let without: (String, String, String)? = if asked_for { none } else { some((s.release.id.copy(), dep.copy(), req_text.copy())) }
             let req = match VersionReq.parse(req_text.copy()) {
                 ok(r) => r,
-                err(_) => fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req) },
+                err(_) => fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req), without: without },
             }
             let there: (Version, String)? = if let other = step_of(steps, dep.copy()) {
                 match Version.parse(other.release.version.copy()) {
@@ -508,12 +588,14 @@ fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>) -> Lis
                             if req.matches(d.number) { root = other.root.copy() }
                         }
                     }
-                    fail Refused { root: root, why: PlanProblem.Wrong(release_name(s.release), dep.copy(), shown_req, shown(text)) }
+                    let brought = step_of(steps, dep.copy()) != none and step_of(wanted, dep.copy()) == none
+                    let at: (String, VersionReq)? = if brought { some((dep.copy(), req)) } else { none }
+                    fail Refused { root: root, why: PlanProblem.Wrong(release_name(s.release), dep.copy(), shown_req, shown(text)), at: at, without: without }
                 }
                 continue
             }
-            let found = shelf.pick(dep.copy(), some(req)) else {
-                fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req) }
+            let found = shelf.pick_within(dep.copy(), some(req), 0, within) else {
+                fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req), without: without }
             }
             steps.push(Step { release: found, root: s.root.copy() })
         }
@@ -529,14 +611,42 @@ fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>) -> Lis
             // version that goes in has to be one it takes.
             let held = if let o = old { need.req.matches(o.number) } else { true }
             if held and not need.req.matches(new) {
-                fail Refused { root: s.root.copy(), why: PlanProblem.Wrong(shown(d.name.copy()), need.id.copy(), shown(need.req.text.copy()), s.release.version.copy()) }
+                let at: (String, VersionReq)? = if step_of(wanted, need.id.copy()) == none { some((need.id.copy(), need.req.copy())) } else { none }
+                fail Refused { root: s.root.copy(), why: PlanProblem.Wrong(shown(d.name.copy()), need.id.copy(), shown(need.req.text.copy()), s.release.version.copy()), at: at }
             }
         }
     }
     return steps
 }
 
-/// What `/plugin install <asked>` puts in: the plugin, and those it needs that aren't here.
+// `settled`, or where the newest versions don't go together, a plan with older ones of the plugins
+// that are brought along (CAL-2698). Plans that leave out the least are tried first, as many as
+// `tries` has left, and the first one even when it has none. If none can go in, it's the first
+// one's refusal.
+fn fitted(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>, tries: mut usize) -> List<Step> ! Refused {
+    let first = match settled(shelf, disk, wanted, Narrowed {}) {
+        ok(steps) => return steps,
+        err(r) => r,
+    }
+    if tries > 0 { tries -= 1 }
+    var plans = Narrowed {}.after(first)
+    var at: usize = 0
+    while tries > 0 and at < plans.len() {
+        let within = plans[at].copy()
+        at += 1
+        tries -= 1
+        match settled(shelf, disk, wanted, within) {
+            ok(steps) => return steps,
+            err(r) => {
+                for next in within.after(r) { plans.push(next.copy()) }
+            },
+        }
+    }
+    fail first
+}
+
+/// What `/plugin install <asked>` puts in: the plugin, and those it needs that aren't here, at
+/// versions that go together.
 pub fn plan_install(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, asked: String) -> List<Step> ! PlanProblem {
     let parts = asked.trim().split("@")
     let id = parts[0].copy()
@@ -569,7 +679,8 @@ pub fn plan_install(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, ask
         let newest = shelf.pick(id.copy(), none) else fail PlanProblem.NotForServer(id, shelf.minecraft.copy())
         newest
     }
-    return match settled(shelf, disk, [Step { release: release, root: id.copy() }]) {
+    var tries = PLANS_TRIED
+    return match fitted(shelf, disk, [Step { release: release, root: id.copy() }], mut tries) {
         ok(steps) => steps,
         err(r) => fail r.why,
     }
@@ -599,6 +710,39 @@ pub fn standing(index: Index, shelf: Shelf, d: InstalledPlugin) -> Standing {
     return out
 }
 
+// Why the update `s` can't go in whichever of `wanted` do, or none where it may: something it needs
+// is installed, or in the store, at no version it takes, or an installed plugin that isn't updated
+// takes only the old one.
+fn stuck(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>, s: Step) -> PlanProblem? {
+    for (dep, req_text) in needs(s.release, shelf.minecraft.copy()) {
+        let missing = PlanProblem.Missing(release_name(s.release), dep.copy(), shown(req_text.copy()))
+        let req = match VersionReq.parse(req_text.copy()) { ok(r) => r, err(_) => return some(missing) }
+        let d = installed_as(disk, dep.copy()) else {
+            if shelf.pick(dep.copy(), some(req)) == none { return some(missing) }
+            continue
+        }
+        if req.matches(d.number) { continue }
+        var version = d.version.copy()
+        if let other = step_of(wanted, dep.copy()) {
+            version = other.release.version.copy()
+            if let ok(v) = Version.parse(version.copy()) {
+                if req.matches(v) { continue }
+            }
+        }
+        return some(PlanProblem.Wrong(release_name(s.release), dep.copy(), shown(req_text.copy()), shown(version)))
+    }
+    let new = match Version.parse(s.release.version.copy()) { ok(v) => v, err(_) => return none }
+    let old = installed_as(disk, s.release.id.copy()) else return none
+    for d in disk {
+        if step_of(wanted, d.id.copy()) != none { continue }
+        for need in d.depends {
+            if need.soft or need.id != s.release.id or not need.req.matches(old.number) or need.req.matches(new) { continue }
+            return some(PlanProblem.Wrong(shown(d.name.copy()), need.id.copy(), shown(need.req.text.copy()), s.release.version.copy()))
+        }
+    }
+    return none
+}
+
 /// The updates `/plugin update` puts in, all of them or only that of `only`, and why each plugin
 /// left out of all of them was.
 pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only: String?) -> (List<Step>, List<PlanProblem>) ! PlanProblem {
@@ -610,7 +754,8 @@ pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only
         let s = standing(index, shelf, d)
         if not s.listed { fail PlanProblem.NotFromStore(id.copy()) }
         let next = s.next else fail PlanProblem.Newest(shown(d.name.copy()), d.version.copy())
-        return match settled(shelf, disk, [Step { release: next.copy(), from: d.version.copy(), root: id.copy() }]) {
+        var tries = PLANS_TRIED
+        return match fitted(shelf, disk, [Step { release: next.copy(), from: d.version.copy(), root: id.copy() }], mut tries) {
             ok(steps) => (steps, []),
             err(r) => fail r.why,
         }
@@ -627,8 +772,22 @@ pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only
             wanted.push(Step { release: next, from: d.version.copy(), root: d.id.copy() })
         }
     }
+    // One count of plans for the whole update, however many are left out (CAL-2762).
+    var tries = PLANS_TRIED
     loop {
-        match settled(shelf, disk, wanted) {
+        // Those that can't go in either way take no plans from the others. With one left out, more
+        // may be stuck.
+        var more = true
+        while more {
+            more = false
+            for s in wanted.copy() {
+                let why = stuck(shelf, disk, wanted, s) else continue
+                left.push(why)
+                wanted.retain(|w| w.release.id != s.release.id)
+                more = true
+            }
+        }
+        match fitted(shelf, disk, wanted, mut tries) {
             ok(steps) => return (steps, left),
             err(r) => {
                 let gone = r.root.copy()

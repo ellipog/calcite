@@ -412,7 +412,7 @@ A mob died.
 
 ## entity_heal
 
-A living entity is about to heal. The server doesn't fire this event yet.
+A player is about to heal. Other entities don't fire it yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -421,8 +421,8 @@ A living entity is about to heal. The server doesn't fire this event yet.
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
-| `amount` | `f32` | yes | Health points. |
-| `reason` | `str` | no | Why, such as `regen`, `eating` or `magic`. |
+| `amount` | `f32` | yes | Health points, finite and at least 0. |
+| `reason` | `str` | no | Why: `eating`, `peaceful`, `regen`, `magic` or `wither`. |
 
 ## effect_apply
 
@@ -465,7 +465,7 @@ A projectile hit an entity or a block. Cancelling lets it pass. The server doesn
 
 ## explosion
 
-An explosion is about to break blocks and hurt entities. The server doesn't fire this event yet.
+An explosion is about to break blocks and hurt entities. Cancelling stops all of it, its sound included. A handler may take blocks out of `blocks`; any it adds are ignored. Changing `power` works out the blocks again, and `blocks` is ignored then. To keep explosions off a place, `world_guards_set` does it without a call.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ An explosion is about to break blocks and hurt entities. The server doesn't fire
 | `power` | `f32` | yes | Its power. |
 | `blocks` | `list:block_pos` | yes | The blocks it breaks. |
 | `entities` | [`list:handle:entity`](README.md#handles) | no | The entities it reaches. |
+| `cause` | `i32` | no | What kind of explosion it is, as `world_guards_set` numbers causes: 4 for TNT, 5 for a creeper, 6 for a fireball, 7 for the wither and 8 for any other. Hosts from 1.11 on send it. Optional. |
+| `source` | `str` | no | The type of the entity that exploded, such as `minecraft:tnt`, or empty for none, as with a bed. Hosts from 1.11 on send it. Optional. |
+| `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.11 on send it. Optional. |
 
 ## entity_target
 
@@ -494,7 +497,7 @@ A mob is choosing a new target. The server doesn't fire this event yet.
 
 ## portal_use
 
-An entity is about to go through a portal. The server doesn't fire this event yet.
+A player is about to go through a portal, before the way out is built. Other entities don't fire it yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -504,7 +507,7 @@ An entity is about to go through a portal. The server doesn't fire this event ye
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
-| `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. |
+| `to` | [`handle:world`](README.md#handles) | no | The world it goes to. |
 
 ## chunk_load
 
@@ -596,11 +599,11 @@ A world's weather is changing.
 
 ## tick_start
 
-A tick is starting. A region handler can subscribe, but the server fires it only in the global phase today.
+A tick is starting.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | no | `core` |
+| 39 | 1.0 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1098,3 +1101,119 @@ A player's final equipment at the plugin barrier. The first observation, respawn
 | `before` | `nbt` | no | Previous equipment by slot, or an empty compound on a fresh snapshot. |
 | `after` | `nbt` | no | Current stacks keyed by mainhand, offhand, feet, legs, chest, head, body and saddle. |
 | `unavailable` | `bool` | no | True if the current equipment cannot fit an event. Both compounds are empty. Discard prior bonuses and wait for a fresh snapshot. Optional. |
+
+## player_action
+
+A committed gameplay action. This observation cannot cancel the action. Optional context belongs to this action only. A target ID is a world-local snapshot, never a persistent handle.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 73 | 1.10 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who acted. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it happened. |
+| `action` | `str` | no | The action key. See the events guide for supported values. |
+| `tick` | `i64` | no | The server tick of the action. |
+| `x` | `f64` | no | Player x coordinate. |
+| `y` | `f64` | no | Player y coordinate. |
+| `z` | `f64` | no | Player z coordinate. |
+| `target` | `i32` | no | Runtime entity ID at the time of the action. Optional. |
+| `item` | `str` | no | Item registry key associated with the action. Optional. |
+| `weapon` | `str` | no | Registry key of the bow or crossbow that fired the projectile, when provided. Optional. |
+| `slot` | `str` | no | Equipment slot of the repaired item. Optional. |
+| `amount` | `i32` | no | Durability restored by this repair, in points. Optional. |
+| `block` | `block_pos` | no | The target block, when the action has one. Optional. |
+
+## block_placed
+
+A block item successfully placed its primary block. Reports the resulting state after placement callbacks. Use block_place to cancel before the write.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 74 | 1.10 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who acted. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it happened. |
+| `pos` | `block_pos` | no | The primary placement position. |
+| `state` | `u32` | no | The live runtime state after placement. |
+| `against` | `block_pos` | no | The clicked block. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `item` | `str` | no | The original item registry key. |
+| `tick` | `i64` | no | The server tick of the action. |
+
+## piston_committed
+
+A piston started moving blocks. Destinations may contain moving blocks until the movement settles. Recheck the final state before activating a device.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 75 | 1.10 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it happened. |
+| `pos` | `block_pos` | no | The piston. |
+| `extending` | `bool` | no | Whether the piston extends. |
+| `blocks` | `list:block_pos` | no | Source positions in move order. |
+| `destinations` | `list:block_pos` | no | The destination of each source. |
+| `states` | `nbt` | no | Int array of source runtime state IDs in the same order. |
+| `destroyed` | `list:block_pos` | no | Positions destroyed by the move. |
+
+## player_attack_entity
+
+A player is about to hit an entity in reach with their own hand: a mob, another player, an item frame, a painting, an armor stand, a vehicle or anything else that can be hit. A sweep and a stab ask once for each entity they meet. Cancelling leaves the entity as it is, with no damage, knockback or fire. Projectiles don't ask.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
+## player_boxes_changed
+
+A player is in other tagged boxes of this plugin's own `world_guards_set` than a tick ago: they walked, rode, were teleported, changed worlds or joined, or the boxes themselves changed. Only the plugin whose boxes they are is told, once a tick at most, after the move. A player who leaves the server isn't told of as leaving boxes; `player_quit` is. To keep them in or out, refuse 45 or 46 in the box.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world they're in now, where the boxes they entered are. |
+| `change` | `nbt` | no | A compound of two int arrays of tags: `entered` and `left`. The boxes left may be of the world they were in before. |
+
+## player_experience_gain
+
+A player is about to gain experience from an orb or from a harvest collected with `instant_xp`, after Mending took its share. Cancelling gives none, and the orb is still used up. Commands, advancements and plugins don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `amount` | `i32` | yes | Experience points, at least 0. |
+| `reason` | `str` | no | Where they come from: `orb` or `mining`. |
+
+## player_level_change
+
+A player's level is no longer what plugins last knew, whatever changed it: experience, enchanting, an anvil, a command, a plugin, or respawning without it. Delivered at the next plugin barrier, with changes in between joined into one. Joining doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old_level` | `i32` | no | The level before. |
+| `new_level` | `i32` | no | The level now. |

@@ -1,0 +1,448 @@
+/// What changed in a world and what changed it, kept for the plugins that watch it: each block
+/// written, each block entity's data and each container slot, before and after, in the order the
+/// world changed. Plugins read it a page at a time from where they left off, so none of it is lost
+/// to a callback that had no time left, and a reader that fell too far behind is told how much it
+/// missed.
+module world.change_log
+
+import nbt.tag.{Tag}
+import world.world_causes.{CAUSE_OTHER}
+
+/// A block's state changed.
+pub const CHANGE_BLOCK: u8 = 0
+/// A block entity's data changed, and its block didn't.
+pub const CHANGE_DATA: u8 = 1
+/// A container's slot changed.
+pub const CHANGE_SLOT: u8 = 2
+
+/// An item was dropped or thrown into the world, picked up or sucked in, joined to another one, or
+/// lost. `before` is its UUID and the UUID of the one it joined, or zeros, and `after` the stack
+/// it's about.
+pub const CHANGE_ITEM_MADE: u8 = 3
+pub const CHANGE_ITEM_TAKEN: u8 = 4
+pub const CHANGE_ITEM_JOINED: u8 = 5
+pub const CHANGE_ITEM_GONE: u8 = 6
+
+/// An item frame, painting, armor stand, boat, minecart or end crystal was put into the world, or
+/// is gone from it. `before` is as for an item, and `after` the entity's data.
+pub const CHANGE_ENTITY_PUT: u8 = 7
+pub const CHANGE_ENTITY_GONE: u8 = 8
+
+/// The most changes kept for readers, and the most bytes of data among them.
+pub const MAX_CHANGES: usize = 262144
+pub const MAX_CHANGE_BYTES: usize = 33554432
+
+/// How many bytes each change takes in a page before its data, and the page's header.
+pub const CHANGE_BYTES: usize = 56
+pub const PAGE_BYTES: usize = 40
+
+// The most different causes one page names.
+const PAGE_CAUSES: usize = 4096
+
+/// Who or what changed a block, and what set that off.
+pub struct ChangeCause {
+    pub kind: i32 = CAUSE_OTHER
+    /// The player or entity behind it, as its UUID's halves.
+    pub actor: (i64, i64)? = none
+    /// The type of the entity or block that did it, such as `minecraft:creeper`.
+    pub by: String = ""
+    /// The plugin that did it.
+    pub plugin: String = ""
+    /// Where it comes from: the fluid a flow left, the fire that spread, the piston.
+    pub from: (i32, i32, i32)? = none
+}
+
+impl ChangeCause {
+    pub fn same(self, other: ChangeCause) -> bool {
+        return self.kind == other.kind and self.actor == other.actor and self.from == other.from and self.by == other.by and self.plugin == other.plugin
+    }
+}
+
+/// One change. `before` and `after` are the block entity's data or the slot's stack as binary NBT,
+/// empty for none.
+pub struct Change {
+    pub what: u8
+    pub slot: i32 = -1
+    pub tick: i64
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub old: u32
+    pub new: u32
+    pub before: List<u8> = []
+    pub after: List<u8> = []
+    // Which cause, counted from the log's first.
+    cause: i64 = 0
+}
+
+impl Change {
+    fn weight(self) -> usize {
+        return self.before.len() + self.after.len()
+    }
+}
+
+/// What happened to an item entity: one of the kinds above, the block it was in, its UUID, the one
+/// it joined, and how much of its stack it's about.
+pub struct ItemNote {
+    pub what: u8
+    pub at: (i32, i32, i32)
+    pub item: (i64, i64)
+    pub into: (i64, i64) = (0i64, 0i64)
+    pub stack: Tag
+    pub cause: ChangeCause = ChangeCause()
+}
+
+/// One world's changes. `on` while any plugin watches it, and nothing is kept while none does.
+pub struct ChangeLog {
+    pub on: bool = false
+    /// Whether what block entities hold is kept too, which costs a copy of each as it changes.
+    pub data: bool = false
+    /// Whether what happens to dropped items is kept too.
+    pub items: bool = false
+    /// Whether the entities players put up are kept too.
+    pub placed: bool = false
+    /// What the world is changing for now. Whoever starts something sets it and puts back what was
+    /// there, so what follows from a change is laid to the same cause.
+    pub cause: ChangeCause = ChangeCause()
+    // The oldest is change number `first`.
+    rows: Deque<Change> = Deque<Change>()
+    first: i64 = 1
+    bytes: usize = 0
+    // The oldest is cause number `cause_first`, the oldest change's.
+    causes: Deque<ChangeCause> = Deque<ChangeCause>()
+    cause_first: i64 = 0
+}
+
+fn put_i32(out: mut List<u8>, v: i32) {
+    for i in 0..4u32 { out.push(u8.wrap(u32.wrap(v) >> (i * 8))) }
+}
+
+fn put_i64(out: mut List<u8>, v: i64) {
+    for i in 0..8u32 { out.push(u8.wrap(u64.wrap(v) >> (i * 8))) }
+}
+
+fn put_text(out: mut List<u8>, text: String) {
+    put_i32(mut out, i32.wrap(text.len()))
+    out.extend(text.to_bytes())
+}
+
+fn cause_bytes(out: mut List<u8>, c: ChangeCause) {
+    put_i32(mut out, c.kind)
+    put_i32(mut out, (if c.actor != none { 1 } else { 0 }) | (if c.from != none { 2 } else { 0 }))
+    let (most, least) = c.actor ?? (0i64, 0i64)
+    put_i64(mut out, most)
+    put_i64(mut out, least)
+    let (x, y, z) = c.from ?? (0, 0, 0)
+    put_i32(mut out, x)
+    put_i32(mut out, y)
+    put_i32(mut out, z)
+    put_text(mut out, c.by)
+    put_text(mut out, c.plugin)
+}
+
+fn cause_len(c: ChangeCause) -> usize {
+    return 44 + c.by.len() + c.plugin.len()
+}
+
+fn change_bytes(out: mut List<u8>, r: Change, low: i64) {
+    put_i64(mut out, r.tick)
+    put_i32(mut out, r.x)
+    put_i32(mut out, r.y)
+    put_i32(mut out, r.z)
+    put_i32(mut out, i32.wrap(r.old))
+    put_i32(mut out, i32.wrap(r.new))
+    put_i32(mut out, r.slot)
+    put_i32(mut out, i32(r.what))
+    put_i32(mut out, i32.wrap(r.cause - low))
+    put_i32(mut out, i32.wrap(r.before.len()))
+    put_i32(mut out, i32.wrap(r.after.len()))
+    put_i64(mut out, 0)
+}
+
+impl ChangeLog {
+    /// The number the next change gets. A plugin that starts watching reads from here.
+    pub fn next(self) -> i64 {
+        return self.first + i64.wrap(self.rows.len())
+    }
+
+    /// Starts or stops keeping changes. What was kept goes with the last watcher, and the numbers
+    /// go on.
+    pub fn watch(mut self, on: bool) {
+        if self.on and not on {
+            self.first = self.next()
+            self.cause_first += i64.wrap(self.causes.len())
+            self.rows = Deque<Change>()
+            self.causes = Deque<ChangeCause>()
+            self.bytes = 0
+        }
+        self.on = on
+    }
+
+    /// Keeps a change, laid to the cause of now. One that leaves everything as it was isn't one.
+    pub fn record(mut self, change: own Change) {
+        if not self.on or (change.old == change.new and change.before == change.after) { return }
+        if self.causes.is_empty() or not self.causes[self.causes.len() - 1].same(self.cause) { self.causes.push_last(self.cause.copy()) }
+        self.keep(change)
+    }
+
+    /// `record`, but laid to `cause`.
+    pub fn record_as(mut self, change: own Change, cause: ChangeCause) {
+        if not self.on or (change.old == change.new and change.before == change.after) { return }
+        if self.causes.is_empty() or not self.causes[self.causes.len() - 1].same(cause) { self.causes.push_last(cause.copy()) }
+        self.keep(change)
+    }
+
+    // Keeps a change laid to the newest cause.
+    fn keep(mut self, change: own Change) {
+        var c = change
+        c.cause = self.cause_first + i64.wrap(self.causes.len()) - 1
+        self.bytes += c.weight()
+        self.rows.push_last(c)
+        while self.rows.len() > MAX_CHANGES or (self.bytes > MAX_CHANGE_BYTES and self.rows.len() > 1) { self.drop_oldest() }
+    }
+
+    pub fn record_item(mut self, n: ItemNote, tick: i64) {
+        if not (if n.what >= CHANGE_ENTITY_PUT { self.placed } else { self.items }) { return }
+        var ids = List<u8>()
+        for v in [n.item.0, n.item.1, n.into.0, n.into.1] { put_i64(mut ids, v) }
+        let (x, y, z) = n.at
+        self.record_as(Change { what: n.what, tick: tick, x: x, y: y, z: z, old: 0, new: 0, before: ids, after: tag_bytes(some(n.stack.copy())) }, n.cause)
+    }
+
+    fn drop_oldest(mut self) {
+        let gone = self.rows.pop_first() else return
+        self.bytes -= gone.weight()
+        self.first += 1
+        // With none left the last cause stays, which the next change may share.
+        let used = if self.rows.is_empty() { self.cause_first + i64.wrap(self.causes.len()) - 1 } else { self.rows[0].cause }
+        while self.cause_first < used {
+            _ = self.causes.pop_first()
+            self.cause_first += 1
+        }
+    }
+
+    /// Forgets what every reader has read, all before change number `upto`.
+    pub fn trim(mut self, upto: i64) {
+        while not self.rows.is_empty() and self.first < upto { self.drop_oldest() }
+    }
+
+    /// The changes from number `from` on, as many as fit in `room` bytes and `most` changes.
+    ///
+    /// A page starts with the `i64` number to read from next, the `i64` number of the first change
+    /// in it, the `i64` count missed because they were dropped unread, the `i64` count still
+    /// waiting after it, then the `u32` counts of changes and causes. Each change is `CHANGE_BYTES`:
+    /// the `i64` tick, `i32` x, y and z, `u32` old and new states, `i32` slot, `u32` kind of change,
+    /// `u32` cause, the `u32` lengths of its data before and after, and eight zero bytes. The
+    /// causes follow, then every change's data in turn. A change that takes more than `room` by
+    /// itself comes alone, so a reader never waits for it for good.
+    pub fn page(self, from: i64, most: usize, room: usize) -> List<u8> {
+        let end = self.next()
+        // 0 is wherever the oldest is, with nothing missed.
+        let start = from.max(self.first).min(end)
+        let missed = if from <= 0 { 0i64 } else { (start - from).max(0) }
+        var at = usize.wrap(start - self.first)
+        let begin = at
+        var used = PAGE_BYTES
+        var named = 0usize
+        var last = -1i64
+        var low = 0i64
+        while at < self.rows.len() and at - begin < most {
+            let cause = self.rows[at].cause
+            var need = CHANGE_BYTES + self.rows[at].weight()
+            if cause != last { need += cause_len(self.causes[usize.wrap(cause - self.cause_first)]) }
+            if at > begin and (used + need > room or (cause != last and named == PAGE_CAUSES)) { break }
+            if last < 0 { low = cause }
+            if cause != last { named += 1 }
+            last = cause
+            used += need
+            at += 1
+        }
+        let count = at - begin
+        var out = List<u8>()
+        out.reserve(used)
+        put_i64(mut out, start + i64.wrap(count))
+        put_i64(mut out, start)
+        put_i64(mut out, missed)
+        put_i64(mut out, end - start - i64.wrap(count))
+        put_i32(mut out, i32.wrap(count))
+        put_i32(mut out, i32.wrap(named))
+        for i in begin..at {
+            change_bytes(mut out, self.rows[i], low)
+        }
+        for i in 0..named { cause_bytes(mut out, self.causes[usize.wrap(low - self.cause_first) + i]) }
+        for i in begin..at {
+            out.extend(self.rows[i].before)
+            out.extend(self.rows[i].after)
+        }
+        return out
+    }
+}
+
+// What a block entity saves that someone put there, rather than what its own ticks count.
+fn kept_data() -> List<str> {
+    return ["front_text", "back_text", "is_waxed", "RecordItem", "Book", "Page", "patterns", "profile", "note_block_sound", "custom_name", "CustomName", "Command", "item", "sherds", "components", "lock", "name", "target", "pool", "final_state", "joint", "mode", "message", "metadata", "SpawnData", "SpawnPotentials", "exit_portal", "ExactTeleport", "LootTable", "primary_effect", "secondary_effect", "data", "disabled_slots", "auto"]
+}
+
+fn field_of(tag: Tag, key: str) -> Tag? {
+    let Tag.Compound(m) = tag else return none
+    if let found = m.find(key) { return some(found.copy()) }
+    return none
+}
+
+fn same_tag(a: Tag?, b: Tag?) -> bool {
+    let x = a else return b == none
+    let y = b else return false
+    return x.java_equals(y)
+}
+
+fn tag_bytes(tag: Tag?) -> List<u8> {
+    let t = tag else return []
+    var out = List<u8>()
+    if let err(_) = t.write_any(mut out) { return [] }
+    return out
+}
+
+// The stacks in `tag`'s slots, each without its slot.
+fn stacks_by_slot(tag: Tag) -> Map<i32, Tag> {
+    var out = Map<i32, Tag>()
+    let Tag.List(rows) = field_of(tag, "Items") else return out
+    for row in rows {
+        let Tag.Compound(fields) = row else continue
+        let Tag.Byte(slot) = fields.find("Slot") else continue
+        var stack = fields.copy()
+        _ = stack.remove("Slot")
+        out.insert(i32(slot) & 255, Tag.Compound(stack))
+    }
+    return out
+}
+
+fn copied(stacks: Map<i32, Tag>, slot: i32) -> Tag? {
+    if let stack = stacks.find(slot) { return some(stack.copy()) }
+    return none
+}
+
+/// What a block entity saved as `was` and now as `now` changed, each as a kind of change, a slot
+/// and the data before and after. One that came or went is all of its data; else each slot that
+/// changed, in order, then all of it where something else a player sets did.
+pub fn data_changes(was: Tag?, now: Tag?) -> List<(u8, i32, List<u8>, List<u8>)> {
+    var out = List<(u8, i32, List<u8>, List<u8>)>()
+    let before = was else {
+        if now != none { out.push((CHANGE_DATA, -1, [], tag_bytes(now))) }
+        return out
+    }
+    let after = now else {
+        out.push((CHANGE_DATA, -1, tag_bytes(some(before.copy())), []))
+        return out
+    }
+    if not same_tag(field_of(before, "Items"), field_of(after, "Items")) {
+        let (had, has) = (stacks_by_slot(before), stacks_by_slot(after))
+        for slot in 0..256 {
+            if not had.contains(slot) and not has.contains(slot) { continue }
+            let (a, b) = (copied(had, slot), copied(has, slot))
+            if not same_tag(a, b) { out.push((CHANGE_SLOT, slot, tag_bytes(a), tag_bytes(b))) }
+        }
+    }
+    for key in kept_data() {
+        if same_tag(field_of(before, key), field_of(after, key)) { continue }
+        out.push((CHANGE_DATA, -1, tag_bytes(some(before.copy())), tag_bytes(some(after.copy()))))
+        break
+    }
+    return out
+}
+
+fn number(bytes: List<u8>, at: usize, size: usize) -> i64 {
+    var v = 0u64
+    for i in 0..size { v |= u64(bytes[at + i]) << u32.wrap(i * 8) }
+    return i64.wrap(v)
+}
+
+fn stone(x: i32) -> Change {
+    return Change { what: CHANGE_BLOCK, tick: 5, x: x, y: 64, z: -3, old: 0, new: 1 }
+}
+
+@test
+fn nothing_is_kept_while_none_watch() {
+    var log = ChangeLog()
+    log.record(stone(1))
+    assert(log.next() == 1)
+    log.watch(true)
+    log.record(Change { what: CHANGE_BLOCK, tick: 5, x: 1, y: 1, z: 1, old: 7, new: 7 })
+    assert(log.next() == 1)
+    log.record(stone(1))
+    log.watch(false)
+    assert(log.next() == 2)
+    log.watch(true)
+    // What an earlier watcher left isn't there to read, and is counted.
+    let page = log.page(1, 10, 4096)
+    assert(number(page, 0, 8) == 2 and number(page, 16, 8) == 1 and number(page, 32, 4) == 0)
+}
+
+@test
+fn a_page_names_each_cause_once_and_carries_the_data() {
+    var log = ChangeLog()
+    log.watch(true)
+    log.cause = ChangeCause { kind: 13, by: "minecraft:water", from: some((1, 2, 3)) }
+    log.record(stone(1))
+    log.record(stone(2))
+    log.cause = ChangeCause { kind: 1, actor: some((9i64, 8i64)) }
+    log.record(Change { what: CHANGE_SLOT, slot: 4, tick: 6, x: 0, y: 0, z: 0, old: 3, new: 3, before: [1, 2], after: [3] })
+    let page = log.page(1, 10, 4096)
+    assert(number(page, 0, 8) == 4 and number(page, 24, 8) == 0)
+    assert(number(page, 32, 4) == 3 and number(page, 36, 4) == 2)
+    let third = PAGE_BYTES + 2 * CHANGE_BYTES
+    assert(number(page, third + 28, 4) == 4 and number(page, third + 32, 4) == 2 and number(page, third + 36, 4) == 1)
+    let n = page.len()
+    assert(page[n - 3] == 1 and page[n - 2] == 2 and page[n - 1] == 3)
+    assert(n == PAGE_BYTES + 3 * CHANGE_BYTES + 44 + 15 + 44 + 3)
+    // A page that stops short says where to go on, and what waits.
+    let short = log.page(2, 1, 4096)
+    assert(number(short, 0, 8) == 3 and number(short, 24, 8) == 1 and number(short, 36, 4) == 1)
+    // One that takes more than a page by itself comes alone, and the next is read after it.
+    let alone = log.page(1, 10, 100)
+    assert(number(alone, 0, 8) == 2 and number(alone, 32, 4) == 1 and alone.len() > 100)
+    assert(log.page(4, 10, PAGE_BYTES).len() == PAGE_BYTES)
+}
+
+@test
+fn a_reader_left_behind_is_told_what_it_missed() {
+    var log = ChangeLog()
+    log.watch(true)
+    let n = i32.wrap(MAX_CHANGES) + 1000
+    for i in 0..n {
+        if i % 100 == 0 { log.cause = ChangeCause { kind: 13, from: some((i, 0, 0)) } }
+        log.record(stone(i))
+    }
+    let page = log.page(1, 1, 4096)
+    assert(number(page, 16, 8) == 1000 and number(page, 8, 8) == 1001 and number(page, PAGE_BYTES + 8, 4) == 1000)
+    // Its cause is still the one it had.
+    assert(number(page, PAGE_BYTES + CHANGE_BYTES + 24, 4) == 1000)
+    log.trim(i64(n) - 4)
+    assert(log.rows.len() == 5 and log.page(i64(n), 9, 4096).len() > PAGE_BYTES)
+}
+
+fn chest(items: List<(i32, str, i32)>, cooldown: i32) -> Tag {
+    var rows = List<Tag>()
+    for (slot, id, count) in items {
+        var row = JavaHashMap<String, Tag>()
+        row.insert(String("Slot"), Tag.Byte(i8.wrap(slot)))
+        row.insert(String("id"), Tag.Str(String(id)))
+        row.insert(String("count"), Tag.Int(count))
+        rows.push(Tag.Compound(row))
+    }
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("Items"), Tag.List(rows))
+    m.insert(String("TransferCooldown"), Tag.Int(cooldown))
+    return Tag.Compound(m)
+}
+
+@test
+fn a_container_tells_its_slots_apart_from_its_timers() {
+    let was = chest([(0, "minecraft:stone", 3), (5, "minecraft:dirt", 1)], 8)
+    assert(data_changes(some(was.copy()), some(chest([(5, "minecraft:dirt", 1), (0, "minecraft:stone", 3)], 1))).is_empty())
+    let moved = data_changes(some(was.copy()), some(chest([(0, "minecraft:stone", 2), (6, "minecraft:dirt", 1)], 8)))
+    assert(moved.len() == 3)
+    assert(moved[0].1 == 0 and moved[1].1 == 5 and moved[1].3.is_empty() and moved[2].1 == 6 and moved[2].2.is_empty())
+    let gone = data_changes(some(was.copy()), none)
+    assert(gone.len() == 1 and gone[0].0 == CHANGE_DATA and gone[0].3.is_empty() and not gone[0].2.is_empty())
+    assert(data_changes(none, none).is_empty())
+}

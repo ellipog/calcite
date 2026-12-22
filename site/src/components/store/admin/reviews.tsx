@@ -11,10 +11,12 @@ import { number, size } from '@/lib/store/format';
 import { directoryText, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { Crystal } from '../art';
 import { useStore } from '../context';
+import { CreatorName } from '../creator-name';
 import { Icon } from '../icons';
+import { SharpImage } from '../sharp-image';
 import { Requirement, useAdmin } from './shell';
 
-const named = (n: Named, fallback: string) => (n.login ? `@${n.login}` : fallback);
+const named = (n: Named, fallback: string) => <CreatorName name={n.login ? `@${n.login}` : fallback} verified={n.verified} />;
 
 function Rows({ rows }: { rows: [string, ReactNode][] }) {
 	if (!rows.length) return null;
@@ -331,8 +333,7 @@ function MediaReview({ media, onDone }: { media: PendingMedia; onDone: () => Pro
 			{src && (media.kind === 'trailer' ? (
 				<video className="review-media" src={src} controls preload="metadata" aria-label={kind} />
 			) : (
-				// eslint-disable-next-line @next/next/no-img-element
-				<img className="review-media" src={src} alt={media.alt || kind} />
+				<SharpImage className="review-media" src={src} alt={media.alt || kind} width={media.width} height={media.height} pixels={media.pixels} />
 			))}
 			{media.alt && <p>{directoryText(media.alt)}</p>}
 			<form onSubmit={submit}>

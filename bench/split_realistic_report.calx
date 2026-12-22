@@ -1,126 +1,218 @@
 module bench.split_realistic_report
 
-import std.env.{args}
-import std.fs.{glob, read_text, write_text}
+// Turns the folders `split_realistic run` wrote into the tables in bench/split-realistic.md, a chart
+// spec for each comparison and one results file.
+
+import std.env.{args, variable}
+import std.fs.{read_text, write_text}
 import std.json
 import std.json.{Json}
+import std.time.{Timestamp}
+import bench.kit.{calx_info, machine, median_f64, sorted_f64}
+import bench.split_realistic_stats.{change_of}
 
-const MODES: [(str, str); 6] = [("whole", "WHOLE"), ("split-1", "Split 1"), ("split-2", "Split 2"), ("split-4", "Split 4"), ("split-8-shared", "Split 8 (shared CPUs)"), ("split-16", "Split 16")]
+const LABELS: [(str, str); 7] = [("whole", "WHOLE"), ("split-1", "Split 1"), ("split-2", "Split 2"), ("split-4", "Split 4"), ("split-8-shared", "Split 8 (shared CPUs)"), ("split-8", "Split 8"), ("split-16", "Split 16")]
+const TIMES: [str; 4] = ["mean", "p50", "p95", "p99"]
+const NOISE: [str; 3] = ["load", "waited", "ghz"]
 
-struct Range {
-    min: f64
-    median: f64
-    max: f64
+// One mode, by round, in order: its tick times by `TIMES`, how busy the machine was by `NOISE`, its
+// time in each phase, and what WHOLE's ticks and its own took, by turn.
+struct Mode {
+    name: String
+    label: String
+    times: List<List<f64>>
+    noise: List<List<f64>>
+    phases: LinkedMap<String, List<f64>>
+    turns: List<List<(f64, f64)>>
 }
 
-fn spread(samples: own List<f64>) -> Range {
-    var values = samples
-    values.sort_by(|a, b| a.total_cmp(b))
-    let n = values.len()
-    return Range { min: values[0], median: (values[(n - 1) / 2] + values[n / 2]) / 2.0, max: values[n - 1] }
-}
-
-fn report(csv: String, spec: String) {
-    let lines = read_text(csv)!!.trim().lines()
-    var mode_count = MODES.len() - 1
-    for line in lines[1..] {
-        let cells = line.split(",")
-        assert(cells.len() == 6, line)
-        if cells[1] == "split-16" { mode_count = MODES.len() }
+// One mode's rows of `file`, over all of a comparison's run folders.
+fn rows(dirs: List<String>, file: str, mode: str) -> List<List<String>> {
+    var out = List<List<String>>()
+    for dir in dirs {
+        for line in read_text("{dir}/{file}")!!.trim().lines()[1..] {
+            let row = line.split(",")
+            if row[1] == mode { out.push(row) }
+        }
     }
-    var categories = List<String>()
-    println("| Mode | Mean | p50 | p95 | p99 |")
-    println("| --- | ---: | ---: | ---: | ---: |")
-    for mode_index in 0..mode_count {
-        let (mode, label) = MODES[mode_index]
-        var columns: List<List<f64>> = [[], [], [], []]
-        var rounds = Set<usize>()
-        for line in lines[1..] {
-            let cells = line.split(",")
-            if cells[1] != mode { continue }
-            let round = usize.parse(cells[0])!
-            assert(not rounds.contains(round), "duplicate round {round} for {mode}")
-            rounds.insert(round)
-            for i in 0..columns.len() { columns[i].push(f64.parse(cells[i + 2])!) }
+    return out
+}
+
+// The numbers in `file` for one mode, a list for each column, with a row for every round in order.
+fn columns(dirs: List<String>, file: str, mode: str, count: usize) -> List<List<f64>> {
+    var out = List<List<f64>>()
+    for _ in 0..count { out.push([]) }
+    for (i, row) in rows(dirs, file, mode).enumerate() {
+        assert(usize.parse(row[0])! == i + 1, "{file}: round {row[0]} of {mode} comes where round {i + 1} should")
+        for k in 0..count { out[k].push(f64.parse(row[2 + k])!) }
+    }
+    return out
+}
+
+// What WHOLE's ticks took around each of a mode's turns, and the mode's own in it, in ms, by round,
+// then turn.
+fn beside_whole(dirs: List<String>, mode: str) -> List<List<(f64, f64)>> {
+    var out = List<List<(f64, f64)>>()
+    for row in rows(dirs, "turns.csv", mode) {
+        let round = usize.parse(row[0])!
+        while out.len() < round { out.push([]) }
+        out[round - 1].push((f64.parse(row[4])!, f64.parse(row[3])!))
+    }
+    return out
+}
+
+// How much longer a mode's ticks took than WHOLE's in each round, in percent.
+fn by_round(mode: Mode) -> List<f64> {
+    return mode.turns.map(|round| change_of([round.copy()]).percent().0)
+}
+
+// The modes of a comparison, WHOLE first. Every mode is in every round.
+fn read_runs(dirs: List<String>) -> List<Mode> {
+    var modes = List<Mode>()
+    var rounds = 0usize
+    for (name, shown) in LABELS {
+        let times = columns(dirs, "timings.csv", name, TIMES.len())
+        if times[0].is_empty() { continue }
+        if modes.is_empty() { rounds = times[0].len() }
+        assert(times[0].len() == rounds, "{name} has {times[0].len()} rounds, not {rounds}")
+        var phases = LinkedMap<String, List<f64>>()
+        for row in rows(dirs, "phases.csv", name) {
+            if not phases.contains(row[2]) { phases.insert(row[2].copy(), List<f64>()) }
+            phases[row[2]].push(f64.parse(row[3])!)
         }
-        assert(rounds.len() >= 5 and rounds.len() * mode_count == lines.len() - 1, "incomplete rounds for {mode}")
-        for i in 1..=rounds.len() { assert(rounds.contains(i), "missing round {i} for {mode}") }
-        var row = "| {label} |"
-        var percentiles = List<String>()
-        for i in 0..columns.len() {
-            let r = spread(columns[i].copy())
-            row.push_str(" {r.median:.2} ({r.min:.2}–{r.max:.2}) |")
-            if i == 1 or i == 2 { percentiles.push("{r.median}") }
+        for (phase, ms) in phases { assert(ms.len() == rounds, "{name} has {phase} in {ms.len()} of {rounds} rounds") }
+        let turns = beside_whole(dirs, name)
+        assert(name == "whole" or turns.filter(|round| round.len() >= 2).len() == rounds, "{name} doesn't have turns in all {rounds} rounds")
+        modes.push(Mode { name: String(name), label: String(shown), times: times, noise: columns(dirs, "noise.csv", name, NOISE.len()), phases: phases, turns: turns })
+    }
+    assert(modes.len() >= 2 and modes[0].name == "whole", "a comparison needs WHOLE and a split mode")
+    assert(rounds >= 3, "a comparison needs at least three rounds")
+    return modes
+}
+
+fn signed(value: f64, decimals: i32) -> String {
+    let sign = if value > 0.0 { "+" } else { "" }
+    return if decimals == 1 { "{sign}{value:.1}" } else { "{sign}{value:.2}" }
+}
+
+fn timing_table(modes: List<Mode>) {
+    println("| Mode | Mean | p50 | p95 | p99 | Mean against WHOLE (95% range) | By round |")
+    println("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for mode in modes {
+        var row = "| {mode.label} |"
+        for values in mode.times {
+            let s = sorted_f64(values)
+            row.push_str(" {median_f64(values):.1} ({s[0]:.1} to {s[s.len() - 1]:.1}) |")
         }
-        categories.push("\{\"name\":\"{label}\",\"values\":[{percentiles.join(",")}]\}")
+        if mode.name == "whole" {
+            row.push_str(" | |")
+        } else {
+            let (percent, low, high) = change_of(mode.turns).percent()
+            let rounds = sorted_f64(by_round(mode))
+            row.push_str(" {signed(percent, 1)}% ({signed(low, 1)} to {signed(high, 1)}) | {signed(rounds[0], 1)} to {signed(rounds[rounds.len() - 1], 1)} |")
+        }
         println(row)
     }
-    let chart = json.parse("\{\"type\":\"columns\",\"title\":\"Tick time by region layout and worker pool\",\"width\":1024,\"unit\":\"ms/tick\",\"decimals\":1,\"series\":[\{\"name\":\"p50\",\"pattern\":\"dither38\"\},\{\"name\":\"p95\",\"pattern\":\"solid\"\}],\"categories\":[{categories.join(",")}]\}")!
-    write_text(spec, json.pretty(chart, 2))!
 }
 
-fn field(object: Json, name: str) -> Json {
-    return object.get(String(name)) ?? panic("missing {name}")
-}
-
-fn number(object: Json, name: str) -> f64 {
-    if let Json.Int(n) = field(object, name) { return f64.nearest(n) }
-    panic("expected integer {name}")
-}
-
-fn string(object: Json, key: str) -> String {
-    if let Json.Str(value) = field(object, key) { return value }
-    panic("expected string {key}")
-}
-
-fn array(object: Json, key: str) -> List<Json> {
-    if let Json.Array(items) = field(object, key) { return items }
-    panic("expected array {key}")
-}
-
-fn profile(dir: String) -> (Map<String, f64>, Map<String, f64>) {
-    let files = glob("{dir}/debug/profiling/*.calcite-profile.json")!
-    assert(files.len() == 1, "{dir}: expected one profile")
-    let data = json.parse(read_text(files[0])!!) !
-    let ticks = number(data, "tick_count")
-    assert(ticks > 0.0, "{dir}: empty profile")
-    println("{dir}: {ticks} profile ticks")
-    let divisor = ticks * 1000000.0
-    var phases = Map<String, f64>()
-    for row in array(data, "phases") {
-        phases.insert(string(row, "id"), number(row, "total_ns") / divisor)
+// The split mode with the lowest median mean.
+fn fastest_split(modes: List<Mode>) -> usize {
+    var at = 1usize
+    for i in 2..modes.len() {
+        if median_f64(modes[i].times[0]) < median_f64(modes[at].times[0]) { at = i }
     }
-    var chunks = Map<String, f64>()
-    for dim in array(field(data, "tree"), "children") {
-        for phase in array(dim, "children") {
-            if string(phase, "name") != "chunks" { continue }
-            for row in array(phase, "children") {
-                let key = string(row, "name")
-                let sum = (chunks.get(key) ?? 0.0) + number(row, "total_ns") / divisor
-                chunks.insert(key, sum)
-            }
+    return at
+}
+
+// Every phase in every mode, those where the fastest split mode loses the most to WHOLE first.
+fn phase_table(modes: List<Mode>) {
+    let at = fastest_split(modes)
+    var losses = List<(String, f64)>()
+    for (phase, ms) in modes[at].phases {
+        let whole = if let base = modes[0].phases.find(phase) { median_f64(base) } else { 0.0 }
+        losses.push((phase.copy(), median_f64(ms) - whole))
+    }
+    losses.sort_by(|a, b| b.1.total_cmp(a.1))
+    println("| Phase | {modes.map(|m| m.label.copy()).join(" | ")} | {modes[at].label} less WHOLE |")
+    println("| --- |{" ---: |".repeat(modes.len() + 1)}")
+    for (phase, loss) in losses {
+        var row = "| {phase} |"
+        for mode in modes {
+            row.push_str(if let ms = mode.phases.find(phase) { " {median_f64(ms):.2} |" } else { " |" })
         }
+        println("{row} {signed(loss, 2)} |")
     }
-    return (phases, chunks)
 }
 
-fn phase_table(whole: Map<String, f64>, split: Map<String, f64>) {
-    var rows = List<(String, f64)>()
-    for (key, ms) in split { rows.push((key.copy(), ms)) }
-    rows.sort_by(|a, b| b.1.total_cmp(a.1))
-    println("| Phase | WHOLE | Split 4 |")
-    println("| --- | ---: | ---: |")
-    for (key, ms) in rows {
-        println("| {key} | {whole.get(key) ?? 0.0:.3} | {ms:.3} |")
+fn object(fields: List<(str, Json)>) -> Json {
+    var out = LinkedMap<String, Json>()
+    for (name, value) in fields { out.insert(String(name), value.copy()) }
+    return Json.Object(out)
+}
+
+fn chart(modes: List<Mode>, name: String) -> Json {
+    let series: List<(str, str)> = [("p50", "dither38"), ("p95", "solid")]
+    let categories = modes.map(|mode| object([("name", Json.Str(mode.label.copy())), ("values", numbers([median_f64(mode.times[1]), median_f64(mode.times[2])]))]))
+    return object([
+        ("type", Json.Str("columns")),
+        ("title", Json.Str("Tick time by region layout and worker pool, {name}")),
+        ("width", Json.Int(1024)),
+        ("unit", Json.Str("ms/tick")),
+        ("decimals", Json.Int(1)),
+        ("series", Json.Array(series.map(|s| object([("name", Json.Str(String(s.0))), ("pattern", Json.Str(String(s.1)))])))),
+        ("categories", Json.Array(categories)),
+    ])
+}
+
+fn numbers(values: List<f64>) -> Json {
+    return Json.Array(values.map(|v| Json.Float(v)))
+}
+
+// A comparison as the results file keeps it: what every server ran, and each mode's numbers by round.
+fn recorded(dirs: List<String>, modes: List<Mode>) -> Json {
+    let scenario = read_text("{dirs[0]}/scenario.json")!!
+    for dir in dirs { assert(read_text("{dir}/scenario.json")!! == scenario, "{dir} ran another scenario than {dirs[0]}") }
+    var by_mode = LinkedMap<String, Json>()
+    for mode in modes {
+        var kept = LinkedMap<String, Json>()
+        for (k, column) in TIMES.enumerate() { kept.insert(String(column), numbers(mode.times[k])) }
+        for (k, column) in NOISE.enumerate() { kept.insert(String(column), numbers(mode.noise[k])) }
+        var phases = LinkedMap<String, Json>()
+        for (phase, ms) in mode.phases { phases.insert(phase.copy(), numbers(ms)) }
+        kept.insert(String("phases"), Json.Object(phases))
+        if mode.name != "whole" {
+            let (percent, low, high) = change_of(mode.turns).percent()
+            kept.insert(String("percent_over_whole"), object([("mean", Json.Float(percent)), ("low", Json.Float(low)), ("high", Json.Float(high)), ("by_round", numbers(by_round(mode)))]))
+        }
+        by_mode.insert(mode.name.copy(), Json.Object(kept))
     }
+    var run = LinkedMap<String, Json>()
+    run.insert(String("scenario"), json.parse(scenario)!)
+    run.insert(String("modes"), Json.Object(by_mode))
+    return Json.Object(run)
 }
 
 pub fn main() {
     let argv = args()
-    assert(argv.len() == 3, "usage: split_realistic_report TIMINGS_CSV CHART_JSON PROFILE_DIR")
-    report(argv[0], argv[1])
-    let (whole, wc) = profile("{argv[2]}/whole")
-    let (split, sc) = profile("{argv[2]}/split-4")
-    phase_table(whole, split)
-    phase_table(wc, sc)
+    assert(argv.len() >= 3, "usage: split_realistic_report RESULTS_JSON COMMIT NAME=RUN_DIR[,RUN_DIR...]...")
+    var runs = LinkedMap<String, Json>()
+    for arg in argv[2..] {
+        let (name, folders) = arg.split_once("=") ?? panic("{arg} isn't NAME=RUN_DIR")
+        let dirs = folders.split(",")
+        let modes = read_runs(dirs)
+        println("### {name}\n")
+        timing_table(modes)
+        println()
+        phase_table(modes)
+        println()
+        write_text("{dirs[0]}/chart.json", "{json.pretty(chart(modes, name.copy()), 2)}\n")!
+        runs.insert(name.copy(), recorded(dirs, modes))
+    }
+    var out = LinkedMap<String, Json>()
+    out.insert(String("recorded"), Json.Str(unsafe { Timestamp.now() }.format("%Y-%m-%dT%H:%M:%SZ", 0)))
+    out.insert(String("commit"), Json.Str(argv[1].copy()))
+    out.insert(String("calx"), calx_info(variable("CALX") ?? String("calx")))
+    out.insert(String("machine"), machine())
+    out.insert(String("runs"), Json.Object(runs))
+    write_text(argv[0].copy(), "{json.pretty(Json.Object(out), 2)}\n")!
 }
