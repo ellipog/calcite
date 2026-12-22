@@ -2,11 +2,15 @@
 
 The fixture uses normal Overworld generation, seed 84756. Before timing, `/pregen` generates a 256-block radius at each of eight locations 1,024 blocks apart. Each site has a small walking platform, eight persistent pigs and sheep, and three observer/lamp clocks. Natural spawning and random tick speed stay at their defaults; the fixture starts with rain.
 
-Each leg copies the same saved fixture and starts a fresh server. One hundred TCP bots teleport into the eight sites, walk up to 16 blocks from their respective starting points, chat and send occasional use-item packets. A view and simulation distance of 10 keeps the walking paths and their chunk demand inside the pregenerated areas. The timed window is the last 200 ticks reported by `/mspt`, after 20 seconds of warmup and at least 200 additional game ticks. The harness rotates the starting mode each round.
+A round starts all the servers it compares, each with its own copy of the saved fixture and its own bots. They run side by side until every bot has its view, and then take turns. A server runs for two seconds, then it and its bots are stopped (`SIGSTOP`) while the others have their turns. So each has the server CPUs to itself while it runs, and what else the machine does falls on all of them alike. One hundred TCP bots teleport into the eight sites, walk up to 16 blocks from their respective starting points, chat and send occasional use-item packets. A view and simulation distance of 10 keeps the walking paths and their chunk demand inside the pregenerated areas.
+
+After ten turns each to warm up, every server has 20 timed turns (`CALCITE_REALISTIC_TURNS` sets another number, from 6 to 100). Its tick times and phases come from its local profiler. Only whole ticks count, and none that begin in the last 400 ms of a turn, as which of those fit depends on how long they take. A tick longer than that can still be left out when it begins sooner. Each of a server's turns is compared with the first server's turns just before and after it, weighted by how near each is. Each round starts one server later than the round before.
+
+The bots' clock stands still while they're stopped, so they chat and use items as often for each second their server runs as they would if it ran alone. Two things differ from a server that does. The time in the parts of chunk ticking isn't given, as the profiler only has their sums, with the time the server was stopped in them. And the crash guard is off, so the bots connect to the server itself, not through its supervisor.
 
 ## Run
 
-On Linux, use a quiet machine with CPUs 0 through 7 available and TCP port 25687 free. Run from the repository root with the pinned Calx toolchain. Each output directory must be new. Allow at least 35 GiB for the fixture, run directories and raw parity captures. Install the site dependencies before rendering the chart.
+This needs Linux, TCP ports 25687 to 25692 free, and about 1.5 GB of memory for each server a round compares. Run from the repository root with the pinned Calx toolchain. Each output directory must be new. A round deletes its copies of the world once it has run. Allow at least 35 GiB for the raw parity captures. Install the site dependencies before rendering the chart. On a machine that does other work at the same time, start the timing runs as [below](#on-a-busy-machine).
 
 ```sh
 mkdir -p build/bench/split-realistic
@@ -16,26 +20,29 @@ calx build --release src/rig/split_realistic_server.calx -o "$out/bench-server"
 calx build --release src/rig/swarm.calx -o "$out/swarm"
 calx run --release bench/split_realistic.calx -- prepare "$out/fixture" "$out/bench-server"
 calx run --release bench/split_realistic.calx -- run "$out/timing" "$out/fixture" "$out/bench-server" "$out/swarm"
-calx run --release bench/split_realistic.calx -- profile "$out/profile" "$out/fixture" "$out/bench-server" "$out/swarm"
 calx run --release bench/split_realistic.calx -- parity "$out/parity" "$out/fixture" "$out/bench-server" "$out/swarm" "$out/server"
-calx run --release bench/split_realistic_report.calx -- "$out/timing/timings.csv" "$out/chart.json" "$out/profile"
+calx run --release bench/split_realistic_report.calx -- "$out/results.json" "$(git rev-parse HEAD)" "100 bots=$out/timing"
 cd site
-bun run chart -- "../$out/chart.json" --both --out "../$out/split-realistic.png"
+bun run chart -- "../$out/timing/chart.json" --both --out "../$out/split-realistic.png"
 ```
 
-WHOLE uses the default tick path. The split modes run with `--live-region-actors`, which isn't finished and is off by default. The default rotation is WHOLE and split pools 1, 2, 4 and 8. The first four modes pin the server to CPUs 0–3 and the bots to 4–7. Split 8 pins both processes to 0–7, so it is not an isolated comparison with the others.
+`run` writes `timings.csv`, `phases.csv` and `noise.csv` with a row for each server and round, and `turns.csv` with each turn beside the first server's. `noise.csv` has the machine's load, the share of its own turns the server's tick thread waited for a CPU, and the clock speed of the server's CPUs. `summary.txt` gives each mode's change from the first one, for the tick and then for each phase, those that got slower first. It's the change of the mean over all turns, so the phases' changes add up to the tick's. Its 95% range allows for turns close together being alike, but not for rounds that differ as a whole, so the tick's change is also given by round. That shows how much it depends on where the mobs and bots of a round happen to go.
 
-Set `CALCITE_REALISTIC_SERVER_CPUS`, `CALCITE_REALISTIC_BOT_CPUS` and `CALCITE_REALISTIC_SHARED_CPUS` to override those CPU lists using `taskset -c` syntax. For a 32-CPU run, set the server and bot lists to `0-15` and `16-31`, respectively. Set the shared list to `0-31` for the shared comparison, and set `CALCITE_REALISTIC_SPLIT_16=1` to add split 16 to the rotation. Split 16 uses the separate server and bot lists.
+`run OUT FIXTURE BENCH_SERVER SWARM ROUNDS FIRST_ROUND` starts counting rounds at `FIRST_ROUND`, so one comparison can be several runs. The default is three rounds. The report takes their folders with commas between, `"100 bots=$out/timing-1,$out/timing-2"`, and can take several comparisons. Set `CALCITE_REALISTIC_BOTS` to a number of bots from 8 to 100.
+
+WHOLE uses the default tick path. The split modes run with `--live-region-actors`, which isn't finished and is off by default. The default modes are WHOLE and split pools 1, 2, 4 and 8. The first four pin the server to CPUs 0–3 and the bots to 4–7. The last, `split-8-shared`, pins both processes to 0–7, so it is not an isolated comparison with the others.
+
+Set `CALCITE_REALISTIC_SERVER_CPUS`, `CALCITE_REALISTIC_BOT_CPUS` and `CALCITE_REALISTIC_SHARED_CPUS` to override those CPU lists using `taskset -c` syntax. Set `CALCITE_REALISTIC_MODES` to the modes to time, up to six in all with the one to compare with first, from `whole`, `split-1`, `split-2`, `split-4`, `split-8`, `split-8-shared` and `split-16`. Only `split-8-shared` uses the shared list.
 
 ```sh
 CALCITE_REALISTIC_SERVER_CPUS=0-15 CALCITE_REALISTIC_BOT_CPUS=16-31 \
-  CALCITE_REALISTIC_SHARED_CPUS=0-31 CALCITE_REALISTIC_SPLIT_16=1 \
+  CALCITE_REALISTIC_MODES=whole,split-1,split-2,split-4,split-8,split-16 \
   calx run --release bench/split_realistic.calx -- run "$out/timing-32cpu" "$out/fixture" "$out/bench-server" "$out/swarm"
 ```
 
-`run` takes the number of rounds as a last argument, 5 by default and at least 5. Set `CALCITE_REALISTIC_BOTS` to a number of bots from 8 to 100.
+Use `ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [ROUNDS] [MODE]` to compare two builds of the benchmark executable in one mode, `split-4` by default, in the same way. It writes the same files, with the builds named `base` and `head`.
 
-Use `ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]` to compare two builds of the benchmark executable in one mode, `split-4` by default. Each of the five default blocks, or at least three, runs base, head, head and base legs. `timings.csv` lists each leg. `summary.txt` gives each build's median mean, p50 and p95, and the median of the per-block deltas (the head legs' average minus the base legs'). Each leg's world copy is deleted once the leg has run.
+Use `windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE]` for a change that can be switched while the server runs. Build the server with the change on only when `self.ticks / 20 % 2 == 1`. Each window of 20 ticks with it on is compared with the windows with it off just before and after, so both sides share the bots, the world and whatever else the machine does. `summary.txt` gives the change to the tick and to each phase as for `run`.
 
 `prepare FIXTURE SERVER [RADIUS] [flat]` pregenerates a radius of 256 blocks, or 512. With `flat` after the radius, it makes a flat world with random tick speed 48. Set `CALCITE_REALISTIC_VIEW` to a view and simulation distance from 2 to 10. A smaller distance puts a larger share of each region's chunks on its border.
 
@@ -43,11 +50,35 @@ Set `CALCITE_REALISTIC_HUB` to a spacing from 1 to 64 blocks to put every bot at
 
 Use `smoke OUT FIXTURE BENCH_SERVER SWARM MODE` for one leg without a timing CSV. For example, set `CALCITE_REALISTIC_BOTS=8` and use `split-16` to check that the harness launches the 16-worker mode before starting the full benchmark.
 
-The benchmark executable sets the Calx worker count and caps packet encoding at three threads in every mode. Timing runs do not record inputs or dump packets. The separate profile runs enable Calcite's local profiler after warmup. Parity records WHOLE with the benchmark executable and replays it on the unwrapped server, then records split at pool 4 and replays at pool 1. Each comparison checks the replay result and raw packet bytes, and removes both packet streams once they match, keeping them when they differ. See D21 and D52 in [the decisions](../docs/decisions.md).
+The benchmark executable sets the Calx worker count and caps packet encoding at three threads in every mode. Timing runs do not record inputs or dump packets. Parity records WHOLE with the benchmark executable and replays it on the unwrapped server, then records split at pool 4 and replays at pool 1. Each comparison checks the replay result and raw packet bytes, and removes both packet streams once they match, keeping them when they differ. See D21 and D52 in [the decisions](../docs/decisions.md).
+
+## On a busy machine
+
+Two rules, for a machine that builds and tests other things at the same time:
+
+- To compare two builds or two modes, use `ab` or `run`, whose servers take turns. Never compare runs made one after the other: on such a machine the same build took 45 to 74 ms from one run to the next.
+- For a change that can be switched while the server runs, use `windows`, with 1,200 ticks or more (`CALCITE_REALISTIC_TICKS`).
+
+Give the server's tick thread and each region worker a core of their own, with the server's other threads and the bots on other cores. When no CPU is idle, the server's own threads otherwise wake on the tick thread's CPU and take turns with it, which kept it waiting for 14 to 66% of the time. With `CALCITE_REALISTIC_OTHER_CPUS` set, the tick thread gets the first of `CALCITE_REALISTIC_SERVER_CPUS`, each region worker the next one, and every other thread of the server the CPUs in `CALCITE_REALISTIC_OTHER_CPUS`. List one CPU of each core first, and leave the second ones for modes with more workers than cores. A mode needs a server CPU for each worker, and `whole` has four. `split-8-shared` isn't pinned like this. The threads are pinned once the bots have their view, before the turns that warm the servers up, and a run stops with an error if one isn't on its CPUs when the timed turns begin.
+
+Run it as a systemd unit with a higher CPU weight than the other work. This is for 8 cores with two CPUs each, 0 to 15, and 16 cores with one, 16 to 31:
+
+```sh
+calx build --release bench/split_realistic.calx -o "$out/split-realistic"
+export CALCITE_REALISTIC_BOTS=40 CALCITE_REALISTIC_SERVER_CPUS=0,2,4,6,8,10,12,14 \
+  CALCITE_REALISTIC_OTHER_CPUS=16-19 CALCITE_REALISTIC_BOT_CPUS=20-31
+systemd-run --user --unit=split-realistic --wait --pipe --collect --same-dir -p CPUWeight=500 \
+  -E CALCITE_REALISTIC_BOTS -E CALCITE_REALISTIC_SERVER_CPUS -E CALCITE_REALISTIC_OTHER_CPUS -E CALCITE_REALISTIC_BOT_CPUS \
+  taskset -c 16-31 "$out/split-realistic" ab "$out/ab" "$out/fixture" "$out/base-server" "$out/head-server" "$out/swarm" 5 split-4
+```
+
+`systemctl --user stop split-realistic` ends it early.
+
+What this can't take away is the noise from the second CPU of each core, the shared cache, memory bandwidth and the clock speed. To see how much is left, give `ab` the same server twice. On an Intel Core i9-13900K at loads of 21 to 48, split 4 with 40 bots against itself came out at -0.8% (95% range -4.8 to +3.3) in one run of five rounds, and at -2.4% (-5.6 to +0.8) in another. Each took 12 minutes. The rounds on their own were between -8.3% and +4.0%. So a run like that can tell differences of about 5% or more.
 
 ## Results
 
-The historical runs below predate the fixed encoder cap. In those runs, changing the pool width also changed packet encoding capacity, so the comparisons do not isolate region-worker scaling.
+The historical runs below timed one server at a time, and predate the fixed encoder cap. In those runs, changing the pool width also changed packet encoding capacity, so the comparisons do not isolate region-worker scaling.
 
 Five rotating rounds on an eight-vCPU Intel Xeon Linux VM, using server revision `0530d6db9` and Calx `0.1.0-nightly.202612162121`. Values are the median per-leg statistic (minimum to maximum across rounds), in ms/tick.
 
@@ -70,7 +101,6 @@ Use a separate fixture to measure 40 bots on terrain pregenerated to a 512-block
 ```sh
 calx run --release bench/split_realistic.calx -- prepare "$out/fixture-wide" "$out/bench-server" 512
 CALCITE_REALISTIC_BOTS=40 calx run --release bench/split_realistic.calx -- run "$out/timing-40" "$out/fixture-wide" "$out/bench-server" "$out/swarm"
-CALCITE_REALISTIC_BOTS=40 calx run --release bench/split_realistic.calx -- profile "$out/profile-40" "$out/fixture-wide" "$out/bench-server" "$out/swarm"
 ```
 
 Five rotating rounds, in ms/tick. Values are the median per-leg statistic (minimum to maximum).
