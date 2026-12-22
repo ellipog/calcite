@@ -1027,3 +1027,13 @@ En spelares erfarenhet i början av återanropet. 12 byte, justerat till 4.
 | `level` | `i32` | 0 | Nuvarande nivå. |
 | `progress` | `f32` | 4 | Andelen av mätaren som är fylld mot nästa nivå. |
 | `total` | `i32` | 8 | Den lagrade räknaren `XpTotal`, oberoende av nivån och framsteget. |
+
+### WorldInfo
+
+En inläst värld och dess bygghöjd. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Världens handtag. |
+| `min_y` | `i32` | 8 | Lägsta Y för ett block. |
+| `height` | `i32` | 12 | Hur många block hög den är: högsta Y för ett block är `min_y + height - 1`. |

@@ -7,7 +7,7 @@ description: A ABI de plugins calcite_v1, gerada a partir de sua única definiç
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.15, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.16, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -96,10 +96,11 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | `worldgen` | 3 | `WorldgenCtx` | Uma thread de chunks: uma etapa de geração ou chamada de armazenamento. Não mantém estado e deriva a semente da do mundo, do plugin, do chunk e da etapa, então as chamadas podem rodar em qualquer ordem e em paralelo. |
 | `net` | 4 | `NetCtx` | Processamento de rede de uma conexão: consultas de estado, login, configuração, pacotes brutos e payloads personalizados, antes ou fora do tick da região. |
 | `storage` | 5 | `StorageCtx` | Thread de armazenamento de uma instância de provedor vinculada. Seu identificador de armazenamento não é válido em outras chamadas. |
+| `server` | 6 | `ServerCtx` | O servidor inteiro, em uma única thread enquanto nenhuma região é processada: cada evento, comando, tarefa, mensagem e resultado assíncrono de um plugin com `whole_world`, no lugar do escopo de região ou global. Qualquer jogador online, bloco e entidade, de qualquer região e mundo, conta como se estivesse nesta região. As mudanças de uma chamada aparecem em suas leituras seguintes e são aplicadas quando ela retorna, se tiver sucesso. Carregamento, descarregamento, provedores e serviços mantêm seus escopos habituais. Desde 1.16. |
 
 ## Tokens de contexto {#context-tokens}
 
-O token de contexto é um `u64` emitido pelo host a cada invocação: o slot nos bits 0 a 31, seu número de série nos bits 32 a 55, o escopo (1 região, 2 global, 3 geração de mundo, 4 rede, 5 armazenamento) nos bits 56 a 59 e os sinalizadores nos bits 60 a 63, sendo o bit 60 a marca da fase de carregamento. Toda função o recebe primeiro. Um token diferente daquele emitido para uma invocação ativa resulta em `stale_context`.
+O token de contexto é um `u64` emitido pelo host a cada invocação: o slot nos bits 0 a 31, seu número de série nos bits 32 a 55, o escopo (1 região, 2 global, 3 geração de mundo, 4 rede, 5 armazenamento, 6 servidor) nos bits 56 a 59 e os sinalizadores nos bits 60 a 63, sendo o bit 60 a marca da fase de carregamento. Toda função o recebe primeiro. Um token diferente daquele emitido para uma invocação ativa resulta em `stale_context`.
 
 ## Identificadores {#handles}
 
@@ -177,6 +178,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `mine_from_origin` | 25 | não | Permite que `try_break_as_player` atinja blocos fora do alcance normal a até 16 blocos da extração original. Também requer `mine_as_player`. Com `require-trusted-plugins=true`, as duas requerem concessões explícitas, mesmo para plugins confiáveis. |
 | `mining_observer` | 26 | não | Leia um histórico limitado de mineração e dos blocos exibidos nas proximidades. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `visibility_control` | 27 | não | Controla temporariamente uma visibilidade mais restrita para um jogador da região. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
+| `whole_world` | 28 | não | Alcança todos os jogadores, blocos e entidades do servidor a partir de qualquer chamada. Os eventos, comandos, tarefas, mensagens e resultados assíncronos do plugin rodam no escopo `server`, em uma única thread enquanto nenhuma região é processada. |
 
 ### Importações por capacidade {#imports-by-capability}
 

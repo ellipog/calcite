@@ -1027,3 +1027,13 @@ Spillerens erfaring ved starten av callbacken. 12 byte, justert til 4 byte.
 | `level` | `i32` | 0 | Nåværende nivå. |
 | `progress` | `f32` | 4 | Andelen av erfaringsmåleren som er fylt på vei mot neste nivå. |
 | `total` | `i32` | 8 | Den lagrede telleren `XpTotal`, uavhengig av nivå og fremdrift. |
+
+### WorldInfo
+
+En innlastet verden og byggehøyden dens. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handlet til verdenen. |
+| `min_y` | `i32` | 8 | Laveste Y for en blokk. |
+| `height` | `i32` | 12 | Hvor mange blokker høy den er: høyeste Y for en blokk er `min_y + height - 1`. |

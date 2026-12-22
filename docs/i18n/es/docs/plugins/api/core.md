@@ -15,7 +15,7 @@ La versión de la ABI del anfitrión. Si el plugin se compiló para una versión
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 0 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
@@ -29,7 +29,7 @@ Si el anfitrión ofrece una función (`host.has(feature)`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 1 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
@@ -47,7 +47,7 @@ Si se concedió una capacidad a este plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 2 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 2 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
@@ -65,7 +65,7 @@ El motivo del fallo de la última llamada de esta invocación, en forma de texto
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 3 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 3 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -79,7 +79,7 @@ Escribe una línea en el registro del servidor con el nombre del plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 4 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 4 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
@@ -98,7 +98,7 @@ El ID del plugin, tomado de su `plugin.toml`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 5 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 5 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ La entrada de la llamada actual del anfitrión, según su `CallKind`. El plugin 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 6 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 6 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Fija la salida de la llamada actual del anfitrión: el resultado de una operaci�
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 7 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 7 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
@@ -144,7 +144,7 @@ Lee hasta `len` bytes de un búfer temporal a partir de `offset`, para recuperar
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 8 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 8 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Libera un búfer temporal antes de que termine la invocación, que lo liberaría
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 9 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 9 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
@@ -182,7 +182,7 @@ Devuelve el resultado completo de la última llamada de esta invocación cuyo re
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 135 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 135 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

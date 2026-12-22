@@ -15,7 +15,7 @@ Obtiene el número de ranuras de un inventario.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 68 | 1.0 | region, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -33,7 +33,7 @@ La pila de objetos de una ranura.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 69 | 1.0 | region, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantáne
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 70 | 1.0 | region, server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Pone en cola una pantalla de cofre, yunque o tolva sin bloque asociado. Los clic
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 71 | 1.0 | region, server | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Construye una pila de objetos y valida sus componentes de datos con sus códecs.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 72 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Obtiene un componente de datos de una pila. Si la pila no lo modifica, se usa el
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 73 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Inicia el seguimiento de un menú virtual pendiente una sola vez durante la llam
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 221 | 1.4 | region, server | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edita una copia de las ranuras visibles de tu menú abierto. Los cambios se apli
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 222 | 1.4 | region, server | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Solicita el cierre de tu menú abierto. Solo se cierra tras una llamada correcta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 223 | 1.4 | region, server | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Cambia el título al editar un cofre virtual en seguimiento. El título y las ra
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 231 | 1.6 | region, server | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Lee el último número de entrega confirmado para este complemento y el remitent
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 237 | 1.6 | region, server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Prepara una entrega indivisible en las 36 ranuras del inventario y la barra ráp
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 238 | 1.6 | region, server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Sustituye las líneas descriptivas de este plugin en el inventario y el contened
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 246 | 1.7 | region, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);

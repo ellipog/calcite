@@ -1027,3 +1027,13 @@ A player's experience at the start of the callback. 12 bytes, aligned to 4.
 | `level` | `i32` | 0 | Current level. |
 | `progress` | `f32` | 4 | Fraction of the bar filled toward the next level. |
 | `total` | `i32` | 8 | The stored `XpTotal` counter, independent of the level and progress. |
+
+### WorldInfo
+
+A loaded world and its build height. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `min_y` | `i32` | 8 | The lowest block Y. |
+| `height` | `i32` | 12 | How many blocks high it is: the highest block Y is `min_y + height - 1`. |

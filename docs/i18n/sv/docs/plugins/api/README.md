@@ -7,7 +7,7 @@ description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugi
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.15, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.16, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -96,10 +96,11 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | `worldgen` | 3 | `WorldgenCtx` | En chunkarbetartråd: ett genereringssteg eller ett anrop till chunklagringen. Tillståndslös, och seedad per världsseed, plugin, chunk och steg, så anrop kan köras i vilken ordning som helst och parallellt. |
 | `net` | 4 | `NetCtx` | En anslutnings nätverkshantering: statusping, inloggning, konfiguration, råa paket och egna payloads, före eller utanför regionens tick. |
 | `storage` | 5 | `StorageCtx` | En låst leverantörsinstans lagringsarbetare. Dess lagringshandtag är inte giltigt i andra anrop. |
+| `server` | 6 | `ServerCtx` | Hela servern, på en tråd medan ingen region tickar: varje händelse, kommando, uppgift, meddelande och asynkront resultat för en plugin som har beviljats `whole_world`, i stället för region- eller global-omfånget. Alla spelare som är online, block och entiteter, i alla regioner och världar, räknas som i den här regionen. Ett anrops egna ändringar syns i dess senare läsningar och görs när det returnerar, om det lyckas. Inläsning, urladdning, leverantörer och tjänster behåller sina vanliga omfång. Kom i 1.16. |
 
 ## Kontexttokens {#context-tokens}
 
-Kontexttoken är en `u64` som värden skapar för varje anrop: anropsplatsen i bit 0 till 31, dess löpnummer i bit 32 till 55, omfånget (1 region, 2 global, 3 världsgenerering, 4 nät, 5 lagring) i bit 56 till 59, och flaggor i bit 60 till 63, där bit 60 markerar laddningsfasen. Varje funktion tar den först. En token som inte stämmer exakt med den token som värden skapade för ett pågående anrop ger `stale_context`.
+Kontexttoken är en `u64` som värden skapar för varje anrop: anropsplatsen i bit 0 till 31, dess löpnummer i bit 32 till 55, omfånget (1 region, 2 global, 3 världsgenerering, 4 nät, 5 lagring, 6 server) i bit 56 till 59, och flaggor i bit 60 till 63, där bit 60 markerar laddningsfasen. Varje funktion tar den först. En token som inte stämmer exakt med den token som värden skapade för ett pågående anrop ger `stale_context`.
 
 ## Handtag {#handles}
 
@@ -177,6 +178,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `mine_from_origin` | 25 | nej | Tillåter `try_break_as_player` utanför vanlig räckvidd inom 16 block från den ursprungliga brytningen. Kräver också `mine_as_player`. Med `require-trusted-plugins=true` krävs uttryckliga tilldelningar för båda, även för betrodda pluginer. |
 | `mining_observer` | 26 | nej | Läs begränsade observationer av brytning och av vilka block som visats i närheten. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `visibility_control` | 27 | nej | Styr tillfälligt striktare synlighet för en spelare. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
+| `whole_world` | 28 | nej | Nå alla spelare, block och entiteter på servern från alla anrop. Pluginens händelser, kommandon, uppgifter, meddelanden och asynkrona resultat körs i omfånget `server`, på en tråd medan ingen region tickar. |
 
 ### Importer efter behörighet {#imports-by-capability}
 

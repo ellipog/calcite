@@ -33,7 +33,7 @@ Replies to the sender of the current command.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global | none | `core` | version-resilient |
+| 81 | 1.0 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Runs a command as the console, at the barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global | `console` | `core` | version-resilient |
+| 82 | 1.0 | global, server | `console` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);

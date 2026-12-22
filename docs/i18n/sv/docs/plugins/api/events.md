@@ -377,7 +377,7 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 
 ## entity_damage
 
-En entitet ska just ta skada. Servern utlöser inte den här händelsen ännu.
+En spelare ska just ta skada, efter osårbarhet, skadepaus och svårighetsgrad och före blockering och rustning. Att avbryta lämnar spelaren oskadd. Servern utlöser inte händelsen för mobbar och andra entiteter ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

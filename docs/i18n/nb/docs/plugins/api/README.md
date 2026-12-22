@@ -7,7 +7,7 @@ description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i pl
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.15 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.16 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -96,10 +96,11 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | `worldgen` | 3 | `WorldgenCtx` | En arbeidstråd for chunker utfører et genereringstrinn eller et kall til chunklageret. Kallene er tilstandsløse og får seed basert på verdenens seed, plugin, chunk og trinn. Dermed kan de kjøre parallelt og i vilkårlig rekkefølge. |
 | `net` | 4 | `NetCtx` | Nettverkshåndtering for en tilkobling før eller utenfor regionens tick. Dette omfatter statusping, innlogging, konfigurasjon, råpakker og egendefinerte nyttelaster. |
 | `storage` | 5 | `StorageCtx` | Lagringstråden til en fast tilordnet leverandørinstans. Handlet til lageret er bare gyldig i det aktuelle kallet. |
+| `server` | 6 | `ServerCtx` | Hele serveren, på én tråd mens ingen region ticker: hver hendelse, kommando, oppgave, melding og hvert asynkrone resultat for en plugin som har fått `whole_world`, i stedet for region- eller global-konteksten. Alle påloggede spillere, blokker og entiteter, i alle regioner og verdener, regnes som i denne regionen. Et kalls egne endringer vises når det leser senere, og utføres når det returnerer, hvis det lykkes. Innlasting, avlasting, leverandører og tjenester beholder sine vanlige kontekster. Kom i 1.16. |
 
 ## Konteksttokener {#context-tokens}
 
-Hosten oppretter et konteksttoken av typen `u64` for hvert kall. Bit 0–31 angir plassen til kallet, bit 32–55 serienummeret, bit 56–59 konteksten (1 region, 2 global, 3 worldgen, 4 net, 5 storage) og bit 60–63 flaggene. Bit 60 markerer innlastingsfasen. Alle funksjoner tar tokenet først. Hvis tokenet ikke er nøyaktig det hosten opprettet for et aktivt kall, får du `stale_context`.
+Hosten oppretter et konteksttoken av typen `u64` for hvert kall. Bit 0–31 angir plassen til kallet, bit 32–55 serienummeret, bit 56–59 konteksten (1 region, 2 global, 3 worldgen, 4 net, 5 storage, 6 server) og bit 60–63 flaggene. Bit 60 markerer innlastingsfasen. Alle funksjoner tar tokenet først. Hvis tokenet ikke er nøyaktig det hosten opprettet for et aktivt kall, får du `stale_context`.
 
 ## Handles {#handles}
 
@@ -177,6 +178,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken. Krever også `mine_as_player`. Med `require-trusted-plugins=true` må begge rettighetene gis eksplisitt, også til klarerte plugins. |
 | `mining_observer` | 26 | nei | Les en avgrenset historikk over utvinning og blokker vist i nærheten. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
 | `visibility_control` | 27 | nei | Styr midlertidig strengere synlighet for en spiller i regionen. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
+| `whole_world` | 28 | nei | Nå alle spillere, blokker og entiteter på serveren fra alle kall. Hendelsene, kommandoene, oppgavene, meldingene og de asynkrone resultatene til pluginen kjører i `server`-konteksten, på én tråd mens ingen region ticker. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
