@@ -204,7 +204,7 @@ import server.hot_cuts.{HOT_PERIOD}
 import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, same_tag, section_key}
+import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
@@ -251,6 +251,7 @@ import server.saving.{Save, Saving, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
+import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.c.{CLibrary}
 import std.memory.{Global}
@@ -393,7 +394,7 @@ import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties, writes_blocks}
 import world.lent_world.{LentWorld}
 import world.containers.{chest_connected_pos}
-import worldgen.generator.{GenTime, RegistryGenTables, TerrainHook, TerrainRegistries, setup_data, setup_shared_data, start_template_service}
+import worldgen.generator.{GenTime, RegistryGenTables, TerrainHook, TerrainRegistries, same_but_uuid, setup_data, setup_shared_data, start_template_service}
 import worldgen.debug_gen.{MOB_BABY_Y, MOB_Y, debug_entity_index}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
@@ -4705,42 +4706,6 @@ struct ActiveLocated {
     entry: LocatedEntry
 }
 
-struct WaveTiming {
-    start: u64
-    end: u64
-    cpu: u64
-}
-
-struct WaveAudit {
-    waves: usize = 0
-    turns: usize = 0
-    dispatch: u64 = 0
-    start: u64 = 0
-    latest_start: u64 = 0
-    wall: u64 = 0
-    cpu: u64 = 0
-    join: u64 = 0
-}
-
-impl WaveAudit {
-    fn note(mut self, wave: List<WaveTiming>, dispatch: u64) {
-        self.waves += 1
-        self.turns += wave.len()
-        self.dispatch += dispatch
-        var latest_start = 0u64
-        var last = 0u64
-        for timing in wave {
-            self.start += timing.start
-            self.cpu += timing.cpu
-            self.wall += timing.end - timing.start
-            latest_start = latest_start.max(timing.start)
-            last = last.max(timing.end)
-        }
-        self.latest_start += latest_start
-        self.join += dispatch - last
-    }
-}
-
 // Where natural spawning's time went in one tick, with `CALCITE_WEATHER_LOAN_AUDIT` (CAL-2533):
 // before the chunks are walked, then walking them, and in split worker turns, each step of
 // setting them up, running them and taking back what they made, in nanoseconds.
@@ -4958,6 +4923,7 @@ struct WeatherTurn {
     dirty_only: bool = false
     membership_changed: bool = true
     redo: List<WeatherRedo> = []
+    audit: WaveTiming? = none
 }
 
 // A dispatched chunk's random for a wave, from the wave's `seed` and the chunk's place alone: it
@@ -10266,6 +10232,8 @@ pub struct Network {
     weather_admission: (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
     spawn_wave_audit: WaveAudit = WaveAudit {}
     mob_wave_audit: WaveAudit = WaveAudit {}
+    random_wave_audit: WaveAudit = WaveAudit {}
+    region_audit: RegionAudit = RegionAudit {}
     spawn_phases: SpawnPhases = SpawnPhases {}
     spawn_marks_last: u64 = 0
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
@@ -11136,6 +11104,9 @@ pub enum RestartHotbar {
     Missing
 }
 
+// How long, in seconds, a hot restart's freeze waits for the generators to rest (CAL-2884).
+const REST_WAIT_S: f64 = 2.0
+
 /// How far a hot restart's freeze is on the disk and with the network, `restart_settle`
 /// (CAL-1974).
 pub enum RestartSettle {
@@ -11358,6 +11329,32 @@ impl Network {
     /// (CAL-1553), so duplicate `/restart` commands and signals are rejected rather than queued.
     pub fn set_restarting(mut self, on: bool) {
         self.hot.restarting = on
+        if not on {
+            for d in self.all_levels() { self.levels[d].wake_generator() }
+        }
+    }
+
+    /// Has each level's generator rest for a hot restart, what it keeps part-way saved or handed
+    /// over, as the new process has only what's saved (CAL-2884): and go on after, or rest `on`
+    /// till the restart comes to nothing. Whether all have.
+    pub fn rest_generators(mut self, on: bool) -> bool {
+        var all = true
+        for d in self.all_levels() {
+            if not self.levels[d].rest_generator(on) { all = false }
+        }
+        return all
+    }
+
+    // Waits till each generator rests, each asked anew, and takes in what they hand over, for at
+    // most `REST_WAIT_S`, as one may wait for a plugin, whose answer may not come (CAL-2884).
+    fn rest_for_restart(mut self) {
+        let start = unsafe { Instant.now() }
+        for d in self.all_levels() { self.levels[d].rest_generator_again() }
+        while not self.rest_generators(true) {
+            if unsafe { Instant.now() }.secs_since(start) >= REST_WAIT_S { return }
+            self.dispatch_all()
+            if not self.chunks_read_any() { unsafe { thread.sleep(200000) } }
+        }
     }
 
     /// Configures the built-in profiler from `calcite.properties` (CAL-1546).
@@ -12065,6 +12062,7 @@ impl Network {
             }
             self.put_conn(slot, con)
         }
+        self.rest_for_restart()
         // What each level set since it last sent its changes goes out first, as the next tick's
         // `broadcastChanges` would send it: the blocks a player's dig or placing set between ticks
         // among them. The new process sends the acks of those, and a client sent the acks without
@@ -12075,6 +12073,8 @@ impl Network {
         }
         // Handed to the saver as one, so it writes them in one go (CAL-909).
         self.stop_plugins(true)
+        // Where a plugin stopping waited for what the generators make, they rest once more.
+        self.rest_for_restart()
         if let held = self.saving.take() {
             var saving = held
             saving.hold()
@@ -12382,6 +12382,7 @@ impl Network {
         if let d = mut self.driver.value { d.host.resume_services() }
         for d in self.all_levels() {
             _ = self.levels[d].pause_terrain(false)
+            self.levels[d].wake_generator()
             self.levels[d].unseal_saves()
             var es = self.take_entities(d)
             if let held = es.jobs.take() {
@@ -18975,18 +18976,16 @@ impl Network {
     pub fn tick_took(mut self, took: u64) {
         if self.weather_loan_audit and self.levels_ready and self.tallied {
             println("audit-weather-tick tick={self.ticks} wall={took}")
-            let spawn = self.spawn_wave_audit
-            let mob = self.mob_wave_audit
-            if spawn.waves > 0 {
-                println("audit-wave tick={self.ticks} kind=spawn waves={spawn.waves} turns={spawn.turns} dispatch={spawn.dispatch} ready={spawn.start} latest={spawn.latest_start} cpu={spawn.cpu} wall={spawn.wall} join={spawn.join}")
+            for (kind, wave) in [("spawn", self.spawn_wave_audit), ("mob", self.mob_wave_audit), ("random", self.random_wave_audit)] {
+                if wave.waves > 0 { println(wave.line(self.ticks, kind, unsafe { workers() })) }
             }
-            if mob.waves > 0 {
-                println("audit-wave tick={self.ticks} kind=mob waves={mob.waves} turns={mob.turns} dispatch={mob.dispatch} ready={mob.start} latest={mob.latest_start} cpu={mob.cpu} wall={mob.wall} join={mob.join}")
-            }
+            for line in self.region_audit.lines(self.ticks) { println(line) }
             let s = self.spawn_phases
             println("audit-spawn tick={self.ticks} split={s.split} pre={s.pre} pre_state={s.pre_state} pre_chunks={s.pre_chunks} pre_eligible={s.pre_eligible} pre_place={s.pre_place} spawn={s.spawn} chunks={s.chunks} grouped={s.grouped} attempted={s.attempted} made={s.made} mobs={s.mobs} inputs={s.inputs} terrain={s.terrain} group={s.group} facts={s.facts} views={s.views} waves={s.waves} wave_count={s.wave_count} publish={s.publish} resolve={s.resolve} asks={s.asks} restore={s.restore} add={s.add} ask_structure={s.ask_kinds[0]} ask_fortress={s.ask_kinds[1]} ask_unfull={s.ask_kinds[2]} ask_context={s.ask_kinds[3]} ask_biome={s.ask_kinds[4]} single_waves={s.single_waves} first_wave={s.first_wave} slot_cpu_max={s.slot_cpu_max} slot_cpu_sum={s.slot_cpu_sum} slot_chunks_max={s.slot_chunks_max} terrain_plan={s.terrain_plan} terrain_dirty={s.terrain_dirty} dirty_ent={s.dirty_by[1]} dirty_bt={s.dirty_by[2]} dirty_pre={s.dirty_by[3]} dirty_post={s.dirty_by[0]} in_order={s.level_ns[0]} in_index={s.level_ns[1]} in_nearby={s.level_ns[2]} in_inhabited={s.level_ns[3]} in_ticking={s.level_ns[4]} tr_copy={s.level_ns[5]} tr_build={s.level_ns[6]} tr_buckets={s.level_n[0]} tr_entries={s.level_n[1]} override_chunks={s.level_n[2]} nearby_len={s.level_n[3]} cuts={s.cuts} staged={s.staged} replay={s.replay} tr_live={s.level_n[4]} tr_be={s.level_n[5]} tr_be_entries={s.level_n[6]} tr_pending={s.level_n[7]} mark_level={s.level_n[8]} mark_touched={s.level_n[9]} mark_light={s.level_n[10]} tr_none={s.level_n[11]} tr_level={s.level_n[12]} tr_kept={s.level_n[13]}")
             self.spawn_wave_audit = WaveAudit {}
             self.mob_wave_audit = WaveAudit {}
+            self.random_wave_audit = WaveAudit {}
+            self.region_audit = RegionAudit {}
             self.spawn_phases = SpawnPhases {}
         }
         self.perf_took(took)
@@ -21302,6 +21301,8 @@ impl Network {
             // As the functions `schedule` had due may have changed them (CAL-802).
             self.relend_world()
             self.levels[d].start_block_ticks()
+            var due_by_region = List<(u32, u64)>()
+            if self.weather_loan_audit { self.count_due(d, self.levels[d].due_block_ticks(), mut due_by_region) }
             if self.levels[d].has_block_ticks_running() {
                 let ahead0 = self.levels[d].finders_ahead()
                 if ahead0.dispensers {
@@ -21452,6 +21453,7 @@ impl Network {
                 self.drain_queue(d)
             }
             self.levels[d].start_fluid_ticks()
+            if self.weather_loan_audit { self.count_due(d, self.levels[d].due_fluid_ticks(), mut due_by_region) }
             if self.levels[d].has_fluid_ticks_running() {
                 var caller = self.fluid_caller(d)
                 if let rules = mut caller {
@@ -21461,6 +21463,8 @@ impl Network {
                     self.drain_fluid_ticks<VanillaFluidRules, FLUID_VANILLA>(d, mut vanilla)
                 }
             }
+            // They run together, so the audit shares their time out by how many each region had.
+            if self.weather_loan_audit { self.region_audit.share(WORK_SCHEDULED, due_by_region, self.profiler.clock_ns() - p_bt_0) }
         }
         self.profiler.add_dim_phase_since(d, PHASE_BLOCK_TICKS, p_bt_0)
         if runs {
@@ -28879,7 +28883,7 @@ impl Network {
                     let elapsed = unsafe { Instant.now() }.nanos_since(at)
                     var each = List<WaveTiming>()
                     for turn in ready { each.push(turn.audit!) }
-                    self.spawn_wave_audit.note(each, elapsed)
+                    self.spawn_wave_audit.note(each, elapsed, unsafe { workers() })
                 }
                 while let turn = ready.pop() { parked.push(turn) }
                 parked.sort_by(|a, b| b.slot.cmp(a.slot))
@@ -28964,6 +28968,7 @@ impl Network {
                 self.spawn_phases.slot_cpu_max = self.spawn_phases.slot_cpu_max.max(turn.cpu)
                 self.spawn_phases.slot_cpu_sum += turn.cpu
                 self.spawn_phases.slot_chunks_max = self.spawn_phases.slot_chunks_max.max(turn.chunks.len())
+                self.region_audit.note(WORK_SPAWNING, self.region_at(d, turn.slot), turn.cpu)
             }
             self.seat_boarded(d, mut turn.maker.value)
             for m in turn.maker.value.made {
@@ -29559,10 +29564,26 @@ impl Network {
         }
         plan.incremental_dirty = none
         let audit_dispatch = unsafe { Instant.now() }
+        let audit = self.weather_loan_audit
         parallel for turn in mut plan.turns {
-            turn.run(seed, speed, precipitation, ticks, env, climate)
+            if audit {
+                let from = unsafe { Instant.now() }
+                let cpu = unsafe { ThreadClock.now() }
+                turn.run(seed, speed, precipitation, ticks, env, climate)
+                turn.audit = some(WaveTiming { start: from.nanos_since(audit_dispatch), end: unsafe { Instant.now() }.nanos_since(audit_dispatch), cpu: unsafe { ThreadClock.now() }.nanos_since(cpu) })
+            } else {
+                turn.run(seed, speed, precipitation, ticks, env, climate)
+            }
         }
         let audit_join = unsafe { Instant.now() }
+        if audit {
+            var each = List<WaveTiming>()
+            for turn in plan.turns {
+                each.push(turn.audit!)
+                self.region_audit.note(WORK_RANDOM, self.regions.cuts.region_of(turn.owner), turn.audit!.cpu)
+            }
+            self.random_wave_audit.note(each, audit_join.nanos_since(audit_dispatch), unsafe { workers() })
+        }
         var changes = Mail<TerrainDestination, BlockChange>.new()
         var idle_hits = 0usize
         for turn in mut plan.turns {
@@ -55824,7 +55845,7 @@ impl Network {
             if active_owners == 0 {
                 break
             } else if active_owners == 1 {
-                if self.run_owner(d, before, only_k, false, views.players_of(only_k)) {
+                if self.run_owner_as(WORK_ALONE, d, before, only_k, false, views.players_of(only_k)) {
                     views.clear_players()
                 }
                 if coordinator == none {
@@ -55835,7 +55856,7 @@ impl Network {
                     let edits_before = self.levels[d].block_edit_count()
                     let sent_before = self.levels[d].sent.total()
                     let listen_rev_before = self.levels[d].listening_rev
-                    if self.run_owner(d, before, k, true, views.players_of(k)) {
+                    if self.run_owner_as(WORK_TICK_THREAD, d, before, k, true, views.players_of(k)) {
                         views.clear_players()
                         break
                     }
@@ -55866,7 +55887,7 @@ impl Network {
                 }
                 self.run_mob_turns(d, before, ready, f, mut views)
                 for k in ready {
-                    if self.run_owner(d, before, k, true, views.players_of(k)) {
+                    if self.run_owner_as(WORK_AFTER, d, before, k, true, views.players_of(k)) {
                         views.clear_players()
                     }
                 }
@@ -55927,6 +55948,34 @@ impl Network {
         let es = eb.value else panic("empty es")
         let regions = es.regions else return false
         return regions.value.same_players(ids)
+    }
+
+    // Adds the ticks `due` in the level `d` to how many each region has, `counts`, for the audit.
+    fn count_due(self, d: usize, due: List<ScheduledTick>, counts: mut List<(u32, u64)>) {
+        for tick in due {
+            let region = self.regions.entity_owners.of(d, tick.x >> 4, tick.z >> 4)
+            var at = 0usize
+            while at < counts.len() and counts[at].0 != region { at += 1 }
+            if at == counts.len() { counts.push((region, 0u64)) }
+            counts[at].1 += 1
+        }
+    }
+
+    // The ID of the region in the owner slot `k` of the level `d`.
+    fn region_at(self, d: usize, k: usize) -> u32 {
+        return self.entities[d]!.value!.regions!.value.ids[k]
+    }
+
+    // `run_owner`, noted for the audit as `kind` of the region's work (CAL-1605).
+    fn run_owner_as(mut self, kind: usize, d: usize, before: u64, k: usize, single: bool, cached_players: Shared<List<Follower>>?) -> bool {
+        if not self.weather_loan_audit or not self.profiler.active {
+            return self.run_owner(d, before, k, single, cached_players)
+        }
+        let from = unsafe { ThreadClock.now() }
+        let dirty = self.run_owner(d, before, k, single, cached_players)
+        let took = unsafe { ThreadClock.now() }.nanos_since(from)
+        self.region_audit.note(kind, self.region_at(d, k), took)
+        return dirty
     }
 
     fn run_owner(mut self, d: usize, before: u64, k: usize, single: bool, cached_players: Shared<List<Follower>>?) -> bool {
@@ -56053,7 +56102,11 @@ impl Network {
                 let elapsed = unsafe { Instant.now() }.nanos_since(at)
                 var each = List<WaveTiming>()
                 for turn in turns { each.push(turn.audit!) }
-                self.mob_wave_audit.note(each, elapsed)
+                self.mob_wave_audit.note(each, elapsed, unsafe { workers() })
+                let first = if global_first { 1usize } else { 0 }
+                for (i, timing) in each.enumerate() {
+                    self.region_audit.note(WORK_MOBS, regions.value.ids[ready[first + i]], timing.cpu)
+                }
             }
         }
         // Publish all completed stages before any callback can visit a row.
@@ -140291,6 +140344,14 @@ impl Network {
         return out
     }
 
+    /// The llama the llama `id` of the level `d` follows in a caravan, none for none (CAL-2823).
+    pub fn mob_caravan_head_for_test(mut self, d: usize, id: i32) -> i32? {
+        let es = self.take_entities(d)
+        let out = es.list.mob(id).caravan_head
+        self.put_entities(d, es)
+        return out
+    }
+
     /// The target of the mob `id` of the level `d`, none for none (CAL-1853).
     pub fn mob_target_for_test(mut self, d: usize, id: i32) -> i32? {
         let es = self.take_entities(d)
@@ -158640,6 +158701,9 @@ impl Network {
         if not self.link.replaying() {
             self.record_starts()
         }
+        // A generator resting for a hot restart goes on, as this may wait for what it makes; the
+        // restart has it rest again (CAL-2884).
+        for d in self.all_levels() { self.levels[d].wake_generator() }
         var p = Pass { level: level, join: join, ticking: List<bool>(), parked: List<bool>(), start: unsafe { Instant.now() }, steps: 0 }
         for i in 0..self.levels.len() {
             p.ticking.push(self.levels[i].ticking_now())
@@ -159931,7 +159995,7 @@ impl Network {
                     self.logs.push(e.copy())
                 },
                 Done.NotSaved(pos) => self.levels[dim].not_saved(pos),
-                Done.SavePressure(_) => {},
+                Done.SavePressure(_) | Done.Rested(_) => {},
                 Done.Proto(pos, io, got, made, proto) => {
                     self.link.proto_read(dim, pos, io, got)
                     _ = self.levels[dim].proto_read(pos, io, proto, made)
@@ -168059,24 +168123,6 @@ fn seeded_whole(made: Tag) -> Tag? {
     var data = m.copy()
     _ = data.remove(SEEDED_UUID)
     return some(Tag.Compound(data))
-}
-
-// Whether `held`, an entity of a chunk held decorated, and `made`, one of the same chunk as the
-// generator hands it over again, have the same data, all but the UUID `held` was given and the
-// mark of one `made` drew itself, `SEEDED_UUID` (CAL-2791).
-fn same_but_uuid(held: Tag, made: Tag) -> bool {
-    let Tag.Compound(a) = held else return false
-    let Tag.Compound(b) = made else return false
-    var same = 0usize
-    for (key, value) in a {
-        if key == "UUID" { continue }
-        let other = b.find(key) else return false
-        if not same_tag(value, other) { return false }
-        same += 1
-    }
-    let own_uuid = if b.contains("UUID") { 1usize } else { 0usize }
-    let mark = if b.contains(SEEDED_UUID) { 1usize } else { 0usize }
-    return b.len() == same + own_uuid + mark
 }
 
 // Deterministic UUID seed for a `DebugLevelSource.spawnOriginalMobs` entity at block `(wx, wy, wz)`
