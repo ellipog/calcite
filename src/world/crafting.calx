@@ -14,6 +14,7 @@ module world.crafting
 
 import nbt.tag.{HIDDEN, Tag, is_calcite_mark}
 import registry.components.{ItemCodecs}
+import registry.craft_answers.{CraftAnswer, CraftAsk}
 import world.strict_stack.{template_made}
 import world.recipes.{Crafting, Recipes}
 
@@ -89,15 +90,70 @@ impl Input {
 /// `warned`, `ItemStackTemplate.validate` (CAL-1201), as each one makes the result here (here and
 /// below).
 pub fn find(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool = false) -> usize? {
+    return scan(recipes, input, items, mut warned, automated, false).at
+}
+
+/// The first recipe a grid matches, or the first of a plugin's that isn't known to match it or
+/// not, which has to be asked before those after it count (CAL-2676).
+pub struct Found {
+    /// Its place in `recipes.crafting`.
+    pub at: usize? = none
+    /// The plugin's recipe to ask of, by its place in `recipes.crafting`.
+    pub unknown: usize? = none
+}
+
+/// `find`, which stops at a plugin's recipe that has no answer for this grid yet, where `find`
+/// passes over it.
+pub fn look(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool = false) -> Found {
+    return scan(recipes, input, items, mut warned, automated, true)
+}
+
+fn scan(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool, stops: bool) -> Found {
     if input.count() == 0 {
-        return none
+        return Found()
     }
     for i in 0..recipes.crafting.len() {
         // An ineligible recipe must not hide the next valid match.
         if automated and recipes.crafting[i].player_only { continue }
-        if matches(recipes.crafting[i], recipes.all[recipes.crafting[i].at].tag(), input, items, mut warned) {
-            return some(i)
+        if let id = recipes.crafting[i].asked {
+            if let known = answer_of(id, input, items) {
+                if known.value.made != none { return Found { at: some(i) } }
+            } else if stops {
+                return Found { unknown: some(i) }
+            }
+            continue
         }
+        if matches(recipes.crafting[i], recipes.all[recipes.crafting[i].at].tag(), input, items, mut warned) {
+            return Found { at: some(i) }
+        }
+    }
+    return Found()
+}
+
+/// What the plugin of the crafting recipe `i` is asked of the grid `input`: `craft`'s input.
+pub fn ask_of(recipes: Recipes, i: usize, input: Input) -> CraftAsk {
+    var grid = List<Tag?>()
+    for stack in input.items {
+        grid.push(with_count(stack, 1))
+    }
+    let (at, kind) = (recipes.crafting[i].at, recipes.crafting[i].kind.copy())
+    return CraftAsk { recipe: recipes.all[at].id.to_string(), kind: kind, width: input.width, height: input.height, grid: grid }
+}
+
+/// What the plugins have to be asked before what the grid `input` makes is known, or none.
+pub fn wanted(recipes: Recipes, input: Input, items: ItemCodecs, automated: bool = false) -> CraftAsk? {
+    if not recipes.asks { return none }
+    var ignored = List<String>()
+    let i = look(recipes, input, items, mut ignored, automated: automated).unknown else return none
+    return some(ask_of(recipes, i, input))
+}
+
+// The answer there is for the plugin's recipe `id` and the grid `input`: one of the same size and
+// items and components, as a `RecipeCache` holds a grid.
+fn answer_of(id: String, input: Input, items: ItemCodecs) -> Shared<CraftAnswer>? {
+    let crafts = items.crafts else return none
+    for answer in crafts.value.list {
+        if answer.value.ask.recipe == id and holds_grid(answer.value.ask.grid, answer.value.ask.width, answer.value.ask.height, input) { return some(answer.copy()) }
     }
     return none
 }
@@ -123,7 +179,9 @@ struct CachedRecipe {
 impl RecipeCache {
     /// `get`: none where the grid's empty; else the recipe of the first grid held that's of the
     /// same size and items and components as `input`, put first; else `find`'s, whose
-    /// transmutes' `matches` warn in `warned`, held first with the last let go.
+    /// transmutes' `matches` warn in `warned`, held first with the last let go. A plugin's recipe
+    /// it holds counts while its answer's known, and nothing's held of a grid a plugin has to be
+    /// asked about first (CAL-2676).
     pub fn get(mut self, recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> usize? {
         if input.count() == 0 {
             return none
@@ -131,12 +189,19 @@ impl RecipeCache {
         for i in 0..self.entries.len() {
             if cached_holds(self.entries[i], input) {
                 let entry = self.entries.remove(i)
-                let found = entry.recipe
+                let held = entry.recipe
+                if let at = held {
+                    if let id = recipes.crafting[at].asked {
+                        if answer_of(id, input, items) == none { break }
+                    }
+                }
                 self.entries.insert(0, entry)
-                return found
+                return held
             }
         }
-        let found = find(recipes, input, items, mut warned, automated: true)
+        let seen = look(recipes, input, items, mut warned, automated: true)
+        if seen.unknown != none { return find(recipes, input, items, mut warned, automated: true) }
+        let found = seen.at
         var key = List<Tag?>()
         for stack in input.items {
             key.push(with_count(stack, 1))
@@ -157,11 +222,15 @@ impl RecipeCache {
 // `Entry.matches`: the same size, and each stack the same item with the same components,
 // `isSameItemSameComponents`.
 fn cached_holds(entry: CachedRecipe, input: Input) -> bool {
-    if entry.width != input.width or entry.height != input.height or entry.key.len() != input.items.len() {
+    return holds_grid(entry.key, entry.width, entry.height, input)
+}
+
+fn holds_grid(key: List<Tag?>, width: usize, height: usize, input: Input) -> bool {
+    if width != input.width or height != input.height or key.len() != input.items.len() {
         return false
     }
-    for i in 0..entry.key.len() {
-        if not same_item_components(entry.key[i], input.items[i]) {
+    for i in 0..key.len() {
+        if not same_item_components(key[i], input.items[i]) {
             return false
         }
     }
@@ -185,8 +254,11 @@ pub fn made_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs, warn
 /// its first recipe's `getRemainingItems`, `remaining_by`; or, where none matches, the grid's
 /// own stacks, `copyAllInputItems`, which hands back the very stacks, not copies, so what's taken
 /// from a slot is taken from what's left in it too (CAL-1304). Whether it's the grid's own.
+/// Something made what's taken, so a plugin's recipe whose answer was let go by now is it
+/// (CAL-2676).
 pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> (List<Tag?>, bool) {
-    let i = find(recipes, input, items, mut warned) else return (input.items.copy(), true)
+    let seen = look(recipes, input, items, mut warned)
+    let i = seen.at ?? seen.unknown else return (input.items.copy(), true)
     return (remaining_by(recipes, i, input, items), false)
 }
 
@@ -236,6 +308,7 @@ pub fn crafting_remainder(stack: Tag?, items: ItemCodecs) -> Tag? {
 
 // Whether `input` matches the recipe `c`, whose value is `value`, as its class's `matches` has it.
 fn matches(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mut List<String>) -> bool {
+    if c.asked != none { return asked_makes(c, input, items) != none }
     let kind = c.kind.copy()
     if kind == "minecraft:crafting_shaped" {
         return shaped(c, input, items)
@@ -780,6 +853,7 @@ fn repaired(input: Input, items: ItemCodecs) -> (Tag, Tag)? {
 
 // What the recipe `c`, whose value is `value`, makes of `input`, as its class's `assemble` has it.
 fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    if c.asked != none { return asked_makes(c, input, items) }
     let kind = c.kind.copy()
     let given = field(value, "result")
     if kind == "minecraft:crafting_shaped" or kind == "minecraft:crafting_shapeless" {
@@ -1311,6 +1385,13 @@ fn with_count(stack: Tag?, n: i32) -> Tag? {
     var out = m.copy()
     out.insert(String("count"), Tag.Int(n))
     return some(Tag.Compound(out))
+}
+
+// What the plugin's code makes of the grid `input` by its recipe `c`, as it answered, or none.
+fn asked_makes(c: Crafting, input: Input, items: ItemCodecs) -> Tag? {
+    let id = c.asked else return none
+    let known = answer_of(id, input, items) else return none
+    return known.value.made.copy()
 }
 
 // `ItemStack.isSameItemSameComponents`.

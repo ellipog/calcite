@@ -123,7 +123,7 @@ The host calls the plugin that registered a custom block or entity type for each
 | Block `inside` | As an entity's box is in the block's space, once a tick. | Nothing. |
 | Block `land` | For each move an entity makes while it stands on it. | Nothing. |
 | Block `step_on` | Each tick an entity is on the ground on it. | Nothing. |
-| Block `fall_on` | As an entity lands on it from a fall. For a player, before the fall hurts. | For a player, 1 so it doesn't hurt, or nothing. For anything else the block's `fall_damage` says how much it hurts. |
+| Block `fall_on` | As an entity lands on it from a fall, before the fall hurts it or, for a minecart, its riders. | 1 so it doesn't hurt, or nothing, which leaves it to the block's `fall_damage` or what it `counts_as`. It changes nothing for a falling block, or for a TNT minecart that blows up. |
 | Block `projectile` | As a projectile hits it. | Nothing. |
 | Block `minecart` | As a minecart goes along it, where it's a rail. | Nothing. |
 | Block `neighbor_changed_entity` | As what a comparator reads of the block beside it changes, such as a container's stacks. | Nothing. |
@@ -298,6 +298,14 @@ The files in a plugin's `data/`, and in any other data pack, can name the plugin
 
 A plugin's data pack loads after the world's packs, so its files win over theirs. To let a world's packs change or remove what the plugin ships, as with a Fabric mod, put a `pack.mcmeta` beside its `data/` in `plugins/<id>/` with `"calcite": {"below_world": true}` next to `pack`. The pack then loads right after vanilla's. A `.calcite` bundle has no `pack.mcmeta`, so this needs the folder.
 
-A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. It never makes the recipe in a crafting table, furnace or stonecutter, and no recipe book shows it, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`.
+A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. No recipe book shows the recipe, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`.
+
+The server never makes such a recipe in a furnace or stonecutter. It makes it in a crafting table, a player's own grid and a crafter where the serializer's definition has `crafting: 1b`, as with Java's `CustomRecipe`. The plugin's live instance then says what a grid makes, in the live call `craft`:
+
+- The input is the grid's width and height as little-endian `u32`s, without the empty rows and columns around what's in it, then the recipe's ID, then each slot's stack row by row, all with a count of 1. The ID and each stack have their length before them as a little-endian `u32`.
+- The answer is the stack the grid makes, or nothing if it doesn't match. Then the recipes after it get their turn.
+- Each slot keeps its item's `crafting_remainder`.
+
+The server keeps each answer and asks again only for another grid, after `/reload`, or once the live instance has started anew, so an answer can depend only on the input. The calls come with no player, and a plugin that fails makes nothing. `live_craft` passes over these recipes for grids the server hasn't asked about yet.
 
 Reference: [registry](api/registry.md).
