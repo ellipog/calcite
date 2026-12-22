@@ -263,7 +263,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-## Proteger, registrar y editar un mundo {#protect-log-and-edit}
+## Proteger, registrar y editar un mundo {#protect-log-and-edit-a-world}
 
 La API 1.11 da llamadas propias a la protección de regiones, el registro de cambios y las ediciones grandes. `calcite.world_tools` las ofrece con tipos. Pide `action_audit` para leer los cambios y `world_write` para lo demás. Las llamadas directas son `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 

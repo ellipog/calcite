@@ -263,7 +263,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-## Skydda, logga och redigera en värld {#protect-log-and-edit}
+## Skydda, logga och redigera en värld {#protect-log-and-edit-a-world}
 
 API 1.11 har egna anrop för att skydda områden, logga ändringar och göra stora redigeringar. `calcite.world_tools` ger dem typer. Begär `action_audit` för att läsa ändringar och `world_write` för resten. De råa anropen är `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 

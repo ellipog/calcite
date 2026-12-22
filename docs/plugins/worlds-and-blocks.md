@@ -263,7 +263,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-## Protect, log and edit a world {#protect-log-and-edit}
+## Protect, log and edit a world
 
 API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 

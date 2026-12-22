@@ -263,7 +263,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-## ワールドの保護・記録・編集 {#protect-log-and-edit}
+## ワールドの保護・記録・編集 {#protect-log-and-edit-a-world}
 
 API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
 

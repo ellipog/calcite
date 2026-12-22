@@ -263,7 +263,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-## Beskytte, loggføre og redigere en verden {#protect-log-and-edit}
+## Beskytte, loggføre og redigere en verden {#protect-log-and-edit-a-world}
 
 API 1.11 har egne kall for å beskytte områder, loggføre endringer og gjøre store redigeringer. `calcite.world_tools` gir dem typer. Be om `action_audit` for å lese endringer og `world_write` for resten. De rå kallene er `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
