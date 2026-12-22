@@ -15,6 +15,99 @@ pub fn chunk_key(x: i32, z: i32) -> i64 {
     return i64(u32.wrap(x)) | (i64(u32.wrap(z)) << 32)
 }
 
+/// Compact per-region chunk bitset (128 bytes per 32x32 region = 0.125 bytes/chunk) replacing
+/// unbounded per-chunk `OpenHashSet<i64>` tables (CAL-593), by `chunk_key`.
+pub struct ChunkBitset {
+    regions: OpenHashMap<i64, List<u64>> = OpenHashMap<i64, List<u64>>()
+}
+
+impl ChunkBitset {
+    pub fn is_empty(self) -> bool {
+        return self.regions.is_empty()
+    }
+
+    pub fn insert(mut self, k: i64) {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = chunk_key(x >> 5, z >> 5)
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        let mask = 1u64 << u64.wrap(bit & 63)
+        if self.regions.contains(rk) {
+            self.regions[rk][word] |= mask
+            return
+        }
+        var words: List<u64> = [0u64; 16]
+        words[word] = mask
+        self.regions.insert(rk, words)
+    }
+
+    pub fn contains(self, k: i64) -> bool {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = chunk_key(x >> 5, z >> 5)
+        let words = self.regions.find(rk) else return false
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        return (words[word] & (1u64 << u64.wrap(bit & 63))) != 0u64
+    }
+
+    pub fn remove(mut self, k: i64) {
+        if not self.contains(k) {
+            return
+        }
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = chunk_key(x >> 5, z >> 5)
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        self.regions[rk][word] ^= 1u64 << u64.wrap(bit & 63)
+    }
+
+    pub fn any_in_box(self, min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> bool {
+        if self.regions.is_empty() {
+            return false
+        }
+        for rz in (min_z >> 5)..(max_z >> 5) + 1 {
+            for rx in (min_x >> 5)..(max_x >> 5) + 1 {
+                let words = self.regions.find(chunk_key(rx, rz)) else continue
+                let lx0 = (min_x - (rx << 5)).max(0)
+                let lx1 = (max_x - (rx << 5)).min(31)
+                let lz0 = (min_z - (rz << 5)).max(0)
+                let lz1 = (max_z - (rz << 5)).min(31)
+                let row_mask = ((1u64 << u64.wrap(lx1 - lx0 + 1)) - 1u64) << u64.wrap(lx0)
+                for lz in lz0..lz1 + 1 {
+                    let word = usize.wrap(lz >> 1)
+                    let shift = u64.wrap((lz & 1) * 32)
+                    if (words[word] & (row_mask << shift)) != 0u64 {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+}
+
+/// The chunks come to `STRUCTURE_STARTS` this run, whose starts `StructureCheck` knows,
+/// `onStructureStartsAvailable` (CAL-526).
+pub struct StartsCame {
+    /// Those that came there by a read, or were made for no more than their starts.
+    pub alone: ChunkBitset = ChunkBitset()
+    /// Those the generator made, which brought each chunk within 11 of them there too.
+    pub made: ChunkBitset = ChunkBitset()
+}
+
+impl StartsCame {
+    /// Whether the chunk x, z has come there.
+    pub fn contains(self, x: i32, z: i32) -> bool {
+        if self.alone.contains(chunk_key(x, z)) {
+            return true
+        }
+        return self.made.any_in_box(x - 11, x + 11, z - 11, z + 11)
+    }
+}
+
 /// A chunk's references to one structure: the chunks its starts are in, in a fastutil set's order.
 pub struct Refs {
     pub structure: usize
