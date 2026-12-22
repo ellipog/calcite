@@ -8,15 +8,21 @@ import jrt.waits.{Waits}
 
 // The machine: every object, the classes, the static fields and what the library calls back.
 
+/// An object, in 32 bytes as WebAssembly. They're in pages of 1024, a block of 32 KiB each, which is
+/// the largest the allocator there gives out again whole. So more objects never means copying the
+/// ones there are, which would take their old place and the new one at once.
 pub struct Obj {
-    pub class: i32
-    pub refs: List<Ref>
-    /// Its numbers: an `int` as it is, a `float` and a `double` as their bits.
-    pub prims: List<i64>
+    /// Its class's number, or -1 for a free place.
+    class: i32
+    /// Where its fields are in `Vm.words`: its numbers from here on, and its references before here,
+    /// the first one last. A number is an `int` as it is, or the bits of a `float` or a `double`.
+    fields: u32
     pub data: Data
-    marked: bool = false
-    live: bool = true
 }
+
+/// How many objects a page has, and how many words.
+const PAGE: usize = 1024
+const WORDS: usize = 4096
 
 pub struct ClassInfo {
     /// As Java's bytecode has it, `java/lang/String`.
@@ -290,9 +296,17 @@ pub const CAUSE: usize = 1
 pub const SUPPRESSED: usize = 2
 
 pub struct Vm {
-    /// Every object. The first is never used, since 0 is null.
-    pub objects: List<Obj>
+    /// Every object, at `[o.page()].value[o.slot()]`. The first is never used, since 0 is null.
+    pub objects: List<Box<[Obj; 1024]>> = []
+    /// How many places are used or were: the next new object goes here if none before it is free.
+    count: usize = 0
+    /// The free places before `count`.
     free: List<u32> = []
+    /// Every object's fields. The first word is never used.
+    words: List<Box<[i64; 4096]>> = []
+    words_end: usize = 1
+    /// The first free run of each length, or 0. The first word of each has the next.
+    free_words: List<u32> = []
     pub classes: List<ClassInfo>
     /// The plugin's string constants.
     pub texts: List<Ref> = []
@@ -303,8 +317,11 @@ pub struct Vm {
     singles: Map<i32, Ref> = Map()
     /// Objects the library keeps outside any other object. `keep` and `release` change it.
     kept: Map<u32, i32> = Map()
-    /// How many objects were there after the last collection.
+    /// How many objects were there after the last collection, and the bytes of their payloads.
     settled: usize = 0
+    settled_bytes: usize = 0
+    /// The bytes of the payloads made since, whether they're still there or not.
+    made_bytes: usize = 0
     /// The files in the plugin's jar that aren't classes, by their path there.
     pub resources: SortedMap<String, List<u8>> = SortedMap()
     pub hooks: Hooks
@@ -320,8 +337,12 @@ pub struct Vm {
 /// those are most of what a plugin has: they stay where they are.
 pub struct Saved {
     count: usize
-    objects: List<(usize, Obj)>
+    /// The payload of each object that has one and can change, by its ID.
+    payloads: List<(u32, Data)>
     free: List<u32>
+    words: List<Box<[i64; 4096]>>
+    words_end: usize
+    free_words: List<u32>
     static_refs: List<Ref>
     static_prims: List<i64>
     started: List<bool>
@@ -334,8 +355,9 @@ impl Vm {
     /// An empty machine. Each line of `classes` has a class's name, how many references and numbers
     /// its objects have, the numbers of the classes it is, and `interface` or `unknown` if it's that.
     pub fn new(classes: str, static_refs: usize, static_prims: usize, hooks: own Hooks) -> Vm {
-        var vm = Vm { objects: [], classes: [], hooks: hooks, host: Host.new() }
-        vm.objects.push(Obj { class: 0, refs: [], prims: [], data: Data.Nothing })
+        var vm = Vm { classes: [], hooks: hooks, host: Host.new() }
+        // The place for null.
+        _ = vm.add(Obj { class: 0, fields: 0, data: Data.Nothing })
         for line in classes.lines() {
             let parts = line.split_whitespace()
             if parts.len() < 4 {
@@ -370,16 +392,20 @@ impl Vm {
     // Memory as it was.
 
     pub fn save(self) -> Saved {
-        var objects: List<(usize, Obj)> = []
-        for i in 1..self.objects.len() {
-            if self.objects[i].live and not never_changes(self.objects[i].class) {
-                objects.push((i, self.objects[i].copy()))
+        var payloads: List<(u32, Data)> = []
+        for id in 1u32..u32.wrap(self.count) {
+            let o = Ref { id: id }
+            if self.can_change(o) and not self.is_bare(o) {
+                payloads.push((id, self.objects[o.page()].value[o.slot()].data.copy()))
             }
         }
         return Saved {
-            count: self.objects.len(),
-            objects: objects,
+            count: self.count,
+            payloads: payloads,
             free: self.free.copy(),
+            words: self.words.copy(),
+            words_end: self.words_end,
+            free_words: self.free_words.copy(),
             static_refs: self.static_refs.copy(),
             static_prims: self.static_prims.copy(),
             started: self.started.copy(),
@@ -389,20 +415,53 @@ impl Vm {
         }
     }
 
+    // Whether `o` is an object whose payload a plugin can change.
+    fn can_change(self, o: Ref) -> bool {
+        let class = self.class_at(o)
+        return class >= 0 and not never_changes(class)
+    }
+
+    // Whether `o` has no payload.
+    fn is_bare(self, o: Ref) -> bool {
+        return if let Nothing = self.objects[o.page()].value[o.slot()].data { true } else { false }
+    }
+
     pub fn restore(mut self, was: own Saved) {
         // Nothing is collected while a task runs, so what was there still is, and what's new is after
         // it or in a place that was free.
-        self.objects.truncate(was.count)
+        for id in u32.wrap(was.count)..u32.wrap(self.count) {
+            self.put_object(Ref { id: id }, nothing())
+        }
+        self.count = was.count
         for at in was.free {
-            if self.objects[usize(at)].live {
-                self.objects[usize(at)] = nothing()
+            self.put_object(Ref { id: at }, nothing())
+        }
+        var payloads = was.payloads
+        var next = payloads.pop()
+        var id = u32.wrap(was.count)
+        while id > 1 {
+            id -= 1
+            let o = Ref { id: id }
+            if not self.can_change(o) {
+                continue
+            }
+            var had = Data.Nothing
+            if let (at, data) = next {
+                if at == id {
+                    had = data
+                    next = payloads.pop()
+                } else {
+                    next = some((at, data))
+                }
+            }
+            if not (had == Data.Nothing and self.is_bare(o)) {
+                self.objects[o.page()].value[o.slot()].data = had
             }
         }
-        var objects = was.objects
-        while let (i, o) = objects.pop() {
-            self.objects[i] = o
-        }
         self.free = was.free
+        self.words = was.words
+        self.words_end = was.words_end
+        self.free_words = was.free_words
         self.static_refs = was.static_refs
         self.static_prims = was.static_prims
         self.class_objects = was.class_objects
@@ -417,36 +476,118 @@ impl Vm {
 
     // Making objects.
 
+    @inline
+    fn put_object(mut self, at: Ref, o: own Obj) {
+        self.objects[at.page()].value[at.slot()] = o
+    }
+
     fn add(mut self, o: own Obj) -> Ref {
         if let at = self.free.pop() {
-            self.objects[usize(at)] = o
+            self.put_object(Ref { id: at }, o)
             return Ref { id: at }
         }
-        self.objects.push(o)
-        return Ref { id: u32.wrap(self.objects.len() - 1) }
+        if self.count == self.objects.len() * PAGE {
+            self.more_objects()
+        }
+        let made = Ref { id: u32.wrap(self.count) }
+        self.count += 1
+        self.put_object(made, o)
+        return made
+    }
+
+    @cold
+    fn more_objects(mut self) {
+        self.objects.push(Box([0u8; PAGE].map(|_| nothing())))
+    }
+
+    // The first of `n` words in a row, each 0.
+    fn take_words(mut self, n: usize) -> usize {
+        if n == 0 {
+            return 0
+        }
+        if n < self.free_words.len() and self.free_words[n] != 0 {
+            let at = usize(self.free_words[n])
+            self.free_words[n] = u32.wrap(self.word(at))
+            for i in at..at + n {
+                self.set_word(i, 0)
+            }
+            return at
+        }
+        let at = self.words_end
+        self.words_end += n
+        while self.words.len() * WORDS < self.words_end {
+            self.more_words()
+        }
+        return at
+    }
+
+    @cold
+    fn more_words(mut self) {
+        self.words.push(Box([0i64; WORDS]))
+    }
+
+    fn free_run(mut self, at: usize, n: usize) {
+        while self.free_words.len() <= n {
+            self.free_words.push(0)
+        }
+        let next = i64(self.free_words[n])
+        self.set_word(at, next)
+        self.free_words[n] = u32.wrap(at)
+    }
+
+    @inline
+    fn word(self, at: usize) -> i64 {
+        return self.words[at >> 12].value[at & 4095]
+    }
+
+    @inline
+    fn set_word(mut self, at: usize, v: i64) {
+        self.words[at >> 12].value[at & 4095] = v
     }
 
     pub fn new_object(mut self, class: i32) -> Ref {
-        let c = usize.wrap(class)
-        var refs: List<Ref> = []
-        for _ in 0..self.classes[c].refs {
-            refs.push(NULL)
-        }
-        var prims: List<i64> = []
-        for _ in 0..self.classes[c].prims {
-            prims.push(0)
-        }
-        return self.add(Obj { class: class, refs: refs, prims: prims, data: Data.Nothing })
+        return self.make(class, Data.Nothing)
+    }
+
+    fn make(mut self, class: i32, data: own Data) -> Ref {
+        let refs = self.classes[usize.wrap(class)].refs
+        let prims = self.classes[usize.wrap(class)].prims
+        let at = self.take_words(refs + prims)
+        return self.add(Obj { class: class, fields: u32.wrap(at + refs), data: data })
     }
 
     pub fn new_with(mut self, class: i32, data: own Data) -> Ref {
-        let o = self.new_object(class)
-        self.objects[usize(o.id)].data = data
-        return o
+        self.made_bytes += data.bytes()
+        return self.make(class, data)
+    }
+
+    // An object of a class with no fields.
+    fn plain(mut self, class: i32, data: own Data) -> Ref {
+        self.made_bytes += data.bytes()
+        return self.add(Obj { class: class, fields: 0, data: data })
+    }
+
+    /// A new `class` with the fields `o` has and no payload. Both classes have the same layout.
+    pub fn new_like(mut self, class: i32, o: Ref) -> Ref {
+        let made = self.new_object(class)
+        let c = usize.wrap(class)
+        let from = self.fields_of(o) - self.classes[c].refs
+        let to = self.fields_of(made) - self.classes[c].refs
+        for i in 0..self.classes[c].refs + self.classes[c].prims {
+            let v = self.word(from + i)
+            self.set_word(to + i, v)
+        }
+        return made
+    }
+
+    /// Gives an object another payload.
+    pub fn set_data(mut self, o: Ref, data: own Data) {
+        self.made_bytes += data.bytes()
+        self.objects[o.page()].value[o.slot()].data = data
     }
 
     pub fn new_text(mut self, text: own String) -> Ref {
-        return self.add(Obj { class: STRING, refs: [], prims: [], data: Data.Text(Str.new(text)) })
+        return self.plain(STRING, Data.Text(Str.new(text)))
     }
 
     /// An `ArrayList`.
@@ -481,21 +622,26 @@ impl Vm {
 
     // What an object is.
 
-    fn place(self, o: Ref) -> usize ! Thrown {
-        if o.id == 0 or usize(o.id) >= self.objects.len() {
+    pub fn not_null(_self: Vm, o: Ref) ! Thrown {
+        if o.id == 0 {
             fail Thrown.NullPointer
         }
-        return usize(o.id)
     }
 
-    pub fn not_null(self, o: Ref) ! Thrown {
-        if o.id == 0 or usize(o.id) >= self.objects.len() {
-            fail Thrown.NullPointer
-        }
+    /// The class of an object that's there.
+    @inline
+    pub fn class_at(self, o: Ref) -> i32 {
+        return self.objects[o.page()].value[o.slot()].class
     }
 
     pub fn class_of(self, o: Ref) -> i32 ! Thrown {
-        return self.objects[try self.place(o)].class
+        try self.not_null(o)
+        return self.class_at(o)
+    }
+
+    /// Goes over every object: IDs from 1 up to this one. A free place has the class -1.
+    pub fn last_id(self) -> u32 {
+        return u32.wrap(self.count)
     }
 
     pub fn class_name(self, class: i32) -> String {
@@ -511,27 +657,27 @@ impl Vm {
     }
 
     pub fn is_a(self, o: Ref, class: i32) -> bool {
-        return o.id != 0 and self.extends(self.objects[usize(o.id)].class, class)
+        return o.id != 0 and self.extends(self.class_at(o), class)
     }
 
     pub fn cast(self, o: Ref, class: i32) -> Ref ! Thrown {
         if o.id != 0 and not self.is_a(o, class) {
-            fail Thrown.BadCast(self.objects[usize(o.id)].class, class)
+            fail Thrown.BadCast(self.class_at(o), class)
         }
         return o
     }
 
     /// The text of a `String` or a `StringBuilder`.
     pub fn text(self, o: Ref) -> String ! Thrown {
-        let at = try self.place(o)
-        let Text(s) = self.objects[at].data else fail Thrown.BadCast(self.objects[at].class, STRING)
+        try self.not_null(o)
+        let Text(s) = self.objects[o.page()].value[o.slot()].data else fail Thrown.BadCast(self.class_at(o), STRING)
         return s.text.copy()
     }
 
     /// The elements of a list the runtime made, such as an `ArrayList`.
     pub fn items(self, o: Ref) -> List<Ref> ! Thrown {
-        let at = try self.place(o)
-        let Items(xs) = self.objects[at].data else fail Thrown.BadCast(self.objects[at].class, ARRAY_LIST)
+        try self.not_null(o)
+        let Items(xs) = self.objects[o.page()].value[o.slot()].data else fail Thrown.BadCast(self.class_at(o), ARRAY_LIST)
         return xs.list.copy()
     }
 
@@ -580,12 +726,17 @@ impl Vm {
 
     // Fields. `get` and `set` check for null, and `peek` and `put` are for an object that's there.
 
+    @inline
+    fn fields_of(self, o: Ref) -> usize {
+        return usize(self.objects[o.page()].value[o.slot()].fields)
+    }
+
     pub fn peek_r(self, o: Ref, at: usize) -> Ref {
-        return self.objects[usize(o.id)].refs[at]
+        return Ref { id: u32.wrap(self.word(self.fields_of(o) - 1 - at)) }
     }
 
     pub fn peek_l(self, o: Ref, at: usize) -> i64 {
-        return self.objects[usize(o.id)].prims[at]
+        return self.word(self.fields_of(o) + at)
     }
 
     pub fn peek_i(self, o: Ref, at: usize) -> i32 {
@@ -601,11 +752,13 @@ impl Vm {
     }
 
     pub fn put_r(mut self, o: Ref, at: usize, v: Ref) {
-        self.objects[usize(o.id)].refs[at] = v
+        let place = self.fields_of(o) - 1 - at
+        self.set_word(place, i64(v.id))
     }
 
     pub fn put_l(mut self, o: Ref, at: usize, v: i64) {
-        self.objects[usize(o.id)].prims[at] = v
+        let place = self.fields_of(o) + at
+        self.set_word(place, v)
     }
 
     pub fn put_i(mut self, o: Ref, at: usize, v: i32) {
@@ -727,40 +880,40 @@ impl Vm {
     // Arrays.
 
     pub fn new_bytes(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Bytes(filled(try size(n), 0i8))))
+        return self.plain(class, Data.Bytes(filled(try size(n), 0i8)))
     }
 
     pub fn new_shorts(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Shorts(filled(try size(n), 0i16))))
+        return self.plain(class, Data.Shorts(filled(try size(n), 0i16)))
     }
 
     pub fn new_chars(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Chars(filled(try size(n), 0u16))))
+        return self.plain(class, Data.Chars(filled(try size(n), 0u16)))
     }
 
     pub fn new_ints(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Ints(filled(try size(n), 0i32))))
+        return self.plain(class, Data.Ints(filled(try size(n), 0i32)))
     }
 
     pub fn new_longs(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Longs(filled(try size(n), 0i64))))
+        return self.plain(class, Data.Longs(filled(try size(n), 0i64)))
     }
 
     pub fn new_floats(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Floats(filled(try size(n), 0.0f32))))
+        return self.plain(class, Data.Floats(filled(try size(n), 0.0f32)))
     }
 
     pub fn new_doubles(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Doubles(filled(try size(n), 0.0f64))))
+        return self.plain(class, Data.Doubles(filled(try size(n), 0.0f64)))
     }
 
     pub fn new_refs(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        return self.add(array(class, Data.Refs(filled(try size(n), NULL))))
+        return self.plain(class, Data.Refs(filled(try size(n), NULL)))
     }
 
     /// An array the library made, such as a `String[]`.
     pub fn new_array_of(mut self, class: i32, items: own List<Ref>) -> Ref {
-        return self.add(array(class, Data.Refs(items)))
+        return self.plain(class, Data.Refs(items))
     }
 
     /// `new int[2][3]`, whose class has an array of arrays for each size.
@@ -815,7 +968,8 @@ impl Vm {
     }
 
     pub fn array_length(self, o: Ref) -> i32 ! Thrown {
-        let n = match self.objects[try self.place(o)].data {
+        try self.not_null(o)
+        let n = match self.objects[o.page()].value[o.slot()].data {
             Bytes(xs) => xs.len(),
             Shorts(xs) => xs.len(),
             Chars(xs) => xs.len(),
@@ -829,132 +983,123 @@ impl Vm {
         return i32.wrap(n)
     }
 
-    // Where `i` is in the array `o`, after Java's checks.
-    fn element(self, o: Ref, i: i32) -> (usize, usize) ! Thrown {
-        let n = try self.array_length(o)
-        if i < 0 or i >= n {
-            fail Thrown.Bounds(i, n)
-        }
-        return (usize(o.id), usize.wrap(i))
-    }
-
     pub fn load_b(self, o: Ref, i: i32) -> i32 ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Bytes(xs) => i32(xs[k]),
-            _ => 0,
-        }
+        try self.not_null(o)
+        let Bytes(xs) = self.objects[o.page()].value[o.slot()].data else return 0
+        try in_bounds(i, xs.len())
+        return i32(xs[usize.wrap(i)])
     }
 
     pub fn load_s(self, o: Ref, i: i32) -> i32 ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Shorts(xs) => i32(xs[k]),
-            _ => 0,
-        }
+        try self.not_null(o)
+        let Shorts(xs) = self.objects[o.page()].value[o.slot()].data else return 0
+        try in_bounds(i, xs.len())
+        return i32(xs[usize.wrap(i)])
     }
 
     pub fn load_c(self, o: Ref, i: i32) -> i32 ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Chars(xs) => i32(xs[k]),
-            _ => 0,
-        }
+        try self.not_null(o)
+        let Chars(xs) = self.objects[o.page()].value[o.slot()].data else return 0
+        try in_bounds(i, xs.len())
+        return i32(xs[usize.wrap(i)])
     }
 
     pub fn load_i(self, o: Ref, i: i32) -> i32 ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Ints(xs) => xs[k],
-            _ => 0,
-        }
+        try self.not_null(o)
+        let Ints(xs) = self.objects[o.page()].value[o.slot()].data else return 0
+        try in_bounds(i, xs.len())
+        return xs[usize.wrap(i)]
     }
 
     pub fn load_l(self, o: Ref, i: i32) -> i64 ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Longs(xs) => xs[k],
-            _ => 0,
-        }
+        try self.not_null(o)
+        let Longs(xs) = self.objects[o.page()].value[o.slot()].data else return 0
+        try in_bounds(i, xs.len())
+        return xs[usize.wrap(i)]
     }
 
     pub fn load_f(self, o: Ref, i: i32) -> f32 ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Floats(xs) => xs[k],
-            _ => 0.0,
-        }
+        try self.not_null(o)
+        let Floats(xs) = self.objects[o.page()].value[o.slot()].data else return 0.0
+        try in_bounds(i, xs.len())
+        return xs[usize.wrap(i)]
     }
 
     pub fn load_d(self, o: Ref, i: i32) -> f64 ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Doubles(xs) => xs[k],
-            _ => 0.0,
-        }
+        try self.not_null(o)
+        let Doubles(xs) = self.objects[o.page()].value[o.slot()].data else return 0.0
+        try in_bounds(i, xs.len())
+        return xs[usize.wrap(i)]
     }
 
     pub fn load_r(self, o: Ref, i: i32) -> Ref ! Thrown {
-        let (at, k) = try self.element(o, i)
-        return match self.objects[at].data {
-            Refs(xs) => xs[k],
-            _ => NULL,
-        }
+        try self.not_null(o)
+        let Refs(xs) = self.objects[o.page()].value[o.slot()].data else return NULL
+        try in_bounds(i, xs.len())
+        return xs[usize.wrap(i)]
     }
 
     pub fn store_b(mut self, o: Ref, i: i32, v: i32) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Bytes(xs) = mut self.objects[at].data {
-            xs[k] = i8.wrap(v)
+        try self.not_null(o)
+        if let Bytes(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = i8.wrap(v)
         }
     }
 
     pub fn store_s(mut self, o: Ref, i: i32, v: i32) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Shorts(xs) = mut self.objects[at].data {
-            xs[k] = i16.wrap(v)
+        try self.not_null(o)
+        if let Shorts(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = i16.wrap(v)
         }
     }
 
     pub fn store_c(mut self, o: Ref, i: i32, v: i32) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Chars(xs) = mut self.objects[at].data {
-            xs[k] = u16.wrap(v)
+        try self.not_null(o)
+        if let Chars(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = u16.wrap(v)
         }
     }
 
     pub fn store_i(mut self, o: Ref, i: i32, v: i32) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Ints(xs) = mut self.objects[at].data {
-            xs[k] = v
+        try self.not_null(o)
+        if let Ints(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = v
         }
     }
 
     pub fn store_l(mut self, o: Ref, i: i32, v: i64) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Longs(xs) = mut self.objects[at].data {
-            xs[k] = v
+        try self.not_null(o)
+        if let Longs(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = v
         }
     }
 
     pub fn store_f(mut self, o: Ref, i: i32, v: f32) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Floats(xs) = mut self.objects[at].data {
-            xs[k] = v
+        try self.not_null(o)
+        if let Floats(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = v
         }
     }
 
     pub fn store_d(mut self, o: Ref, i: i32, v: f64) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Doubles(xs) = mut self.objects[at].data {
-            xs[k] = v
+        try self.not_null(o)
+        if let Doubles(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = v
         }
     }
 
     pub fn store_r(mut self, o: Ref, i: i32, v: Ref) ! Thrown {
-        let (at, k) = try self.element(o, i)
-        if let Refs(xs) = mut self.objects[at].data {
-            xs[k] = v
+        try self.not_null(o)
+        if let Refs(xs) = mut self.objects[o.page()].value[o.slot()].data {
+            try in_bounds(i, xs.len())
+            xs[usize.wrap(i)] = v
         }
     }
 
@@ -976,18 +1121,28 @@ impl Vm {
     }
 
     pub fn live_count(self) -> usize {
-        return self.objects.len() - 1 - self.free.len()
+        return self.count - 1 - self.free.len()
     }
 
-    /// Collects if there are twice as many objects as after the last time. Only between calls.
+    /// Collects if there are twice as many objects as after the last time, or as many bytes in
+    /// arrays, texts and the like. Only between calls.
     pub fn tidy(mut self) {
-        if self.live_count() > self.settled * 2 + 10000 {
+        if self.live_count() > self.settled * 2 + 10000 or self.made_bytes > self.settled_bytes + LEAST_BYTES {
             self.collect()
         }
     }
 
     /// Frees every object nothing reaches. Only between calls.
     pub fn collect(mut self) {
+        let (marks, live, bytes) = self.reached()
+        self.sweep(marks, live)
+        self.settled = live
+        self.settled_bytes = bytes
+        self.made_bytes = 0
+    }
+
+    // A bit for each object something reaches, how many there are, and the bytes of their payloads.
+    fn reached(self) -> (List<u64>, usize, usize) {
         var waiting: List<Ref> = []
         waiting.extend(self.texts)
         waiting.extend(self.static_refs)
@@ -1000,38 +1155,84 @@ impl Vm {
         for (id, _) in self.kept {
             waiting.push(Ref { id: id })
         }
+        var marks: List<u64> = [0; self.count / 64 + 1]
+        var live: usize = 0
+        var bytes: usize = 0
         while let o = waiting.pop() {
-            let at = usize(o.id)
-            if at == 0 or self.objects[at].marked {
+            let bit = 1u64 << (o.id & 63)
+            let word = usize(o.id >> 6)
+            if o.id == 0 or marks[word] & bit != 0 {
                 continue
             }
-            self.objects[at].marked = true
-            waiting.extend(self.objects[at].refs)
-            self.objects[at].data.refs(mut waiting)
+            marks[word] |= bit
+            live += 1
+            let refs = self.classes[usize.wrap(self.class_at(o))].refs
+            if refs > 0 {
+                let end = self.fields_of(o)
+                for i in end - refs..end {
+                    let id = u32.wrap(self.word(i))
+                    if id != 0 {
+                        waiting.push(Ref { id: id })
+                    }
+                }
+            }
+            bytes += self.objects[o.page()].value[o.slot()].data.bytes()
+            self.objects[o.page()].value[o.slot()].data.refs(mut waiting)
         }
-        for i in 1..self.objects.len() {
-            if self.objects[i].marked {
-                self.objects[i].marked = false
-            } else if self.objects[i].live {
-                self.objects[i] = nothing()
-                self.free.push(u32.wrap(i))
+        return (marks, live, bytes)
+    }
+
+    // Frees the objects without a mark. New ones then go in the lowest places first.
+    fn sweep(mut self, marks: List<u64>, live: usize) {
+        while self.count > 1 and marks[(self.count - 1) >> 6] >> u32.wrap((self.count - 1) & 63) & 1 == 0 {
+            self.count -= 1
+            let last = Ref { id: u32.wrap(self.count) }
+            self.drop_object(last)
+        }
+        self.free = []
+        self.free.reserve(self.count - 1 - live)
+        var id = u32.wrap(self.count)
+        while id > 1 {
+            id -= 1
+            if marks[usize(id >> 6)] >> (id & 63) & 1 == 0 {
+                self.drop_object(Ref { id: id })
+                self.free.push(id)
             }
         }
-        self.settled = self.live_count()
+    }
+
+    fn drop_object(mut self, o: Ref) {
+        let class = self.class_at(o)
+        if class < 0 {
+            return
+        }
+        let refs = self.classes[usize.wrap(class)].refs
+        let n = refs + self.classes[usize.wrap(class)].prims
+        let at = self.fields_of(o)
+        if n > 0 and at > 0 {
+            self.free_run(at - refs, n)
+        }
+        self.put_object(o, nothing())
     }
 }
 
+/// The bytes of garbage it takes to collect while there are few objects.
+const LEAST_BYTES: usize = 4194304
+
 // A free place.
 fn nothing() -> Obj {
-    return Obj { class: 0, refs: [], prims: [], data: Data.Nothing, live: false }
+    return Obj { class: -1, fields: 0, data: Data.Nothing }
 }
 
 fn never_changes(class: i32) -> bool {
     return class == STRING or class == MATERIAL or class == CRAFT_SOUND or class == ENTITY_TYPE
 }
 
-fn array(class: i32, data: own Data) -> Obj {
-    return Obj { class: class, refs: [], prims: [], data: data }
+@inline
+fn in_bounds(i: i32, n: usize) ! Thrown {
+    if usize.wrap(i) >= n {
+        fail Thrown.Bounds(i, i32.wrap(n))
+    }
 }
 
 fn size(n: i32) -> usize ! Thrown {
