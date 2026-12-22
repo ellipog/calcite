@@ -77,7 +77,7 @@ import worldgen.placing.{Placer, decorate_structured, place_in_area}
 import worldgen.pool_pieces.{ElementCache, jigsaw_chunks, place_jigsaw}
 import worldgen.predicates.{Readers}
 import worldgen.references.{Refs, StartMap, chunk_key, registry_order}
-import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionScratch, packed_heights}
+import worldgen.region.{Placing, PoiChange, Region, RegionChunk, RegionScratch, SavedLight, packed_heights}
 import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D, sample}
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
@@ -3029,6 +3029,11 @@ pub struct Parked {
 /// `part_way_block_entities` gives them, its ticks, its blocks to update, its structures and its
 /// entities.
 pub fn parked_data(format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkData {
+    return parked_with(format, table, p, p.made.saved_status, p.made.saved_light)
+}
+
+// `parked_data` of `p`, at `status` where that's past the one it's parked at, with `light`.
+fn parked_with(format: ChunkFormat, table: BlockStates, p: Parked, status: u32, given: Shared<SavedLight>?) -> ChunkData {
     let min_y = p.made.filled.min_y
     let height = p.made.filled.height
     let surface = packed_heights(p.made.filled.world_surface, min_y, height)
@@ -3036,14 +3041,41 @@ pub fn parked_data(format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkD
     var rest = rest_with(p.made, p.made.part_way_block_entities(), p.structures.copy())
     rest.blending = p.blending.copy()
     var data = ChunkData.generated(format, ChunkPos { x: p.x, z: p.z }, to_chunk(table, p.made, p.biomes, false), rest)
-    data.status = format.part_way_status(p.decorated).max(p.made.saved_status)
-    if let light = p.made.saved_light {
+    data.status = format.part_way_status(p.decorated).max(status)
+    if let light = given {
         light.value.add_to(mut data)
     }
     data.preserve_biome_palette = true
     data.heightmaps[usize.wrap(WORLD_SURFACE_WG)] = some(surface)
     data.heightmaps[usize.wrap(OCEAN_FLOOR_WG)] = some(floor)
     data.entities = with_own_uuids(data.entities, p.made.saved_entities, p.x, p.z)
+    return data
+}
+
+/// The chunk `p` as the generator keeps it, decorated, over `saved`, what's saved of it since the
+/// server held it so and let it go (CAL-2884). What the decorations beside it put in it later is in
+/// `p` alone: its blocks, its block entities, its ticks, its heightmaps and its entities, which are
+/// `p`'s. The rest is the save's, as the generator doesn't have it: its status, the light of its
+/// lit neighbors, its times, the order of its references, and the UUIDs the server gave its
+/// entities.
+pub fn late_data(format: ChunkFormat, table: BlockStates, p: Parked, saved: own ChunkData) -> ChunkData {
+    var before = saved
+    let light = SavedLight.taken_from(mut before.sections, p.made.filled.min_y >> 4, usize.wrap(p.made.filled.height) / 16)
+    let kept: Shared<SavedLight>? = if let l = light { some(Shared(l)) } else { p.made.saved_light.copy() }
+    var data = parked_with(format, table, p, p.made.saved_status.max(before.status), kept)
+    data.last_update = before.last_update
+    data.inhabited_time = before.inhabited_time
+    for (i, named) in named_entities(before).enumerate() {
+        if i >= data.entities.len() { break }
+        if let entity = named {
+            if same_but_uuid(entity, data.entities[i]) { data.entities[i] = entity.copy() }
+        }
+    }
+    if let Tag.Compound(old) = before.structures {
+        if let refs = old.find("References") {
+            if let Tag.Compound(new) = mut data.structures { new.insert(String("References"), refs.copy()) }
+        }
+    }
     return data
 }
 
@@ -3238,6 +3270,24 @@ pub fn named_entities(data: ChunkData) -> List<Tag?> {
         out.push(if named { some(tag.copy()) } else { none })
     }
     return if any { out } else { List<Tag?>() }
+}
+
+/// Whether `held`, an entity of a chunk held or saved decorated, and `made`, one of the same chunk
+/// as the generator gives it again, have the same data, all but the UUID `held` was given and the
+/// mark of one `made` drew itself, `SEEDED_UUID` (CAL-2791).
+pub fn same_but_uuid(held: Tag, made: Tag) -> bool {
+    let Tag.Compound(a) = held else return false
+    let Tag.Compound(b) = made else return false
+    var same = 0usize
+    for (key, value) in a {
+        if key == "UUID" { continue }
+        let other = b.find(key) else return false
+        if not value.java_equals(other) { return false }
+        same += 1
+    }
+    let own_uuid = if b.contains("UUID") { 1usize } else { 0usize }
+    let mark = if b.contains(SEEDED_UUID) { 1usize } else { 0usize }
+    return b.len() == same + own_uuid + mark
 }
 
 // `BlendingData.SURFACE_BLOCKS`.
