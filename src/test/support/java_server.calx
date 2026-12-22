@@ -1,0 +1,122 @@
+/// A server for tests of plugins that `tools/jar2calcite.calx` converted, with players who send what a
+/// client sends and are told what a client is told (CAL-2839).
+module test.support.java_server
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+
+/// Converts `jars` into `bundle` as anybody would, and gives what the converter says.
+pub fn convert(calx: String, jars: List<String>, bundle: String) -> String {
+    var args: List<String> = ["tools/jar2calcite.calx"]
+    args.extend(jars)
+    args.push(bundle.copy())
+    let out = Command.new(calx.copy()).args(args).output()!
+    let text = "{out.text()}{out.error_text()}"
+    assert(out.status.success(), text)
+    return text
+}
+
+pub struct Server {
+    pub rig: Rig
+    /// What the plugins logged, each line after the name the log shows, as `[Shop] Enabling Shop`.
+    pub log: List<String> = []
+    pub faults: List<String> = []
+}
+
+impl Server {
+    /// Starts one in `dir`, whose `plugins/` has `plugins` of them.
+    pub fn start(dir: String, plugins: usize = 1) -> Server {
+        var vanilla = load_vanilla_data()
+        vanilla.world.settings.command_spam_threshold_seconds = 0
+        var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+        settings.wasm = some(WasmConfig { allow_download: true })
+        var host = PluginHost.start(settings, [])
+        host.bind_registries(vanilla.registries.copy())
+        let net = Net.new()!
+        var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), false)
+        srv.install_plugins(host)
+        srv.server_started()
+        let port = srv.listen("127.0.0.1", 0)!
+        var s = Server { rig: Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false } }
+        s.listen()
+        assert(s.rig.server.driver.value!.host.plugins.len() == plugins, "the plugins loaded: {s.log}")
+        return s
+    }
+
+    /// Takes in what the plugins logged since.
+    pub fn listen(mut self) {
+        if let d = mut self.rig.server.driver.value {
+            for n in d.host.take_notices() {
+                match n {
+                    Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+                    Notice.Log(id, _, text) => self.log.push("[{id}] {text}"),
+                    Notice.Faulted(f) => self.faults.push("{f.handler}: {f.message}"),
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    /// The log has `wanted`, and no plugin was stopped.
+    pub fn logged(mut self, wanted: String) {
+        self.listen()
+        assert(self.log.any(|l| l.contains(wanted)), "the log has {wanted}: {self.log}")
+        assert(self.faults.is_empty(), "faults: {self.faults}")
+    }
+
+    /// Lets `name` join, and gives who they are here.
+    pub fn join(mut self, name: String) -> usize {
+        let at = self.rig.join(name)
+        self.rig.clients[at].command_packets = some(List<(String, List<u8>)>())
+        return at
+    }
+
+    /// Every packet the player `at` was sent since this or `told` last asked, by name.
+    pub fn sent(mut self, at: usize) -> List<(String, List<u8>)> {
+        let all = self.rig.clients[at].command_packets.take() ?? List<(String, List<u8>)>()
+        self.rig.clients[at].command_packets = some(List<(String, List<u8>)>())
+        return all
+    }
+
+    /// What the player `at` was told in chat since, as JSON.
+    pub fn told(mut self, at: usize) -> List<String> {
+        var out = List<String>()
+        for (name, body) in self.sent(at) {
+            if name != "system_chat" { continue }
+            var r = Reader.new(body.copy())
+            out.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+        }
+        return out
+    }
+
+    /// Has the player `at` run a command, without its `/`, and gives what they're told.
+    pub fn run(mut self, at: usize, line: String) -> List<String> {
+        _ = self.told(at)
+        self.rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+        self.rig.tick_n(3)
+        return self.told(at)
+    }
+
+    pub fn stop(mut self) {
+        self.rig.server.halt()
+        stopped(mut self.rig)
+        if let d = mut self.rig.server.driver.value { d.host.shutdown() }
+        self.listen()
+    }
+}
+
+/// One of `lines` has `wanted` in it.
+pub fn must(lines: List<String>, wanted: String) {
+    assert(lines.any(|l| l.contains(wanted)), "expected {wanted}, got {lines}")
+}

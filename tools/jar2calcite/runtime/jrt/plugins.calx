@@ -1,7 +1,7 @@
 module jrt.plugins
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_BREAK_EVENT, BLOCK_FACE, BLOCK_PLACE_EVENT, CRAFT_SERVER, DAMAGE_CAUSE, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_DEATH_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
+import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_BREAK_EVENT, BLOCK_FACE, BLOCK_PLACE_EVENT, CRAFT_SERVER, DAMAGE_CAUSE, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_DEATH_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
 import jrt.commands.{CommandPlan, add_command, complete_line, find_command, owner_of as command_owner, run_line}
 import jrt.enums_bukkit.{default_named, find_constant, known}
 import jrt.events.{CAUSE, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, new_event, unregister_all_of}
@@ -15,6 +15,7 @@ import jrt.players.{Who, add_permission, entity_ref, everyone, find_permission, 
 import jrt.scheduler.{cancel_all}
 import jrt.services
 import jrt.threads.{run_due}
+import jrt.throwable.{init_both}
 import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_FOLDER, PLUGIN_LOGGER, PLUGIN_NAME, Vm, int}
 import jrt.worlds.{location_at, new_block, place_at, world_ref}
 import std.yaml.{Yaml, parse}
@@ -50,6 +51,10 @@ const PAPER_FILE: str = "paper-plugin.yml"
 // The description in the jar a plugin is from, and whether it's Paper's.
 fn plugin_yml(vm: mut Vm, plugin: Ref) -> (Yaml, bool) ! Thrown {
     let jar = jar_of(vm, plugin)
+    return try yml_in(mut vm, jar)
+}
+
+fn yml_in(vm: mut Vm, jar: i32) -> (Yaml, bool) ! Thrown {
     var file = PAPER_FILE
     var bytes = vm.file_in(jar, file)
     if bytes == none {
@@ -153,19 +158,22 @@ fn new_permissions(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
     return vm.new_list(out)
 }
 
-fn command_plans(vm: mut Vm, y: Yaml) -> List<CommandPlan> {
+// The commands `plugin.yml` has, and what's wrong with those that can't be.
+fn command_plans(y: Yaml) -> (List<CommandPlan>, List<String>) {
     var out: List<CommandPlan> = []
+    var problems: List<String> = []
+    let plugin = (text_at(y, "name") ?? "").replace(" ", "_")
     if let Map(all) = y.get("commands") ?? Yaml.Null {
         for (key, about) in all {
             let name = shown(key) ?? "null"
             if name.contains(":") {
-                vm.host.log("ERROR", "Could not load command {name} for plugin {text_at(y, "name") ?? ""}: Illegal Characters")
+                problems.push("Could not load command {name} for plugin {plugin}: Illegal Characters")
                 continue
             }
             var aliases: List<String> = []
             for a in texts_at(about, "aliases") {
                 if a.contains(":") {
-                    vm.host.log("ERROR", "Could not load alias {a} for plugin {text_at(y, "name") ?? ""}: Illegal Characters")
+                    problems.push("Could not load alias {a} for plugin {plugin}: Illegal Characters")
                 } else {
                     aliases.push(a.copy())
                 }
@@ -173,7 +181,7 @@ fn command_plans(vm: mut Vm, y: Yaml) -> List<CommandPlan> {
             out.push(CommandPlan { name: name, aliases: aliases, usage: text_at(about, "usage") ?? "", about: text_at(about, "description") ?? "", permission: text_at(about, "permission"), permission_message: text_at(about, "permission-message") })
         }
     }
-    return out
+    return (out, problems)
 }
 
 // `JavaPlugin`. `getConfig` and the others that read and write files are in the part for those.
@@ -543,16 +551,23 @@ fn names(vm: Vm, plugin: Ref) -> (String, String) {
     return (shown_name, own_name)
 }
 
-/// Makes each plugin with its one of `makers`, in the order they load. `folders` has the folders they
-/// have in `plugins/`, to name one by. One whose constructor throws isn't there, and the others are, as
-/// on Paper. Says how many are.
+/// Makes each plugin with its one of `makers`, in the order they load, which their jars are in too.
+/// `folders` has the folders they have in `plugins/`, to name one by. One whose constructor throws isn't
+/// there, and the others are, those that depend on it too, as recorded from Paper 26.4.1. Says how many are.
 pub fn make_all(vm: mut Vm, makers: List<fn(mut Vm) -> Ref ! Thrown>, folders: List<str>) -> usize {
     let all = list_in(mut vm, PLUGINS)
     for (i, make) in makers.enumerate() {
         let had = listed(vm, all)
         if let err(e) = make(mut vm) {
             set_listed(mut vm, all, had)
-            log_thrown(mut vm, "ERROR", "Could not load the plugin {folders[i]}: its main class can't be made", e)
+            let why = vm.caught(e)
+            let tried = vm.new_object(INVOCATION_TARGET_EXCEPTION)
+            init_both(mut vm, tried, NULL, why)
+            let main_class = if let ok(found) = yml_in(mut vm, i32.wrap(i)) { text_at(found.0, "main") ?? "" } else { "" }
+            let invalid = vm.new_object(INVALID_PLUGIN_EXCEPTION)
+            let text = vm.new_text("Exception initializing main class `{main_class}'")
+            init_both(mut vm, invalid, text, tried)
+            log_thrown(mut vm, "ERROR", "[ModernPluginLoadingStrategy] Could not load plugin '{folders[i]}.calcite' in folder 'plugins'", Thrown.Ex(invalid))
         }
     }
     return listed(vm, all).len()
@@ -638,6 +653,14 @@ pub fn enable(vm: mut Vm, plugin: Ref) -> bool {
         return true
     }
     let name = full_name(vm, plugin)
+    // Paper registers them now, and Calcite took them as the plugin loaded.
+    if let ok((y, is_papers)) = plugin_yml(mut vm, plugin) {
+        if not is_papers {
+            for line in command_plans(y).1 {
+                vm.host.log("ERROR", line)
+            }
+        }
+    }
     say(mut vm, plugin, "Enabling {name}")
     vm.put_i(plugin, ENABLED, 1)
     if let err(e) = (vm.hooks.on_enable)(mut vm, plugin) {
@@ -663,7 +686,7 @@ fn register(vm: mut Vm, plugin: Ref) ! Thrown {
         return
     }
     let owner = if all_plugins(mut vm).len() > 1 { (try vm.text(vm.peek_r(plugin, PLUGIN_NAME))).to_lower_root() } else { String() }
-    for plan in command_plans(mut vm, y) {
+    for plan in command_plans(y).0 {
         vm.host.add_command(CommandSpec { name: plan.name.to_lower_root(), aliases: plan.aliases.map(|a| a.to_lower_root()), description: plan.about.copy(), permission: plan.permission.copy() ?? "", plugin: owner.copy() })
         add_command(mut vm, plugin, plan)
     }

@@ -136,6 +136,8 @@ A plugin written for Calcite does better with the records and config above, or w
 
 The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is. A plugin isn't loaded if its folder is the folder of another plugin or of a plugin's sources, whatever the case of the letters. If two plugins name one folder, neither is loaded: remove one, or put `data_folder` under `deny` for one in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, the operator has to grant the capability or trust the plugin.
 
+`data_folder` can also be a list, such as `["Vault", "Shop"]`, for a plugin that was several Java plugins. Each name follows the same rules, and a path then starts with its folder's name: `Vault/config.yml`. `data_folder_rename` can move a file from one folder to another. A line in the log that starts with `[Vault] ` shows that name in place of the plugin's ID, and a command can have a folder's name before it: see [commands](commands-and-permissions.md).
+
 | Call | Does |
 | --- | --- |
 | `data_folder_read(path)` | Reads a whole file, up to 16 MiB. |

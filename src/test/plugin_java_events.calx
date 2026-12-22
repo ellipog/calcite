@@ -1,0 +1,109 @@
+/// Bukkit's and Paper's events about players and the server, brought to a converted plugin on a live
+/// server (CAL-2835). The plugin logs each event it hears with what its getters give, so a line of
+/// `HEARD` is all an event takes here. What the events do on their own, and what a plugin changes in
+/// them, is in the library's `test_server`.
+module test.plugin_java_events
+
+import protocol.play.{ServerboundPunch}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// Each event with the getters whose values are logged.
+const HEARD: [(str, str); 4] = [
+    ("org/bukkit/event/player/PlayerChangedWorldEvent", "getPlayer:Lorg/bukkit/entity/Player; getFrom:Lorg/bukkit/World;"),
+    ("io/papermc/paper/event/player/PlayerArmSwingEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot; getAnimationType:Lorg/bukkit/event/player/PlayerAnimationType;"),
+    ("org/bukkit/event/server/ServerCommandEvent", "getCommand:Ljava/lang/String; isCancelled:Z"),
+    ("org/bukkit/event/server/RemoteServerCommandEvent", "getCommand:Ljava/lang/String;"),
+]
+
+const MAIN: str = #"
+file plugin.yml
+name: Hears
+version: 1
+main: probe.Main
+api-version: '1.21'
+endfile
+class probe/Main extends org/bukkit/plugin/java/JavaPlugin implements org/bukkit/event/Listener
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method onEnable ()V public
+aload_0
+invokevirtual probe/Main.getServer ()Lorg/bukkit/Server;
+invokeinterface org/bukkit/Server.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+aload_0
+aload_0
+invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
+return
+end
+"#
+
+// The plugin's method for an event: `getLogger().info("PlayerChangedWorldEvent " + e.getPlayer() + ...)`.
+fn listener(event: str, getters: str) -> String {
+    let short = event[event.find_last("/")! + 1..]
+    var out = "method on{short} (L{event};)V public\nannotation Lorg/bukkit/event/EventHandler;\naload_0\ninvokevirtual probe/Main.getLogger ()Ljava/util/logging/Logger;\n"
+    var kinds = String()
+    var recipe = String(short)
+    for g in getters.split(" ") {
+        let (name, kind) = g.split_once(":")!
+        out.push_str("aload_1\ninvokevirtual {event}.{name} (){kind}\n")
+        kinds.push_str(kind)
+        recipe.push_str(" @")
+    }
+    out.push_str("concat ({kinds})Ljava/lang/String; \"{recipe}\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\nreturn\nend\n")
+    return out
+}
+
+/// The server logged exactly these events since the last time.
+fn heard(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(3)
+    s.listen()
+    assert(s.faults.is_empty(), "{what}: faults: {s.faults}")
+    let got = s.log.filter(|l| l.contains("Event ")).map(|l| l.trim_prefix("[hears] ").copy())
+    assert(got == want.map(|w| String(w)), "{what}: {got}")
+    s.log.clear()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    var text = "{MAIN}\n"
+    for (event, getters) in HEARD { text.push_str(listener(event, getters)) }
+    text.push_str("endclass\n")
+    let jar = join(dir.copy(), "Hears.jar")
+    write(jar, jar_of(text))!
+    let said = convert(calx, [jar], join(plugins, "hears.calcite"))
+    assert(not said.contains("aren't there") and not said.contains("never tells it"), said)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.log.clear()
+
+    s.rig.console("execute in minecraft:the_nether run tp Ann 4.5 120 4.5")
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    // The rig's console is RCON.
+    heard(mut s, ["RemoteServerCommandEvent execute in minecraft:the_nether run tp Ann 4.5 120 4.5", "PlayerChangedWorldEvent CraftPlayer\{name=Ann\} CraftWorld\{name=world\}"], "another world")
+    s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
+    heard(mut s, ["PlayerArmSwingEvent HAND ARM_SWING"], "a swing")
+    s.rig.server.command("list")
+    heard(mut s, ["ServerCommandEvent list false"], "the console's command")
+
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}

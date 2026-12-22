@@ -89,7 +89,7 @@ En typ som pluginen själv har implementerar `Argument`: `READS` (`"word"`, `"ph
 
 | Hjälpfunktion | Gör |
 | --- | --- |
-| `CommandInput.read(data)` | Läser ett kommandoanrops indata: `command` (namnet det registrerades under), `sender` (en `Source`), `args` efter namn, och `suggest`, argumentet och den partiella texten i en kompletteringsbegäran. |
+| `CommandInput.read(data)` | Läser ett kommandoanrops indata: `command` (namnet det registrerades under), `label` (namnet som det skrevs, till exempel `shop:balance`), `sender` (en `Source`), `args` efter namn, och `suggest`, argumentet och den partiella texten i en kompletteringsbegäran. |
 | `arg_text(cmd, name)` | Ett `String`-argument, eller ett pluginarguments råa text. |
 | `arg_value<T>(cmd, name)` | Ett argument läst som `T`, som `i32`, `BlockPos` eller `Greedy`. |
 | `arg_player(cmd, name)` | Ett `Player`-argument. |
@@ -113,6 +113,7 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `permission` | Noden som det kräver, eller en tom sträng. |
 | `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
 | `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. Calcites egna namn kan inte tas. |
+| `namespace` | En av pluginens [datamappar](data-and-config.md) med små bokstäver, till exempel `shop`: kommandot är då `/shop:<name>` i stället för `/<plugin>:<name>`. Kommandon med samma `path` och olika `namespace` är olika kommandon, och det första får det korta namnet. Kräver behörigheten `data_folder`. |
 
 Ett kommandoanrop som returnerar `COMMAND_ANSWER_UNKNOWN` säger att kommandot inte finns för avsändaren, som får serverns eget svar på ett okänt kommando.
 

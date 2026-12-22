@@ -8,6 +8,9 @@
 ///   the rules of `async_io.valid_relative`, and nothing on the way may be a link, a device or a
 ///   pipe. `plugin.toml` right in the folder is refused, as Calcite takes a folder in `plugins/` that
 ///   has one for a plugin, which the next start would build and run.
+/// - **Several.** A plugin that names a list of folders has each by those rules, and its paths start
+///   with the folder's name, `Vault/config.yml` (D2574). A rename may go from one to another, and
+///   what's held is written for all of them as one.
 /// - **Writing.** A file is replaced by one written beside it, as `.calcite-tmp`, and renamed over it,
 ///   so a server that stops part way leaves the old file or the new one. It isn't synced, as
 ///   Java's `Files.write` isn't, so a power cut can lose the last writes. A leftover of a stop is
@@ -124,17 +127,44 @@ impl Ask {
     }
 
     // Why it's refused whatever is on the disk, so a replay refuses it too, or none.
-    fn refused(self) -> Failure? {
+    fn refused(self, of: Folders) -> Failure? {
         return match self {
-            Ask.Read(p) => path_problem(p),
-            Ask.Write(p, _) => path_problem(p),
-            Ask.Append(p, _) => path_problem(p),
-            Ask.Stat(p) => if p.is_empty() { none } else { path_problem(p) },
-            Ask.List(p) => if p.is_empty() { none } else { path_problem(p) },
-            Ask.Make(p) => if p.is_empty() { none } else { path_problem(p) },
-            Ask.Remove(p) => path_problem(p),
-            Ask.Rename(from, to) => path_problem(from) ?? path_problem(to),
+            Ask.Read(p) => of.problem(p, false),
+            Ask.Write(p, _) => of.problem(p, false),
+            Ask.Append(p, _) => of.problem(p, false),
+            Ask.Stat(p) => of.problem(p, true),
+            Ask.List(p) => of.problem(p, true),
+            Ask.Make(p) => of.problem(p, true),
+            Ask.Remove(p) => of.problem(p, false),
+            Ask.Rename(from, to) => of.problem(from, false) ?? of.problem(to, false),
         }
+    }
+}
+
+// The folders a plugin has, and whether each path says which it's in.
+struct Folders {
+    names: List<String>
+    named: bool
+}
+
+impl Folders {
+    // Why `path` can't be used, or none. `itself` says whether a folder of the plugin's will do.
+    fn problem(self, path: String, itself: bool) -> Failure? {
+        if not self.named { return if itself and path.is_empty() { none } else { path_problem(path, 0) } }
+        if let f = path_problem(path, 1) { return some(f) }
+        let (folder, inside) = path.split_once("/") ?? (path.copy(), String())
+        if not self.names.contains(folder) { return some(denied(path, String("not in a folder the plugin has"))) }
+        if inside.is_empty() and not itself { return some(denied(path, String("not a path in the data folder"))) }
+        return none
+    }
+
+    // Where its paths start, given `plugins/`.
+    fn root(self, plugins: String) -> String { return if self.named { plugins.copy() } else { join(plugins, self.names[0]) } }
+
+    // Why a call failed, in words that start with the path from the server's folder.
+    fn said(self, f: Failure) -> String {
+        let at = if self.named { String("plugins") } else { "plugins/{self.names[0]}" }
+        return if f.path.is_empty() { "{at}: {f.why}" } else { "{at}/{f.path}: {f.why}" }
     }
 }
 
@@ -178,14 +208,15 @@ fn plain(name: String) -> String {
     return String.from_utf8(out) ?? String()
 }
 
-fn path_problem(path: String) -> Failure? {
+// Why `path` can't be used, or none. What's right in a data folder is the path's part `top`.
+fn path_problem(path: String, top: usize) -> Failure? {
     // A long one isn't said back, as it's only cut off by the plugin's memory.
     if path.len() > 512 { return some(denied(String(), String("the path is over 512 bytes"))) }
     // Nor is one with a control character, which could write lines of its own in the log.
     if not valid_relative(path) or path.to_bytes().any(|b| b < 32 or b == 127) { return some(denied(path, String("not a path in the data folder"))) }
     for (i, part) in path.split("/").enumerate() {
         let name = plain(part)
-        if name == TEMP or (i == 0 and name == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
+        if name == TEMP or (i == top and name == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
     }
     return none
 }
@@ -238,9 +269,11 @@ impl Held {
     }
 }
 
-// A data folder as its plugin sees it: what's on the disk under `root`, and over it what's held.
+// A data folder as its plugin sees it: what's on the disk under `root`, and over it what's held. For
+// several folders `root` is `plugins/`, which is the operator's to make a link.
 struct View {
     root: String
+    named: bool = false
     held: Held? = none
 }
 
@@ -254,6 +287,7 @@ impl View {
         var way = way_to(path)
         way.push(path.copy())
         for step in way {
+            if self.named and step.is_empty() { continue }
             match kind(self.at(step)) {
                 ok(some(Kind.Dir)) => {},
                 ok(some(Kind.File)) => if step != path { return Look.Missing },
@@ -672,8 +706,8 @@ pub struct DataFolders {
     plugins: String
     // Whether this is a replay, which touches no disk even where the log has no calls to take.
     replays: bool
-    // Each plugin's folder, by its ID.
-    folders: Map<String, String> = Map<String, String>()
+    // Each plugin's folders, by its ID.
+    folders: Map<String, Folders> = Map<String, Folders>()
     used: Map<String, Used> = Map<String, Used>()
     /// How long a tick may wait for all plugins' files and chunks, `isolation.tick_wait_ns`, and how
     /// long this one has, with what was waited between it and the last one the hang guard heard of.
@@ -694,9 +728,18 @@ impl DataFolders {
         return DataFolders { plugins: plugins.copy(), replays: replays }
     }
 
-    /// Gives plugin `id` the folder `folder`, which `manifest.data_folder_problem` found nothing
-    /// wrong with and no other plugin has.
-    pub fn open(mut self, id: String, folder: String) { self.folders.insert(id.copy(), folder.copy()) }
+    /// Gives plugin `id` the folders `names`, which `manifest.data_folder_problem` found nothing
+    /// wrong with and no other plugin has. Where they're `named`, each path starts with one's name,
+    /// and otherwise there's one.
+    pub fn open(mut self, id: String, names: List<String>, named: bool = false) {
+        self.folders.insert(id.copy(), Folders { names: names.copy(), named: named })
+    }
+
+    /// The names of plugin `id`'s folders in small letters.
+    pub fn folded(self, id: String) -> List<String> {
+        let of = self.folders.find(id) else return []
+        return of.names.map(|n| n.to_lower_root())
+    }
 
     pub fn drop_plugin(mut self, id: String) {
         _ = self.folders.remove(id.copy())
@@ -737,11 +780,12 @@ impl DataFolders {
         self.holding = false
         var problems = List<(String, String)>()
         while let (id, held) = self.held.pop_first() {
-            let folder = self.folders.find(id) else continue
+            if not self.folders.contains(id) { continue }
+            let of = self.folders[id].copy()
             // A replay's changes were never anywhere but in the recording.
             if self.replays { continue }
-            var view = View { root: join(self.plugins, folder), held: some(held) }
-            for f in view.settle() { problems.push((id.copy(), "a change to the data folder was lost: {escaped(said(folder, f))}")) }
+            var view = View { root: of.root(self.plugins), named: of.named, held: some(held) }
+            for f in view.settle() { problems.push((id.copy(), "a change to the data folder was lost: {escaped(of.said(f))}")) }
         }
         return problems
     }
@@ -756,30 +800,30 @@ impl DataFolders {
     /// to.
     pub fn run(mut self, plugin: String, ask: Ask) -> Answer {
         if not self.folders.contains(plugin) { return Answer { status: STATUS_UNSUPPORTED } }
-        let folder = self.folders[plugin].copy()
-        if let f = ask.refused() { return Answer { status: f.status, why: said(folder, f) } }
+        let of = self.folders[plugin].copy()
+        if let f = ask.refused(of) { return Answer { status: f.status, why: of.said(f) } }
         if self.tape.replay != none { return self.replayed(ask.key(plugin), ask.digest()) }
         if self.replays { return Answer { status: STATUS_IO_ERROR, why: String("the recording has no data folder calls") } }
-        let answer = self.live(plugin, folder, ask)
+        let answer = self.live(plugin, of, ask)
         if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: ask.key(plugin), data: encode(answer, ask.digest()) }) }
         return answer
     }
 
-    fn live(mut self, plugin: String, folder: String, ask: Ask) -> Answer {
+    fn live(mut self, plugin: String, of: Folders, ask: Ask) -> Answer {
         var used = self.used.get(plugin) ?? Used {}
         let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
         let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
         if used.calls >= calls or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
-            return Answer { status: STATUS_BUDGET_EXCEEDED, why: said(folder, spent(String())) }
+            return Answer { status: STATUS_BUDGET_EXCEEDED, why: of.said(spent(String())) }
         }
         let began = unsafe { Instant.now() }
-        var view = View { root: join(self.plugins, folder) }
+        var view = View { root: of.root(self.plugins), named: of.named }
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
         let answer = match act(mut view, ask, room) {
             ok(a) => a,
-            err(f) => Answer { status: f.status, why: said(folder, f) },
+            err(f) => Answer { status: f.status, why: of.said(f) },
         }
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
         used.calls += 1
@@ -816,10 +860,6 @@ impl DataFolders {
         let replay = self.tape.replay else return none
         return if self.tape.next < replay.len() { some("the replay did not make the data folder call {replay[self.tape.next].key}") } else { none }
     }
-}
-
-fn said(folder: String, f: Failure) -> String {
-    return if f.path.is_empty() { "plugins/{folder}: {f.why}" } else { "plugins/{folder}/{f.path}: {f.why}" }
 }
 
 fn act(view: mut View, ask: Ask, room: u64) -> Answer ! Failure {

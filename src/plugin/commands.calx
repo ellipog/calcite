@@ -8,15 +8,21 @@
 /// `max` for numbers, `single` and `players` for `entity`, `registry` for `resource`), and
 /// `suggest: "ask_server"` for an argument the plugin completes; `optional_from`, the first argument
 /// that may be left out (-1 for none); `permission`, its node; `scope`, `region` for a command
-/// players run in their region, or `global` for one the console and RCON run too; and `replace`, to
-/// take a name vanilla has.
+/// players run in their region, or `global` for one the console and RCON run too; `replace`, to
+/// take a name vanilla has; and `namespace`, what goes before the name in place of the plugin's ID.
 ///
 /// Each command is reachable as `<plugin>:<name>`, and as `<name>` where none of vanilla, Calcite
 /// and the plugins before it in plugin ID order took that name. With `replace`, which takes
 /// `whole_world`, it gets vanilla's name too, as a Bukkit plugin's does, for players, the console and
-/// RCON; vanilla's is `minecraft:<name>` to them then, and functions keep it as it was (CAL-2839). A
-/// call's input is an NBT compound:
-/// `command` (the spec's name), `sender` (`player`, `console` or `rcon`) with the `player`'s
+/// RCON; vanilla's is `minecraft:<name>` to them then, and functions keep it as it was (CAL-2839).
+///
+/// A plugin with several data folders is several of Paper's in one, and each has commands of its own,
+/// as `/shop:balance`. So `namespace` may be one of its folders in small letters. Two commands with one
+/// path and different namespaces are two commands, of which the first has the bare name (D2574).
+///
+/// A call's input is an NBT compound:
+/// `command` (the spec's name), `label` (the name as it was typed, such as `shop:balance`), `sender`
+/// (`player`, `console` or `rcon`) with the `player`'s
 /// handle, `args` (each argument's value) and `raw` (each as written); a suggestion request adds
 /// `suggest`, the `arg` and its `partial` text, and the plugin answers with an NBT list of strings.
 module plugin.commands
@@ -25,7 +31,8 @@ import command.coordinates.{Origin}
 import command.dispatcher.{ArgType, Context, Kind, Node, PluginRun, ResourceNames, Tree, Value}
 import math.mth.{floor, wrap_degrees}
 import nbt.snbt.{from_units, units_of}
-import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_OK}
+import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK}
+import plugin.escape.{clipped}
 import plugin.registries.{Def, PluginRegistries}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
 import protocol.wire.{MAX_STRING, Writer}
@@ -66,6 +73,8 @@ pub struct CommandSpec {
     pub global: bool
     /// Whether it takes its name from a command of vanilla's.
     pub replace: bool = false
+    /// What goes before its name, `shop` in `/shop:balance`, or empty for the plugin's ID.
+    pub namespace: String = String()
 }
 
 fn word_ok(w: String) -> bool {
@@ -410,7 +419,12 @@ impl CommandSpec {
             _ => fail String("its permission isn't a string"),
         }
         let replace = if let given = tag_at(m, "replace") { try flag_of(given, "replace") } else { false }
-        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope == "global", replace: replace }
+        let namespace = match tag_at(m, "namespace") {
+            some(Tag.String(s)) => s,
+            none => String(),
+            _ => fail String("its namespace isn't a string"),
+        }
+        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope == "global", replace: replace, namespace: namespace }
     }
 
     // Brigadier keys children by name, regardless of kind. Only the first argument can
@@ -458,16 +472,23 @@ impl CommandRegistry {
         return self.register_with(plugin, handle, spec, VanillaParsers {})
     }
 
-    pub fn register_with<T: ArgumentParsers>(mut self, plugin: String, handle: u64, spec: List<u8>, definitions: T, may_replace: bool = false) -> (i32, String?) {
-        let s = match CommandSpec.read_with(spec, definitions) {
+    /// `namespaces` are those the plugin may name besides its ID.
+    pub fn register_with<T: ArgumentParsers>(mut self, plugin: String, handle: u64, spec: List<u8>, definitions: T, may_replace: bool = false, namespaces: List<String> = []) -> (i32, String?) {
+        var s = match CommandSpec.read_with(spec, definitions) {
             ok(v) => v,
             err(e) => return (STATUS_BAD_LAYOUT, some(e)),
         }
         if s.replace and not may_replace {
             return (STATUS_MISSING_CAPABILITY, some("/{s.path.join(" ")} takes whole_world to replace vanilla's"))
         }
+        if s.namespace.is_empty() {
+            s.namespace = plugin.copy()
+        } else if s.namespace != plugin and not (namespaces.contains(s.namespace) and word_ok(s.namespace)) {
+            return (STATUS_DENIED, some("/{s.path.join(" ")} can't go by `{clipped(s.namespace)}:`, which isn't a data folder {plugin} has, in small letters"))
+        }
         for c in self.commands {
-            if c.plugin != plugin { continue }
+            // Those of two namespaces share no name.
+            if c.plugin != plugin or c.spec.namespace != s.namespace { continue }
             if c.spec.path == s.path {
                 return (STATUS_CONFLICT, some("{plugin} has /{s.path.join(" ")} already"))
             }
@@ -537,7 +558,9 @@ impl CommandRegistry {
         }
         var runs = Map<usize, usize>()
         let first_plugin = t.nodes.len()
-        var bare_owners = Map<String, String>()
+        var labels = Map<usize, String>()
+        // Whose each bare name is: the plugin and the namespace.
+        var bare_owners = Map<String, (String, String)>()
         var replaced = Map<usize, usize>()
         var requirements = Map<String, List<String>>()
         let ask = ask_server()
@@ -545,9 +568,10 @@ impl CommandRegistry {
             let c = self.commands[at].copy()
             var names = List<String>()
             let bare = c.spec.path[0].copy()
+            let owned = (c.plugin.copy(), c.spec.namespace.copy())
             let taken = literal_child(t, 0, bare)
             if let owner = bare_owners.find(bare) {
-                if owner == c.plugin {
+                if owner == owned {
                     names.push(bare.copy())
                 }
             } else if let theirs = taken {
@@ -558,14 +582,14 @@ impl CommandRegistry {
                     // Only a projected tree has it, in the other's place.
                     replaced.insert(theirs, t.add(0, moved))
                     _ = t.nodes[0].children.pop()
-                    bare_owners.insert(bare.copy(), c.plugin.copy())
+                    bare_owners.insert(bare.copy(), owned.copy())
                     names.push(bare.copy())
                 }
             } else {
-                bare_owners.insert(bare.copy(), c.plugin.copy())
+                bare_owners.insert(bare.copy(), owned.copy())
                 names.push(bare.copy())
             }
-            names.push("{c.plugin}:{bare}")
+            names.push("{c.spec.namespace}:{bare}")
             for name in names {
                 if not c.spec.permission.is_empty() {
                     if let nodes = mut requirements.find(name) {
@@ -589,6 +613,7 @@ impl CommandRegistry {
                 if c.spec.optional_from == 0 {
                     t.nodes[node].executable = true
                     runs.insert(node, at)
+                    labels.insert(node, name.copy())
                 }
                 for k in 0..c.spec.args.len() {
                     let a = c.spec.args[k].copy()
@@ -600,6 +625,7 @@ impl CommandRegistry {
                     node = t.add(node, made)
                     if executable {
                         runs.insert(node, at)
+                        labels.insert(node, name.copy())
                     }
                 }
             }
@@ -615,7 +641,7 @@ impl CommandRegistry {
                 }
             }
         }
-        return Merged { tree: t, runs: runs, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements, replaced: replaced, shortcuts: shortcuts }
+        return Merged { tree: t, runs: runs, labels: labels, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements, replaced: replaced, shortcuts: shortcuts }
     }
 }
 
@@ -683,6 +709,8 @@ pub struct Merged {
     pub tree: Tree
     // Each node a plugin's command runs at, to the command's place in `commands`.
     runs: Map<usize, usize>
+    // The name each of those nodes is under, as it's typed.
+    labels: Map<usize, String>
     first_plugin: usize
     commands: List<Registered>
     // Vanilla's commands whose names plugins' took, and what takes the place of each for a sender who
@@ -850,6 +878,7 @@ impl Merged {
         }
         var m = LinkedMap<String, Tag>()
         m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
+        m.insert(String("label"), Tag.String(self.labels[node].copy()))
         let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(args))
         m.insert(String("raw"), Tag.Compound(raw))
@@ -893,6 +922,7 @@ impl Merged {
         s.insert(String("partial"), Tag.String(partial.copy()))
         var m = LinkedMap<String, Tag>()
         m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
+        m.insert(String("label"), Tag.String(self.labels[walk].copy()))
         let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(LinkedMap<String, Tag>()))
         m.insert(String("suggest"), Tag.Compound(s))
