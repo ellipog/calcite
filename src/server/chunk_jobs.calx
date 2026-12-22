@@ -76,7 +76,7 @@ import registry.registries.{Registries}
 import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, start_ids_read, with_late_pieces}
+import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
 import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
@@ -839,6 +839,9 @@ pub struct SavedChunk {
     /// How many ticks it's been where mobs may spawn by a player, `InhabitedTime`, as it was
     /// saved, which the level goes on counting (CAL-145).
     pub inhabited: i64 = 0
+    /// Whether its read left out starts it saves, which a look at its region file still tells of
+    /// (CAL-2594).
+    pub starts_dropped: bool = false
     /// Whether its mobs are still to spawn, `ChunkStatus.SPAWN` to come, as the generator
     /// finishes a chunk whose noise settings spawn them, and whether those settings use the
     /// legacy random source, which the region's random is made from (CAL-161).
@@ -1152,6 +1155,8 @@ pub struct Proto {
     pub started: bool = false
     /// Whether its starts were freshly generated rather than read from disk (CAL-593).
     pub fresh: bool = false
+    /// Whether its read left out starts it saves, `SavedChunk.starts_dropped` (CAL-2594).
+    pub starts_dropped: bool = false
 }
 
 /// What the chunk at `pos`, read as `read`, comes to as a `Proto` (CAL-526), with what reading it
@@ -1181,6 +1186,9 @@ pub fn proto_of_cached(pos: ChunkPos, read: ChunkRead, context: ChunkContext, li
                 cache.put_inflate(raw)
                 on(io, io_thread(), mut lines)
                 var p = Proto()
+                if starts_fail(context, structures, pos, mut lines) {
+                    return p
+                }
                 p.started = true
                 p.starts = starts_of(structures)
                 p.chunk = some(chunk.into_shared())
@@ -1247,6 +1255,10 @@ fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<C
         err(_) => return (none, none, false),
     }
     let data = parsed else return (none, none, false)
+    var checks = ElementChecks {}
+    if starts_twice(context.format, data.structures, pos, mut checks, mut lines) != none {
+        return (none, none, false)
+    }
     let past = context.format.has_starts(data.status)
     if data.sections.is_empty() {
         return (none, none, past)
@@ -1545,6 +1557,8 @@ fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, l
     let biomes_upgraded = eff_status != data.status
     let lit_only = not context.format.is_full(eff_status)
     if lit_only and not context.format.has_light(eff_status) {
+        // The generator, which carries on from it, finds nothing there where its read fails.
+        _ = starts_fail(context, data.structures, pos, mut lines)
         return Loaded.Generate
     }
     var upscaled_biomes = List<BiomeContainer>()
@@ -1667,24 +1681,20 @@ fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, l
     // `generateSpawn`'s `isUpgrading`, and goes once it's full, as a `LevelChunk` has none.
     // The starts read where there are no templates, `ElementChecks`, which leaves out and logs
     // what vanilla's loaders leave out; a worker of the generator gives them their boxes after,
-    // `reloaded` (CAL-1164, CAL-1213). A start whose `id` isn't an identifier throws out of
-    // vanilla's `read`, so the chunk fails to load, as any other load that throws does.
-    var checks = ElementChecks {}
-    var unread: String? = none
-    match read_structures(context.format, data.structures, pos, mut checks, mut lines) {
-        ok(t) => data.structures = t,
-        err(e) => unread = some(e),
-    }
-    if let t = unread {
-        lines.push(failed_load(pos).with_thrown(t.copy()))
-        report_chunk_io(context.io_report, "Chunk load failure", t, [], pos, mut lines)
+    // `reloaded` (CAL-1164, CAL-1213). Two starts of one structure throw out of vanilla's `read`,
+    // so the chunk fails to load, as any other load that throws does (CAL-2595).
+    if starts_fail(context, data.structures, pos, mut lines) {
         return Loaded.Generate
     }
+    var checks = ElementChecks {}
+    let structures = read_structures(context.format, data.structures, pos, mut checks, mut lines)
+    let dropped = starts_dropped(starts_of(data.structures), starts_of(structures))
+    data.structures = structures
     let retrogen = lit_only and not biomes_upgraded and data.retrogen != none
     let old = data.blending != none
     let upgrade_left = data.upgrade.take()
     let rest = some(PackedRest.of(data.take_rest(count)))
-    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: true, rest: rest, old: old, upgraded_biomes: biomes_upgraded, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(eff_status), upgrade: upgrade_left, upgrading: retrogen }
+    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: true, rest: rest, old: old, upgraded_biomes: biomes_upgraded, inhabited: data.inhabited_time, starts_dropped: dropped, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(eff_status), upgrade: upgrade_left, upgrading: retrogen }
     if lit_only {
         return Loaded.Lit(saved)
     }
@@ -1990,6 +2000,16 @@ pub fn report_io(report: IoReport?, storage: str, title: str, exception: String,
 // `reportChunkLoadFailure`'s line.
 fn failed_load(pos: ChunkPos) -> Entry {
     return Entry.error("Failed to load chunk {pos.x},{pos.z}")
+}
+
+// Whether the read of the chunk at `pos` throws for the `structures` it saves, `starts_twice`,
+// logged and reported in `lines` as a failed load (CAL-2595).
+fn starts_fail(context: ChunkContext, structures: Tag, pos: ChunkPos, lines: mut List<Entry>) -> bool {
+    var checks = ElementChecks {}
+    let thrown = starts_twice(context.format, structures, pos, mut checks, mut lines) else return false
+    lines.push(failed_load(pos).with_thrown(thrown.copy()))
+    report_chunk_io(context.io_report, "Chunk load failure", thrown, [], pos, mut lines)
+    return true
 }
 
 // A chunk's position as `ChunkPos.toString` writes it.
@@ -4825,7 +4845,9 @@ impl Task for ChunkWorker {
                     var p = got
                     states = some(made)
                     // Its saved starts as vanilla's read loads them (CAL-1164, CAL-1213).
-                    p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
+                    let saved_starts = p.starts.take()
+                    p.starts = proto_starts(mut generate, shared.value, pos, saved_starts.copy(), mut lines)
+                    p.starts_dropped = starts_dropped(saved_starts, p.starts)
                     // Its starts, where it's to have them and has none saved, the generator's.
                     if starts and not p.started and not p.unavailable {
                         if let held = generate.take() {
@@ -5118,17 +5140,23 @@ pub fn has_pieces(structures: Tag) -> bool {
 pub fn checked_starts(context: ChunkContext, pos: ChunkPos, starts: own Tag?) -> Tag? {
     let saved = starts else return none
     var wrapped = JavaHashMap<String, Tag>()
-    wrapped.insert(String("starts"), saved.copy())
+    wrapped.insert(String("starts"), saved)
     var checks = ElementChecks {}
     var quiet = List<Entry>()
-    return match read_structures(context.format, Tag.Compound(wrapped), pos, mut checks, mut quiet) {
-        ok(t) => some(t),
-        err(_) => {
-            var kept = JavaHashMap<String, Tag>()
-            kept.insert(String("starts"), saved)
-            some(Tag.Compound(kept))
-        },
-    }
+    return some(read_structures(context.format, Tag.Compound(wrapped), pos, mut checks, mut quiet))
+}
+
+/// Whether reading the starts a chunk `saved`, its `structures.starts`, left some out of those it
+/// has, `kept` (CAL-2594).
+pub fn starts_dropped(saved: Tag?, kept: Tag?) -> bool {
+    return starts_held(saved) > starts_held(kept)
+}
+
+// How many starts `starts`, a chunk's `structures.starts`, holds.
+fn starts_held(starts: Tag?) -> usize {
+    let held = starts else return 0
+    let Tag.Compound(m) = held else return 0
+    return m.len()
 }
 
 /// The `starts` compound of a chunk's `structures`, none where there's none.
@@ -5496,9 +5524,10 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
         err(_) => return (Saved.Nothing, none, none, none),
     }
     let read = parsed else return (Saved.Nothing, none, none, none)
-    // A start whose `id` isn't an identifier fails the load, `read_structures`, and the chunk's
-    // made again from nothing (CAL-1164).
-    if not start_ids_read(context.format, read.structures) {
+    // Two starts of one structure fail the load, `starts_twice`, and the chunk's made again from
+    // nothing (CAL-2595).
+    var checks = ElementChecks {}
+    if starts_twice(context.format, read.structures, pos, mut checks, mut lines) != none {
         return (Saved.Nothing, none, none, none)
     }
     // One saved at another position is read where it was asked for, `read`'s relocation, and
