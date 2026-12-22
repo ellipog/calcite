@@ -3251,7 +3251,9 @@ CALCITE_V1_IMPORT("live_player_using") int32_t calcite_v1_live_player_using(uint
  * the live calls `menu_click`, `menu_button` and `menu_close`. (ID 307)
  */
 CALCITE_V1_IMPORT("live_menu_open") int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
-/* Sends everything in the plugin's menu a player has open. (ID 308) */
+/* Says everything that's in the plugin's menu a player has open. The client is sent what it
+ * doesn't have. (ID 308)
+ */
 CALCITE_V1_IMPORT("live_menu_slots") int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
 /* Sends one stack of the plugin's menu a player has open. (ID 309) */
 CALCITE_V1_IMPORT("live_menu_slot") int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);

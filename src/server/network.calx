@@ -45467,6 +45467,10 @@ impl Network {
             return self.container_menu_click(mut con, c, click)
         }
         if con.player.live_menu != none {
+            if let open = mut con.player.live_menu {
+                open.unsure.extend(click.slots)
+                open.unsure.push(-1)
+            }
             self.live_menu_used(mut con, LIVE_CALL_MENU_CLICK, c.container_id, i32(c.slot), i32(c.button), if c.input >= 0 and c.input <= 6 { u32.wrap(c.input) } else { 0 })
             return true
         }
@@ -169049,9 +169053,8 @@ impl Network {
     // What the player of `con` did in the plugin's menu they have open, passed on to it, where
     // `window` is that menu's and they aren't a spectator.
     fn live_menu_used(mut self, con: mut Connection, call: u32, window: i32, slot: i32, button: i32, input: u32) {
-        let open = con.player.live_menu else return
-        if open.window != window or con.player.mode == GameType.Spectator or not player_alive(con) { return }
-        let plugin = open.plugin
+        let plugin = if let open = con.player.live_menu { if open.window == window { open.plugin } else { return } } else { return }
+        if con.player.mode == GameType.Spectator or not player_alive(con) { return }
         let asked = LiveMenuCall { player: plugin_player(con), window: u32.wrap(window), slot: slot, button: button, input: input }.encode()
         self.live_tells(mut con, call, asked, some(plugin))
     }
@@ -169062,12 +169065,10 @@ impl Network {
         for slot in self.by_joining() {
             if not self.playing(slot) { continue }
             var con = self.take_conn(slot) else continue
-            if let open = con.player.live_menu {
-                if open.plugin == plugin {
-                    let window = open.window
-                    con.player.live_menu = none
-                    self.send(mut con, ClientboundContainerClose { container_id: window }, State.Play)
-                }
+            let window = if let open = con.player.live_menu { if open.plugin == plugin { open.window } else { -1 } } else { -1 }
+            if window >= 0 {
+                con.player.live_menu = none
+                self.send(mut con, ClientboundContainerClose { container_id: window }, State.Play)
             }
             self.put_conn(slot, con)
         }
@@ -171424,10 +171425,31 @@ impl Network {
             err(status) => return status,
         }
         var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
-        var items = List<SentStack>()
-        for s in given { items.push(self.viewer_stack(con, s)) }
-        let cursor = self.viewer_stack(con, held)
-        self.send(mut con, ClientboundContainerSetContent { container_id: window, state_id: 0, items: items, carried: cursor }, State.Play)
+        let open = con.player.live_menu.copy() else return STATUS_NOT_FOUND
+        // Only what differs from what the client has, unless that's a good part of it.
+        var differs = List<usize>()
+        if let had = open.sent {
+            for i in 0..given.len().min(had.len()) {
+                if given[i] != had[i] or open.unsure.contains(i32.wrap(i)) { differs.push(i) }
+            }
+        }
+        let whole = if let had = open.sent { had.len() != given.len() or differs.len() * 2 > given.len() } else { true }
+        if whole {
+            var items = List<SentStack>()
+            for s in given { items.push(self.viewer_stack(con, s)) }
+            let cursor = self.viewer_stack(con, held)
+            self.send(mut con, ClientboundContainerSetContent { container_id: window, state_id: 0, items: items, carried: cursor }, State.Play)
+        } else {
+            for i in differs {
+                let sent = self.viewer_stack(con, given[i])
+                self.send(mut con, ClientboundContainerSetSlot { container_id: window, state_id: 0, slot: i16.wrap(i), stack: sent }, State.Play)
+            }
+            if held != open.carried or open.unsure.contains(-1) {
+                let sent = self.viewer_stack(con, held)
+                self.send(mut con, ClientboundSetCursorItem { stack: sent }, State.Play)
+            }
+        }
+        con.player.live_menu = some(LiveMenu { window: window, plugin: open.plugin, sent: some(given), carried: held })
         self.put_conn(slot, con)
         return STATUS_OK
     }
@@ -171449,6 +171471,14 @@ impl Network {
             self.send(mut con, ClientboundSetCursorItem { stack: sent }, State.Play)
         } else {
             self.send(mut con, ClientboundContainerSetSlot { container_id: window, state_id: 0, slot: i16.wrap(slot), stack: sent }, State.Play)
+        }
+        if let open = mut con.player.live_menu {
+            open.unsure.retain(|n| n != slot)
+            if slot < 0 {
+                open.carried = given
+            } else if let had = mut open.sent {
+                if usize.wrap(slot) < had.len() { had[usize.wrap(slot)] = given }
+            }
         }
         self.put_conn(p, con)
         return STATUS_OK
@@ -171648,6 +171678,11 @@ impl Network {
 struct LiveMenu {
     window: i32
     plugin: u32
+    // What its client was last sent of each slot and the cursor, none before it's sent any, and the
+    // slots, -1 for the cursor, that it has changed by itself since, by a click.
+    sent: List<Tag?>? = none
+    carried: Tag? = none
+    unsure: List<i32> = List<i32>()
 }
 
 // A call of a live instance that waits for the one running: `call` of a plugin's with its input;

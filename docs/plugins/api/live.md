@@ -1223,7 +1223,7 @@ Returns the count. The window's number.
 
 ## live_menu_slots
 
-Sends everything in the plugin's menu a player has open.
+Says everything that's in the plugin's menu a player has open. The client is sent what it doesn't have.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
