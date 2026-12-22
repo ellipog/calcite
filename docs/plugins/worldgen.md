@@ -104,7 +104,7 @@ pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | 10 | 1024 | Base heights |
 | 11 | 2048 | `carvers` |
 
-Vanilla makes the stages the mask leaves out. If `initial_mobs` fails, the chunk is finished without its first mobs.
+Vanilla makes the stages the mask leaves out. If `initial_mobs` fails, the chunk is finished without its first mobs. A `/locate` call that fails finds nothing.
 
 Vanilla fits the structures it lays out to the ground. Claim base heights when the terrain isn't vanilla's, or villages end up at the heights vanilla's own land would have. `/place structure`, and `/locate structure` without a claim, still use vanilla's heights.
 

@@ -104,7 +104,7 @@ pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | 10 | 1024 | Las alturas base |
 | 11 | 2048 | `carvers` |
 
-Vanilla hace las etapas que la máscara no incluye. Si `initial_mobs` falla, el chunk se termina sin sus primeros mobs.
+Vanilla hace las etapas que la máscara no incluye. Si `initial_mobs` falla, el chunk se termina sin sus primeros mobs. Una llamada de `/locate` que falla no encuentra nada.
 
 Vanilla ajusta al suelo las estructuras que dispone. Reclama las alturas base cuando el terreno no sea el de vanilla; si no, las aldeas quedan a la altura que tendría el terreno de vanilla. `/place structure`, y `/locate structure` sin una reclamación, siguen usando las alturas de vanilla.
 

@@ -104,7 +104,7 @@ pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | 10 | 1024 | Grunnhøyder |
 | 11 | 2048 | `carvers` |
 
-Vanilla lager trinnene som ikke er med i masken. Hvis `initial_mobs` mislykkes, blir chunken ferdig uten de første mobsene.
+Vanilla lager trinnene som ikke er med i masken. Hvis `initial_mobs` mislykkes, blir chunken ferdig uten de første mobsene. Et `/locate`-kall som mislykkes, finner ingenting.
 
 Vanilla tilpasser strukturene den legger ut til bakken. Registrer grunnhøyder når terrenget ikke er fra vanilla, ellers havner landsbyer på høyden vanillas eget terreng ville hatt. `/place structure`, og `/locate structure` uten registrering, bruker fortsatt høydene fra vanilla.
 

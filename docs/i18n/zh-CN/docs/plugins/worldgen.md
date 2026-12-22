@@ -104,7 +104,7 @@ pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | 10 | 1024 | 基础高度 |
 | 11 | 2048 | `carvers` |
 
-掩码中未包含的阶段由原版生成。如果 `initial_mobs` 失败，区块仍会完成，只是没有首批生物。
+掩码中未包含的阶段由原版生成。如果 `initial_mobs` 失败，区块仍会完成，只是没有首批生物。失败的 `/locate` 调用不会找到任何结果。
 
 原版会让它布置的结构贴合地面。如果地形不是原版的，请声明基础高度，否则村庄会出现在原版地形所在的高度。`/place structure` 以及没有声明时的 `/locate structure` 仍使用原版的高度。
 
