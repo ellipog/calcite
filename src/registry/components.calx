@@ -7,24 +7,25 @@ module registry.components
 import chat.component.{Component, HeldJson}
 import chat.language.{Language}
 import hash.ops.{hash_tag}
+import java.number.{parse_int}
 import json.gson.{JsonWriter}
 import json.tree.{Json, Member, parse}
 import nbt.snbt.{units_of}
 import nbt.tag.{Accounter, FLIGHT, MAX_DEPTH, Tag, calcite_mark, copied_map, flight_duration, read_any}
+import plugin.value_codec.{Codec as Shape}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
-import registry.codecs.{bool_codec, by_name, def, dispense_behavior_list, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3i}
+import registry.codecs.{block_state, bool_codec, by_name, def, dispense_behavior_list, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3, vec3i}
 import registry.item_views.{has_views, make_view, view_of}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
-import registry.registries.{Registries}
+import registry.registries.{Registries, block_states}
 import registry.registry.{Registry}
 import registry.songs.{JukeboxSong, Songs}
 import registry.streams.{Decoded, Streams, WirePart, WireStack, bounded_nbt, filter_wire, for_wire, has_filters, restored_fields, shown_in, uncreative_stack}
 import resources.identifier.{Identifier}
 import world.blocks.{block_properties, property_names, property_starts}
 import world.item_defaults.{block_named_items, item_patches, shared_components}
-import world.states.{StateCodec}
 
 /// `DataComponentPatch.CODEC`, made in `c`: an object whose keys are component types, each the
 /// component's value, or with `!` before it, `{}`, the component taken away. Written with each
@@ -57,7 +58,9 @@ fn make_patch(c: mut Codecs) -> Codec {
                     c.name("transient component {name}", removed)
                     continue
                 }
-                let at = c.add(Codec.NamedCustom(name.copy(), component_value))
+                let shape = shape_codec(mut c, part.codec)
+                c.name("component shape {name}", shape)
+                let at = c.add(Codec.NamedCustom(name.copy(), component_value, shape))
                 c.name("component {name}", at)
                 values.push(("!{name}", removed))
                 values.push((name.copy(), at))
@@ -73,11 +76,169 @@ fn make_patch(c: mut Codecs) -> Codec {
     return Codec.Nested(read_patch)
 }
 
-fn component_value(c: Codecs, input: Json, name: String) -> Read {
+// The codec of a plugin's value of `shape`, as the Java that shape stands for reads it, which
+// `component_value` reads one with where its tags alone don't say what it is, and which hashes and
+// writes every one, so a boolean in it is one for `HashOps` and in JSON.
+fn shape_codec(c: mut Codecs, shape: Shape) -> usize {
+    match shape {
+        Shape.Bool => return bool_codec(mut c),
+        Shape.Byte => return narrow(mut c, "plugin byte", -128, 127, to_byte),
+        Shape.Short => return narrow(mut c, "plugin short", -32768, 32767, to_short),
+        Shape.Int | Shape.VarInt => return i32_codec(mut c),
+        Shape.Long | Shape.VarLong => return i64_codec(mut c),
+        Shape.Float => return f32_codec(mut c),
+        Shape.Double => return f64_codec(mut c),
+        Shape.Str => return string(mut c),
+        Shape.Id => return id(mut c),
+        Shape.Uuid => return uuid(mut c),
+        Shape.BlockPos | Shape.Vec3i => return vec3i(mut c),
+        Shape.Unit => return unit(mut c),
+        Shape.Nbt => return c.shared("plugin nbt", Codec.Custom(read_any_nbt)),
+        Shape.Raw => return c.shared("plugin raw", Codec.Custom(read_raw)),
+        Shape.Text => return text(mut c),
+        Shape.Item => {
+            _ = item_stack(mut c)
+            return c.shared("optional item stack", Codec.Nested(read_optional_stack))
+        },
+        // Made with vanilla's, before the plugins'.
+        Shape.Items => return c.find("component minecraft:container")!,
+        Shape.Components => return component_patch(mut c),
+        Shape.State => return block_state(mut c),
+        Shape.Vec3 => return vec3(mut c),
+        Shape.Names(values) => return c.add(Codec.Names(values.copy())),
+        Shape.Entry(of) => {
+            // `byNameCodec` for a built-in registry, `RegistryFixedCodec` for a data pack's.
+            var packed = false
+            if let regs = c.registries {
+                packed = regs.value.find(of) != none or regs.value.find_world(of) != none
+            }
+            if packed {
+                return c.add(Codec.Holder(HolderCodec { registry: of.copy(), inline: none, kind: HolderKind.Fixed }))
+            }
+            return by_name(mut c, of)
+        },
+        Shape.TagOf(_) => {
+            let name = string(mut c)
+            return c.shared("plugin tag", Codec.Then(Then { of: name, then: to_tag, with: Tag.End }))
+        },
+        Shape.List(of) => {
+            let each = shape_codec(mut c, of.value)
+            return c.add(Codec.ListOf(Many { of: each }))
+        },
+        Shape.IntMap(of) => {
+            let key = c.shared("plugin int key", Codec.Custom(read_int_key))
+            let each = shape_codec(mut c, of.value)
+            return c.add(Codec.MapOf(MapOf { key: key, value: each }))
+        },
+        Shape.Record(fields) => return shape_record(mut c, fields),
+        Shape.Dispatch(key, kinds) => {
+            var names = List<String>()
+            var records = List<(String, usize)>()
+            for (name, fields) in kinds {
+                names.push(name.copy())
+                records.push((name.copy(), shape_record(mut c, fields)))
+            }
+            let by = c.add(Codec.Names(names))
+            return c.add(Codec.Dispatch(Kinds { key: key.copy(), by: by, kinds: records }))
+        },
+        // Only a record's field leaves one out.
+        Shape.Optional(of) => return shape_codec(mut c, of.value),
+        Shape.Default(of, _) => return shape_codec(mut c, of.value),
+    }
+}
+
+fn shape_record(c: mut Codecs, given: List<(String, Shape)>) -> usize {
+    var fields = List<Field>()
+    for (name, shape) in given {
+        let of = shape_codec(mut c, shape)
+        let need = match shape {
+            Shape.Optional(_) => Need.Optional,
+            Shape.Default(_, value) => Need.Default(value.copy()),
+            _ => Need.Required,
+        }
+        fields.push(Field { name: name.copy(), of: of, need: need })
+    }
+    return c.add(Codec.Record(fields))
+}
+
+fn narrow(c: mut Codecs, name: str, min: i32, max: i32, then: fn(Codecs, Tag, Tag) -> Read) -> usize {
+    let whole = c.add(Codec.Int(IntRange { min: min, max: max, before: String("Value "), after: " outside of range [{min}:{max}]" }))
+    return c.shared(String(name), Codec.Then(Then { of: whole, then: then, with: Tag.End }))
+}
+
+fn to_byte(_c: Codecs, value: Tag, _with: Tag) -> Read {
+    return Read.ok(Tag.Byte(i8.wrap(value.int_value() ?? 0)))
+}
+
+fn to_short(_c: Codecs, value: Tag, _with: Tag) -> Read {
+    return Read.ok(Tag.Short(i16.wrap(value.int_value() ?? 0)))
+}
+
+// `TagKey.hashedCodec`: `#` and the tag's ID.
+fn to_tag(_c: Codecs, value: Tag, _with: Tag) -> Read {
+    let Tag.Str(name) = value else return Read.bad("Not a string")
+    if not name.starts_with("#") {
+        return Read.bad("Not a tag id")
+    }
+    return match Identifier.read_codec(name[1..].copy()) {
+        ok(i) => Read.ok(Tag.Str("#{i.to_string()}")),
+        err(e) => Read.bad(e),
+    }
+}
+
+fn read_int_key(c: Codecs, value: Json, _r: Registries) -> Read {
+    let Json.Str(key) = value else return Read.bad(c.not_string(value))
+    return match parse_int(key, 10) {
+        ok(n) => Read.ok(Tag.Str("{n}")),
+        err(e) => Read.bad(e),
+    }
+}
+
+fn read_any_nbt(c: Codecs, value: Json, _r: Registries) -> Read {
+    return Read.ok(c.as_tag(value))
+}
+
+// `Codec.BYTE_BUFFER` into a byte array.
+fn read_raw(c: Codecs, value: Json, _r: Registries) -> Read {
+    let tag = c.as_tag(value)
+    if let Tag.ByteArray(_) = tag {
+        return Read.ok(tag)
+    }
+    let ints = tag.int_stream() else return Read.bad("Not a byte array: {c.shown(value)}")
+    var bytes = List<i8>()
+    for n in ints {
+        bytes.push(i8.wrap(n))
+    }
+    return Read.ok(Tag.ByteArray(bytes))
+}
+
+// `ItemStack.OPTIONAL_CODEC`: an empty compound for no stack.
+fn read_optional_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
+    let empty = match value {
+        Json.Object(members) => members.is_empty(),
+        _ => false,
+    }
+    if empty {
+        return Read.ok(Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+    return read_item_stack(c, value, r, mut refs)
+}
+
+fn component_value(c: Codecs, input: Json, name: String, r: Registries, refs: mut Refs) -> Read {
     let regs = c.registries else return Read.bad("missing registries")
     let ext = regs.value.item_extensions else return Read.bad("missing component definitions")
     let part = ext.value.components.find(name.copy()) else return Read.bad("missing component {name}")
-    let value = if c.nbt {
+    let value = if part.codec.is_held() {
+        let shape = c.find("component shape {name}") else return Read.bad("missing component {name}")
+        var got = c.read(shape, input, r, mut refs)
+        if got.threw() {
+            return got
+        }
+        if let e = got.error.take() {
+            return Read.bad("Component {name}: {e}")
+        }
+        got.value.take() ?? Tag.End
+    } else if c.nbt {
         c.as_tag(input)
     } else {
         match part.codec.from_json(input) {
@@ -358,9 +519,7 @@ impl ItemCodecs {
     /// The codecs, against `registries`.
     pub fn new(registries: own Shared<Registries>) -> ItemCodecs {
         var c = Codecs.new()
-        if let b = registries.value.find_builtin(String("block")) {
-            c.states = some(StateCodec.new(registries.value.builtin[b]))
-        }
+        c.states = block_states(registries.value)
         c.frozen = true
         c.nbt = true
         c.defaults_bound = true
@@ -407,6 +566,15 @@ impl ItemCodecs {
         made.ge_warden_mask = made.game_event_tag_mask("minecraft:warden_can_listen")
         made.ge_allay_mask = made.game_event_tag_mask("minecraft:allay_can_listen")
         return made
+    }
+
+    /// What one of the plugin's item `item` leaves as it's used up, or none, as for any of
+    /// vanilla's.
+    pub fn custom_remainder(self, name: String) -> String? {
+        let ext = self.registries.value.item_extensions else return none
+        if ext.value.remainders.is_empty() { return none }
+        let left = ext.value.remainders.find(name) else return none
+        return if self.builtin_id("item", left.copy()) == none { none } else { some(left.copy()) }
     }
 
     /// Every item's default components read now, as `read_item_defaults` reads them, so a

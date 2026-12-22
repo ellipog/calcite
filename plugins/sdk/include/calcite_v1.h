@@ -352,11 +352,26 @@ extern "C" {
 #define CALCITE_V1_BLOCK_CALLBACK_PLACE 32u
 #define CALCITE_V1_BLOCK_CALLBACK_REMOVE 64u
 #define CALCITE_V1_BLOCK_CALLBACK_SHAPE 128u
+#define CALCITE_V1_BLOCK_CALLBACK_INSIDE 256u
+#define CALCITE_V1_BLOCK_CALLBACK_LAND 512u
+#define CALCITE_V1_BLOCK_CALLBACK_STEP_ON 1024u
+#define CALCITE_V1_BLOCK_CALLBACK_FALL_ON 2048u
+#define CALCITE_V1_BLOCK_CALLBACK_PROJECTILE 4096u
+#define CALCITE_V1_BLOCK_CALLBACK_MINECART 8192u
+#define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR_CHANGED_ENTITY 16384u
+#define CALCITE_V1_BLOCK_CALLBACK_BEFORE_BREAK 32768u
+#define CALCITE_V1_BLOCK_CALLBACK_DROPS 65536u
+#define CALCITE_V1_BLOCK_CALLBACK_PICK 131072u
 #define CALCITE_V1_ENTITY_CALLBACK_TICK 1u
 #define CALCITE_V1_ENTITY_CALLBACK_PHYSICS 2u
 #define CALCITE_V1_ENTITY_CALLBACK_COLLIDE 4u
 #define CALCITE_V1_ENTITY_CALLBACK_INTERACT 8u
 #define CALCITE_V1_ENTITY_CALLBACK_HURT 16u
+#define CALCITE_V1_ITEM_CALLBACK_USE_TICK 1u
+#define CALCITE_V1_ITEM_CALLBACK_FINISH 2u
+#define CALCITE_V1_ITEM_CALLBACK_RELEASE 4u
+#define CALCITE_V1_ITEM_CALLBACK_STACKED_ON 8u
+#define CALCITE_V1_ITEM_CALLBACK_STACKED_ON_ME 16u
 #define CALCITE_V1_GOAL_SELECTOR_GOALS 0u
 #define CALCITE_V1_GOAL_SELECTOR_TARGETS 1u
 #define CALCITE_V1_GOAL_PHASE_CAN_USE 0u
@@ -885,6 +900,76 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, state) == 20, "Cal
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, source) == 24, "CalciteV1BlockNeighborCall.source is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, moved) == 32, "CalciteV1BlockNeighborCall.moved is at 32");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, orientation) == 36, "CalciteV1BlockNeighborCall.orientation is at 36");
+
+/* What an entity did to a custom block, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockEntityCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint64_t entity;
+    uint64_t by;
+    uint32_t side;
+    uint32_t reserved;
+    double amount;
+    double at_x;
+    double at_y;
+    double at_z;
+} CalciteV1BlockEntityCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockEntityCall) == 80, "CalciteV1BlockEntityCall is 80 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, world) == 0, "CalciteV1BlockEntityCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, x) == 8, "CalciteV1BlockEntityCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, y) == 12, "CalciteV1BlockEntityCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, z) == 16, "CalciteV1BlockEntityCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, state) == 20, "CalciteV1BlockEntityCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, entity) == 24, "CalciteV1BlockEntityCall.entity is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, by) == 32, "CalciteV1BlockEntityCall.by is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, side) == 40, "CalciteV1BlockEntityCall.side is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, reserved) == 44, "CalciteV1BlockEntityCall.reserved is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, amount) == 48, "CalciteV1BlockEntityCall.amount is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, at_x) == 56, "CalciteV1BlockEntityCall.at_x is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, at_y) == 64, "CalciteV1BlockEntityCall.at_y is at 64");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockEntityCall, at_z) == 72, "CalciteV1BlockEntityCall.at_z is at 72");
+
+/* A custom item's use, after the 4-byte callback bit. The stack in use comes after it, as live
+ * functions take one.
+ */
+typedef struct CalciteV1ItemUseCall {
+    uint64_t world;
+    uint64_t player;
+    uint32_t hand;
+    int32_t remaining;
+    int32_t duration;
+    uint32_t reserved;
+} CalciteV1ItemUseCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ItemUseCall) == 32, "CalciteV1ItemUseCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemUseCall, world) == 0, "CalciteV1ItemUseCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemUseCall, player) == 8, "CalciteV1ItemUseCall.player is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemUseCall, hand) == 16, "CalciteV1ItemUseCall.hand is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemUseCall, remaining) == 20, "CalciteV1ItemUseCall.remaining is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemUseCall, duration) == 24, "CalciteV1ItemUseCall.duration is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemUseCall, reserved) == 28, "CalciteV1ItemUseCall.reserved is at 28");
+
+/* A click in a menu a custom item is asked about, after the 4-byte callback bit. What the slot
+ * holds and then what the cursor carries come after it, each a stack with its length before it as
+ * a little-endian `u32`.
+ */
+typedef struct CalciteV1ItemClickCall {
+    uint64_t world;
+    uint64_t player;
+    uint32_t slot;
+    uint32_t button;
+    uint32_t changeable;
+    uint32_t reserved;
+} CalciteV1ItemClickCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ItemClickCall) == 32, "CalciteV1ItemClickCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, world) == 0, "CalciteV1ItemClickCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, player) == 8, "CalciteV1ItemClickCall.player is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, slot) == 16, "CalciteV1ItemClickCall.slot is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, button) == 20, "CalciteV1ItemClickCall.button is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, changeable) == 24, "CalciteV1ItemClickCall.changeable is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, reserved) == 28, "CalciteV1ItemClickCall.reserved is at 28");
 
 /* A custom block's `use` callback, after the 4-byte callback bit. */
 typedef struct CalciteV1BlockUseCall {

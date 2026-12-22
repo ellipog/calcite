@@ -32,7 +32,7 @@ import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import plugin.block_views.{BlockView, ClientFacts, box_keys, matched_state}
-import plugin.value_codec.{Codec, ComponentDef, str_key}
+import plugin.value_codec.{Codec, ComponentDef, HeldWriter, NoServer, str_key}
 import protocol.wire.{MAX_STRING, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{bind_item_views}
@@ -41,7 +41,7 @@ import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE}
+import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
@@ -70,8 +70,16 @@ const MAX_BLOCK_STATES: u32 = 65536
 /// `push_pull`, `push`, `popped`, `immoveable` or `ignore_entity`; `bounce`, how much of a fall it
 /// gives back; `analog`, whether a comparator reads it; `loot_table`; `tool`, whether it only
 /// drops for the right tool, which its own block tags then say, not its template's; `shown`, the vanilla
-/// state a vanilla client is sent in its place; `callbacks`, a list of `neighbor`, `tick`,
-/// `random_tick`, `use`, `break`, `place`, `remove` and `shape`; `block_entity`,
+/// state a vanilla client is sent in its place; `fall_damage`, the share of a fall onto it that's
+/// left to hurt, from 0 to 1; `landing_particles`, whether what lands on it throws up its dust;
+/// `friction`, how slippery it is; `passes_power`, whether it passes on the power around it where it
+/// conducts; `wire`, the sides redstone wire connects to it from, a bit for each way from the wire to
+/// it in `Direction` order and 64 for wire above or below it; `pathfindable`, whether mobs path
+/// through it; `picked`, the item it's picked as; `has_block_entity`, false for a state without the
+/// block's block entity; `weathers`, the block it weathers into at random as copper does, `age`, how
+/// weathered it is, from 0 to 3, which other copper near it counts, and `waxed`, the block a honeycomb
+/// makes of it;
+/// `callbacks`, a list of `BLOCK_CALLBACK_NAMES`; `block_entity`,
 /// its block entity type; `item`, its
 /// block item; and its states, `properties`, `default` and `states`, as `block_states_register`
 /// reads them.
@@ -94,6 +102,9 @@ pub struct BlockDef {
     pub callbacks: u32 = 0
     pub block_entity: String? = none
     pub item: String? = none
+    pub weathers: String? = none
+    pub age: i32? = none
+    pub waxed: String? = none
     /// Its properties in name order, each with its values, its default state's offset, and its
     /// states' settings, one for each, with the overrides `states` gives applied.
     pub properties: List<(String, List<String>)> = List<(String, List<String>)>()
@@ -132,18 +143,40 @@ pub struct StateSettings {
     pub burns: bool? = none
     pub air: bool? = none
     pub map_color: i32? = none
+    /// The share of a fall onto it that's left to hurt, from 0 to 1.
+    pub fall_damage: f32? = none
+    /// Whether what lands on it throws up its dust.
+    pub landing_particles: bool? = none
+    pub friction: f32? = none
+    /// Its explosion resistance, where it's not its block's.
+    pub resistance: f32? = none
+    /// Whether it passes on the power around it where it conducts.
+    pub passes_power: bool? = none
+    /// The sides redstone wire connects to it from, a bit each and 64 for wire above or below it.
+    pub wire: i32? = none
+    pub pathfindable: bool? = none
+    /// The item it's picked as.
+    pub picked: String? = none
+    /// Whether it has its block's block entity.
+    pub has_block_entity: bool? = none
 }
 
 /// A custom item: `max_stack`, from 1 to 99 (default 64), `components`, the components every
 /// stack of it has unless it says otherwise, `block`, the block it places, `base`, the vanilla
 /// item a vanilla client is shown in its place, and `creative`, whether a creative client's stack
 /// can make it (default true).
+/// `use_duration`, how many ticks a use of it lasts, its `getUseDuration`; `crafting_remainder`, the
+/// item one of it leaves as it's used up, its `getCraftingRemainder`; and `callbacks`, a list of
+/// `ITEM_CALLBACK_NAMES` (CAL-2676).
 pub struct ItemDef {
     pub max_stack: i32 = 64
     pub components: Tag? = none
     pub block: String? = none
     pub base: String? = none
     pub creative: bool = true
+    pub use_duration: i32? = none
+    pub crafting_remainder: String? = none
+    pub callbacks: u32 = 0
 }
 
 /// A custom block entity type: `blocks`, the blocks it can be at; `ticks`, whether it ticks; and
@@ -157,7 +190,11 @@ pub struct BlockEntityDef {
 /// A custom entity type: `template`, the type vanilla clients see; `width`, `height` and
 /// `eye_height`; `category`, the mob category it
 /// spawns in (default `misc`); `tracking_range` in chunks and `update_interval` in ticks, as
-/// `EntityType.Builder` has them; `fire_immune`; `summonable`; its own synced data, `data`, a
+/// `EntityType.Builder` has them; `sync_velocity`, whether its motion is sent as it changes,
+/// `trackDeltas`; `no_gravity`
+/// and `no_physics`, whether it has them from the start, `no_physics` going through blocks as its
+/// plugin moves it; `held`, how far above its feet, `[x, y, z]`, what it rides holds it, its
+/// `getVehicleAttachmentPoint`; `fire_immune`; `summonable`; its own synced data, `data`, a
 /// list of `{name, index, serializer, codec, default}` after its base's; and `callbacks`, a list
 /// of `tick`, `physics`, `collide`, `interact` and `hurt`.
 pub struct EntityDef {
@@ -171,6 +208,10 @@ pub struct EntityDef {
     pub update_interval: i32 = 3
     pub fire_immune: bool = false
     pub summonable: bool = true
+    pub sync_velocity: bool = true
+    pub no_gravity: bool = false
+    pub no_physics: bool = false
+    pub held: (f64, f64, f64) = (0.0, 0.0, 0.0)
     pub data: List<DataSlot> = List<DataSlot>()
     pub callbacks: u32 = 0
 }
@@ -623,6 +664,8 @@ pub struct PluginRegistries {
     // Whether a custom item's defaults may widen a mob's reach mid-tick, `far_defaults`, set as
     // it's added, as no entry is changed or taken out but by a restart (CAL-2588).
     far_items: bool = false
+    // The callbacks any custom item has, a bit each, so nothing's looked up where none has one.
+    item_callbacks: u32 = 0
 }
 
 impl PluginRegistries {
@@ -664,7 +707,7 @@ impl PluginRegistries {
         let components = previous.custom_count(REGISTRY_DATA_COMPONENT_TYPE)
         var r = synced.value.copy()
         self.bind_tags(mut r)
-        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) {
+        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) {
             return Shared(r)
         }
         let extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
@@ -791,6 +834,9 @@ impl PluginRegistries {
                                 ext.uncreative.push(e.name.copy())
                             }
                         }
+                        if let left = item.crafting_remainder {
+                            ext.remainders.insert(e.name.copy(), left.copy())
+                        }
                     },
                     Def.Component(part) => {
                         ext.components.insert(e.name.copy(), part.copy())
@@ -798,6 +844,10 @@ impl PluginRegistries {
                     _ => {},
                 }
             }
+        }
+        // What names a block state in a component or a file finds the plugins' too.
+        if let b = r.find_builtin(String("block")) {
+            ext.states = some(Shared(self.states_codec(StateCodec.new(r.builtin[b]))))
         }
         r.item_extensions = some(Shared(ext))
     }
@@ -1171,6 +1221,7 @@ impl PluginRegistries {
             if far_defaults(i) {
                 self.far_items = true
             }
+            self.item_callbacks |= i.callbacks
         }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
@@ -1303,6 +1354,11 @@ impl PluginRegistries {
             let Def.BlockEntity(be) = e.def else return none
             return if be.ticks { some((e.plugin, entry_handle(registry, id).raw, BLOCK_CALLBACK_TICK)) } else { none }
         }
+        if registry == REGISTRY_ITEM {
+            let e = self.entry(registry, id) else return none
+            let Def.Item(i) = e.def else return none
+            return if i.callbacks == 0 { none } else { some((e.plugin, entry_handle(registry, id).raw, i.callbacks)) }
+        }
         if registry != REGISTRY_ENTITY_TYPE { return none }
         let base = self.bases[usize(registry)]
         if id < base { return none }
@@ -1323,7 +1379,16 @@ impl PluginRegistries {
     /// Whether a custom block or entity type has callbacks or a custom block entity type ticks,
     /// which the server may call in an entity's or a player's turn, its plugin enabled or not
     /// (CAL-2549).
+    /// The callbacks any custom item has, a bit each.
+    pub fn items_call_back(self) -> u32 {
+        return self.item_callbacks
+    }
+
+    /// Whether a custom block, item or entity type has callbacks or a custom block entity type
+    /// ticks, which the server may call in an entity's or a player's turn, its plugin enabled or
+    /// not (CAL-2549).
     pub fn calls_back(self) -> bool {
+        if self.item_callbacks != 0 { return true }
         for registry in [REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE] {
             for e in self.entries[usize(registry)] {
                 let calls = match e.def {
@@ -1343,7 +1408,7 @@ impl PluginRegistries {
     pub fn has_weather_block_callbacks(self) -> bool {
         for e in self.entries[usize(REGISTRY_BLOCK)] {
             let Def.Block(b) = e.def else continue
-            if (b.callbacks & (BLOCK_NEIGHBOR | BLOCK_RANDOM_TICK | BLOCK_PLACE | BLOCK_REMOVE | BLOCK_SHAPE)) != 0 { return true }
+            if (b.callbacks & (BLOCK_NEIGHBOR | BLOCK_RANDOM_TICK | BLOCK_PLACE | BLOCK_REMOVE | BLOCK_SHAPE | BLOCK_CONTAINER | BLOCK_DROPS)) != 0 { return true }
         }
         return false
     }
@@ -1422,7 +1487,7 @@ impl PluginRegistries {
                 let s = b.states[i].copy()
                 let template = templates[i]
                 rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy(), map_color: if let c = s.map_color { some(u32.wrap(c)) } else { none } })
-                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none, b.callbacks, self.fluid_bits(s))))
+                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b, self.fluid_bits(s))))
                 let blocks = match s.collision {
                     some(boxes) => not boxes.is_empty() and not (s.replaceable ?? false),
                     none => if s.replaceable ?? false { false } else { table.counts_in(OCEAN_FLOOR, template) },
@@ -1442,14 +1507,14 @@ impl PluginRegistries {
             let templates = self.state_templates(codec, b)
             var states = List<ExtraStateFacts>()
             for i in 0..b.states.len() {
-                states.push(state_facts(templates[i], b.states[i], b.block_entity != none, b.callbacks, self.fluid_bits(b.states[i])))
+                states.push(state_facts(templates[i], b.states[i], b, self.fluid_bits(b.states[i])))
             }
             let block = codec.block_of(template_state(codec, b.template, self.vanilla_states))
             var waterlogged = false
             for (name, _) in b.properties {
                 if name == "waterlogged" { waterlogged = true }
             }
-            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool })
+            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy() })
         }
         return facts.with_blocks(codec.copy(), table.copy(), extra)
     }
@@ -1509,6 +1574,11 @@ impl PluginRegistries {
     /// The vanilla view sends only slots in the template's layout, in index order. Or why
     /// not: the type isn't custom, or a value isn't its slot's shape.
     pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool = false) -> List<u8> ! String {
+        return try self.entity_data_with(kind, values, all, vanilla_view, NoServer(), NoServer())
+    }
+
+    /// `entity_data`, with `server` for the slots that need its registries, `regs`.
+    pub fn entity_data_with<R, S: HeldWriter<R>>(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool, server: S, regs: R) -> List<u8> ! String {
         let e = self.entry(REGISTRY_ENTITY_TYPE, kind) else fail "{kind} isn't a custom entity type"
         let Def.Entity(en) = e.def else fail "{e.name} isn't an entity type"
         for (key, _) in values {
@@ -1541,12 +1611,15 @@ impl PluginRegistries {
             w.u8(s.index)
             w.varint(s.serializer)
             if values.contains(s.name) {
-                try s.codec.write(values[s.name], mut w)
+                try s.codec.write_with(values[s.name], server, regs, mut w)
             } else {
-                try s.codec.write(s.default, mut w)
+                try s.codec.write_with(s.default, server, regs, mut w)
             }
         }
         w.u8(0xFF)
+        if let problem = w.problem() {
+            fail problem
+        }
         return w.into_bytes()
     }
 
@@ -1780,15 +1853,35 @@ fn codec_bytes(codec: Codec) -> usize {
     match codec {
         Codec.List(of) => return 64 + codec_bytes(of.value),
         Codec.Optional(of) => return 64 + codec_bytes(of.value),
-        Codec.Record(fields) => {
-            var bytes = 56 * fields.capacity()
-            for (name, field) in fields {
-                bytes += text_bytes(name) + codec_bytes(field)
+        Codec.IntMap(of) => return 64 + codec_bytes(of.value),
+        Codec.Default(of, value) => return 128 + codec_bytes(of.value) + tag_bytes(value),
+        Codec.Record(fields) => return field_bytes(fields),
+        Codec.Names(values) => {
+            var bytes = 24 * values.capacity()
+            for value in values {
+                bytes += text_bytes(value)
+            }
+            return bytes
+        },
+        Codec.Entry(of) => return text_bytes(of),
+        Codec.TagOf(of) => return text_bytes(of),
+        Codec.Dispatch(key, kinds) => {
+            var bytes = text_bytes(key) + 48 * kinds.capacity()
+            for (name, fields) in kinds {
+                bytes += text_bytes(name) + field_bytes(fields)
             }
             return bytes
         },
         _ => return 0,
     }
+}
+
+fn field_bytes(fields: List<(String, Codec)>) -> usize {
+    var bytes = 88 * fields.capacity()
+    for (name, field) in fields {
+        bytes += text_bytes(name) + codec_bytes(field)
+    }
+    return bytes
 }
 
 // Entry keeps the entire compound, including ignored fields, alongside Def.
@@ -1797,7 +1890,7 @@ fn typed_bytes(def: Def) -> usize {
     match def {
         Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
         Def.Item(i) => {
-            var bytes = optional_bytes(i.block) + optional_bytes(i.base)
+            var bytes = optional_bytes(i.block) + optional_bytes(i.base) + optional_bytes(i.crafting_remainder)
             if let components = i.components { bytes += tag_bytes(components) }
             return bytes
         },
@@ -1828,11 +1921,11 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 5] = ["max_stack", "components", "block", "base", "creative"]
+pub const ITEM_KEYS: [str; 8] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "callbacks"]
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
-pub const ENTITY_KEYS: [str; 12] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "data", "callbacks", "display"]
+pub const ENTITY_KEYS: [str; 16] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "data", "callbacks", "display"]
 
 /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
 /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
@@ -1877,10 +1970,17 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         }
         b.loot_table = try opt_id(m, "loot_table")
         b.tool = try opt_bool(m, "tool")
-        b.callbacks = try flags_of(m, "callbacks", ["neighbor", "tick", "random_tick", "use", "break", "place", "remove", "shape"])
+        b.callbacks = try flags_of(m, "callbacks", BLOCK_CALLBACK_NAMES[..])
         if try bool_or(m, "container", false) { b.callbacks |= BLOCK_HOLDS }
         b.block_entity = try opt_id(m, "block_entity")
         b.item = try opt_id(m, "item")
+        b.weathers = try opt_id(m, "weathers")
+        b.waxed = try opt_id(m, "waxed")
+        if m.contains("age") {
+            let age = try int_or(m, "age", 0)
+            if age < 0 or age > 3 { fail "age {age} isn't from 0 to 3" }
+            b.age = some(age)
+        }
         return Def.Block(b)
     } else if registry == REGISTRY_ITEM {
         var i = ItemDef()
@@ -1925,6 +2025,13 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
             }
         }
         i.creative = try bool_or(m, "creative", i.creative)
+        if m.contains("use_duration") {
+            let ticks = try int_or(m, "use_duration", 1)
+            if ticks < 1 { fail "use_duration {ticks} isn't at least 1" }
+            i.use_duration = some(ticks)
+        }
+        i.crafting_remainder = try opt_id(m, "crafting_remainder")
+        i.callbacks = try flags_of(m, "callbacks", ITEM_CALLBACK_NAMES[..])
         if let Tag.Compound(components) = i.components {
             if let data = components.find(CUSTOM_DATA) {
                 if has_marker(data) {
@@ -1966,6 +2073,10 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         }
         en.fire_immune = try bool_or(m, "fire_immune", en.fire_immune)
         en.summonable = try bool_or(m, "summonable", en.summonable)
+        en.sync_velocity = try bool_or(m, "sync_velocity", en.sync_velocity)
+        en.no_gravity = try bool_or(m, "no_gravity", en.no_gravity)
+        en.no_physics = try bool_or(m, "no_physics", en.no_physics)
+        en.held = try read_held(m)
         en.data = try read_slots(m)
         if let template = (try opt_id(m, "template")) {
             en.template = some(try entity_template(en, template, modded))
@@ -2118,9 +2229,9 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
         let Tag.Compound(dm) = m["default"] else fail "default isn't a compound"
         default_offset = try offset_of(props, dm)
     }
-    // StateSettings is under 256 bytes. reserve on an empty list takes at least four slots.
+    // StateSettings is under 384 bytes. reserve on an empty list takes at least four slots.
     let slots = if count < 4 { 4usize } else { usize(count) }
-    let stride = 256usize + nested_bytes(b.base)
+    let stride = 384usize + nested_bytes(b.base)
     if slots > remaining / stride { return false }
     remaining -= slots * stride
     var states = List<StateSettings>()
@@ -2162,7 +2273,7 @@ fn box_bytes(boxes: List<List<f64>>) -> usize {
 }
 
 fn nested_bytes(settings: StateSettings) -> usize {
-    var bytes = optional_bytes(settings.shown) + optional_bytes(settings.fluid)
+    var bytes = optional_bytes(settings.shown) + optional_bytes(settings.fluid) + optional_bytes(settings.picked)
     if let boxes = settings.collision { bytes += box_bytes(boxes) }
     if let boxes = settings.outline { bytes += box_bytes(boxes) }
     if let weak = settings.weak { bytes += weak.capacity() }
@@ -2273,7 +2384,7 @@ fn client_states(f: ClientFacts, key: String, b: BlockDef, modded: bool) -> Stri
 // replaceable, its hardness, its movement factors, or its use, a vanilla block's own or the plugin's.
 fn client_differs(f: ClientFacts, b: BlockDef, s: StateSettings, template: u32, matched: u32, shown: u32) -> String? {
     let block = f.block_of(shown)
-    if f.movement.friction(template) != f.movement.friction(block) {
+    if (s.friction ?? f.movement.friction(template)) != f.movement.friction(block) {
         return some(String("friction"))
     }
     if f.movement.speed_factor(template) != f.movement.speed_factor(block) {
@@ -2402,6 +2513,33 @@ fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
     if over.map_color != none {
         out.map_color = over.map_color
     }
+    if over.fall_damage != none {
+        out.fall_damage = over.fall_damage
+    }
+    if over.landing_particles != none {
+        out.landing_particles = over.landing_particles
+    }
+    if over.friction != none {
+        out.friction = over.friction
+    }
+    if over.resistance != none {
+        out.resistance = over.resistance
+    }
+    if over.passes_power != none {
+        out.passes_power = over.passes_power
+    }
+    if over.wire != none {
+        out.wire = over.wire
+    }
+    if over.pathfindable != none {
+        out.pathfindable = over.pathfindable
+    }
+    if over.picked != none {
+        out.picked = over.picked.copy()
+    }
+    if over.has_block_entity != none {
+        out.has_block_entity = over.has_block_entity
+    }
     return out
 }
 
@@ -2463,6 +2601,35 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
         }
         s.map_color = some(color)
     }
+    if m.contains("fall_damage") {
+        let share = try float_or(m, "fall_damage", 1.0f32)
+        if not (share >= 0.0f32 and share <= 1.0f32) {
+            fail "fall_damage {share} isn't from 0 to 1"
+        }
+        s.fall_damage = some(share)
+    }
+    s.landing_particles = try opt_bool(m, "landing_particles")
+    if m.contains("friction") {
+        let friction = try float_or(m, "friction", 0.6f32)
+        if not (friction >= 0.0f32 and friction <= 1.0f32) {
+            fail "friction {friction} isn't from 0 to 1"
+        }
+        s.friction = some(friction)
+    }
+    if m.contains("resistance") {
+        s.resistance = some(try float_or(m, "resistance", 0.0f32))
+    }
+    s.passes_power = try opt_bool(m, "passes_power")
+    if m.contains("wire") {
+        let sides = try int_or(m, "wire", 0)
+        if sides < 0 or sides > 127 {
+            fail "wire {sides} isn't from 0 to 127"
+        }
+        s.wire = some(sides)
+    }
+    s.pathfindable = try opt_bool(m, "pathfindable")
+    s.picked = try opt_id(m, "picked")
+    s.has_block_entity = try opt_bool(m, "has_block_entity")
     return s
 }
 
@@ -2552,6 +2719,18 @@ fn signal_of(tag: Tag, what: str) -> List<u8> ! String {
 }
 
 // An entity's synced data slots, `data`.
+// Where what an entity type rides holds it, `held`, from its feet.
+fn read_held(m: JavaHashMap<String, Tag>) -> (f64, f64, f64) ! String {
+    if not m.contains("held") {
+        return (0.0, 0.0, 0.0)
+    }
+    let v = m["held"].doubles() else fail "held isn't a list of 3 numbers"
+    if v.len() != 3 or not (v[0].is_finite() and v[1].is_finite() and v[2].is_finite()) {
+        fail "held isn't a list of 3 numbers"
+    }
+    return (v[0], v[1], v[2])
+}
+
 fn read_slots(m: JavaHashMap<String, Tag>) -> List<DataSlot> ! String {
     var out = List<DataSlot>()
     if not m.contains("data") {
@@ -2706,15 +2885,15 @@ fn template_state(codec: StateCodec, name: String, vanilla: u32) -> u32 {
 }
 
 // The facts a custom state starts from: `template`'s, with its own settings, and a block entity
-// where its block has one. A block whose plugin handles its `random_tick` ticks randomly in each
-// state that doesn't say otherwise (CAL-2160).
-fn state_facts(template: u32, s: StateSettings, block_entity: bool, callbacks: u32, fluid: u8?) -> ExtraStateFacts {
+// where its block has one. A block whose plugin handles its `random_tick`, or that weathers, ticks
+// randomly in each state that doesn't say otherwise (CAL-2160).
+fn state_facts(template: u32, s: StateSettings, b: BlockDef, fluid: u8?) -> ExtraStateFacts {
     return ExtraStateFacts {
         template: template,
-        block_entity: some(block_entity),
+        block_entity: some(b.block_entity != none and (s.has_block_entity ?? true)),
         light: s.light,
         opacity: s.opacity,
-        random_ticks: if s.random_ticks == none and callbacks & BLOCK_RANDOM_TICK != 0 { some(true) } else { s.random_ticks },
+        random_ticks: if s.random_ticks == none and (b.callbacks & BLOCK_RANDOM_TICK != 0 or b.weathers != none) { some(true) } else { s.random_ticks },
         replaceable: s.replaceable,
         conductor: s.conductor,
         collision: s.collision.copy(),
@@ -2730,6 +2909,14 @@ fn state_facts(template: u32, s: StateSettings, block_entity: bool, callbacks: u
         suffocates: s.suffocates,
         burns: s.burns,
         air: s.air,
+        fall_damage: s.fall_damage,
+        landing_particles: s.landing_particles,
+        friction: s.friction,
+        resistance: s.resistance,
+        passes_power: s.passes_power,
+        wire: if let sides = s.wire { some(u32.wrap(sides)) } else { none },
+        pathfindable: s.pathfindable,
+        picked: s.picked.copy(),
     }
 }
 

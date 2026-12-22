@@ -8,6 +8,7 @@ import random.source.{position_seed}
 import world.callbacks.{BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_SHAPE}
 import registry.registry.{Registry}
 import world.block_facts.{COLLISION_EMPTY, COLLISION_FACE_SHIFT, COLLISION_FULL_BLOCK, COLLISION_TOP_ANY, FLUID_SOURCE, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_CENTER_SHIFT, STURDY_FULL_SHIFT, STURDY_RIGID_SHIFT, analog_classes, block_classes, block_entity_blocks, direct_signal_classes, has_analog_classes, own_signal_classes, signal_classes, signal_source_classes, block_entity_names, block_instruments, class_names, instrument_names, instruments_above, wall_cover, own_suffocation, class_parents, dynamic_shape_blocks, fire_odds, flammable_blocks, outline_differs, liquid_containers, neighbour_classes, place_classes, place_on_classes, poi_states, precipitation_classes, push_reactions, toggle_sound_blocks, toggle_sounds_off, toggle_sounds_on, button_tick_blocks, button_ticks, plate_weight_blocks, plate_weights, unbreakable_blocks, random_tick_classes, removal_classes, shape_classes, small_stack_items, small_stack_sizes, tick_classes, state_facts, state_fluids, state_mirrors_front_back, state_mirrors_left_right, state_occlusion, state_turns, survive_classes, waterloggable_blocks}
+import world.blocks.{STATE_COUNT}
 import world.block_flags.{AIR, BLOCK_ENTITY, CAN_OCCLUDE, COLLISION_TOP_FULL, FLUID, FLUID_RANDOMLY_TICKING, LARGE_COLLISION, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, PROPAGATES_SKYLIGHT_DOWN, RANDOMLY_TICKING, SHAPE_FOR_LIGHT_OCCLUSION, SOLID_RENDER, state_flags}
 import world.chunk.{BlockStates}
 import world.block_facts.{block_sound_set_keys, destroy_speeds, explosion_resistances, loot_table_blocks, loot_table_names, state_place_sounds, xp_range_blocks}
@@ -615,6 +616,14 @@ struct Tables {
     wall_covers: Map<u32, u32>
     // Each custom block's callbacks its plugin handles, where it has any (CAL-2160).
     block_callbacks: Map<u32, u32> = Map<u32, u32>()
+    // Every custom block's callbacks together.
+    all_callbacks: u32 = 0
+    // What custom states say of themselves that vanilla's rows have no place for, for those that
+    // do, and the items those that say so are picked as (CAL-2676).
+    own_facts: Map<u32, OwnFacts> = Map<u32, OwnFacts>()
+    picked: Map<u32, String> = Map<u32, String>()
+    // What the custom blocks that weather or wax as copper does say of it, by block (CAL-2676).
+    copper: Map<u32, CopperFacts> = Map<u32, CopperFacts>()
     // The states whose suffocation is their block's own, and whether they suffocate (D425).
     own_suffocation: Map<u32, bool>
     entity_names: List<String>
@@ -1211,6 +1220,21 @@ pub struct ExtraBlockFacts {
     pub bounce: f32? = none
     /// Whether it needs the right tool to drop, its own tags saying which that is.
     pub tool: bool? = none
+    /// The block it weathers into, how weathered it is, from 0 to 3, and the block it's waxed as, for
+    /// one that's like copper in that.
+    pub weathers: String? = none
+    pub age: i32? = none
+    pub waxed: String? = none
+}
+
+/// How a custom block weathers, as `WeatheringCopper`'s and `HoneycombItem`'s maps have vanilla's
+/// copper: its age, where it's one that weathers, and the blocks next to it in those maps.
+pub struct CopperFacts {
+    pub age: i32? = none
+    pub next: u32? = none
+    pub previous: u32? = none
+    pub waxed: u32? = none
+    pub unwaxed: u32? = none
 }
 
 /// One of a custom block's states: the vanilla state whose flags, facts, fluid, occlusion and
@@ -1242,6 +1266,36 @@ pub struct ExtraStateFacts {
     pub suffocates: bool? = none
     pub burns: bool? = none
     pub air: bool? = none
+    /// The share of a fall onto it that's left to hurt.
+    pub fall_damage: f32? = none
+    /// Whether what's alive throws up its dust as it lands on it.
+    pub landing_particles: bool? = none
+    /// Whether it passes on the power around it where it conducts.
+    pub passes_power: bool? = none
+    /// The sides redstone wire connects to it from, as `Facts.wire_sides` has them.
+    pub wire: u32? = none
+    pub pathfindable: bool? = none
+    pub friction: f32? = none
+    pub resistance: f32? = none
+    /// The item it's picked as.
+    pub picked: String? = none
+}
+
+// What a custom state says of itself that vanilla's rows have no place for.
+struct OwnFacts {
+    fall_damage: f32?
+    dustless: bool
+    powerless: bool
+    wire: u32?
+    pathfindable: bool?
+    friction: f32?
+    resistance: f32?
+}
+
+impl OwnFacts {
+    fn says(self) -> bool {
+        return self.fall_damage != none or self.dustless or self.powerless or self.wire != none or self.pathfindable != none or self.friction != none or self.resistance != none
+    }
 }
 
 impl Facts {
@@ -2244,6 +2298,7 @@ impl Facts {
         var shape_ids = Map<List<u64>, u32>()
         var coverage = Map<u32, (u32, u32)>()
         t.unbreakable = t.unbreakable.widened(count + u32.wrap(extra.len()))
+        let copper_block = usize(self.block_named("minecraft:copper_block") ?? 0)
         for b in extra {
             if b.template >= self.block_count {
                 panic("custom block {count}'s template {b.template} isn't a vanilla block")
@@ -2255,6 +2310,7 @@ impl Facts {
             t.templates.push(b.template)
             if b.callbacks != 0 {
                 t.block_callbacks.insert(count, b.callbacks)
+                t.all_callbacks = t.all_callbacks | b.callbacks
             }
             let hardness = b.hardness ?? t.hardness[from]
             t.hardness.push(hardness)
@@ -2282,7 +2338,9 @@ impl Facts {
             t.places.push(t.places[from])
             t.removals.push(t.removals[from])
             t.ticks.push(t.ticks[from])
-            t.random_ticks.push(t.random_ticks[from])
+            // One that weathers ticks at random as copper does, unless its template does already.
+            let copper_ticks = if b.weathers != none and not t.names[usize(t.random_ticks[from])].starts_with("WeatheringCopper") { copper_block } else { from }
+            t.random_ticks.push(t.random_ticks[copper_ticks])
             t.precipitation.push(t.precipitation[from])
             t.tick_kind_of.push(t.tick_kind_of[from])
             t.neighbour_kind_of.push(t.neighbour_kind_of[from])
@@ -2361,6 +2419,17 @@ impl Facts {
                         t.wall_covers.insert(state, mask)
                     }
                 }
+                let own_rows = OwnFacts {
+                    fall_damage: s.fall_damage,
+                    dustless: s.landing_particles == some(false),
+                    powerless: s.passes_power == some(false),
+                    wire: s.wire,
+                    pathfindable: s.pathfindable,
+                    friction: s.friction,
+                    resistance: if s.resistance == b.resistance { none } else { s.resistance },
+                }
+                if own_rows.says() { t.own_facts.insert(state, own_rows) }
+                if let item = s.picked { t.picked.insert(state, item.copy()) }
                 t.fluids.push(s.fluid ?? t.fluids[at])
                 t.occlusion.push(s.occlusion ?? t.occlusion[at])
                 t.turns.push(0)
@@ -2386,6 +2455,33 @@ impl Facts {
         }
         if codec.total() != u32.wrap(t.blocks_of.len()) {
             panic("the codec has {codec.total()} states, and the facts {t.blocks_of.len()}")
+        }
+        for i in 0..extra.len() {
+            if extra[i].weathers == none and extra[i].age == none and extra[i].waxed == none { continue }
+            let me = self.block_count + u32.wrap(i)
+            var mine = t.copper.get(me) ?? CopperFacts()
+            if extra[i].weathers != none or extra[i].age != none { mine.age = some(extra[i].age ?? 0) }
+            if let name = extra[i].weathers {
+                if let ok(to) = codec.blocks.parse(name) { mine.next = some(to) }
+            }
+            if let name = extra[i].waxed {
+                if let ok(to) = codec.blocks.parse(name) { mine.waxed = some(to) }
+            }
+            t.copper.insert(me, mine)
+            if let to = mine.next {
+                if to >= self.block_count {
+                    var other = t.copper.get(to) ?? CopperFacts()
+                    other.previous = some(me)
+                    t.copper.insert(to, other)
+                }
+            }
+            if let to = mine.waxed {
+                if to >= self.block_count {
+                    var other = t.copper.get(to) ?? CopperFacts()
+                    other.unwaxed = some(me)
+                    t.copper.insert(to, other)
+                }
+            }
         }
         // The sets a block is in, as its template is.
         t.signal_sources = widened_like(t.signal_sources, extra, self.block_count, count)
@@ -2867,15 +2963,88 @@ impl Facts {
     /// Whether the state is of a plugin's block that's a container as its live instance answers,
     /// its definition's `container` (CAL-2676).
     pub fn holds(self, state: u32) -> bool {
-        if self.t.value.block_callbacks.is_empty() {
-            return false
-        }
-        return self.block_callbacks(self.block(state)) & BLOCK_HOLDS != 0
+        return self.calls_back(state, BLOCK_HOLDS)
     }
 
-    /// Whether any custom block has callbacks or is a container.
-    pub fn any_callbacks(self) -> bool {
-        return not self.t.value.block_callbacks.is_empty()
+    /// How the custom block `block` weathers and waxes, where it says.
+    pub fn copper(self, block: u32) -> CopperFacts? {
+        if self.t.value.copper.is_empty() { return none }
+        return self.t.value.copper.get(block)
+    }
+
+    /// Whether any custom block's plugin handles one of the callbacks `bits`.
+    pub fn any_callbacks(self, bits: u32) -> bool {
+        return self.t.value.all_callbacks & bits != 0
+    }
+
+    /// Whether the plugin of the block whose state `state` is handles the callback `bit` for it.
+    pub fn calls_back(self, state: u32, bit: u32) -> bool {
+        return state >= STATE_COUNT and self.t.value.all_callbacks & bit != 0 and self.block_callbacks(self.block(state)) & bit != 0
+    }
+
+    /// The share of a fall onto the state `state` that's left to hurt, where it's a custom one that
+    /// says, `fall_damage`.
+    pub fn fall_damage(self, state: u32) -> f32? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.fall_damage
+    }
+
+    // What the state `state` says of itself, where it's a custom one that does.
+    fn own_facts(self, state: u32) -> OwnFacts? {
+        if state < STATE_COUNT { return none }
+        return self.t.value.own_facts.get(state)
+    }
+
+    /// Whether the state `state`, a redstone conductor, passes on the power around it,
+    /// `shouldCheckWeakPower`: all but the custom ones that say they don't.
+    pub fn passes_power(self, state: u32) -> bool {
+        let own_rows = self.own_facts(state) else return true
+        return not own_rows.powerless
+    }
+
+    /// The sides redstone wire connects to the state `state` from, where it's a custom one that
+    /// says: a bit for each way from the wire to it in `Direction` order, and 64 for wire above
+    /// or below it.
+    pub fn wire_sides(self, state: u32) -> u32? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.wire
+    }
+
+    /// Whether mobs can path through the state `state`, `isPathfindable`, where it's a custom one
+    /// that says.
+    pub fn pathfindable(self, state: u32) -> bool? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.pathfindable
+    }
+
+    /// How slippery the state `state` is, `getFriction`, where it's a custom one that says.
+    pub fn own_friction(self, state: u32) -> f32? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.friction
+    }
+
+    /// The explosion resistance of the state `state`: its own where it's a custom one that says,
+    /// else its block's.
+    pub fn state_resistance(self, state: u32) -> f32 {
+        if let own_rows = self.own_facts(state) {
+            if let r = own_rows.resistance { return r }
+        }
+        return self.blast_resistance(self.block(state))
+    }
+
+    /// The item the state `state` is picked as, where it's a custom one that says.
+    pub fn picked_item(self, state: u32) -> String? {
+        if state < STATE_COUNT { return none }
+        if let item = self.t.value.picked.find(state) { return some(item.copy()) }
+        return none
+    }
+
+    /// Whether what's alive throws up the dust of the state `state` as it lands on it, as all but
+    /// air and the custom ones that don't do.
+    pub fn throws_dust(self, state: u32) -> bool {
+        if self.is_air(state) { return false }
+        let own_rows = self.own_facts(state) else return true
+        return not own_rows.dustless
     }
 
     pub unsafe fn flag_bits_ptr(self) -> *const u32 {
