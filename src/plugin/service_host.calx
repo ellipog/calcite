@@ -24,7 +24,7 @@ import plugin.abi_v1.{
     STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
-import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
 import plugin.abi_v1.{Uuid as PluginUuid}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
@@ -1599,12 +1599,11 @@ impl ServiceHost {
         }
         if success {
             if let staged = call.staged.take() {
+                var asked = staged
                 if let r = call.region {
-                    self.queues[r].commit(staged)
-                } else {
-                    var direct = staged
-                    self.io.adopt(mut direct)
-                }
+                    self.io.expect(mut asked)
+                    self.queues[r].commit(asked)
+                } else { self.io.adopt(mut asked) }
             }
             if let writes = call.writes.take() {
                 if let r = call.region {
@@ -1753,13 +1752,13 @@ impl ServiceHost {
         self.settle_tasks()
         self.commit_writes()
         self.settle_owners(finder, gone)
-        var io_regions = List<u32>()
-        for (r, _) in self.queues {
-            io_regions.push(r)
+        self.io.barrier(mut self.queues)
+        for (h, lost) in self.io.lost {
+            let (plugin, n) = lost
+            let sends = if n == 1 { String("Send") } else { "{n} sends" }
+            self.logs.push((plugin.copy(), 3, "{sends} on async operation {h} dropped at the barrier: the socket had closed"))
         }
-        for r in io_regions {
-            self.io.adopt(mut self.queues[r])
-        }
+        self.io.lost.clear()
         for p in mut self.plugins.values() {
             _ = p.config.barrier()
         }
@@ -2643,41 +2642,25 @@ impl HostV1 for ServiceHost {
 
     fn async_send(mut self, ctx: CtxToken, op: AbiHandle, data: List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
+        let seen = self.see_op(ctx, plugin, op.raw)
         var q = self.queue_for(ctx)
-        // During probation a guarded region can also send on a socket an
-        // earlier call committed to its queue, before the barrier adopts it.
-        var prior: i32? = none
-        var prior_listening = false
-        if self.task_origin == none {
-            if let r = self.region_of(ctx) {
-                if let parent = self.queues.find(r) {
-                    prior = some(parent.staged_status(op.raw, self.io.owned(plugin, op.raw), some(plugin.copy())))
-                    prior_listening = parent.staged_listening(op.raw, plugin)
-                }
-            }
-        }
-        let status = self.io.send(mut q, plugin, op.raw, data, prior, prior_listening)
+        let status = self.io.send(mut q, plugin, op.raw, data, some(seen))
         self.put_queue(ctx, q)
         return status
     }
 
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
-        let i = usize(ctx.slot())
-        if i < self.calls.len() {
-            if let call = self.calls[i] {
-                if let q = call.staged {
-                    let status = q.staged_status(op.raw, STATUS_OK)
-                    if status != STATUS_OK { return status }
-                }
-            }
-        }
-        return self.io.result(self.plugin_of(ctx), op.raw, mut out)
+        let plugin = self.plugin_of(ctx)
+        let seen = self.see_op(ctx, plugin, op.raw)
+        if seen.status != STATUS_OK { return seen.status }
+        return self.io.result(plugin, op.raw, mut out)
     }
 
     fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {
         let plugin = self.plugin_of(ctx)
+        let seen = self.see_op(ctx, plugin, op.raw)
         var q = self.queue_for(ctx)
-        let status = self.io.cancel(mut q, plugin, op.raw)
+        let status = self.io.cancel(mut q, plugin, op.raw, some(seen))
         self.put_queue(ctx, q)
         return status
     }
@@ -2690,6 +2673,22 @@ impl ServiceHost {
         let pack = self.io.packs.find(self.plugin_of(ctx), name) else fail STATUS_NOT_FOUND
         let url = pack_address(self.io.packs.base, host, port, proxied, pack.sha1) else fail STATUS_DENIED
         return url
+    }
+
+    // What the call `ctx` finds of its plugin's operation `handle`. The services' calls its outermost
+    // call has kept and it itself may have started or cancelled it without `io` knowing yet.
+    fn see_op(self, ctx: CtxToken, plugin: String, handle: u64) -> OpSeen {
+        var seen = self.io.see(plugin, handle)
+        if not self.has_call(ctx.slot()) { return seen }
+        let call = self.calls[usize(ctx.slot())] else return seen
+        if let kept = self.nested.find(call.root ?? ctx.slot()) {
+            for t in kept {
+                let earlier = self.calls[usize(t.slot())] else continue
+                if let q = earlier.staged { seen = q.see(plugin, handle, seen) }
+            }
+        }
+        if let q = call.staged { seen = q.see(plugin, handle, seen) }
+        return seen
     }
 
     // Native invocations cannot send to the driver's queue from the plugin heap.
@@ -2724,7 +2723,9 @@ impl ServiceHost {
                 c.dirty = true
             }
         } else if let r = self.region_of(ctx) {
-            self.queues.insert(r, queue)
+            var asked = queue
+            self.io.expect(mut asked)
+            self.queues.insert(r, asked)
         }
     }
 

@@ -65,10 +65,7 @@ Only the global instance can start `async_udp_listen`. The other calls work in b
 | `async_result(op)` | The result the input log recorded. `@io` reads it for you. A one-off's lasts until the next collection, a socket's until its next message. `kit.result` wraps it. | `pending` before it completes. `stale_handle` once it's gone. `not_found` for another plugin's operation. |
 | `async_cancel(op)` | Cancels an operation or closes a socket. A result that arrives afterwards is dropped. `kit.cancel_io` wraps it. | `stale_handle` once it's gone. `not_found` for another plugin's operation. |
 
-From the global instance, `async_send`, `async_result` and `async_cancel` give these errors at once. In a region, the host doesn't know the operations started that tick until the barrier, so it checks later:
-
-- `async_send` and `async_cancel` fail at once only with `bad_handle` for a handle that isn't an operation and `not_found` for another plugin's operation, and otherwise succeed. At the barrier the host sends the bytes or cancels if the operation is the plugin's and, for a send, an open socket. If not, it drops the request without a result.
-- `async_result` gives `stale_handle`, not `pending`, for an operation started in that region this tick, until the barrier.
+`async_send`, `async_result` and `async_cancel` give these errors at once, in a region too, and all three give `bad_handle` for a handle that isn't an operation's. What a region asks for happens at the barrier, but the plugin's calls see it before that: the call itself does, and every later one once it succeeds. An operation started this tick is `pending`, a socket opened this tick takes sends, and a cancelled operation is `stale_handle`. If a socket has closed by the barrier, the sends waiting for it are dropped and the server logs a warning.
 
 ## Recording and replay
 
