@@ -385,7 +385,7 @@ Returnerar 0 vid framgång.
 
 ## connection_info
 
-Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) och `peer_port` (Int).
+Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, dit klienten anslöt), `typed_host` (String, det spelaren skrev in, som är något annat än `host` när en SRV-post skickade dem vidare; bara klienter från och med 26.4 anger det, och annars är det `host`), `port` (Int), `peer_ip` (String) och `peer_port` (Int).
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -565,5 +565,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
 | `on` | `bool` | Om användningarna bakom en som togs emot utelämnas tills klicket är över. |
+
+Returnerar 0 vid framgång.
+
+## connection_resend
+
+Skickar en översatt klient de chunkar och föremål den har en gång till, för en som får se dem annorlunda från och med nu, till exempel när den har tagit emot ett resurspaket. Efter ett lyckat anrop går de närmaste först, i den takt klienten tar emot chunkar, på den plats som de chunkar den ännu inte har fått lämnar. Föremålen i dess inventarie, och i menyn den har öppen, går med en gång. Varje chunk är en `level_chunk_with_light` med det chunken innehåller när den skickas, och når pluginet som en frame som alla andra. Klienten behåller sina chunkar under tiden, så det som ändras och rör sig i dem skickas som förut. Chunkar mer än 33 från spelaren längs någon av axlarna skickas inte igen. Ett anrop medan några fortfarande återstår börjar om. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
 
 Returnerar 0 vid framgång.

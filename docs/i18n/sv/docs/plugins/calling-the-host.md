@@ -87,7 +87,7 @@ Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` fö
 En plugins anrop körs i en region, eller i det globala omfånget utan region, och når resten av servern genom [meddelanden](tasks-and-messages.md#messages). Kod som är skriven för en server med en enda tråd, som en konverterad Bukkit-plugin, behöver nå alla spelare, block och entiteter från alla anrop. Då begär den `whole_world` i `plugin.toml`:
 
 ```toml
-api_version = "1.16"
+api_version = "1.19"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -98,7 +98,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.19")
 pub struct VisitPlugin {
     visit: Visit
 }

@@ -128,7 +128,7 @@ Returnerar 0 vid framgång.
 
 ## world_particles
 
-Visar partiklar inom vanillas vanliga räckvidd på 32 block. Positionen måste ligga i den anropande regionen. Partikeltyper som kräver alternativ returnerar `unsupported`.
+Visar partiklar inom vanillas vanliga räckvidd på 32 block. Positionen måste ligga i den anropande regionen. Partikeltyper med alternativ returnerar `unsupported`: visa dem med `particle_show`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -577,13 +577,38 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 
 Resultat: `i64`. Kopians nummer, som för en redigering.
 
+## particle_show
+
+Visar partiklar av alla vanillas typer, med de alternativ som `/particle` tar, till exempel färgen för `minecraft:dust` eller blocket för `minecraft:block`. Positionen måste ligga i den anropande regionen om inte `player` anges. Returnerar `bad_argument` för en typ eller alternativ som vanilla inte kan läsa eller ett föremål som inte kan skickas, och `unsupported` för en partikeltyp som ett plugin har registrerat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `particle` | `bytes` | En namnlös binär NBT-compound: `type` och typens alternativ, som i `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
+| `count` | `i32` | Hur många. Med 0 visas en partikel som rör sig längs `spread` med hastigheten `speed`. |
+| `speed` | `f32` | Deras hastighet. |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | Bitar från `ParticleFlag`, eller 0. Andra bitar returnerar `bad_argument`. |
+| `player` | [`handle:player`](README.md#handles) | Den enda spelare som får dem. Spelaren måste vara i den här regionen och i `world`. Null för alla spelare inom 32 block, eller 512 med `force`. Kan vara nollhandtaget. |
+
+Returnerar 0 vid framgång.
+
 ## chunk_loaded
 
 Om en chunk i en inläst värld är inläst, så att dess block kan läsas. Läser inte in något: be om en chunk med `terrain_request`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 278 | 1.19 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -603,7 +628,7 @@ Laddar en chunk innan anropet returnerar, och skapar den om den inte finns, så 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.16 | server | `world_write` | `core` | versionstålig |
+| 290 | 1.19 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -623,7 +648,7 @@ En världs eget UUID, detsamma efter en omstart: det Bukkit lämnade i `uid.dat`
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 294 | 1.19 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -641,7 +666,7 @@ Spelar ett ljud för alla spelare som är nära nog att höra det, med samma sla
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.16 | region, server | ingen | `core` | versionstålig |
+| 297 | 1.19 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

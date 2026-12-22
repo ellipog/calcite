@@ -7,7 +7,7 @@ description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した c
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.16。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.19。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -97,7 +97,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `worldgen` | 3 | `WorldgenCtx` | チャンクのワーカースレッドで生成ステージやチャンクストレージの呼び出しを処理します。状態を持たず、ワールドシード、プラグイン、チャンク、ステージからシードを決めるため、順不同かつ並列に実行できます。 |
 | `net` | 4 | `NetCtx` | 接続のネットワーク処理です。リージョンのティック前または外で、ステータスの ping、ログイン、設定、生パケット、カスタムペイロードを処理します。 |
 | `storage` | 5 | `StorageCtx` | 固定されたプロバイダーインスタンスのストレージワーカーです。ストアハンドルは他の呼び出しでは無効です。 |
-| `server` | 6 | `ServerCtx` | サーバー全体です。どのリージョンもティックしていない間に 1 つのスレッドで動きます。`whole_world` を付与されたプラグインのイベント、コマンド、タスク、メッセージ、非同期結果は、リージョンやグローバルの代わりにすべてこのスコープで実行されます。どのリージョンやワールドにいるオンラインプレイヤー、ブロック、エンティティも、このリージョン内のものとして扱われます。呼び出しが行った変更は、その後の読み取りに反映され、呼び出しが成功して戻った時点で適用されます。ロード、アンロード、プロバイダー、サービスは通常のスコープのままです。1.16 で追加されました。 |
+| `server` | 6 | `ServerCtx` | サーバー全体です。どのリージョンもティックしていない間に 1 つのスレッドで動きます。`whole_world` を付与されたプラグインのイベント、コマンド、タスク、メッセージ、非同期結果は、リージョンやグローバルの代わりにすべてこのスコープで実行されます。どのリージョンやワールドにいるオンラインプレイヤー、ブロック、エンティティも、このリージョン内のものとして扱われます。呼び出しが行った変更は、その後の読み取りに反映され、呼び出しが成功して戻った時点で適用されます。ロード、アンロード、プロバイダー、サービスは通常のスコープのままです。1.19 で追加されました。 |
 
 ## コンテキストトークン {#context-tokens}
 
@@ -144,7 +144,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `plugin_events` | 10 | 1.0 | あるプラグインが定義、発火し、他のプラグインが購読するイベントです。ネイティブと WebAssembly のプラグインが対応し、他のランタイムのプラグインは対応しません。 |
 | `management_rpc` | 11 | 1.0 | プラグインが管理サーバーの JSON-RPC API に追加するメソッドです。 |
 | `resource_packs` | 12 | 1.8 | サーバーの稼働中にプラグインが公開し、プレイヤーがサーバー自身のポートまたは運営者が設定したアドレスからダウンロードするリソースパック。 |
-| `data_folder` | 13 | 1.16 | プラグインがその場で読み書きする `plugins/` 内の 1 つのフォルダー。Java プラグインだったときに使っていたフォルダーなど。 |
+| `data_folder` | 13 | 1.19 | プラグインがその場で読み書きする `plugins/` 内の 1 つのフォルダー。Java プラグインだったときに使っていたフォルダーなど。 |
 
 ## 権限 {#capabilities}
 
@@ -205,7 +205,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

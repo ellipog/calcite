@@ -180,6 +180,13 @@ pub enum Budget {
     Outbound
 }
 
+// Whether a call on `budget` is for what the client `Guard.client` sent, and spends that client's
+// part. Only one on `Budget.Client` spends the budget for clients too, so a flood of a raw hook's
+// calls skips no other client's.
+fn spends_client(budget: Budget) -> bool {
+    return budget == Budget.Client or budget == Budget.Packet or budget == Budget.InboundFrame
+}
+
 /// What went wrong in a call.
 pub enum FaultKind {
     /// It panicked.
@@ -708,6 +715,89 @@ impl NativeTiming {
     }
 }
 
+// What a tick's calls that share one budget, its handlers' or those on `Budget.Outbound`, were
+// charged. They're charged in groups: calls that begin within `CPU_READ_NS` of the last reading of
+// the CPU clock join the open one, which starts from that reading, and which the next reading after
+// its last call ends closes, charging the CPU time since it started, never more than its calls'
+// wall time. The open one counts its calls' wall time till then, which is always less than
+// `CPU_READ_NS`, so that's the most a budget counts of the time the host's thread was held up in
+// short calls (CAL-1967, CAL-2836).
+struct SharedCalls {
+    // The budget's time spent: what the closed groups were charged, and the open one's wall time.
+    spent_ns: u64 = 0
+    closed_ns: u64 = 0
+    // The calls' own wall time, which the backstop holds to.
+    wall_ns: u64 = 0
+    // Whether a group is open, the reading it starts from, the CPU time of its routed faults, its
+    // calls' own wall time, and when its last call ended.
+    open: bool = false
+    open_cpu: u64 = 0
+    open_excluded_cpu: u64 = 0
+    open_wall: u64 = 0
+    open_end: u64 = 0
+}
+
+impl SharedCalls {
+    // Joins a call that began at `start` on `clock` to the open group, or opens one. It closes the
+    // open one first where the CPU clock was read since its last call ended: only such a reading
+    // covers the group's whole time, as one taken in its last call, by a service it called, would
+    // leave the rest of that call out. The call began from the last reading, so that's `start.cpu`.
+    fn begin(mut self, clock: CallClock, start: Stamp) {
+        if self.open and clock.read_since(self.open_end) { self.close(start.cpu, 0) }
+        if self.open { return }
+        self.open = true
+        self.open_cpu = start.cpu
+        self.open_excluded_cpu = 0
+        self.open_wall = 0
+    }
+
+    // Closes the open group with `cpu`, a reading of the CPU clock taken after its calls and
+    // `wall` more of them ended: what they're charged is the CPU time since the group started,
+    // never more than their own wall time.
+    fn close(mut self, cpu: u64, wall: u64) {
+        let used = if cpu < self.open_cpu { u64.MAX } else { (cpu - self.open_cpu).saturating_sub(self.open_excluded_cpu) }
+        let group = self.open_wall + wall
+        self.closed_ns += if used < group { used } else { group }
+        self.open = false
+        self.open_wall = 0
+        self.spent_ns = self.closed_ns
+    }
+
+    // Charges a call that ended at `ended` on `clock` and took `wall` of its own time, and gives the
+    // budget's time spent. It reads the CPU clock where the call can take the budget past `limit`,
+    // so a fault is judged on a reading; where the last reading is `CPU_READ_NS` old; and where its
+    // group's wall time comes to that, as the last reading can be one a service took inside a call.
+    // The reading closes the group. Otherwise the call's wall time stays on the open group, which
+    // the next reading closes. With no `ended`, as for a call that ran ahead on a worker or a time a
+    // test says, or no group open, the call is charged `wall`.
+    fn charge(mut self, clock: CallClock, ended: u64?, wall: u64, excluded_cpu: u64, limit: u64) -> u64 {
+        self.wall_ns += wall
+        let now = if self.open { ended } else { none }
+        if let at = now {
+            self.open_excluded_cpu += excluded_cpu
+            let group = self.open_wall + wall
+            if self.closed_ns + group > limit or group >= CPU_READ_NS or clock.due(at) {
+                self.close(clock.read_cpu(at), wall)
+                return self.spent_ns
+            }
+            self.open_wall += wall
+            self.open_end = at
+        } else {
+            self.closed_ns += wall
+        }
+        self.spent_ns = self.closed_ns + self.open_wall
+        return self.spent_ns
+    }
+
+    // Spends what's left of `limit`, so the tick's later calls are skipped, not each a fault of the
+    // same time (CAL-1967).
+    fn spend(mut self, limit: u64) {
+        if self.spent_ns >= limit { return }
+        self.closed_ns = limit
+        self.spent_ns = limit
+    }
+}
+
 /// One plugin's calls: its heap, budgets, fault window and counters.
 pub struct Guard {
     pub query: bool = false
@@ -761,9 +851,8 @@ pub struct Guard {
     window: FaultWindow
     // Only providers sharing the input log's tick clock use this, for all of their callbacks.
     input_ns: u64? = none
-    // The tick budget's time spent: what the closed groups of calls were charged, and the open
-    // group's wall time (CAL-1967).
-    tick_spent_ns: u64 = 0
+    // What its calls on the tick budget were charged in this tick.
+    tick: SharedCalls = SharedCalls()
     /// Whether it starts no more calls in this tick, as plugins that may hold it up have held it for
     /// long enough (CAL-2839).
     pub waits: bool = false
@@ -774,10 +863,8 @@ pub struct Guard {
     // The clock reading at which a library's call running ahead on a worker stops at its next host
     // call, 0 for its fuel alone (CAL-1801).
     ahead_stop_ns: u64 = 0
-    // What its calls on `Budget.Outbound` were charged in this tick, and their own wall time, which
-    // the backstop holds to (CAL-2072).
-    outbound_spent_ns: u64 = 0
-    outbound_wall_ns: u64 = 0
+    // What its calls on `Budget.Outbound` were charged in this tick (CAL-2072).
+    outbound: SharedCalls = SharedCalls()
     /// The client the next call on `Budget.Client` or `Budget.Packet` is for: a player's handle,
     /// or an address's key, as the network gives it.
     pub client: u64 = 0
@@ -789,19 +876,17 @@ pub struct Guard {
     client_turn: u64? = none
     client_waiters: List<u64> = List<u64>()
     client_rotation: List<u64> = List<u64>()
-    // The tick's calls are charged in groups: calls that begin within `CPU_READ_NS` of the last
-    // reading of the CPU clock join the open one, which starts from that reading, and which the
-    // next reading after its last call ends closes, charging the CPU time since it started, never
-    // more than its calls' wall time. What the closed groups were charged, whether one is open, the
-    // reading it starts from, its calls' own wall time, and when its last call ended.
-    tick_closed_ns: u64 = 0
-    open: bool = false
-    open_cpu: u64 = 0
-    open_excluded_cpu: u64 = 0
-    open_wall: u64 = 0
-    open_end: u64 = 0
-    // The tick's calls' own wall time, which the backstop holds to.
-    tick_wall_ns: u64 = 0
+    // Its calls for what clients sent are charged in groups as the tick's are: a call's wall time
+    // till the next reading after it, which gives back what the group counted past the CPU time
+    // since it started. Whether one is open, the reading it starts from, when its last call ended,
+    // the client and wall time of its calls, a client's calls in a row as one, and the wall time of
+    // those that spend the budget for clients (CAL-2135).
+    client_open: bool = false
+    client_open_cpu: u64 = 0
+    client_open_excluded_cpu: u64 = 0
+    client_open_end: u64 = 0
+    client_open_walls: List<(u64, u64)> = List<(u64, u64)>()
+    client_open_shared: u64 = 0
     // When the last call ended on its clock, as `took` read it.
     ended: u64 = 0
     epoch: Instant
@@ -1516,14 +1601,12 @@ impl Guard {
         self.waits = false
         self.tick_cutoff_ns = cutoff_ns
         self.folder_before = clock_ns(self.folder_clock)
-        self.tick_spent_ns = 0
-        self.tick_closed_ns = 0
-        self.open = false
-        self.open_wall = 0
-        self.tick_wall_ns = 0
-        self.outbound_spent_ns = 0
-        self.outbound_wall_ns = 0
+        self.tick = SharedCalls()
+        self.outbound = SharedCalls()
         self.client_spent_ns = 0
+        self.client_open = false
+        self.client_open_walls.clear()
+        self.client_open_shared = 0
         self.client_turn = none
         let part = self.client_part_ns()
         var rotation = List<u64>()
@@ -1580,107 +1663,132 @@ impl Guard {
 
     /// Begins a call on `budget` on its clock. A call on the tick budget closes the open group of
     /// calls where the CPU clock was read since the group's last call ended, and joins the open
-    /// group or opens one (CAL-1967).
+    /// group or opens one (CAL-1967). One for what the server sends, or for what a client sent,
+    /// does so with their group.
     pub fn begin_call(mut self, budget: Budget) -> Stamp {
         let start = self.call_clock.begin()
-        if budget != Budget.Tick { return start }
-        // Only a reading between this plugin's calls covers the group's whole time: one taken in its
-        // last call, by a service it called, would leave the rest of that call out. The call began
-        // from the last reading, so that's `start.cpu`.
-        if self.open and self.call_clock.read_since(self.open_end) { self.close_group(start.cpu, 0) }
-        if not self.open {
-            self.open = true
-            self.open_cpu = start.cpu
-            self.open_excluded_cpu = 0
-            self.open_wall = 0
+        if spends_client(budget) {
+            if self.client_open and self.call_clock.read_since(self.client_open_end) { self.close_clients(start.cpu) }
+            if not self.client_open {
+                self.client_open = true
+                self.client_open_cpu = start.cpu
+                self.client_open_excluded_cpu = 0
+            }
+            return start
         }
+        if budget == Budget.Tick { self.tick.begin(self.call_clock, start) }
+        if budget == Budget.Outbound { self.outbound.begin(self.call_clock, start) }
         return start
     }
 
     /// The wall time a call that began at `start` took, on its clock, up to now, which the call's
-    /// charge on the tick budget reads as when it ended, so the clock is read once as a call ends.
+    /// charge on a budget reads as when it ended, so the clock is read once as a call ends.
     pub fn took(mut self, start: Stamp) -> u64 {
         let now = self.call_clock.now()
         self.ended = now
         return if now < start.wall { 0 } else { now - start.wall }
     }
 
-    // Closes the open group with `cpu`, a reading of the CPU clock taken after its calls and
-    // `wall` more of them ended: what they're charged is the CPU time since the group started,
-    // never more than their own wall time.
-    fn close_group(mut self, cpu: u64, wall: u64) {
-        let used = if cpu < self.open_cpu { u64.MAX } else { (cpu - self.open_cpu).saturating_sub(self.open_excluded_cpu) }
-        let group = self.open_wall + wall
-        self.tick_closed_ns += if used < group { used } else { group }
-        self.open = false
-        self.open_wall = 0
-        self.tick_spent_ns = self.tick_closed_ns
+    // When the call that began at `start` ended, as `took` read it, or now where it didn't.
+    fn ended_at(self, start: Stamp) -> u64 {
+        return if self.ended >= start.wall { self.ended } else { self.call_clock.now() }
     }
 
-    // Charges a call on the tick budget that began at `start` and took `wall` of its own time. It
-    // reads the CPU clock where the call can take the tick past its budget, so a fault is judged on
-    // a reading, or where the last reading is `CPU_READ_NS` old, as after any call that long; the
-    // reading closes its group. Otherwise the call's wall time stays on the open group, which the
-    // next reading closes.
-    fn charge_tick(mut self, start: Stamp, wall: u64, excluded_cpu: u64) {
-        self.tick_wall_ns += wall
-        if not self.open {
-            // Settled without `begin_call`, as a test settles a time it says.
-            self.tick_closed_ns += wall
-            self.tick_spent_ns = self.tick_closed_ns + self.open_wall
-            return
+    // Closes the open group of calls for clients with `cpu`, a reading of the CPU clock taken after
+    // they ended: each client, and the budget for clients, is given back what the group counted it
+    // past the CPU time since the group started.
+    fn close_clients(mut self, cpu: u64) {
+        let used = if cpu < self.client_open_cpu { u64.MAX } else { (cpu - self.client_open_cpu).saturating_sub(self.client_open_excluded_cpu) }
+        for (client, wall) in self.client_open_walls {
+            if wall > used {
+                // At least a nanosecond stays, so the client's next call isn't its first.
+                let theirs = self.clients.get(client) ?? 0
+                self.clients.insert(client, theirs.saturating_sub(wall - used).max(1))
+            }
         }
-        let limit = u64.wrap(self.budgets.tick_ms) * 1000000
-        // The time `took` read as the call ended, or now where it didn't.
-        let now = if self.ended >= start.wall { self.ended } else { self.call_clock.now() }
-        self.open_excluded_cpu += excluded_cpu
-        if self.tick_closed_ns + self.open_wall + wall > limit or self.call_clock.due(now) {
-            let cpu = self.call_clock.read_cpu(now)
-            self.close_group(cpu, wall)
-            return
+        self.client_spent_ns = self.client_spent_ns.saturating_sub(self.client_open_shared.saturating_sub(used))
+        self.client_open = false
+        self.client_open_walls.clear()
+        self.client_open_shared = 0
+    }
+
+    // Whether a call on `budget` for the client that took `ns` uses up the client's part, or on
+    // `Budget.Client` what other clients can spend of the budget for clients.
+    fn uses_up(self, budget: Budget, ns: u64) -> bool {
+        let part = self.client_part_ns()
+        let theirs = self.clients.get(self.client) ?? 0
+        if theirs < part and theirs + ns >= part { return true }
+        return budget == Budget.Client and not self.clients_full(self.client_spent_ns, theirs) and self.clients_full(self.client_spent_ns + ns, theirs + ns)
+    }
+
+    // Whether `spent` of the budget for clients leaves other clients none, but what's kept for the
+    // one whose turn it is, of whose part it has the rest: `theirs` is what this client has spent.
+    fn clients_full(self, spent: u64, theirs: u64) -> bool {
+        let all = u64.wrap(self.budgets.tick_ms) * 1000000
+        if spent >= all { return true }
+        let turn = self.client_turn else return false
+        return spent > all - self.client_part_ns().saturating_sub(if turn == self.client { theirs } else { self.clients.get(turn) ?? 0 })
+    }
+
+    // Charges a call on `budget` for what the client sent, which had `ms` milliseconds, began at
+    // `start` and took `ns` of its own time, to the client's part, and on `Budget.Client` to the
+    // budget for clients. Returns what the call alone is judged on: its CPU time where it's
+    // `CPU_READ_NS` or longer, or past its budget.
+    //
+    // It reads the CPU clock for such a call, where the last reading is `CPU_READ_NS` old, and
+    // where the call would use up its client's part or the budget, so no call is skipped for time
+    // the host's thread was held up in the ones before it. The reading closes the group (CAL-2135).
+    fn charge_client(mut self, budget: Budget, ms: i64, ns: u64, start: Stamp?, excluded_cpu: u64) -> u64 {
+        var charge = ns
+        var cpu: u64? = none
+        if let s = start {
+            let now = self.ended_at(s)
+            self.client_open_excluded_cpu += excluded_cpu
+            self.client_open_end = now
+            let long = ns >= CPU_READ_NS or ns > u64.wrap(ms) * 1000000
+            if long or self.call_clock.due(now) or self.uses_up(budget, ns) {
+                let reading = self.call_clock.read_cpu(now)
+                let used = if reading < s.cpu { u64.MAX } else { (reading - s.cpu).saturating_sub(excluded_cpu) }
+                charge = ns.min(used)
+                cpu = some(reading)
+            }
         }
-        self.open_wall += wall
-        self.open_end = now
-        self.tick_spent_ns = self.tick_closed_ns + self.open_wall
+        if budget == Budget.Client { self.client_spent_ns += charge }
+        // At least a nanosecond, so the client's next call isn't its first.
+        self.clients.insert(self.client, (self.clients.get(self.client) ?? 0) + charge.max(1))
+        if start != none {
+            if budget == Budget.Client { self.client_open_shared += charge }
+            let last = self.client_open_walls.len()
+            if last != 0 and self.client_open_walls[last - 1].0 == self.client {
+                self.client_open_walls[last - 1].1 += charge
+            } else {
+                self.client_open_walls.push((self.client, charge))
+            }
+        }
+        if let reading = cpu { self.close_clients(reading) }
+        return charge
     }
 
     /// What a call on `budget`, of which it had `ms` milliseconds, that began at `start` and took
-    /// `ns` of its own time, is charged, which `settle` judges it on: on the tick budget, the
-    /// tick's whole time so far. With no `start`, `ns`, as a test settles a time it says.
+    /// `ns` of its own time, is charged, which `settle` judges it on: on the tick budget, or on
+    /// `Budget.Outbound`, all the tick's calls on it so far. With no `start`, `ns`, as for a call
+    /// that ran ahead on a worker or a time a test says.
     fn charged_ns(mut self, budget: Budget, ms: i64, ns: u64, start: Stamp?, excluded_cpu: u64) -> u64 {
-        if budget == Budget.Tick {
-            match start {
-                some(s) => self.charge_tick(s, ns, excluded_cpu),
-                none => {
-                    self.tick_wall_ns += ns
-                    self.tick_closed_ns += ns
-                    self.tick_spent_ns = self.tick_closed_ns + self.open_wall
-                },
-            }
-            return self.tick_spent_ns
-        }
-        if budget == Budget.Outbound {
-            // Each call is charged on its own, as a client's is, and the tick's calls add up: one
-            // that can take them past the budget reads the CPU clock, so a fault is judged on a
-            // reading (CAL-2072).
-            self.outbound_wall_ns += ns
+        if budget == Budget.Tick or budget == Budget.Outbound {
             let limit = u64.wrap(self.budgets.tick_ms) * 1000000
-            let charge = match start {
-                some(s) => if ns < CPU_READ_NS and self.outbound_spent_ns + ns <= limit { ns } else { self.call_clock.charge(s, ns, read: true, excluded_cpu: excluded_cpu) },
-                none => ns,
-            }
-            self.outbound_spent_ns += charge
-            return self.outbound_spent_ns
+            let clock = self.call_clock
+            let ended = if let s = start { some(self.ended_at(s)) } else { none }
+            return if budget == Budget.Tick { self.tick.charge(clock, ended, ns, excluded_cpu, limit) } else { self.outbound.charge(clock, ended, ns, excluded_cpu, limit) }
         }
+        if spends_client(budget) { return self.charge_client(budget, ms, ns, start, excluded_cpu) }
         let s = start else return ns
-        // Only a call whose wall time is past its budget can be over on the CPU clock, and under
-        // `CPU_READ_NS` its wall time is near enough what a client's call spends.
+        // Only a call whose wall time is past its budget can be over on the CPU clock.
         if ns < CPU_READ_NS and ns <= u64.wrap(ms) * 1000000 { return ns }
         return self.call_clock.charge(s, ns, read: true, excluded_cpu: excluded_cpu)
     }
 
     pub fn tick_below_percent(self, percent: u64) -> bool {
-        return self.tick_spent_ns < u64.wrap(self.budgets.tick_ms) * 10000 * percent
+        return self.tick.spent_ns < u64.wrap(self.budgets.tick_ms) * 10000 * percent
     }
 
     // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for a plugin that
@@ -1699,21 +1807,20 @@ impl Guard {
         }
         return match budget {
             Budget.Tick => {
-                let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.tick_spent_ns)
+                let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.tick.spent_ns)
                 if left <= 0 { 0 } else { (left + 999999) / 1000000 }
             },
             Budget.Outbound => {
-                let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.outbound_spent_ns)
+                let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.outbound.spent_ns)
                 if left <= 0 { 0 } else { (left + 999999) / 1000000 }
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
             Budget.Service => i64(self.budgets.tick_ms),
             Budget.Client => {
-                let all = u64.wrap(self.budgets.tick_ms) * 1000000
                 let theirs = self.clients.get(self.client) ?? 0
                 let first = theirs == 0 and self.client & CLIENT_ADDRESS == 0
-                if theirs >= self.client_part_ns() or (self.client_pool_spent(all) and not first) { 0 } else { i64(self.budgets.tick_ms) }
+                if theirs >= self.client_part_ns() or (self.client_pool_spent() and not first) { 0 } else { i64(self.budgets.tick_ms) }
             },
             Budget.Packet => i64(self.budgets.tick_ms),
             Budget.Frame => i64(self.budgets.frame_limit_ms()),
@@ -1721,12 +1828,10 @@ impl Guard {
         }
     }
 
-    fn client_pool_spent(self, all: u64) -> bool {
-        if self.client_turn == some(self.client) { return false }
-        if self.client_spent_ns >= all { return true }
-        let turn = self.client_turn else return false
-        // Leave the unspent part of the next waiting client's share, but never skip a first call.
-        return self.client_spent_ns > all - self.client_part_ns().saturating_sub(self.clients.get(turn) ?? 0)
+    // Whether the budget for clients has none left for the client, but for a first call, which is
+    // never skipped. The one whose turn it is has the rest of its part kept for it.
+    fn client_pool_spent(self) -> bool {
+        return self.client_turn != some(self.client) and self.clients_full(self.client_spent_ns, 0)
     }
 
     /// The wall time a call on `budget` may take now before it's past the backstop, its own
@@ -1736,15 +1841,26 @@ impl Guard {
     pub fn backstop_left_ns(self, budget: Budget) -> u64 {
         if budget != Budget.Tick and budget != Budget.Outbound { return self.wall_ns(budget, self.left_ns(budget)) }
         let all = self.wall_ns(budget, u64.wrap(self.budgets.tick_ms) * 1000000)
-        let wall = if budget == Budget.Tick { self.tick_wall_ns } else { self.outbound_wall_ns }
+        let wall = if budget == Budget.Tick { self.tick.wall_ns } else { self.outbound.wall_ns }
         return if wall >= all { 0 } else { all - wall }
+    }
+
+    /// The CPU time a call on `budget` that `call_ms` gave `ms` milliseconds may take once
+    /// `begin_call` has begun it, and its wall time before the backstop. A tick's calls and the ones
+    /// for what the server sends have what's left of their budget. Any other keeps the `ms` it was
+    /// given: beginning a client's call can settle the ones before it, after which the budget for
+    /// clients may have none left for it (CAL-2135).
+    pub fn call_limits(self, budget: Budget, ms: i64) -> (u64, u64) {
+        if budget == Budget.Tick or budget == Budget.Outbound { return (self.left_ns(budget), self.backstop_left_ns(budget)) }
+        let limit = u64.wrap(ms) * 1000000
+        return (limit, self.wall_ns(budget, limit))
     }
 
     /// The nanoseconds a call on `budget` may take now.
     pub fn left_ns(self, budget: Budget) -> u64 {
         if budget == Budget.Tick or budget == Budget.Outbound {
             let total = u64.wrap(self.budgets.tick_ms) * 1000000
-            let spent = if budget == Budget.Tick { self.tick_spent_ns } else { self.outbound_spent_ns }
+            let spent = if budget == Budget.Tick { self.tick.spent_ns } else { self.outbound.spent_ns }
             return if spent >= total { 0 } else { total - spent }
         }
         return u64.wrap(self.budget_ms(budget)) * 1000000
@@ -1808,10 +1924,9 @@ impl Guard {
         }
         if ms <= 0 {
             if budget == Budget.Client {
-                let all = u64.wrap(self.budgets.tick_ms) * 1000000
                 let theirs = self.clients.get(self.client) ?? 0
                 let first = theirs == 0 and self.client & CLIENT_ADDRESS == 0
-                if not first and theirs < self.client_part_ns() and self.client_pool_spent(all) and not self.client_waiters.contains(self.client) {
+                if not first and theirs < self.client_part_ns() and self.client_pool_spent() and not self.client_waiters.contains(self.client) {
                     self.client_waiters.push(self.client)
                 }
             }
@@ -1887,8 +2002,7 @@ impl Guard {
         var hard_limit: u64 = 0
         let watch = if let w = self.deadline_watch { w.value.addr } else { 0u64 }
         if state != 0 and watch != 0 and self.forced == none and not self.call_clock.is_set() {
-            let limit = self.left_ns(budget)
-            let room = self.backstop_left_ns(budget)
+            let (limit, room) = self.call_limits(budget, ms)
             let backstop = start.wall + room
             if service_clock != 0 and budget != Budget.Worldgen { hard_limit = if room < NATIVE_ROUTED_WALL_MIN_NS { NATIVE_ROUTED_WALL_MIN_NS } else { room } }
             let cutoff = self.call_cutoff_ns(budget)
@@ -2113,7 +2227,7 @@ impl Guard {
         self.calls += 1
         self.busy_ns += ns
         self.busy_micros += ns / 1000
-        if budget == Budget.Tick { self.tick_spent_ns += ns }
+        if budget == Budget.Tick { self.tick.spent_ns += ns }
         return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
     }
 
@@ -2147,19 +2261,10 @@ impl Guard {
         // `Budget.Outbound`'s. A call on any other budget, `Budget.Client`'s and `Budget.Packet`'s
         // too, is held to its own time alone.
         let spent = self.charged_ns(budget, ms, ns, start, excluded_cpu)
-        if budget == Budget.Client or budget == Budget.Packet or budget == Budget.InboundFrame {
-            // A raw hook's call spends only its client's part: a flood of them skips no other
-            // client's calls. What it's charged, as a stall of the host's thread in it isn't its
-            // client's doing (CAL-1967).
-            if budget == Budget.Client { self.client_spent_ns += spent }
-            // At least a nanosecond, so the client's next call isn't its first.
-            let theirs = self.clients.get(self.client) ?? 0
-            self.clients.insert(self.client, theirs + (if spent == 0 { 1u64 } else { spent }))
-        }
         let shared = budget == Budget.Tick or budget == Budget.Outbound
         let limit = if shared { i64(self.budgets.tick_ms) } else { ms }
         let limit_ns = u64.wrap(limit) * 1000000
-        let wall = if budget == Budget.Tick { self.tick_wall_ns } else if budget == Budget.Outbound { self.outbound_wall_ns } else { ns }
+        let wall = if budget == Budget.Tick { self.tick.wall_ns } else if budget == Budget.Outbound { self.outbound.wall_ns } else { ns }
         let backstop = self.wall_ns(budget, limit_ns)
         let held = wall > backstop
         let over = spent > limit_ns or held
@@ -2174,17 +2279,11 @@ impl Guard {
             none => natural,
         }
         self.last_clock = Clocked { ms: ms, fault: verdict, fuel: stopped_at }
-        // A call over the tick budget spends it, one past the backstop with CPU time to spare too,
-        // so the tick's later calls are skipped, not each a fault of the same time (CAL-1967).
-        if budget == Budget.Tick and (verdict == CLOCK_OVER or verdict == CLOCK_EPOCH) and self.tick_spent_ns < limit_ns {
-            self.tick_closed_ns = limit_ns
-            self.tick_spent_ns = limit_ns
-        }
+        // A call over the tick budget spends it, one past the backstop with CPU time to spare too.
+        if budget == Budget.Tick and (verdict == CLOCK_OVER or verdict == CLOCK_EPOCH) { self.tick.spend(limit_ns) }
         // So does one over the budget for what the server sends, or stopped for its fuel, whose
         // later packets in the tick go as they are (CAL-2072).
-        if budget == Budget.Outbound and (verdict == CLOCK_OVER or verdict == CLOCK_FUEL or verdict == CLOCK_EPOCH) and self.outbound_spent_ns < limit_ns {
-            self.outbound_spent_ns = limit_ns
-        }
+        if budget == Budget.Outbound and (verdict == CLOCK_OVER or verdict == CLOCK_FUEL or verdict == CLOCK_EPOCH) { self.outbound.spend(limit_ns) }
         let status = returned ?? 0
         var out = if verdict == CLOCK_CUTOFF {
             Outcome { status: none, fault: none, micros: micros }

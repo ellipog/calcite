@@ -87,7 +87,7 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 As chamadas de um plugin rodam em uma região, ou no escopo global sem nenhuma, e alcançam o resto do servidor por [mensagens](tasks-and-messages.md#messages). Código escrito para um servidor de uma só thread, como um plugin do Bukkit convertido, precisa alcançar qualquer jogador, bloco ou entidade a partir de qualquer chamada. Para isso, ele pede `whole_world` em `plugin.toml`:
 
 ```toml
-api_version = "1.16"
+api_version = "1.19"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -98,7 +98,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.19")
 pub struct VisitPlugin {
     visit: Visit
 }

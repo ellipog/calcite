@@ -21,7 +21,7 @@ Godkjenningen gjelder nøyaktig plugin-ID-en, versjonsteksten i manifestet (ogs�
 
 ## Oppføring i pluginkatalogen {#directory-listing}
 
-Skal du publisere i pluginkatalogen, trenger du også en `[directory]`-tabell i `plugin.toml`. Lasteren ignorerer den. Katalogen lager den offentlige oppføringen fra tabellen og resten av arkivet. Opplysninger som sendes ved siden av arkivet, brukes ikke.
+Skal du publisere i pluginkatalogen, trenger du også en `[directory]`-tabell i `plugin.toml`. Lasteren ignorerer den. Katalogen lager den offentlige oppføringen fra tabellen og resten av arkivet. Opplysninger som sendes ved siden av arkivet, brukes ikke. Den fører deg opp som utvikler, med ID-en til GitHub-kontoen din, brukernavnet ditt og navnet på butikkprofilen din. Oppføringen beholder navnene den ble publisert med. Hvis du bytter navn, får bare senere utgivelser det nye, og et nytt brukernavn først når du har logget inn i butikken igjen.
 
 ```toml
 [directory]

@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | El nombre del evento. |
 
 Resultado: `u32`. El ID del evento.
+
+## event_flags
+
+Lo que el manejador puede hacer con el evento actual: si puede cancelarlo o cambiar alguno de sus campos, y si está cancelado hasta el momento. Léelo antes de un efecto que requiera cancelar el evento, ya que algunos no siempre se pueden cancelar, como `block_break`. Un manejador `observe` no recibe ni `cancellable` ni `writable`. Devuelve `wrong_phase` fuera de un manejador de eventos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.

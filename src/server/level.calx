@@ -497,9 +497,9 @@ fn holds_no_terrain(c: ChunkTerrain) -> bool {
     return c.slot == none and c.live == none and c.rest_be == none and c.block_entities == none and c.pending == none and c.orders == none and c.listeners_fresh == none and c.light == none and c.cf_flat == 0u8
 }
 
-// Whether `a` and `b` are the same tag to the bit (CAL-2560): of one type, floats by their bits,
-// lists element by element, and compounds key by key in the order they're written.
-fn same_tag(a: Tag, b: Tag) -> bool {
+/// Whether `a` and `b` are the same tag to the bit (CAL-2560): of one type, floats by their bits,
+/// lists element by element, and compounds key by key in the order they're written.
+pub fn same_tag(a: Tag, b: Tag) -> bool {
     return match a {
         Tag.Float(x) => match b {
             Tag.Float(y) => x.to_bits() == y.to_bits(),
@@ -4853,6 +4853,21 @@ impl Level {
         let k = pos.pack()
         if ready and not self.columns.slots.contains(k) { self.put_column_body(k, Body.Flat) }
         self.set_full_chunk(k, ready)
+    }
+
+    /// For tests: the chunk at `pos` held as `saved`, decorated and no further, and asked for again.
+    pub fn hold_decorated_for_test(mut self, pos: ChunkPos, saved: own SavedChunk) {
+        let k = pos.pack()
+        self.put_column_body(k, Body.Saved(saved))
+        self.init_bodies.insert(k)
+        self.asked.insert(k, 1)
+    }
+
+    /// For tests: what `hold_decorated_for_test` holds at `pos` let go, though it's still asked for.
+    pub fn let_go_for_test(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        self.init_bodies.remove(k)
+        _ = self.take_column_body(k)
     }
 
     /// For tests: drops the chunk at `pos`'s light and stops watching it, as a pregenerated flat
@@ -22468,9 +22483,9 @@ impl Level {
         return snapshots
     }
 
-    pub fn poi_flush_probe_at(mut self, seq: u64) -> Receiver<bool>? {
+    pub fn poi_prune_probe_at(mut self, seq: u64) -> Receiver<bool>? {
         let jobs = mut self.poi_jobs else return none
-        return jobs.flush_probe_at(seq)
+        return jobs.prune_probe_at(seq)
     }
 
     pub fn journal_pois(mut self) -> List<(ChunkPos, Tag)> {
@@ -23451,6 +23466,14 @@ impl Level {
         let release = jobs.stall_for_test()
         self.jobs = some(jobs)
         return release
+    }
+
+    /// For a test: what the chunks' threads have done waits for the next `take_done`, not taken in.
+    /// How many chunks they're still asked for (CAL-2838).
+    pub fn hold_reads_for_test(mut self) -> usize {
+        let said = self.take_io_lines()
+        self.lines.extend(said)
+        return if let j = self.jobs { j.away() } else { 0 }
     }
 
     /// Asks the IO threads to write every chunk and point of interest they've been handed, without
@@ -25255,16 +25278,30 @@ impl Level {
         self.init_replayed.insert(pos.pack())
     }
 
+    /// Whether the chunk at `pos` is held decorated and no further (CAL-901).
+    pub fn holds_decorated(self, pos: ChunkPos) -> bool {
+        return self.init_bodies.contains(pos.pack())
+    }
+
+    /// The entities of the chunk at `pos` as it's held decorated and no further, none where it
+    /// isn't held so.
+    pub fn decorated_entities(self, pos: ChunkPos) -> List<Tag> {
+        if not self.holds_decorated(pos) { return [] }
+        let rest = self.columns.rests.copied(pos.pack()) else return []
+        return rest.entities()
+    }
+
     /// The chunk at `pos` held decorated and no further, made again here as it is now, as the
-    /// recording's generator handed it back as a decoration beside it changed it, for a replay
-    /// (CAL-901). What making it logs waits for the next chunk made, as the recording's did.
-    pub fn redecorated_here(mut self, pos: ChunkPos) {
+    /// recording's generator handed it back as a decoration beside it changed it, for a replay to
+    /// give to `redecorated` (CAL-901). What making it logs waits for the next chunk made, as the
+    /// recording's did.
+    pub fn redecorated_here(mut self, pos: ChunkPos) -> SavedChunk? {
         var lines = List<Entry>()
         self.make_generator(mut lines)
         for e in lines {
             self.lines.push(e.copy())
         }
-        var g = self.generator.take() else return
+        var g = self.generator.take() else return none
         var saved: SavedChunk? = none
         if let f = self.columns.flat {
             if let context = self.context {
@@ -25276,9 +25313,7 @@ impl Level {
         }
         self.generator = some(g)
         self.late_from_generator()
-        if let s = saved {
-            self.redecorated(pos, s)
-        }
+        return saved
     }
 
     /// Takes in the chunk at `pos` the generator holds decorated and no further, as a decoration
@@ -25612,6 +25647,11 @@ impl Level {
                 self.reading.failed.insert(k)
                 return true
             }
+        } else if n == 1 and self.finish_asked.contains(k) and self.init_bodies.contains(k) and not self.reading.chunks.contains(k) {
+            // Held decorated and asked for finished: what's withdrawn is that ask, as the generator
+            // was told to drop the chunk before it was held again (CAL-2838).
+            self.read_again(k)
+            return true
         }
         if self.reading.chunks.contains(k) {
             if self.held(k) {
@@ -28303,11 +28343,19 @@ impl Level {
                 var saved = s
                 // Decorated and no further, for a level-34 holder, it's held so; asked for
                 // finished already, as its holder came to be full while it was read, it's read
-                // again (CAL-901).
+                // again (CAL-901). Let go and held again while it was on its way, `unloaded` forgot
+                // it was asked for so, and nothing's asked for it since: it's asked for finished
+                // now where its holder's full, or once it is, `changed` (CAL-2838).
                 if saved.init_only {
                     self.init_bodies.insert(k)
                     if self.finish_asked.contains(k) {
                         self.read_again(k)
+                    } else if not self.init_asked.contains(k) {
+                        self.init_asked.insert(k)
+                        if self.opened and self.dm.chunk_level(k, false) <= FULL {
+                            self.tell_full(k, false)
+                            self.ask_finished(k)
+                        }
                     }
                 } else if self.init_asked.contains(k) {
                     self.init_bodies.remove(k)
@@ -31008,6 +31056,13 @@ impl Level {
                 }
             }
         }
+    }
+
+    /// The terrain this view reads, where `terrain` is to replace it, for the caller to let go of
+    /// where that's best: the last to do so frees every chunk only it held (CAL-2768).
+    pub fn take_stale_terrain(mut self, terrain: Shared<MobTerrain>) -> Shared<MobTerrain>? {
+        let stale = if let old = self.terrain { old.value.revision != terrain.value.revision } else { false }
+        return if stale { self.terrain.take() } else { none }
     }
 
     pub fn spawn_view(self, view: mut Box<Level>, terrain: Shared<MobTerrain>, inputs: Shared<SpawnInputs>, actor: u32) {
@@ -38315,6 +38370,19 @@ impl CollisionBlocks for Level {
 
     fn close_region(self) {
         self.set_read_cache_aside(false)
+    }
+
+    // Whether `collision_state` may ask the chunk cache for the chunk at x, z, as `read_block_chunk_k`
+    // does.
+    fn asks_anew(self, x: i32, z: i32) -> bool {
+        if self.sections == 0 or self.region != none or self.peeking {
+            return false
+        }
+        return not self.read_cache_hit(pack_chunk(x >> 4, z >> 4), READ_FULL, true)
+    }
+
+    fn asks_aside(self, aside: bool) -> bool {
+        return self.reads_aside(aside)
     }
 
     // With CALCITE_CHECK_TERRAIN, each search taken as found ahead is found again and checked

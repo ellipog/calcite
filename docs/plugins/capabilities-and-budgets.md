@@ -96,7 +96,7 @@ All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out
 
 When a protocol translator faults on a frame, the line in the log and the report also say what it was working on: the packet, the player and the size of the packet's body, such as `in play/minecraft:container_set_content to Steve, 214312 bytes`. A packet from an older client is given by its number in that client's protocol.
 
-After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
+After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles. While the plugin that decides permissions is disabled, only operators of level 4 have plugins' permissions, unless `plugin-permission-fallback=true` is set.
 
 Set `plugin-fault-limit=0` to never disable a plugin for its faults, for example a translator that every player on an older version depends on. For one plugin, set `fault-limit` (0 to 1000) under `[plugins.<id>]` in `plugins/capabilities.toml`. It takes the place of the server's limit for that plugin.
 

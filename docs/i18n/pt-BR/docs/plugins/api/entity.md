@@ -342,7 +342,7 @@ O mundo em que uma entidade está. Também funciona com a entidade de um jogador
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.16 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 279 | 1.19 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ Busca pelo UUID uma entidade carregada de qualquer mundo. O UUID de um jogador o
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.16 | server | nenhuma | `core` | independente da versão do protocolo |
+| 280 | 1.19 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);

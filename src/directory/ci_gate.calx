@@ -9,7 +9,7 @@
 /// once more against the new set.
 module directory.ci_gate
 
-import directory.ci_token.{CiKey, CiKeys, CiToken}
+import directory.ci_token.{CiKey, CiKeys, CiToken, key_id_ok}
 import std.bytes.{from_base64_url}
 import std.crypto.{RsaPublicKey}
 import std.json
@@ -30,10 +30,18 @@ pub fn trigger_ok(t: CiToken) -> bool {
     return event and t.ref_type == "tag" and t.git_ref.starts_with("refs/tags/")
 }
 
+/// A key set as it was fetched.
+pub struct FetchedKeys {
+    pub keys: CiKeys
+    /// Each key that was skipped, and why, in English, for the operator's log.
+    pub skipped: List<String>
+}
+
 /// The keys in a JWK Set, as GitHub publishes them, or why it can't be used. Only RSA keys for
 /// signatures with RS256 are read, each with 65537 as its exponent; a key for anything else is
-/// passed over. A set with no such key, or a key ID given twice, is refused whole.
-pub fn key_set(text: String) -> CiKeys ! String {
+/// passed over. One that can't be used is skipped and the rest are taken (CAL-2033), as is a
+/// second key with an ID the set gave before. A set with no key left is refused whole.
+pub fn key_set(text: String) -> FetchedKeys ! String {
     if text.len() > KEY_SET_BYTES_MAX {
         fail "the key set is over {KEY_SET_BYTES_MAX} bytes"
     }
@@ -49,6 +57,7 @@ pub fn key_set(text: String) -> CiKeys ! String {
         fail "the key set has over {KEYS_MAX} keys"
     }
     var keys = List<CiKey>()
+    var skipped = List<String>()
     var i: usize = 0
     while i < list.len() {
         let jwk = list.at(i) ?? Json.Null
@@ -67,15 +76,38 @@ pub fn key_set(text: String) -> CiKeys ! String {
                 continue
             }
         }
-        if member(jwk.copy(), "e") != some(String("AQAB")) {
-            fail "key `{kid}` doesn't have 65537 as its exponent"
+        if not key_id_ok(kid) {
+            skipped.push("key {i} of the set has an ID that isn't 1 to 128 printable ASCII characters")
+            continue
         }
-        let n = member(jwk.copy(), "n") else fail "key `{kid}` has no modulus"
-        let modulus = from_base64_url(n.trim_suffix("=").copy()) else fail "key `{kid}`'s modulus isn't base64url"
-        let key = RsaPublicKey.from_components(modulus, [0x01u8, 0x00u8, 0x01u8].to_list()) else fail "key `{kid}` isn't an RSA public key with a modulus of 256 to 512 bytes"
-        keys.push(CiKey { kid: kid, key: key })
+        if keys.any(|k| k.kid == kid) {
+            skipped.push("the key set holds `{kid}` twice, and its first key is used")
+            continue
+        }
+        match rsa_key(kid, jwk) {
+            ok(key) => keys.push(key),
+            err(why) => skipped.push(why),
+        }
     }
-    return try CiKeys.of(keys)
+    if keys.is_empty() and not skipped.is_empty() {
+        fail "the key set has no key that can be used: {skipped.join("; ")}"
+    }
+    return FetchedKeys { keys: try CiKeys.of(keys), skipped: skipped }
+}
+
+// The RSA signing key `jwk` under the ID `kid`, or why it can't be used.
+fn rsa_key(kid: String, jwk: Json) -> CiKey ! String {
+    if member(jwk, "e") != some(String("AQAB")) {
+        fail "key `{kid}` doesn't have 65537 as its exponent"
+    }
+    let n = member(jwk, "n") else fail "key `{kid}` has no modulus"
+    let modulus = from_base64_url(n.trim_suffix("=").copy()) else fail "key `{kid}`'s modulus isn't base64url"
+    let key = RsaPublicKey.from_components(modulus, [0x01u8, 0x00u8, 0x01u8].to_list()) else fail "key `{kid}` isn't an RSA public key with a modulus of 256 to 512 bytes"
+    let found = CiKey { kid: kid.copy(), key: key }
+    if let why = found.problem() {
+        fail why
+    }
+    return found
 }
 
 fn member(j: Json, name: str) -> String? {

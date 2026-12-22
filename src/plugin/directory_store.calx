@@ -15,6 +15,7 @@ module plugin.directory_store
 
 import directory.blob_cache.{FetchedMedia}
 import directory.blobs.{BlobError, BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType, blob_path, file_is, media_key, read_checked, tell, temp_suffix, write_whole}
+import directory.logins.{Logins}
 import directory.media.{Intake, MediaKind, own_width}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
@@ -24,8 +25,8 @@ import plugin.directory_entry.{entry_problems}
 import plugin.directory_featured.{Event, Shelf, ShelfProblem, Tab, featured_text}
 import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
 import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
-import plugin.directory_listing.{long_text}
-import plugin.directory_members.{entry_head, entry_members, owner_granted_capability}
+import plugin.directory_listing.{long_text, text_problem}
+import plugin.directory_members.{Creator, entry_head, entry_members, owner_granted_capability}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
 import plugin.escape.{clipped, escaped}
@@ -772,6 +773,9 @@ pub struct DirectoryStore {
     /// Hears of each blob that isn't served, staged or published because something else is stored
     /// under its name.
     pub notes: Sender<BlobNote>? = none
+    /// The logins of the publishers, which each entry's creator is named by. The static tool has
+    /// none, as nobody signs in there, and its entries have no creator.
+    pub logins: Logins? = none
 }
 
 fn writer(root: String) -> (FileLock, Database) ! StoreError {
@@ -989,15 +993,19 @@ impl DirectoryStore {
     }
 
     pub fn close(own self) ! StoreError {
-        let blobs: BlobError? = match self.public.close() {
+        var s = self
+        if let l = s.logins.take() {
+            if let err(_) = l.close() {}
+        }
+        let blobs: BlobError? = match s.public.close() {
             ok => none,
             err(e) => some(e),
         }
-        if let err(e) = self.db.close() {
-            try self.lock.release()
+        if let err(e) = s.db.close() {
+            try s.lock.release()
             fail StoreError.Catalog(e)
         }
-        try self.lock.release()
+        try s.lock.release()
         if let e = blobs { fail StoreError.Blobs(e) }
     }
 
@@ -1470,9 +1478,28 @@ impl DirectoryStore {
         }
     }
 
+    // The creator an entry signed now names for `publisher`, in a store whose publishers sign in:
+    // their account, their login when it's known, and with it the name on their profile when it
+    // has one. A name alone could be anyone's. Each run of spaces in a name is one space, as a
+    // browser shows it, so a long one can't push the login after it out of sight. The empty
+    // braille cell looks like a space, but Unicode doesn't count it as one.
+    fn creator_of(self, publisher: Owner) -> Creator? ! StoreError {
+        let logins = self.logins else return none
+        var out = Creator { account: publisher.copy() }
+        if let login = try logins.login(publisher) {
+            out.login = some(login)
+            let profile = (try self.creator_profile(publisher)) ?? Json.Null
+            let name = ((profile.get(String("name")) ?? Json.Null).as_str() ?? String()).replace("\u{2800}", " ").split_whitespace().join(" ")
+            if text_problem(name.copy()) == none {
+                out.name = some(name)
+            }
+        }
+        return some(out)
+    }
+
     /// Publishes the approved, unrevoked release `digest`, signing its entry with `signer` at
     /// `now`. The entry is made and signed once, at the first publish, from the draft the upload
-    /// was staged with, the approval, the route and the port status, after `entry_problems`
+    /// was staged with, the approval, the creator, the route and the port status, after `entry_problems`
     /// finds nothing between it and the staged bytes and its members hold to entry-v1's rules,
     /// as clients check them (CAL-2025). Its place in publication order is taken with it, before
     /// the blob moves, so a delayed retry can't displace a newer release; only the commit after
@@ -1524,9 +1551,13 @@ impl DirectoryStore {
             let saved = try json_record(text)
             let draft = (try moved_owner_grants(saved.copy())) ?? saved
             let route = route_named(row[3].as_text() ?? String()) else fail StoreError.InvalidRecord
-            let unsigned = match finish_entry(Draft { key: key.copy(), size: u64.wrap(size), entry: draft }, route, row[5].as_int() == some(1)) {
+            let creator = try self.creator_of(publisher)
+            let unsigned = match finish_entry(Draft { key: key.copy(), size: u64.wrap(size), entry: draft }, route, row[5].as_int() == some(1), creator) {
                 ok(e) => e,
                 err(_) => fail StoreError.InvalidRecord,
+            }
+            if Creator.of(unsigned) != creator {
+                fail StoreError.InvalidRecord
             }
             if not entry_problems(unsigned, bytes, [key]).is_empty() {
                 fail StoreError.InvalidRecord
@@ -1629,6 +1660,19 @@ impl DirectoryStore {
         let id = row[1].as_text() else fail StoreError.InvalidRecord
         let version = row[2].as_text() else fail StoreError.InvalidRecord
         return some((size, id, version))
+    }
+
+    /// As `published_blob`, for a HEAD: none too when nothing is stored under its name. Its bytes
+    /// aren't checked, as `download` does, so a damaged blob is given. Where a remote store only
+    /// tells by reading the blob, it's read into the cache, so the next HEAD or GET doesn't.
+    pub fn blob_head(self, digest: String) -> (i64, String, String)? ! StoreError {
+        let info = try self.published_blob(digest.copy()) else return none
+        let there = match self.public.has_file(digest) {
+            ok(some(b)) => b,
+            ok(none) => try self.public_bytes(digest) != none,
+            err(e) => fail StoreError.Blobs(e),
+        }
+        return if there { some(info) } else { none }
     }
 
     /// Signs every published entry of an unrevoked release again with `signer`, in one
@@ -3194,8 +3238,9 @@ impl DirectoryStore {
     /// Takes the image `digest` down from every listing, and every other image made from the same
     /// uploaded file, at `admin`'s say at `now`, for `reason`: each row is marked taken down, its
     /// files are removed, and its output and input files are blocked. A public file whose storage is
-    /// away goes later (`remove_owed`). False, with nothing changed, when no row of it is left to
-    /// take down. Trusted input only, as `decide_media`.
+    /// away goes later (`remove_owed`). Each one that was public is noted, for the operator to purge
+    /// from caches. False, with nothing changed, when no row of it is left to take down. Trusted
+    /// input only, as `decide_media`.
     pub fn takedown_media(self, digest: String, reason: String, admin: Owner, now: i64) -> bool ! StoreError {
         if admin.problem() != none {
             return false
@@ -3228,8 +3273,15 @@ impl DirectoryStore {
             }
         }
         var rows = List<List<Value>>()
+        var public = List<String>()
         for i in linked {
             let state = all[i][3].as_text() else fail StoreError.InvalidRecord
+            if state == "approved" {
+                let name = "media/{all[i][0].as_text() ?? String()}.{all[i][1].as_text() ?? String()}"
+                if not public.contains(name.copy()) {
+                    public.push(name)
+                }
+            }
             if state != "taken_down" {
                 var row = List<Value>()
                 row.push(all[i][0].copy())
@@ -3249,6 +3301,9 @@ impl DirectoryStore {
         if let err(e) = self.db.commit() {
             try self.end()
             fail StoreError.Catalog(e)
+        }
+        for name in public {
+            tell(self.notes, BlobNote.TakenDown(name.copy()))
         }
         for row in rows {
             // One that fails is still owed, and so are the rest, which its storage would hold up too.

@@ -15,7 +15,7 @@ Leser en hel fil. En over 16 MiB gir `io_error`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 282 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Erstatter en hel fil, eller lager den. Innholdet skrives ved siden av filen, som
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 283 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -52,7 +52,7 @@ Legger til på slutten av en fil, eller lager den. Mappen den ligger i, må finn
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 284 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -71,7 +71,7 @@ Sier om en sti er en fil eller en mappe, hvor stor den er, og når den sist ble 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 285 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -89,7 +89,7 @@ Lister navnene i en mappe, sortert etter bytene.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 286 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ Lager en mappe og hver manglende mappe på veien til den. Gir 1 hvis den laget m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 287 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -125,7 +125,7 @@ Fjerner en fil eller en tom mappe. En mappe med noe i gir `io_error`, og selve d
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 288 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -143,7 +143,7 @@ Flytter en fil eller mappe innenfor datamappen. En fil erstatter en fil på den 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+| 289 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

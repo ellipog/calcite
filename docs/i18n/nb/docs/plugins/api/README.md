@@ -7,7 +7,7 @@ description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i pl
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.16 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.19 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -97,7 +97,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | `worldgen` | 3 | `WorldgenCtx` | En arbeidstråd for chunker utfører et genereringstrinn eller et kall til chunklageret. Kallene er tilstandsløse og får seed basert på verdenens seed, plugin, chunk og trinn. Dermed kan de kjøre parallelt og i vilkårlig rekkefølge. |
 | `net` | 4 | `NetCtx` | Nettverkshåndtering for en tilkobling før eller utenfor regionens tick. Dette omfatter statusping, innlogging, konfigurasjon, råpakker og egendefinerte nyttelaster. |
 | `storage` | 5 | `StorageCtx` | Lagringstråden til en fast tilordnet leverandørinstans. Handlet til lageret er bare gyldig i det aktuelle kallet. |
-| `server` | 6 | `ServerCtx` | Hele serveren, på én tråd mens ingen region ticker: hver hendelse, kommando, oppgave, melding og hvert asynkrone resultat for en plugin som har fått `whole_world`, i stedet for region- eller global-konteksten. Alle påloggede spillere, blokker og entiteter, i alle regioner og verdener, regnes som i denne regionen. Et kalls egne endringer vises når det leser senere, og utføres når det returnerer, hvis det lykkes. Innlasting, avlasting, leverandører og tjenester beholder sine vanlige kontekster. Kom i 1.16. |
+| `server` | 6 | `ServerCtx` | Hele serveren, på én tråd mens ingen region ticker: hver hendelse, kommando, oppgave, melding og hvert asynkrone resultat for en plugin som har fått `whole_world`, i stedet for region- eller global-konteksten. Alle påloggede spillere, blokker og entiteter, i alle regioner og verdener, regnes som i denne regionen. Et kalls egne endringer vises når det leser senere, og utføres når det returnerer, hvis det lykkes. Innlasting, avlasting, leverandører og tjenester beholder sine vanlige kontekster. Kom i 1.19. |
 
 ## Konteksttokener {#context-tokens}
 
@@ -144,7 +144,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `plugin_events` | 10 | 1.0 | Hendelser som én plugin definerer og utløser, og som andre plugins abonnerer på. Dette støttes av native plugins og WebAssembly-plugins. Det støttes ikke i andre kjøremiljøer. |
 | `management_rpc` | 11 | 1.0 | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Ressurspakker en plugin publiserer mens serveren kjører, og som spillerne laster ned fra serverens egen port eller fra adressen driftsansvarlig har satt. |
-| `data_folder` | 13 | 1.16 | Én mappe i `plugins/` som en plugin leser og skriver med én gang, for eksempel den den hadde som Java-plugin. |
+| `data_folder` | 13 | 1.19 | Én mappe i `plugins/` som en plugin leser og skriver med én gang, for eksempel den den hadde som Java-plugin. |
 
 ## Rettigheter {#capabilities}
 
@@ -205,7 +205,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

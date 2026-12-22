@@ -21,7 +21,7 @@ A aprovação exige uma correspondência exata entre os dados aprovados e o ID d
 
 ## Página no diretório {#directory-listing}
 
-Uma versão para o diretório também precisa de uma tabela `[directory]` em `plugin.toml`. O carregador não lê essa tabela. O diretório monta a entrada pública da versão a partir dessa tabela e do restante do arquivo, nunca a partir do que for enviado junto com o upload.
+Uma versão para o diretório também precisa de uma tabela `[directory]` em `plugin.toml`. O carregador não lê essa tabela. O diretório monta a entrada pública da versão a partir dessa tabela e do restante do arquivo, nunca a partir do que for enviado junto com o upload. Ele adiciona você como criador, com o ID da sua conta do GitHub, seu nome de usuário e o nome do seu perfil na loja. A entrada mantém os nomes com que foi publicada. Se você mudar o seu, só as versões seguintes terão o novo, e um novo nome de usuário só depois que você entrar na loja de novo.
 
 ```toml
 [directory]

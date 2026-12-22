@@ -312,7 +312,7 @@ Hvorfor hosten kaller pluginens `calcite_v1_on_call`. Les eventuelle inndata med
 | `reload` | 9 | Pluginen ble lastet på nytt under kjøring. Den nye versjonens `calcite_v1_on_load` lyktes, og den nye versjonen overtok. Målet er 0. Inndataene er versjonen som ble erstattet, i UTF-8. |
 | `rpc` | 10 | En klient på administrasjonsserveren kalte en metode registrert med `rpc_register`. Målet er metodehandlet. Inndataene er forespørselens `params` som JSON-tekst, eller tomt hvis feltet mangler. Resultatet settes med `invocation_output` som JSON-tekst. Uten resultat blir svaret `null`. Negativ status gir feil -32603 med utdatateksten på opptil 1 KiB som `data`. Som ved et avvist tjenestekall teller dette ikke som en kjørefeil. Ved panikk eller overskredet budsjett returneres feilen uten `data`. |
 | `callback` | 11 | En callback for en egendefinert blokk eller entitetstype fra listen `callbacks`. Den kalles på pluginen som registrerte typen. Målet er handlet til typens registeroppføring. Inndataene er callbackens bit, en `BlockCallback` eller `EntityCallback` som en u32 i little-endian-format, etterfulgt av posten som callbacken angir. Callbacken kjører på tick-tråden i blokkens eller entitetens region og bruker tick-budsjettet. `use`, `break` og `interact` kjører når spilleren utfører handlingen. En entitets `tick` og deretter `physics` kjører når turen avsluttes, og `hurt` kjører etter kampkjeden. En blokks `neighbor`, `place`, `tick` og `random_tick` kjører i utløsningsrekkefølge ved slutten av steget som utløste dem. Callbacken kan lese og endre blokker i sin region. Svaret kan være tomt. For `use` og `interact` kan det også være én byte med verdien 1 når pluginen har håndtert handlingen og malens egen kode skal hoppes over. For `hurt` kan det være én byte med verdien 1 for å godta treffet, og for `physics` en `Vec3`. For `neighbor`, `tick`, `random_tick` og `place` kan det være en forsinkelse på 1–72 000 tick som en u32 i little-endian-format. Det planlegger en tick på blokkens posisjon hvis blokken fortsatt har samme tilstand. Andre svar regnes som feil. Et mislykket kall gjør ingenting mer. |
-| `dialog` | 12 | Spillerens første gyldige svar på en virtuell dialog sendes bare til eieren og belastes klientbudsjettet. Målet er det virtuelle objektets handle. Inndataene er en NBT-compound med player (spillerhandle som Long), button (Int, fra 0) og fields (compound med Strings du ikke kan stole på). Returverdien er en statuskode og inneholder ingen pakke. |
+| `dialog` | 12 | Spillerens første gyldige svar på en virtuell dialog sendes bare til eieren og belastes klientbudsjettet. Målet er det virtuelle objektets handle. Inndataene er en NBT-compound med player (spillerhandle som Long), button (Int, fra 0) og fields (compound med feltene i dialogen etter navn: en String du ikke kan stole på for et tekstfelt, ID-en som er valgt som String for et valg, 0 eller 1 som Byte for en avkrysningsboks og en Float for en glidebryter). Returverdien er en statuskode og inneholder ingen pakke. |
 | `service_undo` | 13 | Et tjenestekall som hadde bedt om varsling, ble angret. Varselet leveres etter det ytterste kallet i tjenestekallets kontekst med opprinnelig tjenestehandle og inndata. |
 | `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om lukking eller godkjent innlogging. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket, 3 godkjent) og pakke-ID på linjen (`target >> 16`, eller 0 ved `closed` og `accepted`). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID, tom ved `closed`, eller den endelige NBT-profilen ved `accepted`. Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger (bare `clientbound` ved `accepted`). Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
 
@@ -326,6 +326,24 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | `connection_heap` | 2 | Bare for det native Calx-SDK-et. `calcite.abi.connection_frame` lagrer tilstand i en egen heap per tilkobling (begrenset til 256 aktive tilkoblingsheaper på hele serveren) med samme grense som pluginens heap. Den frigjøres ved lukking, feil eller avlasting. Andre kjøremiljøer returnerer unsupported. |
 | `notify_accepted` | 4 | Krever `own_login`. Be om én `accepted`-melding etter alle adgangskontroller, også venting på en tidligere tilkobling. Ingen melding ved avslag. |
 | `legacy_login` | 8 | La Calcite autentisere oversatte klienter fra utgitte versjoner fra 1.8 til og med 26.3 med klientens egen nøkkelutveksling. Kan ikke kombineres med `own_login`. |
+
+### EventFlag
+
+Hva `event_flags` sier om den aktive hendelsen. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `cancellable` | 1 | Håndtereren kan avbryte den. Uten denne biten gir `event_cancel` `denied`. Et veto i `player_break_check` eller `block_break_check` kan likevel ikke trekkes tilbake. |
+| `writable` | 2 | Håndtereren kan endre minst ett av feltene. `event_set_field` kan likevel avvise et annet, for eksempel `drops` i `block_break` når noen items allerede har spawnet. |
+| `cancelled` | 4 | Den er avbrutt så langt, som `event_cancelled` sier. |
+
+### ParticleFlag
+
+Hvordan `particle_show` viser en partikkel. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `force` | 1 | Som `/particle` med `force`: opptil 512 blokker unna, også for spillere som har skrudd ned partikler. Uten denne biten viser en klient ingen som er over 32 blokker unna. |
 
 ### BlockCallback
 

@@ -14,7 +14,7 @@ description: Encontrar, instalar, atualizar, remover e reverter plugins com /plu
 | `/plugin list` ou `/plugin` | Mostra os plugins instalados: suas versões, quais têm atualização, quais a loja retirou e o que espera um reinício |
 | `/plugin browse [<page>]` | Mostra os plugins da loja |
 | `/plugin search <words>` | Pesquisa na loja. Coloque `--page 2` no fim para ver a próxima página |
-| `/plugin info <id>` | Mostra as versões de um plugin, com o que ele funciona, do que precisa e o que pede |
+| `/plugin info <id>` | Mostra o criador e as versões de um plugin, com o que ele funciona, do que precisa e o que pede |
 | `/plugin install <id>[@<version>]` | Instala um plugin na versão mais nova para o seu servidor, a menos que você indique outra |
 | `/plugin update check` | Mostra as atualizações disponíveis |
 | `/plugin update <id>`, `/plugin update all` | Atualiza um plugin ou todos |

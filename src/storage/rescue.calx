@@ -4422,6 +4422,20 @@ impl LiveProviderJournal {
         journal.fail_next_sync()
         put.send(journal)
     }
+
+    pub fn syncs(self) -> u64 {
+        var from = self.journal.value.share()
+        var put = from.sender()
+        let journal = from.wait()!
+        let provider_syncs = journal.syncs
+        put.send(journal)
+        var s_from = self.sections.value.share()
+        var s_put = s_from.sender()
+        let section = s_from.wait()!
+        let section_syncs = if let s = section { s.syncs } else { 0u64 }
+        s_put.send(section)
+        return provider_syncs + section_syncs
+    }
 }
 
 impl JournalReplay for LiveProviderJournal {
@@ -4432,12 +4446,30 @@ impl JournalReplay for LiveProviderJournal {
     }
 
     fn sync_sections(mut self, id: StoreId, pos: ChunkPos, entry: SectionEntry) -> JournalWrite ! String {
+        let writes = try self.sync_sections_batch(id, [(pos, entry.copy())])
+        return writes[0].copy()
+    }
+
+    fn sync_sections_batch(mut self, id: StoreId, items: List<(ChunkPos, SectionEntry)>) -> List<JournalWrite> ! String {
+        if items.is_empty() { return List<JournalWrite>() }
         if id.world != self.live.world or id.dimension != self.dimension { fail "the journal belongs to another store" }
         if self.failed { fail "the provider journal has an unresolved sync failure" }
         let names = id.dimension.split(":")
         if names.len() != 2 { fail "invalid provider dimension" }
-        let key = spatial_key("dimensions/{names[0]}/{names[1]}/region", pos)
-        let record = try section_record(key.copy(), 0, entry)
+        let folder = "dimensions/{names[0]}/{names[1]}/region"
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        var kinds = List<u8>()
+        entries.reserve(items.len())
+        force.reserve(items.len())
+        kinds.reserve(items.len())
+        for (pos, entry) in items {
+            let key = spatial_key(folder.copy(), pos)
+            let record = try section_record(key.copy(), 0, entry)
+            entries.push((key, 0u64, record.payload))
+            force.push(true)
+            kinds.push(record.kind)
+        }
         var lines = List<Entry>()
         var section_queue = self.sections.value.share()
         var send_section = section_queue.sender()
@@ -4460,41 +4492,74 @@ impl JournalReplay for LiveProviderJournal {
             section = some(section_log)
         }
         var section_log = section else panic("missing section journal")
-        section_log.add(0, [(key, 0, record.payload)], mut lines, [true], [], [record.kind])
+        section_log.add(0, entries, mut lines, force, [], kinds)
         let active = section_log.active()
-        let order = JournalRevision { tick: 0, saver: false, prefix: section_log.setup.prefix.copy(), file: section_log.number, batch: section_log.seq, index: 0 }
+        let prefix = section_log.setup.prefix.copy()
+        let file = section_log.number
+        let batch = section_log.seq
         send_section.send(some(section_log))
         if not active {
             self.failed = true
             fail "the provider section mutation could not be synced"
         }
-        let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
-        return JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: some(entry.copy()), revision: order, provider: some(ProviderRevision { base: base, next: wire_section_revision(entry.revision) }) }
+        var out = List<JournalWrite>()
+        out.reserve(items.len())
+        for i in 0..items.len() {
+            let (pos, entry) = items[i]
+            let order = JournalRevision { tick: 0, saver: false, prefix: prefix.copy(), file: file, batch: batch, index: i }
+            let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
+            out.push(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: some(entry.copy()), revision: order, provider: some(ProviderRevision { base: base, next: wire_section_revision(entry.revision) }) })
+        }
+        return out
     }
 
     fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        let writes = try self.sync_mutation_batch(id, kind, [(pos, nbt.copy(), revision)])
+        return writes[0].copy()
+    }
+
+    fn sync_mutation_batch(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, List<u8>?, ProviderRevision)>) -> List<JournalWrite> ! String {
+        if items.is_empty() { return List<JournalWrite>() }
         if id.world != self.live.world or id.dimension != self.dimension {
             fail "the journal belongs to another store"
         }
         if self.failed { fail "the provider journal has an unresolved sync failure" }
         let names = id.dimension.split(":")
         if names.len() != 2 { fail "invalid provider dimension" }
-        let key = spatial_key("dimensions/{names[0]}/{names[1]}/{kind.folder()}", pos)
+        let folder = "dimensions/{names[0]}/{names[1]}/{kind.folder()}"
         let tick = 0u64
-        let record = try provider_record(key.copy(), tick, ProviderMutation { base: revision.base, next: revision.next, payload: nbt.copy() ?? [] })
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        entries.reserve(items.len())
+        force.reserve(items.len())
+        for (pos, nbt, revision) in items {
+            let key = spatial_key(folder.copy(), pos)
+            let record = try provider_record(key.copy(), tick, ProviderMutation { base: revision.base, next: revision.next, payload: nbt.copy() ?? [] })
+            entries.push((key, tick, record.payload))
+            force.push(true)
+        }
         var lines = List<Entry>()
         var from = self.journal.value.share()
         var put = from.sender()
         var journal = from.wait()!
-        journal.add(tick, [(key, tick, record.payload)], mut lines, [true])
+        journal.add(tick, entries, mut lines, force)
         let synced = journal.active()
-        let order = JournalRevision { tick: tick, saver: false, prefix: journal.setup.prefix.copy(), file: journal.number, batch: journal.seq, index: 0 }
+        let prefix = journal.setup.prefix.copy()
+        let file = journal.number
+        let batch = journal.seq
         put.send(journal)
         if not synced {
             self.failed = true
             fail "the provider journal mutation could not be synced"
         }
-        return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: order, provider: some(revision) }
+        var out = List<JournalWrite>()
+        out.reserve(items.len())
+        for i in 0..items.len() {
+            let (pos, nbt, revision) = items[i]
+            let order = JournalRevision { tick: tick, saver: false, prefix: prefix.copy(), file: file, batch: batch, index: i }
+            out.push(JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: order, provider: some(revision) })
+        }
+        return out
     }
 }
 

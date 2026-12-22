@@ -44,14 +44,14 @@ export function resolve(href: string, from: string, routes: Record<string, strin
 	return (dir ? SITE.tree : SITE.blob) + target + (hash ? `#${hash}` : '');
 }
 
-// A decision's id, such as D16, links to the decision log, and says the decision when pointed at.
+// A decision's id, such as D16, links to the file that has it, and says the decision when pointed at.
 function Text({ v, ctx }: { v: string; ctx: Ctx }): ReactNode {
 	if (ctx.inLink || !/\bD\d/.test(v)) return v;
 	const log = decisions();
-	return v.split(/\b(D\d{1,3})\b/).map((part, j) => {
-		const said = j % 2 === 1 ? log.get(part) : undefined;
-		return said ? (
-			<a key={j} href={`${SITE.blob}docs/decisions.md`} title={said} className="link">
+	return v.split(/\b(D\d{1,4})\b/).map((part, j) => {
+		const decision = j % 2 === 1 ? log.get(part) : undefined;
+		return decision ? (
+			<a key={j} href={`${SITE.blob}${decision.path}`} title={decision.said} className="link">
 				{part}
 			</a>
 		) : (
