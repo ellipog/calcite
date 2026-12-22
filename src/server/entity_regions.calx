@@ -28,6 +28,8 @@ pub struct EntityRegions {
     pub streams: Map<u32, TapedRandom> = Map<u32, TapedRandom>()
     pub mob_width: usize = 0
     pub mob_views: usize = 0
+    // How many lists of players the owners' turns were given this tick, for tests (CAL-2766).
+    pub player_lists: usize = 0
     initialized: bool = false
     prev_live_len: usize = 0
     removed_since_migrate: usize = 0
@@ -35,6 +37,19 @@ pub struct EntityRegions {
 
 fn fork(seed: i64, id: u32) -> TapedRandom {
     return TapedRandom.new(mix_stafford13(seed ^ i64(id).wrapping_mul(-7046029254386353131)))
+}
+
+// Where the player `id` is in `now`, looked for first at `hint`, their place at the cut.
+fn place_of(now: List<Follower>, id: i32, hint: usize) -> usize? {
+    if hint < now.len() and now[hint].id == id {
+        return some(hint)
+    }
+    for (i, live) in now.enumerate() {
+        if live.id == id {
+            return some(i)
+        }
+    }
+    return none
 }
 
 impl EntityRegions {
@@ -80,28 +95,41 @@ impl EntityRegions {
         return self.slots.get(actor) ?? 0
     }
 
+    // Whether the players `ids`, in the order they came into the level, are the ones of the cut, so no
+    // owner's left or came since.
+    pub fn same_players(self, ids: List<i32>) -> bool {
+        if ids.len() != self.players.len() {
+            return false
+        }
+        for (i, id) in ids.enumerate() {
+            if self.players[i].id != id {
+                return false
+            }
+        }
+        return true
+    }
+
     // Keep player order, but refresh only the players this owner can observe
     // directly. A remote player killed during this phase is still in the cut. Tells `list`, which
     // keeps their places in it, whether one of this owner's has left or come since (CAL-2682).
-    pub fn followers(self, k: usize, now: List<Follower>, list: mut Entities) -> List<Follower> {
+    pub fn followers(mut self, k: usize, now: List<Follower>, list: mut Entities) -> List<Follower> {
+        self.player_lists += 1
         var out = List<Follower>()
+        out.reserve(self.players.len())
         var moved = false
-        for p in self.players {
-            if self.homes.get(p.id) == some(k) {
-                var found = false
-                for live in now {
-                    if live.id == p.id {
-                        out.push(live.copy())
-                        found = true
-                        break
-                    }
-                }
-                moved = moved or not found
-            } else {
+        for (i, p) in self.players.enumerate() {
+            if self.homes.get(p.id) != some(k) {
                 out.push(p.copy())
+            } else if let at = place_of(now, p.id, i) {
+                out.push(now[at].copy())
+            } else {
+                moved = true
             }
         }
-        for live in now {
+        for (i, live) in now.enumerate() {
+            if i < self.players.len() and self.players[i].id == live.id {
+                continue
+            }
             if (self.homes.get(live.id) ?? 0) == k and not self.players.any(|p| p.id == live.id) {
                 out.push(live.copy())
                 moved = true
@@ -131,15 +159,21 @@ impl EntityRegions {
                     slot_k += 1
                 }
             }
-            let live = list.ids()
+            let live = list.owned_rows()
             var can_skip = true
             var new_seen: usize = 0
             var path = List<i32>()
-            for id in live {
+            for row in live {
+                let id = row.id
                 if not self.homes.contains(id) {
                     new_seen += 1
                 }
-                if not new_homes.contains(id) {
+                var home = new_homes.get(id)
+                if home == none and not row.linked {
+                    let here = self.slot(owners.of(d, row.chunk_x, row.chunk_z))
+                    new_homes.insert(id, here)
+                    home = some(here)
+                } else if home == none {
                     path.clear()
                     var at = id
                     var hk: usize = 0
@@ -161,9 +195,9 @@ impl EntityRegions {
                     for member in path {
                         new_homes.insert(member, hk)
                     }
+                    home = new_homes.get(id)
                 }
-                let hk = new_homes.get(id) ?? 0
-                if list.owner_slot(id) != some(hk) {
+                if row.owner != (home ?? 0) {
                     can_skip = false
                 }
             }

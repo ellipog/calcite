@@ -316,6 +316,8 @@ pub struct ChunkSender {
     // holds them: each put in as the view takes it in ready, or as it comes to be ready in the
     // view, `markChunkPendingToSend`, and taken out as it's sent or leaves the view (CAL-501).
     pending: LongOpenHashSet = LongOpenHashSet()
+    // The chunks the client has that are to be sent once more, `send_again`, nearest first.
+    again: Deque<i64> = Deque<i64>()
     pub gen: u64 = 1
     pub full_gen: u64 = 1
     pub change_seq: u64 = 0
@@ -326,6 +328,13 @@ pub struct ChunkSender {
 /// long a batch takes to come, smoothed so it moves a little with each batch; in more batches
 /// it moves sooner, while the chunks a tick are still the ones it asks for.
 pub const MOST_BATCHES_A_TICK: usize = 8
+
+// How many chunks to be sent once more a tick may find it can't send.
+const AGAIN_LOOKS: usize = 16
+
+// The most chunks a tick sends once more, vanilla's most a tick, however many the client asks for:
+// each is translated on the tick's own thread.
+const AGAIN_MOST: usize = 64
 
 /// The most chunks a tick a boost sends (D272): vanilla's most, which it sends a client that asks
 /// for that many or more.
@@ -517,6 +526,7 @@ impl ChunkSender {
     /// Queues every chunk of the view, which the client has none of, as a player joins or goes
     /// further than their view reaches.
     pub fn mark_all(mut self) {
+        self.again.clear()
         self.count += in_view_count(self.view)
         self.from = 0
         self.gen += 1
@@ -544,6 +554,38 @@ impl ChunkSender {
             self.mark_pending(pos)
         }
         self.enter(pos)
+    }
+
+    /// Queues every chunk near the player the client has to be sent once more, nearest to `player`
+    /// first, for a client that shows them otherwise now, `connection_resend` (D2551). The
+    /// client still has them meanwhile, unlike one `ready_again` queues, so what changes in them
+    /// and what moves there is sent as before. They go in the batches the chunks waiting leave
+    /// room in. Those queued already start over.
+    pub fn send_again(mut self, player: ChunkPos) {
+        self.again.clear()
+        if self.width == 0 {
+            return
+        }
+        var had = List<(i32, i32, i32)>()
+        let center = self.center()
+        for x in center.x - NEAR..center.x + NEAR + 1 {
+            let (lo, hi) = column(center, self.view, x)
+            for z in max(lo, center.z - NEAR)..min(hi, center.z + NEAR) + 1 {
+                let pos = ChunkPos { x: x, z: z }
+                if self.has(pos) {
+                    had.push((pos.distance_squared(player), x, z))
+                }
+            }
+        }
+        had.sort()
+        for (_, x, z) in had {
+            self.again.push_last(ChunkPos { x: x, z: z }.pack())
+        }
+    }
+
+    /// How many chunks the client has are still to be sent once more.
+    pub fn to_send_again(self) -> usize {
+        return self.again.len()
     }
 
     /// The chunk at `pos` left the view: it no longer waits among the chunks ready,
@@ -738,6 +780,9 @@ impl ChunkSender {
         } else if self.count != 0 {
             return false
         }
+        if not self.again.is_empty() {
+            return false
+        }
         self.parts = 0
         if self.unacknowledged_batches < self.max_unacknowledged_batches {
             let most = if self.desired_chunks_per_tick > 1.0 { self.desired_chunks_per_tick } else { 1.0 }
@@ -812,9 +857,40 @@ impl ChunkSender {
         let most = if self.desired_chunks_per_tick > 1.0 { self.desired_chunks_per_tick } else { 1.0 }
         let quota = self.batch_quota + self.desired_chunks_per_tick
         self.batch_quota = if quota < most { quota } else { most }
-        if self.view <= VANILLA_VIEW {
-            return self.next_pending(mut chunks, player, stable_ties)
+        out = if self.view <= VANILLA_VIEW { self.next_pending(mut chunks, player, stable_ties) } else { self.next_far(mut spiral, mut chunks) }
+        if not self.again.is_empty() {
+            self.next_again(mut chunks, mut out)
         }
+        self.batched(out.len())
+        return out
+    }
+
+    // The chunks the client has that go once more, after the chunks of `out`, in the room they
+    // leave, at most `AGAIN_MOST`. One the client no longer has is dropped, and one that isn't ready
+    // now is tried again once the others are sent. At most `AGAIN_LOOKS` are looked at more than
+    // there's room for. One that left the view and came back may go as a chunk that waited and then
+    // once more, which does no harm.
+    fn next_again<C: Chunks>(mut self, chunks: mut C, out: mut List<ChunkPos>) {
+        let n = usize.wrap(i32.saturate(f64(self.batch_quota).floor())).min(out.len() + AGAIN_MOST)
+        for _ in 0..self.again.len().min(n + AGAIN_LOOKS) {
+            if out.len() >= n {
+                return
+            }
+            let k = self.again.pop_first() else return
+            let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+            if not self.has(pos) or not self.near(pos) or out.contains(pos) {
+                continue
+            }
+            match chunks.next(pos, true) {
+                Next.Send => out.push(pos),
+                _ => self.again.push_last(k),
+            }
+        }
+    }
+
+    // A view wider than vanilla's: the chunks waiting, nearest the center first, near or not.
+    fn next_far<C: Chunks>(mut self, spiral: mut Spiral, chunks: mut C) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
         if self.batch_quota < 1.0 or self.count == 0 {
             return out
         }
@@ -865,7 +941,6 @@ impl ChunkSender {
             }
         }
         self.from = if self.count == 0 { NOTHING } else if left != NOTHING { left } else if ended { NOTHING } else if at < spiral.keys.len() { spiral.keys[at] } else { spiral.built << 32 }
-        self.batched(out.len())
         return out
     }
 
@@ -918,7 +993,6 @@ impl ChunkSender {
                 _ => {},
             }
         }
-        self.batched(out.len())
         return out
     }
 

@@ -21,6 +21,7 @@
 // struct. The host retains the load result for later calls to match their targets.
 module attrs
 
+import event_scopes.{event_scopes}
 import std.meta.{Decl, Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
 import std.nbt.{Tag, parse_snbt}
 
@@ -1027,11 +1028,13 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
 // --- @on, @every, @task, @io, @override, @goal, @export_service, @rpc_method ----------------
 
 /// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
-/// context of the event's scope, at `priority`. Ties run in plugin field order. Another plugin's
-/// event is named with its plugin's ID, such as `homes:teleport`, and its handler runs in the
-/// firer's scope where that's its context's. The plugin that defines it must load first, so the
-/// plugin depends on it; where it isn't loaded or defines no such event, the plugin doesn't load,
-/// or with `optional`, the handler isn't subscribed.
+/// context of the event's scope or `u64`, at `priority`. Ties run in plugin field order. Where the
+/// server fires the event in two scopes, `u64` gets every call and a context only its own scope's;
+/// one of those that can be cancelled takes `u64`. Another plugin's event is named with its plugin's
+/// ID, such as `homes:teleport`, and its handler runs in the firer's scope where that's its
+/// context's. The plugin that defines it must load first, so the plugin depends on it; where it
+/// isn't loaded or defines no such event, the plugin doesn't load, or with `optional`, the handler
+/// isn't subscribed.
 @attribute
 pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false) -> Generated ! String {
     let scope = try scope_of(decl, "@on")
@@ -1050,10 +1053,7 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
     if optional {
         fail "`optional` is for another plugin's event, such as `homes:teleport`; `{name}` is built in"
     }
-    // Fired in the global phase only, where calls that need a region or a connection fail.
-    if name == "tick_start" and scope != "GlobalCtx" and scope != "u64" {
-        fail "the server fires `tick_start` in the global phase only, so `{decl.name}` takes `GlobalCtx`, not `{scope}`"
-    }
+    let want = try event_scope(decl, name, scope)
     let part = camel(decl.name)
     let constant = "EVENT_{upper(name)}"
     var g = Gen.new(part)
@@ -1066,6 +1066,10 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
     if scope != "u64" {
         g.use_sdk(scope.copy())
     }
+    if not want.is_empty() {
+        g.use_sdk(want.copy())
+    }
+    let in_scope = only_in(want)
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
     out.add(g.imports())
@@ -1089,7 +1093,7 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
                 if kind != CALL_KIND_EVENT or (target != event and target != (event | ((u64(#{prio}) + 1) << 32))) {
                     return none
                 }
-                let ev = match Event.read(#{constant}, data) {
+                #{in_scope}let ev = match Event.read(#{constant}, data) {
                     ok(v) => v,
                     err(_) => return some(-14),
                 }
@@ -1098,6 +1102,71 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
         }
         "#)
     return out
+}
+
+// The `SCOPE_` constant of the context type `ctx`, or nothing for `u64`, which fits any scope.
+fn scope_constant(ctx: String) -> String {
+    return match ctx {
+        "RegionCtx" => String("SCOPE_REGION"),
+        "GlobalCtx" => String("SCOPE_GLOBAL"),
+        "NetCtx" => String("SCOPE_NET"),
+        "WorldgenCtx" => String("SCOPE_WORLDGEN"),
+        _ => String(),
+    }
+}
+
+// Where the server fires an event whose handlers take `ctx`, as a refusal says it.
+fn fired_in(ctx: str) -> str {
+    return match ctx {
+        "RegionCtx" => "in a region",
+        "GlobalCtx" => "in the global phase",
+        "NetCtx" => "in the net scope",
+        _ => "in the worldgen scope",
+    }
+}
+
+// The lines that leave a handler's calls from other scopes than `want` out, or nothing where it's
+// empty. `want` is a `SCOPE_` constant.
+fn only_in(want: String) -> String {
+    if want.is_empty() {
+        return String()
+    }
+    return "if ((token >> 56) & 15) != u64({want}) \{\n                    return some(0)\n                \}\n                "
+}
+
+// Checks the context a handler of the built-in event `name` takes, `scope`, against the scopes the
+// server fires it in: in another one, its calls would fail with `wrong_scope`. Gives the `SCOPE_`
+// constant of the only calls the handler gets, where the event has calls in another scope too, or
+// nothing where it gets them all. Where such an event can be cancelled, a handler has to get them
+// all, or a plugin that blocks commands could stop blocking players' ones without an error.
+fn event_scope(decl: FnDecl, name: String, scope: String) -> String ! String {
+    let fired = event_scopes(name.copy()) else fail "there's no built-in event `{name}`"
+    if scope == "u64" {
+        return String()
+    }
+    let fits = fired.contexts.any(|c| scope == c)
+    if fired.contexts.len() == 1 {
+        let only = fired.contexts[0]
+        if not fits {
+            fail "the server fires `{name}` {fired_in(only)} only, so `{decl.name}` takes `{only}`, not `{scope}`"
+        }
+        return String()
+    }
+    var places = List<String>()
+    var takes = List<String>()
+    for c in fired.contexts {
+        places.push(String(fired_in(c)))
+        takes.push("`{c}`")
+    }
+    let both = places.join(" and ")
+    if fired.cancellable {
+        let gone = if name == "command_preprocess" { "; `player` is missing for the console's commands" } else { "" }
+        fail "the server fires `{name}` {both}, and it can be cancelled, so a handler must not miss any call: `{decl.name}` takes `u64`, which gets them all, not `{scope}`{gone}"
+    }
+    if not fits {
+        fail "the server fires `{name}` {both}, so `{decl.name}` takes {takes.join(", ")} or `u64`, not `{scope}`"
+    }
+    return scope_constant(scope)
 }
 
 // Whether `w` is 1 to `max` of `a-z`, `0-9`, `_` and `-`, and `.` where `dot`, as the host takes a
@@ -1133,14 +1202,10 @@ fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, opti
         fail "another plugin's event is its plugin's ID, `:` and the event's name, such as `homes:teleport`, not `{name}`"
     }
     // Plugin events are fired in a region or the global phase.
-    var want = String()
-    if scope == "RegionCtx" {
-        want = String("SCOPE_REGION")
-    } else if scope == "GlobalCtx" {
-        want = String("SCOPE_GLOBAL")
-    } else if scope != "u64" {
+    if scope != "RegionCtx" and scope != "GlobalCtx" and scope != "u64" {
         fail "another plugin's event is fired in a region or the global phase, so `{decl.name}` takes `RegionCtx`, `GlobalCtx` or `u64`, not `{scope}`"
     }
+    let want = scope_constant(scope.copy())
     let part = camel(decl.name)
     let key = quote("calcite:on:{name}")
     let (p, e) = (quote(owner), quote(event_name))
@@ -1159,7 +1224,7 @@ fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, opti
     }
     let missing = if optional { "if e.code == STATUS_NOT_FOUND \{\n                            return\n                        \}\n                        " } else { "" }
     // A handler whose context isn't the firer's scope's isn't run.
-    let in_scope = if want.is_empty() { String() } else { "if ((token >> 56) & 15) != u64({want}) \{\n                    return some(0)\n                \}\n                " }
+    let in_scope = only_in(want)
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
     out.add(g.imports())
@@ -1404,7 +1469,7 @@ pub fn io(decl: FnDecl) -> Generated ! String {
 /// for `target`, such as `minecraft:zombie` or `*`, wrapping the next provider or replacing it
 /// (`replace: true`), at `priority`, and with `ops`, for only the ops it names, `1 << op` for each;
 /// left out, or -1, for the ops `provider_claim` gives. `ops` is for a `combat`, `block_rules`,
-/// `fluid_rules`, `spawning`, `trades` or `pathfinding` claim, and `stages` for a `worldgen` one. The function,
+/// `fluid_rules`, `loot`, `spawning`, `trades` or `pathfinding` claim, and `stages` for a `worldgen` one. The function,
 /// `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, answers each operation, and can hand it on
 /// down the chain with its part's `call_next` and `call_vanilla`.
 @attribute
@@ -1419,8 +1484,8 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
             "combat" | "spawning" => 5,
             "block_rules" => 2,
             "fluid_rules" | "pathfinding" => 1,
-            "trades" => 0,
-            _ => fail "`ops` in `@override` limits a `combat`, `block_rules`, `fluid_rules`, `spawning`, `trades` or `pathfinding` claim, not a `{provider}` one",
+            "loot" | "trades" => 0,
+            _ => fail "`ops` in `@override` limits a `combat`, `block_rules`, `fluid_rules`, `loot`, `spawning`, `trades` or `pathfinding` claim, not a `{provider}` one",
         }
         if ops < 1 or ops >= (1 << (last + 1)) {
             if last == 0 {

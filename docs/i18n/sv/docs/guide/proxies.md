@@ -24,6 +24,8 @@ velocity-secret=the text of forwarding.secret
 
 Lägg sedan till servern under Velocitys `[servers]` som vilken annan server som helst. Håll Calcites port stängd för alla utom proxyn: med vidarebefordran på släpper den bara in spelare genom den.
 
+Spelarna kan inte ladda ner pluginernas resurspaket genom proxyn. Om någon av dina pluginer har ett sätter du `plugin-resource-pack-url` till en adress som spelarna når. Se [Resurspaket för pluginer](configuration.md#plugin-resource-packs).
+
 ## Vad den gör {#what-it-does}
 
 - Efter en spelares hello ber Calcite proxyn om spelarens data på `velocity:player_info`, version 4, och kontrollerar signaturen med hemligheten.

@@ -1,0 +1,136 @@
+/// The `loot` provider's ops, its claims' targets, and what goes in and out of its calls.
+module plugin.loot
+
+import nbt.tag.{Accounter, Tag, read_any}
+import registry.components.{ItemCodecs}
+import world.item.{is_item_enabled}
+import world.loot.{LootEntity, LootParams}
+
+pub const LOOT_OPS: u32 = 1
+/// The most stacks an answer may hold.
+pub const MAX_LOOT_STACKS: usize = 1024
+
+// The folders of vanilla's tables the level rolls in its own code, where no call can be made, and
+// the tables in them that the server rolls all the same.
+const UNROUTED: [str; 5] = ["minecraft:blocks/", "minecraft:chests/", "minecraft:barrels/", "minecraft:dispensers/", "minecraft:pots/"]
+const ROUTED: [str; 2] = ["minecraft:chests/trial_chambers/reward", "minecraft:chests/trial_chambers/reward_ominous"]
+
+/// Whether a claim may name the table `target`: false for `*` and for a table of vanilla's that is
+/// never rolled where plugins are asked. Which tables of its own a pack rolls there isn't known.
+pub fn loot_target(target: String) -> bool {
+    if target == "*" { return false }
+    for name in ROUTED {
+        if target == name { return true }
+    }
+    for folder in UNROUTED {
+        if target.starts_with(folder) { return false }
+    }
+    return true
+}
+
+/// What a roll's calls hand on: what vanilla rolled, and what an answer is checked against.
+pub struct LootFallback {
+    /// Vanilla's stacks, as `provider_call_vanilla` gives them.
+    pub bytes: List<u8>
+    pub items: ItemCodecs
+    pub features: u32
+    pub depth: i32
+}
+
+/// An entity of a roll: its name in the loot context, what loot reads of it, and its handles.
+pub struct LootParty {
+    pub name: str
+    pub who: LootEntity
+    /// Its entity handle, 0 for none.
+    pub entity: u64 = 0
+    /// A player's handle, UUID and name.
+    pub player: (u64, String, String)? = none
+}
+
+/// The entities `params` names, by the names vanilla's loot context gives them.
+pub fn loot_parties(params: LootParams) -> List<LootParty> {
+    var out = List<LootParty>()
+    let named: List<(str, LootEntity?)> = [
+        ("this", params.this.copy()), ("attacker", params.attacker.copy()), ("direct_attacker", params.direct_attacker.copy()),
+        ("attacking_player", params.attacking_player.copy()), ("interacting_entity", params.interacting.copy()), ("target_entity", params.target.copy()),
+    ]
+    for (name, found) in named {
+        if let who = found { out.push(LootParty { name: name, who: who.copy() }) }
+    }
+    return out
+}
+
+fn position(at: (f64, f64, f64)) -> Tag {
+    let (x, y, z) = at
+    return Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])
+}
+
+/// The input of a roll of `table` in the world `world`, `seed` its own seed, 0 where it draws from
+/// its random sequence or the level's random.
+pub fn loot_input(table: String, seed: i64, world: u64, params: LootParams, parties: List<LootParty>, damage: String?) -> List<u8>? {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("table"), Tag.Str(table.copy()))
+    fields.insert(String("seed"), Tag.Long(seed))
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    fields.insert(String("luck"), Tag.Float(params.luck))
+    if let at = params.origin { fields.insert(String("origin"), position(at)) }
+    if let tool = params.tool.copy() { fields.insert(String("tool"), tool) }
+    if let state = params.state { fields.insert(String("state"), Tag.Int(i32.wrap(state))) }
+    if let kind = damage { fields.insert(String("damage_type"), Tag.Str(kind.copy())) }
+    for p in parties {
+        var e = JavaHashMap<String, Tag>()
+        e.insert(String("type"), Tag.Str(p.who.kind.copy()))
+        if let at = p.who.at { e.insert(String("pos"), position(at)) }
+        if p.entity != 0 { e.insert(String("entity"), Tag.Long(i64.wrap(p.entity))) }
+        if let (handle, uuid, name) = p.player.copy() {
+            e.insert(String("player"), Tag.Long(i64.wrap(handle)))
+            e.insert(String("uuid"), Tag.Str(uuid))
+            e.insert(String("name"), Tag.Str(name))
+        }
+        fields.insert(String(p.name), Tag.Compound(e))
+    }
+    var bytes: List<u8> = [0, 0, 0, 0]
+    if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return none }
+    return some(bytes)
+}
+
+/// The stacks of `rolled`, without its empty ones, as an answer holds them.
+pub fn loot_bytes(rolled: List<Tag?>) -> List<u8>? {
+    var stacks = List<Tag>()
+    for s in rolled {
+        if let stack = s { stacks.push(stack.copy()) }
+    }
+    var bytes = List<u8>()
+    if let err(_) = Tag.List(stacks).write_any(mut bytes) { return none }
+    return some(bytes)
+}
+
+/// The stacks the answer `bytes` holds, or none where it isn't one: each must read whole as a
+/// saved stack of an item the world has turned on, no larger than its item stacks.
+pub fn loot_answer(bytes: List<u8>, base: LootFallback) -> List<Tag?>? {
+    if bytes.len() < 6 or bytes[0] != 9 { return none }
+    var at = 0usize
+    var quota = Accounter.new(1048576, 64)
+    let ok(tag) = read_any(bytes, mut at, mut quota) else return none
+    if at != bytes.len() { return none }
+    let Tag.List(given) = tag else return none
+    if given.len() > MAX_LOOT_STACKS { return none }
+    var out = List<Tag?>()
+    for s in given {
+        let Tag.Compound(_) = s else return none
+        let stack = base.items.stack(s, false) else return none
+        let count = count_in(stack)
+        if count < 1 or count > base.items.max_stack_size(stack) { return none }
+        if not is_item_enabled(some(stack.copy()), base.features) { return none }
+        out.push(some(stack))
+    }
+    if not base.items.fits_batch(out, base.depth) { return none }
+    return some(out)
+}
+
+fn count_in(stack: Tag) -> i32 {
+    let Tag.Compound(m) = stack else return 0
+    let value = m.find(String("count")) else return 1
+    let Tag.Int(n) = value else return 0
+    return n
+}
