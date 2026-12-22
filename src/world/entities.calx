@@ -187,22 +187,6 @@ pub interface EntityTicking {
     fn item_streak_clean(self) -> bool {
         return false
     }
-
-    /// Whether a mob's turn on a worker may come to something a plugin is asked in the middle of,
-    /// which only the server's thread does, so the turn may have to be dropped and run again there
-    /// (CAL-2822).
-    fn turn_may_ask(self) -> bool {
-        return false
-    }
-
-    /// Whether the turn just run came to one.
-    fn turn_asked(self) -> bool {
-        return false
-    }
-
-    /// Forgets what a dropped turn asked of this view of the level: the chunks it read and the
-    /// rules it skipped.
-    fn drop_turn(mut self) {}
 }
 
 /// How many of a stack's item make a whole stack, `ItemStack.getMaxStackSize`; and a block state
@@ -1045,20 +1029,10 @@ fn entity_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
 struct MobEffect {
     at: usize
     sample: ((i32, i32, i32), u64)? = none
-    // None where the worker's turn was dropped: it runs again, from its start, on the server's
-    // thread (CAL-2822).
     pause: MobPause?
     sounds: List<EntitySound>
     shown: List<Shown>
     after: List<usize>
-    ticking: (i32, i32?)?
-}
-
-// A mob as a worker got it for its turn, with its level's random and what ticks, kept while the
-// turn may have to be dropped (CAL-2822).
-struct TurnStart {
-    row: Box<Entity?>
-    random: TapedRandom?
     ticking: (i32, i32?)?
 }
 
@@ -2492,10 +2466,6 @@ pub struct Entities {
     /// `CALCITE_FREEZE_ALL`: every lent mob keeps its cut copy, as before CAL-2305.
     pub freeze_all: bool = false
     freeze_all_init: bool = false
-    /// How many turns a worker ran with the mob kept as it was, as a plugin may be asked in them,
-    /// and how many of those were dropped and run again on the server's thread (CAL-2822).
-    pub turns_kept: u64 = 0
-    pub turns_again: u64 = 0
     /// Test-only: each mob's turn makes its cut copy on the tick thread, as before CAL-2547,
     /// rather than `freeze_mob_turns` making them on the pool.
     pub debug_serial_lends: bool = false
@@ -2682,6 +2652,9 @@ pub struct Entities {
     /// server's thread, where the claims are called. Set by the server before each tick
     /// (CAL-2186).
     pub combat_claims: CombatAsks = CombatAsks()
+    /// Whether plugins hear of hurts or heals this tick, which they're asked about in the middle of a
+    /// turn: every mob then ticks on the server's thread. Set with `combat_claims` (CAL-2822).
+    pub plugins_hear: bool = false
     /// With `--crash-test entity=NAME`, the custom name of an entity that panics as its tick
     /// begins, for the crash rig (CAL-1045).
     pub crash_test: String? = none
@@ -4461,7 +4434,7 @@ impl Entities {
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(__mb12) = row.value else return false
         let a = __mb12.value else panic("empty mob")
-        if not worker_mob(a) or self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS) or (physics and blocks.serial_travel(a.living.kind)) {
+        if not worker_mob(a) or self.asks_in_turn(a.living.kind) or (physics and blocks.serial_travel(a.living.kind)) {
             return false
         }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
@@ -4484,8 +4457,8 @@ impl Entities {
     }
 
     // Whether the mob `a` may be lent to a worker, whatever its chunk and its paths: a `worker_mob`
-    // in no portal, with no enchanted gear, no gear at all as a sulfur cube, and no plugin's claim on
-    // its combat.
+    // in no portal, with no enchanted gear, no gear at all as a sulfur cube, and nothing plugins are
+    // asked in the middle of its turn.
     fn may_lend<W: Wearing>(self, a: Mob, items: W) -> bool {
         if a.living.body.portal_process != none {
             return false
@@ -4494,7 +4467,14 @@ impl Entities {
         if has_equip and (a.species == SULFUR_CUBE or any_worn_enchanted(a.living.equipment, items) or any_worn_enchanted(a.located_worn, items)) {
             return false
         }
-        return worker_mob(a) and not self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS)
+        return worker_mob(a) and not self.asks_in_turn(a.living.kind)
+    }
+
+    // Whether plugins may be asked something in the middle of the turn of a mob of the type `kind`,
+    // which only the server's thread does: they've a claim on its combat, or hear of every hurt or
+    // heal.
+    fn asks_in_turn(self, kind: u32) -> bool {
+        return self.plugins_hear or self.combat_claims.asks_any(kind, WORKER_COMBAT_OPS)
     }
 
     /// Combined single-lookup head inspection for an owner queue:
@@ -4572,38 +4552,10 @@ impl Entities {
     pub fn run_turn<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>) {
         self.enter(0)
         var sounds = List<EntitySound>()
-        var row = self.stores[0].rows[0].take()!
-        var start: TurnStart? = none
-        if blocks.turn_may_ask() {
-            self.turns_kept += 1
-            if let Entity.Mob(bx) = mut row.value {
-                if let a = mut bx.value { a.share() }
-            }
-            start = some(TurnStart { row: row.copy(), random: self.level_random.copy(), ticking: self.ticking })
-        }
+        let row = self.stores[0].rows[0].take()!
         self.tick_mob_box(0, row, MobStage.Prepared, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, none)
-        if let was = start.take() {
-            if blocks.turn_asked() {
-                self.drop_turn(was)
-                blocks.drop_turn()
-            }
-        }
         pop_context()
         self.framed = false
-    }
-
-    // Puts the mob back as it was before the turn a worker just ran, `start`, with its level's
-    // random, and leaves the turn to run again on the server's thread, `tick_next_in`, where a
-    // plugin can be asked in the middle of it. What the turn played, showed and told goes with it,
-    // as it only reaches the level when the turn is applied (CAL-2822).
-    fn drop_turn(mut self, start: own TurnStart) {
-        self.stores[0].rows[0] = some(start.row)
-        self.level_random = start.random
-        self.ticking = start.ticking
-        self.shown.clear()
-        self.shown_after.clear()
-        self.shown_by.clear()
-        self.stores[0].yielded = some(Box(MobEffect { at: 0, pause: none, sounds: List<EntitySound>(), shown: List<Shown>(), after: List<usize>(), ticking: start.ticking }))
     }
 
     pub fn publish_turn(mut self, k: usize, i: usize, ctx: mut Entities, sample: (i32, i32, i32)?, elapsed: u64) {
@@ -4617,10 +4569,7 @@ impl Entities {
             }
         }
         self.stores[k].rows[self.offset[i]] = row
-        self.turns_kept += ctx.turns_kept
-        ctx.turns_kept = 0
         var effect = ctx.stores[0].yielded.take()!
-        // A dropped turn's mob is as it was lent, whole, so its hot row is made from it too.
         if settled(effect.value.pause) {
             self.refresh_hot_at(i)
         }
@@ -20501,18 +20450,8 @@ impl Entities {
                 self.stores[k].yielded = none
                 return true
             }
-            var stage = MobStage.Apply
-            if self.stores[k].yielded!.value.pause == none {
-                // Its worker's turn was dropped. It was made ready as it was lent, so the turn
-                // starts where the worker's did (CAL-2822).
-                self.enter(i)
-                self.ticking = self.stores[k].yielded.take()!.value.ticking
-                self.heard = 0
-                self.turns_again += 1
-                stage = MobStage.Prepared
-            }
             let bx = self.take_live_row(i)!
-            self.tick_mob_box(i, bx, stage, lf, f, m, t, mut blocks, codecs, min_y, fast_lava, players, mut sounds, leave_bed)
+            self.tick_mob_box(i, bx, MobStage.Apply, lf, f, m, t, mut blocks, codecs, min_y, fast_lava, players, mut sounds, leave_bed)
             return true
         }
         if not self.unseated.is_empty() {

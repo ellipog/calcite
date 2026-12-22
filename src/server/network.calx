@@ -150,7 +150,7 @@ import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
-import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_ALWAYS, HEARS_DAMAGE, HEARS_HEAL, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
+import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_HEAL, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
@@ -3224,11 +3224,13 @@ impl LentRegionEntities for TurnEntities {
 
 /// The players as a plugin's handler reads them when it's asked about something in the middle of a
 /// turn (CAL-2822), of the network at `network`: one's inventory and NBT are made as it asks for
-/// them, from the player as they are then. That's between two turns' results or in one that runs on
-/// the server's thread, with no worker running, so it's the same on any number of them. The NBT has
-/// nothing of the level's entities, as they may be out: not what they ride, nor their ender pearls.
+/// them, from the player as they are then. No worker runs a mob's turn while plugins listen, so
+/// that's the same on any number of them. An inventory has the stacks handlers asked before put in
+/// it, `put`, which are given to the player only later, but the NBT doesn't. Nor has it anything of
+/// the level's entities, as they may be out: what they ride and their ender pearls.
 struct TurnPlayers {
     network: u64
+    put: List<InventoryChange>
 }
 
 impl LentPlayers for TurnPlayers {
@@ -3251,7 +3253,9 @@ impl LentPlayers for TurnPlayers {
         let at = network.value.conn_of(player)
         if at != 0 {
             let con = unsafe { conn_at(at) }
-            items = some(seen_items(con.value))
+            var seen = seen_items(con.value)
+            put_stacks(self.put, mut seen)
+            items = some(seen)
             unsafe { _ = con.into_ptr() }
         }
         unsafe { _ = network.into_ptr() }
@@ -3268,7 +3272,18 @@ impl LentPlayers for TurnPlayers {
             unsafe { _ = con.into_ptr() }
         }
         unsafe { _ = network.into_ptr() }
+        for change in self.put {
+            if change.player == player and change.slot == slot { held = change.stack.copy() }
+        }
         return (at != 0, held)
+    }
+}
+
+// Shows the stacks of `changes`, which plugins put in inventories and which wait to be given, in
+// those of them that `items` is.
+fn put_stacks(changes: List<InventoryChange>, items: mut PlayerItems) {
+    for change in changes {
+        if change.player == items.player and usize(change.slot) < items.slots.len() { items.slots[usize(change.slot)] = change.stack.copy() }
     }
 }
 
@@ -3487,7 +3502,11 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     turn.driver.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
     turn.driver.host.bindings.profiles = some(frame.profiles.copy())
     turn.driver.host.bindings.inventories = some(Shared(List<PlayerItems>()))
-    turn.driver.host.bindings.players = some(TurnPlayers { network: turn.network })
+    let network = unsafe { network_at(turn.network) }
+    var put = network.value.deferred_effect_writes.inventory.copy()
+    unsafe { _ = network.into_ptr() }
+    put.extend(turn.driver.host.inventory_changes.copy())
+    turn.driver.host.bindings.players = some(TurnPlayers { network: turn.network, put: put })
     let client = turn.driver.host.client
     turn.driver.host.client = 0
     let outcome = turn.driver.host.dispatch_fields(event, SCOPE_REGION, input, some(subject))
@@ -31666,28 +31685,6 @@ impl Network {
         }
     }
 
-    /// For tests: has every turn a worker runs dropped and run again on the server's thread, as one
-    /// a plugin is asked in is, or none again (CAL-2822).
-    pub fn set_turns_again(mut self, on: bool) {
-        for d in 0..self.levels.len() {
-            self.levels[d].hears = if on { HEARS_ALWAYS } else { 0u32 }
-        }
-    }
-
-    /// How many turns the level `d`'s workers ran with the mob kept as it was, and how many of them
-    /// were dropped and ran again on the server's thread (CAL-2822).
-    pub fn turns_again(self, d: usize) -> (u64, u64) {
-        let cx_eb = self.entities[d] else return (0u64, 0u64)
-        let es = cx_eb.value else panic("empty es")
-        return (es.list.turns_kept, es.list.turns_again)
-    }
-
-    /// Whether plugins weren't asked about something in one of the levels themselves, where it was
-    /// theirs to decide, for tests (CAL-2822).
-    pub fn went_unasked(self) -> bool {
-        return self.levels.any(|level| level.unasked.value)
-    }
-
     /// Has every level keep every mob's cut copy, as `CALCITE_FREEZE_ALL` does, or skip the
     /// census that keeps a copy for mobs another owner names, or widen no row by its own reach,
     /// for tests (CAL-2305).
@@ -37231,14 +37228,19 @@ impl Network {
             }
         }
         // And what plugins are asked about in the middle of a turn, which needs the frames too, so
-        // the turns that can ask are lent their driver (CAL-2822).
+        // the turns that can ask are lent their driver, and has every mob tick here (CAL-2822).
         var hears = 0u32
         if self.dry == none {
             if self.plugins_listen(EVENT_ENTITY_DAMAGE) { hears |= HEARS_DAMAGE }
             if self.plugins_listen(EVENT_ENTITY_HEAL) { hears |= HEARS_HEAL }
         }
         for d in 0..self.levels.len() {
-            self.levels[d].hears = (self.levels[d].hears & HEARS_ALWAYS) | hears
+            self.levels[d].hears = hears
+            if d < self.entities.len() {
+                if let cx_bx = mut self.entities[d] {
+                    if let es = mut cx_bx.value { es.list.plugins_hear = hears != 0 }
+                }
+            }
         }
         if not claimed and hears == 0 { return }
         if self.combat_player == none { self.combat_player = some(player_kind()) }
@@ -38578,7 +38580,9 @@ impl Network {
             let slot = self.plugin_slot(p.info.player, leaving) else continue
             let cx_cb_28126 = self.connections[slot] else continue
             let c = cx_cb_28126.value else panic("empty conn")
-            inventories.push(seen_items(c))
+            var items = seen_items(c)
+            put_stacks(self.deferred_effect_writes.inventory, mut items)
+            inventories.push(items)
         }
         if let d = mut self.driver.value { d.host.bindings.inventories = some(Shared(inventories)) }
     }
@@ -53915,38 +53919,36 @@ impl Network {
     // custom-named stack in its main hand (CAL-701); else as they showed as they hurt it.
     fn named_now(self, es: LevelEntities, d: usize, combat: CombatTracker, active: (i32, Component, Component?)?) -> CombatTracker {
         var c = combat.copy()
-        var hurts = c.entries.take_own()
-        for i in 0..hurts.len() {
-            let cause = hurts[i].cause
+        for i in 0..c.entries.len() {
+            let cause = c.entries[i].cause
             var cause_done = false
             if let (aid, name, weapon) = active {
                 if cause >= 0 and cause == aid {
-                    hurts[i].cause_name = some(name.copy())
-                    hurts[i].weapon = weapon.copy()
+                    c.entries[i].cause_name = some(name.copy())
+                    c.entries[i].weapon = weapon.copy()
                     cause_done = true
                 }
             }
             if not cause_done {
                 if let named = self.entry_name_in(es, d, cause) {
-                    hurts[i].cause_name = some(named)
-                    hurts[i].weapon = self.main_hand_weapon(es, cause)
+                    c.entries[i].cause_name = some(named)
+                    c.entries[i].weapon = self.main_hand_weapon(es, cause)
                 }
             }
-            let direct = hurts[i].direct
+            let direct = c.entries[i].direct
             var direct_done = false
             if let (aid, name, _) = active {
                 if direct >= 0 and direct == aid {
-                    hurts[i].direct_name = some(name.copy())
+                    c.entries[i].direct_name = some(name.copy())
                     direct_done = true
                 }
             }
             if not direct_done {
                 if let named = self.entry_name_in(es, d, direct) {
-                    hurts[i].direct_name = some(named)
+                    c.entries[i].direct_name = some(named)
                 }
             }
         }
-        c.entries.put_own(hurts)
         return c
     }
 
@@ -53961,18 +53963,16 @@ impl Network {
             none => none,
         }
         var c = self.named_now(es, d, combat, active)
-        var hurts = c.entries.take_own()
-        for i in 0..hurts.len() {
-            let cause = hurts[i].cause
+        for i in 0..c.entries.len() {
+            let cause = c.entries[i].cause
             let is_active = match active {
                 some((aid, _, _)) => cause >= 0 and cause == aid,
                 none => false,
             }
             if not is_active and self.entry_name_in(es, d, cause) != none {
-                hurts[i].weapon = named_weapon(self.main_hand_stack(es, cause), items)
+                c.entries[i].weapon = named_weapon(self.main_hand_stack(es, cause), items)
             }
         }
-        c.entries.put_own(hurts)
         var credit: Component? = none
         if mob.living.hurt_by_player_memory > 0 {
             if let p = con.profile {
@@ -54123,18 +54123,16 @@ impl Network {
     fn name_hurts(self, es: LevelEntities, d: usize, mob: mut Mob) {
         let tracker = mob.living.combat.take() else return
         var c = tracker
-        var hurts = c.entries.take_own()
-        for i in 0..hurts.len() {
-            if hurts[i].cause_name == none {
-                let cause = hurts[i].cause
-                hurts[i].cause_name = self.entry_name_in(es, d, cause)
-                hurts[i].weapon = self.main_hand_weapon(es, cause)
+        for i in 0..c.entries.len() {
+            if c.entries[i].cause_name == none {
+                let cause = c.entries[i].cause
+                c.entries[i].cause_name = self.entry_name_in(es, d, cause)
+                c.entries[i].weapon = self.main_hand_weapon(es, cause)
             }
-            if hurts[i].direct_name == none {
-                hurts[i].direct_name = self.entry_name_in(es, d, hurts[i].direct)
+            if c.entries[i].direct_name == none {
+                c.entries[i].direct_name = self.entry_name_in(es, d, c.entries[i].direct)
             }
         }
-        c.entries.put_own(hurts)
         mob.living.combat = some(c)
     }
 
@@ -117151,14 +117149,12 @@ impl Network {
         if let tracker = mob.living.combat.take() {
             var c = tracker
             if let p = con.profile {
-                var hurts = c.entries.take_own()
-                for i in 0..hurts.len() {
-                    if hurts[i].cause == con.player.entity_id and hurts[i].cause_name == none {
-                        hurts[i].cause_name = some(self.player_name(p))
-                        hurts[i].weapon = named_weapon(con.player.inventory.selected(con.player.selected), items)
+                for i in 0..c.entries.len() {
+                    if c.entries[i].cause == con.player.entity_id and c.entries[i].cause_name == none {
+                        c.entries[i].cause_name = some(self.player_name(p))
+                        c.entries[i].weapon = named_weapon(con.player.inventory.selected(con.player.selected), items)
                     }
                 }
-                c.entries.put_own(hurts)
             }
             mob.living.combat = some(c)
         }
@@ -145210,7 +145206,7 @@ impl Network {
         if n == 0 {
             return base
         }
-        let (killer, _) = con.player.combat.entries.by(n - 1)
+        let killer = con.player.combat.entries[n - 1].cause
         return self.player_experience_by(mut con, d, base, killer)
     }
 
@@ -148521,20 +148517,18 @@ impl Network {
             }
             var con = self.take_conn(slot) else continue
             if con.player.dim == d {
-                var hurts = con.player.combat.entries.take_own()
-                for i in 0..hurts.len() {
-                    if hurts[i].cause_name == none and hurts[i].cause >= 0 {
-                        let cause = hurts[i].cause
-                        hurts[i].cause_name = self.entry_name_in(es, d, cause)
-                        if hurts[i].weapon == none {
-                            hurts[i].weapon = self.main_hand_weapon(es, cause)
+                for i in 0..con.player.combat.entries.len() {
+                    if con.player.combat.entries[i].cause_name == none and con.player.combat.entries[i].cause >= 0 {
+                        let cause = con.player.combat.entries[i].cause
+                        con.player.combat.entries[i].cause_name = self.entry_name_in(es, d, cause)
+                        if con.player.combat.entries[i].weapon == none {
+                            con.player.combat.entries[i].weapon = self.main_hand_weapon(es, cause)
                         }
                     }
-                    if hurts[i].direct_name == none and hurts[i].direct >= 0 and hurts[i].cause < 0 {
-                        hurts[i].direct_name = self.entry_name_in(es, d, hurts[i].direct)
+                    if con.player.combat.entries[i].direct_name == none and con.player.combat.entries[i].direct >= 0 and con.player.combat.entries[i].cause < 0 {
+                        con.player.combat.entries[i].direct_name = self.entry_name_in(es, d, con.player.combat.entries[i].direct)
                     }
                 }
-                con.player.combat.entries.put_own(hurts)
             }
             self.put_conn(slot, con)
         }
@@ -157727,16 +157721,14 @@ impl Network {
             }
         }
         // Each hurt's names still lacking, as what caused and dealt it show now (CAL-675).
-        var hurts = con.player.combat.entries.take_own()
-        for i in 0..hurts.len() {
-            let e = hurts[i].copy()
+        for i in 0..con.player.combat.entries.len() {
+            let e = con.player.combat.entries[i].copy()
             let hurt = Damage { kind: e.kind, cause: e.cause, direct: e.direct }
             let named = self.named_blame(con, hurt, Blame { cause: e.cause_name.copy(), direct: e.direct_name.copy(), weapon: e.weapon.copy() })
-            hurts[i].cause_name = named.cause
-            hurts[i].direct_name = named.direct
-            hurts[i].weapon = named.weapon
+            con.player.combat.entries[i].cause_name = named.cause
+            con.player.combat.entries[i].direct_name = named.direct
+            con.player.combat.entries[i].weapon = named.weapon
         }
-        con.player.combat.entries.put_own(hurts)
         var missing = List<String>()
         let message = con.player.combat.death_message(types, victim, credit, mut missing)
         for m in missing {

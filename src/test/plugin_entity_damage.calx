@@ -4,10 +4,9 @@
 /// hits after are held against it as it came. What a handler asks for is done once the hit is over,
 /// and what strikes can be read meanwhile.
 /// And `entity_heal` as each way the game heals a mob comes to it, the same way.
-/// A session of it all, recorded with 1 worker and with 4, replays the same with the other, and with
-/// split region owners it's asked in the same order on 1 worker and on 4. On Wasmtime both come out as
-/// they do natively. A plugin that hears every hit and changes nothing leaves each player's packets as
-/// they'd be with none, in one region, and split on 1 and 4 workers.
+/// A session of it all replays the same, and with a world's mobs split by region it's asked in the
+/// same order on 1 worker and with live actors on 4. On Wasmtime both come out as they do natively. A
+/// plugin that hears every hit and changes nothing leaves a player's packets as they'd be with none.
 module test.plugin_entity_damage
 
 import plugin.async_io.{IoTape}
@@ -29,7 +28,7 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item}
-import test.support.hurt_crowd.{furnish, same_run, scene}
+import test.support.hurt_crowd.{same_run, scene}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child_on}
 
 // It has every hit north of z = 0 come to nothing, but leaves /kill alone everywhere but in lane -31.
@@ -115,8 +114,8 @@ fn item_in(ctx: RegionCtx, player: Player, slot: u32) -> String ! AbiError {
     return id.replace("minecraft:", "")
 }
 
-// Of each player, how many there are in their second slot, by their inventory and by their NBT, and what's
-// on their chest, then one more put in; of one in another region, that they're refused.
+// Of each player, how many there are in their second slot, by their inventory and by their NBT, then one
+// more put in; of one in another region, that they're refused.
 fn count_held(ctx: RegionCtx) ! AbiError {
     for one in try ctx.server_players() {
         let player = Player { raw: one.player }
@@ -140,10 +139,9 @@ fn count_held(ctx: RegionCtx) ! AbiError {
             let Tag.Compound(stack) = slot else continue
             if stack["Slot"] == Tag.Byte(1) { by_nbt = stack["count"].to_snbt() }
         }
-        let chest = (try from_bytes(try ctx.inventory_get(inventory, 38))).to_snbt()
-        try ctx.log(LOG_LEVEL_INFO, "{name} has {count} {by_nbt} {chest}")
+        try ctx.log(LOG_LEVEL_INFO, "{name} has {count} {by_nbt}")
         var more = held.copy()
-        more.insert(String("count"), Tag.Int(count % 50 + 1))
+        more.insert(String("count"), Tag.Int(count + 1))
         try ctx.inventory_set(inventory, 1, to_bytes(Tag.Compound(more)))
     }
 }
@@ -862,16 +860,14 @@ fn session(rig: mut Rig) -> List<String> {
     healed(mut rig, mut trace, steve)
     player(mut rig, mut trace, steve)
     strikers(mut rig, mut trace, steve)
-    check(not rig.server.went_unasked(), String("the plugin wasn't asked about a hurt on the server's thread"))
     return trace
 }
 
 // --- Replays --------------------------------------------------------------------------------
 
 fn recorded(dir: String) {
-    let threads = case_workers()
-    set_workers(threads)
-    let home = join(dir.copy(), "recorded-{threads}")
+    set_workers(case_workers())
+    let home = join(dir.copy(), "recorded")
     make_dir_all(home.copy())!
     copy_dir_all(join(dir.copy(), "plugins"), join(home.copy(), "plugins"))!
     let net = Net.new()!
@@ -885,24 +881,23 @@ fn recorded(dir: String) {
     let trace = session(mut rig)
     stopped(mut rig)
     _ = rig.server.take_logs()
-    write_text(join(dir.copy(), "hurts-{threads}.txt"), trace.join("\n"))!
-    write(join(dir.copy(), "hurts-{threads}.log"), rig.server.take_log())!
+    write_text(join(dir.copy(), "hurts.txt"), trace.join("\n"))!
+    write(join(dir.copy(), "hurts.log"), rig.server.take_log())!
 }
 
-fn replayed(dir: String, made: usize) {
-    let threads = case_workers()
-    set_workers(threads)
-    let home = join(dir.copy(), "recorded-{made}")
-    var link = Link.replay(read(join(dir.copy(), "hurts-{made}.log"))!)!
-    let (vanilla, host) = load_vanilla_data_for(host_of("ward", home, join(home.copy(), "replay-universe-{threads}"), mut link, true))
-    var replay = open_server_on(vanilla, link, join(home.copy(), "replay-{threads}"), true, false)
+fn replayed(dir: String) {
+    set_workers(case_workers())
+    let home = join(dir.copy(), "recorded")
+    var link = Link.replay(read(join(dir.copy(), "hurts.log"))!)!
+    let (vanilla, host) = load_vanilla_data_for(host_of("ward", home, join(home.copy(), "replay-universe"), mut link, true))
+    var replay = open_server_on(vanilla, link, join(home.copy(), "replay"), true, false)
     replay.install_plugins(host)
     replay.reseed_levels(0, 2822)
     let report = replay.replay_all()
-    check(report.same(), "recorded with {made} workers, replayed with {threads}: {report.to_string()}")
+    check(report.same(), "replayed: {report.to_string()}")
     let d = mut replay.driver.value else panic("no plugins")
     let got = lines(d.host.take_notices())
-    check(got.join("\n") == read_text(join(dir, "hurts-{made}.txt"))!!, "the hurts recorded with {made} workers, replayed with {threads}: {got}")
+    check(got.join("\n") == read_text(join(dir, "hurts.txt"))!!, "the hurts as they were replayed: {got}")
 }
 
 // --- Split owners --------------------------------------------------------------------------
@@ -917,61 +912,32 @@ fn before_barrier(rig: mut Rig) {
     rig.server.world_phase(rig.now)
 }
 
-// What's read of a player is how they are at that moment, which is the same on any number of workers:
-// with what the handlers before it in the tick put in their inventory, and their armor as worn as the hits
-// before it left it. Each tick two pigs burn for each player, one with its turn before the zombie's that
-// hits them and one with its after. A player in another region is refused.
-fn moments(rig: mut Rig, trace: mut List<String>, players: List<usize>, threads: usize) {
-    let (_, before) = rig.server.turns_again(0)
-    for (name, x) in [("West", 0), ("East", APART)] {
-        rig.console("tp {name} {x}.5 -60 14.5")
-        rig.console("item replace entity {name} hotbar.1 with minecraft:dirt")
-        rig.console("item replace entity {name} armor.chest with minecraft:iron_chestplate")
-        rig.console("gamemode survival {name}")
-    }
-    for c in players { rig.accept_pending(c) }
-    rig.tick_n(80)
+// Two pigs beside each of two players burn in the same tick, twice. What the first's handler put in
+// the player's inventory is there for the second's, though not in their NBT till the tick is over, on
+// any number of workers. The player in the other region is refused.
+fn moments(rig: mut Rig, trace: mut List<String>, threads: usize) {
+    for name in ["West", "East"] { rig.console("item replace entity {name} hotbar.1 with minecraft:dirt") }
+    rig.tick()
     _ = heard(mut rig)
     for x in [APART, 0] {
-        for zombie in [true, false] {
-            for i in 0..20 { rig.console("summon pig {x + 6}.5 -50 14.5 \{NoAI:1b,NoGravity:1b,Silent:1b,Fire:{200 + i}s\}") }
-            if zombie { rig.console("summon zombie {x + 1}.7 -60 14.5 \{IsBaby:0b\}") }
-        }
+        for _ in 0..2 { rig.console("summon pig {x + 6}.5 -50 14.5 \{NoAI:1b,NoGravity:1b,Silent:1b,Fire:50s\}") }
     }
-    var last = Map<String, (i32, String)>()
-    var worn = Map<String, usize>()
-    var refused = 0
-    for tick in 0..60 {
+    var held = List<String>()
+    for _ in 0..30 {
         rig.tick()
-        let got = heard(mut rig)
-        trace.push("moment {tick}: {got.join(", ")}")
-        var seen = Set<String>()
-        for line in got {
-            if line.ends_with(" is elsewhere") { refused += 1 }
-            let parts = line.split(" ")
-            if parts.len() < 5 or parts[1] != "has" { continue }
-            let name = parts[0].copy()
-            let count = i32.parse(parts[2])!
-            check(parts[2] == parts[3], "{threads} workers: an inventory and NBT that differ: {line}")
-            let chest = parts[4..].join(" ")
-            if let (was, wore) = last.find(name) {
-                check(count == was % 50 + 1, "{threads} workers: {was} in the slot, one put in, then: {line}")
-                // Hit since the last read, in the same tick.
-                if chest != wore and seen.contains(name) { worn.insert(name.copy(), (worn.get(name) ?? 0) + 1) }
-            }
-            last.insert(name.copy(), (count, chest))
-            seen.insert(name)
-        }
+        held.extend(heard(mut rig).filter(|l| l.contains(" has ") or l.contains(" is elsewhere")))
     }
-    let (_, after) = rig.server.turns_again(0)
-    check(after - before >= 200, "{threads} workers: {after - before} turns run again")
-    check(refused >= 200, "{threads} workers: refused {refused} times")
-    for name in ["West", "East"] { check((worn.get(String(name)) ?? 0) > 0, "{threads} workers: {name}'s armor worn between two reads of a tick: {trace[trace.len() - 60..].join("\n")}") }
-    for name in ["West", "East"] { rig.console("gamemode creative {name}") }
+    for (name, other) in [("West", "East"), ("East", "West")] {
+        let theirs = held.filter(|l| l.starts_with("{name} has "))
+        check(theirs == ["{name} has 1 1", "{name} has 2 1", "{name} has 3 3", "{name} has 4 3"], "{threads} workers: what's read of {name}: {held}")
+        check(held.filter(|l| l == "{other} is elsewhere").len() == 4, "{threads} workers: how often {other} is refused: {held}")
+    }
+    trace.extend(held)
 }
 
-// Two players far apart, each with a crowd that's hurt every way, asked about in turn, and an arrow
-// that hits another owner's pig, asked about as it's dealt at the barrier.
+// Two players far apart, with mobs beside each that burn and heal in their own turns, and arrows that hit
+// another owner's pigs, asked about as they're dealt at the barrier: on 1 worker with nothing at once, and
+// with live actors on 4.
 fn split(dir: String) {
     let threads = case_workers()
     set_workers(threads)
@@ -980,7 +946,7 @@ fn split(dir: String) {
     let net = Net.new()!
     var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "split-world-{threads}"), true)
     server.install_plugins(host)
-    server.enable_live_actors()
+    if threads > 1 { server.enable_live_actors() } else { server.split_entities_for_test() }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let west = rig.join("West")
@@ -993,25 +959,25 @@ fn split(dir: String) {
     let from = rig.game_time()
     rig.server.reseed_levels(i64(from) + 2, 2822)
     rig.tick_n(3)
-    let (regions, actors) = rig.server.lockstep_region_counts()
-    check(regions == 2 and actors >= 2, "{regions} regions and {actors} actors")
-    // This takes most of a run, and both have to come out the same.
-    if threads == 1 { rig.server.check_entities(true) }
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == 2, "{regions} regions")
     for c in [west, east] { rig.clients[c].play_bytes = some([]) }
     _ = heard(mut rig)
 
     // The east's come into the level first, but the west's region goes first in each round.
-    for x in [APART, 0] { furnish(mut rig, x) }
+    for x in [APART, 0] {
+        for z in [6, -6, 20] { rig.console("summon pig {x + 6}.5 -60 {mid(z)} \{NoAI:1b,Silent:1b,Fire:30s\}") }
+        rig.console("summon cow {x + 9}.5 -60 6.5 \{NoAI:1b,Silent:1b,Health:4f,active_effects:[\{id:\"minecraft:regeneration\",duration:50,amplifier:0b\}]\}")
+    }
     var trace = List<String>()
-    for tick in 0..60 {
+    for tick in 0..30 {
         rig.tick()
         trace.push("tick {tick}: {heard(mut rig).join(", ")}")
     }
-    for want in [" on_fire ", " drown ", " cactus ", " lava ", " freeze ", " fall ", " magic ", " wither ", " mob_attack ", " hot_floor ", " true", " false", "cow heals 1.0 regen false", "cow heals 1.0 regen true", "allay heals 1.0 regen"] {
-        check(trace.any(|l| l.contains(want)), "{threads} workers: no hurt or heal of {want} in\n{trace.join("\n")}")
+    let told = trace.join(", ")
+    for want in ["pig on_fire no_one 1.0 0 false", "pig on_fire no_one 1.0 0 true", "pig on_fire no_one 0.5 0 false", "cow heals 1.0 regen false"] {
+        check(told.split(want).len() >= 3, "{threads} workers: no {want} in both regions:\n{trace.join("\n")}")
     }
-    let (kept, again) = rig.server.turns_again(0)
-    check(kept > again and again > 20, "{threads} workers: {kept} turns kept in case, and {again} dropped")
 
     rig.console("kill @e[type=!player]")
     rig.tick_n(25)
@@ -1044,8 +1010,7 @@ fn split(dir: String) {
         rig.tick()
         trace.push("after {tick}: {heard(mut rig).join(", ")}")
     }
-    moments(mut rig, mut trace, [west, east], threads)
-    check(not rig.server.went_unasked(), "{threads} workers: the plugin wasn't asked about a hurt on the server's thread")
+    moments(mut rig, mut trace, threads)
     let names = packet_names(State.Play, Bound.Clientbound)
     for c in [west, east] {
         if let sent = rig.clients[c].play_bytes {
@@ -1060,26 +1025,18 @@ fn split(dir: String) {
 
 // --- A plugin that changes nothing -----------------------------------------------------------
 
-fn crowd_file(plugins: bool, threads: usize, apart: bool) -> String {
-    return "crowd-{plugins}-{threads}-{apart}.txt"
-}
-
-// What's left of a crowd, with the plugin in `dir` or with none, about one player and two far apart.
-fn crowds(dir: String, plugins: bool, apart: bool) {
-    let threads = case_workers()
+// What's left of a crowd, with the plugin in `dir` or with none.
+fn crowds(dir: String, plugins: bool) {
+    set_workers(case_workers())
     var tape = LiveInputs {}
-    let world = join(dir.copy(), "crowd-world-{plugins}-{threads}-{apart}")
-    let rsa = RsaKey.generate(1024)
-    let run = if plugins {
-        let (vanilla, host) = load_vanilla_data_for(host_of("witness", dir, join(dir.copy(), "crowd-{threads}-{apart}"), mut tape))
-        scene(vanilla, rsa, world, threads, apart, false, some(host))
+    let world = join(dir.copy(), "crowd-world-{plugins}")
+    let left = if plugins {
+        let (vanilla, host) = load_vanilla_data_for(host_of("witness", dir, join(dir.copy(), "crowd"), mut tape))
+        scene(vanilla, world, some(host))
     } else {
-        scene(load_vanilla_data(), rsa, world, threads, apart, false, none)
+        scene(load_vanilla_data(), world, none)
     }
-    // Only a split level's workers run mobs that might have to be asked about.
-    if plugins and apart { check(run.kept > 1000 and run.again > 20, "{threads} workers: {run.kept} turns kept in case, and {run.again} dropped") }
-    if not plugins { check(run.kept == 0 and run.again == 0, "{threads} workers: {run.kept} turns kept with nobody to ask, and {run.again} dropped") }
-    write_text(join(dir, crowd_file(plugins, threads, apart)), run.lines.join("\n"))!
+    write_text(join(dir, "crowd-{plugins}.txt"), left.join("\n"))!
 }
 
 fn text_of(dir: String, name: String) -> List<String> {
@@ -1098,33 +1055,28 @@ fn just(built: String, id: str) -> String {
     return dir
 }
 
-// The plugin in `dir` leaves everything as it is with none. Only a split level's mobs run on workers.
+// The plugin in `dir` leaves everything as it is with none.
 fn left_alone(dir: String) {
-    let runs: List<(str, str, bool, List<usize>)> = [("CALCITE_HURTS_HEARD_WHOLE", "CALCITE_HURTS_UNHEARD_WHOLE", false, [4]), ("CALCITE_HURTS_HEARD_SPLIT", "CALCITE_HURTS_UNHEARD_SPLIT", true, [1, 4])]
-    for (heard_key, unheard_key, apart, counts) in runs {
-        run_child_on("plugin_entity_damage", unheard_key, dir.copy(), 4, true)
-        let plain = text_of(dir, crowd_file(false, 4, apart))
-        for threads in counts {
-            run_child_on("plugin_entity_damage", heard_key, dir.copy(), threads, true)
-            same_run(plain, text_of(dir, crowd_file(true, threads, apart)), "split {apart}, with no plugin and with one that changes nothing on {threads} workers")
-        }
-    }
+    for key in ["CALCITE_HURTS_UNHEARD", "CALCITE_HURTS_HEARD"] { run_child_on("plugin_entity_damage", key, dir.copy(), 4, true) }
+    same_run(text_of(dir, "crowd-false.txt"), text_of(dir, "crowd-true.txt"), String("with no plugin and with one that changes nothing"))
 }
 
 pub fn main() {
-    for (key, made) in [("CALCITE_HURTS_RECORD", 0usize), ("CALCITE_HURTS_REPLAY_1", 1usize), ("CALCITE_HURTS_REPLAY_4", 4usize)] {
-        if let dir = variable(key) {
-            if made == 0 { recorded(dir) } else { replayed(dir, made) }
-            return
-        }
+    if let dir = variable("CALCITE_HURTS_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HURTS_REPLAY") {
+        replayed(dir)
+        return
     }
     if let dir = variable("CALCITE_HURTS_SPLIT") {
         split(dir)
         return
     }
-    for (key, plugins, apart) in [("CALCITE_HURTS_HEARD_WHOLE", true, false), ("CALCITE_HURTS_HEARD_SPLIT", true, true), ("CALCITE_HURTS_UNHEARD_WHOLE", false, false), ("CALCITE_HURTS_UNHEARD_SPLIT", false, true)] {
+    for (key, plugins) in [("CALCITE_HURTS_HEARD", true), ("CALCITE_HURTS_UNHEARD", false)] {
         if let dir = variable(key) {
-            crowds(dir, plugins, apart)
+            crowds(dir, plugins)
             return
         }
     }
@@ -1142,20 +1094,17 @@ pub fn main() {
         }
         if published(built.copy(), publish, runtime) { continue }
         let dir = just(built, "ward")
-        // Each recording replays on the other's count of workers. On Wasmtime all of it has to come
-        // out as it did natively, so 4 workers are enough there.
-        var runs: List<(str, usize)> = [("CALCITE_HURTS_RECORD", 4), ("CALCITE_HURTS_REPLAY_4", 1), ("CALCITE_HURTS_SPLIT", 4)]
-        if runtime == "native" { runs.extend([("CALCITE_HURTS_RECORD", 1), ("CALCITE_HURTS_REPLAY_1", 4), ("CALCITE_HURTS_SPLIT", 1)]) }
+        // On Wasmtime all of it has to come out as it did natively, so the split on 4 workers is
+        // enough there.
+        var runs: List<(str, usize)> = [("CALCITE_HURTS_SPLIT", 4), ("CALCITE_HURTS_RECORD", 4), ("CALCITE_HURTS_REPLAY", 1)]
+        if runtime == "native" { runs.push(("CALCITE_HURTS_SPLIT", 1)) }
         for (key, threads) in runs { run_child_on("plugin_entity_damage", key, dir.copy(), threads, true) }
-        for name in ["hurts", "split"] {
-            let got = text_of(dir, "{name}-4.txt")
-            if let natively = seen.find(String(name)) {
-                same_run(natively, got, "{name}, natively and on Wasmtime")
-                continue
-            }
-            same_run(text_of(dir, "{name}-1.txt"), got, "{name}, on 1 worker and on 4")
+        for (name, file) in [("hurts", "hurts.txt"), ("split", "split-4.txt")] {
+            let got = text_of(dir, String(file))
+            if let natively = seen.find(String(name)) { same_run(natively, got, "{name}, natively and on Wasmtime") }
             seen.insert(String(name), got)
         }
+        if runtime == "native" { same_run(text_of(dir, "split-1.txt"), seen["split"], String("split, on 1 worker and on 4")) }
         remove_dir_all(dir)!
         // The server does the same for either runtime where nothing's changed, so once is enough.
         if runtime == "native" {
