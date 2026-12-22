@@ -1,0 +1,282 @@
+module jrt.serial
+
+import jrt.base.{NULL, Ref}
+import jrt.classes.{OBJECT_STREAM_CLASS, SERIAL_PROXY}
+import jrt.data.{Data}
+import jrt.hashes.{HashKind}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+
+// What `ObjectOutputStream` and `ObjectInputStream` share: Java's format for objects, by the "Java Object
+// Serialization Specification", and what the library's own classes are in it. What a plugin saved on Paper is
+// read here, and what's saved here is the same bytes, so a database can go from one to the other.
+//
+// The format has an object as its class's description, with the names and types of its fields, then their
+// values, from its topmost class down. A class with a `writeObject` of its own adds more after its fields.
+
+pub const MAGIC: [u8; 4] = [0xAC, 0xED, 0, 5]
+pub const TC_NULL: u8 = 0x70
+pub const TC_REFERENCE: u8 = 0x71
+pub const TC_CLASSDESC: u8 = 0x72
+pub const TC_OBJECT: u8 = 0x73
+pub const TC_STRING: u8 = 0x74
+pub const TC_ARRAY: u8 = 0x75
+pub const TC_CLASS: u8 = 0x76
+pub const TC_BLOCKDATA: u8 = 0x77
+pub const TC_ENDBLOCKDATA: u8 = 0x78
+pub const TC_RESET: u8 = 0x79
+pub const TC_BLOCKDATALONG: u8 = 0x7A
+pub const TC_EXCEPTION: u8 = 0x7B
+pub const TC_LONGSTRING: u8 = 0x7C
+pub const TC_PROXYCLASSDESC: u8 = 0x7D
+pub const TC_ENUM: u8 = 0x7E
+pub const FIRST_HANDLE: i32 = 0x7E0000
+
+pub const SC_WRITE_METHOD: i32 = 1
+pub const SC_SERIALIZABLE: i32 = 2
+pub const SC_EXTERNALIZABLE: i32 = 4
+pub const SC_BLOCK_DATA: i32 = 8
+pub const SC_ENUM: i32 = 16
+
+/// A field as a class's description has it. Its type is written as in bytecode.
+pub struct Slot {
+    pub name: String
+    pub desc: String
+}
+
+impl Slot {
+    pub fn is_number(self) -> bool {
+        return not self.desc.starts_with("L") and not self.desc.starts_with("[")
+    }
+
+    /// How many bytes a number takes.
+    pub fn size(self) -> i32 {
+        return match self.desc {
+            "B" | "Z" => 1,
+            "C" | "S" => 2,
+            "I" | "F" => 4,
+            _ => 8,
+        }
+    }
+}
+
+/// One class's part of an object.
+pub struct Level {
+    /// With a `/` between its parts.
+    pub name: String
+    pub suid: i64
+    pub flags: i32
+    /// The class above it that's serializable too, or nothing.
+    pub above: String
+    pub slots: List<Slot>
+}
+
+// The library's classes: the name, the `serialVersionUID`, the flags, the class above, and the fields in the
+// format's order, numbers first and then by name.
+const KNOWN: str = #"
+    java/lang/Number -8742448824652078965 2 -
+    java/lang/Integer 1360826667806852920 2 java/lang/Number I:value
+    java/lang/Long 4290774380558885855 2 java/lang/Number J:value
+    java/lang/Short 7515723908773894738 2 java/lang/Number S:value
+    java/lang/Byte -7183698231559129828 2 java/lang/Number B:value
+    java/lang/Float -2671257302660747028 2 java/lang/Number F:value
+    java/lang/Double -9172774392245257468 2 java/lang/Number D:value
+    java/lang/Boolean -3665804199014368530 2 - Z:value
+    java/lang/Character 3786198910865385080 2 - C:value
+    java/lang/Enum 0 18 -
+    java/util/UUID -4856846361193249489 2 - J:leastSigBits J:mostSigBits
+    java/util/Date 7523967970034938905 3 -
+    java/sql/Timestamp 2745179027874758501 2 java/util/Date I:nanos
+    java/sql/Date 1511598038487230103 2 java/util/Date
+    java/sql/Time 8397324403548013681 2 java/util/Date
+    java/io/File 301077366599181567 3 - Ljava/lang/String;:path
+    java/net/URI -6052424284110960213 3 - Ljava/lang/String;:string
+    java/math/BigInteger -8287574255936472291 3 java/lang/Number I:bitCount I:bitLength I:firstNonzeroByteNum I:lowestSetBit I:signum [B:magnitude
+    java/math/BigDecimal 6108874887143696463 3 java/lang/Number I:scale Ljava/math/BigInteger;:intVal
+    java/util/concurrent/atomic/AtomicInteger 6214790243416807050 2 java/lang/Number I:value
+    java/util/concurrent/atomic/AtomicLong 1927816293512124184 2 java/lang/Number J:value
+    java/util/concurrent/atomic/AtomicBoolean 4654671469794556979 2 - I:value
+    java/util/ArrayList 8683452581122892189 3 - I:size
+    java/util/LinkedList 876323262645176354 3 -
+    java/util/ArrayDeque 2340985798034038923 3 -
+    java/util/HashMap 362498820763181265 3 - F:loadFactor I:threshold
+    java/util/LinkedHashMap 3801124242820219131 2 java/util/HashMap Z:accessOrder
+    java/util/TreeMap 919286545866124006 3 - Ljava/util/Comparator;:comparator
+    java/util/EnumMap 458661240069192865 3 - Ljava/lang/Class;:keyType
+    java/util/HashSet -5024744406713321676 3 -
+    java/util/LinkedHashSet -2851667679971038690 2 java/util/HashSet
+    java/util/TreeSet -2479143000061671589 3 -
+    java/util/Arrays$ArrayList -2764017481108945198 2 - [Ljava/lang/Object;:a
+    java/util/Collections$EmptyList 8842843931221139166 2 -
+    java/util/Collections$EmptySet 1582296315990362920 2 -
+    java/util/Collections$EmptyMap 6428348081105594320 2 -
+    java/util/Collections$SingletonList 3093736618740652951 2 - Ljava/lang/Object;:element
+    java/util/Collections$SingletonSet 3193687207550431679 2 - Ljava/lang/Object;:element
+    java/util/Collections$SingletonMap -6979724477215052911 2 - Ljava/lang/Object;:k Ljava/lang/Object;:v
+    java/util/Collections$UnmodifiableCollection 1820017752578914078 2 - Ljava/util/Collection;:c
+    java/util/Collections$UnmodifiableList -283967356065247728 2 java/util/Collections$UnmodifiableCollection Ljava/util/List;:list
+    java/util/Collections$UnmodifiableSet -9215047833775013803 2 java/util/Collections$UnmodifiableCollection
+    java/util/Collections$UnmodifiableMap -1034234728574286014 2 - Ljava/util/Map;:m
+    java/util/CollSer 6309168927139932177 3 - I:tag
+    java/util/EnumSet$SerializationProxy 362491234563181265 2 - Ljava/lang/Class;:elementType [Ljava/lang/Enum;:elements
+    java/time/Ser -7683839454370182990 12 -
+    com/google/common/collect/ImmutableMap$SerializedForm 0 2 - Ljava/lang/Object;:keys Ljava/lang/Object;:values
+    com/google/common/collect/ImmutableList$SerializedForm 0 2 - [Ljava/lang/Object;:elements
+    org/bukkit/util/io/Wrapper -986209235411767547 2 - Ljava/util/Map;:map
+    "#
+
+/// What the format has for one of the library's classes.
+pub fn known(name: String) -> Level? {
+    for line in KNOWN.lines() {
+        if not line.starts_with(name) or line.byte_at(name.len()) != b' ' {
+            continue
+        }
+        let parts = line.split(" ")
+        var slots: List<Slot> = []
+        for p in parts[4..] {
+            let at = p.find_last(":") ?? 0
+            slots.push(Slot { name: p[at + 1..].copy(), desc: p[..at].copy() })
+        }
+        return some(Level {
+            name: name.copy(),
+            suid: i64.parse(parts[1]) ?? 0,
+            flags: i32.parse(parts[2]) ?? 0,
+            above: if parts[3] == "-" { String() } else { parts[3].copy() },
+            slots,
+        })
+    }
+    return none
+}
+
+/// The number Java works out for a class that names none: the start of a SHA-1 hash of what's in it.
+pub struct SuidHash {
+    bytes: List<u8> = []
+}
+
+impl SuidHash {
+    pub fn text(mut self, s: String) {
+        let all = s.to_bytes()
+        self.bytes.push(u8.wrap(all.len() >> 8))
+        self.bytes.push(u8.wrap(all.len()))
+        self.bytes.extend(all)
+    }
+
+    pub fn number(mut self, v: i32) {
+        for shift in [24, 16, 8, 0] {
+            self.bytes.push(u8.wrap(v >> shift))
+        }
+    }
+
+    pub fn done(self) -> i64 {
+        let hash = HashKind.Sha1.digest(self.bytes)
+        var out = 0i64
+        for i in (0..8).rev() {
+            out = out << 8 | i64(hash[usize.wrap(i)])
+        }
+        return out
+    }
+}
+
+/// An array's, by its class's name and whether what's in it is a public class.
+pub fn array_suid(name: String, is_public: bool) -> i64 {
+    // An array is final and abstract.
+    var hash = SuidHash {}
+    hash.text(name.replace("/", "."))
+    hash.number(if is_public { 0x411 } else { 0x410 })
+    return hash.done()
+}
+
+/// The object Java has for a class's description: an `ObjectStreamClass`, one for each name. refs: the name with
+/// dots, a String.
+pub fn class_description(vm: mut Vm, name: String) -> Ref {
+    let holder = vm.single(OBJECT_STREAM_CLASS)
+    let hash = name.java_hash()
+    if let Table(t) = vm.objects[holder.page()].value[holder.slot()].data {
+        var node = t.first(hash)
+        while node >= 0 {
+            let had = t.value(node)
+            if let Text(s) = vm.objects[t.key(node).page()].value[t.key(node).slot()].data {
+                if s.text == name {
+                    return had
+                }
+            }
+            node = t.next_same(node)
+        }
+    } else {
+        vm.set_data(holder, Data.Table(Table.new(false, -1)))
+    }
+    let key = vm.new_text(name.copy())
+    let made = vm.new_object(OBJECT_STREAM_CLASS)
+    let shown = vm.new_text(name.replace("/", "."))
+    vm.put_r(made, 0, shown)
+    if let Table(t) = mut vm.objects[holder.page()].value[holder.slot()].data {
+        _ = t.insert(hash, key, made, false)
+    }
+    return made
+}
+
+// An object that stands for one the library hasn't got, or that Java writes in place of another. refs: its
+// class's name with a `/` between the parts, and an ArrayList of the values of its fields, numbers in boxes.
+
+pub fn new_proxy(vm: mut Vm, name: String, values: own List<Ref>) -> Ref {
+    let o = vm.new_object(SERIAL_PROXY)
+    let text = vm.new_text(name.copy())
+    vm.put_r(o, 0, text)
+    let all = vm.new_list(values)
+    vm.put_r(o, 1, all)
+    return o
+}
+
+pub fn proxy_name(vm: Vm, o: Ref) -> String {
+    let name = vm.peek_r(o, 0)
+    if let Text(s) = vm.objects[name.page()].value[name.slot()].data {
+        return s.text.copy()
+    }
+    return ""
+}
+
+pub fn proxy_values(vm: Vm, o: Ref) -> List<Ref> {
+    let all = vm.peek_r(o, 1)
+    if let Items(xs) = vm.objects[all.page()].value[all.slot()].data {
+        return xs.list.copy()
+    }
+    return []
+}
+
+// A stream's numbered objects, by their number and by which they are.
+
+pub fn new_items(vm: mut Vm) -> Ref {
+    return vm.new_list([])
+}
+
+pub fn add_item(vm: mut Vm, list: Ref, o: Ref) -> i32 {
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+        xs.list.push(o)
+        return i32.wrap(xs.list.len()) - 1
+    }
+    return -1
+}
+
+pub fn item_at(vm: Vm, list: Ref, at: i32) -> Ref {
+    if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
+        if at >= 0 and usize.wrap(at) < xs.list.len() {
+            return xs.list[usize.wrap(at)]
+        }
+    }
+    return NULL
+}
+
+pub fn set_item(vm: mut Vm, list: Ref, at: i32, o: Ref) {
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+        if at >= 0 and usize.wrap(at) < xs.list.len() {
+            xs.list[usize.wrap(at)] = o
+        }
+    }
+}
+
+pub fn item_count(vm: Vm, list: Ref) -> i32 {
+    if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
+        return i32.wrap(xs.list.len())
+    }
+    return 0
+}

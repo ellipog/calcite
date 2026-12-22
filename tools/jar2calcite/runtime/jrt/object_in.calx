@@ -1,0 +1,1019 @@
+module jrt.object_in
+
+import jrt.arrays.{as_list}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal.{Decimal, new_decimal}
+import jrt.big_integer.{held as big_in, init_magnitude}
+import jrt.boxes.{byte_box, short_box}
+import jrt.chars.{value_of as char_box}
+import jrt.charsets.{Coding, decode_as}
+import jrt.classes.{ARRAY_DEQUE, ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_LONG, BIG_INTEGER, BUFFERED_INPUT_STREAM, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, CLASS_NOT_FOUND_EXCEPTION, DATE, ENUM_MAP, EOFEXCEPTION, FILE, FILE_INPUT_STREAM, GZIPINPUT_STREAM, HASH_MAP, HASH_SET, INFLATER_INPUT_STREAM, INDEX_OUT_OF_BOUNDS_EXCEPTION, INVALID_OBJECT_EXCEPTION, IOEXCEPTION, LINKED_HASH_MAP, LINKED_HASH_SET, LINKED_LIST, OBJECT_ARRAY, OPTIONAL_DATA_EXCEPTION, READ_CLASS, SERIAL_PROXY, SQL_DATE, TIME, STREAM_CORRUPTED_EXCEPTION, TIMESTAMP, TREE_MAP, TREE_SET, UTFDATA_FORMAT_EXCEPTION, UUID, WRAPPER}
+import jrt.config.{deserialize_object}
+import jrt.data.{Data, Items}
+import jrt.lang.{enum_value_of}
+import jrt.lists.{empty_list, of_array as list_of, singleton_list, unmodifiable_collection, unmodifiable_list}
+import jrt.maps.{copy_of as map_copy_of, empty_map, singleton_map, unmodifiable_map}
+import jrt.net.{new_uri}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table}
+import jrt.queues.{init as queue_init}
+import jrt.serial.{FIRST_HANDLE, MAGIC, SC_BLOCK_DATA, SC_EXTERNALIZABLE, SC_SERIALIZABLE, SC_WRITE_METHOD, Slot, TC_ARRAY, TC_BLOCKDATA, TC_BLOCKDATALONG, TC_CLASS, TC_CLASSDESC, TC_ENDBLOCKDATA, TC_ENUM, TC_EXCEPTION, TC_LONGSTRING, TC_NULL, TC_OBJECT, TC_PROXYCLASSDESC, TC_REFERENCE, TC_RESET, TC_STRING, add_item, item_at, item_count, known, new_items, set_item}
+import jrt.serial_time.{time_from}
+import jrt.sets.{empty_set, of_array as set_of, singleton, unmodifiable_set}
+import jrt.streams_io.{ready_bytes, take_bytes}
+import jrt.throwable.{init_cause}
+import jrt.trees.{enum_set_none, init as tree_init, init_enum, init_order, set_init, set_init_order}
+import jrt.vm.{Vm}
+import std.text.mutf8.{decode as decode_mutf8}
+
+// `java.io.ObjectInputStream`, and Bukkit's. It reads what `jrt.object_out` and Java itself write.
+//
+// A stream can come from anywhere, so nothing in it is trusted: what doesn't fit is an exception, as in Java.
+
+// The stream's refs: the stream it reads, and its numbered objects in order.
+const INNER: usize = 0
+const HANDLES: usize = 1
+// Its numbers: whether it's reading blocks, how much of the block is left, a byte it has looked at already and
+// put back or -1, how deep in objects it is, and whether it asks `resolveObject`.
+const IN_BLOCK: usize = 0
+const LEFT: usize = 1
+const PEEKED: usize = 2
+const DEPTH: usize = 3
+const RESOLVES: usize = 4
+
+// A class's description as it was read, an object of its own among the numbered ones. refs: its name with a `/`
+// between the parts, the description of the class above or null, and its fields, a line each. prims: its flags.
+const D_NAME: usize = 0
+const D_ABOVE: usize = 1
+const D_SLOTS: usize = 2
+
+const EACH: u32 = 1600
+
+fn corrupted(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(STREAM_CORRUPTED_EXCEPTION, why)
+}
+
+fn at_end(vm: mut Vm) -> Thrown {
+    return Thrown.Ex(vm.new_object(EOFEXCEPTION))
+}
+
+// Bytes.
+
+// At most `n` bytes of the stream inside, which isn't read any further than that.
+fn next_raw(vm: mut Vm, this: Ref, n: usize) -> List<u8> ! Thrown {
+    let inner = vm.peek_r(this, INNER)
+    let class = try vm.class_of(inner)
+    if [BYTE_ARRAY_INPUT_STREAM, FILE_INPUT_STREAM, BUFFERED_INPUT_STREAM, INFLATER_INPUT_STREAM, GZIPINPUT_STREAM].contains(class) {
+        try ready_bytes(mut vm, inner)
+        return take_bytes(mut vm, inner, n).map(|b| u8.wrap(b))
+    }
+    var out: List<u8> = []
+    while out.len() < n {
+        let want = (n - out.len()).min(8192)
+        let part = try vm.new_bytes(BYTE_ARRAY, i32.wrap(want))
+        let got = try (vm.hooks.read_bytes)(mut vm, inner, part, 0, i32.wrap(want))
+        if got < 0 {
+            break
+        }
+        if let Bytes(xs) = vm.objects[part.page()].value[part.slot()].data {
+            for b in xs[..usize.wrap(got)] {
+                out.push(u8.wrap(b))
+            }
+        }
+    }
+    return out
+}
+
+fn raw(vm: mut Vm, this: Ref, n: usize) -> List<u8> ! Thrown {
+    var out: List<u8> = []
+    if n == 0 {
+        return out
+    }
+    let peeked = vm.peek_i(this, PEEKED)
+    if peeked >= 0 {
+        out.push(u8.wrap(peeked))
+        vm.put_i(this, PEEKED, -1)
+    }
+    if out.len() < n {
+        let left = n - out.len()
+        out.extend(try next_raw(mut vm, this, left))
+    }
+    if out.len() < n {
+        fail at_end(mut vm)
+    }
+    return out
+}
+
+// The next byte, which stays.
+fn peek(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let had = vm.peek_i(this, PEEKED)
+    if had >= 0 {
+        return had
+    }
+    let got = try next_raw(mut vm, this, 1)
+    if got.is_empty() {
+        return -1
+    }
+    vm.put_i(this, PEEKED, i32(got[0]))
+    return i32(got[0])
+}
+
+fn number_in(bytes: List<u8>) -> i64 {
+    var v = 0i64
+    for (i, b) in bytes.enumerate() {
+        v = if i == 0 { i64(i8.wrap(b)) } else { v << 8 | i64(b) }
+    }
+    return v
+}
+
+fn raw_number(vm: mut Vm, this: Ref, n: usize) -> i64 ! Thrown {
+    return number_in(try raw(mut vm, this, n))
+}
+
+fn text_in(vm: mut Vm, bytes: List<u8>) -> String ! Thrown {
+    match decode_mutf8(bytes, 0, bytes.len()) {
+        ok(text) => return text,
+        err(_) => fail Thrown.Ex(vm.new_object(UTFDATA_FORMAT_EXCEPTION)),
+    }
+}
+
+fn raw_utf(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let n = usize.wrap((try raw_number(mut vm, this, 2)) & 0xFFFF)
+    let bytes = try raw(mut vm, this, n)
+    return try text_in(mut vm, bytes)
+}
+
+// Goes to the next block, if there's one. False at an object, at the end of a class's data and at the stream's.
+fn next_block(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    while vm.peek_i(this, LEFT) == 0 {
+        let what = try peek(mut vm, this)
+        if what == i32(TC_BLOCKDATA) {
+            _ = try raw(mut vm, this, 1)
+            let n = (try raw_number(mut vm, this, 1)) & 0xFF
+            vm.put_l(this, LEFT, n)
+        } else if what == i32(TC_BLOCKDATALONG) {
+            _ = try raw(mut vm, this, 1)
+            let n = try raw_number(mut vm, this, 4)
+            if n < 0 {
+                fail corrupted(mut vm, "illegal block data header length: {n}")
+            }
+            vm.put_l(this, LEFT, n)
+        } else if what == i32(TC_RESET) and vm.peek_i(this, DEPTH) == 0 {
+            _ = try raw(mut vm, this, 1)
+            forget(mut vm, this)
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fn forget(vm: mut Vm, this: Ref) {
+    let handles = new_items(mut vm)
+    vm.put_r(this, HANDLES, handles)
+}
+
+// At most `n` bytes of the data between objects.
+fn some_data(vm: mut Vm, this: Ref, n: i32) -> List<u8> ! Thrown {
+    if not try next_block(mut vm, this) {
+        return []
+    }
+    let left = vm.peek_i(this, LEFT)
+    let take = n.min(left)
+    let got = try raw(mut vm, this, usize.wrap(take))
+    vm.put_i(this, LEFT, left - take)
+    return got
+}
+
+fn data(vm: mut Vm, this: Ref, n: i32) -> List<u8> ! Thrown {
+    var out: List<u8> = []
+    while i32.wrap(out.len()) < n {
+        let want = n - i32.wrap(out.len())
+        let got = try some_data(mut vm, this, want)
+        if got.is_empty() {
+            fail at_end(mut vm)
+        }
+        out.extend(got)
+    }
+    return out
+}
+
+fn data_number(vm: mut Vm, this: Ref, n: i32) -> i64 ! Thrown {
+    return number_in(try data(mut vm, this, n))
+}
+
+// Skips what's left of a class's own data, with every object in it.
+fn skip_rest(vm: mut Vm, this: Ref) ! Thrown {
+    loop {
+        if try next_block(mut vm, this) {
+            let left = vm.peek_i(this, LEFT)
+            _ = try raw(mut vm, this, usize.wrap(left))
+            vm.put_i(this, LEFT, 0)
+            continue
+        }
+        let what = try peek(mut vm, this)
+        if what == i32(TC_ENDBLOCKDATA) {
+            _ = try raw(mut vm, this, 1)
+            return
+        }
+        if what < 0 {
+            fail at_end(mut vm)
+        }
+        _ = try read_one(mut vm, this)
+    }
+}
+
+// The stream.
+
+//@ java/io/ObjectInputStream.<init>(Ljava/io/InputStream;)V
+pub fn init(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    try vm.not_null(inner)
+    vm.put_r(this, INNER, inner)
+    vm.put_i(this, PEEKED, -1)
+    forget(mut vm, this)
+    let start = try raw(mut vm, this, 4)
+    if start != MAGIC.to_list() {
+        fail corrupted(mut vm, "invalid stream header: {start[0]:02X}{start[1]:02X}{start[2]:02X}{start[3]:02X}")
+    }
+    vm.put_i(this, IN_BLOCK, 1)
+}
+
+//@ org/bukkit/util/io/BukkitObjectInputStream.<init>(Ljava/io/InputStream;)V
+pub fn init_bukkit(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    try init(mut vm, this, inner)
+    vm.put_i(this, RESOLVES, 1)
+}
+
+//@ java/io/ObjectInputStream.enableResolveObject(Z)Z
+pub fn enable_resolve(vm: mut Vm, this: Ref, to: bool) -> bool ! Thrown {
+    let was = (try vm.get_i(this, RESOLVES)) != 0
+    vm.put_i(this, RESOLVES, if to { 1 } else { 0 })
+    return was
+}
+
+//@ java/io/ObjectInputStream.resolveObject(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn resolve_object(_this: Ref, o: Ref) -> Ref {
+    return o
+}
+
+//@ org/bukkit/util/io/BukkitObjectInputStream.resolveObject(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn resolve_bukkit(vm: mut Vm, _this: Ref, o: Ref) -> Ref ! Thrown {
+    if not vm.is_a(o, WRAPPER) {
+        return o
+    }
+    let map = vm.peek_r(o, 0)
+    match deserialize_object(mut vm, map) {
+        ok(made) => return made,
+        err(e) => {
+            if e == Thrown.Waiting {
+                fail e
+            }
+            let cause = vm.caught(e)
+            let wrapped = vm.new_throwable(IOEXCEPTION, "Failed to deserialize object")
+            fail Thrown.Ex(try init_cause(mut vm, wrapped, cause))
+        },
+    }
+}
+
+//@ java/io/ObjectInputStream.readObject()Ljava/lang/Object;
+//@ java/io/ObjectInputStream.readUnshared()Ljava/lang/Object;
+pub fn read_object(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    // Data that hasn't been read yet comes before the object.
+    if try next_block(mut vm, this) {
+        let left = vm.peek_i(this, LEFT)
+        let e = vm.new_object(OPTIONAL_DATA_EXCEPTION)
+        vm.put_i(e, 1, left)
+        fail Thrown.Ex(e)
+    }
+    let what = try peek(mut vm, this)
+    if what < 0 {
+        fail at_end(mut vm)
+    }
+    if what == i32(TC_ENDBLOCKDATA) and vm.peek_i(this, DEPTH) > 0 {
+        let e = vm.new_object(OPTIONAL_DATA_EXCEPTION)
+        vm.put_i(e, 2, 1)
+        fail Thrown.Ex(e)
+    }
+    return try read_one(mut vm, this)
+}
+
+//@ java/io/ObjectInputStream.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    let inner = try vm.get_r(this, INNER)
+    vm.put_i(this, LEFT, 0)
+    try (vm.hooks.close)(mut vm, inner)
+}
+
+fn read_one(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let was = vm.peek_i(this, IN_BLOCK)
+    let depth = vm.peek_i(this, DEPTH)
+    vm.put_i(this, IN_BLOCK, 0)
+    vm.put_i(this, DEPTH, depth + 1)
+    let deep = (try vm.deeper(EACH)) - EACH
+    var made = NULL
+    var problem: Thrown? = none
+    match read_any(mut vm, this) {
+        ok(o) => made = o,
+        err(e) => problem = some(e),
+    }
+    vm.back(deep)
+    vm.put_i(this, DEPTH, depth)
+    vm.put_i(this, IN_BLOCK, was)
+    if let e = problem {
+        fail e
+    }
+    return made
+}
+
+fn number_of_next(vm: mut Vm, this: Ref, o: Ref) -> i32 {
+    let handles = vm.peek_r(this, HANDLES)
+    return add_item(mut vm, handles, o)
+}
+
+fn referred(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = i32.wrap(try raw_number(mut vm, this, 4)) - FIRST_HANDLE
+    let handles = vm.peek_r(this, HANDLES)
+    if n < 0 or n >= item_count(vm, handles) {
+        fail corrupted(mut vm, "invalid handle value: {u32.wrap(n + FIRST_HANDLE):08X}")
+    }
+    return item_at(vm, handles, n)
+}
+
+fn read_any(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let what = (try raw(mut vm, this, 1))[0]
+    match what {
+        TC_NULL => return NULL,
+        TC_REFERENCE => return try referred(mut vm, this),
+        TC_STRING | TC_LONGSTRING => {
+            let n = if what == TC_STRING { (try raw_number(mut vm, this, 2)) & 0xFFFF } else { try raw_number(mut vm, this, 8) }
+            if n < 0 or n > i64(i32.MAX) {
+                fail corrupted(mut vm, "invalid string length: {n}")
+            }
+            let bytes = try raw(mut vm, this, usize.wrap(n))
+            let text = try text_in(mut vm, bytes)
+            let made = vm.new_text(text)
+            let at = number_of_next(mut vm, this, made)
+            return try resolved(mut vm, this, at, made)
+        },
+        TC_ARRAY => return try read_array(mut vm, this),
+        TC_ENUM => return try read_enum(mut vm, this),
+        TC_OBJECT => return try read_ordinary(mut vm, this),
+        TC_CLASS => {
+            let about = try read_class(mut vm, this)
+            try vm.not_null(about)
+            let its = name_in(vm, about)
+            let class = try class_for(mut vm, its)
+            _ = number_of_next(mut vm, this, class)
+            return class
+        },
+        TC_CLASSDESC | TC_PROXYCLASSDESC => {
+            fail corrupted(mut vm, "a class's description on its own isn't read here")
+        },
+        TC_EXCEPTION => fail vm.raise(IOEXCEPTION, "writing aborted"),
+        _ => fail corrupted(mut vm, "invalid type code: {what:02X}"),
+    }
+}
+
+// What `resolveObject` makes of an object, which is then the one with its number.
+fn resolved(vm: mut Vm, this: Ref, at: i32, o: Ref) -> Ref ! Thrown {
+    if vm.peek_i(this, RESOLVES) == 0 {
+        return o
+    }
+    let made = try (vm.hooks.resolve_object)(mut vm, this, o)
+    if made != o {
+        let handles = vm.peek_r(this, HANDLES)
+        set_item(mut vm, handles, at, made)
+    }
+    return made
+}
+
+fn text_of(vm: Vm, o: Ref) -> String {
+    if let Text(s) = vm.objects[o.page()].value[o.slot()].data {
+        return s.text.copy()
+    }
+    return ""
+}
+
+fn name_in(vm: Vm, about: Ref) -> String {
+    return text_of(vm, vm.peek_r(about, D_NAME))
+}
+
+fn slots_in(vm: Vm, about: Ref) -> List<Slot> {
+    var out: List<Slot> = []
+    for line in text_of(vm, vm.peek_r(about, D_SLOTS)).lines() {
+        let (desc, name) = line.split_once(" ") else continue
+        out.push(Slot { name: name.copy(), desc: desc.copy() })
+    }
+    return out
+}
+
+// A class's description, or null.
+fn read_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let what = (try raw(mut vm, this, 1))[0]
+    if what == TC_NULL {
+        return NULL
+    }
+    if what == TC_REFERENCE {
+        let had = try referred(mut vm, this)
+        if not vm.is_a(had, READ_CLASS) {
+            fail corrupted(mut vm, "a class's description was expected")
+        }
+        return had
+    }
+    if what != TC_CLASSDESC {
+        fail corrupted(mut vm, "invalid type code: {what:02X}")
+    }
+    let about = vm.new_object(READ_CLASS)
+    let name = try raw_utf(mut vm, this)
+    _ = try raw(mut vm, this, 8)
+    _ = number_of_next(mut vm, this, about)
+    let flags = i32((try raw(mut vm, this, 1))[0])
+    if flags & SC_EXTERNALIZABLE != 0 and flags & SC_SERIALIZABLE != 0 {
+        fail corrupted(mut vm, "{name}: serializable and externalizable flags conflict")
+    }
+    let n = try raw_number(mut vm, this, 2)
+    var lines: List<String> = []
+    for _ in 0..n {
+        let kind = String.from_utf8(try raw(mut vm, this, 1)) ?? "?"
+        let slot = try raw_utf(mut vm, this)
+        var desc = kind.copy()
+        if kind == "L" or kind == "[" {
+            let text = try read_one(mut vm, this)
+            desc = try vm.text(text)
+            if not desc.starts_with(kind) {
+                fail corrupted(mut vm, "invalid type of {slot}: {desc}")
+            }
+        } else if not "BCDFIJSZ".contains(kind) {
+            fail corrupted(mut vm, "invalid type of {slot}: {kind}")
+        }
+        lines.push("{desc} {slot}")
+    }
+    let shown = vm.new_text(name.replace(".", "/"))
+    vm.put_r(about, D_NAME, shown)
+    let slots = vm.new_text(lines.join("\n"))
+    vm.put_r(about, D_SLOTS, slots)
+    vm.put_i(about, 0, flags)
+    try skip_rest(mut vm, this)
+    let above = try read_class(mut vm, this)
+    vm.put_r(about, D_ABOVE, above)
+    return about
+}
+
+// The class called `name`, as the plugin would find it.
+fn class_for(vm: mut Vm, name: String) -> Ref ! Thrown {
+    if name.starts_with("[") {
+        let array = vm.class_named(name)
+        return vm.class_object(array)
+    }
+    let at = vm.classes.position(|c| c.is_known and c.name == name) else fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, name.replace("/", "."))
+    return vm.class_object(i32.wrap(at))
+}
+
+fn read_enum(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let about = try read_class(mut vm, this)
+    try vm.not_null(about)
+    let at = number_of_next(mut vm, this, NULL)
+    let name = try read_one(mut vm, this)
+    let its = name_in(vm, about)
+    let class = try class_for(mut vm, its)
+    match enum_value_of(mut vm, class, name) {
+        ok(constant) => {
+            let handles = vm.peek_r(this, HANDLES)
+            set_item(mut vm, handles, at, constant)
+            return constant
+        },
+        err(e) => {
+            if e == Thrown.Waiting {
+                fail e
+            }
+            let text = try vm.text(name)
+            fail vm.raise(INVALID_OBJECT_EXCEPTION, "enum constant {text} does not exist in class {its.replace("/", ".")}")
+        },
+    }
+}
+
+fn read_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let about = try read_class(mut vm, this)
+    try vm.not_null(about)
+    let name = name_in(vm, about)
+    let n = i32.wrap(try raw_number(mut vm, this, 4))
+    if not name.starts_with("[") or n < 0 {
+        fail corrupted(mut vm, "invalid array: {name}, {n}")
+    }
+    let class = vm.class_named(name)
+    let kind = name[1..2].copy()
+    let each: usize = match kind {
+        "B" | "Z" => 1,
+        "S" | "C" => 2,
+        "I" | "F" => 4,
+        "J" | "D" => 8,
+        _ => 0,
+    }
+    if each == 0 {
+        // Its elements come one by one, so room for all of them is only made as they do.
+        let made = vm.new_array_of(class, [])
+        let at = number_of_next(mut vm, this, made)
+        for _ in 0..n {
+            let x = try read_one(mut vm, this)
+            if let Refs(xs) = mut vm.objects[made.page()].value[made.slot()].data {
+                xs.push(x)
+            }
+        }
+        return try resolved(mut vm, this, at, made)
+    }
+    let bytes = try raw(mut vm, this, usize.wrap(n) * each)
+    var numbers: List<i64> = []
+    for i in 0..usize.wrap(n) {
+        numbers.push(number_in(bytes[i * each..i * each + each]))
+    }
+    let made = vm.new_with(class, match kind {
+        "B" | "Z" => Data.Bytes(numbers.map(|v| i8.wrap(v))),
+        "S" => Data.Shorts(numbers.map(|v| i16.wrap(v))),
+        "C" => Data.Chars(numbers.map(|v| u16.wrap(v))),
+        "I" => Data.Ints(numbers.map(|v| i32.wrap(v))),
+        "J" => Data.Longs(numbers),
+        "F" => Data.Floats(numbers.map(|v| f32.from_bits(u32.wrap(v)))),
+        _ => Data.Doubles(numbers.map(|v| f64.from_bits(u64.wrap(v)))),
+    })
+    let at = number_of_next(mut vm, this, made)
+    return try resolved(mut vm, this, at, made)
+}
+
+// What one of an object's fields was read as.
+struct Got {
+    name: String
+    number: i64 = 0
+    held: Ref = NULL
+}
+
+fn read_ordinary(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let about = try read_class(mut vm, this)
+    if about == NULL {
+        fail corrupted(mut vm, "an object without a class")
+    }
+    let name = name_in(vm, about)
+    var o = try blank(mut vm, name)
+    let at = number_of_next(mut vm, this, o)
+    var levels: List<Ref> = []
+    var next = about
+    while next != NULL {
+        levels.push(next)
+        next = vm.peek_r(next, D_ABOVE)
+    }
+    var got: List<Got> = []
+    for i in (0..levels.len()).rev() {
+        let level = levels[i]
+        let flags = vm.peek_i(level, 0)
+        let its = name_in(vm, level)
+        if flags & SC_EXTERNALIZABLE != 0 {
+            if flags & SC_BLOCK_DATA == 0 {
+                fail corrupted(mut vm, "{its}: an old way to write objects")
+            }
+            if its == "java/time/Ser" {
+                var bytes: List<u8> = []
+                loop {
+                    let part = try some_data(mut vm, this, i32.MAX)
+                    if part.is_empty() {
+                        break
+                    }
+                    bytes.extend(part)
+                }
+                o = try time_from(mut vm, bytes)
+            } else {
+                try (vm.hooks.read_external)(mut vm, o, this)
+            }
+            try skip_rest(mut vm, this)
+            continue
+        }
+        var numbers: List<Got> = []
+        let slots = slots_in(vm, level)
+        for s in slots {
+            if s.is_number() {
+                let v = try raw_number(mut vm, this, usize.wrap(s.size()))
+                numbers.push(Got { name: s.name.copy(), number: v })
+            }
+        }
+        for s in slots {
+            if not s.is_number() {
+                let r = try read_one(mut vm, this)
+                numbers.push(Got { name: s.name.copy(), held: r })
+            }
+        }
+        if flags & SC_WRITE_METHOD != 0 {
+            try read_more(mut vm, this, o, its, mut numbers)
+            try skip_rest(mut vm, this)
+        }
+        got.extend(numbers)
+    }
+    let made = try finished(mut vm, o, name, got)
+    let handles = vm.peek_r(this, HANDLES)
+    if made != o or item_at(vm, handles, at) != made {
+        set_item(mut vm, handles, at, made)
+    }
+    return try resolved(mut vm, this, at, made)
+}
+
+fn number_named(got: List<Got>, name: str) -> i64 {
+    for g in got {
+        if g.name == name {
+            return g.number
+        }
+    }
+    return 0
+}
+
+fn held_named(got: List<Got>, name: str) -> Ref {
+    for g in got {
+        if g.name == name {
+            return g.held
+        }
+    }
+    return NULL
+}
+
+// An object to fill in. One that Java replaces when it's read is one that stands for it until then.
+fn blank(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let made = match name {
+        "java/util/ArrayList" => vm.new_list([]),
+        "java/util/LinkedList" => vm.new_with(LINKED_LIST, Data.Items(Items { list: [] })),
+        "java/util/ArrayDeque" => vm.new_object(ARRAY_DEQUE),
+        "java/util/HashMap" => new_table(mut vm, HASH_MAP, false),
+        "java/util/LinkedHashMap" => new_table(mut vm, LINKED_HASH_MAP, true),
+        "java/util/HashSet" => new_table(mut vm, HASH_SET, false),
+        "java/util/LinkedHashSet" => new_table(mut vm, LINKED_HASH_SET, true),
+        "java/util/TreeMap" => vm.new_object(TREE_MAP),
+        "java/util/TreeSet" => vm.new_object(TREE_SET),
+        "java/util/EnumMap" => vm.new_object(ENUM_MAP),
+        "java/util/UUID" => vm.new_object(UUID),
+        "java/util/Date" => vm.new_object(DATE),
+        "java/sql/Timestamp" => vm.new_object(TIMESTAMP),
+        "java/sql/Date" => vm.new_object(SQL_DATE),
+        "java/sql/Time" => vm.new_object(TIME),
+        "java/io/File" => vm.new_object(FILE),
+        "java/math/BigInteger" => vm.new_object(BIG_INTEGER),
+        "java/util/concurrent/atomic/AtomicInteger" => vm.new_object(ATOMIC_INTEGER),
+        "java/util/concurrent/atomic/AtomicLong" => vm.new_object(ATOMIC_LONG),
+        "java/util/concurrent/atomic/AtomicBoolean" => vm.new_object(ATOMIC_BOOLEAN),
+        _ => {
+            if known(name) == none {
+                fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, name.replace("/", "."))
+            }
+            vm.new_object(SERIAL_PROXY)
+        },
+    }
+    if name == "java/util/ArrayDeque" {
+        queue_init(mut vm, made)
+    }
+    return made
+}
+
+fn count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let n = i32.wrap(try data_number(mut vm, this, 4))
+    if n < 0 {
+        fail vm.raise(INVALID_OBJECT_EXCEPTION, "Illegal size: {n}")
+    }
+    return n
+}
+
+// The next object, which has to be there.
+fn element(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let what = try peek(mut vm, this)
+    if what == i32(TC_ENDBLOCKDATA) or what < 0 {
+        fail at_end(mut vm)
+    }
+    return try read_one(mut vm, this)
+}
+
+// What a library class's `readObject` reads after its fields.
+fn read_more(vm: mut Vm, this: Ref, o: Ref, name: String, got: mut List<Got>) ! Thrown {
+    match name {
+        "java/util/ArrayList" | "java/util/LinkedList" | "java/util/ArrayDeque" => {
+            let first = try count(mut vm, this)
+            // An ArrayList has its size among its fields, and this is only how much room it had.
+            let n = if name == "java/util/ArrayList" { i32.wrap(number_named(got, "size")) } else { first }
+            for _ in 0..n {
+                let x = try element(mut vm, this)
+                _ = try (vm.hooks.add)(mut vm, o, x)
+            }
+        },
+        "java/util/HashSet" => {
+            _ = try data(mut vm, this, 8)
+            for _ in 0..try count(mut vm, this) {
+                let x = try element(mut vm, this)
+                _ = try (vm.hooks.add)(mut vm, o, x)
+            }
+        },
+        "java/util/TreeSet" => {
+            let order = try element(mut vm, this)
+            if order == NULL {
+                set_init(mut vm, o)
+            } else {
+                set_init_order(mut vm, o, order)
+            }
+            for _ in 0..try count(mut vm, this) {
+                let x = try element(mut vm, this)
+                _ = try (vm.hooks.add)(mut vm, o, x)
+            }
+        },
+        "java/util/HashMap" | "java/util/TreeMap" | "java/util/EnumMap" => {
+            if name == "java/util/HashMap" {
+                _ = try data(mut vm, this, 4)
+            } else if name == "java/util/EnumMap" {
+                try init_enum(mut vm, o, held_named(got, "keyType"))
+            } else if held_named(got, "comparator") == NULL {
+                tree_init(mut vm, o)
+            } else {
+                init_order(mut vm, o, held_named(got, "comparator"))
+            }
+            for _ in 0..try count(mut vm, this) {
+                let k = try element(mut vm, this)
+                let v = try element(mut vm, this)
+                _ = try (vm.hooks.map_put)(mut vm, o, k, v)
+            }
+        },
+        "java/util/CollSer" => {
+            for _ in 0..try count(mut vm, this) {
+                let x = try element(mut vm, this)
+                got.push(Got { name: "", held: x })
+            }
+        },
+        "java/util/Date" => {
+            let time = try data_number(mut vm, this, 8)
+            vm.put_l(o, 0, time)
+        },
+        _ => {},
+    }
+}
+
+fn need_array(vm: mut Vm, o: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(o)
+    if let Refs(xs) = vm.objects[o.page()].value[o.slot()].data {
+        return xs.copy()
+    }
+    fail vm.raise(INVALID_OBJECT_EXCEPTION, "an array was expected")
+}
+
+// The object once it's all read.
+fn finished(vm: mut Vm, o: Ref, name: String, got: List<Got>) -> Ref ! Thrown {
+    let v = number_named(got, "value")
+    return match name {
+        "java/lang/Integer" => box_int(mut vm, i32.wrap(v)),
+        "java/lang/Long" => box_long(mut vm, v),
+        "java/lang/Short" => short_box(mut vm, i16.wrap(v)),
+        "java/lang/Byte" => byte_box(mut vm, i8.wrap(v)),
+        "java/lang/Float" => box_float(mut vm, f32.from_bits(u32.wrap(v))),
+        "java/lang/Double" => box_double(mut vm, f64.from_bits(u64.wrap(v))),
+        "java/lang/Boolean" => box_bool(mut vm, v != 0),
+        "java/lang/Character" => char_box(mut vm, u16.wrap(v)),
+        "java/util/concurrent/atomic/AtomicInteger" | "java/util/concurrent/atomic/AtomicLong" | "java/util/concurrent/atomic/AtomicBoolean" => {
+            vm.put_l(o, 0, v)
+            o
+        },
+        "java/util/UUID" => {
+            vm.put_l(o, 0, number_named(got, "mostSigBits"))
+            vm.put_l(o, 1, number_named(got, "leastSigBits"))
+            o
+        },
+        "java/sql/Timestamp" => {
+            vm.put_l(o, 1, number_named(got, "nanos"))
+            o
+        },
+        "java/io/File" => {
+            try vm.not_null(held_named(got, "path"))
+            vm.put_r(o, 0, held_named(got, "path"))
+            o
+        },
+        "java/net/URI" => {
+            let text = try vm.text(held_named(got, "string"))
+            try new_uri(mut vm, text)
+        },
+        "java/math/BigInteger" => {
+            try init_magnitude(mut vm, o, i32.wrap(number_named(got, "signum")), held_named(got, "magnitude"))
+            o
+        },
+        "java/math/BigDecimal" => {
+            let n = held_named(got, "intVal")
+            try vm.not_null(n)
+            if not vm.is_a(n, BIG_INTEGER) {
+                fail vm.raise(INVALID_OBJECT_EXCEPTION, "a BigDecimal without its number")
+            }
+            let digits = try big_in(vm, n)
+            new_decimal(mut vm, Decimal { n: digits, scale: i32.wrap(number_named(got, "scale")) })
+        },
+        "java/util/Arrays$ArrayList" => try as_list(mut vm, held_named(got, "a")),
+        "java/util/Collections$EmptyList" => empty_list(mut vm),
+        "java/util/Collections$EmptySet" => empty_set(mut vm),
+        "java/util/Collections$EmptyMap" => empty_map(mut vm),
+        "java/util/Collections$SingletonList" => singleton_list(mut vm, held_named(got, "element")),
+        "java/util/Collections$SingletonSet" => try singleton(mut vm, held_named(got, "element")),
+        "java/util/Collections$SingletonMap" => try singleton_map(mut vm, held_named(got, "k"), held_named(got, "v")),
+        "java/util/Collections$UnmodifiableCollection" => try unmodifiable_collection(mut vm, held_named(got, "c")),
+        "java/util/Collections$UnmodifiableList" => try unmodifiable_list(mut vm, held_named(got, "list")),
+        "java/util/Collections$UnmodifiableSet" => try unmodifiable_set(mut vm, held_named(got, "c")),
+        "java/util/Collections$UnmodifiableMap" => try unmodifiable_map(mut vm, held_named(got, "m")),
+        "java/util/CollSer" => {
+            var all: List<Ref> = []
+            for g in got {
+                if g.name.is_empty() {
+                    all.push(g.held)
+                }
+            }
+            let tag = number_named(got, "tag") & 0xFF
+            if tag == 3 {
+                let map = new_table(mut vm, LINKED_HASH_MAP, true)
+                for i in 0..all.len() / 2 {
+                    _ = try (vm.hooks.map_put)(mut vm, map, all[i * 2], all[i * 2 + 1])
+                }
+                try map_copy_of(mut vm, map)
+            } else {
+                let array = vm.new_array_of(OBJECT_ARRAY, all)
+                if tag == 2 { try set_of(mut vm, array) } else { try list_of(mut vm, array) }
+            }
+        },
+        "java/util/EnumSet$SerializationProxy" => {
+            let set = try enum_set_none(mut vm, held_named(got, "elementType"))
+            for x in try need_array(mut vm, held_named(got, "elements")) {
+                _ = try (vm.hooks.add)(mut vm, set, x)
+            }
+            set
+        },
+        "com/google/common/collect/ImmutableMap$SerializedForm" => {
+            let map = new_table(mut vm, LINKED_HASH_MAP, true)
+            let keys = try need_array(mut vm, held_named(got, "keys"))
+            let values = try need_array(mut vm, held_named(got, "values"))
+            for (k, x) in keys.zip(values) {
+                _ = try (vm.hooks.map_put)(mut vm, map, k, x)
+            }
+            map
+        },
+        "com/google/common/collect/ImmutableList$SerializedForm" => {
+            let all = try need_array(mut vm, held_named(got, "elements"))
+            vm.new_list(all)
+        },
+        "org/bukkit/util/io/Wrapper" => {
+            let w = vm.new_object(WRAPPER)
+            vm.put_r(w, 0, held_named(got, "map"))
+            w
+        },
+        _ => o,
+    }
+}
+
+// Data between objects.
+
+//@ java/io/ObjectInputStream.read()I
+pub fn read_byte(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let got = try some_data(mut vm, this, 1)
+    return if got.is_empty() { -1 } else { i32(got[0]) }
+}
+
+//@ java/io/ObjectInputStream.read([BII)I
+pub fn read_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    try check_part(mut vm, to, off, len)
+    if len == 0 {
+        return 0
+    }
+    let got = try some_data(mut vm, this, len)
+    put_in(mut vm, to, off, got)
+    return if got.is_empty() { -1 } else { i32.wrap(got.len()) }
+}
+
+fn check_part(vm: mut Vm, to: Ref, off: i32, len: i32) ! Thrown {
+    let size = try vm.array_length(to)
+    if off < 0 or len < 0 or off > size - len {
+        fail Thrown.Ex(vm.new_object(INDEX_OUT_OF_BOUNDS_EXCEPTION))
+    }
+}
+
+fn put_in(vm: mut Vm, to: Ref, off: i32, bytes: List<u8>) {
+    if let Bytes(xs) = mut vm.objects[to.page()].value[to.slot()].data {
+        for (i, b) in bytes.enumerate() {
+            xs[usize.wrap(off) + i] = i8.wrap(b)
+        }
+    }
+}
+
+//@ java/io/ObjectInputStream.available()I
+pub fn available(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return if try next_block(mut vm, this) { vm.peek_i(this, LEFT) } else { 0 }
+}
+
+//@ java/io/ObjectInputStream.readFully([BII)V
+pub fn read_fully_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) ! Thrown {
+    try check_part(mut vm, to, off, len)
+    let got = try data(mut vm, this, len)
+    put_in(mut vm, to, off, got)
+}
+
+//@ java/io/ObjectInputStream.readFully([B)V
+pub fn read_fully(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let n = try vm.array_length(to)
+    try read_fully_part(mut vm, this, to, 0, n)
+}
+
+//@ java/io/ObjectInputStream.skipBytes(I)I
+pub fn skip_bytes(vm: mut Vm, this: Ref, n: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    var skipped = 0
+    while skipped < n {
+        let want = n - skipped
+        let got = try some_data(mut vm, this, want)
+        if got.is_empty() {
+            break
+        }
+        skipped += i32.wrap(got.len())
+    }
+    return skipped
+}
+
+//@ java/io/ObjectInputStream.readBoolean()Z
+pub fn read_boolean(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return (try data_number(mut vm, this, 1)) != 0
+}
+
+//@ java/io/ObjectInputStream.readByte()B
+pub fn read_signed(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    try vm.not_null(this)
+    return i8.wrap(try data_number(mut vm, this, 1))
+}
+
+//@ java/io/ObjectInputStream.readUnsignedByte()I
+pub fn read_unsigned(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(try data_number(mut vm, this, 1)) & 0xFF
+}
+
+//@ java/io/ObjectInputStream.readShort()S
+pub fn read_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    try vm.not_null(this)
+    return i16.wrap(try data_number(mut vm, this, 2))
+}
+
+//@ java/io/ObjectInputStream.readUnsignedShort()I
+pub fn read_unsigned_short(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(try data_number(mut vm, this, 2)) & 0xFFFF
+}
+
+//@ java/io/ObjectInputStream.readChar()C
+pub fn read_char(vm: mut Vm, this: Ref) -> u16 ! Thrown {
+    try vm.not_null(this)
+    return u16.wrap(try data_number(mut vm, this, 2))
+}
+
+//@ java/io/ObjectInputStream.readInt()I
+pub fn read_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(try data_number(mut vm, this, 4))
+}
+
+//@ java/io/ObjectInputStream.readLong()J
+pub fn read_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return try data_number(mut vm, this, 8)
+}
+
+//@ java/io/ObjectInputStream.readFloat()F
+pub fn read_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    try vm.not_null(this)
+    return f32.from_bits(u32.wrap(try data_number(mut vm, this, 4)))
+}
+
+//@ java/io/ObjectInputStream.readDouble()D
+pub fn read_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return f64.from_bits(u64.wrap(try data_number(mut vm, this, 8)))
+}
+
+//@ java/io/ObjectInputStream.readUTF()Ljava/lang/String;
+pub fn read_utf(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let n = i32.wrap(try data_number(mut vm, this, 2)) & 0xFFFF
+    let bytes = try data(mut vm, this, n)
+    let text = try text_in(mut vm, bytes)
+    return vm.new_text(text)
+}
+
+//@ java/io/ObjectInputStream.readLine()Ljava/lang/String;
+pub fn read_line(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var line: List<u8> = []
+    var is_there = false
+    loop {
+        let got = try some_data(mut vm, this, 1)
+        if got.is_empty() {
+            break
+        }
+        is_there = true
+        if got[0] == b'\n' {
+            break
+        }
+        if got[0] != b'\r' {
+            line.push(got[0])
+        }
+    }
+    return if is_there { vm.new_text(decode_as(line, Coding.Latin1)) } else { NULL }
+}
