@@ -94,7 +94,7 @@ With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 29 ca
 grant = ["net_http"]
 ```
 
-In that mode an ID in `trusted-plugins` gets them without a grant, except the six that always need one. The [reference](../../docs/plugins/api/README.md#capabilities) lists which are granted on request, and [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md) has the rules. Without the strict setting, the server logs at startup which of the 18 a plugin got without a grant.
+In that mode an ID in `trusted-plugins` gets them without a grant, except the eight that always need one. The [reference](../../docs/plugins/api/README.md#capabilities) lists which are granted on request, and [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md) has the rules. Without the strict setting, the server logs at startup which of the 20 a plugin got without a grant.
 
 ## Versions
 

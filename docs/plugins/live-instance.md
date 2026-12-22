@@ -449,7 +449,7 @@ A plugin's `data/` folder is a [data pack](registries.md#in-a-data-pack) with it
 | `live_resources` | The files in a folder of every pack, such as `create:recipe` or `create:recipe/crafting`. |
 | `live_resource` | One file, from the highest pack that has it. |
 | `live_tag` | What's in a tag, as runtime IDs. |
-| `live_data_fix` | Brings a structure, a text or a block state from an older version of the game up to this one's. |
+| `live_data_fix` | Brings a structure, a text, a block state or a stack from an older version of the game up to this one's. |
 
 Read what you need at `start` and again at `reload`, not in every tick. Both can read files of the plugin's own that vanilla has no use for, such as recipes of its own machines. A name nothing has gives `not_found`, and it's easy to log that and never look, so have a test look up every tag, sound and advancement the code names.
 
