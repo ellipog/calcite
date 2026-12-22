@@ -43,7 +43,7 @@ Inga särskrivningar. Står ett kodnamn, en förkortning eller en siffra i ordet
 | Pregen radie | radien för förgenerering |
 
 ### 5. Rör aldrig platshållare och kod
-Dessa ska stå exakt som i originalet: `{name}`, `{ms}`, kommandon (`/pregen`, `/calcite language`), inställningsnycklar (`hot-restart`, `eula=true`), filnamn, sökvägar, flaggor (`--no-backup`), API-namn, exempel, länkmål och ankare. Platshållarna får flyttas dit de passar i den svenska meningen. Rubriker i dokumentationen behåller det engelska ankaret med `{#...}`.
+Dessa ska stå exakt som i originalet: `{name}`, `{ms}`, kommandon (`/pregen`, `/language`), inställningsnycklar (`hot-restart`, `eula=true`), filnamn, sökvägar, flaggor (`--no-backup`), API-namn, exempel, länkmål och ankare. Platshållarna får flyttas dit de passar i den svenska meningen. Rubriker i dokumentationen behåller det engelska ankaret med `{#...}`.
 
 ### 6. Använd svenskt talformat
 Decimaltal får kommatecken, och tusental skiljs med mellanslag (hårt mellanslag i koden). Mellanslag före % och före enheter. Koden delar formatering med norskan (`nb_group`, `display_number`, `spacesUnits`).

@@ -48,7 +48,7 @@ Resultado: `bytes`. A pilha de itens em NBT, vazia se o slot estiver vazio.
 
 ## inventory_set
 
-Coloca uma pilha de itens em um slot.
+Coloca uma pilha de itens em um slot. Retorna `denied` para um instantâneo somente para leitura, como o de `inventory_click`, e `conflict` para o inventário de um jogador depois de `player_grant_items` na mesma chamada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## inventory_open_virtual
 
-Enfileira a abertura de uma tela de baú, bigorna ou funil sem bloco associado. Os cliques emitem `inventory_click` sem mover itens.
+Enfileira a abertura de uma tela de baú, bigorna ou funil sem bloco associado. Os cliques emitem `inventory_click` sem mover itens. Retorna `unsupported` para outro tipo de menu e `denied` em um manipulador de `container_open` ou `container_close`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

@@ -62,9 +62,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks desde a criação do mundo, o tempo de jogo do vanilla. | `unsupported` nas threads de trabalho de worldgen. |
 | `server_now_millis` | Milissegundos desde a época Unix, lidos uma vez no início do tick e gravados, para que todas as chamadas no tick vejam o mesmo horário. Não disponível em worldgen. | |
 | `server_players` | Um `PlayerInfo` para cada jogador online no início do tick, em uma ordem fixa. Não disponível em worldgen. | `wrong_phase` onde o host não tem diretório de jogadores, como durante o carregamento. |
-| `server_broadcast` | Envia uma mensagem do sistema ao console e a todos os jogadores online, ou apenas aos que têm a permissão. Só nos escopos region e global. | |
+| `server_broadcast` | Envia uma mensagem do sistema ao console e a todos os jogadores online, ou apenas aos que têm a permissão. Só nos escopos region e global. | `bad_argument` se os bytes não forem um componente de texto ou a permissão não for um nó válido. |
 | `server_protocol` | A versão de protocolo que o servidor usa. | |
-| `server_game_version` | A versão do Minecraft, como `26.4`. | |
+| `server_game_version` | A versão do Minecraft, como `26.4.1`. | |
 | `random_u64` | 64 bits do fluxo do próprio plugin nesta região, na instância global ou neste estágio de chunk. Não disponível no escopo net. | |
 | `random_bytes` | `len` bytes do mesmo fluxo. Não disponível no escopo net. | `bad_argument` acima de 65.536 bytes. |
 
@@ -80,7 +80,7 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. As propriedades omitidas ficam com o valor padrão. | `not_found` para um bloco que não existe. `bad_argument` para um texto que não pode ser lido. `wrong_phase` durante o carregamento para um bloco personalizado cujos estados ainda não foram dados. |
 | `block_state_name` | Um estado de bloco escrito com todas as propriedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` depois do último estado. |
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
-| `text_plain` | O texto simples de um componente. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
+| `text_plain` | O texto simples de um componente, com as traduções em inglês, como o servidor as escreve no log. Uma chave que o vanilla não tem dá o texto alternativo do componente, ou a própria chave. Enquanto os plugins carregam na inicialização, os textos do vanilla ainda não foram lidos, então uma tradução sempre dá o texto alternativo ou a chave dela. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
 
 Ainda não estão no host: `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
 

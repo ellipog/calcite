@@ -32,7 +32,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 ## provider_call_next
 
-現在の操作でチェーンの次のプロバイダーを実行します。他のプラグインのラッパー、置き換え、またはバニラの実装です。操作につき一度まで。`combat` 操作では `provider_call_vanilla` の実行前に限ります。
+現在の操作でチェーンの次のプロバイダーを実行します。他のプラグインのラッパー、置き換え、またはバニラの実装です。操作につき一度まで。`mob_ai` と `block_rules` 以外では `provider_call_vanilla` の実行前に限ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 ## provider_call_vanilla
 
-チェーンの残りを飛ばし、現在の操作のバニラ実装を実行します。操作につき一度まで。`combat` 操作では `provider_call_next` の実行前に限ります。
+チェーンの残りを飛ばし、現在の操作のバニラ実装を実行します。操作につき一度まで。`mob_ai` と `block_rules` 以外では `provider_call_next` の実行前に限ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

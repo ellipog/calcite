@@ -51,7 +51,7 @@ players = "no_client_install"
 - `license`: リリースのライセンス。256 バイト以内の SPDX ライセンス式で、`MIT` や `Apache-2.0 OR MIT` のように書きます。Mod の移植版の上流のライセンスは引き続き `license_or_permission` に書きます。
 - `notes`: このリリースの変更点。2000 文字以内で、複数行にできます。
 - `description_file`: アーカイブの `assets/` ディレクトリにある Markdown ファイル（`assets/description.md` など）で、ディレクトリのページでプラグインを説明します。UTF-8 で 20000 文字以内、タブと改行を除いてほかのテキストと同じ文字の規則に従います。ディレクトリはアップロード時にこれを確認してエントリの横に表示しますが、署名されたエントリには含まれません。
-- `translations_file`: `assets/translations.json` など、`assets/` に置く任意の UTF-8 JSON ファイルです。Studio から掲載情報のテーブルと一緒に書き出せます。`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv` をキーにします（例: `{"ja":{"summary":"拠点を保存する"}}`）。言語ごとに `name`、`summary`、Markdown の `description` を個別に上書きでき、省略した項目には既定の文章が使われます。ディレクトリはバンドルと一緒に翻訳を検証、審査し、署名付きエントリとは別に公開します。
+- `translations_file`: `assets/translations.json` など、`assets/` に置く任意の UTF-8 JSON ファイルです。Studio から掲載情報のテーブルと一緒に書き出せます。`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv` をキーにします（例: `{"es":{"summary":"Guarda tus hogares"}}`）。言語ごとに `name`、`summary`、Markdown の `description` を個別に上書きでき、省略した項目には既定の文章が使われます。ディレクトリはバンドルと一緒に翻訳を検証、審査し、署名付きエントリとは別に公開します。
 - `commands`: ディレクトリのページに載せる、プラグインのコマンドの使い方です。16 個まで、重複なし、それぞれ 128 文字以内で、`/` とコマンド名で始まります（`/home set <name>` など）。
 - `trailer`: プラグインの動画があるページへの `https://` リンクで、パスが必要です。規則は `homepage` と同じです。ディレクトリのページはこれにリンクし、再生はしません。説明と同じく、`commands` と `trailer` は署名されたエントリには含まれません。
 - `[[directory.compatibility]]`（1 行以上）: リリースが対応する Minecraft のバージョンとプロトコル、および動作する Calcite のバージョン。`plugin.toml` で `mc_version` や `protocol` を指定している場合、すべての行がそれに一致する必要があります。`players` は `no_client_install` か、プレイヤーが導入する Mod を示す `[directory.compatibility.players]` テーブルです。このテーブルには `mod`、`mod_version`、`loader`、`loader_version` と、Mod 名とバージョンを並べた省略可能な `dependencies` テーブルを書きます。エントリの各行には `[dependencies]` の必須依存関係が入ります。
@@ -106,19 +106,19 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 サーバーを停止し、`package.calcite` だけをサーバーディレクトリ内の `plugins/hello.calcite` にコピーします。展開は不要です。重複検出を避けるため、同じ ID の単体ライブラリ、ソースディレクトリ、古いパッケージは `plugins/` の外に置きます。
 
-サーバーを起動します。デフォルトでは、信頼リストにないバンドルは `plugin.wasm` を優先します。`require-trusted-plugins=true` の場合は、ネイティブで実行するにはマニフェスト ID を `trusted-plugins` に追加するか、`wasm-plugins` で WASM を選びます。`trusted-source-plugins` はローカルのソースビルド専用です。
+サーバーを起動します。デフォルトでは、信頼リストにないバンドルは、`plugin.wasm` があればそれを、なければネイティブライブラリを実行します。`require-trusted-plugins=true` の場合は、マニフェスト ID を `trusted-plugins` に追加してネイティブライブラリを許可するか、`wasm-plugins` で WASM ビルドを選びます。`trusted-source-plugins` が許可するのは、ローカルでの `--safe-only` のソースビルドだけです。[calcite.properties](../guide/configuration.md#plugins) を参照してください。
 
-ライブラリを開いた時点でネイティブコードが実行されることがあります。`trusted-plugins` は `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` 以外の要求された権限を付与し、特定のファイルではなく ID を信頼します。バイナリを信頼できる場合に限り、カンマ区切りのリストに ID を追加します（空の場合は `trusted-plugins=hello`）。差し替えるたびに新しいファイルを検証してから再起動し、起動ログで `hello` がネイティブランタイムで読み込まれたことを確認します。
+ネイティブコードはサンドボックスなしで動き、ライブラリを開いた時点で実行されることがあります。デフォルトでは、リストにあるかどうかにかかわらず、どのプラグインにも要求した権限が付与されます。`require-trusted-plugins=true` の場合、`trusted-plugins` は `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` 以外の要求されたすべての権限を付与します。信頼するのは ID で、特定のファイルではありません。ネイティブバイナリは、差し替えるものも含めて、インストールする前に必ず検証してください。
 
-## プレイヤーのランク
+## プレイヤーのランク {#player-ranks}
 
 ネイティブと WASM のプラグインでは `player_join` またはグローバルの `tick_start` を使えます。成功した呼び出しの変更はティックの前に順番に反映されます。イベントまたは `server_players` からプレイヤーハンドルを取得します。各設定を解除できるのは最後に設定したプラグインだけです。
 
 - `virtual` があれば、`player_set_prefix(player, "[Mod] ")` で署名付きチャットの送信者名とタブ一覧の名前に接頭辞を付け、頭上の名前の上に別のラベルを表示できます。署名対象の本文やチームのルールは変わりません。`""` で解除します。
 - `world_write` で `team_create("blue")` と `team_format("blue", 9, "[B] ", "!")` を呼び、永続的なチームを作成、設定します。`player_set_team(player, "blue")` で所属を変更し、`""` で脱退します。`team_remove("blue")` はチームを削除します。色は 0 から 15、リセットは -1 です。
-- `ranks` プラグインでは `session_op` を要求し、`plugins/capabilities.toml` の `[plugins.ranks]` に `grant = ["session_op"]` を設定します。`player_admin` だけでは使えません。`player_set_op_level(player, 0)` は管理者権限を一時停止します。レベル 1 から 4 では永続的な変更を行うコマンドも実行できる場合があります。`player_clear_op_level(player)`、切断、アンロードで `ops.json` の現在のレベルに戻ります。一時的なレベルは保存されません。
+- `player_set_op_level` には `session_op` を要求します。`player_admin` だけでは使えません。`require-trusted-plugins=true` の場合、`ranks` という名前のプラグインには、さらに `plugins/capabilities.toml` の `[plugins.ranks]` に `grant = ["session_op"]` が必要です。`player_set_op_level(player, 0)` は管理者権限を一時停止します。レベル 1 から 4 は実際のコマンド権限を与え、永続的な変更を行うコマンドも実行できるようになります。`player_clear_op_level(player)`、切断、アンロードで `ops.json` の現在のレベルに戻ります。一時的なレベルは保存されません。
 
-## MCP で公開する
+## MCP で公開する {#publish-through-mcp}
 
 ディレクトリにサインインしてクリエイターキーを発行します。HTTP クライアントは `POST /mcp` に Bearer トークンを送ります。stdio を使う場合は `calx build src/directory/agent.calx -o build/directory-agent` でエージェントをビルドし、MCP の完全な URL、キーファイルの絶対パス、専用の信頼できるバンドルディレクトリの絶対パスを指定します。ループバック以外では HTTPS を使います。
 

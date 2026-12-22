@@ -32,7 +32,7 @@ Resultado: [`handle:provider`](README.md#handles). La reclamación.
 
 ## provider_call_next
 
-Ejecuta el siguiente proveedor de la cadena para la operación actual: un envoltorio de otro plugin, un reemplazo o vanilla. Una vez por operación, y en una operación `combat` solo si no se ejecutó `provider_call_vanilla`.
+Ejecuta el siguiente proveedor de la cadena para la operación actual: un envoltorio de otro plugin, un reemplazo o vanilla. Una vez por operación, y fuera de `mob_ai` y `block_rules` solo si no se ejecutó `provider_call_vanilla`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultado: `bytes`. La salida de la operación.
 
 ## provider_call_vanilla
 
-Ejecuta la implementación de vanilla de la operación actual y omite el resto de la cadena. Una vez por operación, y en una operación `combat` solo si no se ejecutó `provider_call_next`.
+Ejecuta la implementación de vanilla de la operación actual y omite el resto de la cadena. Una vez por operación, y fuera de `mob_ai` y `block_rules` solo si no se ejecutó `provider_call_next`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -13,7 +13,9 @@ calx build --target wasm32 --release mob_ai_showcase.calx -o plugin.wasm
 
 Copy `mob_ai_showcase.toml` to `plugin.toml` in a staging folder named `mob_ai_showcase`. Add `plugin.wasm` at its root and the native library at `native/<system>.<ext>`, for example `native/linux-x64.so`. Run `calcite --pack-plugin mob_ai_showcase` on that folder and install the resulting `mob_ai_showcase.calcite` in the server's `plugins/`.
 
-For native use, list `mob_ai_showcase` in `trusted-plugins`. For WASM instead, enable Wasmtime, list `mob_ai_showcase` in `wasm-plugins`, and grant `providers` in `plugins/capabilities.toml`:
+By default the server runs the bundle's `plugin.wasm`. To run the native library instead, list `mob_ai_showcase` in `trusted-plugins`.
+
+With `require-trusted-plugins=true`, either list it in `trusted-plugins`, or list it in `wasm-plugins` and grant `providers` in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.mob_ai_showcase]

@@ -49,26 +49,64 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 调用 {#calls}
 
+每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。
+
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | `out_of_region`, `bad_argument`. |
-| `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列并返回句柄。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove(entity)` | 移除非玩家实体，不杀死实体，也不掉落物品。 | `denied`, `stale_handle`, `out_of_region`. |
-| `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_set_velocity(entity, velocity)` | 设置速度。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove_effect(entity, effect)` | 移除状态效果。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `stale_handle`, `out_of_region`。 |
-| `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。需要 `world_write`。 | `stale_handle`, `out_of_region`, `denied`。 |
+| `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。 |
+| `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列，与 `/summon` 相同，并返回句柄。`nbt` 是包含额外数据的 NBT 复合标签，也可以为空。 | 类型不能召唤，或和平难度不允许该类型时返回 `denied`。位置在世界之外，或 `nbt` 带有 `Passengers` 时返回 `bad_argument`。`out_of_region`。在 `mob_ai` 调用中返回 `wrong_phase`；死亡发生在实体刻更新期间时，在 `"player_death"` 处理函数中也返回 `wrong_phase`。 |
+| `entity_remove(entity)` | 移除非玩家实体，不杀死实体，也不掉落物品。 | 对玩家返回 `denied`。`out_of_region`。 |
+| `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | 位置在世界之外，或角度不是有限值时返回 `bad_argument`。世界句柄有问题时返回 `bad_handle` 或 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`。`out_of_region`。 |
+| `entity_set_velocity(entity, velocity)` | 设置速度，单位为格每游戏刻。 | 某个轴的值不是有限值，或绝对值超过 10 时返回 `bad_argument`。`out_of_region`。 |
+| `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
+| `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。`duration` 以游戏刻为单位，-1 表示无限。`flags`：1 环境效果，2 显示粒子，4 显示图标。 | 持续时间为 0 或小于 -1、放大等级不在 0 到 255 之间，或使用其他标志时返回 `bad_argument`。`out_of_region`。 |
+| `entity_remove_effect(entity, effect)` | 移除状态效果。 | 传入的不是状态效果时返回 `bad_argument`。`out_of_region`。 |
+| `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `out_of_region`。超过 1 MiB 时返回 `budget_exceeded`。 |
+| `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。 | 对玩家返回 `denied`。字节不是单个 NBT 标签时返回 `bad_layout`，不是复合标签时返回 `bad_argument`。`out_of_region`。超过 1 MiB 时返回 `budget_exceeded`。 |
+
+在不能更改实体的调用中（例如权限检查），这些更改还会返回 `wrong_phase`。在 `"mob_ai"` 调用中，对已存在实体的更改只对正在行动的生物有效（[生物 AI](providers.md#mob-ai)）。
 
 读取包含玩家的 NBT 和自定义实体保留的键。合并会保留实体的 UUID，与命令一样不能修改玩家。选择器接受已注册的类型，例如 `@e[type=my_plugin:wisp]`。如果保留键与自定义数据槽同名，且其值符合该槽的编解码器，就用该值填充数据槽。
 
+下面的插件会让玩家点击的钟周围 8 格内的所有生物发光：
+
+```calx
+import calcite.{AbiError, BlockBox, BlockPos, Entity, REGISTRY_MOB_EFFECT, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bellglow", name: "Bell glow", version: "0.1.0")
+pub struct BellGlow {
+    ring: Ring
+}
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+
+@on("player_interact_block")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let here = try ctx.player_location(player)
+    let world = World { raw: here.world }
+    let clicked = try ctx.block_state_name(try ctx.block_get(world, at))
+    if not clicked.starts_with("minecraft:bell") { return }
+    let glowing = try ctx.id_resolve(REGISTRY_MOB_EFFECT, String("minecraft:glowing"))
+    let box = BlockBox { min_x: at.x - 8, min_y: at.y - 8, min_z: at.z - 8, max_x: at.x + 8, max_y: at.y + 8, max_z: at.z + 8 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & LIVING == 0 or near.flags & PLAYER != 0 { continue }
+        try ctx.entity_add_effect(Entity { raw: near.entity }, glowing, 200, 0, 0)
+    }
+}
+```
+
+它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
+
 ## 自定义实体类型 {#custom-entity-types}
 
-插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它目前还不会自己移动。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。
+插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。
 
 通过[重映射](raw-packets.md#registry-remapping)认识自定义类型的客户端会收到该类型。其他客户端在 `add_entity` 中收到原版 `template`，省略时则不会收到该实体。没有 `modded_clients` 时，`width`、`height` 和 `eye_height` 必须与模板一致，否则注册返回 `bad_argument`。模板范围内的 `data` 槽必须使用同索引的序列化器；超出模板的槽不会发送给原版客户端。存档保留自定义类型的 ID。
 

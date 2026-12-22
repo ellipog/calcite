@@ -1,0 +1,92 @@
+module tools.test_weights
+
+// Reads tools/test_weights.txt, the seconds each test in src/test/ takes on a CI runner (CAL-2669).
+// src/test/run.calx deals the tests over CI's shards by them, and tools/ci_plan.calx picks how many
+// shards a pull request gets. The rows are in a file of their own, not in run.calx, so a new test's
+// row doesn't count as a change to the runner, which runs every test in every mode.
+
+import std.fs.{read_text}
+import tools.repo.{die, under}
+
+/// A test's milliseconds in release and in debug.
+pub struct TestWeight {
+    pub release: u64
+    pub debug: u64
+}
+
+/// The rows of tools/test_weights.txt.
+pub fn test_weights() -> Map<String, TestWeight> {
+    let file = under("tools/test_weights.txt")
+    let text = match read_text(file.copy()) {
+        ok(some(t)) => t,
+        ok(none) => die("test_weights: {file} isn't UTF-8"),
+        err(e) => die("test_weights: reading {file}: {e}"),
+    }
+    return match parse_test_weights(text) {
+        ok(rows) => rows,
+        err(e) => die("test_weights: {file}: {e}"),
+    }
+}
+
+/// Each row's test and weight: `name release debug`, the times in seconds. Blank lines and lines
+/// that start with `#` don't count.
+pub fn parse_test_weights(text: String) -> Map<String, TestWeight> ! String {
+    var out = Map<String, TestWeight>()
+    var n = 0usize
+    for line in text.lines() {
+        n += 1
+        let row = line.trim()
+        if row.is_empty() or row.starts_with("#") { continue }
+        var parts = List<String>()
+        for part in row.split(" ") {
+            if not part.is_empty() { parts.push(part.copy()) }
+        }
+        if parts.len() != 3 { fail "line {n} isn't `name release debug`: `{row}`" }
+        let release = milliseconds(parts[1]) else fail "line {n}: `{parts[1]}` isn't a time in seconds"
+        let debug = milliseconds(parts[2]) else fail "line {n}: `{parts[2]}` isn't a time in seconds"
+        if out.contains(parts[0]) { fail "line {n}: a second row for {parts[0]}" }
+        out.insert(parts[0].copy(), TestWeight { release: release, debug: debug })
+    }
+    return out
+}
+
+/// What `stem` weighs in one mode. A test without a row is a short one, but for the plugin tests,
+/// most of which start a server.
+pub fn test_ms(weights: Map<String, TestWeight>, stem: String, release: bool) -> u64 {
+    if let row = weights.find(stem) {
+        return if release { row.release } else { row.debug }
+    }
+    if stem.starts_with("plugin_") {
+        return if release { 3000 } else { 9000 }
+    }
+    return if release { 500 } else { 1500 }
+}
+
+/// `12.3` or `12` seconds as milliseconds, or none for anything else.
+fn milliseconds(text: String) -> u64? {
+    let (whole, tenths) = text.split_once(".") ?? (text.copy(), String("0"))
+    if whole.is_empty() or tenths.len() != 1 { return none }
+    let secs = u64.parse(whole) else return none
+    let rest = u64.parse(tenths) else return none
+    return some(secs * 1000 + rest * 100)
+}
+
+@test
+fn rows_parse_as_milliseconds() {
+    let rows = parse_test_weights("# a comment\n\nplay 3.6 12.0\nplugin_boot  114.1 265\n")!
+    assert(rows.len() == 2)
+    assert(test_ms(rows, String("play"), true) == 3600)
+    assert(test_ms(rows, String("play"), false) == 12000)
+    assert(test_ms(rows, String("plugin_boot"), true) == 114100)
+    assert(test_ms(rows, String("plugin_boot"), false) == 265000)
+    assert(test_ms(rows, String("mob"), true) == 500)
+    assert(test_ms(rows, String("plugin_new"), true) == 3000)
+    assert(test_ms(rows, String("plugin_new"), false) == 9000)
+}
+
+@test
+fn bad_rows_name_their_line() {
+    for (text, want) in [("play 3.6\n", "line 1"), ("a 1 2\nplay x 2\n", "line 2"), ("a 1.25 2\n", "line 1"), ("a 1 -2\n", "line 1"), ("a 1 2\nb 1 2\na 3 4\n", "a second row for a")] {
+        assert(match parse_test_weights(String(text)) { err(e) => e.contains(want), ok(_) => false }, "{text}")
+    }
+}

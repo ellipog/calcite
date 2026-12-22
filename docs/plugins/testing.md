@@ -19,7 +19,6 @@ For a replay test, start the host with `PluginHost.before_packs_with_inputs` and
 
 From the Calcite checkout root, run the clock replay test. The runner builds the native and WASM fixtures separately and uses a child process per runtime, so Windows can release the native library before cleanup.
 
-
 Fetch the pinned vanilla server jar first.
 
 ```sh

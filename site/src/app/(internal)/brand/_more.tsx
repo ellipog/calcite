@@ -20,7 +20,6 @@ import { markPNG, pngBlob, save, socialCard, wordMask } from '@/lib/brand/files'
 import { ICONS } from '@/lib/brand/icons';
 import { BANNER_SEED, firstFrame } from '@/lib/brand/hero';
 import { CAMS, still } from '@/lib/brand/terrain';
-import { SITE } from '@/lib/site';
 import { cn } from '@/lib/cn';
 import { BarChart, LineChart, type LineCfg } from '@/components/charts';
 import { Cap, Section, Wm } from './_parts';
@@ -55,7 +54,7 @@ export function UI() {
 							Open the component sheet
 						</ButtonLink>
 					</div>
-					<p className="note">They live in src/components/ui and are shared with the public site. The sheet and this guide are internal: they exist under next dev only.</p>
+					<p className="note">They live in src/components/ui and are shared with the public site. The sheet and this guide are internal: a production build leaves them out.</p>
 				</Panel>
 			</div>
 		</Section>
@@ -318,7 +317,7 @@ export function InUse() {
 				<div className="grid grid-cols-1 items-end gap-6 px-[22px] pt-12 pb-7 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
 					<div>
 						<h3 className="font-display text-[clamp(40px,6vw,84px)] leading-[0.9] font-extrabold tracking-display">The same world, made faster.</h3>
-						<p className="mt-4 mb-6 max-w-[40ch]">A Minecraft server written from scratch in Calx. Every region on its own core, and every chunk the same as vanilla&apos;s.</p>
+						<p className="mt-4 mb-6 max-w-[40ch]">A Minecraft: Java Edition server written from scratch in Calx. Its chunks are checked against vanilla&apos;s.</p>
 						<div className="flex flex-wrap gap-2.5">
 							<ButtonLink href="#use">Download</ButtonLink>
 							<ButtonLink href="#use" variant="secondary">
@@ -389,16 +388,10 @@ export function InUse() {
 				</div>
 				<div>
 					<Sub first>README header</Sub>
-					{/* the home page's first screen, as scripts/banner.tsx draws it at 1600 × 704: 1cqi is 16 px of it */}
-					<div className={cn(frame, 'relative aspect-[1600/704] [container-type:inline-size]')}>
-						<Flight seed={BANNER_SEED} className="absolute inset-x-0 bottom-0 h-[59.66%] w-full" />
-						<div className="absolute inset-x-[4cqi] top-[3.5cqi] flex items-end justify-between">
-							<div>
-								<p className="font-mono text-[1.25cqi] leading-none tracking-label uppercase">Minecraft: Java Edition</p>
-								<b className="mt-[1.4cqi] -ml-[0.5cqi] block font-display text-[14.75cqi] leading-[0.8] font-extrabold tracking-display">calcite</b>
-							</div>
-							<p className="w-[40cqi] text-[1.875cqi] leading-[1.45]">{SITE.lead}</p>
-						</div>
+					{/* as scripts/banner.tsx draws it at 1600 × 600: 1cqi is 16 px of it */}
+					<div className={cn(frame, 'relative aspect-[1600/600] [container-type:inline-size]')}>
+						<Flight seed={BANNER_SEED} className="absolute inset-x-0 bottom-0 h-[61.67%] w-full" />
+						<b className="absolute top-[2.5cqi] left-[3.125cqi] font-display text-[18.75cqi] leading-[0.8] font-extrabold tracking-display">calcite</b>
 					</div>
 					<Sub>Browser tab</Sub>
 					<div className={frame}>

@@ -24,7 +24,7 @@ Las compilaciones x86-64 de arriba necesitan un procesador con AVX2 (x86-64-v3: 
 
 En Linux, `grep -c avx2 /proc/cpuinfo` imprime `0` en un procesador sin AVX2. `update` y `upgrade` en un servidor Legacy solo instalan compilaciones Legacy.
 
-Una compilación nightly solo ha pasado las pruebas de Calcite y nada más, así que haz una copia de seguridad de cualquier mundo antes de abrirlo con una. Cada archivo comprimido se descomprime en una carpeta `calcite`, con el servidor, su `LICENSE`, `NOTICE` y un breve archivo léeme. Inicia el servidor en esa carpeta o cópialo a la carpeta donde quieras los archivos del servidor, y continúa en [Iniciarlo](#start-it).
+Una compilación nightly solo ha pasado las pruebas de Calcite y nada más, así que haz una copia de seguridad de cualquier mundo antes de abrirlo con una. Cada archivo comprimido se descomprime en una carpeta `calcite`, con el servidor, la biblioteca Wasmtime en la que se ejecutan los plugins WASM (`libwasmtime.so`, `wasmtime.dll` o `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt` y un breve archivo léeme, y en Windows `start.cmd`. Mantén la biblioteca Wasmtime junto al servidor. Las compilaciones de 26.3 no ejecutan plugins WASM y vienen sin ella. Inicia el servidor en esa carpeta o cópialo a la carpeta donde quieras los archivos del servidor, y continúa en [Iniciarlo](#start-it).
 
 La página de descarga también puede [configurar el servidor primero](/es/download#setup). Elige un ajuste preestablecido, como supervivencia con amigos o un mundo plano creativo, cambia lo que quieras, indica los jugadores que pueden entrar, y el archivo descargado vendrá con `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` y un `server-icon.png`, descomprimiéndose en una carpeta con el nombre del servidor. Todo se arma en tu navegador.
 
@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 En Windows, nómbralo `server/calcite.exe`. La compilación release es la que debes ejecutar: una compilación de depuración es muchas veces más lenta.
 
+Para ver qué hace la compilación, añade `--verbose`, que muestra los comandos de clang y del enlazador, o `--timings`, que muestra cuánto tardó cada paso.
+
 ## Iniciarlo {#start-it}
 
 Calcite lee y escribe sus archivos en la carpeta desde la que se inicia, igual que vanilla:
@@ -90,7 +92,7 @@ cd server
 
 En Windows, ejecuta `.\start.cmd` del archivo en vez de `calcite.exe`. Mantén ambos archivos juntos para que el script pueda restaurar el ejecutable tras una actualización interrumpida. Si tu servicio o panel requiere un ejecutable, inicia el script con `cmd.exe /c`. Para una instalación existente, copia el script de un archivo de Windows más reciente: el actualizador del servidor no lo instala.
 
-La primera vez escribe `server.properties` con cada ajuste que tiene vanilla, en su valor predeterminado, y `eula.txt`, y se detiene, igual que vanilla. Para aceptar el [EULA de Minecraft](https://aka.ms/MinecraftEULA), establece `eula=true` en `eula.txt` e inícialo de nuevo. Entonces:
+La primera vez escribe `server.properties` con cada ajuste que tiene vanilla, con el valor predeterminado de vanilla salvo `white-list`, que está desactivado, y `eula.txt`, y se detiene, igual que vanilla. Para aceptar el [EULA de Minecraft](https://aka.ms/MinecraftEULA), establece `eula=true` en `eula.txt` e inícialo de nuevo. Entonces:
 
 - escribe `calcite.properties` con los ajustes propios de Calcite ([Configuración](configuration.md));
 - lee los datos de vanilla del jar del cliente de Minecraft: desde el juego instalado si el lanzador de Mojang, Prism Launcher o la app de Modrinth lo instalaron, o si no descargando de Mojang únicamente los 5.6 MB del jar que los contienen, verificados contra su hash fijado y guardados en `cache/`;
@@ -100,12 +102,12 @@ La primera vez escribe `server.properties` con cada ajuste que tiene vanilla, en
 Cuando está listo, una terminal muestra su tarjeta, aquí en un inicio posterior:
 
 ```text
-   calcite   Minecraft 26.4.1 · ready in 4.8 ms
+   calcite   Minecraft 26.4.1 · listo en 4.8 ms
 
-  ›  Address    localhost:25565
-  ›  Accounts   checked with Mojang
-  ›  World      Default, 10 chunks in view, 10 simulated
-  ›  Players    up to 20
+  ›  Dirección  localhost:25565
+  ›  Cuentas    verificadas con Mojang
+  ›  Mundo      Default, 10 chunks de visión, 10 simulados
+  ›  Jugadores  hasta 20
 ```
 
 Un archivo o una tubería, que es como los paneles de alojamiento ejecutan un servidor, reciben en su lugar las líneas exactas de vanilla ([La consola](console.md)). El primer inicio crea la caché de arranque, `cache/boot.bin`, lo que toma unos 50 ms más, o medio segundo con la descarga. Los inicios posteriores la leen y quedan escuchando pocos milisegundos después de arrancar.

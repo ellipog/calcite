@@ -44,7 +44,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
 | `on_load` y `on_unload` | 5 s |
 
-Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo.
+Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
 El plazo del tick del servidor es independiente del presupuesto del plugin. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
 
@@ -61,7 +61,7 @@ En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o sa
 
 ### Qué mide un presupuesto {#what-a-budget-measures}
 
-Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick.
+Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador.
 
 ### Cómo se detiene una llamada {#how-a-call-is-stopped}
 
@@ -85,7 +85,7 @@ Una llamada falla cuando:
 
 Todos salvo un estado negativo escriben `crash-reports/plugin-<hora>-<id>.txt`, con la estructura de los informes de fallo de vanilla. Tras un pánico, un trap o una llamada detenida por superar su presupuesto, la instancia de un plugin WebAssembly rechaza todas las llamadas siguientes, que fallan, hasta que el plugin se recarga, aunque sus etapas de generación del mundo reciben una instancia nueva. La siguiente llamada de un plugin nativo se ejecuta con normalidad.
 
-Tras `plugin-fault-limit` fallos (5 por defecto) en `plugin-fault-window-seconds` (60 por defecto), el plugin se desactiva: ya no se le llama, se libera su heap y se avisa en la terminal, en el registro y a los operadores en el chat. Sigue desactivado hasta que el servidor se reinicia, ya que `/calcite plugin reload` solo acepta un plugin en ejecución. Un plugin con generación del mundo en curso se desactiva cuando esta termina.
+Tras `plugin-fault-limit` fallos (5 por defecto) en `plugin-fault-window-seconds` (60 por defecto), el plugin se desactiva: ya no se le llama, se libera su heap y se avisa en la terminal, en el registro y a los operadores en el chat. Sigue desactivado hasta que el servidor se reinicia, ya que `/plugin reload` solo acepta un plugin en ejecución. Un plugin con generación del mundo en curso se desactiva cuando esta termina.
 
 ## Cuarentena {#quarantine}
 

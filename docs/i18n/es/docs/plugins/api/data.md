@@ -11,7 +11,7 @@ Registros NBT del anfitrión por jugador, entidad, chunk, mundo o instancia glob
 
 ## data_read
 
-Lee un registro almacenado. El anfitrión conserva sus bytes, que siguen a su propietario entre regiones y sobreviven a las recargas.
+Lee un registro almacenado. El anfitrión conserva sus bytes, que siguen a su propietario entre regiones y sobreviven a las recargas. Los registros de una entidad aún no funcionan: toda clave de entidad devuelve `stale_handle`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

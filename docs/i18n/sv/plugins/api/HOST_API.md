@@ -9,13 +9,15 @@ En Calcite-plugin är ett native Calx-bibliotek eller en WebAssembly-modul. Båd
 
 ## SDK:n {#the-sdk}
 
-Pluginer som skrivs i Calx använder SDK:n i [`plugins/sdk/`](../../../../../plugins/sdk/), som har tre moduler:
+Pluginer som skrivs i Calx använder SDK:n i [`plugins/sdk/`](../../../../../plugins/sdk/). De flesta pluginer behöver tre av dess moduler:
 
 | Modul | Vad den är |
 | --- | --- |
 | `calcite` | Genererad från schemat: konstanter som `LOG_LEVEL_INFO` och `CAP_FILES`, poster som `PlayerInfo`, en typ per handtagssort som `Player`, och en kontexttyp per omfång vars metoder är funktionerna som det omfånget får anropa. |
 | `calcite.attrs` | Attributen: `@plugin`, `@on`, `@command`, `@every`, `@override` och resten. De skriver pluginens exporter och registrerar varje del vid laddningen. |
 | `calcite.kit` | Handskrivna hjälpfunktioner som attributen använder och pluginer anropar: `Text`, `Event`, `tell`, `reply`, lagrade poster, uppgifter, meddelanden och asynkron I/O. |
+
+Föremålsmodulerna, som `calcite.items`, `calcite.item_types`, `calcite.item_models` och `calcite.equipment`, redigerar och bygger föremål: se [Inventarier](../../docs/plugins/inventories.md) och [Händelser](../../docs/plugins/events.md). `calcite.abi` har de råa funktionerna som de andra modulerna anropar.
 
 En plugin listar sina delar i en `@plugin`-struct. Varje funktion med attribut blir en del som namnges efter den i UpperCamelCase, så `count` blir `Count`:
 
@@ -45,14 +47,15 @@ En del som structen utelämnar körs aldrig. Om inte pluginen namnger den någon
 
 ## Kontexter och omfång {#contexts-and-scopes}
 
-Varje anrop körs i en kontext som värden skapade för det, och varje funktion tar den kontexten först. SDK:n ger en hanterare dess kontext som en av fyra typer, och varje typ har bara metoderna som dess omfång får anropa, så ett anrop från fel omfång kompilerar inte.
+Varje anrop körs i en kontext som värden skapade för det, och varje funktion tar den kontexten först. SDK:n ger en hanterare dess kontext som en av fem typer, och varje typ har bara metoderna som dess omfång får anropa, så ett anrop från fel omfång kompilerar inte.
 
 | Omfång | Kontext | Kör |
 | --- | --- | --- |
-| region | `RegionCtx` | Händelser, spelarkommandon, och uppgifter och meddelanden för en spelare, entitet eller chunk, i regionen som äger dem. Vyer av allt i regionen är giltiga tills hanteraren returnerar. |
+| region | `RegionCtx` | Händelser, spelarkommandon, meddelanden för en spelare, och uppgifter för en spelare eller chunk, i regionen som äger dem. Vyer av allt i regionen är giltiga tills hanteraren returnerar. |
 | global | `GlobalCtx` | Laddningen och urladdningen, `@every`-timers, meddelanden till den globala instansen och konsolkommandon. |
-| worldgen | `WorldgenCtx` | En världsgenereringsleverantörs chunksteg, på chunkarbetartrådar. |
-| net | `NetCtx` | Anslutningar utanför spelet: statusping, inloggningar, konfiguration och råa paket. |
+| worldgen | `WorldgenCtx` | En världsgenereringsleverantörs anrop: chunksteg på chunkarbetartrådar, spawnpositionen och strukturuppslag. |
+| net | `NetCtx` | En anslutnings nätverkshantering: statusping, inloggningar, konfiguration, råa paket och egna payloads. |
+| storage | `StorageCtx` | Anropen till en leverantör av världslagring, på en egen arbetare. Se [Världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 
 En kontext varar lika länge som sin hanterare. Handtag, som `Player` eller `Task`, kan lagras och skickas mellan regioner; ett handtag vars spelare har lämnat eller vars entitet är borta ger `stale_handle`.
 
@@ -63,7 +66,7 @@ Ett misslyckat anrop ger ett `AbiError`. Dess `code` är en negativ status och `
 | Status | När |
 | --- | --- |
 | `unsupported` | Värden tillhandahåller inte funktionen eller dess feature. |
-| `missing_capability` | Pluginen fick inte behörigheten som funktionen behöver. |
+| `missing_capability` | Pluginen har inte beviljats behörigheten som funktionen behöver. |
 | `wrong_phase` | Funktionen fungerar bara medan pluginen laddas, och laddningen är över. |
 | `stale_context` | Kontexten behölls efter sin hanterare. |
 | `budget_exceeded` | Pluginen överskred sin tickbudget, eller loggade för mycket i ett anrop. |
@@ -81,22 +84,24 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Av de 21 behörigheterna beviljas 9 på begäran, som `files`. De andra 12, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
+Som standard får en plugin varje behörighet den begär, om inte operatören har den under `deny` i `plugins/capabilities.toml`.
+
+Med `require-trusted-plugins=true` i `calcite.properties` beviljas bara 9 av de 26 behörigheterna på begäran, som `files`. De andra 17, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-[Referensen](../../docs/plugins/api/README.md#capabilities) listar vilka som är vilka.
+I det läget får ett id i `trusted-plugins` dem utan att operatören beviljar dem, utom de sex som operatören alltid måste bevilja. [Referensen](../../docs/plugins/api/README.md#capabilities) listar vilka som beviljas på begäran, och [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md) har reglerna. Utan den strikta inställningen loggar servern vid starten vilka av de 17 som en plugin fick utan att operatören beviljat dem.
 
 ## Versioner {#versions}
 
-En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1. Minorversioner lägger bara till funktioner, händelser och leverantörer, så en plugin kontrollerar `has_feature` innan den förlitar sig på något nyare än sitt eget bygge. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
+ABI:t har version 1.7. En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1: servern kontrollerar bara huvudversionen i `api_version`, så `"1.0"` är rätt för varje plugin. Minorversioner lägger bara till funktioner, händelser och leverantörer, och referensen anger vilken version var och en kom i. På en äldre server returnerar en nyare funktion `unsupported`, så en plugin kontrollerar `has_feature` eller `abi_version` innan den förlitar sig på en. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
 
 ## Status {#status}
 
-Sidorna beskriver det nuvarande schemat 1.0, som fortfarande kan få tillägg innan 1.0 släpps. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
+Sidorna beskriver ABI 1.7. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
 
 ## Sidor {#pages}
 

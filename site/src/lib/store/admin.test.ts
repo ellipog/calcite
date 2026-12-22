@@ -16,7 +16,7 @@ import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
 test('sign-in carries the localized Studio path', () => {
-	assert.equal(signInTo('/ja/store/studio/performance'), '/api/v1/sign-in?return_to=%2Fja%2Fstore%2Fstudio%2Fperformance');
+	assert.equal(signInTo('/ja/plugins/studio/performance'), '/api/v1/sign-in?return_to=%2Fja%2Fplugins%2Fstudio%2Fperformance');
 });
 
 test('directory requests use the selected page language for error messages', async () => {
@@ -54,7 +54,7 @@ test('pending media pages and review decisions use the admin API', async () => {
 const shelf = (over: Partial<Shelf> = {}): Shelf => ({ id: 'plugins-top', tab: 'plugins', title: title('Top'), items: ['a', 'b'], ranked: true, ...over });
 
 test('event labels come from the dictionary, unknown types show as sent', () => {
-	assert.equal(eventLabel(STORE_EN.admin.types, 'project.updated'), 'Listing changed');
+	assert.equal(eventLabel(STORE_EN.admin.types, 'project.updated'), 'Owner changed or release withdrawn');
 	assert.equal(eventLabel(STORE_EN.admin.types, 'review.requested'), 'Approval required');
 	assert.equal(eventLabel(STORE_EN.admin.types, 'something.new'), 'something.new');
 	assert.deepEqual(DEFAULT_EVENTS, ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested']);

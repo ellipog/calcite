@@ -1,11 +1,11 @@
 ---
 title: Registries
-description: Adding blocks, items, entity types and other registry entries as a plugin loads, and how clients see them.
+description: Adding blocks, items, entity types, recipes and other registry entries as a plugin loads, and how clients see them.
 ---
 
 # Registries
 
-A plugin adds entries to the game's registries while it loads, before the world loads: blocks with their states, items, entity types and the rest. Registries are append-only. A custom entry's numeric ID comes after every vanilla entry in its registry, so no vanilla ID moves, and saves name entries by namespaced ID, so a world keeps its custom blocks and items when a plugin update numbers them differently. Once plugins have loaded, the registries are frozen.
+A plugin adds entries to the game's registries while it loads, before the world loads: blocks with their states, items, entity types and the rest. Registries are append-only. A custom entry's numeric ID comes after every vanilla entry in its registry, so no vanilla ID moves, and saves name entries by namespaced ID, so a world keeps its custom blocks and items when a plugin update numbers them differently. Once plugins have loaded, the registries are frozen, except that a [live reload](reloading.md) can add entries other than recipes where the operator set `plugin-reload-registry-policy=reconfigure`.
 
 ## Example
 
@@ -35,7 +35,7 @@ pub struct LampItem {
 | --- | --- |
 | `@block(id, template:)` | A block that behaves as `template` (default `minecraft:stone`). Each field is one of its properties: a `bool` has the values `false` and `true`, an integer the values of `@range(min, max)`, which fit in its type and don't count from an `i32` past 2,147,483,647, and a `String` those of `@values("a", "b")`, written in lowercase letters, digits and `_`. Each field's default is a literal, and the defaults are its default state. A block has at most 65,536 states. |
 | `@item(id, base:)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`), `block` and `base` (`String`) and `creative` (`bool`). `base` can be the argument instead of a field. A field with another name or type, or a value the server refuses, such as a `max_stack` outside 1 to 99 or a `block` or `base` that isn't an ID, fails the build. |
-| `@entity(id)` | An entity type, in the same way, with `width`, `height` and `eye_height` (`f32`), `category` (`String`), `tracking_range` and `update_interval` (`i32`), `fire_immune` and `summonable` (`bool`), `data` (a `String` of SNBT for a list of slot compounds) and `callbacks` (`List<String>`). The server checks a `data` slot's `codec`, and that its `default` fits it, when it loads the plugin. |
+| `@entity(id)` | An entity type, in the same way, with `template` and `display` (`String`), `width`, `height` and `eye_height` (`f32`), `category` (`String`), `tracking_range` and `update_interval` (`i32`), `fire_immune` and `summonable` (`bool`), `data` (a `String` of SNBT for a list of slot compounds) and `callbacks` (`List<String>`). The server checks a `data` slot's `codec`, and that its `default` fits it, when it loads the plugin. |
 
 Keys a field can't give, such as a block's `resistance` or its redstone signal in some states, go through `registry_register` and `block_states_register` in a part of their own. The same lamp, as blast resistant as stone and giving a redstone signal of 15 when lit:
 
@@ -66,7 +66,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 }
 ```
 
-Registering needs the `registries` capability, which only the operator grants:
+Registering needs the `registries` capability, which the server grants when `plugin.toml` asks for it, unless the operator denies it. With `require-trusted-plugins=true`, the operator has to add the plugin to `trusted-plugins` or grant it ([capabilities](capabilities-and-budgets.md#capabilities)):
 
 ```toml
 # plugins/capabilities.toml
@@ -76,7 +76,7 @@ grant = ["registries"]
 
 ## Calls
 
-Both calls work only in the global instance while the plugin loads.
+These calls work only in the global instance while the plugin loads. `recipe_register` has a [section of its own](#recipes).
 
 | Call | Does | Fails with |
 | --- | --- | --- |
@@ -119,13 +119,14 @@ The host calls the plugin that registered a custom block or entity type for each
 | Block `use` | Before the template's, as a player uses it. | 1 when the plugin handled it, so the template's use doesn't run, or nothing. |
 | Block `break` | After the template's, as a player breaks it outside creative mode with something that harvests it, where vanilla's `playerDestroy` runs. | Nothing. |
 | Entity `tick` | After its own tick, as its turn ends. | Nothing. |
+| Entity `physics` | After `tick`, with where the entity is and how it's moving. | A `Vec3`, the motion to move it by, each axis finite and at most 10 blocks. The server stops it at blocks. Returning nothing keeps it still. |
 | Entity `interact` | Before the default, as a player uses it. | 1 when the plugin handled it, so the default doesn't run, or nothing. |
-
-`physics`: Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. `collide`: Reports overlaps only, without pushes. `hurt`: Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it.
+| Entity `collide` | As another entity overlaps it. Neither is pushed. | Nothing. |
+| Entity `hurt` | As it's hit, after any combat provider, with the damage type, the attacker and the amount. | 1 to take the hit. 0 or nothing ignores it, so a type without this callback can't be hurt. |
 
 A delay is a little-endian `u32` of 1 to 72000 ticks after which the block ticks again, if it's still the same state then. Any other answer fails the call, and a call that fails changes nothing.
 
-The calls run on the tick thread, in the block's or entity's region, on the tick budget, and can read their region's blocks with `block_get`, `blocks_read` and `world_top_y`. `use`, `break` and `interact` run as the player acts. A block's other callbacks are queued in its level and called as the step that brought them about ends, such as a scheduled tick or a player's packet, in the order they came, and the calls those bring about are queued behind them. A chain more than 512 calls long stops there, and the server logs what it skipped.
+The calls run on the tick thread, in the block's or entity's region, on the tick budget, and can read their region's blocks with `block_get`, `blocks_read` and `world_top_y`, set them with `block_set` and `blocks_write`, and use the [entity calls](entities.md#calls) on what's there. What they set is queued behind the calls already waiting. `use`, `break` and `interact` run as the player acts. A block's other callbacks are queued in its level and called as the step that brought them about ends, such as a scheduled tick or a player's packet, in the order they came, and the calls those bring about are queued behind them. A chain more than 512 calls long stops there, and the server logs what it skipped.
 
 With the SDK, `@block` and `@entity` take an `on_` argument for each callback, naming the function it calls, and add the callback to `callbacks`:
 
@@ -158,7 +159,36 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 }
 ```
 
-A block's `on_neighbor`, `on_tick`, `on_random_tick` and `on_place` functions return a delay, 0 for none; `on_use` and an entity's `on_interact` return whether they handled the use; `on_break` and an entity's `on_tick` return nothing.
+A block's `on_neighbor`, `on_tick`, `on_random_tick` and `on_place` functions return a delay, 0 for none; `on_use` and an entity's `on_interact` return whether they handled the use; `on_break` and an entity's `on_tick` and `on_collide` return nothing. An entity's `on_physics` returns a `Vec3?`, and its `on_hurt` whether it takes the hit.
+
+A wisp that floats up 0.02 blocks a tick and shrugs off everything but magic:
+
+```calx
+import calcite.{EntityHurtCall, EntityPhysicsCall, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "wisps", name: "Wisps", version: "0.1.0")
+pub struct Wisps {
+    wisp: Wisp
+}
+
+@entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
+pub struct Wisp {
+    pub template: String = "minecraft:interaction"
+    pub width: f32 = 1.0f32
+    pub height: f32 = 1.0f32
+    pub eye_height: f32 = 0.85f32
+    pub summonable: bool = true
+}
+
+fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
+    return some(Vec3 { x: call.vx, y: 0.02, z: call.vz })
+}
+
+fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: call.damage_type })) == "minecraft:magic"
+}
+```
 
 A custom block names its block entity type in `block_entity`. With `ticks: 1b` on that type, its registering plugin receives a callback each tick the block entity is eligible to tick, in block entity order. The target is the block entity type's entry handle; the input is `BLOCK_CALLBACK_TICK` followed by `BlockTickCall`, and the answer must be empty. Use `block_entity_nbt_read` and `block_entity_nbt_merge` for its saved data. With `sync: 1b` (the default), changed data and initial chunk data are sent to clients that have a remap or a vanilla view of the type.
 
@@ -190,8 +220,59 @@ The server refuses an item with no `base` unless the plugin has the `modded_clie
 
 `"calcite:item"` in `custom_data` is the server's: `registry_register` refuses an item definition whose components set it, and `item_make` refuses components that set it.
 
-## Register a recipe
+## Recipes
 
-Call `recipe_register` while the plugin loads. A data pack recipe with the same key takes precedence. Restart the server after changing plugin recipes. For a grid recipe that only players should craft, set `player_only` to `true`.
+`recipe_register(name, definition)` adds a recipe while the plugin loads. `definition` is JSON text in the form a data pack recipe has, with a full `type`. It needs `registries`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0")
+pub struct Forge {
+    recipes: Recipes
+}
+
+pub struct Recipes {}
+
+impl Part for Recipes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // Eight sticks around a coal block make 16 torches. Only players can craft it.
+        try ctx.recipe_register(String("torches"), String(#"
+            {
+              "type": "minecraft:crafting_shaped",
+              "pattern": ["///", "/C/", "///"],
+              "key": { "/": "minecraft:stick", "C": "minecraft:coal_block" },
+              "result": { "id": "minecraft:torch", "count": 16 },
+              "player_only": true
+            }
+        "#))
+        try ctx.recipe_register(String("glass_pane"), String(#"
+            {
+              "type": "minecraft:stonecutting",
+              "ingredient": "minecraft:glass",
+              "result": { "id": "minecraft:glass_pane", "count": 2 }
+            }
+        "#))
+    }
+}
+```
+
+| Type | Notes |
+| --- | --- |
+| `crafting_shaped`, `crafting_shapeless` | An ingredient can be `{"item": ..., "components": {...}}`, which must match each listed component in full. Such recipes aren't in the recipe book. |
+| `crafting_transmute` | Copies the `input` item's components to one `result`. `material_count` is 1 to 8. |
+| `smelting`, `blasting`, `smoking`, `campfire_cooking` | One `ingredient` and a `cookingtime` of 1 to 32767 ticks. |
+| `brewing` | `input`, `reagent` and one `output` for each bottle. [`"brew"`](events.md#world) has an example. |
+| `stonecutting` | One `ingredient`. |
+| `smithing_transform` | `base`, and an optional `template` and `addition`. |
+| `smithing_trim` | A `pattern` instead of a `result`. It's skipped if the server doesn't have the pattern. |
+
+Each type starts with `minecraft:`. In the crafting types, `"player_only": true` leaves the recipe to players: crafters skip it. To make a recipe depend on who crafts it, check in [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredients outside the crafting grid are vanilla items. A result can be one of the plugin's own items if it's registered already and has a `base`.
+
+A data pack recipe with the same name wins. A changed or new recipe needs a server restart: a live reload is refused.
+
+It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
 
 Reference: [registry](api/registry.md).

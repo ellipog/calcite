@@ -11,7 +11,7 @@ Registros NBT mantidos pelo host por jogador, entidade, chunk, mundo ou instânc
 
 ## data_read
 
-Lê um registro armazenado. O host mantém os bytes, que acompanham o dono entre regiões e persistem após recargas.
+Lê um registro armazenado. O host mantém os bytes, que acompanham o dono entre regiões e persistem após recargas. Os registros de uma entidade ainda não funcionam: toda chave de entidade retorna `stale_handle`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

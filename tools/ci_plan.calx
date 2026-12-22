@@ -15,12 +15,14 @@ import std.env.{os, variable}
 import std.fs.{Kind, glob, is_dir, kind, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.json.{Json, parse as parse_json}
 import std.path
-import std.process.{Command}
+import std.process.{Command, Output}
 import std.regex.{Regex}
+import std.thread.{sleep}
 import std.time.{Timestamp}
 import tools.ci_suite_groups.{classify_all_test_groups, packet_check_tests, parse_module_source, plugin_fixture_tests, test_group}
 import tools.repo.{die, root, under}
 import tools.run_inline_tests.{find_tests}
+import tools.test_weights.{TestWeight, test_ms, test_weights}
 
 struct Graph {
     // file path (repo-relative, `/` separators) -> module name
@@ -234,7 +236,7 @@ fn inline_tests_affected(repo_dir: String, g: Graph, affected: Set<String>) -> b
 }
 
 fn is_global_trigger(p: String) -> bool {
-    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == ".github/actions/setup-calx/action.yml" or p == ".github/actions/restore-ci-tools/action.yml" or p == ".github/actions/windows-calx-toolchain/action.yml" or p == ".github/actions/windows-calx-toolchain/install.sh" or p == ".github/actions/retry-test-shard.sh" or p == ".github/actions/test-retry-test-shard.calx" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/build_plugin_fixtures.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx" or p == "tools/run_inline_tests.calx"
+    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == ".github/actions/setup-calx/action.yml" or p == ".github/actions/restore-ci-tools/action.yml" or p == ".github/actions/windows-calx-toolchain/action.yml" or p == ".github/actions/windows-calx-toolchain/install.sh" or p == ".github/actions/retry-test-shard.sh" or p == ".github/actions/test-retry-test-shard.calx" or p == ".github/actions/pr-plan/action.yml" or p == ".github/actions/test-inputs/action.yml" or p == ".github/actions/build-release.sh" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/test_weights.calx" or p == "tools/build_plugin_fixtures.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx" or p == "tools/run_inline_tests.calx"
 }
 
 /// The test a fixture beside it belongs to: `src/test/<stem>.json` is `test.<stem>`'s, where
@@ -405,6 +407,85 @@ fn read_difference_state(repo_dir: String, rev: String?, rel: String, allow_work
         ok(none) => GitFile.Absent,
         err(_) => GitFile.Unknown,
     }
+}
+
+/// The CI suite tool, whose plugin fixture rows a new plugin test adds to.
+const SUITE_GROUPS: str = "tools/ci_suite_groups.calx"
+
+/// The seconds each test takes, which only the order and the shards of a run come from.
+const TEST_WEIGHTS: str = "tools/test_weights.txt"
+
+/// The plugin fixture rows that differ between two versions of SUITE_GROUPS, or none if any other
+/// line does.
+fn differing_fixture_rows(old: String, new: String) -> List<String>? {
+    let (old_rows, old_rest) = split_fixture_rows(old)
+    let (new_rows, new_rest) = split_fixture_rows(new)
+    if old_rest != new_rest or new_rows.is_empty() { return none }
+    var out = List<String>()
+    for row in old_rows {
+        if count_of(old_rows, row) != count_of(new_rows, row) { out.push(row.copy()) }
+    }
+    for row in new_rows {
+        if not old_rows.contains(row) { out.push(row.copy()) }
+    }
+    return some(out)
+}
+
+fn count_of(rows: List<String>, row: String) -> usize {
+    var n = 0usize
+    for r in rows {
+        if r == row { n += 1 }
+    }
+    return n
+}
+
+/// The one-line rows of `plugin_fixture_specs()` in `text`, and every other line.
+fn split_fixture_rows(text: String) -> (List<String>, List<String>) {
+    var rows = List<String>()
+    var rest = List<String>()
+    var inside = false
+    for line in text.lines() {
+        if line.starts_with("pub fn plugin_fixture_specs()") {
+            inside = true
+        } else if line.starts_with("\}") {
+            inside = false
+        }
+        let row = line.trim()
+        if inside and row.starts_with("PluginFixtureSpec \{") and row.ends_with("\},") {
+            rows.push(row.copy())
+        } else {
+            rest.push(line.copy())
+        }
+    }
+    return (rows, rest)
+}
+
+/// The plugin fixture rows a change to SUITE_GROUPS touches, or none if it isn't changed, touches
+/// anything else or can't be read at either end.
+fn changed_fixture_rows(repo_dir: String, changed: List<String>, base: String, head: String?) -> List<String>? {
+    if not changed.any(|f| f == SUITE_GROUPS) { return none }
+    let GitFile.Content(old) = read_difference_state(repo_dir.copy(), some(base.copy()), String(SUITE_GROUPS), false) else return none
+    let GitFile.Content(new) = read_difference_state(repo_dir, head, String(SUITE_GROUPS), true) else return none
+    return differing_fixture_rows(old, new)
+}
+
+/// The modules a plugin fixture row is about: its producer tests and the modules that read or
+/// write the folders its variables name.
+fn fixture_row_modules(repo_dir: String, g: Graph, row: String) -> List<String> {
+    var out = List<String>()
+    for quoted in row.split("String(\"")[1..] {
+        let (name, _) = quoted.split_once("\"") else continue
+        if g.mod_to_file.contains("test.{name}") {
+            out.push("test.{name}")
+        } else if name.starts_with("CALCITE_") {
+            for m in g.fixture_seeds {
+                if let ok(some(text)) = read_text(path.join(repo_dir.copy(), g.mod_to_file[m].copy())) {
+                    if text.contains("\"{name}\"") { out.push(m.copy()) }
+                }
+            }
+        }
+    }
+    return out
 }
 
 fn discover_test_stems() -> List<String> {
@@ -665,6 +746,67 @@ fn plan_suite_builds_here(plan: Plan) -> (bool, bool) {
     return plan_suite_builds(plan, Map<String, String>())
 }
 
+/// What each job of an ordinary pull request runs (CAL-2669). `PR build` builds the server suite,
+/// and the `PR server tests` shards deal `server_tests` among them.
+struct PrJobs {
+    server_tests: List<String>
+    server_shards: List<String>
+    unit_tests: List<String>
+    /// The tests whose packets the packet check reads back. `PR server checks` runs them first.
+    packet_tests: List<String>
+    /// Whether `PR unit tests` has anything to run: `unit_tests`, or the inline source, rig or
+    /// oracle tests or the doc examples.
+    run_unit: bool
+    /// Whether `PR server checks` does.
+    run_checks: bool
+}
+
+/// The most test time a `PR server tests` shard gets while there are fewer than PR_SHARDS_MOST: with
+/// four tests at once, 200 s on the clock.
+const PR_SHARD_MS: u64 = 800000
+const PR_SHARDS_MOST: u64 = 4
+
+fn plan_pr_jobs(plan: Plan, groups: Map<String, String>, weights: Map<String, TestWeight>) -> PrJobs {
+    var jobs = PrJobs { server_tests: [], server_shards: [], unit_tests: [], packet_tests: [], run_unit: false, run_checks: false }
+    if not plan.run_ci { return jobs }
+    var stems = List<String>()
+    if plan.run_tests {
+        if plan.test_scope == "all" {
+            for (stem, _) in groups { stems.push(stem.copy()) }
+        } else {
+            stems = plan.tests.copy()
+        }
+    }
+    stems.sort()
+    let packets = packet_check_tests()
+    var server_ms = 0u64
+    for stem in stems {
+        if plan.run_packets and packets.contains(stem) {
+            jobs.packet_tests.push(stem.copy())
+        } else if test_group(stem.copy(), groups) == some(String("unit")) {
+            jobs.unit_tests.push(stem.copy())
+        } else {
+            // A test without a group is a broken one, and the runner says so.
+            jobs.server_tests.push(stem.copy())
+            server_ms += test_ms(weights, stem.copy(), true)
+        }
+    }
+    if not jobs.server_tests.is_empty() {
+        let n = ((server_ms + PR_SHARD_MS - 1) / PR_SHARD_MS).max(1).min(PR_SHARDS_MOST)
+        for k in 1..n + 1 { jobs.server_shards.push("{k}/{n}") }
+    }
+    jobs.run_unit = not jobs.unit_tests.is_empty() or plan.run_inline_tests or plan.run_rig_tests or plan.run_oracle_tests or plan.run_docs
+    jobs.run_checks = plan.run_packets or plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_bot_build
+    return jobs
+}
+
+fn write_lines(file: String, lines: List<String>) {
+    let body = if lines.is_empty() { String() } else { "{lines.join("\n")}\n" }
+    if let err(e) = write_text(file.copy(), body) {
+        die("ci_plan: writing {file}: {e}")
+    }
+}
+
 fn json_string_array(items: List<String>) -> String {
     var parts: List<String> = []
     for item in items {
@@ -801,6 +943,13 @@ fn apply_pr_policy(plan: own Plan, changed: List<String>) -> Plan {
     }
 }
 
+/// apply_pr_policy, but for a change to SUITE_GROUPS that only touches fixture rows, which main's
+/// Debug and Stack depth cover.
+fn apply_pr_policy_in(repo_dir: String, plan: own Plan, changed: List<String>, base: String, head: String?) -> Plan {
+    if changed_fixture_rows(repo_dir, changed, base, head) == none { return apply_pr_policy(plan, changed) }
+    return apply_pr_policy(plan, changed.filter(|f| f != SUITE_GROUPS))
+}
+
 fn compute_main_push_plan(changed: List<String>) -> Plan {
     if changed.is_empty() {
         return empty_plan(String("no files changed"))
@@ -844,8 +993,9 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     if changed.is_empty() {
         return empty_plan(String("no files changed"))
     }
+    let fixture_rows = changed_fixture_rows(repo_dir.copy(), changed, base.copy(), head.copy())
     for p in changed {
-        if is_global_trigger(p) {
+        if is_global_trigger(p) and not (p == SUITE_GROUPS and fixture_rows != none) {
             return full_plan("global trigger changed: {p}")
         }
     }
@@ -862,11 +1012,12 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     if calx_changed {
         return full_plan(String("Calx compiler changed"))
     }
-    return plan_code_changes(repo_dir, build_graph(), changed, base, head)
+    return plan_code_changes(repo_dir, build_graph(), changed, base, head, fixture_rows ?? [])
 }
 
-/// The plan for `changed`, which holds code, given the module graph `g`.
-fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: String, head: String?) -> Plan {
+/// The plan for `changed`, which holds code, given the module graph `g`. `fixture_rows` are the
+/// plugin fixture rows it touches.
+fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: String, head: String?, fixture_rows: List<String>) -> Plan {
     let all_stems = discover_test_stems()
     let all_probes = discover_probes()
 
@@ -900,6 +1051,22 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
             }
             if not p.starts_with("docs/") {
                 changed_mods.insert(String("test.plugin_loader"))
+            }
+            continue
+        }
+        // Only the order and the shards of a run come from the weights, so just the runner's own
+        // tests and the planner's read them.
+        if p == TEST_WEIGHTS {
+            run_rig_tests_flag = true
+            oracle_tests_flag = true
+            continue
+        }
+        // Plugin fixture rows, or it would be a full run: the suite tool's tests, and the tests the
+        // rows are for.
+        if p == SUITE_GROUPS {
+            oracle_tests_flag = true
+            for row in fixture_rows {
+                for m in fixture_row_modules(repo_dir.copy(), g, row.copy()) { changed_mods.insert(m.copy()) }
             }
             continue
         }
@@ -1619,8 +1786,20 @@ fn decide_calx_dispatch(calx_ref: String, ref_sha_lookup: ApiValue, matched_rele
     }
 }
 
+/// Runs `gh api`, again up to twice where it failed other than by an answer like "not found": two
+/// jobs that plan the same run must not differ because one request was dropped.
+fn gh_api(args: List<String>) -> Output ! Error {
+    var tries = 1u64
+    loop {
+        let out = try Command.new("gh").arg("api").args(args.copy()).output()
+        if out.status.success() or tries == 3 or out.error_text().contains("HTTP 4") { return out }
+        unsafe { sleep(tries * 2000000000) }
+        tries += 1
+    }
+}
+
 fn gh_api_raw(endpoint: String) -> ApiValue {
-    let out = match Command.new("gh").args(["api", endpoint.copy()]).output() {
+    let out = match gh_api([endpoint.copy()]) {
         ok(o) => o,
         err(e) => return ApiValue.Err("spawning gh api {endpoint}: {e}"),
     }
@@ -2176,12 +2355,25 @@ fn wd_run_matches_calx_baseline(
     return gate_passed and summary.mode == "full" and summary.calx_sha == resolved_sha
 }
 
-fn find_last_full_rig_push_checked(repo: String, branch: String, before_as_of: String?, strict: bool) -> (i64, i64, String)? ! String {
-    let endpoint = "repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=push&status=completed&per_page=30"
+/// Whether `error` is an API request that got no answer, rather than one GitHub refused or has nothing for.
+fn no_answer(error: String) -> bool {
+    return not ["HTTP 403", "HTTP 404", "HTTP 410", "error: 403", "error: 404", "error: 410"].any(|refused| error.contains(refused))
+}
+
+/// The part of a query for runs that leaves out those newer than `as_of`, so the page it gets is
+/// the same however long after that it asks.
+fn created_by(as_of: String?) -> String {
+    let ts = as_of.copy() ?? String()
+    return if ts.is_empty() { ts } else { "&created=%3C%3D{ts}" }
+}
+
+/// `strict` fails on whatever it can't read, `answers` only on a request that got no answer.
+fn find_last_full_rig_push_checked(repo: String, branch: String, before_as_of: String?, strict: bool, answers: bool) -> (i64, i64, String)? ! String {
+    let endpoint = "repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=push&status=completed&per_page=30{created_by(before_as_of.copy())}"
     let raw_runs = match gh_api_raw(endpoint) {
         ApiValue.Ok(s) => s,
         ApiValue.Err(e) => {
-            if strict {
+            if strict or (answers and no_answer(e.copy())) {
                 fail e
             }
             return none
@@ -2203,7 +2395,7 @@ fn find_last_full_rig_push_checked(repo: String, branch: String, before_as_of: S
         let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{run.id}/jobs?per_page=100") {
             ApiValue.Ok(s) => s,
             ApiValue.Err(e) => {
-                if strict {
+                if strict or (answers and no_answer(e.copy())) {
                     fail e
                 }
                 continue
@@ -2233,7 +2425,7 @@ fn find_last_full_rig_push_checked(repo: String, branch: String, before_as_of: S
                     log_opt = some(s)
                 },
                 ApiValue.Err(e) => {
-                    if strict {
+                    if strict or (answers and no_answer(e.copy())) {
                         fail e
                     }
                     continue
@@ -2253,10 +2445,10 @@ fn find_last_full_rig_push_checked(repo: String, branch: String, before_as_of: S
     return none
 }
 
-fn find_last_full_rig_push(repo: String, branch: String, before_as_of: String?) -> (i64, i64, String)? {
-    return match find_last_full_rig_push_checked(repo, branch, before_as_of, false) {
+fn find_last_full_rig_push(repo: String, branch: String, before_as_of: String?, answers: bool) -> (i64, i64, String)? {
+    return match find_last_full_rig_push_checked(repo, branch, before_as_of, false, answers) {
         ok(v) => v,
-        err(_) => none,
+        err(e) => fail_plan("ci_plan: looking for main's last full run: {e}"),
     }
 }
 
@@ -2267,12 +2459,13 @@ fn find_wd_calx_baseline_checked(
     before_as_of: String?,
     min_created_ms: i64?,
     strict: bool,
+    answers: bool,
 ) -> (i64, i64, String)? ! String {
-    let endpoint = "repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=workflow_dispatch&status=completed&per_page=20"
+    let endpoint = "repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=workflow_dispatch&status=completed&per_page=20{created_by(before_as_of.copy())}"
     let raw_runs = match gh_api_raw(endpoint) {
         ApiValue.Ok(s) => s,
         ApiValue.Err(e) => {
-            if strict {
+            if strict or (answers and no_answer(e.copy())) {
                 fail e
             }
             return none
@@ -2299,7 +2492,7 @@ fn find_wd_calx_baseline_checked(
         let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{run.id}/jobs?per_page=100") {
             ApiValue.Ok(s) => s,
             ApiValue.Err(e) => {
-                if strict {
+                if strict or (answers and no_answer(e.copy())) {
                     fail e
                 }
                 continue
@@ -2329,7 +2522,7 @@ fn find_wd_calx_baseline_checked(
                     log_opt = some(s)
                 },
                 ApiValue.Err(e) => {
-                    if strict {
+                    if strict or (answers and no_answer(e.copy())) {
                         fail e
                     }
                     continue
@@ -2357,10 +2550,10 @@ fn find_wd_calx_baseline_checked(
     return none
 }
 
-fn find_wd_calx_baseline(repo: String, branch: String, resolved_sha: String, before_as_of: String?, min_created_ms: i64?) -> (i64, i64, String)? {
-    return match find_wd_calx_baseline_checked(repo, branch, resolved_sha, before_as_of, min_created_ms, false) {
+fn find_wd_calx_baseline(repo: String, branch: String, resolved_sha: String, before_as_of: String?, min_created_ms: i64?, answers: bool) -> (i64, i64, String)? {
+    return match find_wd_calx_baseline_checked(repo, branch, resolved_sha, before_as_of, min_created_ms, false, answers) {
         ok(v) => v,
-        err(_) => none,
+        err(e) => fail_plan("ci_plan: looking for a Calx baseline run: {e}"),
     }
 }
 
@@ -2662,6 +2855,63 @@ fn write_kv_output(kv: List<String>, gh_out_opt: String?) {
     }
 }
 
+/// The Calx a pull request builds with when `main` hasn't passed on the newest release yet: the
+/// release it last passed on, so a new Calx is main's to test and not every open pull request's
+/// (CAL-2669). None if that one has no complete release, or lacks the commit .github/calx-min-commit
+/// asks for, `floor_status` being GitHub's comparison of the two.
+fn decide_proven_calx(proven_sha: String, release: String?, floor: String?, floor_status: ApiValue?) -> CalxChoice? {
+    let tag = release else return none
+    if not is_hex_sha(proven_sha.copy()) or not tag.starts_with("v") or tag.len() < 2 { return none }
+    if floor != none {
+        let status = floor_status else return none
+        let holds = match status {
+            ApiValue.Ok(s) => s == "identical" or s == "ahead",
+            ApiValue.Err(_) => false,
+        }
+        if not holds { return none }
+    }
+    return some(CalxChoice {
+        sha: proven_sha.copy(),
+        release: tag.copy(),
+        version: tag[1..].copy(),
+        reason: "Calx choice: release {tag} ({proven_sha}) - the one main last passed on; main tests the newest",
+    })
+}
+
+/// decide_proven_calx with its lookups. One that got no answer ends the plan: a second job planning
+/// the same run may get one, and choose another Calx.
+fn find_proven_calx(proven_sha: String, releases_json: String, as_of: String?, min_file: String) -> CalxChoice? {
+    let raw = match read_text(releases_json) {
+        ok(some(t)) => t,
+        _ => return none,
+    }
+    let releases = match complete_releases_from_json_as_of(raw, as_of) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    let tag = match find_verified_release_for_sha(releases, proven_sha.copy(), none) {
+        ok(t) => t,
+        err(e) => if no_answer(e.copy()) { fail_plan("ci_plan: {e}") } else { return none },
+    }
+    let min_text = match read_calx_min_commit_file(min_file) {
+        ok(t) => t,
+        err(_) => return none,
+    }
+    let floor = match parse_calx_min_commit(min_text) {
+        ok(f) => f,
+        err(_) => return none,
+    }
+    var status: ApiValue? = none
+    if let f = floor {
+        let answer = gh_api_jq("repos/ellipog/calx/compare/{f}...{proven_sha}", String(".status"))
+        if let ApiValue.Err(e) = answer {
+            if no_answer(e.copy()) { fail_plan("ci_plan: {e}") }
+        }
+        status = some(answer)
+    }
+    return decide_proven_calx(proven_sha, tag, floor, status)
+}
+
 fn run_resolve_calx_baseline(args: Args) {
     let repo = args.repo.copy() else fail_plan(String("ci_plan: --resolve-calx-baseline requires --repo OWNER/NAME"))
     let branch = args.branch.copy() else fail_plan(String("ci_plan: --resolve-calx-baseline requires --branch NAME"))
@@ -2677,10 +2927,10 @@ fn run_resolve_calx_baseline(args: Args) {
         }
     }
     var baseline_branch = branch.copy()
-    var found = find_last_full_rig_push(repo.copy(), branch.copy(), args.as_of.copy())
+    var found = find_last_full_rig_push(repo.copy(), branch.copy(), args.as_of.copy(), args.pr)
     if found == none and branch != "main" {
         baseline_branch = String("main")
-        found = find_last_full_rig_push(repo.copy(), String("main"), args.as_of.copy())
+        found = find_last_full_rig_push(repo.copy(), String("main"), args.as_of.copy(), args.pr)
     }
     var baseline_run = String()
     var baseline_sha: String? = none
@@ -2689,9 +2939,9 @@ fn run_resolve_calx_baseline(args: Args) {
         baseline_run = "{run_id}"
         baseline_sha = some(last_sha.copy())
         if last_sha != sha {
-            var wd_found = find_wd_calx_baseline(repo.copy(), branch.copy(), sha.copy(), args.as_of.copy(), some(created_ms))
+            var wd_found = find_wd_calx_baseline(repo.copy(), branch.copy(), sha.copy(), args.as_of.copy(), some(created_ms), args.pr)
             if wd_found == none and baseline_branch != branch {
-                wd_found = find_wd_calx_baseline(repo.copy(), baseline_branch.copy(), sha.copy(), args.as_of.copy(), some(created_ms))
+                wd_found = find_wd_calx_baseline(repo.copy(), baseline_branch.copy(), sha.copy(), args.as_of.copy(), some(created_ms), args.pr)
             }
             if let (wd_id, _, wd_sha) = wd_found {
                 wd_matched = true
@@ -2700,9 +2950,9 @@ fn run_resolve_calx_baseline(args: Args) {
             }
         }
     } else {
-        var wd_found = find_wd_calx_baseline(repo.copy(), branch.copy(), sha.copy(), args.as_of.copy(), none)
+        var wd_found = find_wd_calx_baseline(repo.copy(), branch.copy(), sha.copy(), args.as_of.copy(), none, args.pr)
         if wd_found == none and branch != "main" {
-            wd_found = find_wd_calx_baseline(repo.copy(), String("main"), sha.copy(), args.as_of.copy(), none)
+            wd_found = find_wd_calx_baseline(repo.copy(), String("main"), sha.copy(), args.as_of.copy(), none, args.pr)
         }
         if let (wd_id, _, wd_sha) = wd_found {
             wd_matched = true
@@ -2710,17 +2960,31 @@ fn run_resolve_calx_baseline(args: Args) {
             baseline_sha = some(wd_sha)
         }
     }
-    let changed = decide_calx_changed(sha, baseline_sha.copy(), wd_matched)
-    let kv: List<String> = [
+    var changed = decide_calx_changed(sha, baseline_sha.copy(), wd_matched)
+    var proven: CalxChoice? = none
+    if changed and args.pr {
+        let releases = args.releases_json.copy() else fail_plan(String("ci_plan: --resolve-calx-baseline --pr requires --releases-json PATH"))
+        proven = find_proven_calx(baseline_sha.copy() ?? String(), releases, args.as_of.copy(), args.min_commit_file.copy() ?? String(".github/calx-min-commit"))
+        if let c = proven {
+            println(c.reason)
+            changed = false
+        }
+    }
+    var kv: List<String> = [
         "changed={bstr(changed)}",
         "baseline_run={baseline_run}",
         "baseline_calx_sha={baseline_sha ?? String()}",
     ]
+    if let c = proven {
+        kv.push("sha={c.sha}")
+        kv.push("release={c.release}")
+        kv.push("version={c.version}")
+    }
     write_kv_output(kv, args.github_output)
 }
 
 fn gh_api_jq(endpoint: String, jq_expr: String) -> ApiValue {
-    let out = match Command.new("gh").args(["api", endpoint.copy(), "--jq", jq_expr.copy()]).output() {
+    let out = match gh_api([endpoint.copy(), String("--jq"), jq_expr.copy()]) {
         ok(o) => o,
         err(e) => return ApiValue.Err("spawning gh api {endpoint}: {e}"),
     }
@@ -2951,7 +3215,7 @@ fn run_check_calx_refresh(args: Args) {
         fail_plan("ci_plan: {repo}@{branch} resolved to non-40-hex SHA: '{main_head_sha}'")
     }
 
-    let push_found = match find_last_full_rig_push_checked(repo.copy(), branch.copy(), none, true) {
+    let push_found = match find_last_full_rig_push_checked(repo.copy(), branch.copy(), none, true, true) {
         ok(v) => v,
         err(e) => fail_plan("ci_plan: checking {branch} push baseline: {e}"),
     }
@@ -2965,7 +3229,7 @@ fn run_check_calx_refresh(args: Args) {
     }
 
     if not args.force and baseline_calx_sha != some(choice.sha.copy()) {
-        let wd_found = match find_wd_calx_baseline_checked(repo.copy(), branch.copy(), choice.sha.copy(), none, push_created_ms, true) {
+        let wd_found = match find_wd_calx_baseline_checked(repo.copy(), branch.copy(), choice.sha.copy(), none, push_created_ms, true, true) {
             ok(v) => v,
             err(e) => fail_plan("ci_plan: checking {branch} workflow_dispatch baseline: {e}"),
         }
@@ -3302,7 +3566,8 @@ struct Args {
     verify_refresh_target: bool = false
     /// Force baseline refresh dispatch or bypass receiver completed-run suppression.
     force: bool = false
-    /// Path to GitHub releases JSON for ellipog/calx (used with --resolve-calx).
+    /// Path to GitHub releases JSON for ellipog/calx (used with --resolve-calx, and with
+    /// --resolve-calx-baseline --pr, which then also gives the Calx main last passed on).
     releases_json: String?
     /// Optional ISO-8601 UTC cutoff timestamp (YYYY-MM-DDTHH:MM:SSZ) for deterministic resolution.
     as_of: String?
@@ -3350,6 +3615,9 @@ struct Args {
     tests_out: String?
     /// Write selected inline source test paths (one per line) to this path.
     inline_tests_out: String?
+    /// Write the test lists of a pull request's jobs to this folder, and what each job runs to
+    /// the outputs.
+    pr_jobs_dir: String?
 }
 
 fn plan_from_args(args: Args) -> Plan {
@@ -3377,15 +3645,15 @@ fn plan_from_args(args: Args) -> Plan {
             return compute_main_push_plan(files)
         }
         let base_plan = compute_plan_with_revisions(files.copy(), args.calx_changed, args.base.copy(), args.head.copy())
-        return if args.pr { apply_pr_policy(base_plan, files) } else { base_plan }
+        return if args.pr { apply_pr_policy_in(root(), base_plan, files, args.base.copy(), args.head.copy()) } else { base_plan }
     }
     let head_ref = args.head.copy() ?? String("HEAD")
     if let files = git_changed_files(args.base.copy(), head_ref.copy()) {
         if args.main_push {
             return compute_main_push_plan(files)
         }
-        let base_plan = compute_plan_with_revisions(files.copy(), args.calx_changed, args.base.copy(), some(head_ref))
-        return if args.pr { apply_pr_policy(base_plan, files) } else { base_plan }
+        let base_plan = compute_plan_with_revisions(files.copy(), args.calx_changed, args.base.copy(), some(head_ref.copy()))
+        return if args.pr { apply_pr_policy_in(root(), base_plan, files, args.base.copy(), some(head_ref)) } else { base_plan }
     }
     return full_plan(String("no diff base available"))
 }
@@ -3445,7 +3713,7 @@ pub fn main() {
     if inline_release {
         effective_shards = [String("1/1")]
     }
-    let kv = [
+    var kv: List<String> = [
         "run_ci={bstr(plan.run_ci)}",
         "mode={plan.mode}",
         "reason={plan.reason}",
@@ -3481,6 +3749,21 @@ pub fn main() {
         "inline_release={bstr(inline_release)}",
         "release_shards={json_string_array(effective_shards.copy())}",
     ]
+    var shown_shards = effective_shards.copy()
+    if let dir = args.pr_jobs_dir {
+        let jobs = plan_pr_jobs(plan, classify_all_test_groups(), test_weights())
+        shown_shards = jobs.server_shards.copy()
+        if let err(e) = make_dir_all(dir.copy()) {
+            die("ci_plan: making {dir}: {e}")
+        }
+        write_lines(path.join(dir.copy(), "server-tests.txt"), jobs.server_tests)
+        write_lines(path.join(dir.copy(), "unit-tests.txt"), jobs.unit_tests)
+        write_lines(path.join(dir, "packet-tests.txt"), jobs.packet_tests)
+        kv.push("server_shards={json_string_array(jobs.server_shards)}")
+        kv.push("run_unit_tests={bstr(not jobs.unit_tests.is_empty())}")
+        kv.push("run_unit={bstr(jobs.run_unit)}")
+        kv.push("run_checks={bstr(jobs.run_checks)}")
+    }
 
     for line in kv {
         println(line)
@@ -3505,7 +3788,7 @@ pub fn main() {
         let tests_cell = if not plan.run_tests { String("skip") } else if plan.test_scope == "all" { String("all") } else { "{plan.tests.len()} affected" }
         let inline_cell = if not plan.run_inline_tests { String("skip") } else if plan.inline_test_scope == "all" { String("all") } else { "{plan.inline_tests.len()} affected" }
         let score_cell = if not plan.run_score { String("skip") } else if plan.score_scope == "all" { String("all") } else { plan.score_probes.join(", ") }
-        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={effective_shards.join(",")}) |\n| Inline source tests | {inline_cell} |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Release suites | server={bstr(build_server_suite)}, unit={bstr(build_unit_suite)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
+        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={shown_shards.join(",")}) |\n| Inline source tests | {inline_cell} |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Release suites | server={bstr(build_server_suite)}, unit={bstr(build_unit_suite)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
         if let err(e) = write_text(sum_path.copy(), md) {
             die("ci_plan: writing {sum_path}: {e}")
         }
@@ -3874,8 +4157,8 @@ fn main_rig_coalesces_pushes_and_folds_ordinary_prs() {
     assert(rig.contains(#"MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"#), "no-op shortcut applies only to main pushes")
     assert(rig.contains(#"if [ "$MAIN_PUSH" = "true" ] && grep -qx 'run_ci=false' "$plan"; then"#), "missing or failed plans must not skip release builds")
     assert(rig.contains("&& needs.plan.outputs.main_push_skip == 'true'"), "a no-op main push must still report a Rig gate result")
-    assert(rig.contains("name: PR fast gate\n") and rig.contains("&& 'Rig gate (ignored label)' || 'Rig gate'"), "pr-gate must be static and ignored-label runs must never emit a skipped Rig gate check")
-    assert(rig.contains("pr-gate:") and rig.contains("prune-caches:"), "ordinary PRs run in pr-gate and cache pruning runs in a dedicated job")
+    assert(rig.contains("&& 'Rig gate (ignored label)' || 'Rig gate'"), "ignored-label runs must never emit a skipped Rig gate check")
+    assert(rig.contains("needs: [pr-build, pr-unit, pr-tests, pr-checks, plan, ") and rig.contains("prune-caches:"), "Rig gate waits for every pull request job, and cache pruning runs in a dedicated job")
     assert(rig.contains("plugin-fixtures-v2-") and not rig.contains("calcite/src/plugin/**"), "plugin fixtures cache must not hash unrelated server host files")
 }
 
@@ -3884,7 +4167,7 @@ fn smart_runs_build_only_the_suites_they_use() {
     assert(suites_of([String("src/server/level.calx")]) == (true, false), "server module builds the server suite only")
     assert(suites_of([String("src/test/restart_transfer.calx")]) == (true, false), "server test builds the server suite only")
     assert(suites_of([String("src/test/anvil.calx")]) == (false, true), "unit test builds the unit suite only")
-    assert(suites_of([String("src/test/play_updates.calx")]) == (false, true), "play_updates is a unit test")
+    assert(suites_of([String("src/test/play_updates.calx")]) == (true, false), "the packet check's tests are in the server suite")
     assert(suites_of([String("src/test/anvil.calx"), String("src/test/play.calx")]) == (true, true), "mixed tests build both")
     assert(suites_of([String("src/server/waypoints.calx"), String("src/server/network.calx")]) == (true, true), "waypoints reaches unit tests")
     assert(suites_of([String("src/test/plugin_homes.calx")]) == (true, false), "plugin fixtures need the server suite")
@@ -4146,6 +4429,7 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         summary: none,
         tests_out: none,
         inline_tests_out: none,
+        pr_jobs_dir: none,
     })
     assert(empty_head_cli.run_score and empty_head_cli.score_scope == "all", "explicit empty --head must fail closed: {empty_head_cli.score_scope}")
     let skip_cli = plan_from_args(Args {
@@ -4175,6 +4459,7 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         summary: none,
         tests_out: none,
         inline_tests_out: none,
+        pr_jobs_dir: none,
     })
     assert(skip_cli.mode == "skip" and not skip_cli.run_ci and skip_cli.reason == "stale baseline refresh", "--skip-reason overrides --full and emits canonical mode=skip")
 
@@ -5371,10 +5656,10 @@ fn source_files_with_inline_tests_build() {
     plain.insert(String("plain"))
     assert(inline_tests_affected(dir.copy(), g, affected_modules(g, helper)), "a helper of a module with inline tests should run inline tests")
     assert(not inline_tests_affected(dir.copy(), g, affected_modules(g, plain)), "a suite test's own tests aren't inline")
-    let standalone = plan_code_changes(dir.copy(), g, [String("src/helper.calx")], String(""), none)
+    let standalone = plan_code_changes(dir.copy(), g, [String("src/helper.calx")], String(""), none, [])
     assert(standalone.run_ci and standalone.run_inline_tests and standalone.inline_test_scope == "subset" and standalone.inline_tests == [String("src/tested.calx")], "a module nothing else reaches should scope its inline tests: {standalone.mode} {standalone.inline_tests}")
     assert(not standalone.run_build_checks, "an unreachable helper needs no server build check")
-    let without = plan_code_changes(dir.copy(), g, [String("src/plain.calx")], String(""), none)
+    let without = plan_code_changes(dir.copy(), g, [String("src/plain.calx")], String(""), none, [])
     assert(not without.run_inline_tests and not without.run_build_checks, "a module without inline tests needs neither inline tests nor server build checks")
     remove_dir_all(dir)!
     // The server's own file is in the graph; its change selects its inline test and server build.
@@ -5383,4 +5668,193 @@ fn source_files_with_inline_tests_build() {
     // A test-only change needs no inline source tests.
     let test_only = compute_plan([String("src/test/anvil.calx")])
     assert(test_only.run_ci and not test_only.run_inline_tests and test_only.inline_test_scope == "none", "src/test/ change should not run inline source tests")
+}
+
+/// The script of the step `name` in rig.yml, without its indentation.
+fn rig_step_script(name: str) -> String {
+    let rig = read_text(under(String(".github/workflows/rig.yml")))! ?? String()
+    let (_, step) = rig.split_once("- name: {name}\n") else panic("rig.yml has no step {name}")
+    let (_, body) = step.split_once("        run: |\n") else panic("{name} runs no script")
+    var out = String()
+    for line in body.lines() {
+        if not line.is_empty() and not line.starts_with("          ") { break }
+        out.push_str("{line.trim_start()}\n")
+    }
+    return out
+}
+
+/// Whether Rig gate passes a pull request whose jobs ended as `results` (build, unit, tests,
+/// checks), planned `shards` and `checks`, and got the plans `plans` in the first two.
+fn gate_passes(script: String, results: (str, str, str, str), shards: str, checks: str, plans: (str, str)) -> bool {
+    let (build, unit, tests, server_checks) = results
+    let (build_plan, unit_plan) = plans
+    let out = Command.new("bash").args(["-c", script.copy()]).env("BUILD_RESULT", build).env("UNIT_RESULT", unit).env("TESTS_RESULT", tests).env("CHECKS_RESULT", server_checks).env("SERVER_SHARDS", shards).env("RUN_CHECKS", checks).env("BUILD_PLAN", build_plan).env("UNIT_PLAN", unit_plan).output()!
+    return out.status.success()
+}
+
+@test
+fn rig_gate_passes_only_when_each_planned_pr_job_did() {
+    if os() == "windows" { return }
+    let script = rig_step_script("Verify the pull request's jobs")
+    let two = #"["1/2","2/2"]"#
+    let same = ("a1", "a1")
+    assert(gate_passes(script.copy(), ("success", "success", "success", "success"), two, "true", same), "every job passed")
+    assert(gate_passes(script.copy(), ("success", "success", "skipped", "skipped"), "[]", "false", same), "nothing for the server jobs to run")
+    assert(gate_passes(script.copy(), ("success", "success", "success", "skipped"), two, "false", same), "no server checks planned")
+    for bad in ["failure", "cancelled", "skipped", ""] {
+        assert(not gate_passes(script.copy(), (bad, "success", "success", "success"), two, "true", same), "PR build: {bad}")
+        assert(not gate_passes(script.copy(), ("success", bad, "success", "success"), two, "true", same), "PR unit tests: {bad}")
+        assert(not gate_passes(script.copy(), ("success", "success", bad, "success"), two, "true", same), "PR server tests: {bad}")
+        assert(not gate_passes(script.copy(), ("success", "success", "success", bad), two, "true", same), "PR server checks: {bad}")
+        assert(not gate_passes(script.copy(), (bad, bad, bad, bad), "", "", ("", "")), "every job: {bad}")
+    }
+    for bad in ["failure", "cancelled", ""] {
+        assert(not gate_passes(script.copy(), ("success", "success", bad, "skipped"), "[]", "false", same), "unplanned PR server tests: {bad}")
+    }
+    assert(not gate_passes(script.copy(), ("success", "success", "skipped", "skipped"), "", "", same), "a plan without its outputs")
+    assert(not gate_passes(script.copy(), ("success", "success", "success", "success"), two, "true", ("a1", "b2")), "two different plans")
+    assert(not gate_passes(script, ("success", "success", "success", "success"), two, "true", ("", "")), "no plans")
+}
+
+@test
+fn pr_jobs_run_each_planned_test_once() {
+    let groups = classify_all_test_groups()
+    let weights = test_weights()
+    for changed in [String("src/world/anvil.calx"), String("src/test/play.calx"), String("src/test/anvil.calx"), String("oracle/adapter.calx"), String(".github/workflows/rig.yml")] {
+        let plan = compute_pr_plan([changed.copy()], false)
+        let jobs = plan_pr_jobs(plan, groups.copy(), weights.copy())
+        var want: List<String> = if plan.test_scope == "all" { discover_test_stems() } else { plan.tests.copy() }
+        want.sort()
+        var got = List<String>()
+        for list in [jobs.server_tests.copy(), jobs.unit_tests.copy(), jobs.packet_tests.copy()] {
+            for t in list { got.push(t.copy()) }
+        }
+        got.sort()
+        assert(got == want, "{changed}: the jobs run {got.len()} tests, not the {want.len()} planned")
+        for t in jobs.unit_tests { assert(test_group(t.copy(), groups) == some(String("unit")), "{t} isn't in the unit suite") }
+        for t in jobs.packet_tests { assert(test_group(t.copy(), groups) == some(String("server")), "{t} isn't in the server suite") }
+        assert(plan.run_packets == not jobs.packet_tests.is_empty(), "{changed}: a packet check needs packets")
+        assert(jobs.server_shards.is_empty() == jobs.server_tests.is_empty(), "{changed}: {jobs.server_shards}")
+        // What the server jobs run on is built.
+        let (server, _) = plan_suite_builds(plan, groups.copy())
+        assert(server or (jobs.server_tests.is_empty() and jobs.packet_tests.is_empty()), "{changed}: no server suite")
+    }
+}
+
+@test
+fn pr_jobs_run_every_planned_check() {
+    let groups = classify_all_test_groups()
+    let weights = test_weights()
+    let full = plan_pr_jobs(compute_pr_plan([String(".github/workflows/rig.yml")], false), groups.copy(), weights.copy())
+    assert(full.server_shards == [String("1/4"), String("2/4"), String("3/4"), String("4/4")] and full.run_unit and full.run_checks, "{full.server_shards}")
+    let docs = plan_pr_jobs(compute_pr_plan([String("docs/decisions.md")], false), groups.copy(), weights.copy())
+    assert(docs.server_shards.is_empty() and not docs.run_unit and not docs.run_checks, "docs run nothing")
+    let one = plan_pr_jobs(compute_pr_plan([String("src/test/anvil.calx")], false), groups.copy(), weights.copy())
+    assert(one.server_shards.is_empty() and one.run_unit and not one.run_checks, "a unit test needs only its own job")
+    let bot = plan_pr_jobs(compute_pr_plan([String("src/rig/session.calx")], false), groups.copy(), weights.copy())
+    assert(bot.run_checks, "the protocol bot builds in the server checks")
+    // Every check alone starts the job that runs it.
+    let none_planned = empty_plan(String("test"))
+    for (name, unit) in [("inline", true), ("docs", true), ("rig", true), ("oracle", true), ("packets", false), ("score", false), ("lockstep", false), ("signals", false), ("bot", false)] {
+        var p = none_planned.copy()
+        p.run_ci = true
+        p.run_inline_tests = name == "inline"
+        p.run_docs = name == "docs"
+        p.run_rig_tests = name == "rig"
+        p.run_oracle_tests = name == "oracle"
+        p.run_packets = name == "packets"
+        p.run_score = name == "score"
+        p.run_lockstep = name == "lockstep"
+        p.run_signals = name == "signals"
+        p.run_bot_build = name == "bot"
+        let jobs = plan_pr_jobs(p, groups.copy(), weights.copy())
+        assert(jobs.run_unit == unit and jobs.run_checks == not unit, "{name}: unit={jobs.run_unit}, checks={jobs.run_checks}")
+    }
+}
+
+@test
+fn unit_suite_needs_no_plugin_fixtures() {
+    // PR unit tests gets none of the plugin fixtures PR build makes.
+    let groups = classify_all_test_groups()
+    for t in plugin_fixture_tests() {
+        assert(test_group(t.copy(), groups) == some(String("server")), "{t} reads plugin fixtures but is in the unit suite")
+    }
+}
+
+@test
+fn test_weights_run_only_the_runners_tests() {
+    let p = compute_pr_plan([String(TEST_WEIGHTS)], false)
+    assert(p.mode == "smart" and p.run_rig_tests and p.run_oracle_tests and not p.run_tests and not p.run_score and not p.run_lockstep and not p.run_debug and not p.run_stack, "{p.mode}: {p.reason}")
+    let with_test = compute_pr_plan([String(TEST_WEIGHTS), String("src/test/anvil.calx")], false)
+    assert(with_test.mode == "smart" and with_test.tests == [String("anvil")], "{with_test.tests}")
+    assert(compute_pr_plan([String("tools/test_weights.calx")], false).mode == "full", "the reader changes how every test is dealt")
+}
+
+@test
+fn plugin_fixture_rows_run_only_their_tests() {
+    let dir = temp_dir()!
+    let repo = path.join(dir.copy(), "repo")
+    make_dir_all(path.join(repo.copy(), "tools"))!
+    let file = path.join(repo.copy(), SUITE_GROUPS)
+    let boot = #"        PluginFixtureSpec { dir: String("plugin-boot"), runtime_env: String("CALCITE_BOOT_FIXTURES"), build_env: String("CALCITE_BUILD_BOOT_FIXTURES"), producers: [String("plugin_boot")], sample_dirs: [] },"#
+    let events = #"        PluginFixtureSpec { dir: String("plugin-events"), runtime_env: String("CALCITE_EVENT_FIXTURES"), build_env: String("CALCITE_BUILD_EVENT_FIXTURES"), producers: [String("plugin_events")], sample_dirs: [] },"#
+    run_git_ok(dir.copy(), [String("init"), String("-q"), String("repo")])
+    run_git_ok(repo.copy(), [String("config"), String("user.email"), String("test@example.com")])
+    run_git_ok(repo.copy(), [String("config"), String("user.name"), String("Test")])
+    var revs = List<String>()
+    let head = "pub fn plugin_fixture_specs() -> List<PluginFixtureSpec> \{\n"
+    for text in ["{head}{boot}\n\}\ntail\n", "{head}{boot}\n{events}\n\}\ntail\n", "{head}{boot}\n{events}\n\}\ntail changed\n"] {
+        write_text(file.copy(), text)!
+        run_git_ok(repo.copy(), [String("add"), String(".")])
+        run_git_ok(repo.copy(), [String("commit"), String("-q"), String("-m"), String("c")])
+        revs.push(Command.new("git").args(["rev-parse", "HEAD"]).dir(repo.copy()).output()!.text().trim().copy())
+    }
+    let changed: List<String> = [String(SUITE_GROUPS)]
+
+    let row = compute_plan_with_revisions_in(repo.copy(), changed.copy(), false, revs[0].copy(), some(revs[1].copy()))
+    assert(row.mode == "smart" and row.tests.contains(String("plugin_events")) and not row.tests.contains(String("anvil")) and row.run_oracle_tests, "{row.mode} {row.tests}")
+    let pr = apply_pr_policy_in(repo.copy(), row.copy(), changed.copy(), revs[0].copy(), some(revs[1].copy()))
+    assert(not pr.run_debug and not pr.run_stack, "main's Debug and Stack depth cover a fixture row")
+
+    // Any other line, or a base that can't be read, is still a change to the tool.
+    let tool = compute_plan_with_revisions_in(repo.copy(), changed.copy(), false, revs[1].copy(), some(revs[2].copy()))
+    assert(tool.mode == "full" and apply_pr_policy_in(repo.copy(), tool, changed.copy(), revs[1].copy(), some(revs[2].copy())).run_debug, "another line changed")
+    let no_base = compute_plan_with_revisions_in(repo.copy(), changed.copy(), false, String(""), some(revs[1].copy()))
+    assert(no_base.mode == "full", "no base to compare with")
+    assert(differing_fixture_rows(String("a\n"), String("a\n")) == none, "a tool without one-line rows isn't one this reads")
+    assert(differing_fixture_rows("{head}{boot}\n\}\n", "{head}{boot}\n\}\n{events}\n") == none, "a row anywhere else is another line")
+    assert(differing_fixture_rows("{head}{boot}\n{boot}\n\}\n", "{head}{boot}\n\}\n")!.contains(String(boot.trim())), "a row that was there twice")
+    remove_dir_all(dir)!
+
+    // The modules that name a row's variables count too, with every test that reaches them.
+    let mods = fixture_row_modules(root(), build_graph(), String(boot))
+    assert(mods.contains(String("test.plugin_boot")), "{mods}")
+}
+
+@test
+fn plugin_fixture_rows_are_one_line_each() {
+    let text = read_text(under(SUITE_GROUPS))! ?? String()
+    let (rows, _) = split_fixture_rows(text)
+    assert(rows.len() >= 40, "found {rows.len()} fixture rows")
+}
+
+@test
+fn prs_build_with_the_calx_main_passed_on() {
+    let sha = String("4afc091a13b047b58bdf77aa9e44cbe56912e62f")
+    let floor = some(String("0123456789abcdef0123456789abcdef01234567"))
+    let tag = some(String("v0.1.0-nightly.202612211340"))
+    let ahead = some(ApiValue.Ok(String("ahead")))
+    let c = decide_proven_calx(sha.copy(), tag.copy(), floor.copy(), ahead.copy()) else panic("main's last good Calx should do")
+    assert(c.sha == sha and c.release == "v0.1.0-nightly.202612211340" and c.version == "0.1.0-nightly.202612211340", "{c.release} {c.version}")
+    assert(decide_proven_calx(sha.copy(), tag.copy(), none, none) != none, "no floor to hold")
+    assert(decide_proven_calx(sha.copy(), tag.copy(), floor.copy(), some(ApiValue.Ok(String("identical")))) != none, "the floor itself")
+    // The newest release instead, for a Calx older than the floor, one without a release or one
+    // GitHub can't compare.
+    for status in ["behind", "diverged", ""] {
+        assert(decide_proven_calx(sha.copy(), tag.copy(), floor.copy(), some(ApiValue.Ok(String(status)))) == none, "{status}")
+    }
+    assert(decide_proven_calx(sha.copy(), tag.copy(), floor.copy(), some(ApiValue.Err(String("offline")))) == none, "no answer")
+    assert(decide_proven_calx(sha.copy(), tag.copy(), floor, none) == none, "no comparison")
+    assert(decide_proven_calx(sha, none, none, none) == none, "no release")
+    assert(decide_proven_calx(String(""), tag, none, none) == none, "no baseline")
 }

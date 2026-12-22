@@ -23,7 +23,7 @@ How the rig works, and how to run it, is in [its README](../../rig/README.md).
 
 Worlds round-trip: Calcite reads and writes vanilla's format, its region files, `level.dat`, player data and the rest, so a world can move from vanilla to Calcite and back. Keep a backup anyway: Calcite is pre-release.
 
-Calcite upgrades a world saved by 1.16 or later as vanilla upgrades it. A world from an older version goes through vanilla first.
+Calcite upgrades a world from an older version as vanilla upgrades it, with vanilla's fixes from 1.9 on; like vanilla, it reads anything older as 1.9's. A world still in the McRegion format, from before 1.2, isn't opened.
 
 ## Data packs
 
@@ -31,7 +31,7 @@ A world's data packs, in its `datapacks` folder, load as vanilla loads them, wit
 
 ## Deliberate differences
 
-Each place Calcite means to differ from vanilla is listed, with the rig cases it covers, so a fix never hides a failure and a failure never passes as a fix. Each is a `bug` vanilla has that Calcite fixes, an `exploit` it closes, Calcite saying what it is (`identity`), or vanilla depending on its JVM or system (`platform`).
+Each place Calcite means to differ from vanilla is listed, with the rig cases it covers, so a fix never hides a failure and a failure never passes as a fix. Each is a `bug` vanilla has that Calcite fixes, an `exploit` it closes, a `feature` where Calcite does more than vanilla, Calcite saying what it is (`identity`), a shortcut players can't notice but the rig can (`performance`), or vanilla depending on its JVM or system (`platform`).
 
 <!-- differences -->
 

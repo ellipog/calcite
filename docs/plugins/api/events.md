@@ -173,7 +173,7 @@ A player sent a signed chat message. It can be cancelled or masked with vanilla'
 
 ## command_preprocess
 
-A command is about to run, from a player in their region or from the console at the barrier.
+A command is about to run, from a player in their region or from the console at the barrier. Changing the console's `command` needs `console`, and returns `missing_capability` without it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 
 ## block_break
 
-A player broke a block. Cancelling restores it. A break can't be cancelled when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player or entity: by then the block is gone and the reward function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP: `event_set_field` returns `denied` for it.
+A player broke a block. Cancelling keeps the block. A break that updates a block a plugin claims with `block_rules` can't be cancelled. Nor can one when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player or entity: by then the block is gone and the reward function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP: `event_set_field` returns `denied` for it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -233,7 +233,7 @@ A player broke a block. Cancelling restores it. A break can't be cancelled when 
 
 ## block_place
 
-A player placed a block. Cancelling removes it and gives the item back.
+A player is placing a block. It fires before the server writes the block or uses the item, so cancelling leaves the world and the held stack unchanged.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -248,7 +248,7 @@ A player placed a block. Cancelling removes it and gives the item back.
 
 ## item_drop
 
-A player dropped an item. Cancelling keeps it in their inventory.
+A player is dropping an item. Cancelling keeps it where it was. A creative player's drop makes a new item, so cancelling that adds nothing to their inventory.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -351,7 +351,7 @@ A player is taking a crafting result.
 
 ## entity_spawn
 
-An entity is about to spawn. Cancelling stops it.
+An entity is about to spawn. Cancelling stops it. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ An entity is about to spawn. Cancelling stops it.
 
 ## entity_remove
 
-An entity was removed: killed, discarded or despawned.
+An entity was removed: killed, discarded or despawned. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -377,7 +377,7 @@ An entity was removed: killed, discarded or despawned.
 
 ## entity_damage
 
-An entity is about to take damage.
+An entity is about to take damage. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -412,7 +412,7 @@ A mob died.
 
 ## entity_heal
 
-A living entity is about to heal.
+A living entity is about to heal. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Before a potion or consumable effect reaches one target. Cancelling skips this d
 
 ## projectile_hit
 
-A projectile hit an entity or a block. Cancelling lets it pass.
+A projectile hit an entity or a block. Cancelling lets it pass. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -465,7 +465,7 @@ A projectile hit an entity or a block. Cancelling lets it pass.
 
 ## explosion
 
-An explosion is about to break blocks and hurt entities.
+An explosion is about to break blocks and hurt entities. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -481,7 +481,7 @@ An explosion is about to break blocks and hurt entities.
 
 ## entity_target
 
-A mob is choosing a new target.
+A mob is choosing a new target. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -494,7 +494,7 @@ A mob is choosing a new target.
 
 ## portal_use
 
-An entity is about to go through a portal.
+An entity is about to go through a portal. The server doesn't fire this event yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -550,7 +550,7 @@ A block is about to react to a neighbor's change. Cancelling skips the update.
 
 ## redstone_change
 
-A redstone component's power is changing.
+Redstone dust's power is changing. Other components don't fire this event. A changed `new_power` is clamped to 0 through 15.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -596,7 +596,7 @@ A world's weather is changing.
 
 ## tick_start
 
-A tick is starting, in each region and the global phase.
+A tick is starting. A region handler can subscribe, but the server fires it only in the global phase today.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -620,7 +620,7 @@ A tick's world phase has finished, in each region and the global phase.
 
 ## datapack_reload
 
-Data packs were reloaded with `/reload`. Resolved tags may have changed.
+Data packs were reloaded, with `/reload` or by changing which packs are selected. Resolved tags may have changed.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

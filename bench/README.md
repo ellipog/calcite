@@ -5,7 +5,7 @@ description: How Calcite's server is timed with 100 bot players, generating a wo
 
 # Benchmarks
 
-Five, each run on the server's release build:
+Five with recorded results, each on a release build:
 
 - [the bots](#bot-benchmark), which time the server with 100 players on it;
 - [worldgen](#worldgen-benchmark), which times generating a world with Terralith and Terratonic, set up as C2ME's own benchmark is, beside vanilla, Paper and C2ME on the same machine, and without the packs beside Pumpkin, vanilla, Paper and C2ME;
@@ -13,9 +13,11 @@ Five, each run on the server's release build:
 - [light](#light), Calcite's light engine against vanilla's;
 - [regions](#regions), the runtime that ticks regions in parallel, on 1 to 32 threads.
 
+[The split-layout benchmark](split-realistic.md) has a page of its own, and [the rest](#other-benchmarks) record nothing here.
+
 ## Calcite properties and plugins
 
-Set `BENCH_CALCITE_PROPS` to a semicolon-separated list of `key=value` properties. Benchmarks that write `calcite.properties` append them to their defaults, so later values override earlier ones. The in-process mob AI benchmark applies the same overrides to its plugin settings when run with `--plugins`.
+Set `BENCH_CALCITE_PROPS` to a semicolon-separated list of `key=value` properties. Benchmarks that write `calcite.properties` append them to their defaults, so later values override earlier ones. The split-layout benchmark is the exception: it writes its own and reads neither variable. The in-process mob AI benchmark applies the same overrides to its plugin settings when run with `--plugins`.
 
 Set `BENCH_EXPECT_PLUGINS` to the plugin IDs that must load, separated by commas or spaces. Server benchmarks check Calcite's startup log before accepting results; the mob AI benchmark checks the loaded plugins directly. The list does not grant trust or install any plugins.
 
@@ -85,7 +87,7 @@ Commit 565d961, Calx 5bc903e, after worldgen's speed-ups (CAL-107) and the serve
 
 This set is flagged against 868e0a0's: its p99 and max are 10 to 29% higher on both platforms, and its CPU time 8 to 9%. On Windows the flags stayed in 10 runs, at 1.086 ms, 1.554 ms and 3.27 s. That's the machine's, the evening it was recorded, and not the code's: 868e0a0, built with the same compiler and run in turn with 565d961 on the same evening, 6 runs each, measured 0.419 and 0.421 ms mean, 1.073 and 1.095 ms p99, 1.534 and 1.520 ms max, and 3.27 and 2.93 s of CPU. So D295's vanilla work each tick, the time sent to everyone every 20 ticks and everyone's latency every 601, costs too little to see here.
 
-Since then the chunk tick does vanilla's work for the chunks around the players: natural spawning, random ticks, precipitation and the light spawning reads (D314 to D340). With the bench's 100 players spread over the flat world, that's 200 to 400 chunks where mobs may spawn and about 360 whose blocks tick, so at cfdaf9e the mean MSPT is 4.4 to 4.9 ms on Windows and 4.8 on Linux, one run each, on a machine that was running a game on about two cores at the time, so they're rough. The largest single part is natural spawning's search for the nearest player at each step of a pack, over all 100, as vanilla's is. These numbers are recorded again at the end of Phase 6, once the mobs spawn and tick and the regions tick in parallel ([D394](../docs/decisions.md), CAL-152).
+Since then the chunk tick does vanilla's work for the chunks around the players: natural spawning, random ticks, precipitation and the light spawning reads (D314 to D340). With the bench's 100 players spread over the flat world, that's 200 to 400 chunks where mobs may spawn and about 360 whose blocks tick, so at cfdaf9e the mean MSPT is 4.4 to 4.9 ms on Windows and 4.8 on Linux, one run each, on a machine that was running a game on about two cores at the time, so they're rough. The largest single part is natural spawning's search for the nearest player at each step of a pack, over all 100, as vanilla's is. The bots haven't been recorded since Phase 6 ended, so the table is from before mobs spawned and ticked ([D394](../docs/decisions.md), CAL-152).
 
 A join takes about 550 ms, half what it did. The client's first batch is 9 chunks. The bots then ask for 25 a tick, and since [D272](../docs/decisions.md) a client that asks for fewer than 64 is sent 4 times as many, up to 64. So 473 chunks take about 9 ticks, where at 1195b56 they took 20. Sending a join's chunks faster makes its ticks dearer: the mean MSPT while joining went from 0.964 to 1.125 ms on Windows.
 
@@ -110,13 +112,13 @@ calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --servers calcite,pu
 calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --record   # full rotating 3-pass median suite (one server at a time)
 ```
 
-[C2ME](https://modrinth.com/mod/c2me-fabric) publishes a benchmark of how fast it generates a world with [Terralith](https://modrinth.com/datapack/terralith) and [Terratonic](https://modrinth.com/datapack/terratonic), beside Paper and vanilla. [`terralith.calx`](terralith.calx) runs it on Calcite (CAL-92), [`pumpkin.calx`](pumpkin.calx) runs the vanilla-terrain workload on [Pumpkin](https://pumpkinmc.org/) with ChunkLoader (CAL-2535), [`others.calx`](others.calx) runs it on vanilla, Paper and C2ME on the same machine ([D293](../docs/decisions.md)), and [`worldgen.calx`](worldgen.calx) runs the servers over multiple rotating passes (strictly one server process at a time, taking the median and supporting `--resume`). All three runners follow C2ME's benchmark setup over smaller areas so a full pass across 1, 2, 4, 8, 16 and 32 threads stays practical:
+[C2ME](https://modrinth.com/mod/c2me-fabric) publishes a benchmark of how fast it generates a world with [Terralith](https://modrinth.com/datapack/terralith) and [Terratonic](https://modrinth.com/datapack/terratonic), beside Paper and vanilla. [`terralith.calx`](terralith.calx) runs it on Calcite (CAL-92), [`pumpkin.calx`](pumpkin.calx) runs the vanilla-terrain workload on [Pumpkin](https://pumpkinmc.org/) with ChunkLoader (CAL-2535), [`others.calx`](others.calx) runs it on vanilla, Paper and C2ME on the same machine ([D293](../docs/decisions.md)), and [`worldgen.calx`](worldgen.calx) runs the servers over multiple rotating passes (strictly one server process at a time, taking the median and supporting `--resume`). They all follow C2ME's benchmark setup over smaller areas so a full pass across 1, 2, 4, 8, 16 and 32 threads stays practical:
 
 - **The packs** are the versions made for 26.3, Terralith 2.6.5+26.3 and Terratonic 3.0.31, fetched from Modrinth into `build/bench/packs/` and checked against their SHA-512s. They're Stardust Labs', so they're never committed.
 - **The seed** is C2ME's, 114862964781274189.
 - **One launch on a fresh world**: a warm-up of a 512-block radius about the origin, then the measured run, a 1,024-block radius about 1,000,000, 1,000,000. Chunky and ChunkLoader count 16,641 chunks there, 129 a side. Calcite's `pregen` takes a chunk where its middle is ([D275](../docs/decisions.md)), so it counts 16,384, 128 a side; the rates are a second either way. C2ME's own benchmark measures a 3,072-block radius after a 1,536-block warm-up, 148,225 chunks, which takes vanilla hours on one thread.
 
-Calcite runs from the release build in `build/bench/<platform>/terralith/`, with `chunk-workers` set to the thread count, and generates with its own `pregen` command. The others each run in their own folder in `build/bench/<platform>/java/` with Chunky 1.5.3 and its `force-load-existing-chunks` on, as C2ME's benchmark has it:
+Calcite runs from the release build in `build/bench/<platform>/terralith/`, with `chunk-workers` set to the thread count, and generates with its own `pregen` command. Pumpkin runs in `build/bench/<platform>/pumpkin/`. The Java servers each run in their own folder in `build/bench/<platform>/java/` with Chunky 1.5.3 and its `force-load-existing-chunks` on, as C2ME's benchmark has it:
 
 | Server | What runs | Threads set by |
 | --- | --- | --- |
@@ -180,7 +182,7 @@ Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e
 | 16 | 5,213.2 | 864.0 | 997.8 | 826.6 | 241.2 | 76 s | 198 s |
 | 32 | 5,538.9 | 1,346.2 | 1,265.4 | 796.9 | 253.0 | 95 s | 241 s |
 
-Calcite led every thread count: 4.65 times Pumpkin's rate on one thread (7.24 times C2ME's, 6.65 times Paper's, 9.49 times vanilla's), 7.17 times Pumpkin on 8 (5.60 times C2ME), 6.03 times Pumpkin on 16 (5.22 times C2ME), and 4.11 times Pumpkin on 32 (4.38 times C2ME, 21.89 times vanilla). Pumpkin was the fastest competitor on 1, 2 and 32 threads (reaching 1,346.2 chunks/s unrestricted at 32 threads), while Paper and C2ME led Pumpkin on 4 to 16 threads because Pumpkin sizes its internal compute pool from half its visible CPUs (at 16 threads Pumpkin's three passes were 864.0, 909.4 and one slow outlier at 491.0; all pass spreads are in the JSON files). Over the whole launch, Calcite used 50 s of CPU on one thread (against Pumpkin's 162 s, Paper's 308 s, C2ME's 343 s and vanilla's 401 s), 60 s at 8 threads (against 172, 335, 360 and 476 s), and 95 s at 32 threads (against 241, 491, 585 and 676 s). Peak RSS ranged from 761 MiB (1 thread) to 1,307 MiB (32 threads) for Calcite, and 668 MiB to 1,079 MiB for Pumpkin. Earlier on Linux 26.3 at commit dbd4af7, Calcite made 484.9, 950.0, 1,785.6, 3,012.7, 3,542.6 and 3,824.4 across 1 to 32 threads; earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961 (and 136.3, 832.1, 1,286.4 and 1,689.8 at 868e0a0). Here the workers spent 59 to 62% on terrain, 29 to 31% on features, 3% on biomes, 2% on starts and 3 to 4% finishing chunks. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
+Calcite led every thread count: 4.65 times Pumpkin's rate on one thread (7.24 times C2ME's, 6.65 times Paper's, 9.49 times vanilla's), 7.17 times Pumpkin on 8 (5.60 times C2ME), 6.03 times Pumpkin on 16 (5.22 times C2ME), and 4.11 times Pumpkin on 32 (4.38 times C2ME, 21.89 times vanilla). Pumpkin was the fastest competitor on 1, 2 and 32 threads (reaching 1,346.2 chunks/s unrestricted at 32 threads), while C2ME led it on 4 to 16 threads and Paper on 4 and 8, because Pumpkin sizes its internal compute pool from half its visible CPUs (at 16 threads Pumpkin's three passes were 864.0, 909.4 and one slow outlier at 491.0; all pass spreads are in the JSON files). Over the whole launch, Calcite used 50 s of CPU on one thread (against Pumpkin's 162 s, Paper's 308 s, C2ME's 343 s and vanilla's 401 s), 60 s at 8 threads (against 172, 335, 360 and 476 s), and 95 s at 32 threads (against 241, 491, 585 and 676 s). Peak RSS ranged from 761 MiB (1 thread) to 1,307 MiB (32 threads) for Calcite, and 668 MiB to 1,079 MiB for Pumpkin. Earlier on Linux 26.3 at commit dbd4af7, Calcite made 484.9, 950.0, 1,785.6, 3,012.7, 3,542.6 and 3,824.4 across 1 to 32 threads; earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961 (and 136.3, 832.1, 1,286.4 and 1,689.8 at 868e0a0). Here the workers spent 59 to 62% on terrain, 29 to 31% on features, 3% on biomes, 2% on starts and 3 to 4% finishing chunks. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
 
 ## A real client
 
@@ -189,14 +191,14 @@ calx bench/client.calx                # a join and flights at 25 and 100 times v
 calx bench/client.calx --record       # the same, written to bench/results/client-<platform>.json
 ```
 
-The bots pace themselves as the server lets them. A real player's client asks for chunks as fast as it takes them in, renders them, and flies over them, so what a player gets is measured with Mojang's own 26.4 client, through the rig's [`realclient.calx`](../rig/README.md#a-real-client) ([D162](../docs/decisions.md)). For each speed, [`client.calx`](client.calx) starts the release server on a new world, with C2ME's seed, and the client joins at render and view distance 32:
+The bots pace themselves as the server lets them. A real player's client asks for chunks as fast as it takes them in, renders them, and flies over them, so what a player gets is measured with Mojang's own 26.4.1 client, through the rig's [`realclient.calx`](../rig/README.md#a-real-client) ([D162](../docs/decisions.md)). For each speed, [`client.calx`](client.calx) starts the release server on a new world, with C2ME's seed, and the client joins at render and view distance 32:
 
 1. Its join is timed through the rig's relay: the chunks it's sent, and when it had 95% of them and all.
 2. Once the chunks have stopped coming for 3 seconds, and 15 more have passed, the server's memory is read as a still player's.
-3. The client types `/calcite flyspeed`, takes off and flies forward for 30 seconds. Four times a second the relay counts how much of the circle of 32 chunks about the player the client has, and how far the nearest chunk it doesn't have is. The server's ticks come from its `--tick-times` file.
+3. The client types `/flyspeed`, takes off and flies forward for 30 seconds. Four times a second the relay counts how much of the circle of 32 chunks about the player the client has, and how far the nearest chunk it doesn't have is. The server's ticks come from its `--tick-times` file.
 4. It stops, and the chunks have up to a minute to catch up.
 
-Memory is the server's resident set on Linux (working set on Windows): before the client joined, 15 seconds after the server was ready, then with the player still, and the most it had, which is the flight's peak. It needs a desktop and a launcher that has run 26.4, and takes the client's window to the front while it flies, so it isn't in CI.
+Memory is the server's resident set on Linux (working set on Windows): before the client joined, 15 seconds after the server was ready, then with the player still, and the most it had, which is the flight's peak. It needs a desktop and a launcher that has run 26.4.1, and takes the client's window to the front while it flies, so it isn't in CI.
 
 ### Results
 
@@ -253,7 +255,7 @@ calx run --release src/rig/regions_bench.calx                     # 1 to 32 thre
 calx run --release src/rig/regions_bench.calx -- --threads 1,4 --players 16 --csv regions.csv
 ```
 
-[`regions_bench.calx`](../src/rig/regions_bench.calx) times `server.regions`, the runtime that ticks regions in parallel ([D2273](../docs/decisions.md), CAL-101), on the simulated world its lockstep test uses (`src/test/support/region_sim.calx`), not on the server: the game's own tick still runs as one region. 64 players stand 40 chunks apart on an 8 by 8 grid, each a region of their own with a simulation distance of 12 chunks. 150 bodies start around each, and every tick each body moves, does 600 rounds of xorshift, and now and then makes another, taking an entity ID, a unique seed and a loot draw from the lent state; bodies that cross into another region's chunks are handed off at the barrier, and each region mails the others in its dimension. Each thread count runs the same script 3 times after 40 ticks of warm-up, 300 ticks timed, and the world's digest must be the same after every tick on every thread count, or the run stops.
+[`regions_bench.calx`](../src/rig/regions_bench.calx) times `server.regions`, the runtime that ticks regions in parallel ([D2273](../docs/decisions.md), CAL-101), on the simulated world its lockstep test uses (`src/test/support/region_sim.calx`), not on the server: the game's own tick runs as one region by default. 64 players stand 40 chunks apart on an 8 by 8 grid, each a region of their own with a simulation distance of 12 chunks. 150 bodies start around each, and every tick each body moves, does 600 rounds of xorshift, and now and then makes another, taking an entity ID, a unique seed and a loot draw from the lent state; bodies that cross into another region's chunks are handed off at the barrier, and each region mails the others in its dimension. Each thread count runs the same script 3 times after 40 ticks of warm-up, 300 ticks timed, and the world's digest must be the same after every tick on every thread count, or the run stops.
 
 ### Results
 
@@ -269,4 +271,22 @@ On an i9-13900K (8 performance cores with 2 threads each, 16 efficiency cores) u
 | 24 | 1.028 ms | 1.977 ms | 0.083 ms | 13.91× |
 | 32 | 1.182 ms | 2.428 ms | 0.099 ms | 12.10× |
 
-The world came out the same on each, after each of the 340 ticks, with 35,469 bodies at the end and 11 of them in no region's chunks, so the global actor's. The barrier, which collects the mail, adopts the handoffs, lays out the regions and lends the state again, costs under 0.1 ms with 64 regions. Past 16 threads the rest runs on efficiency cores and on what the machine's other work leaves, and at 32 the threads contend with that work, so the tick gets slower again; an earlier sweep the same minute measured 1.60×, 3.27×, 11.25×, 12.94× and 9.99× at 2, 4, 16, 24 and 32 threads, so the numbers past 16 move a few tenths with the load.
+The world came out the same on each, after each of the 340 ticks, with 35,469 bodies at the end and 11 of them in no region's chunks, so the global actor's. The barrier, which collects the mail, adopts the handoffs, lays out the regions and lends the state again, costs under 0.1 ms with 64 regions. Past 16 threads the rest runs on efficiency cores and on what the machine's other work leaves, and at 32 the threads contend with that work, so the tick gets slower again; an earlier sweep the same minute measured 1.60×, 3.27×, 11.25×, 12.94× and 9.99× at 2, 4, 16, 24 and 32 threads, so the numbers past 16 threads move with the load.
+
+## Other benchmarks
+
+These print their results, or write them where they're told. None is recorded in `results/`. Each one's header, or `--help`, has its options.
+
+| Benchmark | What it times |
+| --- | --- |
+| [`boot.calx`](boot.calx) | Starting with a folder datapack of about 40 MiB of JSON, with a warm cache and a cold one. `--base PATH` compares two builds |
+| [`hoppers.calx`](hoppers.calx) | A 100×100 field of 1 to 10 layers of barrels and hoppers, on Calcite or a Java server. `--mixed` adds furnaces, mobs, items and minecarts |
+| [`technical.calx`](technical.calx) | Hopper chains, item sorters, furnace arrays, redstone, pistons and hopper minecarts, on Calcite or a Java server |
+| [`tnt.calx`](tnt.calx) | TNT chain reactions, on Calcite or a Java server |
+| [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
+| [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
+| [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
+| [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
+| [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
+
+`hoppers.calx`, `technical.calx` and `tnt.calx` take `--server` (a Calcite binary or a server jar), `--dir` (a new folder) and `--eula-file` (an `eula.txt` you've accepted).

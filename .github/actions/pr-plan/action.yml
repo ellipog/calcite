@@ -1,0 +1,101 @@
+name: Plan a pull request
+description: >-
+  Pick the Calx an ordinary pull request builds with and plan its jobs, from the checkout in calcite
+  (CAL-2669). It writes plan.env and the test lists to rig-plan in the runner's temp folder. Every
+  job of one run that calls it gets the same plan: the Calx releases and main's runs are read as they
+  were when the run was created.
+inputs:
+  summary:
+    description: Whether to add the plan to the job summary.
+    required: false
+    default: "false"
+outputs:
+  tools_dir:
+    description: Directory holding prebuilt CI tool binaries.
+    value: ${{ steps.tools.outputs.dir }}
+runs:
+  using: composite
+  steps:
+    - name: Restore prebuilt CI tools
+      id: tools
+      uses: ./calcite/.github/actions/restore-ci-tools
+      with:
+        calcite_dir: calcite
+
+    - name: Setup bootstrap Calx (on tools cache miss)
+      if: steps.tools.outputs.hit != 'true'
+      uses: ./calcite/.github/actions/setup-calx
+      with:
+        calcite_dir: calcite
+        releases_json: ${{ runner.temp }}/calx-releases.json
+
+    - name: Fetch Calx releases JSON
+      if: steps.tools.outputs.hit == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases.json"
+
+    - name: Resolve Calx and plan the pull request
+      shell: bash
+      working-directory: calcite
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TOOLS_DIR: ${{ steps.tools.outputs.dir }}
+        CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+        REF_BRANCH: ${{ github.base_ref || github.ref_name }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        SUMMARY: ${{ inputs.summary }}
+      run: |
+        set -euo pipefail
+        run_plan() {
+          if [ -x "$TOOLS_DIR/ci_plan" ]; then
+            "$TOOLS_DIR/ci_plan" "$@"
+          else
+            calx tools/ci_plan.calx "$@"
+          fi
+        }
+        value() { sed -n "s/^$2=//p" "$1" | head -1; }
+        plan="$RUNNER_TEMP/rig-plan"
+        mkdir -p "$plan"
+        run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+        calx_args=(--releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --as-of "$run_created_at")
+
+        newest="$RUNNER_TEMP/calx-choice.env"
+        rm -f -- "$newest"
+        run_plan --resolve-calx "${calx_args[@]}" --github-output "$newest"
+        calx="$newest"
+        baseline="$RUNNER_TEMP/calx-baseline.env"
+        rm -f -- "$baseline"
+        run_plan --resolve-calx-baseline --pr "${calx_args[@]}" --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$(value "$newest" sha)" --github-output "$baseline"
+        # The Calx main last passed on, where main hasn't passed on the newest one yet.
+        if [ -n "$(value "$baseline" sha)" ]; then calx="$baseline"; fi
+        calx_changed=$(value "$baseline" changed)
+        sha=$(value "$calx" sha)
+        release=$(value "$calx" release)
+        if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
+          exit 1
+        fi
+        echo "calx-commit=$sha"
+        if [ -n "$release" ]; then echo "calx-release=$release"; fi
+        echo "Calx: $sha (release: ${release:-source}; baseline run: $(value "$baseline" baseline_run); changed: $calx_changed)"
+
+        args=(--inline-all --github-output "$plan/plan.env" --inline-tests-out "$plan/inline-tests.txt" --pr-jobs-dir "$plan")
+        if [ "$SUMMARY" = "true" ]; then args+=(--summary "$GITHUB_STEP_SUMMARY"); fi
+        if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+          args+=(--pr --base HEAD^1 --head HEAD)
+          if [ "$calx_changed" = "true" ]; then args+=(--calx-changed); fi
+        elif [ -n "$PR_BASE" ] && git fetch --no-tags --depth=1 origin "$PR_BASE"; then
+          args+=(--pr --base "$PR_BASE" --head HEAD)
+          if [ "$calx_changed" = "true" ]; then args+=(--calx-changed); fi
+        else
+          args+=(--full)
+        fi
+        run_plan "${args[@]}"
+        {
+          echo "calx_sha=$sha"
+          echo "calx_release=$release"
+        } >> "$plan/plan.env"
+        plan_hash=$(cd "$plan" && sha256sum plan.env ./*.txt | sha256sum | cut -c1-24)
+        echo "plan_hash=$plan_hash" >> "$plan/plan.env"

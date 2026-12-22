@@ -1,11 +1,11 @@
 ---
 title: レジストリ
-description: プラグインの読み込み時にブロック、アイテム、エンティティの種類などのレジストリエントリを追加する方法と、クライアントからの見え方。
+description: プラグインの読み込み時にブロック、アイテム、エンティティの種類、レシピなどのレジストリエントリを追加する方法と、クライアントからの見え方。
 ---
 
 # レジストリ
 
-プラグインは読み込み中、ワールドが読み込まれる前に、ゲームのレジストリにエントリを追加します：ステート付きのブロック、アイテム、エンティティの種類などです。レジストリは追加のみです。カスタムエントリの数値 ID はそのレジストリのすべてのバニラのエントリの後に来るため、バニラの ID は動きません。また、セーブはエントリを名前空間付き ID で記録するため、プラグインの更新で番号が変わっても、ワールドはカスタムのブロックやアイテムを失いません。プラグインの読み込みが終わると、レジストリは固定されます。
+プラグインは読み込み中、ワールドが読み込まれる前に、ゲームのレジストリにエントリを追加します：ステート付きのブロック、アイテム、エンティティの種類などです。レジストリは追加のみです。カスタムエントリの数値 ID はそのレジストリのすべてのバニラのエントリの後に来るため、バニラの ID は動きません。また、セーブはエントリを名前空間付き ID で記録するため、プラグインの更新で番号が変わっても、ワールドはカスタムのブロックやアイテムを失いません。プラグインの読み込みが終わると、レジストリは固定されます。ただし、サーバー管理者が `plugin-reload-registry-policy=reconfigure` を設定していれば、[ライブリロード](reloading.md)でレシピ以外のエントリを追加できます。
 
 ## 例 {#example}
 
@@ -35,7 +35,7 @@ pub struct LampItem {
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まり、`i32` 内から始まるなら 2,147,483,647 を超えない `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
 | `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block` と `base`（`String`）、`creative`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
-| `@entity(id)` | 同じようにして作るエンティティの種類。キーは `width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`（`bool`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
+| `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`（`bool`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 
 ブロックの `resistance` や一部のステートでのレッドストーン信号など、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、石と同じ爆発耐性にし、点灯時に強さ 15 のレッドストーン信号を出すようにしたものです：
 
@@ -66,7 +66,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 }
 ```
 
-登録には `registries` 権限が必要です。この権限はサーバー管理者だけが付与できます：
+登録には `registries` 権限が必要です。`plugin.toml` で要求すれば、サーバー管理者が拒否しない限りサーバーが付与します。`require-trusted-plugins=true` では、サーバー管理者がプラグインを `trusted-plugins` に追加するか、権限を付与する必要があります（[権限](capabilities-and-budgets.md#capabilities)を参照）：
 
 ```toml
 # plugins/capabilities.toml
@@ -76,7 +76,7 @@ grant = ["registries"]
 
 ## 呼び出し {#calls}
 
-どちらの呼び出しも、プラグインの読み込み中にグローバルインスタンスでのみ使えます。
+これらの呼び出しは、プラグインの読み込み中にグローバルインスタンスでのみ使えます。`recipe_register` は[専用の節](#recipes)で説明しています。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
@@ -119,13 +119,14 @@ grant = ["registries"]
 | ブロックの `use` | テンプレートの処理の前、プレイヤーが使ったとき。 | プラグインが処理したときは 1 で、テンプレートの使用は実行されません。または空。 |
 | ブロックの `break` | テンプレートの処理の後、プレイヤーがクリエイティブモード以外で、それを回収できるもので壊したとき（バニラの `playerDestroy` が実行されるとき）。 | 空。 |
 | エンティティの `tick` | 自分のティックの後、ターンの終わり。 | 空。 |
+| エンティティの `physics` | `tick` の後。エンティティの位置と動きが渡されます。 | エンティティを動かす移動量の `Vec3`。各軸は有限で、最大 10 ブロックです。ブロックに当たるとサーバーが止めます。何も返さなければ動きません。 |
 | エンティティの `interact` | 既定の処理の前、プレイヤーが使ったとき。 | プラグインが処理したときは 1 で、既定の処理は実行されません。または空。 |
-
-`physics`: `tick` の後に実行され、`Vec3` を返すと衝突を考慮して移動し、応答がなければ移動しない。 `collide`: 重なりのみを通知し、押し出しは行わない。 `hurt`: 戦闘チェーンの後に実行され、1 で受理し、0 または応答なしで無視する。
+| エンティティの `collide` | ほかのエンティティが重なったとき。どちらも押し出されません。 | 空。 |
+| エンティティの `hurt` | 攻撃を受けたとき。戦闘プロバイダーの処理の後で、ダメージの種類、攻撃者、ダメージ量が渡されます。 | ダメージを受けるなら 1。0 か空なら無視されるので、このコールバックのない種類はダメージを受けません。 |
 
 遅延は 1 から 72000 ティックのリトルエンディアンの `u32` で、その時間が経ったときにブロックが同じステートのままなら、ブロックはもう一度ティックを受けます。それ以外の応答は呼び出しの失敗になり、失敗した呼び出しは何も変えません。
 
-呼び出しはティックスレッドで、ブロックやエンティティのリージョンの中で、ティックの予算で実行され、`block_get`、`blocks_read`、`world_top_y` でそのリージョンのブロックを読めます。`use`、`break`、`interact` はプレイヤーの操作のときに実行されます。ブロックのほかのコールバックはそのレベルのキューに入り、それを引き起こしたステップ（予約されたティックやプレイヤーのパケットなど）が終わるときに、来た順に呼び出されます。それらが引き起こす呼び出しは、その後ろでキューに入ります。512 回を超えて続く呼び出しの連鎖はそこで止まり、サーバーは飛ばしたものをログに記録します。
+呼び出しはティックスレッドで、ブロックやエンティティのリージョンの中で、ティックの予算で実行され、`block_get`、`blocks_read`、`world_top_y` でそのリージョンのブロックを読み、`block_set` と `blocks_write` で設定し、そこにいるエンティティに[エンティティの呼び出し](entities.md#calls)を使えます。設定した内容は、すでに待っている呼び出しの後ろでキューに入ります。`use`、`break`、`interact` はプレイヤーの操作のときに実行されます。ブロックのほかのコールバックはそのレベルのキューに入り、それを引き起こしたステップ（予約されたティックやプレイヤーのパケットなど）が終わるときに、来た順に呼び出されます。それらが引き起こす呼び出しは、その後ろでキューに入ります。512 回を超えて続く呼び出しの連鎖はそこで止まり、サーバーは飛ばしたものをログに記録します。
 
 SDK では、`@block` と `@entity` はコールバックごとに `on_` 引数を受け取ります。引数は呼び出す関数の名前で、そのコールバックは `callbacks` に加えられます：
 
@@ -158,7 +159,36 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 }
 ```
 
-ブロックの `on_neighbor`、`on_tick`、`on_random_tick`、`on_place` の関数は遅延を返し、なければ 0 を返します。`on_use` とエンティティの `on_interact` は使用を処理したかどうかを返し、`on_break` とエンティティの `on_tick` は何も返しません。
+ブロックの `on_neighbor`、`on_tick`、`on_random_tick`、`on_place` の関数は遅延を返し、なければ 0 を返します。`on_use` とエンティティの `on_interact` は使用を処理したかどうかを返し、`on_break` とエンティティの `on_tick`、`on_collide` は何も返しません。エンティティの `on_physics` は `Vec3?` を返し、`on_hurt` はダメージを受けるかどうかを返します。
+
+1 ティックに 0.02 ブロックずつ浮かび上がり、魔法以外のダメージを受けないウィスプです：
+
+```calx
+import calcite.{EntityHurtCall, EntityPhysicsCall, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "wisps", name: "Wisps", version: "0.1.0")
+pub struct Wisps {
+    wisp: Wisp
+}
+
+@entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
+pub struct Wisp {
+    pub template: String = "minecraft:interaction"
+    pub width: f32 = 1.0f32
+    pub height: f32 = 1.0f32
+    pub eye_height: f32 = 0.85f32
+    pub summonable: bool = true
+}
+
+fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
+    return some(Vec3 { x: call.vx, y: 0.02, z: call.vz })
+}
+
+fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: call.damage_type })) == "minecraft:magic"
+}
+```
 
 カスタムブロックは `block_entity` でブロックエンティティの種類を指定します。その種類を `ticks: 1b` にすると、登録したプラグインは、対象がティック可能な各ティックで、ブロックエンティティの順序どおりに呼び出されます。ターゲットは種類のエントリーハンドル、入力は `BLOCK_CALLBACK_TICK` に続く `BlockTickCall` で、応答は空にします。保存データには `block_entity_nbt_read` と `block_entity_nbt_merge` を使用します。既定の `sync: 1b` では、その種類のリマップかバニラ表示を持つクライアントに、変更データとチャンクの初期データが送信されます。
 
@@ -190,8 +220,59 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 `custom_data` の `"calcite:item"` はサーバーのものです：`registry_register` はコンポーネントでこれを設定するアイテムの定義を拒否し、`item_make` はこれを設定するコンポーネントを拒否します。
 
-## レシピの登録
+## レシピ {#recipes}
 
-プラグインの読み込み時に `recipe_register` を呼び出します。同じキーのレシピがデータパックにもある場合はそちらが優先されます。プラグインのレシピを変更したらサーバーを再起動します。作業グリッドのレシピをプレイヤー専用にするには `player_only` を `true` にします。
+`recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0")
+pub struct Forge {
+    recipes: Recipes
+}
+
+pub struct Recipes {}
+
+impl Part for Recipes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // Eight sticks around a coal block make 16 torches. Only players can craft it.
+        try ctx.recipe_register(String("torches"), String(#"
+            {
+              "type": "minecraft:crafting_shaped",
+              "pattern": ["///", "/C/", "///"],
+              "key": { "/": "minecraft:stick", "C": "minecraft:coal_block" },
+              "result": { "id": "minecraft:torch", "count": 16 },
+              "player_only": true
+            }
+        "#))
+        try ctx.recipe_register(String("glass_pane"), String(#"
+            {
+              "type": "minecraft:stonecutting",
+              "ingredient": "minecraft:glass",
+              "result": { "id": "minecraft:glass_pane", "count": 2 }
+            }
+        "#))
+    }
+}
+```
+
+| 種類 | 備考 |
+| --- | --- |
+| `crafting_shaped`、`crafting_shapeless` | 材料は `{"item": ..., "components": {...}}` の形でも書けます。この場合、挙げた各コンポーネントが完全に一致する必要があります。このようなレシピはレシピ本に載りません。 |
+| `crafting_transmute` | `input` のアイテムのコンポーネントを 1 つの `result` にコピーします。`material_count` は 1 から 8 です。 |
+| `smelting`、`blasting`、`smoking`、`campfire_cooking` | `ingredient` が 1 つと、1 から 32767 ティックの `cookingtime`。 |
+| `brewing` | `input`、`reagent` と、瓶ごとに 1 つの `output`。例は [`"brew"`](events.md#world) にあります。 |
+| `stonecutting` | `ingredient` が 1 つ。 |
+| `smithing_transform` | `base` と、省略可能な `template` と `addition`。 |
+| `smithing_trim` | `result` の代わりに `pattern` を指定します。サーバーにその模様がなければスキップされます。 |
+
+どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
+
+同じ名前のデータパックのレシピがあれば、そちらが優先されます。レシピの変更や追加にはサーバーの再起動が必要で、ライブリロードは拒否されます。
+
+読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
 
 リファレンス（英語）：[レジストリ](../../../../../docs/plugins/api/registry.md)。

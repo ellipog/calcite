@@ -11,7 +11,7 @@ Assinatura de eventos, alteração e cancelamento do evento atual e eventos defi
 
 ## event_subscribe
 
-Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo.
+Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo. Alguns eventos exigem uma capacidade além de `events` e, sem ela, retornam `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` e `world_restore_result`, `protect_mining` para `player_break_check` abaixo de `observe`, `mine_as_player` para `player_mined` e `player_break_result`, e `virtual` para `virtual_menu`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultado: [`handle:subscription`](README.md#handles). A assinatura.
 
 ## event_cancel
 
-Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado. O veto em `player_break_check` é definitivo.
+Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado. O veto em `player_break_check` ou `block_break_check` é definitivo, e tentar desfazê-lo retorna `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,7 +100,7 @@ Resultado: `u32`. O ID do evento, igual ou superior a `plugin_event_base`.
 
 ## event_fire
 
-Dispara um evento definido pelo plugin. Antes do retorno, executa os assinantes neste escopo, com a ordem e o cancelamento dos eventos nativos. Cada manipulador roda como uma chamada de serviço: limitado ao tempo restante de quem disparou o evento, com profundidade máxima de 4 contando chamadas de serviço e disparos, e com efeitos preservados apenas se a chamada de origem tiver sucesso. Ignora o manipulador se faltar tempo ou se seu plugin já estiver na cadeia. Retorna `denied` para eventos de outro plugin ou em `mob_ai`, `on_unload` ou em chamada de provedor de permissões, e `not_found` para eventos desconhecidos. Retorna `bad_argument`, com ou sem assinantes, se a carga não contiver exatamente os campos do esquema por nome, apenas uma vez cada e em sua forma mais curta, ou se uma string contiver um byte zero bruto. Em `on_load`, retorna `wrong_phase`. Não verifica os tipos dos campos.
+Dispara um evento definido pelo plugin. Antes do retorno, executa os assinantes neste escopo, com a ordem e o cancelamento dos eventos nativos. Cada manipulador roda como uma chamada de serviço: limitado ao tempo restante de quem disparou o evento, com profundidade máxima de 4 contando chamadas de serviço e disparos, e com efeitos preservados apenas se a chamada de origem tiver sucesso. Ignora o manipulador se faltar tempo ou se seu plugin já estiver na cadeia. Retorna `denied` para eventos de outro plugin ou em `mob_ai`, `on_unload` ou em chamada de provedor de permissões, e `not_found` para eventos desconhecidos. Retorna `bad_argument`, com ou sem assinantes, se a carga não contiver exatamente os campos do esquema por nome, apenas uma vez cada e em sua forma mais curta, se uma string contiver um byte zero bruto, se passar de 1 MiB ou se o tipo NBT de um valor não for o do seu campo. Em `on_load`, retorna `wrong_phase`. Um campo de um tipo que o próprio esquema nomeia não é verificado além disso.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

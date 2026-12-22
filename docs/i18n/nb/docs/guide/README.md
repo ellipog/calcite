@@ -7,7 +7,7 @@ description: Oppsett, konfigurasjon, forhåndsgenerering, proxyer, konsoll og pr
 
 ## Dette virker i dag {#what-works-today}
 
-Calcite har bestått kontrollpunktene for fase 0 til 6 i [planen](../../../../PLAN.md), og er i gang med fase 7. En Minecraft: Java Edition-klient kan:
+Calcite har bestått kontrollpunktene for fase 0 til 6 i [planen](../../../../PLAN.md). Fase 7, plugins, har to kontrollpunkter igjen: porterte servermods skal være oppført i pluginkatalogen, og plugins skal kunne lagre verdener selv. En Minecraft: Java Edition-klient kan:
 
 - finne serveren i serverlisten og koble til, i online-modus med Mojang-kontoer eller i offline-modus, direkte eller gjennom en Velocity-proxy
 - chatte, med signert chat som sjekkes slik vanilla sjekker den

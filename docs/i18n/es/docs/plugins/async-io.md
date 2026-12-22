@@ -7,9 +7,7 @@ description: Solicitudes HTTP, archivos, SQLite y sockets fuera del tick, con lo
 
 Al inicio de cada tick de juego, el servidor recoge las operaciones completadas y llama a `@io` por orden de identificador antes de `tick_start`. Activa `record-inputs` para reproducir los resultados.
 
-El callback regional sigue la sesión del jugador que inició la solicitud. Si el jugador se desconecta, el callback recibe el resultado, pero pierde el acceso local a los jugadores de la región.
-
-Solicita el permiso `files` (`CAP_FILES`) que exige la ABI con `capabilities = ["files"]` en `plugin.toml`. Escribe `hello` en `plugins/notes/files/note.txt`. Las rutas son relativas a `plugins/<id>/files/`. La lectura no envía datos, por eso se pasa `[]`.
+Solicita la capacidad `files` (`CAP_FILES`) que exige la ABI con `capabilities = ["files"]` en `plugin.toml`. Escribe `hello` en `plugins/notes/files/note.txt`. Las rutas son relativas a `plugins/<id>/files/`. La lectura no envía datos, por eso se pasa `[]`.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN}
@@ -40,11 +38,13 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 
 ## Solicitud y resultado {#submission-and-completion}
 
-`refresh` solicita una lectura cada 1200 ticks. Si falta el permiso o la ruta no es válida (por ejemplo, `../note.txt`), `try` propaga un `AbiError` de inmediato. Si se rechaza la solicitud, no se llama al callback.
+`refresh` solicita una lectura cada 1200 ticks. Si falta la capacidad o la ruta no es válida (por ejemplo, `../note.txt`), `try` propaga un `AbiError` de inmediato. Si se rechaza la solicitud, no se llama al callback.
 
 Si se acepta, recibes un `AsyncOp`, no los bytes. `@io` genera `Loaded.callback()` a partir de `loaded`. Incluye ambos componentes en `Notes`. Aquí las dos funciones usan `GlobalCtx`. Para una solicitud regional, usa `RegionCtx` en el callback. Las solicitudes regionales esperan en la cola hasta la barrera de sincronización.
 
 Otro hilo lee el archivo fuera del hilo del tick. Al terminar, comprueba `r.ok` antes de usar `r.data`. Si el archivo no existe o supera los 16 MiB, `r.ok == false` y `r.error` indica el motivo. Un archivo vacío puede leerse correctamente.
+
+El callback regional sigue la sesión del jugador que inició la solicitud. Si el jugador se desconecta, el callback recibe el resultado, pero pierde el acceso local a los jugadores.
 
 Para cancelar, conserva el identificador y llama a `try kit.cancel_io(ctx, op)` desde el mismo plugin. Cuando la cancelación surte efecto, el host descarta los resultados que lleguen después. No deshace el trabajo ya realizado. El identificador de una lectura completada caduca en la siguiente recogida de resultados.
 
@@ -52,7 +52,7 @@ Para cancelar, conserva el identificador y llama a `try kit.cancel_io(ctx, op)` 
 
 Cada llamada que inicia un trabajo recibe un número de callback, como `Loaded.callback()`, y devuelve un `AsyncOp` al momento. El resultado vuelve como una llamada a ese manejador `@io` al inicio de un tick posterior, como un compuesto NBT: `ok` y después `status`, `headers` y `body` para HTTP, `data` para archivos y mensajes de socket, `rows` para SQL, o `error` cuando `ok` es false. `IoResult` lo lee, con el cuerpo en `data`. La tabla indica la función de `kit` que envuelve cada llamada.
 
-Solo la instancia global puede iniciar `async_udp_listen`. Las demás funciones se pueden usar tanto en una región como en la instancia global. Iniciar una falla con `missing_capability` sin su capacidad, y con `denied` mientras el plugin tiene 256 operaciones en curso. `files` y `sqlite` se conceden al solicitarlas. `net_http` y `sockets` requieren que el operador las conceda en `plugins/capabilities.toml`.
+Solo la instancia global puede iniciar `async_udp_listen`. Las demás funciones se pueden usar tanto en una región como en la instancia global. Iniciar una falla con `missing_capability` sin su capacidad, y con `denied` mientras el plugin tiene 256 operaciones en curso. Con `require-trusted-plugins=true`, `files` y `sqlite` se siguen concediendo al solicitarlas, pero `net_http`, `sockets` y `udp_listen` requieren que el operador las conceda en `plugins/capabilities.toml`.
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
@@ -60,8 +60,8 @@ Solo la instancia global puede iniciar `async_udp_listen`. Las demás funciones 
 | `async_file(op, path, data, callback)` | Lee, escribe, añade al final, elimina o lista (`FileOp`) una ruta dentro de `plugins/<id>/files/`. Una escritura reemplaza el archivo entero. Una escritura o un añadido crea las carpetas que necesita. Un listado da los nombres, ordenados, uno por línea. `kit.file` la envuelve. Requiere `files`. | `bad_argument` para una operación desconocida o datos de más de 16 MiB. `denied` para una ruta vacía, absoluta o de más de 512 bytes, o que tiene una parte `.` o `..`, una `\` o un `:`. Una ruta que pasa por un enlace simbólico falla en el resultado. |
 | `async_sql(sql, params, callback)` | Ejecuta una sentencia con parámetros `?` en la base de datos propia del plugin, `plugins/<id>/plugin.sqlite`. `params` es una lista NBT de compuestos que contienen uno de `int`, `real`, `text` o `blob`, o nada para null. Unos bytes vacíos o una etiqueta de fin NBT significan que no hay parámetros. `rows` contiene los mismos compuestos, y `last_insert_id` el ID de la última fila insertada. `kit.sql` recibe valores `SqlValue`. Requiere `sqlite`. | `bad_argument` para una sentencia vacía, una de más de 1 MiB, `params` de más de 16 MiB, o más de 1.024 parámetros. `bad_layout` cuando `params` no está vacío ni es una lista NBT o una etiqueta de fin. |
 | `async_socket(kind, address, callback)` | Abre una conexión TCP, UDP o WebSocket (`kit.Socket`) a `host:port`, o a una URL `ws://` o `wss://`. Cada mensaje que recibe vuelve a completar la operación: los datos TCP en trozos de hasta 16 MiB, cada datagrama UDP de la dirección a la que se abrió, y cada mensaje WebSocket entero. Un mensaje WebSocket de más de 16 MiB termina el socket con un fallo. Un socket TCP también se completa una vez, sin datos, cuando se conecta. Cuando se cierra o falla, su último resultado tiene `ok` false. `kit.socket` la envuelve. Requiere `sockets`. | `bad_argument` para una dirección que no se puede analizar, o un host UDP que no es una dirección IP ni `localhost`. |
-| `async_udp_listen(address, callback)` | Escucha desde una llamada global en vivo con permiso explícito `udp_listen`. El primer éxito confirma la apertura. Lee los demás lotes con `kit.udp_messages` y responde con `kit.udp_reply`. La ruta caduca tras unas 1200 recogidas sin datagramas. Autentica a los jugadores por separado. Cada receptor guarda hasta 1024 pares recientes. Un datagrama admite hasta 4096 bytes. Cada recogida admite hasta 256 mensajes y 262144 bytes, incluidos 10 bytes por mensaje. Los datagramas sobrantes se descartan sin aviso. | `denied` al grabar o reproducir. `bad_argument` si no se usa una IP local o `localhost` y un puerto de 1024 a 65535. |
-| `async_send(op, data)` | Envía bytes por un socket abierto. `kit.send_bytes` la envuelve. | `bad_handle` para una operación que no es un socket abierto. `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
+| `async_udp_listen(address, callback)` | Escucha datagramas UDP, desde un callback global en un servidor en vivo. Requiere `udp_listen`. El primer éxito confirma la apertura. Lee los demás lotes con `kit.udp_messages` y responde con `kit.udp_reply`. Un par caduca tras unas 1200 recogidas sin datagramas. Autentica a los jugadores por separado. Cada receptor guarda hasta 1024 pares recientes. Un datagrama admite hasta 4096 bytes. Cada recogida admite hasta 256 mensajes y 262144 bytes, incluidos 10 bytes por mensaje. Los datagramas sobrantes se descartan sin llamar al callback. | `denied` al grabar o reproducir, o al pasar de 4 receptores en un plugin. `bad_argument` si no se usa una IP local o `localhost` y un puerto de 1024 a 65535. |
+| `async_send(op, data)` | Envía bytes por un socket abierto. `kit.send_bytes` la envuelve. | `bad_handle` para una operación que no es un socket abierto. `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. `bad_argument` en un receptor UDP para datos que no son una respuesta que `kit.udp_reply` podría haber escrito. |
 | `async_result(op)` | El resultado que grabó el registro de entradas. `@io` lo lee por ti. El de una operación única dura hasta la siguiente recogida, y el de un socket hasta su siguiente mensaje. `kit.result` la envuelve. | `pending` antes de que se complete. `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
 | `async_cancel(op)` | Cancela una operación o cierra un socket. Un resultado que llega después se descarta. `kit.cancel_io` la envuelve. | `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
 

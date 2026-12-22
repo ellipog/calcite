@@ -1,11 +1,11 @@
 ---
 title: Calcite sketches
-description: Three pieces of Calcite core written in imagined Calx, to find out what the language needs before it exists.
+description: Three pieces of Calcite core written in imagined Calx, to find out what the language needed before it existed.
 ---
 
 # Calcite sketches
 
-Three pieces of Calcite core, written in imagined Calx before the compiler exists (`P0.2`). Together with the [sample addons](../../plugins/samples/README.md), they're what `CALX_SPEC.md` v0 is written from.
+Three pieces of Calcite core, written in imagined Calx before the compiler existed (`P0.2`). They don't compile and nothing runs them. Together with the [sample addons](../../plugins/samples/README.md), they're what `CALX_SPEC.md` v0 was written from. What the server runs today is in [`global-systems.md`](../global-systems.md) and `src/server/regions.calx`.
 
 | Sketch | What it shows | Follows in vanilla 26.3 |
 | --- | --- | --- |

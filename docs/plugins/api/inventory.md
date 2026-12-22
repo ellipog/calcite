@@ -48,7 +48,7 @@ Result: `bytes`. The item stack as NBT, empty for an empty slot.
 
 ## inventory_set
 
-Puts an item stack in a slot.
+Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the same call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ Returns 0 on success.
 
 ## inventory_open_virtual
 
-Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click` without moving items.
+Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click` without moving items. Returns `unsupported` for another menu type, and `denied` in a `container_open` or `container_close` handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -14,7 +14,7 @@ export const SERVER_NB: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Benchmarks av verdensgenerering, lysberegning og klientflyging mot Pumpkin, vanilla, Paper og C2ME.',
+			description: 'Verdensgenerering side om side med Pumpkin, vanilla, Paper og C2ME, lys side om side med vanilla, og en ekte klient som logger inn og flyr.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -69,6 +69,7 @@ export const SERVER_NB: ServerDict = {
 		kindLabels: {
 			bug: 'en vanilla-bug, fikset',
 			exploit: 'en exploit, tettet',
+			feature: 'Calcite gjør mer enn vanilla',
 			identity: 'Calcite sier hva den er',
 			performance: 'en snarvei ingen kan se',
 			platform: 'der vanilla avhenger av systemet sitt',
@@ -92,7 +93,7 @@ export const SERVER_NB: ServerDict = {
 		warning: 'Bare nightly-versjoner foreløpig. Ta sikkerhetskopi av verdenen før du åpner den.',
 		worlds: { title: 'Flytt en vanilla-verden', text: 'Bruk en kopi av verdensmappen. Datapackene, hvitelisten og server.properties virker som de er, uten konvertering.' },
 		cores: { title: 'Flere tråder', text: 'Verdensgenerering, lysberegning og lagring kjører på egne arbeidstråder. Selve spillsimuleringen går fortsatt på én tråd.' },
-		plugins: { title: 'Støtte for plugins', text: 'Calcite laster native Calx-plugins, ikke Bukkit-plugins. Prøv forhåndsversjonen av SDK-et med en spillerkommando og en tilgangssjekk.' },
+		plugins: { title: 'Støtte for plugins', text: 'Calcite laster native Calx-plugins og WebAssembly-plugins, ikke Bukkit-plugins. Prøv en spillerkommando med en tilgangssjekk.' },
 		uptime: {
 			lead: 'På Linux og macOS forblir spillerne tilkoblet gjennom omstarter og krasj. På Windows kobles spillerne til igjen etter en omstart, men et krasj stopper serveren.',
 			title: 'Omstarter og krasj',
@@ -170,7 +171,7 @@ export const SERVER_NB: ServerDict = {
 			fig25Title: 'I 25×, {blocks} blokker i sekundet',
 			fig100Title: 'I 100×, {blocks} blokker i sekundet',
 			figNote: '% av synsfeltet · høyere er bedre',
-			prose: 'Med 25 ganger vanillas flyhastighet har klienten nesten hele synsfeltet hele veien, og det som mangler, ligger i kanten: Den nærmeste chunken den ikke har, er {nearest} chunker unna (median). Med 100 ganger flyr den {chunksPerSec} chunker i sekundet. Da trenger sirkelen foran den flere nye chunker hvert sekund enn {threads} tråder klarer å generere. I løpet av sekunder har spilleren kommet forbi dem, mens serveren fortsetter å sende {sent} chunker i sekundet.',
+			prose: 'Med 25 ganger vanillas flyhastighet har klienten nesten hele synsfeltet hele veien, og det som mangler, ligger i kanten: Den nærmeste chunken den ikke har, er {nearest} chunker unna (median). Med 100 ganger flyr den {chunksPerSec} chunker i sekundet. Da trenger sirkelen foran den flere nye chunker hvert sekund enn serveren klarer å generere og sende på denne maskinen med {threads} tråder. I løpet av sekunder har spilleren flydd fra serveren, som fortsetter å sende {sent} chunker i sekundet.',
 			wholeTable: 'Hele tabellen',
 			rows: [
 				'Innlogging, 95 % av chunkene',
@@ -247,7 +248,7 @@ export const SERVER_NB: ServerDict = {
 		},
 		run: {
 			title: 'Kjør dem selv',
-			lead: 'Fra repoet, med Calx. Hver av dem bygger release-serveren først. Klientbenchmarken trenger en maskin med skrivebordsmiljø og Minecraft: Java Edition installert.',
+			lead: 'Fra repoet, med Calx. Benchmarkene for klienten og verdensgenereringen bygger release-serveren først. Klientbenchmarken trenger en maskin med skrivebordsmiljø og Minecraft: Java Edition installert.',
 			comments: [
 				'# en ekte klient som logger inn og flyr',
 				'# Calcite og Pumpkin på vanillas verdensgenerering (3 roterende runder)',
@@ -259,33 +260,33 @@ export const SERVER_NB: ServerDict = {
 	},
 	plugins: {
 		title: 'Plugins',
-		lead: 'Calcite laster native Calx-plugins (de kjører direkte på maskinen) fra .calcite-pakker. Det samme API-et er også laget for WebAssembly-plugins i sandbox.',
-		notBuiltTitle: 'Forhåndsversjon av SDK-et',
-		notBuiltBody: 'API-et kan fortsatt endre seg. De fem designeksemplene nedenfor bruker eldre syntaks, i motsetning til SDK-testen.',
+		lead: 'Calcite laster native Calx-plugins (de kjører direkte på maskinen) og WebAssembly-plugins i sandbox. Begge bruker det samme API-et.',
+		notBuiltTitle: 'API 1.0 er ikke endelig',
+		notBuiltBody: 'Det kan fortsatt få tillegg før det blir utgitt. Hver side i guiden sier hvilke av kallene, hendelsene og leverandørene på siden som ikke virker ennå.',
 		nativeTitle: 'Native Calx-plugins',
 		nativePoints: [
-			'Hver plugin kompileres til et delt bibliotek mot host-API-et, og de lastes parallelt når serveren starter.',
+			'Hver plugin kompileres til et delt bibliotek mot host-API-et. Serveren gjør dem klare parallelt mens den starter, og laster dem så inn i rekkefølge.',
 			'Kompilatoren sjekker hvor koden kan kjøre, så en handler kan ikke røre en annen regions del av verdenen.',
-			'Kompilatoren legger inn billige budsjettsjekker i løkker, så en plugin som henger fast i en løkke, blir stoppet uten sandbox. Får en plugin panic, stoppes bare den.',
-			'Et nytt bygg kan byttes inn mellom to tick, med en hook som tar med seg tilstanden fra det gamle.',
+			'Kompilatoren legger inn billige budsjettsjekker i løkker, så et kall som henger fast i en løkke, blir stoppet uten sandbox. Får en plugin panic, avsluttes bare det kallet.',
+			'Et nytt bygg kan byttes inn mellom to tick. Lagrede poster blir værende, og en hook konverterer dem som ble lagret av en eldre versjon.',
 		],
 		wasmTitle: 'WASM-plugins',
 		wasmPoints: [
-			'Det samme API-et, som imports, i Wasmtime. Hver plugin får rettighetene sine tildelt én etter én.',
+			'Det samme API-et, som imports, i Wasmtime. En plugin får rettighetene den ber om, med mindre servereieren nekter den dem. Med require-trusted-plugins på må eieren selv gi de fleste av dem.',
 			'Kjøremiljøet passer på budsjettene, så en plugin fra noen du ikke kjenner, kan ikke holde igjen ticken.',
-			'Alle språk som kan bygges til WASM, kan brukes. SDK-ene genereres fra API-et, og Rust er først ut.',
+			'SDK-et er for Calx. En modul som er bygd fra et annet språk, må importere calcite_v1-funksjonene selv.',
 			'En Calx-plugin som holder seg innenfor API-et, kan bygges på begge måter fra samme kildekode.',
 		],
 		coversTitle: 'Hva API-et dekker',
-		coversLead: 'API-et ble skissert etter én regel: Alt plugins vanligvis trenger, skal ta noen få linjer og virke likt i begge typer plugins.',
+		coversLead: 'Hver del av API-et har sin egen side i guiden. Native plugins og WASM-plugins kaller de samme funksjonene.',
 		whereTitle: 'Hvor koden kjører',
 		whereLead: 'API-et skiller arbeid i én region fra oppgaver for hele serveren. Simuleringen kjører fortsatt på én tråd.',
 		samplesTitle: 'De fem eksemplene',
-		samplesLead: 'De ble skrevet før Calx eller API-et fantes, for å finne ut hva begge ville trenge. Fase 7 skriver dem om til den ekte syntaksen og tester pluginhosten med dem, og fase 9 gjør dem om til guider.',
+		samplesLead: 'De første utkastene ble skrevet før Calx eller API-et fantes, for å finne ut hva begge ville trenge. Nå bygges alle fem med SDK-et, som native biblioteker eller som WebAssembly, og Calcite tester begge byggene på en testserver.',
 		samplesTabLabel: 'Eksempler på plugins',
 		stressesLabel: 'Tester:',
 		settledTitle: 'Hva eksemplene avgjorde',
-		settledLead: 'Arbeidet med dem avgjorde hvordan API-et må virke. Punktene som ble til beslutninger, står i beslutningsloggen.',
+		settledLead: 'Arbeidet med utkastene avgjorde hvordan API-et må virke. Punktene som ble til beslutninger, står i beslutningsloggen.',
 		hostApiLink: 'Host-API-et, kall for kall',
 		samplesGithubLink: 'Eksemplene på GitHub',
 	},
