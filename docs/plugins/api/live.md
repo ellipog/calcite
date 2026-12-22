@@ -1223,7 +1223,7 @@ Returns the count. The window's number.
 
 ## live_menu_slots
 
-Sends everything in the plugin's menu a player has open.
+Says everything that's in the plugin's menu a player has open. The client is sent what it doesn't have.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1746,13 +1746,133 @@ int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int3
 
 Returns 0 on success.
 
+## live_scores
+
+The scores of a scoreboard objective. `not_found` where there's no such objective.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+
+Result: `bytes`. Its title as an unnamed NBT text component with its length before it as a little-endian `u32`, then for each score whose it is, a player's name or an entity's UUID, with its length before it in the same way, and the score as a little-endian `i32`.
+
+## live_objective_add
+
+Adds a scoreboard objective. `not_found` for an unknown criterion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | Its name. |
+| `criterion` | `str` | What it counts, `dummy` for what's set alone. |
+| `title` | `bytes` | Its title, an unnamed NBT text component, or nothing for its name. |
+
+Returns the count. 1 if it's new, or 0 where there's one of that name, which stays as it is.
+
+## live_score_set
+
+Sets a score. `not_found` where there's no such objective, `conflict` for one whose criterion the game counts by itself, as `health`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `holder` | `str` | Whose score it is: a player's name, or any other text. |
+| `value` | `i32` | The score. |
+
+Returns 0 on success.
+
+## live_player_stat_value
+
+Reads a player's statistic, 0 for one that never counted. `not_found` for an unknown one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `kind` | `str` | The statistic's type, `minecraft:custom` or `minecraft:used` for example. |
+| `name` | `str` | What it counts. |
+
+Returns the count. How much it counts.
+
+## live_text_resolve
+
+Puts what scores, selectors and NBT in a text component stand for in their place, `ComponentUtils.resolve`, as a command block at a position would. `bad_argument` where one of them can't be read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `text` | `bytes` | The text, an unnamed NBT text component. |
+| `x` | `i32` | X of the block it's for. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+
+Result: `bytes`. The text, an unnamed NBT text component.
+
+## live_entity_level
+
+Takes an entity to a position in another world, `teleportTo`, a player too, off what it rides and with all that rides it. It can't use a portal for a while then, `setPortalCooldown`. `not_found` where the chunk there isn't fully loaded, and `conflict` where a plugin refuses a player's teleport or the entity is in that world already.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `world` | [`handle:world`](README.md#handles) | The other world. |
+| `at` | [`layout:Location`](types.md#location) | Where. Its `world` isn't read. |
+
+Result: [`handle:entity`](README.md#handles). The entity there. Don't use the handle it had any more: it's stale but where it's a player's.
+
 ## live_entity_box
 
 Sets the box of an entity of the plugin's type, `setBoundingBox`. It moves along with the entity, staying as it is relative to its position, until it's set again. What looks for entities in a box finds it only where its position is within 2 blocks of the 16-block sections the box touches, as in vanilla. It isn't saved.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 334 | 1.8 | live | `live` | `live` | version-resilient |
+| 340 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
@@ -1771,7 +1891,7 @@ Sets where a rider's feet are on an entity of the plugin's type, in place of its
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 335 | 1.8 | live | `live` | `live` | version-resilient |
+| 341 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
@@ -1791,7 +1911,7 @@ How far above its feet an entity is held by what it rides, `getVehicleAttachment
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 336 | 1.8 | live | `live` | `live` | version-resilient |
+| 342 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
@@ -1810,7 +1930,7 @@ What clients that know the type get in place of `add_entity` as they start to se
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 337 | 1.8 | live | `live` | `live` | version-resilient |
+| 343 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
@@ -1831,7 +1951,7 @@ The entity with a network ID in a world, a player's too, `Level.getEntity`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 338 | 1.8 | live | `live` | `live` | version-resilient |
+| 344 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
@@ -1850,7 +1970,7 @@ Gives an entity that isn't the plugin's a synced value past those its class has 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.8 | live | `live` | `live` | version-resilient |
+| 345 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
@@ -1871,7 +1991,7 @@ Asks for more live calls about vanilla's entities of a type: a mob's, a minecart
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.8 | live | `live` | `live` | version-resilient |
+| 346 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);

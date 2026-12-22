@@ -49,7 +49,7 @@ import world.entity_facts.{entity_template as vanilla_entity_template}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
-import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, IGNORE_ENTITY, IMMOVEABLE, POPPED, PUSH_ONLY, PUSH_PULL, extra_state_flags}
+import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, IGNORE_ENTITY, IMMOVEABLE, NoFlow, POPPED, PUSH_ONLY, PUSH_PULL, extra_state_flags}
 
 /// How many registries `calcite_v1`'s `Registry` enum has.
 pub const REGISTRY_COUNT: u32 = 25
@@ -105,6 +105,8 @@ pub struct BlockDef {
     pub weathers: String? = none
     pub age: i32? = none
     pub waxed: String? = none
+    /// Whether it's a rail that does only what every rail does.
+    pub plain_rail: bool = false
     /// Its properties in name order, each with its values, its default state's offset, and its
     /// states' settings, one for each, with the overrides `states` gives applied.
     pub properties: List<(String, List<String>)> = List<(String, List<String>)>()
@@ -157,6 +159,10 @@ pub struct StateSettings {
     pub pathfindable: bool? = none
     /// The item it's picked as.
     pub picked: String? = none
+    /// The thrown items that are gone as they hit it, by their entity types.
+    pub absorbs: List<String>? = none
+    /// The axis a fluid over it doesn't flow along, or where the block is whose axis it takes.
+    pub no_flow: NoFlow? = none
     /// Whether it has its block's block entity.
     pub has_block_entity: bool? = none
 }
@@ -1376,9 +1382,17 @@ impl PluginRegistries {
         return some(self.entries[usize(REGISTRY_BLOCK)][at].plugin)
     }
 
-    /// Whether a custom block or entity type has callbacks or a custom block entity type ticks,
-    /// which the server may call in an entity's or a player's turn, its plugin enabled or not
-    /// (CAL-2549).
+    /// Whether plugin `plugin` handles the callback `bit` for any of its blocks.
+    pub fn plugin_handles(self, plugin: u32, bit: u32) -> bool {
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            if e.plugin != plugin { continue }
+            if let Def.Block(b) = e.def {
+                if b.callbacks & bit != 0 { return true }
+            }
+        }
+        return false
+    }
+
     /// The callbacks any custom item has, a bit each.
     pub fn items_call_back(self) -> u32 {
         return self.item_callbacks
@@ -1514,7 +1528,7 @@ impl PluginRegistries {
             for (name, _) in b.properties {
                 if name == "waterlogged" { waterlogged = true }
             }
-            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy() })
+            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy(), plain_rail: b.plain_rail })
         }
         return facts.with_blocks(codec.copy(), table.copy(), extra)
     }
@@ -1976,6 +1990,7 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         b.item = try opt_id(m, "item")
         b.weathers = try opt_id(m, "weathers")
         b.waxed = try opt_id(m, "waxed")
+        b.plain_rail = try bool_or(m, "plain_rail", false)
         if m.contains("age") {
             let age = try int_or(m, "age", 0)
             if age < 0 or age > 3 { fail "age {age} isn't from 0 to 3" }
@@ -2274,6 +2289,9 @@ fn box_bytes(boxes: List<List<f64>>) -> usize {
 
 fn nested_bytes(settings: StateSettings) -> usize {
     var bytes = optional_bytes(settings.shown) + optional_bytes(settings.fluid) + optional_bytes(settings.picked)
+    if let kinds = settings.absorbs {
+        for kind in kinds { bytes += 24 + kind.len() }
+    }
     if let boxes = settings.collision { bytes += box_bytes(boxes) }
     if let boxes = settings.outline { bytes += box_bytes(boxes) }
     if let weak = settings.weak { bytes += weak.capacity() }
@@ -2537,6 +2555,12 @@ fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
     if over.picked != none {
         out.picked = over.picked.copy()
     }
+    if over.absorbs != none {
+        out.absorbs = over.absorbs.copy()
+    }
+    if over.no_flow != none {
+        out.no_flow = over.no_flow
+    }
     if over.has_block_entity != none {
         out.has_block_entity = over.has_block_entity
     }
@@ -2629,6 +2653,22 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
     }
     s.pathfindable = try opt_bool(m, "pathfindable")
     s.picked = try opt_id(m, "picked")
+    if m.contains("absorbs") { s.absorbs = some(try ids_of(m, "absorbs")) }
+    if m.contains("no_flow") {
+        match m["no_flow"] {
+            Tag.Str(axis) => {
+                if axis != "x" and axis != "z" { fail "no_flow {axis} is neither `x` nor `z`" }
+                s.no_flow = some(NoFlow.Axis(axis == "x"))
+            },
+            Tag.List(at) => {
+                var steps = List<i32>()
+                for step in at { steps.push(step.number_int() ?? 2) }
+                if steps.len() != 3 or steps.position(|n| n < -1 or n > 1) != none { fail "no_flow isn't three steps from -1 to 1" }
+                s.no_flow = some(NoFlow.As(steps[0], steps[1], steps[2]))
+            },
+            _ => fail "no_flow is neither an axis nor three steps",
+        }
+    }
     s.has_block_entity = try opt_bool(m, "has_block_entity")
     return s
 }
@@ -2917,6 +2957,8 @@ fn state_facts(template: u32, s: StateSettings, b: BlockDef, fluid: u8?) -> Extr
         wire: if let sides = s.wire { some(u32.wrap(sides)) } else { none },
         pathfindable: s.pathfindable,
         picked: s.picked.copy(),
+        absorbs: s.absorbs.copy() ?? List<String>(),
+        no_flow: s.no_flow,
     }
 }
 

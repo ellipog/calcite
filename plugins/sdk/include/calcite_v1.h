@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 341u
+#define CALCITE_V1_FN_COUNT 347u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -328,6 +328,8 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_CONTAINER_SET 27u
 #define CALCITE_V1_LIVE_CALL_CHUNK_WATCH 28u
 #define CALCITE_V1_LIVE_CALL_BLOCK_FIT 29u
+#define CALCITE_V1_LIVE_CALL_PROJECTILE_HIT 30u
+#define CALCITE_V1_LIVE_CALL_BLOCK_ENTITY_READ 31u
 #define CALCITE_V1_LIVE_CALL_ENTITY_SEEN 40u
 #define CALCITE_V1_LIVE_CALL_ENTITY_DISMOUNT 41u
 #define CALCITE_V1_LIVE_CALL_ENTITY_SAVE 42u
@@ -2016,6 +2018,12 @@ typedef struct CalciteHostV1 {
     int32_t (*live_portal_exit)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_effect)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
     int32_t (*live_fluid_tick)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+    int32_t (*live_scores)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_objective_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+    int32_t (*live_score_set)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+    int32_t (*live_player_stat_value)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*live_text_resolve)(void* host, uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_level)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
     int32_t (*live_entity_box)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
     int32_t (*live_entity_seat)(void* host, uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
     int32_t (*live_entity_held)(void* host, uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
@@ -3287,7 +3295,9 @@ CALCITE_V1_IMPORT("live_player_using") int32_t calcite_v1_live_player_using(uint
  * the live calls `menu_click`, `menu_button` and `menu_close`. (ID 307)
  */
 CALCITE_V1_IMPORT("live_menu_open") int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
-/* Sends everything in the plugin's menu a player has open. (ID 308) */
+/* Says everything that's in the plugin's menu a player has open. The client is sent what it
+ * doesn't have. (ID 308)
+ */
 CALCITE_V1_IMPORT("live_menu_slots") int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
 /* Sends one stack of the plugin's menu a player has open. (ID 309) */
 CALCITE_V1_IMPORT("live_menu_slot") int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -3366,40 +3376,63 @@ CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(ui
  * Nothing happens where there's no fluid to tick. (ID 333)
  */
 CALCITE_V1_IMPORT("live_fluid_tick") int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+/* The scores of a scoreboard objective. `not_found` where there's no such objective. (ID 334) */
+CALCITE_V1_IMPORT("live_scores") int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+/* Adds a scoreboard objective. `not_found` for an unknown criterion. (ID 335) */
+CALCITE_V1_IMPORT("live_objective_add") int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+/* Sets a score. `not_found` where there's no such objective, `conflict` for one whose criterion
+ * the game counts by itself, as `health`. (ID 336)
+ */
+CALCITE_V1_IMPORT("live_score_set") int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+/* Reads a player's statistic, 0 for one that never counted. `not_found` for an unknown one. (ID
+ * 337)
+ */
+CALCITE_V1_IMPORT("live_player_stat_value") int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+/* Puts what scores, selectors and NBT in a text component stand for in their place,
+ * `ComponentUtils.resolve`, as a command block at a position would. `bad_argument` where one of
+ * them can't be read. (ID 338)
+ */
+CALCITE_V1_IMPORT("live_text_resolve") int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Takes an entity to a position in another world, `teleportTo`, a player too, off what it rides
+ * and with all that rides it. It can't use a portal for a while then, `setPortalCooldown`.
+ * `not_found` where the chunk there isn't fully loaded, and `conflict` where a plugin refuses a
+ * player's teleport or the entity is in that world already. (ID 339)
+ */
+CALCITE_V1_IMPORT("live_entity_level") int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
 /* Sets the box of an entity of the plugin's type, `setBoundingBox`. It moves along with the
  * entity, staying as it is relative to its position, until it's set again. What looks for entities
  * in a box finds it only where its position is within 2 blocks of the 16-block sections the box
- * touches, as in vanilla. It isn't saved. (ID 334)
+ * touches, as in vanilla. It isn't saved. (ID 340)
  */
 CALCITE_V1_IMPORT("live_entity_box") int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
 /* Sets where a rider's feet are on an entity of the plugin's type, in place of its seat. One that
  * rides it already is there at once, and each tick from then on, until it's set again or the rider
- * is off. Set it before `live_entity_ride` for one that's about to ride it. (ID 335)
+ * is off. Set it before `live_entity_ride` for one that's about to ride it. (ID 341)
  */
 CALCITE_V1_IMPORT("live_entity_seat") int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
 /* How far above its feet an entity is held by what it rides, `getVehicleAttachmentPoint`, turned
- * as it is: a seat less this is where its feet are. (ID 336)
+ * as it is: a seat less this is where its feet are. (ID 342)
  */
 CALCITE_V1_IMPORT("live_entity_held") int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
 /* What clients that know the type get in place of `add_entity` as they start to see an entity of
  * the plugin's type: a custom payload whose body is `add_entity`'s, the entity's ID first, then
  * the payload given here. It isn't saved. Players near an entity that `live_entity_spawn` adds get
  * its packets as the live call ends, before any payload that call sends, so set it right after
- * that. Nothing is sent to those who see it already. (ID 337)
+ * that. Nothing is sent to those who see it already. (ID 343)
  */
 CALCITE_V1_IMPORT("live_entity_spawn_data") int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
-/* The entity with a network ID in a world, a player's too, `Level.getEntity`. (ID 338) */
+/* The entity with a network ID in a world, a player's too, `Level.getEntity`. (ID 344) */
 CALCITE_V1_IMPORT("live_entity_numbered") int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
 /* Gives an entity that isn't the plugin's a synced value past those its class has in vanilla, as a
  * mod's own `defineId` does, or sets it again. It goes out in a packet of its own as the tick
  * ends, where the value changed, to those who see the entity, a player it's on too, and to those
  * who come to see it later. Only clients that have the plugin's entity types, items or blocks get
- * it. It isn't saved, and an entity that goes to another world is another one. (ID 339)
+ * it. It isn't saved, and an entity that goes to another world is another one. (ID 345)
  */
 CALCITE_V1_IMPORT("live_entity_extra") int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
 /* Asks for more live calls about vanilla's entities of a type: a mob's, a minecart's or a boat's,
  * or of items. It holds till the instance ends. `entity_load` comes for those there already too,
- * once this call ends. (ID 340)
+ * once this call ends. (ID 346)
  */
 CALCITE_V1_IMPORT("live_entity_watch") int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
 
