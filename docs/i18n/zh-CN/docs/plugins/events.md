@@ -350,7 +350,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 **采矿观察（API 1.8）。** 在清单中请求 `mining_observer`。在 `require-trusted-plugins=true` 下，即使是受信任的插件，管理员也必须明确授权；否则除非 `deny` 中列出，都会授予。此权限仅允许读取。在玩家所在区域调用 `player_mining_views(player, after)`，首次传零，之后传入同一会话和世界的 `next`。每页 NBT 最多返回最近 128 条记录中的 32 条。遇到空页即停止。记录缺失、失效或会话、世界变更时，请丢弃之前的判断。
 
-每条记录表示采矿操作或附近已排队发送的显示更新。数据包无法证明玩家已收到、看见或有何意图。未知数据应保持未知。假矿石可能覆盖真实矿石。只有稀疏矿脉才有本地分组编号。请忽略全覆盖模式、分组不明确的情况以及原因不明的更正。可在全局或区域中读取 `mining_visibility_settings()` 和 `mining_visibility_stats()`。样本每 20 刻更新一次。录制或回放时无法获取统计数据。更改设置需要重启。
+每条记录表示采矿操作或附近已排队发送的显示更新。数据包无法证明玩家已收到、看见或有何意图。未知数据应保持未知。假矿石可能覆盖真实矿石。只有稀疏矿脉才有本地分组编号。请忽略全覆盖模式、分组不明确的情况以及原因不明的更正。可在全局或区域中读取 `mining_visibility_settings()` 和 `mining_visibility_stats()`。样本每 20 刻更新一次。录制或回放时无法获取统计数据。启用反矿透时，`player_mining_views` 和两个配置调用此时也返回 `not_found`，因为玩家看到了什么取决于录制不会保存的时序。更改设置需要重启。
 
 记录的字段有 `tick`, `type`, `pos`, `actor`, `op`, `prior`, `current`, `cause`, `cause_pos`，只有服务器知道的才会出现。`prior` 和 `current` 把显示内容描述为 `real`, `concealed`, `fake`或 `unknown`。`cause` 是 `direct`, `other_player`, `secondary`, `explosion`, `piston`, `ray`, `proximity`, `refresh`, `unknown` 之一。诱饵被撤回后，`prior` 会给出诱饵的 `state`、所属矿脉的 `group`、下方没有贵重方块时的 `underlay = "ground_only"`，以及区块进入发送队列的 `tick`。`kit.read_mining_views` 可解码一页。`type` 是 `start`, `stop`, `abort`, `mined`, `update`, `invalidated` 之一。记录还包含 `seq`、`gamemode`、`secondary`、`origin` 和 `restored`，其中 `restored` 为 1 表示原本隐藏的内容已按真实样子显示。显示内容还有 `packet`, `chunk_packet`, `tick`, `source`, `mode`，其中 `mode` 为 `veins` 或 `full`。失效之后，`kind` 为 `invalidated`。
 
