@@ -188,7 +188,9 @@ import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
-import server.i18n.{cmd_plugin_directory_checking, local_chat_tag, local_whitelist_request}
+import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_tag, local_whitelist_request, store_removing}
+import server.commands.{PluginAsk}
+import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
 import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, cmd_cant_clear_tests, cmd_cant_compute_no_blocks, cmd_cant_compute_no_loot, cmd_cant_enchant_no_codecs, cmd_cant_enchant_no_reg, cmd_cant_give_recipes, cmd_cant_grant_advancements, cmd_cant_load_test_chunk, cmd_cant_look_blocks, cmd_cant_look_blocks_yet, cmd_cant_make_items, cmd_cant_random_seq, cmd_cant_roll_loot, cmd_cant_run_test_kind, cmd_cant_set_blocks, cmd_cant_spread_entities, cmd_cant_summon_mobs, cmd_cant_summon_no_codecs, cmd_cant_summon_yet, cmd_cant_test_blocks, cmd_cant_test_blocks_yet, cmd_cant_test_items, cmd_cant_test_predicates_no_blocks, cmd_cant_test_predicates_no_loot, cmd_cant_vibration_entity, cmd_dimension_other, cmd_dimension_self, cmd_flyspeed_query, cmd_flyspeed_set, cmd_invalid_selector_component, cmd_lang_player_auto, cmd_lang_player_override, cmd_lang_player_server, cmd_lang_player_set, cmd_lang_player_set_auto, cmd_lang_server_current, cmd_lang_server_set, cmd_no_clock, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_readying, cmd_plugin_reload_recording, cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, cmd_no_timeline, cmd_pregen_already_running, cmd_pregen_cancelled, cmd_pregen_center, cmd_pregen_dimension, cmd_pregen_empty_selection, cmd_pregen_none_paused, cmd_pregen_none_running, cmd_pregen_pattern, cmd_pregen_paused, cmd_pregen_quiet, cmd_pregen_radius, cmd_pregen_resumed, cmd_pregen_selection, cmd_pregen_shape, cmd_pregen_silent, cmd_pregen_spawn, cmd_pregen_spawn_pending, cmd_pregen_started, cmd_pregen_worldborder, cmd_profile_already_running, cmd_profile_cancelled, cmd_profile_monitor_enabled, cmd_profile_monitor_stopped, cmd_profile_monitor_usage, cmd_profile_not_running, cmd_profile_not_running_stop, cmd_profile_started, cmd_profile_status_idle, cmd_profile_status_running, cmd_quarantine_chunk_unloaded, cmd_quarantine_count, cmd_quarantine_empty, cmd_quarantine_no_level, cmd_quarantine_not_found, cmd_quarantine_released, cmd_quarantine_unreadable, cmd_restart_already_in_progress, cmd_restart_into_console_only, cmd_restart_starting, cmd_unrun, cmd_update_applying, cmd_update_checking, cmd_update_rcon_denied, cmd_update_rolling_back, cmd_upgrade_checking, cmd_upgrade_rcon_denied, cmd_upgrade_starting, console_function_load_error, console_joined, console_left, console_quarantine_removed, console_quarantined_startup, console_restart_transfer_no_target, console_restart_transfer_unreachable, console_saving_world, console_stopping, console_turned_away, crash_back, login_refused, login_throttled, pregen_radii, restart_back, restart_failed, restart_missing, restart_rejoin, restart_start, update_rejoin, upgrade_rejoin}
 import server.hot_cuts.{HOT_PERIOD}
 import server.layout.{Layout, Placed, TicketAnchor}
@@ -9114,6 +9116,10 @@ pub struct Network {
     locale_overridden: bool = false
     locale_changed: Locale? = none
     active_cmd_locale: Locale = Locale.En
+    // What `plugin` completes, from the store's index the updater last checked (CAL-2678).
+    plugin_names: StoreNames = StoreNames {}
+    /// The IDs of the plugins that didn't load as the server started.
+    pub plugins_refused: List<String> = List<String>()
     player_locales: Map<String, Locale> = Map<String, Locale>()
     // The overworld clock's ticks, game time, and difficulty the generators were last told, for
     // their structures' mobs (CAL-266, CAL-1453).
@@ -9664,6 +9670,12 @@ pub struct Network {
     flat_plain_unit_tag_gen: u64 = 0
     flat_plain_unit_ok: bool = false
     pub see_cache_enabled: bool = true
+    // The locator bar's quick ways, which tests turn off to compare with a look at every pair;
+    // how many times `update_moved_fast` and `update_player_fast` answered, and how many times
+    // every pair was looked at.
+    pub waypoint_fast_enabled: bool = true
+    pub waypoint_fast_looks: u64 = 0
+    pub waypoint_full_looks: u64 = 0
     pub compact_falling_online_enabled: bool = true
     pub items_see_full_scans: u64 = 0
     pub items_see_snap_scans: u64 = 0
@@ -10421,8 +10433,9 @@ struct HotRestart {
     settled: bool = false
     asked: RestartAsk? = none
     restarting: bool = false
-    update_asked: UpdateAsk? = none
-    upgrade_asked: UpgradeAsk? = none
+    // Each with who asked, oldest first: a pasted console script can ask for several at once.
+    update_asked: List<(UpdateAsk, u64)> = List<(UpdateAsk, u64)>()
+    upgrade_asked: List<(UpgradeAsk, u64)> = List<(UpgradeAsk, u64)>()
     // Who asked for each, `plugin_player`'s handle for a player in chat, or 0 (`restart_asker`).
     restart_by: u64 = 0
     update_by: u64 = 0
@@ -10709,15 +10722,15 @@ impl Network {
 
     /// Queues an `update` command for the server loop's background updater (CAL-1544).
     pub fn ask_update(mut self, ask: own UpdateAsk, by: u64 = 0) {
-        if self.hot.update_asked == none {
-            self.hot.update_asked = some(ask)
-            self.hot.update_by = by
-        }
+        self.hot.update_asked.push((ask, by))
     }
 
-    /// Takes a queued `update` command, if any.
+    /// Takes the oldest queued `update` or `plugin` command, if any.
     pub fn take_update(mut self) -> UpdateAsk? {
-        return self.hot.update_asked.take()
+        if self.hot.update_asked.is_empty() { return none }
+        let (ask, by) = self.hot.update_asked.remove(0)
+        self.hot.update_by = by
+        return some(ask)
     }
 
     /// The player who asked for the `update` `take_update` gives, `plugin_player`'s handle for
@@ -10731,6 +10744,11 @@ impl Network {
     /// `restart` from chat, whose answer would otherwise be in the console alone. One who's gone,
     /// or isn't an owner now, is told nothing.
     pub fn tell_asker(mut self, client: u64, message: String) {
+        self.tell_asker_chat(client, Component.literal(message))
+    }
+
+    /// `tell_asker`, with a message that has links and commands to click.
+    pub fn tell_asker_chat(mut self, client: u64, message: own Component) {
         if client == 0 {
             return
         }
@@ -10741,10 +10759,56 @@ impl Network {
                 } else { false }
             } else { false }
             if matches {
-                self.tell_slot(slot, Component.literal(message))
+                self.tell_slot(slot, message)
                 return
             }
         }
+    }
+
+    /// The language the player `client` is, as `tell_asker` takes them, reads, or the server's
+    /// for 0 and one who's gone.
+    pub fn asker_locale(self, client: u64) -> Locale {
+        if client != 0 {
+            for cx in self.connections {
+                if let box = cx {
+                    if let con = box.value {
+                        if plugin_player(con) == client { return self.player_locale(con) }
+                    }
+                }
+            }
+        }
+        return self.locale
+    }
+
+    /// The plugins the server loaded, in that order, and those it refused (CAL-2678).
+    pub fn host_plugins(self) -> List<HostPlugin> {
+        var out = List<HostPlugin>()
+        if let d = self.driver.value {
+            for id in d.host.load_order {
+                for p in d.host.plugins {
+                    if p.manifest.id != id { continue }
+                    out.push(HostPlugin {
+                        id: id.copy(), name: p.manifest.name.copy(), version: p.manifest.version_text.copy(), hash: p.artifact.hash.copy(),
+                        state: if p.enabled { PluginState.Runs } else { PluginState.Stopped },
+                    })
+                }
+            }
+        }
+        for id in self.plugins_refused {
+            if host_plugin(out, id.copy()) == none { out.push(HostPlugin { id: id.copy(), state: PluginState.Refused }) }
+        }
+        return out
+    }
+
+    /// Whether the server's inputs are recorded or replayed, so its plugins stay as they are
+    /// (D2316).
+    pub fn taped(self) -> bool {
+        return self.link.recording() or self.link.replaying()
+    }
+
+    /// Sets what `plugin` completes. A recording doesn't hold it, so it isn't set in one.
+    pub fn give_plugin_names(mut self, names: own StoreNames) {
+        if not self.taped() { self.plugin_names = names }
     }
 
     // Who `tell_asker` tells what came of a command `source` ran: the player whose chat it came
@@ -10764,15 +10828,15 @@ impl Network {
 
     /// Queues an `upgrade` command for the server loop's background updater (CAL-1545).
     pub fn ask_upgrade(mut self, ask: own UpgradeAsk, by: u64 = 0) {
-        if self.hot.upgrade_asked == none {
-            self.hot.upgrade_asked = some(ask)
-            self.hot.upgrade_by = by
-        }
+        self.hot.upgrade_asked.push((ask, by))
     }
 
-    /// Takes a queued `upgrade` command, if any.
+    /// Takes the oldest queued `upgrade` command, if any.
     pub fn take_upgrade(mut self) -> UpgradeAsk? {
-        return self.hot.upgrade_asked.take()
+        if self.hot.upgrade_asked.is_empty() { return none }
+        let (ask, by) = self.hot.upgrade_asked.remove(0)
+        self.hot.upgrade_by = by
+        return some(ask)
     }
 
     /// The player who asked for the `upgrade` `take_upgrade` gives, as `update_asker` is.
@@ -24083,6 +24147,10 @@ impl Network {
             return false
         }
         let block_dist = (now_bx - was_bx).abs() + (now_by - was_by).abs() + (now_bz - was_bz).abs()
+        // The quick ways needn't ask whether anything in the level has ridden (CAL-2681): a player who
+        // rides isn't a default one, and they refuse while any mob is on the bar. `has_passengers`
+        // looks among the level's entities, which players aren't, so it's never so of one while
+        // nothing can ride a player.
         if block_dist == 0 {
             var same_noop = false
             if d < self.entities.len() {
@@ -24091,7 +24159,7 @@ impl Network {
                     let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
                     let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
                     let has_pass = es_ref.list.has_passengers(con.player.entity_id)
-                    if not es_ref.list.has_any_riders() and es_ref.waypoints.value.same_block_noop_view(con.player.entity_id, now_bx, now_by, now_bz, con.player.center_x, con.player.center_z, con.player.view, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
+                    if self.waypoint_fast_enabled and es_ref.waypoints.value.same_block_noop_view(con.player.entity_id, now_bx, now_by, now_bz, con.player.center_x, con.player.center_z, con.player.view, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
                         same_noop = true
                     }
                 }
@@ -24105,7 +24173,7 @@ impl Network {
             var rcv_count: usize = 0
             if let cx_eb_18378 = self.entities[d] {
                 let es_ref = cx_eb_18378.value else panic("empty es")
-                if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
+                if self.waypoint_fast_enabled and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
                     can_fast = true
                     rcv_count = es_ref.waypoints.value.receiver_count()
                 }
@@ -24176,6 +24244,7 @@ impl Network {
                             }
                             self.put_entities_box_inner(d, es_bx, false)
                             if done {
+                                self.waypoint_fast_looks += 1
                                 self.tell_waypoint_batches(batches, mut con)
                                 return true
                             }
@@ -24196,6 +24265,7 @@ impl Network {
                         }
                         self.put_entities_box_inner(d, es_bx, false)
                         if done {
+                            self.waypoint_fast_looks += 1
                             self.tell_waypoint_batches(batches, mut con)
                             return true
                         }
@@ -24220,6 +24290,7 @@ impl Network {
         var es = self.take_entities(d)
         var out = List<Told>()
         es.waypoints.value.update_moved(me.id, transmits(me), receives(me), bs, bar, mut out)
+        self.waypoint_full_looks += 1
         self.put_entities_inner(d, es, false)
         self.tell_waypoints(out, mut con)
         return true
@@ -24243,7 +24314,7 @@ impl Network {
                 let by = i32.saturate(con.player.y.floor())
                 let bz = i32.saturate(con.player.z.floor())
                 let has_pass = es_ref.list.has_passengers(con.player.entity_id)
-                if not es_ref.list.has_any_riders() and con.player.vehicle == none {
+                if self.waypoint_fast_enabled and con.player.vehicle == none {
                     if es_ref.waypoints.value.seek_noop(con.player.entity_id, bx, by, bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
                         seek_ok = true
                     } else if not has_pass and self.pairs_held != some(d) {
@@ -24264,6 +24335,7 @@ impl Network {
                 }
                 self.put_entities_box_inner(d, es_bx, false)
                 if done {
+                    self.waypoint_fast_looks += 1
                     self.tell_waypoint_batches(batches, mut con)
                     return
                 }
@@ -24289,6 +24361,7 @@ impl Network {
         var es = self.take_entities(d)
         var out = List<Told>()
         es.waypoints.value.update_player(me.id, bs, bar, mut out)
+        self.waypoint_full_looks += 1
         self.put_entities_inner(d, es, false)
         self.tell_waypoints(out, mut con)
     }
@@ -117430,6 +117503,11 @@ impl Network {
         if path == "deop targets" {
             b.suggest_matching(self.access.op_names())
         }
+        // `plugin`'s plugins and versions (CAL-2678).
+        if path.starts_with("plugin ") {
+            let names = self.plugin_names.complete(path, b.remaining(), self.host_plugins())
+            b.suggest_matching(names)
+        }
         if path == "pardon targets" {
             b.suggest_matching(self.access.banned_names())
         }
@@ -118182,13 +118260,12 @@ impl Network {
             // Calcite's own: same-MC-version self-update with hot restart (CAL-1544).
             Parsed.Update(ask) => {
                 let directory = match ask {
-                    UpdateAsk.PluginSearch(_, _) => true,
-                    UpdateAsk.PluginInstall(_, _) => true,
+                    UpdateAsk.Plugin(_) => true,
                     _ => false,
                 }
                 let is_check = match ask {
                     UpdateAsk.Check => true,
-                    UpdateAsk.PluginSearch(_, _) => true,
+                    UpdateAsk.Plugin(wanted) => not wanted.changes(),
                     _ => false,
                 }
                 let may_run = is_check or match source.output {
@@ -118200,22 +118277,25 @@ impl Network {
                     done = some(Failure.alone(Component.translatable(String("command.unknown.command"), [])))
                 } else if not may_run {
                     done = some(Failure.alone(Component.literal(cmd_update_rcon_denied(self.source_locale(source)))))
+                } else if directory and self.taped() {
+                    // What the store and the folder answer isn't in a recording, as for a reload
+                    // (D2316).
+                    done = some(Failure.alone(Component.literal(cmd_plugin_recording(self.source_locale(source)))))
+                } else if directory and not is_check and (self.stop_due or self.restart_in_progress()) {
+                    done = some(Failure.alone(Component.literal(cmd_plugin_reload_stopping(self.source_locale(source)))))
                 } else {
                     let loc = self.source_locale(source)
-                    let client = self.asker_of(source)
-                    let asked = match ask {
-                        UpdateAsk.PluginSearch(query, _) => UpdateAsk.PluginSearch(query.copy(), client),
-                        UpdateAsk.PluginInstall(release, _) => UpdateAsk.PluginInstall(release.copy(), client),
-                        _ => ask.copy(),
-                    }
                     match ask {
                         UpdateAsk.Check => self.success(source, Component.literal(cmd_update_checking(loc)), false),
                         UpdateAsk.Rollback => self.success_i18n(source, AdminNotice.UpdateRollback, true),
                         UpdateAsk.Apply(_, _, _) => self.success_i18n(source, AdminNotice.UpdateApply, true),
-                        UpdateAsk.PluginSearch(_, _) => self.success(source, Component.literal(cmd_plugin_directory_checking(loc)), false),
-                        UpdateAsk.PluginInstall(_, _) => self.success(source, Component.literal(cmd_plugin_directory_checking(loc)), false),
+                        // The updater says what the rollback does, whether it's confirmed or not.
+                        UpdateAsk.Plugin(PluginAsk.Rollback(_)) => {},
+                        UpdateAsk.Plugin(PluginAsk.Remove(id, _)) => self.success(source, Component.literal(store_removing(loc, id.copy())), true),
+                        UpdateAsk.Plugin(_) => self.success(source, Component.literal(cmd_plugin_store_checking(loc)), not is_check),
                     }
-                    self.ask_update(asked, client)
+                    let by = self.asker_of(source)
+                    self.ask_update(ask, by)
                     result = 1
                 }
             },
@@ -166125,24 +166205,23 @@ fn chat_update_answers_the_owner_who_asked() {
     server.put_conn(slot, c)
     let player = server.player_source(slot)!
 
+    let console = server.console_source()
     server.run_command(player, String("update check"), [])
-    assert(server.update_asker() == h, "a player's update check didn't keep who asked")
+    server.run_command(console, String("update check"), [])
     let UpdateAsk.Check = server.take_update()! else panic("expected an update check")
+    assert(server.update_asker() == h, "a player's update check didn't keep who asked")
+    let UpdateAsk.Check = server.take_update()! else panic("the second update check was dropped")
+    assert(server.update_asker() == 0 and server.take_update() == none, "the console's update check was taken for a player's")
     server.run_command(player, String("upgrade check"), [])
+    server.run_command(console, String("upgrade check"), [])
+    let UpgradeAsk.Check = server.take_upgrade()! else panic("expected an upgrade check")
     assert(server.upgrade_asker() == h, "a player's upgrade check didn't keep who asked")
-    _ = server.take_upgrade()
+    let UpgradeAsk.Check = server.take_upgrade()! else panic("the second upgrade check was dropped")
+    assert(server.upgrade_asker() == 0 and server.take_upgrade() == none, "the console's upgrade check was taken for a player's")
     server.run_command(player, String("restart"), [])
     assert(server.restart_asker() == h, "a player's restart didn't keep who asked")
     _ = server.take_restart()
     server.set_restarting(false)
-
-    let console = server.console_source()
-    server.run_command(console, String("update check"), [])
-    assert(server.update_asker() == 0, "the console's update check was taken for a player's")
-    _ = server.take_update()
-    server.run_command(console, String("upgrade check"), [])
-    assert(server.upgrade_asker() == 0, "the console's upgrade check was taken for a player's")
-    _ = server.take_upgrade()
 
     let before = server.connections[slot]!.value!.carried.captured.len()
     server.tell_asker(0, String("for the log alone"))

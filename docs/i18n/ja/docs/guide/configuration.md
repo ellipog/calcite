@@ -149,7 +149,7 @@ OS やハードウェア情報、プレイヤー数・名前、ワールド名�
 
 Calcite では同一 Minecraft バージョン内の更新と、新しい Minecraft バージョンへのアップグレードを明確に分けています。
 
-- `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`、以前のバイナリとライブラリに戻すには `update rollback` を使います。更新が途中で中断されて取り消された場合、実行中のバイナリとライブラリはすでに更新前のものなので、`update rollback` はロールバックする更新がないと表示し、そのままにします。直近のプラグイン更新がロールバックポイントを残している場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はまず `calcite.properties` で選んだプラグインディレクトリを確認し（[プラグインディレクトリ](#the-plugin-directory)を参照）、確認に失敗すると更新を中止します。プラグイン更新のインストールはまだ利用できず、公式ディレクトリのルート鍵もまだ組み込まれていないため、公式ディレクトリでは Calcite 本体だけを更新してその旨を表示します。
+- `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`、以前のバイナリとライブラリに戻すには `update rollback` を使います。更新が途中で中断されて取り消された場合、実行中のバイナリとライブラリはすでに更新前のものなので、`update rollback` はロールバックする更新がないと表示し、そのままにします。直前の変更にプラグインが含まれていた場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します。変更したのがプラグインだけなら、本体はそのままです（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はインストール済みのプラグインも更新します。まず `calcite.properties` で選んだプラグインディレクトリを確認し（[プラグインディレクトリ](#the-plugin-directory)を参照）、確認に失敗すると更新を中止します。
 - `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。バックアップやダウンロードの前に、`plugins/` 内の各プラグインを対象バージョンと照合します。照合するのは `api_version` のプラグイン API メジャーバージョン、固定された `mc_version`、固定された `protocol` 番号です。対応しないプラグインとその理由を一覧し、対象のプラグイン API バージョンやプロトコルが不明で確認できないプラグインは別の行に出して、中止します。`releases.json` がプロトコルを提供する前のリリースにはプロトコルがないため、そのようなリリースへは `protocol` を固定したプラグインがあると必ず中止されます。`upgrade <version> --force` で強制的に続行できます。`--no-plugins` では確認は省略されません。WASM で動くプラグインがある場合は、続いてリリースをダウンロードし、それぞれがそのリリースの Wasmtime ライブラリでもコンパイルできるかを確認します。できないものが 1 つでもあるとアップグレードは中止され、`--force` でもこの確認は省略されません。その後、既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へ、プラグインがある場合は `plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へバックアップし（`--no-backup` で両方を省略）、プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。プラグインの更新はまだアップグレードに含まれません。利用可能な新バージョン一覧は `upgrade check` で確認できます。
 
 Legacy x86-64-v2 ビルド（[ナイトリービルドをダウンロード](start.md#download-a-nightly)を参照）は Legacy ビルドにのみ更新・アップグレードします。インストールするリリースに Legacy アーカイブがない場合、`update` と `upgrade` はバックアップやダウンロードの前にメッセージを出して中止し、AVX2 が必要な Standard x86-64-v3 ビルドをインストールすることはありません。
@@ -172,7 +172,7 @@ RCON から `update` と `upgrade` を実行するには `restart-into-from-rcon
 
 サービスをエクスポートするプラグインを[ライブリロード](../plugins/reloading.md#services)するときは、新しいバージョンが呼び出し元の使っているハンドルを維持できるかどうかも確認します。
 
-プラグインは `server.properties` と同じ場所の `plugins/` に置きます：
+`/plugin install <id>` でストアのプラグインをインストールできます（[プラグインのインストール](installing-plugins.md)を参照）。自分で追加する場合は、`server.properties` と同じ場所の `plugins/` に置きます：
 
 | 置くもの | 読み込まれ方 |
 | --- | --- |
@@ -251,7 +251,7 @@ Calcite は有効なプラグインのバンドルまたはソースフォルダ
 
 ### プラグインディレクトリ {#the-plugin-directory}
 
-`update --plugins` は、署名された鍵リストとインデックスをプラグインディレクトリから取得します。サーバー本体が最新でも、インデックスに登録されたインストール済みの `.calcite` バンドルを、承認済みの新しいリリースに更新します。インストール前に承認された ID、バージョン、SHA-256 が完全に一致することを確認します。`--force` で承認を省略することはできません。インストール済みのリリースがその後ディレクトリで取り下げられた場合は、そのことを伝え、そのまま残します。プラグインの変更には引き継ぎなしの再起動が必要で、プレイヤーは切断されます。定期更新ではプラグインをインストールしません。
+`update --plugins` は、署名された鍵リストとインデックスをプラグインディレクトリから取得します。サーバー本体が最新でも、インデックスに登録されたインストール済みの `.calcite` バンドルを、承認済みの新しいリリースに更新します。インストール前に承認された ID、バージョン、SHA-256 が完全に一致することを確認します。`--force` で承認を省略することはできません。インストール済みのリリースがその後ディレクトリで取り下げられた場合は、そのことを伝え、そのまま残します。動作中のプラグインは、できる場合はその場でリロードされ、できない場合は次の再起動まで古いバージョンが動きます。サーバーが自動で再起動するのは、Calcite も更新されたときだけです。定期更新ではプラグインをインストールしません。[`/plugin`](installing-plugins.md) は公式ディレクトリからだけインストールします。
 
 どのディレクトリを使うかは `calcite.properties` の 3 つの設定で決まります。
 

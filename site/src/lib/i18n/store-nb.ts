@@ -83,7 +83,8 @@ export const STORE_NB: StoreDict = {
 		copied: 'kopiert',
 		copyFailed: 'fikk ikke kopiert',
 		copyNamed: 'Kopier kommandoen {cmd}',
-		preview: 'Bare forhåndsvisning. Du kan ikke installere eller oppdatere ennå.',
+		older: 'Ukjent kommando? Kjør /update først.',
+		guide: 'Installere plugins',
 		trust: 'Tillit',
 		means: {
 			'WASM Sandboxed': 'Kjører i en sandbox med begrenset minne og bare rettighetene den oppgir, unntatt dem du nekter den.',
