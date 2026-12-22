@@ -154,7 +154,7 @@ Whether what Calcite generates with the packs is vanilla's is checked by the rig
 
 ### Results
 
-With Terralith and Terratonic, on the reference machine, an i9-13900K on Linux, in chunks a second over the measured run: the median of 3 rotating passes across all four servers (Minecraft 26.3, strictly one server process at a time). Calcite's are recorded in [`results/terralith-linux.json`](results/terralith-linux.json) at commit dbd4af7 with Calx 662de4a, and the others' in [`results/others-linux.json`](results/others-linux.json):
+With Terralith and Terratonic, on the reference machine, an i9-13900K on Linux, in chunks a second over the measured run: the median of 3 rotating passes across all four servers (Minecraft 26.3, strictly one server process at a time). Calcite's are recorded in [`results/terralith-linux.json`](results/terralith-linux.json) at commit dbd4af7 with Calx 662de4a, and the others' in [`results/others-linux.json`](results/others-linux.json) at commit 841828d:
 
 | Threads | Calcite | C2ME | Paper | Vanilla | Calcite CPU |
 | --- | --- | --- | --- | --- | --- |
@@ -171,7 +171,7 @@ Over the whole launch, warm-up included, Calcite used the least CPU time: on one
 
 Calcite's workers spent 66 to 78% of their time on terrain, 17 to 29% on features, 2% on starts, 1% on biomes and 1% finishing chunks. Starts took 9% at 32 threads at 868e0a0, as the workers queued for the templates; since the first worker to ask for one loads it ([D294](../docs/decisions.md)), they take 2% at every count.
 
-Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e0d92, Calx `0.1.0-nightly.202612191518`, compiler commit `b90ad439cc8a`) and Pumpkin (`0.3.0+26.4-26.70`, ChunkLoader `0.3.0`) over 3 rotating passes on the same machine (kernel `7.3.6-17-omarchy`), recorded in [`results/worldgen-linux.json`](results/worldgen-linux.json) and [`results/pumpkin-worldgen-linux.json`](results/pumpkin-worldgen-linux.json), beside the earlier 3-pass Minecraft 26.3 Java baselines recorded on the same machine (`7.3.6-11-omarchy`) in [`results/others-worldgen-linux.json`](results/others-worldgen-linux.json):
+Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e0d92, Calx `0.1.0-nightly.202612191518`, compiler commit `b90ad439cc8a`) and Pumpkin (`0.3.0+26.4-26.70`, ChunkLoader `0.3.0`) over 3 rotating passes on the same machine (kernel `7.3.6-17-omarchy`), recorded in [`results/worldgen-linux.json`](results/worldgen-linux.json) and [`results/pumpkin-worldgen-linux.json`](results/pumpkin-worldgen-linux.json), beside the earlier 3-pass Minecraft 26.3 Java baselines recorded on the same machine (`7.3.6-11-omarchy`) in [`results/others-worldgen-linux.json`](results/others-worldgen-linux.json) at commit 841828d:
 
 | Threads | Calcite | Pumpkin | C2ME | Paper | Vanilla | Calcite CPU | Pumpkin CPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
