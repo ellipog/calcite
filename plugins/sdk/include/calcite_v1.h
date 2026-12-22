@@ -3882,10 +3882,10 @@ CALCITE_V1_IMPORT("worldgen_blocks_read") int32_t calcite_v1_worldgen_blocks_rea
 CALCITE_V1_IMPORT("worldgen_blocks_write") int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
 /* Brings one value from an older version of the game up to this one's, as the server does with its
  * own saves. `kind` is `structure` for a whole structure template, `DataFixTypes.STRUCTURE`,
- * `text_component` for one text, or `block_state` for one block state, `Name` and `Properties`. A
- * value as new as this version comes back as it was, and so does what only a mod knows.
- * `not_found` for another kind, `bad_layout` where the bytes aren't NBT, and `bad_argument` where
- * the value can't be read as its kind. (ID 391)
+ * `text_component` for one text, `block_state` for one block state, `Name` and `Properties`, or
+ * `item_stack` for one stack with what's in it. A value as new as this version comes back as it
+ * was, and so does what only a mod knows. `not_found` for another kind, `bad_layout` where the
+ * bytes aren't NBT, and `bad_argument` where the value can't be read as its kind. (ID 391)
  */
 CALCITE_V1_IMPORT("live_data_fix") int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
 /* Does what the block at a position does once it's been placed, `Block.setPlacedBy` with nobody

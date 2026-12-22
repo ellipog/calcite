@@ -2325,7 +2325,7 @@ Result: `bytes`. What `live_map_mark` was given last.
 
 ## live_data_fix
 
-Brings one value from an older version of the game up to this one's, as the server does with its own saves. `kind` is `structure` for a whole structure template, `DataFixTypes.STRUCTURE`, `text_component` for one text, or `block_state` for one block state, `Name` and `Properties`. A value as new as this version comes back as it was, and so does what only a mod knows. `not_found` for another kind, `bad_layout` where the bytes aren't NBT, and `bad_argument` where the value can't be read as its kind.
+Brings one value from an older version of the game up to this one's, as the server does with its own saves. `kind` is `structure` for a whole structure template, `DataFixTypes.STRUCTURE`, `text_component` for one text, `block_state` for one block state, `Name` and `Properties`, or `item_stack` for one stack with what's in it. A value as new as this version comes back as it was, and so does what only a mod knows. `not_found` for another kind, `bad_layout` where the bytes aren't NBT, and `bad_argument` where the value can't be read as its kind.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2337,7 +2337,7 @@ int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t k
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `kind` | `str` | `structure`, `text_component` or `block_state`. |
+| `kind` | `str` | `structure`, `text_component`, `block_state` or `item_stack`. |
 | `nbt` | `bytes` | The value, unnamed NBT. |
 | `version` | `i32` | The data version it was saved at, `DataVersion`. |
 
