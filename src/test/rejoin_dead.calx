@@ -1,0 +1,96 @@
+module test.rejoin_dead
+
+// A player who left dead, their body in the air, comes back dead where it was. A second after
+// joining they're taken out of their chunk, as one dead a second is, and their game goes on sending
+// the body's fall. A fall into another chunk section took them out of their chunk a second time,
+// which stopped the server (#1441). `Short` falls only within the section they came back in.
+
+import auth.profile.{GameProfile}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, remove_dir_all}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, one_player, packet, stopped}
+import world.pos.{BlockPos}
+
+const DIR: str = "build/test_rejoin_dead"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn says(rig: mut Rig, name: str, what: str) -> String {
+    return answer(mut rig, "data get entity {name} {what}")
+}
+
+// `name` saved dead at `x`, 100, 0 a long while ago, as one who left on the death screen is.
+fn saved_dead(files: PlayerFiles, name: str, x: f64) {
+    var tag = JavaHashMap<String, Tag>()
+    tag.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    tag.insert(String("Dimension"), Tag.Str(String("minecraft:overworld")))
+    tag.insert(String("Pos"), Tag.List([Tag.Double(x), Tag.Double(100.0), Tag.Double(0.5)]))
+    tag.insert(String("Health"), Tag.Float(0.0f32))
+    tag.insert(String("DeathTime"), Tag.Short(278i16))
+    tag.insert(String("playerGameType"), Tag.Int(0))
+    var lines = List<Entry>()
+    files.save(GameProfile.offline(String(name)).id, String(name), Tag.Compound(tag), mut lines)
+}
+
+// `name` comes back dead in the air at `x`, falls to `to` a block a move, then respawns.
+fn falls(rig: mut Rig, name: str, x: f64, to: i32) {
+    let c = rig.join(String(name))
+    check(says(mut rig, name, "Health").contains("0.0f"), "{name} didn't come back dead")
+    // Past the second in which one who's dead is taken out of their chunk.
+    rig.tick_n(25)
+    var y = 99
+    while y >= to {
+        rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: f64(y), z: 0.5, flags: 0u8 }, State.Play))
+        rig.send(c, named(String("client_tick_end"), Writer.new()))
+        rig.tick()
+        y -= 1
+    }
+    check(not rig.clients[c].closed, "{name} was disconnected while falling")
+    let at = says(mut rig, name, "Pos")
+    check(at.contains("{to}.0d"), "{name}'s fall wasn't taken: {at}")
+    rig.send(c, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(2)
+    rig.accept_pending(c)
+    rig.send(c, named(String("player_loaded"), Writer.new()))
+    rig.tick()
+    let health = says(mut rig, name, "Health")
+    check(health.contains("20.0f"), "{name} didn't respawn: {health}")
+    println("{name}: ok")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    if is_dir(String(DIR)) {
+        remove_dir_all(String(DIR))!
+    }
+    let (made, _) = one_player(v, rsa, String(DIR), String("Host"), true)
+    var rig = made
+    var lines = List<Entry>()
+    let folder = WorldFolder.open(String(DIR), String("world"), mut lines)!
+    let files = PlayerFiles.open(folder)
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    // Far from Host, so their chunks load as they join.
+    saved_dead(files, "Short", 500.5)
+    saved_dead(files, "Faller", 1000.5)
+    falls(mut rig, "Short", 500.5, 97)
+    falls(mut rig, "Faller", 1000.5, 90)
+    stopped(mut rig)
+    folder.close(mut lines)
+    remove_dir_all(String(DIR))!
+    println("ok")
+}
