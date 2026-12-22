@@ -14,7 +14,7 @@ description: Finn, installer, oppdater, fjern og angre plugins med /plugin.
 | `/plugin list` eller `/plugin` | Viser de installerte pluginene: versjonene, hvilke som har en oppdatering, hvilke butikken har trukket tilbake, og hva som venter på omstart |
 | `/plugin browse [<page>]` | Viser pluginene i butikken |
 | `/plugin search <words>` | Søker i butikken. Skriv `--page 2` til slutt for neste side |
-| `/plugin info <id>` | Viser versjonene av en plugin, hva den virker med, hva den trenger og hva den ber om |
+| `/plugin info <id>` | Viser utvikleren og versjonene av en plugin, hva den virker med, hva den trenger og hva den ber om |
 | `/plugin install <id>[@<version>]` | Installerer en plugin i nyeste versjon for serveren din, med mindre du velger en annen |
 | `/plugin update check` | Viser hvilke oppdateringer som finnes |
 | `/plugin update <id>`, `/plugin update all` | Oppdaterer én plugin eller alle |

@@ -128,7 +128,7 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 ## world_particles
 
-在原版通常的 32 格范围内显示粒子。位置必须在调用区域内。需要选项的粒子类型返回 `unsupported`。
+在原版通常的 32 格范围内显示粒子。位置必须在调用区域内。带选项的粒子类型返回 `unsupported`，请改用 `particle_show` 显示。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -576,3 +576,28 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | `rate` | `i32` | 每刻最多读取的方块数，1 到 65,536。一个世界的编辑和复制共用 65,536。 |
 
 结果： `i64`. 复制的编号，用法与编辑的编号相同。
+
+## particle_show
+
+显示任意原版类型的粒子，并可使用 `/particle` 接受的选项，例如 `minecraft:dust` 的颜色或 `minecraft:block` 的方块。除非指定了 `player`，否则位置必须在调用区域内。原版无法读取的类型或选项以及无法发送的物品返回 `bad_argument`，插件注册的粒子类型返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `particle` | `bytes` | 一个无名的二进制 NBT compound：`type` 以及该类型的选项，写法与 `/particle` 相同。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
+| `count` | `i32` | 粒子数量。为 0 时显示一个粒子，它以 `speed` 的速度沿 `spread` 方向移动。 |
+| `speed` | `f32` | 粒子速度。 |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | `ParticleFlag` 的位，或 0。其他位返回 `bad_argument`。 |
+| `player` | [`handle:player`](README.md#handles) | 唯一接收粒子的玩家，必须在本区域和 `world` 中。为空时发送给 32 格内的所有玩家，使用 `force` 时为 512 格内。 可以是空句柄。 |
+
+成功时返回 0。

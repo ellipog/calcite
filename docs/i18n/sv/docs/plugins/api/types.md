@@ -327,6 +327,14 @@ Vad `event_flags` säger om den aktuella händelsen. En bitmängd.
 | `writable` | 2 | Hanteraren kan ändra minst ett av dess fält. `event_set_field` kan ändå neka ett annat, som en `block_break`s `drops` när en del har spawnat. |
 | `cancelled` | 4 | Den är hittills avbruten, som `event_cancelled` säger. |
 
+### ParticleFlag
+
+Hur `particle_show` visar en partikel. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `force` | 1 | Som `/particle` med `force`: upp till 512 block bort, även för spelare som har dragit ner på partiklar. Utan den här biten visar en klient inga som är över 32 block bort. |
+
 ### BlockCallback
 
 Ett eget blocks återanrop, en bit vardera, som dess definitions `callbacks` anger dem: vilka av vanillas blockmetoder som dess plugin hanterar åt det.

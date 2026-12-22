@@ -327,6 +327,14 @@ description: calcite_v1 的枚举及批量记录布局。
 | `writable` | 2 | 处理程序至少可以修改一个字段。`event_set_field` 仍可能拒绝其他字段，例如已经生成了部分掉落物的 `block_break` 的 `drops`。 |
 | `cancelled` | 4 | 该事件目前已被取消，与 `event_cancelled` 一致。 |
 
+### ParticleFlag
+
+`particle_show` 显示粒子的方式。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `force` | 1 | 与 `/particle` 的 `force` 相同：最远 512 格，调低了粒子效果的玩家也能看到。没有此位时，客户端不显示 32 格以外的粒子。 |
+
 ### BlockCallback
 
 自定义方块的回调，每种回调各占一位，由定义中的 `callbacks` 指定：它们决定该插件为该方块处理哪些原版方块方法。

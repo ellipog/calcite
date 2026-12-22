@@ -128,7 +128,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_particles
 
-Viser partikler innenfor vanillas vanlige rekkevidde på 32 blokker. Posisjonen må være i den kallende regionen. Partikkeltyper som krever tilleggsvalg, gir `unsupported`.
+Viser partikler innenfor vanillas vanlige rekkevidde på 32 blokker. Posisjonen må være i den kallende regionen. Partikkeltyper med tilleggsvalg gir `unsupported`: vis dem med `particle_show`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -576,3 +576,28 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | `rate` | `i32` | Det meste av blokker å lese per tick, fra 1 til 65 536. Redigeringer og kopier i en verden deler 65 536. |
 
 Resultat: `i64`. Nummeret på kopien, som for en redigering.
+
+## particle_show
+
+Viser partikler av alle vanillas typer, med tilleggsvalgene `/particle` tar, for eksempel fargen til `minecraft:dust` eller blokken til `minecraft:block`. Posisjonen må være i den kallende regionen med mindre `player` er oppgitt. Gir `bad_argument` for en type eller tilleggsvalg vanilla ikke kan lese eller en gjenstand som ikke kan sendes, og `unsupported` for en partikkeltype en plugin har registrert.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
+| `count` | `i32` | Antall. Med 0 vises én partikkel som beveger seg langs `spread` med farten `speed`. |
+| `speed` | `f32` | Farten. |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | Biter fra `ParticleFlag`, eller 0. Andre biter gir `bad_argument`. |
+| `player` | [`handle:player`](README.md#handles) | Den eneste spilleren som får dem. Spilleren må være i denne regionen og i `world`. Null for alle spillere innenfor 32 blokker, eller 512 med `force`. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
