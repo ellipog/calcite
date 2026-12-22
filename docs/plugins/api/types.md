@@ -317,13 +317,13 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `attack_entity` | 13 | A player attacks an entity. Input `EntityInteractCall`. Answer 1 if it's handled and the entity isn't hurt, or 0. |
 | `menu_click` | 14 | A player clicked in a menu `live_menu_open` opened. Input `LiveMenuCall`. The plugin moves the stacks and sends the menu again. |
 | `menu_button` | 15 | A player pressed a button of a menu `live_menu_open` opened. Input `LiveMenuCall`. |
-| `menu_close` | 16 | A player closed a menu `live_menu_open` opened, left or died. Input `LiveMenuCall`. |
-| `entity_load` | 17 | An entity of one of the plugin's types came into a world, new or with its chunk. Input `LiveEntityCall`. |
-| `entity_unload` | 18 | An entity of one of the plugin's types left a world: its chunk was saved, or it's gone for good. Input `LiveEntityCall`, then 1 as a little-endian `u32` where it's gone for good, else 0. |
-| `living_drops` | 19 | A living entity died, before what it drops is there. Input `LiveEntityCall`, the damage type's ID with its length before it as a little-endian `u32`, then in the same way each stack. Answer nothing to leave the drops as they are, or 1 as a little-endian `u32` and then in the same way each stack it drops in their place. |
+| `menu_close` | 16 | A player closed a menu `live_menu_open` opened, left, died or had another opened in its place. Input `LiveMenuCall`. It comes after the call that did so ends. |
+| `entity_load` | 17 | An entity of one of the plugin's types came into a world, new or with its chunk, or was there as the instance started. Input `LiveEntityCall`. For one a live call spawned it comes after that call. |
+| `entity_unload` | 18 | An entity of one of the plugin's types left a world: its chunk was saved, it went to another world, or it's gone for good. Input `LiveEntityCall`, then 1 as a little-endian `u32` where it's gone for good, else 0. It's too late to keep anything with it then: `live_entity_keep` what must last as it changes. |
+| `living_drops` | 19 | A mob died, before what it drops is there; where a live call killed it, after that call. Players and armor stands aren't asked about. Input `LiveEntityCall`, the damage type's ID with its length before it as a little-endian `u32`, then in the same way each stack. Answer nothing to leave the drops as they are, or 1 as a little-endian `u32` and then in the same way each stack it drops in their place. |
 | `reload` | 20 | The data packs were read again: tags, recipes and the rest may differ. No input. |
-| `player_join` | 21 | A player joined and is in the world. Input: their handle as a little-endian `u64`. |
-| `player_leave` | 22 | A player is about to leave. Input: their handle as a little-endian `u64`. |
+| `player_join` | 21 | A player joined and is in the world, or was there as the instance started. Input: their handle as a little-endian `u64`. |
+| `player_leave` | 22 | A player is about to leave, before they're saved: they can still be read and changed. Input: their handle as a little-endian `u64`. |
 
 ### LiveUpdate
 

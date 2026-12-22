@@ -56,7 +56,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
 | [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
-| [Live instance](live.md) | What a plugin's live instance calls. Each function acts at once and sees what the ones before it did. Positions are in any loaded chunk of any world. |
+| [Live instance](live.md) | What a plugin's live instance calls. Each function acts at once and sees what the ones before it did. Positions are in any loaded chunk of any world. Where one of them takes or gives a stack, that's its item's runtime ID as a little-endian `u32`, its count as a little-endian `i32`, then, where it has any, its components patch as a nameless binary NBT compound, a removed one as `!` and its ID; no bytes are an empty stack. |
 | [Events](events.md) | Every event, its scopes and its fields. |
 | [Providers](providers.md) | Every replaceable game system and its ops. |
 | [Types](types.md) | Enums and the layouts of bulk records. |

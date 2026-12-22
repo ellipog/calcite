@@ -3068,7 +3068,8 @@ CALCITE_V1_IMPORT("live_entity_kept") int32_t calcite_v1_live_entity_kept(uint64
 /* Keeps data of the plugin's own on an entity. It's saved with the entity. (ID 289) */
 CALCITE_V1_IMPORT("live_entity_keep") int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* What a client gets of an entity of the plugin's type as it starts to see it, after the entity's
- * own packets, from now on. (ID 290)
+ * own packets, from now on. It isn't saved. Players near a new entity see it as
+ * `live_entity_spawn` adds it: send those, `live_watchers`, the payload yourself. (ID 290)
  */
 CALCITE_V1_IMPORT("live_entity_client") int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
 /* Sets a synced data slot of an entity of the plugin's type. (ID 291) */
@@ -3101,10 +3102,13 @@ CALCITE_V1_IMPORT("live_player_cooldown") int32_t calcite_v1_live_player_cooldow
 CALCITE_V1_IMPORT("live_player_grant") int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
 /* Adds to a player's statistic. (ID 305) */
 CALCITE_V1_IMPORT("live_player_stat") int32_t calcite_v1_live_player_stat(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
-/* Has a player start or stop using what they hold. (ID 306) */
+/* Has a player start or stop using what they hold, for as long as the item is used, or till the
+ * plugin stops it where the item has no time of its own. (ID 306)
+ */
 CALCITE_V1_IMPORT("live_player_using") int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
-/* Opens a menu of the plugin's for a player, closing the one they have open. What the player does
- * in it comes as the live calls `menu_click`, `menu_button` and `menu_close`. (ID 307)
+/* Opens a menu of the plugin's for a player, closing the one they have open. `unsupported` where a
+ * title is given and their client doesn't know the menu type. What the player does in it comes as
+ * the live calls `menu_click`, `menu_button` and `menu_close`. (ID 307)
  */
 CALCITE_V1_IMPORT("live_menu_open") int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
 /* Sends everything in the plugin's menu a player has open. (ID 308) */
@@ -3138,7 +3142,10 @@ CALCITE_V1_IMPORT("live_item") int32_t calcite_v1_live_item(uint64_t ctx, uint32
 /* How long an item burns as a furnace's fuel, 0 where it doesn't. (ID 321) */
 CALCITE_V1_IMPORT("live_burn_time") int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
 /* Does what a player would do with a stack in hand, without a player: it uses it, or breaks a
- * block or hits an entity with it. (ID 322)
+ * block or hits an entity with it. Other plugins aren't asked, and no statistic or advancement
+ * comes of it. A use that takes time, as eating or drawing a bow does, only starts: it answers 1
+ * and the stack as it was. What a block broken or a mob killed drops lies in the world;
+ * `living_drops` comes after the call. (ID 322)
  */
 CALCITE_V1_IMPORT("live_act") int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 

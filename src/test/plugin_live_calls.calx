@@ -1,0 +1,164 @@
+/// Checks a live instance's own menus and the calls it gets about players, its entities, what mobs
+/// drop and reloads (CAL-2676).
+module test.plugin_live_calls
+
+import protocol.play.{ServerboundContainerButtonClick, ServerboundContainerClick, ServerboundContainerClose}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{Rig, leave_heard, packet, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_LIVING_DROPS, LIVE_CALL_MENU_BUTTON, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD, LIVE_ENTITIES_ITEMS, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, LiveEntityCall, LiveMenuCall, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU"
+
+const CODE: str = #"
+import std.bytes.{u64_le}
+
+
+struct Probe {
+    crate_: u64 = 0
+    pig: u64 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+}
+
+// A stack with its length before it.
+fn sized(one: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(one.len()))
+    out.extend(one)
+    return out
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_MENU_CLICK or what == LIVE_CALL_MENU_BUTTON or what == LIVE_CALL_MENU_CLOSE {
+            let c = LiveMenuCall.read(input, 0)
+            let name = if what == LIVE_CALL_MENU_CLICK { "click" } else if what == LIVE_CALL_MENU_BUTTON { "button" } else { "close" }
+            say(ctx, "{name} window {c.window} slot {c.slot} button {c.button} input {c.input} mode {(try ctx.live_player(Player { raw: c.player })).game_mode}")
+        } else if what == LIVE_CALL_ENTITY_LOAD or what == LIVE_CALL_ENTITY_UNLOAD {
+            let c = LiveEntityCall.read(input, 0)
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+            let there = match ctx.live_entity(Entity { raw: c.entity }) {
+                ok(now) => "at {now.x}",
+                err(_) => String("gone"),
+            }
+            let end = if what == LIVE_CALL_ENTITY_UNLOAD { " for good {u32_le(input, 32)}" } else { "" }
+            say(ctx, "{if what == LIVE_CALL_ENTITY_LOAD { "load" } else { "unload" }} mine {c.entity == self.crate_} kind {c.kind == kind.raw} {there}{end}")
+        } else if what == LIVE_CALL_LIVING_DROPS {
+            let c = LiveEntityCall.read(input, 0)
+            let n = usize(u32_le(input, 32))
+            let damage = String.from_utf8(input[36..36 + n].copy())!
+            var at = 36 + n
+            var stacks = 0
+            while at < input.len() {
+                at += 4 + usize(u32_le(input, at))
+                stacks += 1
+            }
+            say(ctx, "drops of the pig {c.entity == self.pig} by {damage} from {if c.source == 0 { "nobody" } else { "someone" }}, {stacks > 0}")
+            if c.entity == self.pig {
+                var out = List<u8>()
+                put_u32_le(mut out, 1)
+                out.extend(sized(stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "stick")).raw), 3, "")))
+                _ = abi.invocation_output(ctx.token, out)
+            }
+        } else if what == LIVE_CALL_RELOAD {
+            say(ctx, "reload")
+        } else if what == LIVE_CALL_PLAYER_JOIN or what == LIVE_CALL_PLAYER_LEAVE {
+            let p = try ctx.live_player(Player { raw: u64_le(input, 0) })
+            say(ctx, "{if what == LIVE_CALL_PLAYER_JOIN { "join" } else { "leave" }} mode {p.game_mode}")
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let chest = try ctx.id_resolve(REGISTRY_MENU, "generic_9x1")
+        let stick = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "stick")).raw)
+        if n == 0 {
+            say(ctx, "window {try ctx.live_menu_open(player, chest, nbt("\{text:'Crate'\}"))}")
+            var stacks = List<u8>()
+            for i in 0..45 { stacks.extend(sized(if i == 3 { stack(stick, 5, "") } else { [] })) }
+            try ctx.live_menu_slots(player, stacks, [])
+            try ctx.live_menu_slot(player, 4, stack(stick, 1, ""))
+            try ctx.live_menu_slot(player, -1, stack(stick, 2, ""))
+            try ctx.live_menu_number(player, 0, 7)
+            if let err(e) = ctx.live_menu_number(player, 0, 40000) { say(ctx, "number: {e.name()}") }
+        } else if n == 1 {
+            say(ctx, "window {try ctx.live_menu_open(player, chest, [])}")
+        } else if n == 2 {
+            try ctx.live_menu_close(player)
+            if let err(e) = ctx.live_menu_close(player) { say(ctx, "again: {e.name()}") }
+        } else if n == 3 {
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")
+            self.crate_ = (try ctx.live_entity_spawn(world, kind, Location { x: 6.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }, [])).raw
+            self.pig = (try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), Location { x: 30.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }, nbt("\{NoAI:1b,Silent:1b\}"))).raw
+        } else if n == 4 {
+            say(ctx, "hurt {try ctx.live_entity_hurt(Entity { raw: self.pig }, "generic", 100.0f32, some(Entity { raw: (try ctx.live_player(player)).entity }), none)}")
+        } else if n == 5 {
+            try ctx.live_entity_remove(Entity { raw: self.crate_ }, LIVE_REMOVE_DISCARD)
+        } else if n == 6 {
+            for e in try ctx.live_entities(world, Aabb { min_x: 25.0, min_y: -64.0, min_z: 0.0, max_x: 35.0, max_y: -50.0, max_z: 12.0 }, LIVE_ENTITIES_ITEMS) {
+                say(ctx, "item {(try ctx.live_entity_stack(Entity { raw: e.entity }, LIVE_SLOT_ITEM))[..4] == sized(stack(stick, 1, ""))[4..8]} {shown(try ctx.live_entity_stack(Entity { raw: e.entity }, LIVE_SLOT_ITEM))}")
+            }
+        }
+    }
+}
+"#
+
+fn clicked(rig: mut Rig, client: usize, window: i32) {
+    rig.send(client, packet(ServerboundContainerClick { container_id: window, state_id: 0, slot: 3, button: 1, input: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.send(client, packet(ServerboundContainerButtonClick { container_id: window, button_id: 12 }, State.Play))
+    rig.tick_n(1)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_CALLS") == none {
+        let built = live_fixture("calls", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_calls", "CALCITE_LIVE_CALLS", built)
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_CALLS")!, ID)
+    var got = List<String>()
+    got.push("start {lines(mut rig)}")
+    let steve = rig.join(String("Steve"))
+    got.push("join {lines(mut rig)}")
+    let alex = joined(mut rig, "Alex")
+    rig.clients[alex].listening = true
+    got.push("open {step(mut rig, alex, 0)} {hears(mut rig, alex)}")
+    clicked(mut rig, alex, 1)
+    got.push("click {lines(mut rig)}")
+    clicked(mut rig, alex, 2)
+    got.push("another window {lines(mut rig)}")
+    got.push("untitled {step(mut rig, alex, 1)} {hears(mut rig, alex)}")
+    rig.send(alex, packet(ServerboundContainerClose { container_id: 2 }, State.Play))
+    rig.tick_n(1)
+    got.push("close {lines(mut rig)} {hears(mut rig, alex)}")
+    got.push("open {step(mut rig, alex, 0)}")
+    got.push("shut {step(mut rig, alex, 2)} {hears(mut rig, alex)}")
+    got.push("spawn {step(mut rig, alex, 3)}")
+    got.push("kill {step(mut rig, alex, 4)}")
+    got.push("dropped {step(mut rig, alex, 6)}")
+    got.push("remove {step(mut rig, alex, 5)}")
+    rig.console(String("summon probe:crate 20 -60 20"))
+    rig.tick_n(1)
+    got.push("summon {lines(mut rig)}")
+    rig.console(String("summon zombie 20 -60 24 \{NoAI:1b,Silent:1b,PersistenceRequired:1b\}"))
+    rig.console(String("kill @e[type=zombie]"))
+    rig.tick_n(1)
+    got.push("zombie {lines(mut rig)}")
+    rig.console(String("reload"))
+    rig.tick_n(3)
+    got.push("reload {lines(mut rig)}")
+    got.push("open {step(mut rig, alex, 0)}")
+    rig.console(String("kill Alex"))
+    rig.tick_n(2)
+    got.push("die {lines(mut rig)} {hears(mut rig, alex)}")
+    _ = leave_heard(mut rig, steve, alex)
+    got.push("leave {lines(mut rig)}")
+    stopped(mut rig)
+    went(got, [])
+}
