@@ -1,19 +1,22 @@
-/// Checks what `connection_use_once` turns on: a use right behind one a block took does nothing, and
-/// what the client showed of it is put right, while a use behind one no block took, or behind a move,
-/// a look, a tick's end or more than a tick, is one like any other.
+/// Checks what `connection_use_once` turns on: once a use is taken, by a block, by what's used on it
+/// or by an item by itself, the later uses of that click do nothing, and what the client showed of
+/// them is put right. A use behind one that wasn't taken, the start of another click, and one behind
+/// a move, a look, a tick's end or more than a tick are uses like any other.
 module test.use_once
 
 import protocol.common.{ServerboundPong}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundClientTickEnd, ServerboundUseItemOn}
+import protocol.play.{ServerboundClientTickEnd, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Writer}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, one_player, packet, stopped, use_item}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, one_player, packet, stopped}
+import world.digging.{RELEASE_USE_ITEM}
 import world.pos.{BlockPos}
 
 const POT: BlockPos = BlockPos { x: 2, y: -60, z: 0 }
 const STONE: BlockPos = BlockPos { x: 0, y: -60, z: 2 }
+const COPPER: BlockPos = BlockPos { x: 2, y: -60, z: 2 }
 
 pub fn main() {
     let v = load_vanilla_data()
@@ -47,11 +50,28 @@ pub fn main() {
     // Nothing took the first use, so the snowball's thrown, as vanilla's client goes on.
     assert(left_after(mut rig, c, mut s, STONE, "") == 4, "a use behind one that stone didn't take was left out")
 
+    // Two clicks in one tick are two: the same use again isn't the rest of the first.
+    ready(mut rig, "snowball", 5)
+    for _ in 0..2 { by_itself(mut rig, c, mut s, 0) }
+    rig.tick()
+    assert(counted(mut rig, "snowball") == 3, "two clicks at the air in one tick didn't throw two")
+
     // The other hand's use on the block is left out too, and isn't where the first wasn't taken.
-    assert(not torch_placed(mut rig, c, mut s, POT), "a torch was placed behind the pot's use")
-    assert(torch_placed(mut rig, c, mut s, STONE), "a torch wasn't placed behind a use that stone didn't take")
+    assert(not torch_placed(mut rig, c, mut s, "snowball", POT, false), "a torch was placed behind the pot's use")
+    assert(torch_placed(mut rig, c, mut s, "snowball", STONE, false), "a torch wasn't placed behind a use that stone didn't take")
+    // What the item did to the block takes the click as well.
+    assert(not torch_placed(mut rig, c, mut s, "honeycomb", COPPER, false), "a torch was placed behind the honeycomb's use")
+    let waxed = answer(mut rig, "execute if block {COPPER.x} {COPPER.y} {COPPER.z} minecraft:waxed_copper_block")
+    assert(waxed.contains("passed"), "the honeycomb didn't wax the copper: {waxed}")
+    // So does an item used by itself: one thrown, one drawn, one eaten at once and one that shot.
+    for item in ["snowball", "shield", "apple[consumable=\{consume_seconds:0\},food=\{nutrition:1,saturation:1,can_always_eat:true\}]", "crossbow[charged_projectiles=[\{id:arrow\}]]"] {
+        assert(not torch_placed(mut rig, c, mut s, item, STONE, true), "a torch was placed behind the use of {item} by itself")
+    }
+    // A stick does nothing by itself, so it's the other hand's turn.
+    assert(torch_placed(mut rig, c, mut s, "stick", STONE, true), "a torch wasn't placed behind the use of a stick")
 
     rig.server.set_use_once_for_test(id, false)
+    assert(torch_placed(mut rig, c, mut s, "honeycomb", COPPER, false), "off again, the torch wasn't placed behind the honeycomb's use")
     assert(left_after(mut rig, c, mut s, POT, "") == 3, "off again, a use behind the pot's was left out")
     stopped(mut rig)
     println("ok")
@@ -105,10 +125,20 @@ fn left_after(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos, between: str) -
         w.i16(0i16)
         rig.send(c, named(String("set_carried_item"), w))
     }
-    s += 1
-    rig.send(c, use_item(s, 0.0f32, 0.0f32))
+    by_itself(mut rig, c, mut s, 0)
     rig.tick()
-    let said = answer(mut rig, "clear User minecraft:snowball 0")
+    return counted(mut rig, "snowball")
+}
+
+// A use of what the hand `hand` holds by itself.
+fn by_itself(rig: mut Rig, c: usize, s: mut i32, hand: i32) {
+    s += 1
+    rig.send(c, packet(ServerboundUseItem { hand: hand, sequence: s, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+}
+
+// How many of `item` the player has, 1 to 5.
+fn counted(rig: mut Rig, item: str) -> i32 {
+    let said = answer(mut rig, "clear User minecraft:{item} 0")
     for n in 1..6 {
         if said.contains("{n} ") { return n }
     }
@@ -116,13 +146,17 @@ fn left_after(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos, between: str) -
 }
 
 // Whether a torch in the off hand is placed on the block at `pos`, by a use right behind the main
-// hand's on it with a snowball.
-fn torch_placed(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos) -> bool {
+// hand's of `item` on it, and by itself too where `alone`.
+fn torch_placed(rig: mut Rig, c: usize, s: mut i32, item: str, pos: BlockPos, alone: bool) -> bool {
     rig.console("setblock {pos.x} {pos.y + 1} {pos.z} air")
-    ready(mut rig, "snowball", 5)
+    rig.console("setblock {COPPER.x} {COPPER.y} {COPPER.z} copper_block")
+    // Lets go of what the last one began, a shield held up.
+    rig.send(c, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: pos, direction: 0u8, sequence: 0 }, State.Play))
+    ready(mut rig, item, 1)
     rig.console("item replace entity User weapon.offhand with minecraft:torch 5")
     rig.tick()
     on_block(mut rig, c, mut s, pos, 0)
+    if alone { by_itself(mut rig, c, mut s, 0) }
     on_block(mut rig, c, mut s, pos, 1)
     rig.tick()
     return answer(mut rig, "execute if block {pos.x} {pos.y + 1} {pos.z} minecraft:torch").contains("passed")

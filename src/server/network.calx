@@ -1038,9 +1038,9 @@ struct Connection {
     filter_key: u64 = 0
     // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
     hooks: ConnHooks = ConnHooks()
-    // With `connection_use_once`, the player's tick in which a block last took their use, while
-    // what their client sends may still be the rest of that click.
-    use_taken: i32? = none
+    // With `connection_use_once`, the player's tick in which a use of theirs was last taken and how
+    // far that click has come, `use_step`, while what their client sends may still be its rest.
+    use_taken: (i32, i32)? = none
     // The plugins' fake blocks it's shown, empty where no plugin shows it one (CAL-2074).
     fakes: FakeView = FakeView {}
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
@@ -8046,13 +8046,13 @@ enum ScheduledPacket {
 }
 
 impl ScheduledPacket {
-    // Whether it can be the rest of a click whose first use a block took, or is what a client sends
-    // whenever it's due, so what comes behind it still can be, `connection_use_once`.
-    fn behind_use(self) -> bool {
+    // Whether it can be the rest of a click that's come as far as `step`, `use_step`, or is what a
+    // client sends whenever it's due, so what comes behind it still can be, `connection_use_once`.
+    fn behind_use(self, step: i32) -> bool {
         return match self {
             ScheduledPacket.Other(bx) => match bx.value {
-                Inbound.Play(PlayIn.UseItem(_)) => true,
-                Inbound.Play(PlayIn.UseItemOn(u)) => u.hand == 1,
+                Inbound.Play(PlayIn.UseItem(u)) => use_step(u.hand, true) > step,
+                Inbound.Play(PlayIn.UseItemOn(u)) => use_step(u.hand, false) > step,
                 Inbound.Play(PlayIn.Punch(_)) => true,
                 Inbound.Play(PlayIn.KeepAlive(_)) => true,
                 Inbound.Play(PlayIn.Pong(_)) => true,
@@ -9836,6 +9836,9 @@ pub struct Network {
     // for them too, as an eye of ender thrown does (D599).
     use_swung: bool = false
     use_swung_self: bool = false
+    // Whether the use of an item by itself was taken, `CONSUME`, with neither a swing nor a use
+    // over ticks begun: a loaded crossbow shot, or what's eaten or drunk at once.
+    use_quiet: bool = false
     // The `locate structure` searches not yet answered (D600).
     locating: List<Locating> = List<Locating>()
     // The `locate structure` searches answered whose worker hands back the chunks vanilla's search
@@ -99157,7 +99160,7 @@ impl Network {
             self.any_use_stack = none
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
             let consumed = if self.demo_over(mut con) { false } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
-            if consumed and con.hooks.use_once { con.use_taken = some(con.player.tick_count) }
+            if consumed and con.hooks.use_once { con.use_taken = some((con.player.tick_count, use_step(hand, false))) }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
             // follows (CAL-142).
@@ -99205,15 +99208,16 @@ impl Network {
         return true
     }
 
-    // A use left out with `connection_use_once`, as it's the rest of a click whose first use a
-    // block took, `use_is_over`: vanilla's client wouldn't have sent it, `Minecraft.startUseItem`
-    // returning at the first hand whose use is taken. Its sequence is acked, and what the client
-    // showed of it already is put right: the block `on` it was used on and the one beside the face,
-    // where it's in reach, and what the hand held (D2531).
+    // A use left out with `connection_use_once`, as it's the rest of a click that's been taken,
+    // `use_is_over`: vanilla's client wouldn't have sent it, `Minecraft.startUseItem` returning at
+    // the first use that is. Its sequence is acked, and what the client showed of it already is
+    // put right: the block `on` it was used on and the one beside the face, where it's in reach,
+    // and what the hand held (D2531).
     fn leave_out_use(mut self, con: mut Connection, hand: i32, sequence: i32, on: (BlockPos, i32)?) {
         if sequence > con.player.ack {
             con.player.ack = sequence
         }
+        if let (at, _) = con.use_taken { con.use_taken = some((at, use_step(hand, on == none))) }
         if let (pos, direction) = on {
             if in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, pos.x, pos.y, pos.z) {
                 let d = con.player.dim
@@ -117203,7 +117207,7 @@ impl Network {
             if let cx_cb_99591 = self.connections[slot] {
                 let existing = cx_cb_99591.value else panic("empty conn")
                 active = existing.conn.id() == id and not existing.closing and not existing.gone
-                use_over = existing.use_taken != none and not s.packet.behind_use()
+                if let (_, step) = existing.use_taken { use_over = not s.packet.behind_use(step) }
             }
             if not active {
                 continue
@@ -144503,10 +144507,17 @@ impl Network {
         let (kind, duration) = self.interact_animation(con, hand)
         self.use_swung = false
         self.use_swung_self = false
+        self.use_quiet = false
+        let was_using = using_item(con)
         // A demo that's over uses nothing, `DemoMode.useItem` (CAL-507).
         if not self.demo_over(mut con) {
             self.refresh_entity_place(con.player.dim)
             self.use_held(mut con, hand)
+        }
+        // `Success`, which ends the click at the client: it swung, began a use over ticks, or was
+        // taken without either.
+        if con.hooks.use_once and (self.use_swung or self.use_swung_self or self.use_quiet or (using_item(con) and not was_using)) {
+            con.use_taken = some((con.player.tick_count, use_step(hand, true)))
         }
         let d = con.player.dim
         self.give_carts_loot(d)
@@ -144769,7 +144780,7 @@ impl Network {
         }
         let consumable = self.stack_component(held.copy(), String("minecraft:consumable"))
         if let tag = consumable {
-            _ = self.start_consuming(mut con, hand, held, tag, true)
+            self.use_quiet = self.start_consuming(mut con, hand, held, tag, true)
             return
         }
         if let e = self.stack_component(held.copy(), String("minecraft:equippable")) {
@@ -146034,6 +146045,7 @@ impl Network {
     fn use_crossbow(mut self, con: mut Connection, hand: i32, held: Tag) {
         if crossbow_charged(held.copy()) {
             self.crossbow_fires(mut con, hand, held)
+            self.use_quiet = true
             if not using_item(con) {
                 self.send_inventory(mut con)
             }
@@ -158321,11 +158333,17 @@ fn in_world(c: Connection) -> bool {
     return not c.handled and not c.listed_out and (c.phase == Phase.Play or c.registry_configuring) and not c.carried.reconfiguring
 }
 
-// Whether a use `c`'s client sends now is the rest of a click whose first use a block took, with
-// `connection_use_once`: right behind it, which `run_scheduled` sees to, and in the same tick or
-// the next, as a client that stands still may send nothing between two clicks.
+// Where in a click a use comes, as `Minecraft.startUseItem` tries them: each hand on what's
+// clicked, then what it holds by itself, the main hand before the other.
+fn use_step(hand: i32, alone: bool) -> i32 {
+    return (if hand == 1 { 2 } else { 0 }) + (if alone { 1 } else { 0 })
+}
+
+// Whether a use `c`'s client sends now is the rest of a click that's been taken, with
+// `connection_use_once`: a later step right behind it, which `run_scheduled` sees to, and in the
+// same tick or the next, as a client that stands still may send nothing between two clicks.
 fn use_is_over(c: Connection) -> bool {
-    let at = c.use_taken else return false
+    let (at, _) = c.use_taken else return false
     return c.hooks.use_once and c.player.tick_count - at <= 1
 }
 
