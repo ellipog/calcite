@@ -7,7 +7,7 @@ description: calcite_v1 数据文件夹组中的函数。
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-`plugins/` 中可即时读写的一个文件夹。路径相对于该文件夹，名称之间用 `/` 分隔。调用失败时，文件或途经的文件夹不存在返回 `not_found`；路径在文件夹之外或被系统拒绝返回 `denied`；超出调用次数或字节数上限返回 `budget_exceeded`；其他情况返回 `io_error`。随后可用 `last_error` 获取文字说明。这些调用花费的时间不计入插件的预算。
+`plugins/` 中可即时读写的一个文件夹。路径相对于该文件夹，名称之间用 `/` 分隔。如果 `plugin.toml` 中的 `data_folder` 是列表，路径以文件夹名称开头。调用失败时，文件或途经的文件夹不存在返回 `not_found`；路径在文件夹之外或被系统拒绝返回 `denied`；超出调用次数或字节数上限返回 `budget_exceeded`；其他情况返回 `io_error`。随后可用 `last_error` 获取文字说明。这些调用花费的时间不计入插件的预算。
 
 ## data_folder_read
 

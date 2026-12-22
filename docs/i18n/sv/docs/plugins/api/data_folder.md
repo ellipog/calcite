@@ -7,7 +7,7 @@ description: Funktionerna i calcite_v1 i gruppen data_folder.
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-En mapp i `plugins/` som läses och skrivs direkt. Sökvägar är relativa till den, med `/` mellan namnen. Ett anrop som misslyckas ger `not_found` när filen eller en mapp på vägen inte finns, `denied` för en sökväg utanför mappen eller en som systemet nekar, `budget_exceeded` över gränserna för anrop och byte, och `io_error` för allt annat. `last_error` säger sedan varför i ord. Tiden i de här anropen räknas inte mot pluginens budgetar.
+En mapp i `plugins/` som läses och skrivs direkt. Sökvägar är relativa till den, med `/` mellan namnen. Där `data_folder` i `plugin.toml` är en lista börjar en sökväg med mappens namn. Ett anrop som misslyckas ger `not_found` när filen eller en mapp på vägen inte finns, `denied` för en sökväg utanför mappen eller en som systemet nekar, `budget_exceeded` över gränserna för anrop och byte, och `io_error` för allt annat. `last_error` säger sedan varför i ord. Tiden i de här anropen räknas inte mot pluginens budgetar.
 
 ## data_folder_read
 

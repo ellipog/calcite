@@ -89,7 +89,7 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 
 | Helper | Does |
 | --- | --- |
-| `CommandInput.read(data)` | Reads a command call's input: `command` (the name it was registered under), `sender` (a `Source`), `args` by name, and `suggest`, the argument and partial text of a completion request. |
+| `CommandInput.read(data)` | Reads a command call's input: `command` (the name it was registered under), `label` (the name as it was typed, such as `shop:balance`), `sender` (a `Source`), `args` by name, and `suggest`, the argument and partial text of a completion request. |
 | `arg_text(cmd, name)` | A `String` argument, or a plugin argument's raw text. |
 | `arg_value<T>(cmd, name)` | An argument read as `T`, such as `i32`, `BlockPos` or `Greedy`. |
 | `arg_player(cmd, name)` | A `Player` argument. |
@@ -113,6 +113,7 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `permission` | The node it needs, or an empty string. |
 | `scope` | `"region"` for players only, in their region, or `"global"` for the global instance, the console and RCON too. |
 | `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
+| `namespace` | One of the plugin's [data folders](data-and-config.md) in small letters, such as `shop`: the command is then `/shop:<name>` in place of `/<plugin>:<name>`. Commands with the same path and different namespaces are different commands, and the first has the bare name. Needs the `data_folder` capability. |
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
 

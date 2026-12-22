@@ -5,6 +5,8 @@
 /// folder that's another plugin's. Then a plugin built as WebAssembly and as a native library picks
 /// up a folder from Paper, writes and reads back in one call and in `on_load`, finds it all after a
 /// restart, isn't faulted by a slow disk, and is replayed from a recording with the disk untouched.
+/// A plugin with a list of folders, as several of Paper's in one have, has each by the same rules
+/// (CAL-2835).
 module test.plugin_data_folder
 
 import plugin.abi_v1.{CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
@@ -69,7 +71,7 @@ fn holds(folders: mut DataFolders, path: String, what: str) {
 
 fn folders_in(plugins: String) -> DataFolders {
     var f = DataFolders.new(plugins, false)
-    f.open("sethome", "SetHome")
+    f.open("sethome", ["SetHome"])
     return f
 }
 
@@ -88,13 +90,21 @@ fn manifest_names() {
 
     let head = "id = \"sethome\"\nversion = \"1.0.0\"\napi_version = \"1.19\"\n"
     let ok(m) = Manifest.parse("{head}capabilities = [\"data_folder\"]\ndata_folder = \"SetHome\"\n") else panic("the manifest a converted plugin has")
-    check(m.data_folder == some(String("SetHome")) and m.writes_own_folder(), "the folder it names")
+    check(m.data_folders == [String("SetHome")] and not m.names_folders and m.writes_own_folder(), "the folder it names")
+    let ok(many) = Manifest.parse("{head}capabilities = [\"data_folder\"]\ndata_folder = [\"Vault\", \"SETHOME\"]\n") else panic("the manifest several converted plugins have")
+    check(many.data_folders == [String("Vault"), "SETHOME"] and many.names_folders and many.writes_own_folder(), "the folders it names")
+    let ok(one) = Manifest.parse("{head}capabilities = [\"data_folder\"]\ndata_folder = [\"Vault\"]\n") else panic("a list of one folder")
+    check(one.names_folders and not one.writes_own_folder(), "a list of one is a list")
     for (rest, words) in [
         ("capabilities = [\"data_folder\"]\n", "go together"),
         ("data_folder = \"SetHome\"\n", "go together"),
         ("capabilities = [\"data_folder\"]\ndata_folder = \"../world\"\n", "can't be a data folder"),
-        ("capabilities = [\"data_folder\"]\ndata_folder = 3\n", "is text"),
-        ("capabilities = [\"data_folder\"]\ndata_folder = [\"a\", \"b\"]\n", "is text"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = 3\n", "a folder's name or a list"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = [\"a\", 3]\n", "a folder's name or a list"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = []\n", "no name in it"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = [\"a\", \"..\"]\n", "can't be a data folder"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = [\"Vault\", \"b\", \"vault\"]\n", "has vault twice"),
+        ("data_folder = [\"a\", \"b\"]\n", "go together"),
     ] {
         match Manifest.parse("{head}{rest}") {
             ok(_) => panic("the manifest took {rest}"),
@@ -232,7 +242,7 @@ fn escapes(dir: String) {
     check(read_text(join(plugins, "other/files/secret"))! == some(String("theirs")) and not exists(join(plugins, "made")), "a link was followed")
     // And the folder itself being one.
     make_link(join(plugins, "other"), join(plugins, "Linked"))!
-    f.open("sethome", "Linked")
+    f.open("sethome", ["Linked"])
     for ask in [Ask.Stat(""), Ask.List(""), Ask.Make(""), Ask.Read("files/secret"), Ask.Write("files/secret", text("x"))] {
         let got = f.run("sethome", ask)
         check(got.status == STATUS_DENIED and got.why.contains("a link"), "a linked data folder: {got.status} {got.why}")
@@ -258,7 +268,7 @@ fn limits(dir: String) {
     _ = gives(mut f, Ask.Write("small", text("x")), STATUS_BUDGET_EXCEEDED, "used up")
     _ = gives(mut f, Ask.Read("big"), STATUS_BUDGET_EXCEEDED, "used up")
     // One plugin's use isn't another's, and the next tick starts again.
-    f.open("other", "Other")
+    f.open("other", ["Other"])
     check(f.run("other", Ask.Make("")).status == 1, "another plugin's calls")
     f.begin_tick()
     _ = gives(mut f, Ask.Write("small", text("x")), STATUS_OK)
@@ -290,7 +300,7 @@ fn waiting(dir: String) {
     let plugins = join(dir, "waiting")
     for name in ["SetHome", "Other"] { make_dir_all(join(plugins, String(name)))! }
     var f = folders_in(plugins)
-    f.open("other", "Other")
+    f.open("other", ["Other"])
     f.slow_ns = 20000000
     f.wait_limit_ns = 90000000
     // Nobody waits for a tick before the first, or once the server stops.
@@ -455,14 +465,14 @@ fn taped(dir: String) {
     let kept = f.tape.kept.copy()
 
     var again = DataFolders.new(join(dir, "nowhere"), true)
-    again.open("sethome", "SetHome")
+    again.open("sethome", ["SetHome"])
     again.tape = PlayerFileTape { replay: some(kept.copy()) }
     for (i, ask) in script.enumerate() { check("{again.run("sethome", ask)}" == came[i], "replayed {ask}") }
     check(again.problem() == none and not exists(join(dir, "nowhere")), "a replay that did the same: {again.problem()}")
 
     // Another call, other bytes, and one call fewer are each a difference.
     var other = DataFolders.new(plugins, true)
-    other.open("sethome", "SetHome")
+    other.open("sethome", ["SetHome"])
     other.tape = PlayerFileTape { replay: some(kept.copy()) }
     check(other.run("sethome", Ask.Stat("")).status == STATUS_IO_ERROR and (other.problem() ?? "").contains("out of order"), "a call the recording didn't make")
     other.tape = PlayerFileTape { replay: some(kept[2..3].copy()) }
@@ -470,6 +480,77 @@ fn taped(dir: String) {
     check(other.run("sethome", Ask.Write("a", text("9"))).status == STATUS_OK and (other.problem() ?? "").contains("other bytes"), "a write of other bytes")
     other.tape = PlayerFileTape {}
     check(other.run("sethome", Ask.Make("")).status == STATUS_IO_ERROR and list(plugins)! == [String("SetHome")], "a replay with nothing recorded used the disk")
+}
+
+// --- several folders --------------------------------------------------------------------------------
+
+fn did(all: mut DataFolders, ask: Ask, status: i32, words: str) {
+    let got = all.run("both", ask)
+    check(got.status == status and got.why.contains(words) and (status >= 0 or got.why.starts_with("plugins")), "{ask}: got {got.status} `{got.why}`, not {status} `{words}`")
+}
+
+// A plugin with a list of folders has each as one that names it alone does, by its name.
+fn several(dir: String) {
+    let home = join(dir, "several")
+    let plugins = join(home, "real")
+    make_dir_all(join(plugins, "Other"))!
+    write_text(join(plugins, "Other/secret"), "theirs")!
+    write_text(join(plugins, "capabilities.toml"), "")!
+    // `plugins/` itself is the operator's to make a link.
+    make_link(plugins, join(home, "plugins"))!
+    var f = DataFolders.new(join(home, "plugins"), false)
+    f.open("both", ["Vault", "Shop.X"], true)
+    check(f.folded("both") == [String("vault"), "shop.x"] and f.folded("other").is_empty(), "the folders in small letters")
+
+    did(mut f, Ask.Stat("Vault"), STATUS_NOT_FOUND, "plugins/Vault: not found")
+    did(mut f, Ask.Write("Vault/config.yml", text("v")), STATUS_NOT_FOUND, "")
+    did(mut f, Ask.Make("Vault"), 1, "")
+    did(mut f, Ask.Make("Shop.X/data"), 1, "")
+    did(mut f, Ask.Write("Vault/config.yml", text("v")), STATUS_OK, "")
+    did(mut f, Ask.Append("Vault/config.yml", text("1")), STATUS_OK, "")
+    check(f.run("both", Ask.Stat("Vault")).stat!.kind == DATA_FOLDER_KIND_FOLDER, "a folder's own kind")
+    check(f.run("both", Ask.List("Shop.X")).data == text("data") and f.run("both", Ask.Read("Vault/config.yml")).data == text("v1"), "what's in each")
+
+    // What isn't in one of them, by its own name, is out of reach, and so are the folders themselves.
+    for path in ["", "config.yml", "Other/secret", "capabilities.toml", "vault/config.yml", "Vault/../Other/secret", "/Vault/config.yml", "Vault//config.yml", "Vault/", "SetHome", "Vault\\config.yml"] {
+        for ask in every(path) { did(mut f, ask, STATUS_DENIED, "") }
+    }
+    for path in ["Vault/plugin.toml", "Shop.X/PLUGIN.toml", "Vault/.calcite-tmp", "Vault/a/.calcite-tmp"] { did(mut f, Ask.Write(String(path), text("x")), STATUS_DENIED, "keeps for itself") }
+    did(mut f, Ask.Write("Shop.X/data/plugin.toml", text("x")), STATUS_OK, "")
+    for ask in [Ask.Remove("Vault"), Ask.Rename("Vault", "Shop.X/in"), Ask.Rename("Shop.X/data", "Vault"), Ask.Write("Vault", text("x")), Ask.Read("Vault"), Ask.Append("Vault", text("x"))] {
+        did(mut f, ask, STATUS_DENIED, "not a path in the data folder")
+    }
+    check(read_text(join(plugins, "Other/secret"))! == some(String("theirs")), "another plugin's file")
+    // One of them may not be a link, as when it's the only one.
+    make_link(join(plugins, "Other"), join(plugins, "Linked"))!
+    f.open("link", ["Linked", "Vault"], true)
+    for ask in [Ask.Stat("Linked"), Ask.Read("Linked/secret"), Ask.Write("Linked/new", text("x"))] {
+        let got = f.run("link", ask)
+        check(got.status == STATUS_DENIED and got.why.starts_with("plugins/Linked: a link"), "a linked data folder: {got.status} {got.why}")
+    }
+    check(f.run("link", Ask.Read("Vault/config.yml")).status == STATUS_OK, "the one beside it")
+
+    // A file moves from one to another, at once or once it's let go, and no write of either is lost.
+    did(mut f, Ask.Rename("Vault/config.yml", "Shop.X/data/vault.yml"), STATUS_OK, "")
+    did(mut f, Ask.Read("Vault/config.yml"), STATUS_NOT_FOUND, "plugins/Vault/config.yml: not found")
+    f.hold()
+    did(mut f, Ask.Rename("Shop.X/data", "Vault/data"), STATUS_OK, "")
+    did(mut f, Ask.Write("Vault/held", text("h")), STATUS_OK, "")
+    check(f.run("both", Ask.Read("Vault/data/vault.yml")).data == text("v1") and not exists(join(plugins, "Vault/held")), "what's held")
+    let lost = f.release()
+    let now = tree(join(plugins, "Vault"))
+    check(lost.is_empty() and now == "data/ data/plugin.toml=x data/vault.yml=v1 held=h" and tree(join(plugins, "Shop.X")) == "", "what was held, written: {lost} {now}")
+
+    // A recording keeps the whole path, and a replay of it touches nothing.
+    f.tape = PlayerFileTape { recording: true }
+    let script: List<Ask> = [Ask.Read("Vault/held"), Ask.List("Vault"), Ask.Rename("Vault/held", "Shop.X/held"), Ask.Stat("Shop.X/held"), Ask.Read("held")]
+    var came = List<String>()
+    for ask in script { came.push("{f.run("both", ask)}") }
+    var again = DataFolders.new(join(home, "nowhere"), true)
+    again.open("both", ["Vault", "Shop.X"], true)
+    again.tape = PlayerFileTape { replay: some(f.tape.kept.copy()) }
+    for (i, ask) in script.enumerate() { check("{again.run("both", ask)}" == came[i], "replayed {ask}") }
+    check(again.problem() == none and not exists(join(home, "nowhere")), "a replay that did the same: {again.problem()}")
 }
 
 // --- the plugin -------------------------------------------------------------------------------------
@@ -560,9 +641,11 @@ fn built(dir: String) -> Builds {
     return Builds { wasm: read(join(src, "plugin.wasm"))!, native: read(join(src, "guest.{native_ext()}"))! }
 }
 
-// A bundle of plugin `id` in `dir`, whose data folder is `folder` where it asks for one.
+// A bundle of plugin `id` in `dir`, whose data folder is `folder` where it asks for one, or a list of
+// those with a `+` between them.
 fn package(dir: String, id: str, folder: str, builds: Builds, wasm: bool) {
-    let wants = if folder.is_empty() { String() } else { "capabilities = [\"data_folder\"]\ndata_folder = \"{folder}\"\n" }
+    let named = if folder.contains("+") { "[{folder.split("+").map(|f| "\"{f}\"").join(", ")}]" } else { "\"{folder}\"" }
+    let wants = if folder.is_empty() { String() } else { "capabilities = [\"data_folder\"]\ndata_folder = {named}\n" }
     var zip = Writer.new()
     zip.add("plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.19\"\n{wants}".to_bytes())
     if wasm { zip.add("plugin.wasm", builds.wasm) } else { zip.add("native/{target()}.{native_ext()}", builds.native) }
@@ -845,6 +928,47 @@ fn claims(dir: String, builds: Builds, library: String) {
     println("ok which plugins may have which folders")
 }
 
+// Several of Paper's plugins in one: each has its folder, and its name in the log.
+fn bundled(dir: String, builds: Builds, library: String) {
+    var settings = settings_at(dir, "bundled", library)
+    let at = settings.dir.copy()
+    package(at, "bundle", "Vault+Shop", builds, true)
+    package(at, "alone", "Alone", builds, true)
+    make_dir_all(join(at, "Vault"))!
+    make_dir_all(join(at, "Alone"))!
+    write_text(join(at, "Vault/config.yml"), "old: true")!
+    var host = PluginHost.start(settings.copy(), [])
+    check(host.find("bundle") != none, "it isn't loaded: {host.take_notices()}")
+    host.new_tick()
+    answers(mut host, "bundle", "read|Vault/config.yml|\nmake|Shop|\nrename|Vault/config.yml|Shop/vault.yml\nread|Shop/vault.yml|\nread|config.yml|", "old: true\n1\n0\nold: true\n-10 plugins/config.yml: not in a folder the plugin has")
+    _ = host.take_notices()
+    answers(mut host, "bundle", "log||[Vault] Enabling Vault\nlog||[Shop] two\nlines\nlog||[Else] mine\nlog||[Vault]close", "0\n0\nlines\n0\n0")
+    answers(mut host, "alone", "log||[Alone] mine", "0")
+    let said = host.take_notices().filter(|n| if let Notice.Log(_, _, _) = n { true } else { false })
+    check(said == [
+        Notice.Log("Vault", LOG_LEVEL_INFO, "Enabling Vault"), Notice.Log("Shop", LOG_LEVEL_INFO, "two"), Notice.Log("bundle", LOG_LEVEL_INFO, "[Else] mine"),
+        Notice.Log("bundle", LOG_LEVEL_INFO, "[Vault]close"), Notice.Log("alone", LOG_LEVEL_INFO, "[Alone] mine"),
+    ], "whose lines they are: {said}")
+    host.shutdown()
+
+    // Each folder is claimed as one alone is, whichever in the list it is.
+    settings = settings_at(dir, "bundled-claims", library)
+    let there = settings.dir.copy()
+    package(there, "one", "Vault+Shop", builds, true)
+    package(there, "two", "Warps+shop", builds, true)
+    package(there, "three", "Free+Four", builds, true)
+    package(there, "four", "", builds, true)
+    package(there, "five", "Fine+Five", builds, true)
+    make_dir_all(join(there, "five/data/five/function"))!
+    host = PluginHost.start(settings, [])
+    let first = host.take_notices()
+    check(refusal(first, "one") == some(Problem.FolderTaken("Shop", "two")) and refusal(first, "two") == some(Problem.FolderTaken("shop", "one")), "two with one folder of several: {first}")
+    check(refusal(first, "three") == some(Problem.FolderTaken("Four", "four")) and host.find("four") != none and host.find("five") != none, "another plugin's folder among several: {first}")
+    check(find_packs(host).packs.is_empty(), "a data pack in a folder it writes")
+    host.shutdown()
+    println("ok several plugins' folders in one")
+}
+
 fn test_library() -> String? {
     let ci = variable("CI") != none
     var notes = List<String>()
@@ -891,6 +1015,7 @@ fn take_step(name: String, dir: String) {
     if name.starts_with("replayed") { replayed(dir, library, wasm) }
     if name == "takes_over" { takes_over(dir, builds, library) }
     if name == "claims" { claims(dir, builds, library) }
+    if name == "bundled" { bundled(dir, builds, library) }
 }
 
 pub fn main() {
@@ -907,8 +1032,9 @@ pub fn main() {
     holding(dir)
     unwritable(dir)
     taped(dir)
+    several(dir)
     remove_dir_all(dir)!
-    println("ok names, calls, escapes, limits, waiting, holding and recording")
+    println("ok names, calls, escapes, limits, waiting, holding, recording and several folders")
 
     let given = variable("CALX") ?? String()
     let compiler = if given.is_empty() { which("calx") } else { some(given) }
@@ -919,7 +1045,7 @@ pub fn main() {
             build(home, compiler!)
             let lines: List<List<str>> = [
                 ["moves_in wasm", "restarted wasm"], ["moves_in native", "restarted native"], ["recorded wasm", "replayed wasm"], ["recorded native", "replayed native"],
-                ["slow wasm", "slow native"], ["takes_over", "claims"],
+                ["slow wasm", "slow native"], ["takes_over", "claims"], ["bundled"],
             ]
             var all = List<Steps>()
             for steps in lines { all.push(Steps { dir: home.copy(), steps: steps.copy() }) }
