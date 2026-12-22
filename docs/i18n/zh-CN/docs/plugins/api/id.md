@@ -48,7 +48,7 @@ int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_
 
 ## id_in_tag
 
-根据当前数据包的定义，判断注册表条目是否属于指定标签。
+根据当前数据包的定义，判断注册表条目是否属于指定标签。宿主尚未实现：返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

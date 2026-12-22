@@ -54,7 +54,7 @@ export function UI() {
 							Open the component sheet
 						</ButtonLink>
 					</div>
-					<p className="note">They live in src/components/ui and are shared with the public site. The sheet and this guide are internal: they exist under next dev only.</p>
+					<p className="note">They live in src/components/ui and are shared with the public site. The sheet and this guide are internal: a production build leaves them out.</p>
 				</Panel>
 			</div>
 		</Section>
@@ -317,7 +317,7 @@ export function InUse() {
 				<div className="grid grid-cols-1 items-end gap-6 px-[22px] pt-12 pb-7 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
 					<div>
 						<h3 className="font-display text-[clamp(40px,6vw,84px)] leading-[0.9] font-extrabold tracking-display">The same world, made faster.</h3>
-						<p className="mt-4 mb-6 max-w-[40ch]">A Minecraft server written from scratch in Calx. Every region on its own core, and every chunk the same as vanilla&apos;s.</p>
+						<p className="mt-4 mb-6 max-w-[40ch]">A Minecraft: Java Edition server written from scratch in Calx. Its chunks are checked against vanilla&apos;s.</p>
 						<div className="flex flex-wrap gap-2.5">
 							<ButtonLink href="#use">Download</ButtonLink>
 							<ButtonLink href="#use" variant="secondary">

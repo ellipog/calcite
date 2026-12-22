@@ -5,17 +5,22 @@ description: Bygg en plugin från källkod och läs dess startmeddelande utan at
 
 # Din första native Calx-plugin
 
-På Linux börjar du i roten av en utcheckad Calcite med en nightly av Calx som stöder `--plugin` i din `PATH`. Kopiera laddarens källkod och SDK:n från samma revision till en tillfällig katalog. Skapa de fyra filerna nedan där, inte i `plugins`-katalogen på en server som används.
+På Linux börjar du i roten av en utcheckad Calcite med en nightly-version av Calx som stöder `--plugin` i din `PATH`. Kopiera laddarens källkod, den utcheckade versionens `calx.toml`, paketet som den beror på och SDK:n från samma revision till en tillfällig katalog. Skapa de fyra filerna nedan där, inte i `plugins`-katalogen på en server som används.
 
 ```sh
 work=$(mktemp -d) &&
-  mkdir -p "$work/plugins/hello" &&
+  mkdir -p "$work/bench" "$work/plugins/hello" &&
+  cp calx.toml "$work/" &&
   cp -R src "$work/src" &&
+  cp -R bench/properties "$work/bench/properties" &&
   cp -R plugins/sdk "$work/plugins/sdk" &&
   cd "$work"
 ```
 
 ```text
+calx.toml
+bench/
+  properties/
 src/try_hello.calx
 plugins/
   sdk/

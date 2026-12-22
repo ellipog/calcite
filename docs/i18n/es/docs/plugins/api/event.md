@@ -11,7 +11,7 @@ Suscripción a eventos, modificación y cancelación del evento actual y eventos
 
 ## event_subscribe
 
-Suscribe el plugin a un evento. El anfitrión solo distribuye eventos con algún plugin suscrito, por lo que no hay coste por eventos sin suscriptores.
+Suscribe el plugin a un evento. El anfitrión solo distribuye eventos con algún plugin suscrito, por lo que no hay coste por eventos sin suscriptores. Algunos eventos requieren otra capacidad además de `events`, y sin ella devuelven `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` y `world_restore_result`, `protect_mining` para `player_break_check` con una prioridad anterior a `observe`, `mine_as_player` para `player_mined` y `player_break_result`, y `virtual` para `virtual_menu`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultado: [`handle:subscription`](README.md#handles). La suscripción.
 
 ## event_cancel
 
-Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que un manejador posterior la revierta. Devuelve `denied` en un manejador `observe` o si el evento no se puede cancelar, como un `block_break` no cancelable. Los efectos de un manejador se confirman al retornar, se cancele o no el evento al final. El veto de `player_break_check` es definitivo.
+Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que un manejador posterior la revierta. Devuelve `denied` en un manejador `observe` o si el evento no se puede cancelar, como un `block_break` no cancelable. Los efectos de un manejador se confirman al retornar, se cancele o no el evento al final. El veto de `player_break_check` o `block_break_check` es definitivo, e intentar retirarlo devuelve `denied`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,7 +100,7 @@ Resultado: `u32`. El ID del evento, igual o superior a `plugin_event_base`.
 
 ## event_fire
 
-Dispara un evento definido por el plugin. Antes de retornar ejecuta los suscriptores en este ámbito, con el orden y la cancelación de los eventos incorporados. Cada manejador se ejecuta como una llamada a un servicio: con el tiempo restante de quien dispara el evento, hasta 4 niveles de profundidad contando llamadas a servicios y disparos, y con efectos que solo se conservan si la llamada de origen termina bien. Se omite el manejador si no hay tiempo o si su plugin ya está en la cadena. Devuelve `denied` para eventos de otro plugin o desde `mob_ai`, `on_unload` o un proveedor de permisos, y `not_found` para eventos desconocidos. Devuelve `bad_argument`, haya o no suscriptores, si la carga no contiene exactamente los campos del esquema por nombre, una sola vez y en su forma más corta, o si una cadena contiene un byte cero sin codificar. En `on_load` devuelve `wrong_phase`. No valida los tipos de los campos.
+Dispara un evento definido por el plugin. Antes de retornar ejecuta los suscriptores en este ámbito, con el orden y la cancelación de los eventos incorporados. Cada manejador se ejecuta como una llamada a un servicio: con el tiempo restante de quien dispara el evento, hasta 4 niveles de profundidad contando llamadas a servicios y disparos, y con efectos que solo se conservan si la llamada de origen termina bien. Se omite el manejador si no hay tiempo o si su plugin ya está en la cadena. Devuelve `denied` para eventos de otro plugin o desde `mob_ai`, `on_unload` o un proveedor de permisos, y `not_found` para eventos desconocidos. Devuelve `bad_argument`, haya o no suscriptores, si la carga no contiene exactamente los campos del esquema por nombre, una sola vez y en su forma más corta, si una cadena contiene un byte cero sin codificar, si pasa de 1 MiB o si el tipo NBT de un valor no es el de su campo. En `on_load` devuelve `wrong_phase`. Un campo de un tipo que nombra el propio esquema no se comprueba más.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

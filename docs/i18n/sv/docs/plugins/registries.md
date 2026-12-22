@@ -1,11 +1,11 @@
 ---
 title: Register
-description: Lägga till block, föremål, entitetstyper och andra registerposter när en plugin laddas, och hur klienter ser dem.
+description: Lägga till block, föremål, entitetstyper, recept och andra registerposter när en plugin laddas, och hur klienter ser dem.
 ---
 
 # Register
 
-En plugin lägger till poster i spelets register medan den laddas, innan världen laddas: block med sina tillstånd, föremål, entitetstyper och resten. Register går bara att lägga till i. En egen posts numeriska id kommer efter varje vanilla-post i dess register, så att inget vanilla-id flyttas, och sparningar namnger poster via id med namnrymd, så att en värld behåller sina egna block och föremål när en pluginuppdatering numrerar dem annorlunda. När pluginerna har laddats fryses registren.
+En plugin lägger till poster i spelets register medan den laddas, innan världen laddas: block med sina tillstånd, föremål, entitetstyper och resten. Register går bara att lägga till i. En egen posts numeriska id kommer efter varje vanilla-post i dess register, så att inget vanilla-id flyttas, och sparningar namnger poster via id med namnrymd, så att en värld behåller sina egna block och föremål när en pluginuppdatering numrerar dem annorlunda. När pluginerna har laddats fryses registren, förutom att en [live-omladdning](reloading.md) kan lägga till andra poster än recept där operatören har satt `plugin-reload-registry-policy=reconfigure`.
 
 ## Exempel {#example}
 
@@ -35,7 +35,7 @@ pub struct LampItem {
 | --- | --- |
 | `@block(id, template:)` | Ett block som beter sig som `template` (standard `minecraft:stone`). Varje fält är en av dess egenskaper: en `bool` har värdena `false` och `true`, ett heltal värdena i `@range(min, max)`, som ryms i dess typ och inte räknar från en `i32` förbi 2 147 483 647, och en `String` värdena i `@values("a", "b")`, skrivna med gemena bokstäver, siffror och `_`. Varje fälts standardvärde är en literal, och standardvärdena är dess standardtillstånd. Ett block har högst 65 536 tillstånd. |
 | `@item(id, base:)` | Ett föremål vars definitionsnycklar är dess fält med sina standardvärden: `max_stack` (`i32`), `components` (en `String` med SNBT för ett compound, som `#"{'minecraft:rarity': 'rare'}"#`), `block` och `base` (`String`) och `creative` (`bool`). `base` kan vara argumentet i stället för ett fält. Ett fält med ett annat namn eller en annan typ, eller ett värde som servern nekar, som en `max_stack` utanför 1 till 99 eller en `block` eller `base` som inte är ett id, får bygget att misslyckas. |
-| `@entity(id)` | En entitetstyp, på samma sätt, med `width`, `height` och `eye_height` (`f32`), `category` (`String`), `tracking_range` och `update_interval` (`i32`), `fire_immune` och `summonable` (`bool`), `data` (en `String` med SNBT för en lista med plats-compounds) och `callbacks` (`List<String>`). Servern kontrollerar en `data`-plats `codec`, och att dess `default` passar den, när den laddar pluginen. |
+| `@entity(id)` | En entitetstyp, på samma sätt, med `template` och `display` (`String`), `width`, `height` och `eye_height` (`f32`), `category` (`String`), `tracking_range` och `update_interval` (`i32`), `fire_immune` och `summonable` (`bool`), `data` (en `String` med SNBT för en lista med plats-compounds) och `callbacks` (`List<String>`). Servern kontrollerar en `data`-plats `codec`, och att dess `default` passar den, när den laddar pluginen. |
 
 Nycklar som ett fält inte kan ge, som ett blocks `resistance` eller dess redstonesignal i vissa tillstånd, går genom `registry_register` och `block_states_register` i en egen del. Samma lampa, lika sprängtålig som sten och med en redstonesignal på 15 när den lyser:
 
@@ -66,7 +66,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 }
 ```
 
-Registrering kräver behörigheten `registries`, som bara operatören beviljar:
+Registrering kräver behörigheten `registries`, som servern beviljar när `plugin.toml` ber om den, om inte operatören nekar den. Med `require-trusted-plugins=true` måste operatören lägga till pluginen i `trusted-plugins` eller bevilja behörigheten ([behörigheter](capabilities-and-budgets.md#capabilities)):
 
 ```toml
 # plugins/capabilities.toml
@@ -76,7 +76,7 @@ grant = ["registries"]
 
 ## Anrop {#calls}
 
-Båda anropen fungerar bara i den globala instansen medan pluginen laddas.
+De här anropen fungerar bara i den globala instansen medan pluginen laddas. `recipe_register` har ett [eget avsnitt](#recipes).
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
@@ -119,13 +119,14 @@ Värden anropar pluginen som registrerade ett eget block eller en egen entitetst
 | Block `use` | Före mallens, när en spelare använder det. | 1 när pluginen hanterade det, så att mallens användning inte körs, eller ingenting. |
 | Block `break` | Efter mallens, när en spelare bryter det utanför kreativt läge med något som skördar det, där vanillas `playerDestroy` körs. | Ingenting. |
 | Entitet `tick` | Efter dess egen tick, när dess tur slutar. | Ingenting. |
+| Entitet `physics` | Efter `tick`, med var entiteten är och hur den rör sig. | En `Vec3`, rörelsen som den ska flyttas med, där varje axel är ändlig och högst 10 block. Servern stoppar den vid block. Om ingenting returneras står den still. |
 | Entitet `interact` | Före standardbeteendet, när en spelare använder den. | 1 när pluginen hanterade det, så att standardbeteendet inte körs, eller ingenting. |
-
-`physics`: Körs efter `tick`; svara med en `Vec3` för rörelse som tar hänsyn till kollisioner eller ingenting för att stå still. `collide`: Rapporterar bara överlappningar, utan knuffar. `hurt`: Körs efter stridskedjan; 1 godtar träffen, och 0 eller inget svar ignorerar den.
+| Entitet `collide` | När en annan entitet överlappar den. Ingen av dem knuffas. | Ingenting. |
+| Entitet `hurt` | När den träffas, efter en eventuell stridsleverantör, med skadetypen, anfallaren och mängden. | 1 för att ta träffen. 0 eller ingenting ignorerar den, så en typ utan det här återanropet kan inte skadas. |
 
 En fördröjning är en little-endian `u32` på 1 till 72000 tickar varefter blocket tickar igen, om det fortfarande har samma tillstånd då. Varje annat svar får anropet att misslyckas, och ett anrop som misslyckas ändrar ingenting.
 
-Anropen körs på ticktråden, i blockets eller entitetens region, på tickbudgeten, och kan läsa sin regions block med `block_get`, `blocks_read` och `world_top_y`. `use`, `break` och `interact` körs när spelaren agerar. Ett blocks andra återanrop ställs i kö i dess nivå och anropas när steget som orsakade dem slutar, som en schemalagd tick eller en spelares paket, i den ordning de kom, och anropen som de orsakar ställs i kö bakom dem. En kedja som är mer än 512 anrop lång stoppas där, och servern loggar vad den hoppade över.
+Anropen körs på ticktråden, i blockets eller entitetens region, på tickbudgeten, och kan läsa sin regions block med `block_get`, `blocks_read` och `world_top_y`, sätta dem med `block_set` och `blocks_write`, och använda [entitetsanropen](entities.md#calls) på det som finns där. Det som de sätter ställs i kö bakom anropen som redan väntar. `use`, `break` och `interact` körs när spelaren agerar. Ett blocks andra återanrop ställs i kö i dess nivå och anropas när steget som orsakade dem slutar, som en schemalagd tick eller en spelares paket, i den ordning de kom, och anropen som de orsakar ställs i kö bakom dem. En kedja som är mer än 512 anrop lång stoppas där, och servern loggar vad den hoppade över.
 
 Med SDK:n tar `@block` och `@entity` ett `on_`-argument för varje återanrop, som namnger funktionen det anropar, och lägger till återanropet i `callbacks`:
 
@@ -158,7 +159,36 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 }
 ```
 
-Ett blocks funktioner `on_neighbor`, `on_tick`, `on_random_tick` och `on_place` returnerar en fördröjning, 0 för ingen; `on_use` och en entitets `on_interact` returnerar om de hanterade användningen; `on_break` och en entitets `on_tick` returnerar ingenting.
+Ett blocks funktioner `on_neighbor`, `on_tick`, `on_random_tick` och `on_place` returnerar en fördröjning, 0 för ingen; `on_use` och en entitets `on_interact` returnerar om de hanterade användningen; `on_break` och en entitets `on_tick` och `on_collide` returnerar ingenting. En entitets `on_physics` returnerar en `Vec3?`, och dess `on_hurt` om den tar träffen.
+
+Ett irrbloss som svävar uppåt 0,02 block per tick och tål allt utom magi:
+
+```calx
+import calcite.{EntityHurtCall, EntityPhysicsCall, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "wisps", name: "Wisps", version: "0.1.0")
+pub struct Wisps {
+    wisp: Wisp
+}
+
+@entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
+pub struct Wisp {
+    pub template: String = "minecraft:interaction"
+    pub width: f32 = 1.0f32
+    pub height: f32 = 1.0f32
+    pub eye_height: f32 = 0.85f32
+    pub summonable: bool = true
+}
+
+fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
+    return some(Vec3 { x: call.vx, y: 0.02, z: call.vz })
+}
+
+fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: call.damage_type })) == "minecraft:magic"
+}
+```
 
 Ett eget block namnger sin blockentitetstyp i `block_entity`. Med `ticks: 1b` på den typen får dess registrerande plugin ett återanrop varje tick som blockentiteten kan ticka, i blockentitetsordning. Målet är blockentitetstypens posthandtag; indata är `BLOCK_CALLBACK_TICK` följt av `BlockTickCall`, och svaret måste vara tomt. Använd `block_entity_nbt_read` och `block_entity_nbt_merge` för dess sparade data. Med `sync: 1b` (standard) skickas ändrad data och initial chunkdata till klienter som har en ommappning eller en vanilla-vy av typen.
 
@@ -190,8 +220,59 @@ Servern nekar ett föremål utan `base` om inte pluginen har behörigheten `modd
 
 `"calcite:item"` i `custom_data` tillhör servern: `registry_register` nekar en föremålsdefinition vars komponenter sätter den, och `item_make` nekar komponenter som sätter den.
 
-## Registrera ett recept {#register-a-recipe}
+## Recept {#recipes}
 
-Anropa `recipe_register` medan pluginen laddas. Ett recept från ett datapaket med samma nyckel har företräde. Starta om servern efter att du ändrat pluginrecept. För ett rutnätsrecept som bara spelare ska kunna tillverka sätter du `player_only` till `true`.
+`recipe_register(name, definition)` lägger till ett recept medan pluginen laddas. `definition` är JSON-text i samma form som ett datapaketsrecept har, med en fullständig `type`. Anropet kräver `registries`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0")
+pub struct Forge {
+    recipes: Recipes
+}
+
+pub struct Recipes {}
+
+impl Part for Recipes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // Eight sticks around a coal block make 16 torches. Only players can craft it.
+        try ctx.recipe_register(String("torches"), String(#"
+            {
+              "type": "minecraft:crafting_shaped",
+              "pattern": ["///", "/C/", "///"],
+              "key": { "/": "minecraft:stick", "C": "minecraft:coal_block" },
+              "result": { "id": "minecraft:torch", "count": 16 },
+              "player_only": true
+            }
+        "#))
+        try ctx.recipe_register(String("glass_pane"), String(#"
+            {
+              "type": "minecraft:stonecutting",
+              "ingredient": "minecraft:glass",
+              "result": { "id": "minecraft:glass_pane", "count": 2 }
+            }
+        "#))
+    }
+}
+```
+
+| Typ | Anmärkningar |
+| --- | --- |
+| `crafting_shaped`, `crafting_shapeless` | En ingrediens kan vara `{"item": ..., "components": {...}}`, som måste matcha varje angiven komponent helt. Sådana recept finns inte i receptboken. |
+| `crafting_transmute` | Kopierar komponenterna från `input`-föremålet till ett `result`. `material_count` är 1 till 8. |
+| `smelting`, `blasting`, `smoking`, `campfire_cooking` | En `ingredient` och en `cookingtime` på 1 till 32767 tickar. |
+| `brewing` | `input`, `reagent` och ett `output` för varje flaska. [`"brew"`](events.md#world) har ett exempel. |
+| `stonecutting` | En `ingredient`. |
+| `smithing_transform` | `base`, och valfria `template` och `addition`. |
+| `smithing_trim` | Ett `pattern` i stället för ett `result`. Receptet hoppas över om servern inte har mönstret. |
+
+Varje typ börjar med `minecraft:`. I tillverkningstyperna lämnar `"player_only": true` receptet åt spelare: tillverkarblock hoppar över det. För att låta ett recept bero på vem som tillverkar det kontrollerar du i [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredienser utanför tillverkningsrutnätet är vanilla-föremål. Ett resultat kan vara ett av pluginens egna föremål om det redan är registrerat och har en `base`.
+
+Ett datapaketsrecept med samma namn vinner. Ett ändrat eller nytt recept kräver en omstart av servern: en live-omladdning nekas.
+
+Anropet misslyckas med `bad_argument` för en definition som inte går att läsa eller är över 8192 byte, eller ett namn över 256 byte eller i en annan namnrymd, `conflict` för ett namn som redan används, `budget_exceeded` efter 256 recept för pluginen eller 1024 för alla pluginer, och `wrong_phase` efter laddningen.
 
 Referens: [registry](api/registry.md).

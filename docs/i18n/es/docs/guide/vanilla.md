@@ -17,13 +17,13 @@ Un banco de pruebas oráculo ejecuta las mismas entradas sobre el código del se
 - **Guardado.** Un mundo creado por vanilla, cargado y guardado por Calcite, se vuelve a leer en vanilla.
 - **Determinismo (lockstep).** Una sesión grabada en varios hilos, reproducida en uno solo, produce los mismos paquetes y las mismas líneas de registro.
 
-Cómo funciona el banco de pruebas y cómo ejecutarlo se describe en [su README](../../rig/README.md).
+Cómo funciona el banco de pruebas y cómo ejecutarlo se describe en [su README](../../../../../rig/README.md).
 
 ## Mover un mundo {#moving-a-world}
 
 Los mundos van y vuelven sin problemas: Calcite lee y escribe el formato de vanilla, sus archivos de región, `level.dat`, los datos de los jugadores y el resto, así que un mundo puede pasar de vanilla a Calcite y volver. Conserva una copia de seguridad de todos modos: Calcite es una versión preliminar.
 
-Calcite actualiza un mundo guardado por 1.16 o posterior igual que vanilla. Un mundo de una versión anterior debe pasar primero por vanilla.
+Calcite actualiza un mundo de una versión anterior igual que vanilla, con las correcciones de datos de vanilla de 1.9 en adelante; como vanilla, lee cualquier mundo más antiguo como si fuera de 1.9. Un mundo que sigue en el formato McRegion, de antes de 1.2, no se abre.
 
 ## Datapacks {#data-packs}
 
@@ -31,8 +31,8 @@ Los datapacks de un mundo, en su carpeta `datapacks`, se cargan igual que en van
 
 ## Diferencias deliberadas {#deliberate-differences}
 
-Cada punto en el que Calcite difiere de vanilla a propósito está listado junto con los casos del banco de pruebas que cubre, para que una corrección nunca oculte un fallo ni un fallo pase por corrección. Cada diferencia es un error de vanilla que Calcite corrige (`bug`), un exploit que cierra (`exploit`), Calcite identificándose como tal (`identity`) o comportamiento de vanilla que depende de su JVM o sistema (`platform`).
+Cada punto en el que Calcite difiere de vanilla a propósito está listado junto con los casos del banco de pruebas que cubre, para que una corrección nunca oculte un fallo ni un fallo pase por corrección. Cada diferencia es un error de vanilla que Calcite corrige (`bug`), un exploit que cierra (`exploit`), algo en lo que Calcite hace más que vanilla (`feature`), Calcite identificándose como tal (`identity`), un atajo que los jugadores no pueden notar pero el banco de pruebas sí (`performance`) o comportamiento de vanilla que depende de su JVM o sistema (`platform`).
 
 <!-- differences -->
 
-La lista completa, con los casos de cada diferencia, está en [`rig/differences/`](../../rig/differences/README.md).
+La lista completa, con los casos de cada diferencia, está en [`rig/differences/`](../../../../../rig/differences/README.md).

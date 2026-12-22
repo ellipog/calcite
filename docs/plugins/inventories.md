@@ -1,6 +1,6 @@
 ---
 title: Inventories
-description: Reading and changing players' inventories, building item stacks, and opening containers backed by no block.
+description: Reading and changing players' inventories, making custom items and what they do, and opening containers backed by no block.
 ---
 
 # Inventories
@@ -48,11 +48,13 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | `player_inventory(player)` | The player's inventory. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | The number of slots, 41. | `stale_handle` for a handle from another call or a player who left. `out_of_region`. |
 | `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` in the same call. `stale_handle`, `out_of_region`. |
+
+These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`.
 
 ## Custom items
 
-Register the type during load with the `registries` grant. Both native and Wasm plugins can use the same SDK. The server saves `smith:charm`. A vanilla client sees an emerald unless a resource pack supplies the custom model. Set `creative: false` for an item players should only receive from the server.
+Register the type during load, with the `registries` capability. Both native and Wasm plugins can use the same SDK. The server saves `smith:charm`. A vanilla client sees an emerald unless a resource pack supplies the custom model. Set `creative: false` for an item players should only receive from the server.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -97,25 +99,96 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 }
 ```
 
-`player_item_lore` replaces one plugin's display lines for one viewer. Use `ViewerLore.put` with a local path, then `send` the complete table from the viewer's region. Resend after a change, or send an empty table to clear it. For a custom item the key defaults to its registered ID. `viewer_key` sets the visible `calcite:lore` selector in `custom_data` on any stack. Only use this selector for display. Creative mode shows saved lore. A disconnect or plugin reload drops the table.
-
 In one region callback, pass the current slot from `inventory_get` to `spend`. Only call `inventory_set` if it returns `some`. `build` checks the whole stack without touching the inventory. Never write back a snapshot from an earlier callback.
 
 `change` inspects the patch. `component` reads the effective value. `unset` masks a default, `reset` restores it, and `copy_component` transfers one resolved value. Use `set` for any saved component its codec accepts. `Tool` rules resolve speed and drops separately in order. `modifier` replaces one attribute and ID pair. `on_consume` appends an effect.
 
 `put_data` and `put_tag` store namespaced, client-visible `custom_data`. Never trust it for charges or ownership. A private component stays on the server and is readable by other server plugins.
 
-## Items and containers
+### Lore per viewer
+
+`player_item_lore(player, rows)` shows one player different lore on items, without changing the items. In the SDK, fill a `ViewerLore` with `put(ctx, key, lines)` and `send` it from the player's region. Each send replaces everything the plugin showed that player before, and an empty one takes it all away. It lasts until the player disconnects or the plugin reloads.
+
+`key` is the path of one of the plugin's custom items, such as `charm`. To give a line to any other stack, put a key on it with `viewer_key`, which other clients can see, so use it for display only. A key with no lines hides the item's lore. Players in creative mode see the saved lore.
+
+It fails with `denied` for a key in another namespace, and `bad_argument` past 32 keys, 16 lines a key, 256 bytes a line or 8192 bytes in all.
+
+### Item abilities
+
+`calcite.item_abilities` turns a click with an item into one action. Subscribe to the events the ability starts from with `@on`: `"player_use_item"` (a right click), `"player_interact_block"`, `"player_interact_entity"` or `"player_swing"`. `ability_input(ctx, e)` reads the event, and gives `none` for an empty hand or a click another handler already took. `claim(ctx, rule)` checks the item, the hand and sneaking, looks at the slot again, and marks the click as handled, so call it before doing anything.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.kit.{Event}
+
+@plugin(id: "mender", name: "Mender", version: "0.1.0")
+pub struct Mender {
+    mend: Mend
+}
+
+// Sneak and right-click with an amethyst shard to heal two hearts, every five seconds.
+@on("player_use_item")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 100 }
+    var click = (try ability_input(ctx, e)) else return
+    if try click.claim(ctx, rule) {
+        try ctx.player_heal(click.player, 4.0f32)
+    }
+}
+```
+
+- `cooldown_ticks` (0 to 72000) shows vanilla's cooldown on the item, and works only with `"player_use_item"`. A swing can't be cancelled, so claiming one doesn't stop the attack.
+- A click on a block can also send a use. `AbilityGate`, kept per player, lets one ability run once a tick at most.
+- Match on the item's ID or a private component, never on its name or lore, which a player can copy.
+
+Other modules help with the rest:
+
+| Module | For |
+| --- | --- |
+| `calcite.item_cooldowns` | Cooldowns and charges the plugin keeps, shared between items or triggers by `group`. `Cooldowns.claim(tick, rule)` spends a charge and says whether there was one, and `read` says how many are left. One table per player, 64 groups in each. It isn't saved, and doesn't show on the client. |
+| `calcite.item_triggers` | `first_trigger(ctx, e, rules)` gives the index of the first rule that matches an event, by item, hand, block, world, permission and so on. It doesn't run anything. |
+| `calcite.item_instances` | One-of-a-kind items. Each gets a serial number and a revision in private components and a saved record, and a copy of an old revision is refused. Call it from the global instance only. The module's header explains how to deliver an item safely. |
+| `calcite.item_models` | For a build tool: makes the item definitions, models, textures and equipment files of a resource pack (`ModelPack`), which go in the plugin's folder before it's packed. |
+
+### Equipment sets and stats
+
+`calcite.equipment` reads what a player wears in a `"player_equipment_changed"` handler. `set_count(e, pieces)` counts how many pieces of a set they have on, and `Bonuses` collects up to eight effects and sends them with [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` adds up a number of the plugin's own, such as crit chance, over what the player wears. The plugin decides what it does.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.equipment.{Bonuses, Piece, Slot, set_count}
+import calcite.kit.{Event}
+
+@plugin(id: "goldset", name: "Gold set", version: "0.1.0")
+pub struct GoldSet {
+    dress: Dress
+}
+
+// Two pieces of gold armor give Haste I, all four give Haste II.
+@on("player_equipment_changed")
+pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("unavailable") ?? false { return }
+    let worn = try set_count(e, [
+        Piece { slot: Slot.Head, item: "minecraft:golden_helmet" },
+        Piece { slot: Slot.Chest, item: "minecraft:golden_chestplate" },
+        Piece { slot: Slot.Legs, item: "minecraft:golden_leggings" },
+        Piece { slot: Slot.Feet, item: "minecraft:golden_boots" },
+    ])
+    var gains = Bonuses {}
+    if worn >= 2 { try gains.offer("minecraft:haste", if worn == 4 { 1 } else { 0 }) }
+    try gains.apply(ctx, e)
+}
+```
+
+## Building stacks without the SDK
 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Builds a stack of `count` of `item`, an item's registry entry, with `components`: a compound of data component patches, as a stack's `components` holds them, where `!` before an ID takes that component away, or empty bytes for none. Returns the stack as NBT, as `inventory_set` takes it. The stack is checked as vanilla checks one made from a command's item argument: each component against its codec, and the count from 1 to the item's stack size. | `bad_handle` for an entry that isn't an item. `bad_argument` for air, a count outside 1 to the stack size, a component type there's none of, a value its codec doesn't take, a plugin component that's sent but never saved, a `custom_data` that sets `"calcite:item"`, a stack that comes to more than 2 MiB of NBT, or `components` that isn't a compound. `bad_layout` if `components` isn't NBT. `wrong_phase` before the world has its registries, as in `on_load`. |
 | `item_component(stack, component)` | One data component of a stack as NBT, given the component type's registry entry: the stack's own value, or else its item's default. Empty bytes where neither has it, or for an empty stack. | `bad_handle` for an entry that isn't a component type. `bad_argument` for a stack that doesn't read as one. `bad_layout` if `stack` isn't NBT. `wrong_phase` before the world has its registries. |
-| `inventory_open_virtual(player, menu, title)` | Opens a container screen with no block behind it and returns its inventory. Needs the `virtual` feature and capability. | `unsupported`, `bad_handle`, `bad_layout`, `bad_argument`, `denied`. |
-
-Opens chest menus (`minecraft:generic_9x1` through `minecraft:generic_9x6`), `minecraft:anvil`, and `minecraft:hopper`. Use the returned handle to fill slots during the opening callback. `inventory_click` provides a read-only snapshot. Clicks never move menu or player items; closing restores the cursor.
-
-In a virtual menu, `inventory_click` requires the current window and menu state. If a second click arrives with the state from before the first click, Calcite resends the contents and cursor without calling the handler again.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -126,12 +199,78 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
-## Change a chest title without reopening it
+## Virtual containers
 
-To change pages in a tracked chest, pass the edit from `inventory_edit_virtual` to `inventory_set_virtual_title` in the same callback. Stage the new slots on that edit too. A failed write discards the entire edit.
+A plugin can open a container screen that no block backs, for a menu of buttons. Items in it are only shown: a click never moves anything in the menu or the player's inventory, and closing it puts the cursor back. These calls need `virtual`, and a player in the calling region.
 
-## Grant a complete kit
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `inventory_open_virtual(player, menu, title)` | Opens the screen once the call succeeds and returns its inventory, to fill with `inventory_set` in the same call. `menu` is `minecraft:generic_9x1` to `minecraft:generic_9x6` (9 to 54 slots), `minecraft:anvil` (3) or `minecraft:hopper` (5). `title` is a text component. | `unsupported` for another menu. `bad_handle` for something that isn't a menu. `denied` in a `"container_open"` or `"container_close"` handler. `bad_layout` or `bad_argument` for the title. |
+| `inventory_track_virtual(inventory, key)` | In the same call, asks for `"virtual_menu"` events about this screen, and returns its view number. `key` is a number the plugin picks to tell its menus apart. | `bad_argument` for a negative key. `conflict` when it's tracked already. `denied` for another plugin's screen. |
+| `inventory_edit_virtual(player, view)` | A copy of the open screen's slots to change with `inventory_set`. They all change together once the call succeeds. | `stale_handle` when that screen isn't open any more. `denied` for another plugin's. `conflict` when an edit or a close is waiting. |
+| `inventory_set_virtual_title(inventory, title)` | Changes the title with such an edit, without closing the screen. | `unsupported` for an anvil or a hopper. `denied` for an inventory that isn't an edit. |
+| `inventory_close_virtual(player, view)` | Closes the screen, if it's still the one open. | As `inventory_edit_virtual`. |
 
-For a kit command in the player’s region, read `player_grant_sequence` and pass the next number to `player_grant_items`. If the whole kit won’t fit, nothing is added. Check the sequence again in a later command before marking the kit as claimed.
+If one write to an edit fails, the whole edit is dropped. For a menu with pages, change the slots and the title on the same edit.
+
+`"virtual_menu"` says when the screen opened, when the player clicked and when it closed. `/menu` opens a row with an emerald in the middle, and clicking it closes the menu:
+
+```calx
+import calcite.{AbiError, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, command, on, permission, plugin, session}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Source, Text, tell}
+
+@plugin(id: "menus", name: "Menus", version: "0.1.0")
+pub struct Menus {
+    use_menu: UseMenu
+    open_menu: OpenMenu
+    menu: Menu
+    clicked: Clicked
+}
+
+const MAIN: i64 = 1
+
+@permission("menus.use")
+pub struct UseMenu {}
+
+// The menu the player has open, for the clicks in it.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+}
+
+@command("menu", requires: "menus.use")
+pub fn menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+    let screen = try ctx.inventory_open_virtual(player, row, try Text.plain("Menu").component(ctx))
+    var button = try new_item("minecraft:emerald")
+    try button.named("Say hello")
+    try ctx.inventory_set(screen, 4, try button.build(ctx))
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MAIN) }).put(ctx, player)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if e.get<i64>("key") != some(MAIN) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    if e.get<i32>("slot") == some(4) {
+        try tell(ctx, player, Text.plain("Hello!"))
+        try ctx.inventory_close_virtual(player, (try OpenMenu.of(ctx, player)).number)
+    }
+}
+```
+
+It requests `commands`, `events`, `persistence`, `virtual` and `world_write`. [Events](events.md#blocks-items-and-inventories) has more on the phases, and on how `"inventory_click"` can stop a click first. A second click sent before the client saw the first one's result isn't passed on: the server resends the screen instead.
+
+## Giving a whole kit
+
+`player_grant_items(player, sequence, items)` gives a player several stacks, or none if they don't all fit. It works only in a command the player runs in their own region (`denied` elsewhere) and needs `world_write`.
+
+- `items` is an NBT list of 1 to 36 stacks, at most 262,144 bytes. They go in the hotbar and the 27 slots above it, and nothing drops on the ground. When they don't fit it fails with `denied`, in creative too.
+- `sequence` is one more than the number `player_grant_sequence(player)` gives, which starts at 0. Another number fails with `conflict`, so a retried command can't give a kit twice. So does a grant in a call that changed the inventory already.
+- The items arrive after the command succeeds, and only if the player's inventory, place and selected slot are as they were. So check in a later command that the number went up before writing down that the kit was claimed.
+- The numbers are the plugin's own for each player, and start again when the player reconnects or the server restarts.
 
 Reference: [inventory](api/inventory.md).

@@ -15,43 +15,80 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | 根据一个 NBT 复合标签创建一个 `VIRTUAL_KIND_*` 类型的对象，此时尚不向任何人显示。区域或全局实例。 | 类型尚未实现时为 `unsupported`，`spec` 无法解码时为 `bad_layout`，违反该类型的规则时为 `bad_argument`，超过插件的 4096 个对象或所有插件对象共用的 128 MiB 时为 `denied`。 |
-| `virtual_update(object, spec)` | 更改 `spec` 给出的字段，并重新发送给能看到它的玩家。区域或全局实例。 | `bad_layout`、`bad_argument`，超过玩家的上限或所有插件对象共用的 128 MiB 时为 `denied`。 |
-| `virtual_show(object, player)` | 向调用方区域中的一名玩家显示对象。再次显示不会有任何效果。 | 玩家已离开时为 `stale_handle`，超过其上限或所有插件对象共用的 128 MiB 时为 `denied`。 |
-| `virtual_hide(object, player)` | 对调用方区域中的一名玩家隐藏对象。再次隐藏不会有任何效果。 | 玩家已离开时为 `stale_handle`。 |
+| `virtual_create(kind, spec)` | 根据一个 NBT 复合标签创建一个 `VIRTUAL_KIND_*` 类型的对象，此时尚不向任何人显示。区域或全局实例。 | 类型尚未实现时为 `unsupported`，`spec` 无法解码时为 `bad_layout`，违反该类型的规则时为 `bad_argument`，超过插件的 4096 个对象或所有插件对象共用的 128 MiB 时为 `denied`，服务器没有该世界时为 `not_found`，在 `mob_ai` 调用中为 `wrong_phase`。 |
+| `virtual_update(object, spec)` | 更改 `spec` 给出的字段，并重新发送给能看到它的玩家。区域或全局实例。 | `bad_layout`、`bad_argument`，服务器没有该世界时为 `not_found`，超过玩家的上限或所有插件对象共用的 128 MiB 时为 `denied`。 |
+| `virtual_show(object, player)` | 向调用方区域中的一名玩家显示对象。再次显示不会有任何效果。 | 玩家已离开时为 `stale_handle`，玩家在其他区域时为 `out_of_region`，超过其上限或所有插件对象共用的 128 MiB，或者对话框正由另一名玩家查看时为 `denied`。 |
+| `virtual_hide(object, player)` | 对调用方区域中的一名玩家隐藏对象。再次隐藏不会有任何效果。 | 玩家已离开时为 `stale_handle`，玩家在其他区域时为 `out_of_region`。 |
 | `virtual_destroy(object)` | 对所有能看到对象的玩家移除该对象。区域或全局实例。 | |
 
 对于不属于该插件对象的句柄，每个调用都会以 `bad_handle` 失败；对于已销毁的对象，则以 `stale_handle` 失败。
 
 一次插件调用（一个处理器、任务或命令）最多可以对其对象做 16384 次更改，这些更改总共最多涉及 1048576 个假方块：spec 中的方块计一次，对象被显示、隐藏、更改或销毁时，每发送给一个玩家再计一次。超过任一限制的更改以 `denied` 失败，但一次调用的第一个更改无论涉及多少方块都会执行，因此显示给许多玩家的对象总能被更改或销毁。
 
-所有插件的对象共用一个 128 MiB 的总量，因此一个插件的对象可能让其他插件没有空间。对象按热重启携带它的内容计算：每个假方块 16 字节，假实体或全息图的字段（与其 256 KiB 上限计的字节相同），每个能看到它的玩家 16 字节，再加 32 字节以及它的世界名和插件 ID。创建、显示，或让对象占用更多的更新，若超过总量都以 `denied` 失败，服务器会记录一条点名该插件的警告，每个插件每分钟最多一条。销毁、隐藏，或让对象占用更少的更新，会归还空间。
-
-支持箱子菜单（`minecraft:generic_9x1` 至 `minecraft:generic_9x6`）、`minecraft:anvil` 和 `minecraft:hopper`。使用返回的句柄在打开菜单的调用中填充槽位。`inventory_click` 提供只读快照。点击不会移动菜单或玩家的物品；关闭时会还原光标。
-
-在虚拟菜单中，只有窗口和菜单状态都与当前值匹配时才会触发 `inventory_click`。如果第二次点击仍使用第一次点击前的状态，Calcite 会重新发送菜单内容和光标上的物品，不会再次调用事件处理函数。
+所有插件的对象共用一个 128 MiB 的总量，因此一个插件的对象可能让其他插件没有空间。对象按热重启携带它的内容计算：每个假方块 16 字节，假实体或全息图的字段（与其 256 KiB 上限计的字节相同），Boss 栏、记分板、玩家列表条目或对话框的字段，边界 64 字节，每个能看到它的玩家 16 字节，再加 32 字节以及它的世界名和插件 ID。创建、显示，或让对象占用更多的更新，若超过总量都以 `denied` 失败，服务器会记录一条点名该插件的警告，每个插件每分钟最多一条。销毁、隐藏，或让对象占用更少的更新，会归还空间。
 
 调用返回时其更改生效，并在本 tick 结束时发送给玩家。同一次调用中后续的调用已经能看到这些更改，因此可以在一条命令中创建、显示并销毁一个对象。如果这次调用出错，它的所有更改都不会保留。
 
 ## 类型 {#kinds}
 
-| 类型 | 说明 | 已实现 |
-| --- | --- | --- |
-| `VIRTUAL_KIND_FAKE_BLOCK` | 代替真实方块显示的方块。 | 是 |
-| `VIRTUAL_KIND_FAKE_ENTITY` | 一个实体，包括展示实体。 | 是 |
-| `VIRTUAL_KIND_HOLOGRAM` | 浮在某个位置的几行文字。 | 是 |
-| `VIRTUAL_KIND_BOSS_BAR` | 一个 Boss 栏。 | 是 |
-| `VIRTUAL_KIND_SCOREBOARD` | 侧边栏或队伍。 | 是 |
-| `VIRTUAL_KIND_TAB_LIST` | 一个玩家列表条目。 | 是 |
-| `VIRTUAL_KIND_DIALOG` | 一个对话框界面。 | 是 |
-| `VIRTUAL_KIND_CAMERA` | 玩家观看所用的相机位置。 | 是 |
-| `VIRTUAL_KIND_WORLD_BORDER` | 只有该玩家能看到的世界边界。 | 是 |
+| 类型 | 说明 |
+| --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | 代替真实方块显示的[方块](#fake-blocks)。 |
+| `VIRTUAL_KIND_FAKE_ENTITY` | 一个[实体](#fake-entities-and-holograms)，包括展示实体。 |
+| `VIRTUAL_KIND_HOLOGRAM` | 浮在某个位置的[几行文字](#fake-entities-and-holograms)。 |
+| `VIRTUAL_KIND_BOSS_BAR` | 一个 [Boss 栏](#virtual-hud)。 |
+| `VIRTUAL_KIND_SCOREBOARD` | [侧边栏、队伍，或分数](#virtual-hud)，分数显示在玩家列表中或名称下方。 |
+| `VIRTUAL_KIND_TAB_LIST` | [玩家列表](#virtual-hud)的条目、页眉和页脚，或隐藏的玩家。 |
+| `VIRTUAL_KIND_DIALOG` | 一个[对话框](#dialogs)界面。 |
+| `VIRTUAL_KIND_CAMERA` | 玩家观看所用的[相机](#camera-and-border)位置。 |
+| `VIRTUAL_KIND_WORLD_BORDER` | 只有该玩家能看到的[世界边界](#camera-and-border)。 |
 
 ## 对话框 {#dialogs}
 
 用 `calcite.kit.Dialog.notice`、`Dialog.confirmation` 或带有最多八个按钮和八个文本字段的 `Dialog` 构建对话框。将 `dialog.spec()` 传给 `virtual_create(VIRTUAL_KIND_DIALOG, ...)`，然后调用 `virtual_show` 向一名玩家显示。要向其他玩家显示同一对象，先调用 `virtual_hide`。更新会替换整个规格。
 
+标题和每个标签都是 1 到 1024 字节的纯文本。`kind` 为 `notice`（一个按钮）、`confirmation`（两个按钮）或 `multi_action`。`fields` 将每个字段的名称（1 到 32 个小写字母、数字和 `_`）映射到其标签，每个字段的回答最多 32 个字符。
+
 定义 `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` 并将对应组件加入 `@plugin`。应答包含对象、玩家、从零开始的按钮索引及不可信的字段值。新对话框替换旧对话框，每次显示只接受一次应答。重载会使旧显示失效，热重启不会保留对话框。
+
+`/nick` 询问昵称，并将其显示在玩家名称之前：
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx, VIRTUAL_KIND_DIALOG}
+import calcite.attrs.{command, on_dialog, permission, plugin}
+import calcite.kit.{Dialog, DialogAnswer, Source, Text}
+
+@plugin(id: "nick", name: "Nicknames", version: "0.1.0")
+pub struct Nicknames {
+    use_nick: UseNick
+    nick: Nick
+    answered: Answered
+}
+
+@permission("nick.use")
+pub struct UseNick {}
+
+@command("nick", requires: "nick.use")
+pub fn nick(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var ask = Dialog { title: "Nickname", buttons: ["Save", "Cancel"] }
+    ask.fields.insert("nickname", "What should people call you?")
+    try ctx.virtual_show(try ctx.virtual_create(VIRTUAL_KIND_DIALOG, ask.spec()), player)
+}
+
+@on_dialog
+pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
+    try ctx.virtual_destroy(answer.object)
+    if answer.button != 0 { return }
+    let given = if let text = answer.fields.find("nickname") { text.copy() } else { String() }
+    // The text comes from the client, so nothing but letters gets into the markup.
+    var clean = String()
+    for b in given.to_bytes() {
+        if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) { clean.push_str(String.from_utf8([b]) ?? String()) }
+    }
+    try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
+}
+```
 
 ## 相机和边界 {#camera-and-border}
 
@@ -63,11 +100,11 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 文本字段接受字符串或文本组件。更新可省略未更改的字段，但不能更改记分板模式。
 
-- `VIRTUAL_KIND_BOSS_BAR`: `title` 为必填项；`progress` 是 0 到 1 的浮点数（默认 1）。整数 `color`、`overlay`、`flags` 默认为 0，范围分别为 0～6、0～4、0～7。
-- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0～15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。 `mode: list` 和 `mode: below_name` 接受 `title` 以及 `scores` 复合标签，其中最多包含 64 个名称（每个最多 40 字节）及其对应的 NBT 整数分数。每个显示位置单独选择最大句柄。移除后恢复下一个叠加层或当前世界的计分项。
+- `VIRTUAL_KIND_BOSS_BAR`: `title` 为必填项；`progress` 是 0 到 1 的浮点数（默认 1）。整数 `color`、`overlay`、`flags` 默认为 0，范围分别为 0 到 6、0 到 4、0 到 7。
+- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0 到 15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。 `mode: list` 和 `mode: below_name` 接受 `title` 以及 `scores` 复合标签，其中最多包含 64 个名称（每个最多 40 字节）及其对应的 NBT 整数分数。每个显示位置单独选择最大句柄。移除后恢复下一个叠加层或当前世界的计分项。
 - `VIRTUAL_KIND_TAB_LIST`: `label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
 
-`mode: sidebar` 也可用最多 15 个 `entries` 代替 `lines`。每个复合标签包含文本 `label`、NBT 整数 `score`（可以为负数）和可选的 `number_format`：`{mode:"blank"}` 隐藏数字，`{mode:"styled",style:{bold:1b}}` 为数字设置样式，`{mode:"fixed",text:"积分"}` 则用文本替代数字。省略格式时直接显示整数。更新时设置 `entries` 会替换 `lines`，反之亦然。
+`mode: sidebar` 也可用最多 15 个 `entries` 代替 `lines`。每个复合标签包含文本 `label`、NBT 整数 `score`（可以为负数）和可选的 `number_format`：`{mode:"blank"}` 隐藏数字，`{mode:"styled",style:{bold:1b}}` 为数字设置样式，`{mode:"fixed",text:"Points"}` 则用文本替代数字。省略格式时直接显示整数。更新时设置 `entries` 会替换 `lines`，反之亦然。
 
 `mode: team` 也接受 `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`），以及 NBT 字节布尔值 `friendly_fire` 和 `see_friendly_invisibles`（`0b` 或 `1b`）。两项规则默认为 `always`，两个标志默认为 `0b`。这些设置只发送给观看者，不改变服务器上的碰撞或战斗规则。
 
@@ -165,7 +202,7 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 重载时，新版本加载完成后，旧版本的对象会从每个玩家那里移除，旧句柄从此失效。如果重载失败，旧版本保留它的对象。卸载插件，或在出错后禁用插件，都会移除它的对象。
 
-热重启会保留每个对象、它的句柄以及能看到它的玩家。仍在游戏中的玩家继续看到原来看到的内容；重新经过配置阶段的玩家会收到包含假方块的区块。接管玩家时，假实体会被移除并重新发送。如果某个插件在新进程中没有加载，它的对象会被移除，并重新发送真实方块。如果携带的内容超过某个上限（例如 128 MiB 的总量），放不下的对象会按创建顺序以同样方式被移除。
+热重启会保留除对话框以外的每个对象、它的句柄以及能看到它的玩家。仍在游戏中的玩家继续看到原来看到的内容；重新经过配置阶段的玩家会收到包含假方块的区块。接管玩家时，假实体会被移除并重新发送。如果某个插件在新进程中没有加载，它的对象会被移除，并重新发送真实方块。如果携带的内容超过某个上限（例如 128 MiB 的总量），放不下的对象会按创建顺序以同样方式被移除。
 
 离开的玩家重新加入后什么都看不到。请重新向他们显示这些对象。
 

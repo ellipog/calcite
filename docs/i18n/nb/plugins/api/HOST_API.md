@@ -1,6 +1,6 @@
 ---
 title: Host-API for plugins
-description: Slik bruker en plugin calcite_v1 til å kalle Calcite. Her finner du SDK-en og veiledninger for hvert område.
+description: Slik bruker en plugin calcite_v1 til å kalle Calcite. Her finner du SDK-en og guider for hvert område.
 ---
 
 # Host-API for plugins
@@ -9,13 +9,15 @@ En Calcite-plugin er et native Calx-bibliotek eller en WebAssembly-modul. Begge 
 
 ## SDK-en {#the-sdk}
 
-Plugins skrevet i Calx bruker SDK-en i [`plugins/sdk/`](../../../../../plugins/sdk/). Den har tre moduler.
+Plugins skrevet i Calx bruker SDK-en i [`plugins/sdk/`](../../../../../plugins/sdk/). De fleste plugins trenger tre av modulene.
 
 | Modul | Innhold |
 | --- | --- |
 | `calcite` | Genereres fra skjemaet. Her finner du konstanter som `LOG_LEVEL_INFO` og `CAP_FILES`, poster som `PlayerInfo`, en type for hvert slags handle, for eksempel `Player`, og en konteksttype per virkeområde. Metodene på konteksttypen er funksjonene du kan kalle i det virkeområdet. |
 | `calcite.attrs` | Attributtene `@plugin`, `@on`, `@command`, `@every`, `@override` og resten. De genererer eksportene til pluginen og registrerer hver del ved innlasting. |
 | `calcite.kit` | Håndskrevne hjelpefunksjoner og typer som både attributtene og pluginene bruker, blant annet `Text`, `Event`, `tell`, `reply`, lagrede poster, oppgaver, meldinger og asynkron I/O. |
+
+Itemmodulene, for eksempel `calcite.items`, `calcite.item_types`, `calcite.item_models` og `calcite.equipment`, endrer og lager items. Se [Inventarer](../../docs/plugins/inventories.md) og [Hendelser](../../docs/plugins/events.md). `calcite.abi` har de rå funksjonene som de andre modulene kaller.
 
 Pluginen lister opp delene sine i én `@plugin`-struktur. Hver funksjon med et attributt blir en del med samme navn i UpperCamelCase. Dermed blir `count` til `Count`.
 
@@ -45,16 +47,17 @@ I [Din første native Calx-plugin](../../docs/plugins/first-plugin.md) bygger du
 
 ## Kontekster og virkeområder {#contexts-and-scopes}
 
-Hvert kall kjører i en kontekst som hosten oppretter for kallet. Alle funksjoner tar konteksten som første argument. SDK-en gir hver hendelsesbehandler én av fire konteksttyper. Hver type har bare metodene du kan kalle innenfor virkeområdet. Prøver du å kalle en metode fra feil virkeområde, får du en kompileringsfeil.
+Hvert kall kjører i en kontekst som hosten oppretter for kallet. Alle funksjoner tar konteksten som første argument. SDK-en gir hver hendelseshåndterer én av fem konteksttyper. Hver type har bare metodene du kan kalle innenfor virkeområdet. Prøver du å kalle en metode fra feil virkeområde, får du en kompileringsfeil.
 
 | Virkeområde | Kontekst | Hva kjører her? |
 | --- | --- | --- |
-| region | `RegionCtx` | Hendelser, spillerkommandoer og oppgaver og meldinger for en spiller, entitet eller chunk kjører i regionen de tilhører. Visninger av data i regionen er gyldige til behandleren returnerer. |
+| region | `RegionCtx` | Hendelser, spillerkommandoer, meldinger til en spiller og oppgaver for en spiller eller chunk kjører i regionen de tilhører. Visninger av data i regionen er gyldige til håndtereren returnerer. |
 | global | `GlobalCtx` | Innlasting og utlasting, `@every`-tidtakere, meldinger til den globale instansen og konsollkommandoer. |
-| worldgen | `WorldgenCtx` | Trinnene en leverandør av verdensgenerering utfører for en chunk, på arbeidstrådene for chunker. |
-| net | `NetCtx` | Tilkoblinger utenfor selve spillet, blant annet statusping, innlogging, konfigurasjon og rå pakker. |
+| worldgen | `WorldgenCtx` | Kallene til en leverandør av verdensgenerering: chunktrinnene på arbeidstrådene for chunker, spawnposisjonen og strukturoppslag. |
+| net | `NetCtx` | Nettverkshåndteringen for en tilkobling: statusping, innlogging, konfigurasjon, rå pakker og egendefinerte data. |
+| storage | `StorageCtx` | Kallene til en leverandør av verdenslagring, på en egen arbeidstråd. Se [Lagring av verdener](../../../../../docs/plugins/STORAGE.md). |
 
-Konteksten varer så lenge behandleren kjører. Du kan lagre handles som `Player` og `Task` og sende dem mellom regioner. Et handle til en spiller som har logget av, eller en entitet som er borte, gir `stale_handle`.
+Konteksten varer så lenge håndtereren kjører. Du kan lagre handles som `Player` og `Task` og sende dem mellom regioner. Et handle til en spiller som har logget av, eller en entitet som er borte, gir `stale_handle`.
 
 ## Feil {#errors}
 
@@ -65,10 +68,10 @@ Et kall som mislykkes, gir en `AbiError`. Feltet `code` er en negativ statuskode
 | `unsupported` | Hosten støtter ikke funksjonen eller funksjonaliteten den hører til. |
 | `missing_capability` | Pluginen mangler rettigheten som funksjonen krever. |
 | `wrong_phase` | Funksjonen kan bare brukes ved innlasting, og pluginen er allerede lastet inn. |
-| `stale_context` | Pluginen beholdt konteksten etter at behandleren returnerte. |
+| `stale_context` | Pluginen beholdt konteksten etter at håndtereren returnerte. |
 | `budget_exceeded` | Pluginen brukte opp tidsbudsjettet for ticken eller logget for mye i ett kall. |
 
-Hver veiledning viser statuskodene for kallene den beskriver. Du finner alle kodene i [API-referansen](../../docs/plugins/api/README.md#statuses).
+Hver guide viser statuskodene for kallene den beskriver. Du finner alle kodene i [API-referansen](../../docs/plugins/api/README.md#statuses).
 
 ## Funksjoner og rettigheter {#features-and-capabilities}
 
@@ -81,22 +84,24 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Av de 21 rettighetene får pluginen 9 så snart den ber om dem, blant annet `files`. De 12 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
+Som standard får en plugin alle rettighetene den ber om, med mindre de står under `deny` for den i `plugins/capabilities.toml`.
+
+Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 26 rettighetene på forespørsel, blant annet `files`. De 17 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-[API-referansen](../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som krever godkjenning.
+Med denne innstillingen får en ID i `trusted-plugins` dem uten `grant`, bortsett fra de seks som alltid krever det. [API-referansen](../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel, og reglene står i [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md). Uten innstillingen logger serveren ved oppstart hvilke av de 17 en plugin fikk uten `grant`.
 
 ## Versjoner {#versions}
 
-En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Nye underversjoner legger bare til funksjoner, hendelser og leverandører. Sjekk derfor med `has_feature` før du bruker noe som er nyere enn versjonen pluginen ble bygd med. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
+ABI-et har versjon 1.7. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
 
 ## Status {#status}
 
-Sidene beskriver dagens 1.0-skjema. Det kan komme flere tillegg før 1.0 blir utgitt. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
+Sidene beskriver ABI 1.7. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
 
 ## Sider {#pages}
 

@@ -19,14 +19,14 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 - Ett skalärt resultat skrivs till en utpekare som skickas sist. Ett resultat av typen `str`, `bytes` eller layout skrivs till en buffert som skickas sist som en pekare och en kapacitet: funktionen returnerar resultatets hela längd, och om den är mer än kapaciteten skriver den ingenting och värden behåller bytena för det här anropet (och släpper dem när det slutar), så att anroparen förstorar bufferten och läser dem med `take_result` utan att köra anropet igen. SDK:n gör det själv.
 - Native pluginer anropar genom tabellen `CalciteHostV1` som lämnas till `calcite_v1_bind`, vars platser är i ordning efter funktions-id och tar tabellens `host`-pekare först. WASM-pluginer importerar varje funktion från modulen `calcite_v1` under dess namn. SDK:ns modul `calcite.abi` anropar `calcite_v1_<name>` i båda fallen: dess native shim definierar dem över tabellen, och på `wasm32` är de importerna.
 - Värden anropar bara en plugin genom dess [exporter](#exports), och pluginen hämtar varje anrops indata med `invocation_input`, så värden skriver aldrig oinbjuden i pluginens minne.
-- Varje anrop kontrolleras på samma sätt för native pluginer och WASM-pluginer: att token stämmer exakt med den token som värden skapade för ett pågående anrop, att dess omfång är ett som funktionen tar emot, inläsningsfasen om funktionen kräver den, funktionens funktion (feature) och behörigheten den kräver.
+- Varje anrop kontrolleras på samma sätt för native pluginer och WASM-pluginer: att token stämmer exakt med den token som värden skapade för ett pågående anrop, att dess omfång är ett som funktionen tar emot, laddningsfasen om funktionen kräver den, funktionens funktion (feature) och behörigheten den kräver.
 
 ## Versionshantering {#versioning}
 
-- En plugin som byggts mot huvudversion N läses in på varje värd med huvudversion N (D35). Värden läser `calcite_v1_plugin_abi` först och avvisar en annan huvudversion med ett tydligt meddelande.
-- En delversion lägger bara till: funktioner, händelser, leverantörer, enum-värden, statusar, features och behörigheter, var och en märkt med versionen som lade till den. Funktions-id:n är täta och återanvänds aldrig.
-- En plugin kontrollerar `has_feature` innan den förlitar sig på någon annan funktion än `core`. En funktion från en nyare delversion returnerar `unsupported` på en äldre värd: den native shimmen kontrollerar tabellens `fn_count`, `struct_size` och att platspekarna inte är NULL, och värden länkar en okänd WASM-import till en stubbe som returnerar det.
-- Funktioner som är märkta som protokollbundna läser eller skriver råa paket. En plugin som använder dem anger sitt `protocol`-intervall i `plugin.toml`, och när serverns protokoll ligger utanför det vägrar värden att läsa in den och `/upgrade` vägrar som standard att fortsätta. Allt annat är versionståligt: id:n slås upp efter namn vid inläsningen, och byggs aldrig in i pluginen.
+- En plugin som byggts mot huvudversion N laddas på varje värd med huvudversion N (D35). Värden läser `calcite_v1_plugin_abi` först och avvisar en annan huvudversion med ett tydligt meddelande.
+- En minorversion lägger bara till: funktioner, händelser, leverantörer, enum-värden, statusar, features och behörigheter, var och en märkt med versionen som lade till den. Funktions-id:n är täta och återanvänds aldrig.
+- En plugin kontrollerar `has_feature` innan den förlitar sig på någon annan funktion än `core`. En funktion från en nyare minorversion returnerar `unsupported` på en äldre värd: den native shimmen kontrollerar tabellens `fn_count`, `struct_size` och att platspekarna inte är NULL, och värden länkar en okänd WASM-import till en stubbe som returnerar det.
+- Funktioner som är märkta som protokollbundna läser eller skriver råa paket. En plugin som använder dem anger sitt `protocol`-intervall i `plugin.toml`, och när serverns protokoll ligger utanför det vägrar värden att ladda den och `/upgrade` vägrar som standard att fortsätta. Allt annat är versionståligt: id:n slås upp efter namn vid laddningen, och byggs aldrig in i pluginen.
 
 ## Sidor {#pages}
 
@@ -34,22 +34,22 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | --- | --- |
 | [Kärna](core.md) | ABI-versionen, funktioner, behörigheter, fel, loggning, och indata och utdata för det aktuella anropet. |
 | [Server, tid och slump](server.md) | Speltid, tickens väggklocka, spelarkatalogen, utskick och pluginens egna deterministiska slumpströmmar (D44). |
-| [Id:n med namnrymd](id.md) | Uppslag av id:n med namnrymd till handtag vid körning vid inläsningen, så att kompilerade pluginer aldrig bygger in vanillas numeriska id:n och överlever Minecraft-uppdateringar utan att byggas om. |
+| [Id:n med namnrymd](id.md) | Uppslag av id:n med namnrymd till handtag vid körning vid laddningen, så att kompilerade pluginer aldrig bygger in vanillas numeriska id:n och överlever Minecraft-uppdateringar utan att byggas om. |
 | [Text](text.md) | Textkomponenter, som går över ABI:t som NBT, den kodning som protokollet använder. |
 | [Spelare](player.md) | Spelare efter handtag: namn, platser, meddelanden, teleporteringar, spellägen och anslutningar. |
 | [Entiteter](entity.md) | Entiteter efter handtag, och ögonblicksbilder av entiteter i mängd. |
 | [Världar](world.md) | Världar, höjdkartor, ljud och partiklar, och världar som skapas under körning. |
 | [Block och chunkar](block.md) | Blocktillstånd ett i taget och i stora lådor och chunksektioner, och blockentiteters NBT. |
-| [Inventarier och föremål](inventory.md) | Inventarier efter handtag, virtuella behållare, och föremålsstaplar som NBT. |
+| [Inventarier och föremål](inventory.md) | Inventarier efter handtag, virtuella behållare, och föremålsstackar som NBT. |
 | [Händelser](event.md) | Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som pluginer definierar. |
-| [Kommandon](command.md) | Brigadier-kommandoträd som registreras vid inläsningen, svar till avsändare och konsolkommandon. |
-| [Behörigheter](permission.md) | Behörighetsnoder med standardvärden efter op-nivå, och kontroll av dem. |
+| [Kommandon](command.md) | Brigadier-kommandoträd som registreras vid laddningen, svar till avsändare och konsolkommandon. |
+| [Behörigheter](permission.md) | Behörighetsnoder med standardvärden efter operatörsnivå, och kontroll av dem. |
 | [Varaktig data och sessionsdata](data.md) | NBT-poster som värden äger per spelare, entitet, chunk, värld eller den globala instansen, sparade bredvid världen och i rescue-journalen (D36). |
 | [Konfiguration](config.md) | Pluginens `config.toml`. |
 | [Uppgifter](task.md) | Fördröjda och upprepade uppgifter som följer sin ägare mellan regioner. |
 | [Meddelanden](message.md) | Meddelanden mellan en plugins instanser och till andra pluginer, levererade vid barriären i en fast ordning (D16, D50). |
 | [Tjänster](service.md) | Typade tjänster som en plugin exporterar och andra anropar, native eller WASM. |
-| [Egna register](registry.md) | Egna registerposter som bara kan läggas till, registrerade vid inläsningen, innan världen läses in. |
+| [Egna register](registry.md) | Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in. |
 | [Leverantörer](provider.md) | Anspråk på spelsystem för att omsluta eller ersätta dem, och anrop av nästa leverantör eller vanillas. |
 | [Världsgenerering](worldgen.md) | Ett chunkstegs sektioner, höjdkartor, entiteter och blockentiteter, i en kontext för världsgenerering. |
 | [Virtuella objekt](virtual.md) | Objekt som bara finns i paket och visas för utvalda spelare. |
@@ -59,7 +59,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Resurspaket](resource_pack.md) | Paket som en plugin publicerar medan servern kör, och adressen en spelare hämtar vart och ett från. |
 | [Händelser](events.md) | Varje händelse, dess omfång och dess fält. |
 | [Leverantörer](providers.md) | Varje utbytbart spelsystem och dess åtgärder. |
-| [Typer](types.md) | Enum-typer och layouterna för massposter. |
+| [Typer](types.md) | Enum-typer och layouterna för bulkposter. |
 
 ## Statusar {#statuses}
 
@@ -92,18 +92,18 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | Omfång | Tokenvärde | SDK-typ | Täcker |
 | --- | --- | --- | --- |
 | `region` | 1 | `RegionCtx` | En regions tick: händelser, spelarkommandon, uppgifter på spelare, entiteter och chunkar, och meddelanden till en position. Vyer av allt i regionen är giltiga tills hanteraren returnerar (D16, D50). |
-| `global` | 2 | `GlobalCtx` | Den globala fasen på en tråd: inläsning och urladdning, `@every`-timers, meddelanden till den globala instansen och konsolkommandon. Den når regioner bara via meddelanden. |
+| `global` | 2 | `GlobalCtx` | Den globala fasen på en tråd: laddning och urladdning, `@every`-timers, meddelanden till den globala instansen och konsolkommandon. Den når regioner bara via meddelanden. |
 | `worldgen` | 3 | `WorldgenCtx` | En chunkarbetartråd: ett genereringssteg eller ett anrop till chunklagringen. Tillståndslös, och seedad per världsseed, plugin, chunk och steg, så anrop kan köras i vilken ordning som helst och parallellt. |
 | `net` | 4 | `NetCtx` | En anslutnings nätverkshantering: statusping, inloggning, konfiguration, råa paket och egna payloads, före eller utanför regionens tick. |
 | `storage` | 5 | `StorageCtx` | En låst leverantörsinstans lagringsarbetare. Dess lagringshandtag är inte giltigt i andra anrop. |
 
 ## Kontexttokens {#context-tokens}
 
-Kontexttoken är en `u64` som värden skapar för varje anrop: anropsplatsen i bit 0 till 31, dess löpnummer i bit 32 till 55, omfånget (1 region, 2 global, 3 världsgenerering, 4 nät) i bit 56 till 59, och flaggor i bit 60 till 63, där bit 60 markerar inläsningsfasen. Varje funktion tar den först. En token som inte stämmer exakt med den token som värden skapade för ett pågående anrop ger `stale_context`.
+Kontexttoken är en `u64` som värden skapar för varje anrop: anropsplatsen i bit 0 till 31, dess löpnummer i bit 32 till 55, omfånget (1 region, 2 global, 3 världsgenerering, 4 nät, 5 lagring) i bit 56 till 59, och flaggor i bit 60 till 63, där bit 60 markerar laddningsfasen. Varje funktion tar den först. En token som inte stämmer exakt med den token som värden skapade för ett pågående anrop ger `stale_context`.
 
 ## Handtag {#handles}
 
-Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i bit 32 till 55 och handtagets typ i bit 56 till 63. Noll är nullhandtaget. Ett handtag vars generation inte längre stämmer med dess plats ger `stale_handle`. För ett `registry_entry`-handtag är index postens numeriska id vid körning i dess register, som massbuffertar bär som en `u32`, utom under upptäckten av paket. En egen post i ett register som bygger på paket har då bit 31 satt i sitt index. Dess handtag förblir giltigt för `id_name`; slå upp namnet igen efter inläsningen för det numeriska id:t.
+Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i bit 32 till 55 och handtagets typ i bit 56 till 63. Noll är nollhandtaget. Ett handtag vars generation inte längre stämmer med dess plats ger `stale_handle`. För ett `registry_entry`-handtag är index postens numeriska id vid körning i dess register, som bulkbuffertar bär som en `u32`, utom under upptäckten av paket. En egen post i ett register som bygger på paket har då bit 31 satt i sitt index. Dess handtag förblir giltigt för `id_name`; slå upp namnet igen efter laddningen för det numeriska id:t.
 
 | Typ | Kod | Kan sparas | Är |
 | --- | --- | --- | --- |
@@ -112,7 +112,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `world` | 3 | ja | En inläst värld (en dimension). |
 | `chunk` | 4 | ja | En chunkkolumn, för chunkdata och chunkuppgifter. |
 | `inventory` | 5 | nej | En behållares eller spelares inventarium, eller en virtuell behållare. |
-| `registry_entry` | 6 | ja | En post som är giltig för den här körningen av servern. Dess index är id:t vid körning om inte bit 31 är satt under upptäckten av paket. Slå upp namnet efter inläsningen för det slutliga id:t. |
+| `registry_entry` | 6 | ja | En post som är giltig för den här körningen av servern. Dess index är id:t vid körning om inte bit 31 är satt under upptäckten av paket. Slå upp namnet efter laddningen för det slutliga id:t. |
 | `task` | 7 | ja | En schemalagd uppgift. |
 | `scratch` | 8 | nej | En tillfällig buffert som värden äger och som håller ett stort resultat, läst i delar från en offset med `scratch_read` och frigjord med `scratch_free` (eller när anropet slutar). |
 | `connection` | 9 | nej | En klientanslutning, från handskakningen och framåt. I ett nätanrop anger `0x0900000000000000` (typ 9, generation och plats noll) den aktuella anslutningen. Region- och globala anrop kräver ett levande handtag. |
@@ -134,7 +134,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `dynamic_worlds` | 2 | 1.0 | Skapa och ladda ur världar under körning, med egna generatorer och chunklagring. |
 | `custom_registries` | 3 | 1.0 | Registrering av egna block, blocktillstånd, föremål, datakomponenter, entiteter, blockentiteter, vätskor, menyer, recept, partiklar och ljud innan världen läses in. |
 | `providers` | 4 | 1.0 | Anspråk på utbytbara spelsystem: mobb-AI, vägsökning, spawning, strid, fysik, blockregler, loot, recept, byteshandel, chunklagring, autentisering, behörigheter och vyer per spelare. |
-| `virtual` | 5 | 1.0 | Objekt som bara finns i paket och visas för utvalda spelare: falska block och entiteter, hologram, boss bars, resultattavlor i sidopanelen, lag, poster i spelarlistan, kameror och världsgränser bara för spelaren. Andra typer returnerar `unsupported`. |
+| `virtual` | 5 | 1.0 | Objekt som bara finns i paket och visas för utvalda spelare: falska block och entiteter, hologram, bossmätare, poängtavlor i sidopanelen, lag, poster i tab-listan, kameror och världsgränser bara för spelaren. Andra typer returnerar `unsupported`. |
 | `async_io` | 6 | 1.0 | HTTP utanför ticken, filer i pluginens mapp, en SQLite-databas per plugin och socketar, vars resultat kommer in i ticken som inspelade indata (D21). |
 | `raw_packets` | 7 | 1.0 | Protokollbunden åtkomst till råa paket och handskakningen. En plugin som använder det anger sitt `protocol`-intervall i `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Konfigurationsuppgifter, egna payload-kanaler och ommappning av register per anslutning, för portar av klientmoddar till serversidan. |
@@ -145,7 +145,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 
 ## Behörigheter {#capabilities}
 
-En plugin begär behörigheter i `plugin.toml`. De som ges på begäran behöver inget mer; resten kräver att operatören ger dem i `plugins/capabilities.toml` (D15).
+En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom de som operatören listar under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` behöver de som ges på begäran inget mer. Resten kräver att operatören ger dem där eller, för alla utom sex, litar på pluginen med `trusted-plugins` (D15, D2514).
 
 | Behörighet | Bit | Ges på begäran | Tillåter |
 | --- | --- | --- | --- |
@@ -167,14 +167,14 @@ En plugin begär behörigheter i `plugin.toml`. De som ges på begäran behöver
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
 | `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
-| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Kräver en uttrycklig tilldelning, även för betrodda pluginer. |
+| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
 | `moderation` | 20 | nej | Läsa, skapa och villkorligt ta bort bannlysningar av spelare. |
-| `mine_as_player` | 21 | nej | Begära ytterligare brytningsåtgärder i överlevnad efter att en spelare brutit ett block. |
-| `protect_mining` | 22 | nej | Lägga in veto mot en spelares brytning innan ett block tas bort. Kräver en uttrycklig tilldelning från en operatör, även för betrodda pluginer. |
-| `action_audit` | 23 | nej | Granska data om blockentiteter och inventarier i åtgärdsposter och lägga in veto mot brytning före simuleringen. Även betrodda pluginer behöver en uttrycklig tilldelning. |
-| `udp_listen` | 24 | nej | Lyssna efter UDP-datagram i realtid och svara senaste motparter. Även betrodda pluginer behöver en uttrycklig tilldelning. |
-| `mine_from_origin` | 25 | nej | Tillåter `try_break_as_player` utanför vanlig räckvidd inom 16 block från den ursprungliga brytningen. Kräver uttryckliga operatörstilldelningar för både `mine_as_player` och `mine_from_origin`, även för betrodda pluginer. |
+| `mine_as_player` | 21 | nej | Begära ytterligare brytningsåtgärder i överlevnad efter att en spelare brutit ett block. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `protect_mining` | 22 | nej | Lägga in veto mot en spelares brytning innan ett block tas bort. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `action_audit` | 23 | nej | Granska data om blockentiteter och inventarier i åtgärdsposter och lägga in veto mot brytning före simuleringen. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `udp_listen` | 24 | nej | Lyssna efter UDP-datagram i realtid och svara senaste motparter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `mine_from_origin` | 25 | nej | Tillåter `try_break_as_player` utanför vanlig räckvidd inom 16 block från den ursprungliga brytningen. Kräver också `mine_as_player`. Med `require-trusted-plugins=true` krävs uttryckliga tilldelningar för båda, även för betrodda pluginer. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
@@ -212,6 +212,6 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | --- | --- | --- | --- |
 | `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | ABI-versionen som pluginen byggdes mot, som `major << 16 \| minor`. | Läses före allt annat. En plugin vars huvudversion skiljer sig från värdens avvisas med ett tydligt meddelande (D35). |
 | `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | Pluginens ABI-version vid framgång, eller 0 om tabellen är ogiltig eller dess huvudversion skiljer sig. | Bara för native pluginer. Ger pluginen värdtabellen, som SDK:ns native shim behåller och anropar genom. Värden anropar den en gång, efter `calx_init` och före `on_load`. Bara för native pluginer. |
-| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | Noll eller mer vid framgång; en negativ status får inläsningen att misslyckas, och värden loggar det. | Pluginens inläsning, i en global kontext i inläsningsfasen: registrera kommandon, behörigheter, händelser, register, leverantörer och tjänster här. |
+| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | Noll eller mer vid framgång; en negativ status får laddningen att misslyckas, och värden loggar det. | Pluginens laddning, i en global kontext i laddningsfasen: registrera kommandon, behörigheter, händelser, register, leverantörer och tjänster här. |
 | `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | Noll eller mer vid framgång. | Pluginens urladdning, i en global kontext, före en omladdning, en hot restarts överlämning eller avstängning. Data som värden äger stannar hos värden. |
 | `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | Noll eller mer vid framgång; en negativ status räknas som ett fel mot automatisk inaktivering (D25). | Varje annat anrop från värden till pluginen: händelser, kommandon, uppgifter, meddelanden, leverantörsåtgärder, tjänster, slutförda asynkrona åtgärder, paket och konfigurationsuppgifter. |

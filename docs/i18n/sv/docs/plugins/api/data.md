@@ -11,7 +11,7 @@ NBT-poster som värden äger per spelare, entitet, chunk, värld eller den globa
 
 ## data_read
 
-Läser en sparad post. Värden äger bytena, så de flyttar med sin ägare mellan regioner och överlever omladdningar.
+Läser en sparad post. Värden äger bytena, så de flyttar med sin ägare mellan regioner och överlever omladdningar. En entitets poster fungerar inte ännu: varje entitetsnyckel returnerar `stale_handle`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ Resultat: `bytes`. Posten som en NBT-compound, tom om det inte finns någon änn
 
 ## data_write
 
-Skriver en sparad post, som sparas med världens automatiska sparande och journalförs i rescue-journalen.
+Skriver en sparad post, som sparas med världens autosparning och journalförs i rescue-journalen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

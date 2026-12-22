@@ -110,7 +110,7 @@ Resultat: `bytes`. NBT-compounden.
 
 ## block_entity_nbt_merge
 
-Slår ihop NBT med en blockentitet, som `/data merge block` gör, och synkar den till klienterna.
+Slår ihop NBT med en blockentitet, som `/data merge block` gör, och synkar den till klienterna. Utan `console` returneras `denied` för kommandoblock, läspulpeter, skyltar, hängande skyltar, spawners och trial spawners, vars data vanilla bara låter operatörer sätta. Returnerar `budget_exceeded` över 1 MiB.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -212,7 +212,7 @@ Resultat: [`handle:scratch`](README.md#handles). Bufferten som håller NBT-compo
 
 ## container_set_loot_table
 
-Sätter den ej slumpade loottabellen och seeden för en inläst blockbehållare i den här regionen. Tillämpas som en ändring av blockentitetsdata i blockskrivningsordning efter ett lyckat anrop, och ersätter dess sparade föremål. Loot slumpas som vanligt vid första åtkomsten. Samma anrop kan först placera behållaren med block_set.
+Sätter den ej slumpade loot-tabellen och seeden för en inläst blockbehållare i den här regionen. Tillämpas som en ändring av blockentitetsdata i blockskrivningsordning efter ett lyckat anrop, och ersätter dess sparade föremål. Loot slumpas som vanligt vid första åtkomsten. Samma anrop kan först placera behållaren med block_set.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -226,7 +226,7 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den här regionens värld. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Den lootbara blockbehållarens position. |
-| `table` | `str` | Ett resurs-id för en loottabell. En utelämnad namnrymd betyder minecraft. |
+| `table` | `str` | Ett resurs-id för en loot-tabell. En utelämnad namnrymd betyder minecraft. |
 | `seed` | `i64` | Seeden, eller noll för att använda den vanliga slumpkällan. |
 
 Returnerar 0 vid framgång.

@@ -48,7 +48,7 @@ Result: `str`. The ID.
 
 ## id_in_tag
 
-Whether a registry entry is in a tag, as data packs define it now.
+Whether a registry entry is in a tag, as data packs define it now. Not in the host yet: it returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -5,16 +5,6 @@ description: 用 Calx 原生库及其清单创建、检查和安装 .calcite 压
 
 # 打包原生插件
 
-## 通过 MCP 发布
-
-登录目录账号后签发创作者密钥。HTTP 客户端向 `POST /mcp` 发送 Bearer 令牌。若使用 stdio，运行 `calx build src/directory/agent.calx -o build/directory-agent`。提供完整的 MCP URL、密钥文件的绝对路径和专用可信包目录的绝对路径。除本机环回外，请使用 HTTPS。
-
-用 `create_project` 创建私有草稿，编辑或上传前用 `get_project` 读取当前修订号。用 `upload_release` 发送 Base64 归档，或用 stdio 的 `upload_file` 指定 `.calcite` 文件名。草稿不会保留插件 ID，也不会更改签名后的目录条目。
-
-用 `update_project` 修改条目名称、摘要、Markdown 描述、分类、标签、链接和各语言译文（`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv`）。`delete_project` 只能删除私有草稿，不能删除已发布的版本。用 `list_releases`、`get_release` 和 `list_events` 查看审核状态与反馈。只有商店管理员可以批准或发布版本。
-
-首个版本获批后，用 `list_media` 查看媒体的摘要值和审核状态。用 `upload_media` 提交 `icon` 图标、`gallery` 图片或 `trailer` 视频，提供一个可直接访问、不重定向的公开 HTTPS `url`，或提供 `base64` 字符串。图片需要 `alt` 文本。媒体仍须审核，除非商店管理员已认证你的账号：已认证账号上传的版本和媒体会直接获批并发布。以 PNG 提交的像素画会按整数倍放大，保持清晰。新图标或视频获批后会替换旧文件。更换图库图片时先上传新图，再用 `delete_media` 删除旧图；图库已满时先删除一张。用 `order_media` 按摘要值调整图片顺序，用 `focus_media` 设置横幅裁剪位置。
-
 在 `plugins/` 之外新建一个目录，放入已为 Linux x86-64 编译好的 Calx 插件（`libhello.so`）和对应的 UTF-8 清单 `plugin.toml`。下面是示例清单。打包自己的插件时，请保留原有的 ID、版本、API 版本、依赖项和能力声明。
 
 ```toml
@@ -61,7 +51,7 @@ players = "no_client_install"
 - `license`：该版本的许可证，写成不超过 256 字节的 SPDX 许可证表达式，例如 `MIT` 或 `Apache-2.0 OR MIT`。模组移植版的上游许可证仍写在 `license_or_permission` 中。
 - `notes`：该版本的更新内容，不超过 2000 个字符，可以分多行。
 - `description_file`：压缩包 `assets/` 目录中的一个 Markdown 文件，例如 `assets/description.md`，用于在插件目录页面介绍插件。它必须是 UTF-8，不超过 20000 个字符，除制表符和换行外，遵循与其他文本相同的字符规则。插件目录在上传时检查它，并在条目旁显示，但它不属于签名的条目。
-- `translations_file`：`assets/` 中的可选 UTF-8 JSON 文件，例如 `assets/translations.json`。Studio 可以将其与展示信息表一起导出。使用 `en`、`zh`、`ja`、`es`、`pt`、`nb` 或 `sv` 作为语言键，例如 `{"zh":{"summary":"保存你的家园"}}`。每种语言都可以分别覆盖 `name`、`summary` 和 Markdown 描述（`description`）。未填写的字段使用默认文本。插件目录随压缩包一起验证和审核翻译，并将它们独立于签名条目发布。
+- `translations_file`：`assets/` 中的可选 UTF-8 JSON 文件，例如 `assets/translations.json`。Studio 可以将其与展示信息表一起导出。使用 `en`、`zh`、`ja`、`es`、`pt`、`nb` 或 `sv` 作为语言键，例如 `{"es":{"summary":"Guarda tus hogares"}}`。每种语言都可以分别覆盖 `name`、`summary` 和 Markdown 描述（`description`）。未填写的字段使用默认文本。插件目录随压缩包一起验证和审核翻译，并将它们独立于签名条目发布。
 - `commands`：插件命令的用法，显示在插件目录页面上：最多 16 条，不能重复，每条不超过 128 个字符，并以 `/` 和命令名开头，例如 `/home set <name>`。
 - `trailer`：一个指向插件视频页面的 `https://` 链接，必须带路径，规则与 `homepage` 相同。插件目录页面链接到它，但不播放它。与介绍一样，`commands` 和 `trailer` 不属于签名的条目。
 - `[[directory.compatibility]]`（至少一行）：该版本支持的 Minecraft 版本和协议，以及它运行所需的 Calcite 版本。如果 `plugin.toml` 设置了 `mc_version` 或 `protocol`，每一行都必须与之一致。`players` 为 `no_client_install`，或者是一个 `[directory.compatibility.players]` 表，写明玩家需要安装的模组：`mod`、`mod_version`、`loader`、`loader_version`，以及可选的 `dependencies` 表（模组名称和版本）。条目中的每一行都会带上 `[dependencies]` 中的硬依赖。
@@ -116,14 +106,24 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 停止服务器后，只将 `package.calcite` 复制到服务器目录下的 `plugins/hello.calcite`，不要解压。为免重复发现同一插件，请将相同 ID 的独立库文件、源码目录和旧版插件包放在 `plugins/` 之外。
 
-启动服务端。默认优先为未列入信任列表的包运行 `plugin.wasm`。启用 `require-trusted-plugins=true` 时，若要运行原生库，请将清单中的 ID 加入 `trusted-plugins`，或通过 `wasm-plugins` 选择 WASM。`trusted-source-plugins` 只允许在本地从源码构建。
+启动服务端。默认情况下，未列入信任列表的包如果带有 `plugin.wasm` 就运行它，否则运行原生库。启用 `require-trusted-plugins=true` 时，若要允许运行原生库，请将清单中的 ID 加入 `trusted-plugins`，或通过 `wasm-plugins` 选择 WASM 构建。`trusted-source-plugins` 只允许在本地以 `--safe-only` 从源码构建。见 [calcite.properties](../guide/configuration.md#plugins)。
 
-打开库文件时就可能执行原生代码。`trusted-plugins` 会授予插件请求的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 外的全部能力，且信任的是 ID，而非特定文件。只有确认该二进制文件可信时，才将其 ID 加入以逗号分隔的列表（列表为空时写作 `trusted-plugins=hello`）。每次替换文件后，请先验证新文件再重启。查看启动日志，确认 `hello` 使用原生运行时加载。
+原生代码没有沙箱隔离，打开库文件时就可能开始执行。默认情况下，每个插件都会获得它申请的能力，无论是否列入信任列表。设为 `require-trusted-plugins=true` 时，`trusted-plugins` 会授予插件申请的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 外的全部能力。它信任的是 ID，而非特定文件。安装任何原生二进制文件之前都要先验证，替换文件时也一样。
 
-## 玩家头衔
+## 玩家头衔 {#player-ranks}
 
 原生和 WASM 插件可使用 `player_join` 或全局 `tick_start`。成功回调中的更改会在游戏刻开始前依次生效。请使用事件或 `server_players` 提供的玩家句柄。每项临时设置只有最后写入的插件才能清除。
 
 - 申请 `virtual` 后，`player_set_prefix(player, "[Mod] ")` 可为签名聊天中的发送者名称和玩家列表中的名称添加前缀，并在头顶名称上方显示独立标签。签名正文和队伍规则不变。传入 `""` 即可清除。
 - 申请 `world_write` 后，用 `team_create("blue")` 和 `team_format("blue", 9, "[B] ", "!")` 创建并设置持久队伍。`player_set_team(player, "blue")` 会替换原队伍，传入 `""` 即可退队。`team_remove("blue")` 会删除队伍。颜色范围为 0 到 15，-1 表示重置。
-- 名为 `ranks` 的插件须申请 `session_op`，并在 `plugins/capabilities.toml` 的 `[plugins.ranks]` 下设置 `grant = ["session_op"]`。仅有 `player_admin` 不够。`player_set_op_level(player, 0)` 暂停管理员权限。等级 1 到 4 可授予执行命令的权限，某些命令能造成持久更改。调用 `player_clear_op_level(player)`、断开连接或卸载插件时，会恢复 `ops.json` 中的当前等级。临时等级不会保存。
+- 使用 `player_set_op_level` 须申请 `session_op`。仅有 `player_admin` 不够。设为 `require-trusted-plugins=true` 时，名为 `ranks` 的插件还需要在 `plugins/capabilities.toml` 的 `[plugins.ranks]` 下设置 `grant = ["session_op"]`。`player_set_op_level(player, 0)` 暂停管理员权限。等级 1 到 4 可授予执行命令的权限，某些命令能造成持久更改。调用 `player_clear_op_level(player)`、断开连接或卸载插件时，会恢复 `ops.json` 中的当前等级。临时等级不会保存。
+
+## 通过 MCP 发布 {#publish-through-mcp}
+
+登录目录账号后签发创作者密钥。HTTP 客户端向 `POST /mcp` 发送 Bearer 令牌。若使用 stdio，运行 `calx build src/directory/agent.calx -o build/directory-agent`。提供完整的 MCP URL、密钥文件的绝对路径和专用可信包目录的绝对路径。除本机环回外，请使用 HTTPS。
+
+用 `create_project` 创建私有草稿，编辑或上传前用 `get_project` 读取当前修订号。用 `upload_release` 发送 Base64 归档，或用 stdio 的 `upload_file` 指定 `.calcite` 文件名。草稿不会保留插件 ID，也不会更改签名后的目录条目。
+
+用 `update_project` 修改条目名称、摘要、Markdown 描述、分类、标签、链接和各语言译文（`en`、`zh`、`ja`、`es`、`pt`、`nb`、`sv`）。`delete_project` 只能删除私有草稿，不能删除已发布的版本。用 `list_releases`、`get_release` 和 `list_events` 查看审核状态与反馈。只有商店管理员可以批准或发布版本。
+
+首个版本获批后，用 `list_media` 查看媒体的摘要值和审核状态。用 `upload_media` 提交 `icon` 图标、`gallery` 图片或 `trailer` 视频，提供一个可直接访问、不重定向的公开 HTTPS `url`，或提供 `base64` 字符串。图片需要 `alt` 文本。媒体仍须审核，除非商店管理员已认证你的账号：已认证账号上传的版本和媒体会直接获批并发布。以 PNG 提交的像素画会按整数倍放大，保持清晰。新图标或视频获批后会替换旧文件。更换图库图片时先上传新图，再用 `delete_media` 删除旧图；图库已满时先删除一张。用 `order_media` 按摘要值调整图片顺序，用 `focus_media` 设置横幅裁剪位置。

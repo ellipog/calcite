@@ -5,13 +5,13 @@ description: 保持全体玩家在线的热重启、崩溃后一秒内恢复游�
 
 # 托管 Calcite
 
-Calcite 基于 [MIT 许可证](../LICENSE)开源。任何个人、服务商或控制面板都可以自由运行或提供 Calcite 托管服务，无需额外授权或登记。分发副本时请按照 MIT 许可证要求随附 `LICENSE` 与 `NOTICE` 文件。
+Calcite 基于 [MIT 许可证](../../../../LICENSE)开源。任何个人、服务商或控制面板都可以自由运行或提供 Calcite 托管服务，无需额外授权或登记。分发副本时请按照 MIT 许可证要求随附 `LICENSE` 与 `NOTICE` 文件。
 
 有关插件目录和发布站点，请参阅 [Store 运维指南](../../../store-operations.md)（英文）。
 
 ## 热重启 {#hot-restarts}
 
-热重启会用一个新的服务端进程（可以是新版本构建，也可以是同一份可执行文件）替换正在运行的进程，同时保持所有玩家不断线。玩家不会看到加载界面，也无需重新接收已加载的区块——世界只会短暂暂停片刻，体感类似一次轻微卡顿，随后游戏继续。
+热重启会用一个新的服务端进程（可以是新版本构建，也可以是同一份可执行文件）替换正在运行的进程，同时保持所有玩家不断线。玩家不会看到加载界面，也无需重新接收已加载的区块。世界只会短暂暂停片刻，体感类似一次轻微卡顿，随后游戏继续。
 
 触发热重启的方式：
 
@@ -22,12 +22,12 @@ Calcite 基于 [MIT 许可证](../LICENSE)开源。任何个人、服务商或�
 
 SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
-热重启需要 Linux 或 macOS，目前在 Linux 上经过完整测试。在 Windows 上，或当服务端开启输入录制（`record-inputs`）时，`restart` 会改为执行转移重启（见下文）。
+热重启需要 Linux 或 macOS，目前在 Linux 上经过完整测试。在 Windows 上、当服务端开启输入录制（`record-inputs`）时，以及有玩家通过转换其协议版本的插件连接时，`restart` 会改为执行转移重启（见下文）。
 
 ### 执行过程 {#what-happens}
 
-1. 对于原地热重启，旧服务端在继续推进游戏刻的同时，立即以 `--prewarm` 参数将新程序作为子进程启动。子进程继承监听套接字、当前世界中每位玩家的套接字、进程保持器通道以及一条私有控制通道。启动子进程前，旧服务端会为子进程会读取、且运行中的服务端可能改写的文件留存快照（`server.properties`、`calcite.properties`、`ops.json`、`whitelist.json`、`banned-players.json`、`banned-ips.json` 和 `usercache.json`）。子进程打开世界目录但不获取世界锁，不改写 `server.properties`，并暂存自身日志输出。它会完成所有在旧服务端运行期间不会变化的数据初始化（数据包、注册表、世界生成器、方块与生物数据、物品编解码器及战利品表），然后通过控制通道报告预热完成并等待。若在预热期间收到 `stop`，会取消预热并终止子进程；若收到新的 `restart`，则会等待。
-2. 子进程报告预热完成后，旧服务端才进入冻结状态。若开启了 `restart-messages`，玩家快捷栏上方会提示 `"Restarting… back in a moment"`。默认情况下不会向玩家提示热重启。服务端停止推进游戏刻并停止读取玩家发来的数据，客户端随后发送的数据会暂留在操作系统缓冲区中。已读入但尚未处理的数据包会先像下一刻那样处理完毕，自上一刻以来的方块变动也会发出。同时服务端停止接收新连接，新连接会在系统监听队列中等待接手的进程处理。所有玩家当前打开的容器界面会被关闭，光标上或合成格中的物品自动退回背包。尚处于登录或配置阶段的连接会被告知稍后重新加入。
+1. 对于原地热重启，旧服务端在继续推进游戏刻的同时，立即以 `--prewarm` 参数将新程序作为子进程启动。子进程继承监听套接字、当前世界中每位玩家的套接字、进程保持器通道以及一条私有控制通道。启动子进程前，旧服务端会为子进程会读取、且运行中的服务端可能改写的文件留存快照（`server.properties`、`calcite.properties`、`ops.json`、`whitelist.json`、`banned-players.json`、`banned-ips.json` 和 `usercache.json`）。子进程打开世界目录但不获取世界锁，不改写 `server.properties`，并暂存自身日志输出。它会完成所有在旧服务端运行期间不会变化的数据初始化（数据包、注册表、世界生成器、方块与生物数据、物品编解码器及战利品表），然后通过控制通道报告预热完成并等待。与此同时，旧服务端会保存自上次保存以来发生变动的区块，最长 15 秒，以减少冻结后需要保存的内容。若在预热期间收到 `stop`，会取消预热并终止子进程；若收到新的 `restart`，则会等待。
+2. 子进程报告预热完成且上述保存结束后，旧服务端才进入冻结状态。若开启了 `restart-messages`，玩家快捷栏上方会提示 `"Restarting… back in a moment"`。默认情况下不会向玩家提示热重启。服务端停止推进游戏刻并停止读取玩家发来的数据，客户端随后发送的数据会暂留在操作系统缓冲区中。已读入但尚未处理的数据包会先像下一刻那样处理完毕，自上一刻以来的方块变动也会发出。同时服务端停止接收新连接，新连接会在系统监听队列中等待接手的进程处理。所有玩家当前打开的容器界面会被关闭，光标上或合成格中的物品自动退回背包。尚处于登录或配置阶段的连接会被告知稍后重新加入。
 3. 服务端按 `stop` 的标准保存整个世界，但不卸载数据：包括玩家、区块、实体、兴趣点、世界数据及 `level.dat`。服务端会等待所有数据落盘（最长 30 秒），期间每隔 10 秒向客户端发送一次时间同步包，防止缓慢存盘导致客户端超时断线；存盘完成后再发送一次时间包。此后旧服务端不再读写任何世界文件（包括世界生成），除非重启失败恢复运行，届时会重新读取。旧服务端的救援日志会像正常停机一样先被清除，新进程则启动自己的救援日志；若旧服务端恢复运行，也会重新开启其救援日志。随后旧服务端释放世界锁。
 4. 在向已预热的子进程发送交接数据之前，旧服务端会检查当前世界中的所有玩家是否都已在预热启动时移交给了子进程，并核对前述快照文件自启动以来均未发生变化。若有玩家在预热期间离开，旧服务端会先告知对应的套接字编号，让子进程将其关闭。随后旧服务端通过控制通道传送每位玩家的完整连接状态：双向传输中的实时加密状态、压缩阈值、已到达但未读的数据包、已写入但操作系统尚未取走的待发字节（由子进程优先发出）、心跳（keep-alive）状态、玩家实体 ID、客户端已持有的区块列表、待确认的传送与方块更改、正在挖掘的方块、容器 ID、聊天会话与签名链、客户端保存的聊天签名以及物品冷却时间。
 5. 收到交接数据后，子进程先关闭已离开玩家的套接字，输出此前暂存的日志，写入 `server.properties`，获取世界锁，并重新读取冻结后的 `level.dat`。如果世界的启用或禁用数据包列表、启用的特性或世界生成器配置自开始预热后发生了变化，子进程会报告原因并退出，让旧服务端继续运行。确认无误后，子进程才读取已保存的世界数据（游戏规则、计分板、袭击等）与玩家数据，确保不会读到冻结存盘前的陈旧内容。随后它为每位玩家准备好周边区块与进度并宣告就绪。如果子进程无法继续运行（例如管理服务器配置有误，或需要升级世界存档格式），会在写入世界文件前报告失败原因。在获准接管之前，除旧服务端外没有任何进程读写玩家套接字。
@@ -59,7 +59,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 ### 耗时 {#how-long-it-takes}
 
-新进程会在旧服务端仍在运行时启动，待新进程报告预热完成后旧服务端才冻结（[D2268](decisions.md)）。因此玩家等待的是存盘与交接，而不是新服务端的启动时间。
+新进程会在旧服务端仍在运行时启动，待新进程报告预热完成后旧服务端才冻结（[D2268](../../../decisions.md)）。因此玩家等待的是存盘与交接，而不是新服务端的启动时间。
 
 以下数据由 `src/rig/hot_restart.calx` 在 release 构建上测得，环境为 WSL 2 下运行 Linux 的 Docker 容器（16 线程，机器无其他负载）：2 名玩家以正版、加密、压缩方式进入新建超平坦世界（视距 4）。“冻结至交接”指服务端日志记录的从旧服务端停止刻循环到新进程接管玩家的耗时，取 6 次运行的中位数。
 
@@ -85,7 +85,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | --- | --- | --- |
 | `hot-restart` | `true` | 设为 `false` 时，`restart` 会改为通过转移数据包将玩家送往新进程 |
 | `restart-binary` | 空 | 重启时启动的程序路径，每次重启都会重新读取。留空则使用服务端启动时的原路径 |
-| `restart-into-from-rcon` | `false` | 是否允许 RCON 执行 `restart into <path>`，仅在启动时读取 |
+| `restart-into-from-rcon` | `false` | 是否允许 RCON 执行 `restart into <path>`、`update` 和 `upgrade`，仅在启动时读取 |
 | `restart-messages` | `false` | 是否在快捷栏上方提示玩家正在重启、已恢复及耗时、或重启失败（文案见下方配置） |
 | `restart-message-start` | `Restarting… back in a moment` | 服务端冻结时显示的提示，留空则不显示 |
 | `restart-message-back` | `Back! (restart took {ms} ms)` | 新进程接管后显示的提示，`{ms}` 会替换为实际耗时，留空则不显示 |
@@ -122,7 +122,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | 数据包或新构建带来的标签、配方与进度变化 | 重新下发标签、配方、配方书与进度 |
 | 其他游戏内状态 | 重新同步玩家列表（Tab 栏）、时间、天气、出生点、刻速率、生命值、经验、状态效果、属性、Boss 血条、命令与背包 |
 
-以下配置项不涉及通知客户端，直接在新进程启动时生效：`allow-flight`、`broadcast-console-to-ops`、`broadcast-rcon-to-ops`、`chat-spam-threshold-seconds`、`command-spam-threshold-seconds`、`enable-status`、`entity-broadcast-range-percentage`、`function-permission-level`、`hide-online-players`、`log-ips`、`max-chained-neighbor-updates`、`max-tick-time`、`pause-when-empty-seconds`、`player-idle-timeout`、`rate-limit`、`region-file-compression`、`spawn-protection`、`sync-chunk-writes`、`text-filtering-config`、`text-filtering-version`；监听器配置 `enable-query`、`query.port`、`enable-rcon`、`rcon.port`、`rcon.password`、`management-server-*`、`status-heartbeat-interval`；以及 `calcite.properties` 中的所有设置：`console-style`、`console-dashboard`、`chunk-send-cap`、`chunk-send-multiplier`、`chunk-send-boost`、`chunk-send-batches`、`player-chunk-loads`、`chunk-workers`、`hot-restart`、`restart-binary`、`restart-messages` 及其提示文本、`restart-rejoin-message`、`restart-timeout`、`restart-into-from-rcon`、`restart-transfer-address`、`level-random-seed`、`rig-gate`、`rescue-journal`、`rescue-interval-ticks`、`rescue-journal-max-mb`、`hide-ores` 及其 `hide-ores-*` 设置。
+以下配置项不涉及通知客户端，直接在新进程启动时生效：`allow-flight`、`allowed-connection-ids`、`broadcast-console-to-ops`、`broadcast-rcon-to-ops`、`chat-spam-threshold-seconds`、`command-spam-threshold-seconds`、`enable-legacy-status`、`enable-status`、`entity-broadcast-range-percentage`、`function-permission-level`、`hide-online-players`、`key-rotation-period-seconds`、`log-ips`、`max-chained-neighbor-updates`、`max-tick-time`、`pause-when-empty-seconds`、`player-idle-timeout`、`rate-limit`、`region-file-compression`、`spawn-protection`、`status-contact-details`、`sync-chunk-writes`、`text-filtering-config`、`text-filtering-version`；监听器配置 `enable-query`、`query.port`、`enable-rcon`、`rcon.port`、`rcon.password`、`management-server-*`、`status-heartbeat-interval`；以及 `calcite.properties` 中本节其他各表未列出的所有设置。`crash-guard` 和 `crash-keep-players` 仅在你启动的进程启动时读取，因此重启不会改变它们。
 
 **对已在线玩家保持原状。** 已有连接沿用登录时协商的值，新值仅对之后新登录的玩家生效：
 
@@ -152,7 +152,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 `level-seed`、`level-type`、`generator-settings`、`generate-structures`、`initial-enabled-packs` 和 `initial-disabled-packs` 仅在创建新世界时生效，对已有世界没有影响。`use-native-transport` 和 `enable-jmx-monitoring` 在 Calcite 中不起作用。
 
-只有在进程间完全无法移交连接时，服务端才会送走玩家：客户端协议版本不兼容（例如升级到新的游戏版本）、新进程无法解析交接数据格式、手动执行了 `restart transfer`、运行在 Windows 平台，或开启了输入录制（`record-inputs`）。控制台会在重启日志中写明原因，随后玩家会通过转移数据包自动重连，或在 `accepts-transfers` 关闭时收到重连提示（见下文）。
+只有在进程间完全无法移交连接时，服务端才会送走玩家：客户端协议版本不兼容（例如升级到新的游戏版本）、新进程无法解析交接数据格式、手动执行了 `restart transfer`、有玩家通过转换其协议版本的插件连接、由存储插件保存的世界仍有待完成的恢复、运行在 Windows 平台，或开启了输入录制（`record-inputs`）。控制台会在重启日志中写明原因，随后玩家会通过转移数据包自动重连，或在 `accepts-transfers` 关闭时收到重连提示（见下文）。
 
 ### 进程保持器 {#the-holder}
 
@@ -189,7 +189,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 ## 通过转移重启 {#restarting-by-transfer}
 
-当重启无法将玩家连接直接移交给新进程时，Calcite 会使用原版的转移（transfer）数据包将每位玩家引导回服务器，而非直接踢出。这种情况发生在：热重启的新构建无法读取旧版本状态或协议版本不匹配、执行了 `restart transfer`、在 Windows 上运行，或开启了输入录制。其他一切配置变更均由热重启直接应用于在线玩家（见上文）。新进程启动失败不会触发转移——旧服务端会接回玩家继续运行。在热重启过程中，旧服务端会等到新进程稳定运行 3 秒后才送走玩家；如果新进程提前失败，玩家仍在旧服务端中。转移时玩家只会短暂看到“正在连接至服务器”界面，随后回到原位，玩家本人和其他人都不会看到加入或离开提示。
+当重启无法将玩家连接直接移交给新进程时，Calcite 会使用原版的转移（transfer）数据包将每位玩家引导回服务器，而非直接踢出。这种情况发生在：热重启的新构建无法读取旧版本状态或协议版本不匹配、执行了 `restart transfer`、有玩家通过转换其协议版本的插件连接、在 Windows 上运行，或开启了输入录制。其他一切配置变更均由热重启直接应用于在线玩家（见上文）。新进程启动失败不会触发转移：旧服务端会接回玩家继续运行。在热重启过程中，旧服务端会等到新进程稳定运行 3 秒后才送走玩家；如果新进程提前失败，玩家仍在旧服务端中。转移时玩家只会短暂看到“正在连接至服务器”界面，随后回到原位，玩家本人和其他人都不会看到加入或离开提示。
 
 执行流程：
 
@@ -240,7 +240,7 @@ Cookie 被拒绝时，日志会记录原因，玩家将按普通流程进入游�
 
 如果二进制更新或回滚中断，不要手动换上旧版可执行文件。旧版可能无法识别交换日志，因此拒绝启动。降级之前，先让能识别该日志的版本完成恢复。不要删除日志，因为可执行文件与 Wasmtime 库可能不匹配。
 
-`upgrade` 会在世界备份之后、下载任何内容之前，把 `plugins/` 和 `plugins-data/` 复制到 `backups/pre-upgrade-<from>-<timestamp>-plugins/`。每个文件写入后都会重新读取并用 SHA-256 校验，文件夹中的 `plugin-set.txt` 记录了每个文件的 SHA-256 和大小。复制与世界备份一样在服务端运行时进行，因此插件当时正在写入的文件可能只复制到一半。复制失败时升级会停止，正在使用的内容不会有任何改变。
+`upgrade` 会在世界备份之后、更换服务端程序之前，把 `plugins/` 和 `plugins-data/` 复制到 `backups/pre-upgrade-<from>-<timestamp>-plugins/`。如果有插件以 WASM 运行，此时目标版本已经下载好，用于按其 Wasmtime 库检查这些插件。每个文件写入后都会重新读取并用 SHA-256 校验，文件夹中的 `plugin-set.txt` 记录了每个文件的 SHA-256 和大小。复制与世界备份一样在服务端运行时进行，因此插件当时正在写入的文件可能只复制到一半。复制失败时升级会停止，正在使用的内容不会有任何改变。
 
 升级留下的备份不会被自动恢复。要回到升级前，停止服务端，手动把世界备份和插件备份作为一个整体一起恢复：世界文件夹来自 `backups/pre-upgrade-<from>-<timestamp>/`，`plugins` 和 `plugins-data` 来自 `backups/pre-upgrade-<from>-<timestamp>-plugins/`，用它们替换 `plugins/` 和 `plugins-data/`（先把当前的移到别处）。只恢复其中一个，插件数据就会和世界对不上。`upgrade` 保存备份时会写出这两个文件夹。
 
@@ -309,7 +309,7 @@ Cookie 被拒绝时，日志会记录原因，玩家将按普通流程进入游�
 
 Calcite 维护了一份救援日志（rescue journal），使崩溃时仅损失极短时间内的操作而非自上次自动保存以来的全部进度，并彻底杜绝物品复制或凭空消失。这是相对原版的一项刻意改进。
 
-每隔四分之一秒，在某个游戏刻结束时，服务端会将该刻产生的所有变更作为一个一致性快照写入服务端目录下的 `rescue/<level-name>/`（位于世界目录旁而非世界目录内）：
+每隔四分之一秒，在某个游戏刻结束时，服务端会将发生的变更写入服务端目录下的 `rescue/<level-name>/`（位于世界目录旁而非世界目录内）。如果 `level-name` 是路径、以 `.` 或空格结尾，或含有 Windows 不允许在名称中使用的字符（例如 `:`），则改用 `rescue-paths/<SHA-256 of level-name>/`，即以 `level-name` 的 SHA-256 命名的文件夹。对这样的世界，下文的 `rescue/<level-name>/` 均指该文件夹。写入的内容是同一游戏刻结束时的一致性快照：
 
 - 玩家数据：位置、背包、末影箱、经验、状态效果与骑乘状态，外加每 30 秒记录一次进度与统计信息；
 - `level.dat` 及发生变动的已保存数据：计分板、地图、命令存储、袭击、世界边界、时间等；
@@ -332,7 +332,7 @@ Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 
 
 一组日志中的任何一份都可能保存着某个区块的最新记录，因此这些日志会一起释放。在移动第一份之前，服务端会写入 `rescue/<level-name>/retiring.bin`，其中记录每份日志的名称、大小、SHA-256 以及它们的去处，并在移动完最后一份后删除该文件。发现该文件的启动会先完成这些日志的移动，再做其他事情，并在控制台说明。此后被改动的日志会保留下来，并像其他日志一样恢复。无法移动的日志会被删除，控制台会说明这一点。如果 `retiring.bin` 无法读取或属于另一个世界，服务端不会启动，也不会移动任何内容。如果其中列出的某份日志无法读取，或既无法移动也无法删除，服务端不会启动：已移动的日志保持原处，`retiring.bin` 会保留，下次启动会完成其余部分。两种情况下，控制台都会说明该怎么做。
 
-对任何世界，无论是否有这样的插件，只要 `rescue/<level-name>/` 存在但无法读取，服务端就不会启动，也不会更改任何内容，以免把日志当作已丢失：请让它成为服务端可以读取的文件夹，然后重新启动。如果该文件夹中有为另一个世界开始的 `recovering-<id>/`，服务端同样不会启动，例如两个 `level-name` 共用一个救援文件夹（`world:2` 和 `world_2` 都使用 `rescue/world_2/`），或该文件夹是从另一台服务端复制来的：请先启动那个世界，让它的恢复完成，或从同一份备份中一起恢复此世界的文件夹（含其存储）和 `rescue/<level-name>/`。
+对任何世界，无论是否有这样的插件，只要 `rescue/<level-name>/` 存在但无法读取，服务端就不会启动，也不会更改任何内容，以免把日志当作已丢失：请让它成为服务端可以读取的文件夹，然后重新启动。如果该文件夹中有为另一个世界开始的 `recovering-<id>/`，服务端同样不会启动，例如该文件夹是从另一台服务端复制来的：请先启动那个世界，让它的恢复完成，或从同一份备份中一起恢复此世界的文件夹（含其存储）和 `rescue/<level-name>/`。
 
 在启动日志中查找「… 中的救援日志未能完整应用」。重试前，请确认 `level-name` 和服务端版本与写入日志时一致。
 
@@ -407,6 +407,7 @@ calcite --check-world <folder>
 - **信号** 均经由它传递：SIGTERM、SIGINT 与 SIGHUP 停止服务端，SIGUSR2 触发热重启，守护进程最终以服务端的退出码退出。
 - **控制台** 仍归服务端所有。守护进程将服务端的标准错误原样转发至自身标准错误，并在内存中保留最后 256 KB。
 - **`--pidFile`** 写入的是守护进程的 PID，因为它才是持续存活的进程。
+- **完全重启**（由 `upgrade` 和 `update --plugins` 执行）同样经由它进行：它保留端口，等待旧服务端退出后启动新服务端，玩家需要重新加入。
 
 ### 服务端崩溃时 {#when-the-server-crashes}
 
@@ -483,7 +484,7 @@ calcite --check-world <folder>
 
 ### 卡死检测 {#hangs}
 
-有玩家在线时，若服务端连续 `crash-hang-seconds` 秒（默认 25 秒）未推进游戏刻，守护进程会先发送 SIGQUIT 让系统有机会保留核心转储，2 秒后再发送 SIGKILL 强制终止。崩溃报告记为 `"Watching Server"`（与原版看门狗一致），随后按常规崩溃流程重启。在发送 SIGQUIT 前一秒，守护进程会询问服务端各维度的区块生成器正在处理什么，并把回答列在报告的 "Chunk generator" 部分。若守护进程开始监视时已到发送 SIGQUIT 的时间（例如向无人在线且已卡死的服务端输入 `stop`），它会在此时询问，SIGQUIT 最多等待一秒以获取回答。客户端在无响应 30 秒后会断开连接。热重启期间旧服务端会告知守护进程本次操作最多可能需要 150 秒，以免缓慢存盘被误判为卡死。无人在线或 `crash-hang-seconds=0` 时，卡死交由原版的 `max-tick-time` 处理。在控制台输入 `stop` 或 `/stop` 后，即使无人在线，卡死也会让守护进程直接退出而不再重启：见[服务端崩溃时](#when-the-server-crashes)。
+有玩家在线时，若服务端连续 `crash-hang-seconds` 秒（默认 25 秒）未推进游戏刻，守护进程会先发送 SIGQUIT 让系统有机会保留核心转储，2 秒后再发送 SIGKILL 强制终止；如果系统正在写入转储，最多会推迟到一分钟后。崩溃报告记为 `"Watching Server"`（与原版看门狗一致），随后按常规崩溃流程重启。在发送 SIGQUIT 前一秒，守护进程会询问服务端各维度的区块生成器正在处理什么，以及区块的读取和保存在等待什么，并把回答列在报告的 "Chunk generator" 部分。若守护进程开始监视时已到发送 SIGQUIT 的时间（例如向无人在线且已卡死的服务端输入 `stop`），它会在此时询问，SIGQUIT 最多等待一秒以获取回答。客户端在无响应 30 秒后会断开连接。热重启期间旧服务端会告知守护进程本次操作最多可能需要 150 秒，以免缓慢存盘被误判为卡死。无人在线或 `crash-hang-seconds=0` 时，卡死交由原版的 `max-tick-time` 处理。在控制台输入 `stop` 或 `/stop` 后，即使无人在线，卡死也会让守护进程直接退出而不再重启：见[服务端崩溃时](#when-the-server-crashes)。
 
 ### 崩溃处理配置项 {#crash-settings}
 

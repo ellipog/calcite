@@ -1,6 +1,6 @@
 ---
 title: 物品栏
-description: 读取和更改玩家的物品栏，构建物品堆叠，以及打开背后没有方块的容器。
+description: 读取和更改玩家的物品栏，制作自定义物品及其功能，以及打开背后没有方块的容器。
 ---
 
 # 物品栏
@@ -48,11 +48,13 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | 玩家的物品栏。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | 槽位数，即 41。 | 句柄来自其他调用或玩家已离开时返回 `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | 槽位中的堆叠，格式为 NBT；空槽位为空字节。 | 槽位超过 40 时返回 `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_grant_items` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
 
-## 自定义物品
+这些调用也适用于其他物品栏：`"container_open"` 处理函数得到的物品栏，可以更改；`"inventory_click"`、`"virtual_menu"` 和 `"container_close"` 给出的只读物品栏（`inventory_set` 返回 `denied`）；以及[虚拟容器](#virtual-containers)，仅在打开它的调用运行期间有效。它们的大小各不相同，请用 `inventory_size` 查询。
 
-加载时使用 `registries` 权限注册类型。原生插件和 Wasm 插件使用同一套 SDK。服务器保存的是 `smith:charm`。如果没有资源包提供的模型，原版客户端会显示绿宝石。仅由服务器发放的物品应设置 `creative: false`。
+## 自定义物品 {#custom-items}
+
+加载时使用 `registries` 能力注册类型。原生插件和 Wasm 插件使用同一套 SDK。服务器保存的是 `smith:charm`。如果没有资源包提供的模型，原版客户端会显示绿宝石。仅由服务器发放的物品应设置 `creative: false`。
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -97,25 +99,96 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 }
 ```
 
-`player_item_lore` 为单个玩家替换插件显示的说明。用 `ViewerLore.put` 指定本地路径，再在玩家所在区域调用 `send` 发送整张表。更新时重发，发送空表即可清除。默认键为注册 ID。`viewer_key` 可在任意物品的 `custom_data` 中设置可见的 `calcite:lore` 选择器，仅用于显示。创造模式显示原始说明。玩家断开连接或插件重载时清除该表。
-
 在同一次区域回调中，将 `inventory_get` 读取的当前物品传给 `spend`，仅在返回 `some` 时调用 `inventory_set`。`build` 验证整组物品，不修改背包。请勿写回上一次回调的快照。
 
 `change` 检查修改记录，`component` 读取实际生效的值。`unset` 屏蔽默认值，`reset` 恢复默认值，`copy_component` 复制一个解析后的值。`set` 可设置编解码器支持的持久化组件。`Tool` 按顺序分别判断挖掘速度和掉落资格。`modifier` 替换一个属性与 ID 的组合，`on_consume` 追加一个效果。
 
 `put_data` 和 `put_tag` 将带命名空间的数据存入客户端可见的 `custom_data`。请勿依赖这些值判定剩余次数或所有权。私有组件只保留在服务器上，其他服务器插件也可读取。
 
-## 物品和容器 {#items-and-containers}
+### 按查看者显示说明 {#lore-per-viewer}
+
+`player_item_lore(player, rows)` 让某个玩家看到不同的物品说明，而不更改物品本身。使用 SDK 时，用 `put(ctx, key, lines)` 填充一个 `ViewerLore`，再在玩家所在区域调用 `send` 发送。每次发送都会替换插件之前向该玩家显示的全部说明，发送空的则全部清除。它一直有效，直到玩家断开连接或插件重载。
+
+`key` 是插件的某个自定义物品的路径，例如 `charm`。要为其他任意堆叠添加说明，请用 `viewer_key` 在堆叠上设置一个键。其他客户端能看到这个键，因此只能用于显示。没有任何行的键会隐藏该物品的说明。创造模式下的玩家看到的是保存的说明。
+
+键位于其他命名空间时返回 `denied`。超过 32 个键、每个键 16 行、每行 256 字节或总计 8192 字节时返回 `bad_argument`。
+
+### 物品技能 {#item-abilities}
+
+`calcite.item_abilities` 把一次使用物品的点击转换为一次操作。用 `@on` 订阅触发技能的事件：`"player_use_item"`（右键点击）、`"player_interact_block"`、`"player_interact_entity"` 或 `"player_swing"`。`ability_input(ctx, e)` 读取事件，手中没有物品或点击已被其他处理函数占用时返回 `none`。`claim(ctx, rule)` 检查物品、所用的手和潜行状态，再次查看槽位，并将点击标记为已处理，因此要在执行任何操作之前调用它。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.kit.{Event}
+
+@plugin(id: "mender", name: "Mender", version: "0.1.0")
+pub struct Mender {
+    mend: Mend
+}
+
+// Sneak and right-click with an amethyst shard to heal two hearts, every five seconds.
+@on("player_use_item")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 100 }
+    var click = (try ability_input(ctx, e)) else return
+    if try click.claim(ctx, rule) {
+        try ctx.player_heal(click.player, 4.0f32)
+    }
+}
+```
+
+- `cooldown_ticks`（0 到 72000）在物品上显示原版的冷却，仅适用于 `"player_use_item"`。挥手无法取消，因此占用一次挥手不会阻止攻击。
+- 点击方块时也可能发送一次使用。为每个玩家保留一个 `AbilityGate`，可让一个技能每刻最多运行一次。
+- 按物品的 ID 或私有组件匹配，不要按名称或说明匹配，因为玩家可以仿制这些内容。
+
+其他模块可用于其余部分：
+
+| 模块 | 用途 |
+| --- | --- |
+| `calcite.item_cooldowns` | 由插件自己保存的冷却和充能次数，可通过 `group` 在多个物品或触发器之间共用。`Cooldowns.claim(tick, rule)` 消耗一次充能，并说明当时是否有可用的充能；`read` 返回剩余次数。每个玩家一张表，每张表 64 个组。它不会保存，也不会在客户端显示。 |
+| `calcite.item_triggers` | `first_trigger(ctx, e, rules)` 返回第一条与事件匹配的规则的索引，可按物品、手、方块、世界、权限等匹配。它不会执行任何操作。 |
+| `calcite.item_instances` | 独一无二的物品。每个物品都有一个序列号和一个修订号，存放在私有组件和一条保存的记录中，旧修订号的副本会被拒绝。只能从全局实例调用。模块开头的注释说明了如何安全地发放物品。 |
+| `calcite.item_models` | 供构建工具使用：生成资源包（`ModelPack`）的物品定义、模型、纹理和装备文件，在打包之前放入插件的文件夹。 |
+
+### 装备套装和属性 {#equipment-sets-and-stats}
+
+`calcite.equipment` 在 `"player_equipment_changed"` 处理函数中读取玩家穿戴的装备。`set_count(e, pieces)` 统计玩家穿戴了套装中的几件，`Bonuses` 收集最多八个效果，并通过 [`player_equipment_effects`](players.md#gear-bonuses) 发送。`calcite.item_stats` 对玩家穿戴的装备累加插件自己定义的某个数值，例如暴击率。这个数值有什么作用由插件决定。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.equipment.{Bonuses, Piece, Slot, set_count}
+import calcite.kit.{Event}
+
+@plugin(id: "goldset", name: "Gold set", version: "0.1.0")
+pub struct GoldSet {
+    dress: Dress
+}
+
+// Two pieces of gold armor give Haste I, all four give Haste II.
+@on("player_equipment_changed")
+pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("unavailable") ?? false { return }
+    let worn = try set_count(e, [
+        Piece { slot: Slot.Head, item: "minecraft:golden_helmet" },
+        Piece { slot: Slot.Chest, item: "minecraft:golden_chestplate" },
+        Piece { slot: Slot.Legs, item: "minecraft:golden_leggings" },
+        Piece { slot: Slot.Feet, item: "minecraft:golden_boots" },
+    ])
+    var gains = Bonuses {}
+    if worn >= 2 { try gains.offer("minecraft:haste", if worn == 4 { 1 } else { 0 }) }
+    try gains.apply(ctx, e)
+}
+```
+
+## 不使用 SDK 构建堆叠 {#building-stacks-without-the-sdk}
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `item_make(item, count, components)` | 用 `item`（物品的注册表条目）构建一个数量为 `count` 的堆叠，并带上 `components`：一个数据组件补丁复合标签，格式与堆叠的 `components` 相同，ID 前加 `!` 表示移除该组件；不带组件时传入空字节。以 NBT 形式返回该堆叠，格式与 `inventory_set` 接受的相同。堆叠按原版检查由命令物品参数构建的堆叠的方式检查：每个组件按其编解码器检查，数量须在 1 到物品的最大堆叠数量之间。 | 条目不是物品时返回 `bad_handle`。空气、数量不在 1 到最大堆叠数量之间、组件类型不存在、值不被其编解码器接受、插件组件只发送而不保存、`custom_data` 设置了 `"calcite:item"`、堆叠的 NBT 超过 2 MiB，或 `components` 不是复合标签时返回 `bad_argument`。`components` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时（如在 `on_load` 中）返回 `wrong_phase`。 |
 | `item_component(stack, component)` | 根据组件类型的注册表条目，以 NBT 形式返回堆叠的某个数据组件：堆叠自身的值，否则为物品的默认值。两者都没有时，或堆叠为空时，返回空字节。 | 条目不是组件类型时返回 `bad_handle`。堆叠无法读取为堆叠时返回 `bad_argument`。`stack` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时返回 `wrong_phase`。 |
-| `inventory_open_virtual(player, menu, title)` | 打开一个背后没有方块的容器界面，并返回其物品栏。需要 `virtual` 功能和能力。 | `unsupported`, `bad_handle`, `bad_layout`, `bad_argument`, `denied`. |
-
-支持箱子菜单（`minecraft:generic_9x1` 至 `minecraft:generic_9x6`）、`minecraft:anvil` 和 `minecraft:hopper`。使用返回的句柄在打开菜单的调用中填充槽位。`inventory_click` 提供只读快照。点击不会移动菜单或玩家的物品；关闭时会还原光标。
-
-在虚拟菜单中，只有窗口和菜单状态都与当前值匹配时才会触发 `inventory_click`。如果第二次点击仍使用第一次点击前的状态，Calcite 会重新发送菜单内容和光标上的物品，不会再次调用事件处理函数。
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -126,12 +199,78 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
-## 不重新打开箱子就能更改标题
+## 虚拟容器 {#virtual-containers}
 
-为已跟踪的虚拟箱子翻页时，在同一次回调中把 `inventory_edit_virtual` 返回的编辑句柄传给 `inventory_set_virtual_title`，并用同一句柄更新槽位。任何一次写入失败都会放弃整次编辑。
+插件可以打开一个背后没有方块的容器界面，用作按钮菜单。其中的物品仅供显示：点击不会移动菜单或玩家物品栏中的任何物品，关闭时会还原光标。这些调用需要 `virtual`，且玩家须在发起调用的区域内。
 
-## 发放完整礼包
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `inventory_open_virtual(player, menu, title)` | 调用成功后打开界面，并返回其物品栏，供在同一调用中用 `inventory_set` 填充。`menu` 是 `minecraft:generic_9x1` 至 `minecraft:generic_9x6`（9 到 54 个槽位）、`minecraft:anvil`（3 个）或 `minecraft:hopper`（5 个）。`title` 是文本组件。 | 其他菜单返回 `unsupported`。不是菜单的条目返回 `bad_handle`。在 `"container_open"` 或 `"container_close"` 处理函数中返回 `denied`。标题有问题时返回 `bad_layout` 或 `bad_argument`。 |
+| `inventory_track_virtual(inventory, key)` | 在同一调用中，请求接收该界面的 `"virtual_menu"` 事件，并返回其视图编号。`key` 是插件自选的数字，用来区分自己的菜单。 | 键为负数时返回 `bad_argument`。已在跟踪时返回 `conflict`。界面属于其他插件时返回 `denied`。 |
+| `inventory_edit_virtual(player, view)` | 返回已打开界面的槽位副本，供用 `inventory_set` 更改。调用成功后，所有槽位一次性更改。 | 该界面已不再打开时返回 `stale_handle`。界面属于其他插件时返回 `denied`。有编辑或关闭正在等待时返回 `conflict`。 |
+| `inventory_set_virtual_title(inventory, title)` | 通过这样的编辑更改标题，无需关闭界面。 | 铁砧或漏斗返回 `unsupported`。物品栏不是编辑副本时返回 `denied`。 |
+| `inventory_close_virtual(player, view)` | 如果打开的仍是该界面，则将其关闭。 | 与 `inventory_edit_virtual` 相同。 |
 
-在玩家所在区域执行领取礼包的命令时，先读取 `player_grant_sequence`，再把下一个序号传给 `player_grant_items`。背包放不下整个礼包时不会发放任何物品。等下次执行命令时再次核对序号，再将礼包标记为已领取。
+如果对某次编辑的任何一次写入失败，整次编辑都会被放弃。对于分页菜单，请在同一次编辑中更改槽位和标题。
+
+`"virtual_menu"` 会通知界面何时打开、玩家何时点击以及界面何时关闭。`/menu` 打开一行槽位，中间是一颗绿宝石，点击它会关闭菜单：
+
+```calx
+import calcite.{AbiError, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, command, on, permission, plugin, session}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Source, Text, tell}
+
+@plugin(id: "menus", name: "Menus", version: "0.1.0")
+pub struct Menus {
+    use_menu: UseMenu
+    open_menu: OpenMenu
+    menu: Menu
+    clicked: Clicked
+}
+
+const MAIN: i64 = 1
+
+@permission("menus.use")
+pub struct UseMenu {}
+
+// The menu the player has open, for the clicks in it.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+}
+
+@command("menu", requires: "menus.use")
+pub fn menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+    let screen = try ctx.inventory_open_virtual(player, row, try Text.plain("Menu").component(ctx))
+    var button = try new_item("minecraft:emerald")
+    try button.named("Say hello")
+    try ctx.inventory_set(screen, 4, try button.build(ctx))
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MAIN) }).put(ctx, player)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if e.get<i64>("key") != some(MAIN) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    if e.get<i32>("slot") == some(4) {
+        try tell(ctx, player, Text.plain("Hello!"))
+        try ctx.inventory_close_virtual(player, (try OpenMenu.of(ctx, player)).number)
+    }
+}
+```
+
+它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。
+
+## 发放完整礼包 {#giving-a-whole-kit}
+
+`player_grant_items(player, sequence, items)` 给予玩家多个堆叠，如果无法全部放下，则一个也不给。它只能在玩家于自己所在区域运行的命令中使用（在其他地方返回 `denied`），并需要 `world_write`。
+
+- `items` 是包含 1 到 36 个堆叠的 NBT 列表，最多 262,144 字节。它们会放入快捷栏及其上方的 27 个槽位，不会有任何物品掉在地上。放不下时返回 `denied`，创造模式下也一样。
+- `sequence` 比 `player_grant_sequence(player)` 返回的数字大一，后者从 0 开始。其他数字返回 `conflict`，因此重试的命令不会重复发放礼包。如果同一调用已经更改过物品栏，发放也会这样失败。
+- 物品在命令成功之后才会到达，且仅当玩家的物品栏、位置和所选槽位都没有变化时才会到达。因此，请在之后的命令中确认该数字已经增加，再记录礼包已领取。
+- 这些数字由插件为每个玩家单独计数，玩家重新连接或服务器重启后重新开始。
 
 参考文档（英文）：[inventory](../../../../../docs/plugins/api/inventory.md)。

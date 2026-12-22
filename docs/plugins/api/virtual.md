@@ -11,7 +11,7 @@ Packet-only objects shown to chosen players.
 
 ## virtual_create
 
-Creates a packet-only object, shown to no one yet.
+Creates a packet-only object, shown to no one yet. Returns `not_found` for a world the server doesn't have, `wrong_phase` in a `mob_ai` call, and `denied` past the plugin's 4096 objects or the 128 MiB all plugins' objects share.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Result: [`handle:virtual_object`](README.md#handles). The object.
 
 ## virtual_update
 
-Changes a packet-only object, resending it to the players who see it.
+Changes a packet-only object, resending it to the players who see it. Fields left out stay as they were, except for a dialog, whose whole spec is replaced.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Returns 0 on success.
 
 ## virtual_show
 
-Shows a packet-only object to a player.
+Shows a packet-only object to a player. Showing it again does nothing. Returns `denied` past what one player may see, or for a dialog another player is looking at.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

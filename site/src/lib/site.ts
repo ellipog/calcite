@@ -2,8 +2,8 @@
 
 export const SITE = {
 	name: 'calcite',
-	title: 'calcite · a multithreaded Minecraft server written in Calx',
-	description: 'A Minecraft server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
+	title: 'calcite · a Minecraft server written in Calx',
+	description: 'A Minecraft: Java Edition server written from scratch in Calx. On Linux and macOS, players stay connected through restarts and crashes.',
 	/** Where the site lives. Canonical links, the sitemap and link previews name it from any build,
 	 *  so a preview deploy or a local one never passes for the site. */
 	url: 'https://calcitemc.com',
@@ -21,14 +21,6 @@ export const SITE = {
 	studio: 'https://aaenz.no',
 	calxInstall: 'https://calxlang.com/guide/install/',
 } as const;
-
-export const NAV = [
-	{ href: '/docs', label: 'Docs' },
-	{ href: '/benchmarks', label: 'Benchmarks' },
-	{ href: '/plugins', label: 'Plugins' },
-	{ href: '/profile', label: 'Profiler' },
-	{ href: '/download', label: 'Download' },
-] as const;
 
 export const PLUGIN_DOCS = '/docs/plugins';
 export const PLUGIN_STORE = '/plugins';

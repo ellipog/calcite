@@ -32,7 +32,7 @@ Resultado: [`handle:provider`](README.md#handles). A reivindicação.
 
 ## provider_call_next
 
-Executa o próximo provedor da cadeia para a operação atual: um wrapper de outro plugin, uma substituição ou a implementação do jogo base. Uma vez por operação, e em uma operação `combat` apenas se `provider_call_vanilla` não tiver sido executado.
+Executa o próximo provedor da cadeia para a operação atual: um wrapper de outro plugin, uma substituição ou a implementação do jogo base. Uma vez por operação, e fora de `mob_ai` e `block_rules` apenas se `provider_call_vanilla` não tiver sido executado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultado: `bytes`. A saída da operação.
 
 ## provider_call_vanilla
 
-Executa a implementação do jogo base da operação atual e ignora o restante da cadeia. Uma vez por operação, e em uma operação `combat` apenas se `provider_call_next` não tiver sido executado.
+Executa a implementação do jogo base da operação atual e ignora o restante da cadeia. Uma vez por operação, e fora de `mob_ai` e `block_rules` apenas se `provider_call_next` não tiver sido executado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

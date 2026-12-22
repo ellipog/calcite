@@ -7,7 +7,7 @@ description: Funktionerna i calcite_v1 i gruppen permission.
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Behörighetsnoder med standardvärden efter op-nivå, och kontroll av dem.
+Behörighetsnoder med standardvärden efter operatörsnivå, och kontroll av dem.
 
 ## permission_register
 
@@ -15,7 +15,7 @@ Registrerar en behörighetsnod med dess standardvärde.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 83 | 1.0 | global, bara inläsningsfasen | ingen | `core` | versionstålig |
+| 83 | 1.0 | global, bara laddningsfasen | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
@@ -49,11 +49,11 @@ Returnerar 1 för ja och 0 för nej.
 
 ## permission_register_namespace
 
-Sätter ett standardvärde för giltiga underliggande behörighetsnoder, även sådana som används först efter inläsningen. Uttryckliga noder har företräde, och sedan den mest specifika registrerade namnrymden. En behörighetsleverantörs tilldelning eller nekande vinner fortfarande. Namnrymden tas bort när pluginen laddas ur.
+Sätter ett standardvärde för giltiga underliggande behörighetsnoder, även sådana som används först efter laddningen. Uttryckliga noder har företräde, och sedan den mest specifika registrerade namnrymden. En behörighetsleverantörs tilldelning eller nekande vinner fortfarande. Namnrymden tas bort när pluginen laddas ur.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 171 | 1.0 | global, bara inläsningsfasen | ingen | `core` | versionstålig |
+| 171 | 1.0 | global, bara laddningsfasen | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);

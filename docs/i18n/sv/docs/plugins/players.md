@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 Pluginen begär `events`, `player_admin` och `world_write` i `plugin.toml`, som beviljas på begäran.
 
-Ändringar ställs i kö och tillämpas i ordning när hanteraren returnerar. Senare läsningar i samma anrop ser dem redan, så `player_game_mode` returnerar det nya läget direkt efter `player_set_game_mode`.
+Ändringar ställs i kö och tillämpas i ordning när hanteraren returnerar. Senare läsningar i samma anrop ser redan de flesta av dem, så `player_game_mode` returnerar det nya läget direkt efter `player_set_game_mode`. Undantagen, som erfarenhet, prefix och skins, anges nedan.
 
 ## Regioner {#regions}
 
@@ -80,7 +80,7 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Skickar ett systemmeddelande, eller en rad ovanför snabbfältet när `overlay` är true. `text` är en NBT-textkomponent, som `Text.component` skapar. `tell` omsluter det. | `bad_layout` om `text` inte är NBT, `bad_argument` om det inte är en textkomponent eller är över 1 MiB. `stale_handle` för en spelare som håller på att lämna. |
-| `player_teleport(player, to)` | Flyttar spelaren till en `Location`. Inom regionen sker det direkt. Annars lämnas spelaren över till målets region efter att dess chunkar har lästs in. Kräver `world_write`. | `bad_argument` om en koordinat, yaw eller pitch inte är ändlig, om X eller Z inte är från -30 000 000 upp till men inte med 30 000 000, eller om Y inte är från -20 000 000 upp till men inte med 20 000 000. `bad_handle` om `to.world` inte är en värld. `stale_handle` för en värld som inte är inläst. |
+| `player_teleport(player, to)` | Flyttar spelaren till en `Location`. Inom regionen sker det direkt. Annars lämnas spelaren över till målets region efter att dess chunkar har lästs in. Kräver `world_write`. | `bad_argument` om en koordinat, yaw eller pitch inte är ändlig, om X eller Z inte är från -30 000 000 upp till men inte med 30 000 000, eller om Y inte är från -20 000 000 upp till men inte med 20 000 000. `bad_handle` om `to.world` inte är en värld. `stale_handle` för en värld som inte är inläst, eller för en spelare som är död, håller på att återuppstå eller lämnar. `denied` i en `"player_teleport"`-hanterare, där händelsens eget `to` ändras i stället. |
 | `player_teleport_cost(player, to, levels)` | Ställer en förflyttning i kö för `levels` erfarenhetsnivåer. Kräver `world_write`. Noll fungerar som `player_teleport`. En betald förflyttning kontrollerar saldot igen och drar bara vid ankomst. Att ändra koordinater inom den begärda världen är tillåtet. Avbrott, omdirigering av värld, en oinläst målchunk eller för få nivåer vid förflyttningen kostar ingenting. | Felen från `player_teleport`, plus `bad_argument` för en negativ kostnad, `denied` för för få nivåer vid begäran och `wrong_phase` om erfarenhetens ögonblicksbild inte är tillgänglig. |
 | `player_set_game_mode(player, mode)` | Ändrar spelläget, som `/gamemode` gör. Kräver `player_admin`. | `bad_argument` för ett okänt läge. |
 | `player_heal(player, amount)` | Läker en levande spelare i den här regionen efter ett lyckat anrop, upp till hens nuvarande maximum. Kräver `world_write`. Det vanliga hälsopaketet rapporterar ändringen. Det kan anropas från `item_consumed`. | `bad_argument` för en negativ eller icke-ändlig mängd. Det återupplivar inte en död spelare. |
@@ -90,12 +90,51 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 | `player_kick(player, reason)` | Kopplar från spelaren med en orsak. | `unsupported`. |
 | `player_transfer(player, server, port)` | Skickar spelaren till en annan server, som `/transfer` gör. Sändningen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `"player_transfer"` som för `/transfer`, och ett avbrott kastar sändningen. Anroparen ser utfallet i sin egen `"player_transfer"`-hanterare. Kräver `player_admin`. | `bad_argument` för en tom `server` eller en över 32767 byte, eller en port utanför 1 till 65535. `denied` i en `"player_transfer"`-hanterare. `stale_handle` för en spelare som håller på att lämna. |
 | `player_connection(player)` | Spelarens anslutning, för [egna payloads och råa paket](raw-packets.md). I hanterare för `player_login` och `configuration_start` även spelaren som händelsen gäller, som inte är inloggad ännu. | `stale_handle` för en spelare som inte är inloggad eller håller på att lämna. |
+| `connection_player(connection)` | Det omvända, på nätverkstråden: spelaren på anslutningen som det aktuella anropet gäller, till exempel den som skickade en egen payload. | `wrong_phase` utanför ett nätanrop, eller innan anslutningen är i spelet. |
+
+En teleport utlöser `"player_teleport"` med sin `cause`: ett kommando, en enderpärla, en chorusfrukt, en portal eller en plugin.
 
 Saknas ännu i värden: `player_kick`. Den returnerar `unsupported`.
 
 ## Spelarbannlysningar {#player-bans}
 
-I globala kommandon och schemalagda återanrop låter `moderation` pluginer använda `player_ban_create` för att bannlysa en spelare via UUID. En tillfällig bannlysning låter den första inloggningen efter att den gått ut gå vidare till de återstående åtkomstkontrollerna. Använd `player_ban_read` för att läsa den aktiva bannlysningen och `player_ban_pardon` med dess posttoken för att ta bort den bara om det fortfarande är samma bannlysning.
+Dessa kräver `moderation`, och körs bara i den globala instansens kommandon och schemalagda återanrop (`wrong_phase` på andra ställen). De läser och ändrar samma bannlysningar som `/ban` och `/pardon`, via UUID, så spelaren kan vara offline.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `player_ban_create(uuid, name, expires, reason)` | Bannlyser en spelare när anropet har returnerat. `expires` är Unix-millisekunder, avrundade uppåt till en hel sekund, eller 0 för gott. En tom `reason` använder serverns egen. | `bad_argument` för ett namn som inte är ett spelarnamn, en orsak över 4096 byte, eller ett `expires` som har passerat eller ligger efter år 9999. `conflict` när spelaren redan är bannlyst eller en annan ändring av hens bannlysning väntar. |
+| `player_ban_read(uuid)` | Den aktiva bannlysningen som ett NBT-compound: `entry`, `name`, `source`, `created`, och `expires` och `reason` där den har dem. Ändringar som gjorts i det här anropet är inte med. | `not_found` när spelaren inte är bannlyst. |
+| `player_ban_pardon(uuid, entry)` | Häver bannlysningen vars `entry`-token `player_ban_read` gav, så att en plugin inte kan häva en bannlysning den inte har sett. En token gäller tills servern startas om. | `not_found` när spelaren inte är bannlyst. `conflict` för en annan post, eller när en annan ändring väntar. |
+
+Den första inloggningen efter att en tillfällig bannlysning har gått ut går vidare till de andra kontrollerna, som vitlistan.
+
+`/tempban` bannlyser någon i ett antal minuter:
+
+```calx
+import calcite.{GlobalCtx, Player}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text, now_millis}
+
+@plugin(id: "tempban", name: "Temporary bans", version: "0.1.0")
+pub struct TempBan {
+    use_tempban: UseTempBan
+    tempban: Tempban
+}
+
+@permission("tempban.use", default: Access.Op, level: 3)
+pub struct UseTempBan {}
+
+@command("tempban", requires: "tempban.use")
+pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
+    if minutes < 1 { fail Text.plain("Give at least one minute.") }
+    let name = try ctx.player_name(who)
+    let until = (try now_millis(ctx)) + i64(minutes) * 60000
+    try ctx.player_ban_create(try ctx.player_uuid(who), name.copy(), until, String("Take a break."))
+    return Text.plain("Banned {name} for {minutes} minutes.")
+}
+```
+
+En spelare som är inloggad kopplas från med vanillas bannlysningsmeddelande.
 
 ## Lag, prefix och operatörsnivåer {#teams-prefixes-and-operator-levels}
 
@@ -108,23 +147,69 @@ Dessa fungerar i en region eller den globala instansen, på alla inloggade spela
 | `team_format(team, color, prefix, suffix)` | Sätter ett lags färg (0 till 15, eller -1 för att återställa) och markeringen före och efter medlemmarnas namn. Andra lagalternativ finns kvar. Ett lag som saknas ignoreras. Kräver `world_write`. | `bad_argument` för ett ogiltigt namn, en färg utanför intervallet eller ett prefix eller suffix över 256 byte. |
 | `player_set_team(player, team)` | Flyttar spelaren till ett lag, eller ut ur sitt lag för `""`. Ett lag som saknas ignoreras. Kräver `world_write`. | `bad_argument` för ett ogiltigt namn. `stale_handle` för en spelare som inte är inloggad. |
 | `player_set_prefix(player, prefix)` | Visar markering före spelarens namn i chatten, i tab-listan och i en etikett ovanför hens huvud, tills den rensas med `""`. Den ändrar varken lag eller signerad chatt. Kräver `virtual`. | `bad_argument` över 256 byte. `stale_handle`. |
-
-Använd `player_prefix(player)` för att läsa det gällande pluginprefixet från spelarens ögonblicksbild som en NBT-textkomponent. Det utesluter poängtavlans lag och ändringar som fortfarande står i kö. För ett tillfälligt prefix som `[AFK]`, använd `player_set_prefix_layer(player, prefix)` med `virtual`. Det nyaste lagret hamnar före äldre lager och grundprefixet. Att uppdatera ett lager behåller dess position; att skicka `""` rensar bara ditt lager. Lager tas bort vid frånkoppling, urladdning av pluginen eller lyckad omladdning.
+| `player_set_prefix_layer(player, prefix)` | Detsamma för ett tillfälligt prefix som `[AFK]`, hållet skilt från grundprefixet. Det nyaste lagret hamnar före äldre lager och grundprefixet. Att uppdatera ett lager behåller dess plats, och `""` rensar bara den här pluginens. Lager försvinner när spelaren kopplar från eller pluginen laddas ur eller laddas om. Kräver `virtual`. | `bad_argument` över 256 byte. `stale_handle`. |
+| `player_prefix(player)` | Prefixet som pluginer ger spelaren, lager inräknade, som en NBT-textkomponent. Lag och ändringar som fortfarande står i kö är inte med. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Ger spelaren en operatörsnivå från 0 till 4 tills den rensas, hen kopplar från eller pluginen laddas ur. `ops.json` ändras inte. Kräver `session_op`. | `bad_argument` utanför 0 till 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Tar bort pluginens operatörsnivå, tillbaka till spelarens sparade. Kräver `session_op`. | `stale_handle`. |
 
-`session_op` beviljas aldrig på begäran, inte ens till en betrodd plugin. Operatören beviljar den i `plugins/capabilities.toml`.
+`session_op` beviljas när manifestet ber om den, såvida inte operatören nekar den. Med `require-trusted-plugins=true` behöver den en `grant` i `plugins/capabilities.toml`, även för en plugin i `trusted-plugins`. Se [behörigheter](capabilities-and-budgets.md#capabilities).
 
 ## Titlar, mat och böcker {#titles-food-and-books}
 
-Med ABI 1.1 skickar `player_send_title` tidsinställningarna i tickar, sedan underrubriken och titeln. Skicka NBT-textkomponenter, eller tomma bytes för att lämna en rad oförändrad. `player_clear_title` rensar båda raderna och kan återställa tidsinställningarna till klientens standard.
+Dessa kräver ett manifest för API 1.1 och fungerar på en spelare i den anropande regionen.
 
-`player_food` returnerar matnivån (0 till 20) och mättnaden (0 upp till matnivån), inklusive ändringar som förberetts av det aktuella anropet. `player_set_food` kräver `world_write`, synkroniserar klienten och lämnar utmattningen orörd.
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | Skickar tidsinställningarna, i tickar, sedan underrubriken och titeln. Raderna är NBT-textkomponenter. Tomma bytes lämnar en rad som den var. | `bad_argument` för en negativ tidsinställning, tidsinställningar som tillsammans är mer än 2 147 483 647 eller en rad som inte är en textkomponent. |
+| `player_clear_title(player, reset)` | Rensar båda raderna, och återställer tidsinställningarna till klientens egna när `reset` är true. | `out_of_region`, `stale_handle`. |
+| `player_food(player)` | En `FoodStatus`: `food` (0 till 20) och `saturation` (0 upp till `food`), med ändringar som gjorts tidigare i det här anropet. | `out_of_region`, `stale_handle`. |
+| `player_set_food(player, food, saturation)` | Sätter båda och meddelar klienten. Utmattningen ändras inte. Kräver `world_write`. | `bad_argument` utanför de intervallen. |
+| `player_open_book(player, book)` | Öppnar en skriven bok på spelarens skärm utan att ge den till hen. `book` är en NBT-föremålsstack. Klienten säger inte till när en sida vänds eller boken stängs, så använd en [dialog](virtual-objects.md) för att bekräfta något. Kräver `virtual`. | `bad_argument` om stacken inte är en `minecraft:written_book` med `written_book_content`, eller är över 1 MiB. |
 
-Med `virtual` öppnar `player_open_book` en skriven bok som skickas som en NBT-föremålsstack utan att ändra spelarens inventarium. Klienten rapporterar inte sidvändningar eller att boken stängs. Använd en [dialog](virtual-objects.md) om du behöver bekräfta en åtgärd.
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "titles", name: "Titles", version: "0.1.0")
+pub struct Titles {
+    arrive: Arrive
+}
+
+// Half a second in, three seconds on screen, one second out.
+@on("player_join")
+pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let title = try Text.parse("<gold>Welcome</gold>").component(ctx)
+    let below = try Text.plain("Type /help to get started").component(ctx)
+    try ctx.player_send_title(player, title, below, 10, 60, 20)
+}
+```
+
+## Ljud och partiklar för en spelare {#sounds-and-particles-for-one-player}
+
+`player_play_sound(player, sound, at, volume, pitch)` och `player_particles(player, particle, at, spread, count, speed)` skickar till bara den spelaren, på en punkt i hens värld, hur långt bort den än är. `world_play_sound` och `world_particles` i [Världar och block](worlds-and-blocks.md#sounds-and-particles) skickar till alla nära en punkt, och felen står där.
+
+## Utrustningsbonusar {#gear-bonuses}
+
+`player_equipment_effects(player, revision, rows)` ger en spelare effekter för det hen har på sig. Det fungerar bara i en `"player_equipment_changed"`-hanterare och kräver `world_write`. `rows` är ett NBT-compound med effekt-id:n och förstärkare från 0 till 255, och det ersätter det som pluginen gav tidigare. Ett tomt tar bort bonusarna.
+
+- Högst åtta effekter, från `speed`, `haste`, `strength`, `jump_boost`, `resistance`, `fire_resistance`, `water_breathing`, `night_vision`, `slow_falling` och `dolphins_grace`, var och en med `minecraft:` framför.
+- De upphör när utrustningen ändras, vid död eller frånkoppling, och när pluginen laddas om. De sparas aldrig.
+- `wrong_phase` i en annan hanterare, `denied` för en annan spelare än händelsens, `conflict` för en gammal `revision` eller där händelsen har `unavailable`, `bad_argument` för en annan effekt eller förstärkare.
+
+SDK:ns [hjälpfunktioner för utrustning](inventories.md#equipment-sets-and-stats) bygger `rows` från setbonusar.
 
 ## Tillfälliga skins {#temporary-skins}
 
-Läs den senast synliga texturen med `player_skin`. För att prova ett annat utseende anropar du `player_set_skin`. Spelaren kan behöva återuppstå eller byta dimension för att se det. `player_reset_skin` tar bara bort din plugins lager.
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `player_skin(player)` | Skinnet som andra ser, som ett NBT-compound med en sträng `value` och kanske en `signature`, eller ett tomt för standardskinnet. Ändringar som fortfarande står i kö är inte med. | `stale_handle`. |
+| `player_set_skin(player, skin)` | Visar ett annat skin, angivet på samma sätt. Varje plugin har ett lager, och det nyaste läggs överst. Kräver `virtual`. | `bad_argument` för ett `value` över 8192 byte eller en `signature` över 1024, ett som inte är en base64-kodad texturegenskap med en `SKIN`, eller en textur som inte ligger på `textures.minecraft.net`. |
+| `player_reset_skin(player)` | Tar bara bort den här pluginens lager. Kräver `virtual`. | `stale_handle`. |
+
+Kontot ändras inte, och ett lager försvinner när spelaren kopplar från eller pluginen laddas ur eller laddas om. Andra ser ett nytt skin en stund senare, eftersom servern begränsar hur ofta den skickar om ett. Spelaren ser det efter att ha återuppstått eller bytt dimension. En klient kan neka en textur vars signatur inte stämmer.
+
+`kit.player_head(ctx, player)` returnerar ett spelarhuvud med skinnet som andra ser, som en föremålsstacks NBT.
 
 Referens: [player](api/player.md).

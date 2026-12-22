@@ -24,7 +24,7 @@ x86-64-utgavene ovenfor krever en prosessor med AVX2 (x86-64-v3, det vil si Inte
 
 På Linux skriver `grep -c avx2 /proc/cpuinfo` ut `0` hvis prosessoren mangler AVX2. På en Legacy-server installerer `update` og `upgrade` bare Legacy-utgaver.
 
-En nightly har bestått Calcites tester og ikke noe mer, så ta sikkerhetskopi av verdenen før du åpner den med en nightly. Hvert arkiv pakkes ut til en mappe, `calcite`, med serveren, `LICENSE`, `NOTICE` og en kort readme. Start serveren i den mappen, eller kopier den til mappen du vil ha serverfilene i, og fortsett med [Start serveren](#start-it).
+En nightly har bestått Calcites tester og ikke noe mer, så ta sikkerhetskopi av verdenen før du åpner den med en nightly. Hvert arkiv pakkes ut til en mappe, `calcite`, med serveren, Wasmtime-biblioteket som WASM-plugins kjører på (`libwasmtime.so`, `wasmtime.dll` eller `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt` og en kort readme, og på Windows også `start.cmd`. La Wasmtime-biblioteket ligge ved siden av serveren. Utgavene for 26.3 kjører ikke WASM-plugins og kommer uten biblioteket. Start serveren i den mappen, eller kopier den til mappen du vil ha serverfilene i, og fortsett med [Start serveren](#start-it).
 
 Nedlastingssiden kan også [sette opp serveren først](https://calcitemc.com/nb/download#setup). Velg en forhåndsinnstilling, for eksempel survival med venner eller en flat creative-verden, endre det du vil, og før opp spillerne som får koble til. Da kommer arkivet med `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` og en `server-icon.png`, og det pakkes ut til en mappe med samme navn som serveren. Alt settes sammen i nettleseren din.
 
@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 På Windows kaller du den `server/calcite.exe`. Det er release-bygget du skal kjøre. Et debug-bygg er mange ganger tregere.
 
+Vil du se hva bygget gjør, legger du til `--verbose`, som skriver ut clang- og lenkekommandoene, eller `--timings`, som skriver ut hvor lang tid hvert steg tok.
+
 ## Start serveren {#start-it}
 
 Calcite leser og skriver filene sine i mappen den startes i, slik vanilla gjør:
@@ -90,7 +92,7 @@ cd server
 
 På Windows starter du serveren med `.\start.cmd` fra arkivet i stedet for å kjøre `calcite.exe` direkte. La begge filene ligge i samme mappe, slik at skriptet kan gjenopprette programfilen hvis en oppdatering blir avbrutt. Krever tjenesten eller panelet ditt en kjørbar fil, kan du starte skriptet med `cmd.exe /c`. Har du allerede installert serveren, kopierer du skriptet fra et nyere Windows-arkiv. Oppdateringsfunksjonen i serveren installerer det ikke.
 
-Første gang skriver den `server.properties` med alle innstillingene vanilla har, satt til standardverdiene, og `eula.txt`. Så stopper den, slik vanilla gjør. Godtar du [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen), skriver du `eula=true` i `eula.txt` og starter den på nytt. Da gjør den dette:
+Første gang skriver den `eula.txt` og `server.properties`, som får alle innstillingene vanilla har, med vanillas standardverdier. Unntaket er `white-list`, som er av. Så stopper serveren, slik vanilla gjør. Godtar du [Minecrafts EULA](https://aka.ms/MinecraftEULA) (lisensavtalen), skriver du `eula=true` i `eula.txt` og starter den på nytt. Da gjør den dette:
 
 - skriver `calcite.properties` med Calcites egne innstillinger ([Konfigurasjon](configuration.md))
 - leser vanillas data fra jar-filen til Minecraft-klienten: fra spillet, hvis Mojangs launcher, Prism Launcher eller Modrinth App har installert det, og ellers ved å laste ned fra Mojang bare de 5,6 MB av jar-filen som inneholder dataene, sjekket mot en fast hash og lagret i `cache/`
@@ -100,7 +102,7 @@ Første gang skriver den `server.properties` med alle innstillingene vanilla har
 Når serveren er klar, viser en terminal kortet dens, her fra en senere oppstart:
 
 ```text
-   calcite   Minecraft 26.4.1 · klar på 4,8 ms
+   calcite   Minecraft 26.4.1 · klar på 4.8 ms
 
   ›  Adresse    localhost:25565
   ›  Kontoer    sjekket med Mojang

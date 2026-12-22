@@ -9,13 +9,15 @@ A Calcite plugin is a native Calx library or a WebAssembly module. Both call the
 
 ## The SDK
 
-Plugins written in Calx use the SDK in [`plugins/sdk/`](../sdk/), which has three modules:
+Plugins written in Calx use the SDK in [`plugins/sdk/`](../sdk/). Most plugins need three of its modules:
 
 | Module | What it is |
 | --- | --- |
 | `calcite` | Generated from the schema: constants such as `LOG_LEVEL_INFO` and `CAP_FILES`, records such as `PlayerInfo`, a type per handle kind such as `Player`, and a context type per scope whose methods are the functions that scope may call. |
 | `calcite.attrs` | The attributes: `@plugin`, `@on`, `@command`, `@every`, `@override` and the rest. They write the plugin's exports and register each part at load. |
 | `calcite.kit` | Hand-written helpers the attributes use and plugins call: `Text`, `Event`, `tell`, `reply`, stored records, tasks, messages and async I/O. |
+
+The item modules, such as `calcite.items`, `calcite.item_types`, `calcite.item_models` and `calcite.equipment`, edit and build items: see [Inventories](../../docs/plugins/inventories.md) and [Events](../../docs/plugins/events.md). `calcite.abi` has the raw functions the other modules call.
 
 A plugin lists its parts in one `@plugin` struct. Each attributed function becomes a part named after it in UpperCamelCase, so `count` is `Count`:
 
@@ -45,14 +47,15 @@ A part the struct leaves out never runs. Unless the plugin names it somewhere el
 
 ## Contexts and scopes
 
-Every call runs in a context the host made for it, and every function takes that context first. The SDK gives a handler its context as one of four types, and each type only has the methods its scope may call, so a call from the wrong scope doesn't compile.
+Every call runs in a context the host made for it, and every function takes that context first. The SDK gives a handler its context as one of five types, and each type only has the methods its scope may call, so a call from the wrong scope doesn't compile.
 
 | Scope | Context | Runs |
 | --- | --- | --- |
-| region | `RegionCtx` | Events, player commands, and tasks and messages for a player, entity or chunk, in the region that owns them. Views of anything in the region are valid until the handler returns. |
+| region | `RegionCtx` | Events, player commands, messages for a player, and tasks for a player or chunk, in the region that owns them. Views of anything in the region are valid until the handler returns. |
 | global | `GlobalCtx` | The load and unload, `@every` timers, messages to the global instance and console commands. |
-| worldgen | `WorldgenCtx` | A worldgen provider's chunk stages, on chunk worker threads. |
-| net | `NetCtx` | Connections outside play: status pings, logins, configuration and raw packets. |
+| worldgen | `WorldgenCtx` | A worldgen provider's calls: chunk stages on chunk worker threads, the spawn position and structure lookup. |
+| net | `NetCtx` | A connection's network handling: status pings, logins, configuration, raw packets and custom payloads. |
+| storage | `StorageCtx` | A world storage provider's calls, on its own worker. See [World storage](../../docs/plugins/STORAGE.md). |
 
 A context lasts as long as its handler. Handles, such as `Player` or `Task`, can be stored and sent between regions; a handle whose player has left or whose entity is gone gives `stale_handle`.
 
@@ -81,22 +84,24 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Of the 21 capabilities, 9 are granted on request, such as `files`. The other 12, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+By default a plugin gets every capability it requests, unless the operator lists it under `deny` in `plugins/capabilities.toml`.
+
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 26 capabilities are granted on request, such as `files`. The other 17, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-The [reference](../../docs/plugins/api/README.md#capabilities) lists which are which.
+In that mode an ID in `trusted-plugins` gets them without a grant, except the six that always need one. The [reference](../../docs/plugins/api/README.md#capabilities) lists which are granted on request, and [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md) has the rules. Without the strict setting, the server logs at startup which of the 17 a plugin got without a grant.
 
 ## Versions
 
-A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1. Minor versions only add functions, events and providers, so a plugin checks `has_feature` before relying on anything newer than its own build. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
+The ABI is at version 1.7. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`, so `"1.0"` is right for every plugin. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
 
 ## Status
 
-The pages describe the current 1.0 schema, which can still take additions before 1.0 is released. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
+The pages describe ABI 1.7. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
 
 ## Pages
 

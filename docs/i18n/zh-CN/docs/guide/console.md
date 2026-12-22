@@ -30,28 +30,39 @@ Calcite 样式在服务端就绪时会显示启动信息卡片，取代原版从
 - **TPS** 为最近 100 个游戏刻的每秒刻数，**MSPT** 为平均每刻耗时（毫秒）。TPS 低于 19.5 时变为琥珀色、低于 15 时变红；MSPT 高于 40 时变为琥珀色、高于 50 时变红。
 - **CPU** 为该进程在过去一秒内占全部处理器的比例，**RAM** 为当前内存占用及可用上限（物理机内存或容器内存限额）。
 - **Players** 为当前在线人数，**chunks** 为玩家视距内加载的区块数，**up** 为已运行时长。
+- 启用了插件时，还会显示插件数量及其每刻耗时（毫秒），达到 20 时变为琥珀色，达到 40 时变红。`pregen` 运行时，还会显示完成进度和每秒生成的区块数。
 
-命令直接输入在状态栏旁的 `›` 后，支持常规 Shell 编辑快捷键：方向键、Home 与 End、Ctrl+左右按词移动，上下键翻阅历史命令。按一次 Ctrl+C 优雅停止服务端，再按一次立即终止进程。
+CPU 达到 80% 时变为琥珀色，达到 95% 时变红；RAM 达到可用上限的 80% 时变为琥珀色，达到 90% 时变红。终端太窄、一行放不下时，状态栏会占两行。
+
+命令直接输入在状态栏旁的 `›` 后，支持常规 Shell 编辑快捷键：方向键、Home 与 End、Ctrl+左右按词移动，上下键翻阅历史命令，Ctrl+A、E、U、K 和 W 也与 Shell 中一样。按一次 Ctrl+C 优雅停止服务端，再按一次立即终止进程。
 
 仅当终端提供窗口尺寸并支持原始输入模式时才会绘制状态栏；重定向至文件、管道或托管面板时不会启用，而是输出纯文本日志。
 
 ## 命令 {#commands}
 
-控制台在游戏刻间隙处理命令，与原版一致，因此托管面板发出的 `stop` 可正常工作。原版独立服务端的所有命令均可用——命令树直接取自原版，参数解析、错误提示、执行反馈与返回值均与原版一致，并同时支持控制台以及按权限等级区分的玩家执行。未知命令返回原版提示。
+控制台在游戏刻间隙处理命令，与原版一致，因此托管面板发出的 `stop` 可正常工作。原版独立服务端的所有命令均可用：命令树直接取自原版，参数解析、错误提示、执行反馈与返回值均与原版一致，并同时支持控制台以及按权限等级区分的玩家执行。未知命令返回原版提示。
 
 Calcite 与原版存在差异的命令：
 
-- **`locate`**：在拥有目标的维度内全局查找距离最近的结构、生物群系或兴趣点（POI），而原版会在找到第一个结果时即停止（见 [locate structure](../../rig/differences/locate-nearest.md)、[locate biome](../../rig/differences/locate-biome-nearest.md)、[locate poi](../../rig/differences/locate-poi-anywhere.md)）。耗时较长的搜索会在完成后返回结果，不会卡住游戏刻。
-- **`jfr`**：由于 Calcite 不运行在 JVM 上，表现与未启用 Flight Recorder 的 JVM 一致，执行会报错（见 [jfr](../../rig/differences/no-flight-recorder.md)）。`perf` 与 `debug` 会记录 Calcite 自身支持的数据。
-- **`test`**：支持运行函数测试；基于方块的测试目前尚不支持，会按未实现的测试类型返回失败（见 CAL-376）。
+- **`locate`**：在拥有目标的维度内全局查找距离最近的结构、生物群系或兴趣点（POI），而原版会在找到第一个结果时即停止（见 [locate structure](../../../../../rig/differences/locate-nearest.md)、[locate biome](../../../../../rig/differences/locate-biome-nearest.md)、[locate poi](../../../../../rig/differences/locate-poi-anywhere.md)）。耗时较长的搜索会在完成后返回结果，不会卡住游戏刻。
+- **`jfr`**：由于 Calcite 不运行在 JVM 上，表现与未启用 Flight Recorder 的 JVM 一致，执行会报错（见 [jfr](../../../../../rig/differences/no-flight-recorder.md)）。`perf` 与 `debug` 会记录 Calcite 自身支持的数据。
+- **`test`**：支持运行函数测试和基于方块的测试，即原版的两种测试。其他类型的测试会按 Calcite 尚不支持的测试类型返回失败。
 - **`version`**：最后多一行 Calcite 的构建信息：发布版本或标明为开发构建、提交和平台。
 
-Calcite 额外提供的专用命令如下：
+Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及同类简写、`flyspeed`、`dimension`、`language`、`tps`、`mspt` 和 `health` 需要 2 级权限，`profile` 需要 3 级，`pregen`、`restart`、`update`、`upgrade`、`quarantine` 和 `plugin` 需要 4 级：
 
 | 命令 | 说明 |
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | `gamemode creative`、`survival`、`adventure`、`spectator` 的简写 |
+| `tps` | 实时 TPS（5 秒、10 秒、1 分钟、5 分钟、15 分钟）、10 秒内的 MSPT、CPU 与内存占用 |
+| `mspt` | 10 秒、1 分钟和 5 分钟内的每刻耗时（平均、p50、p95、p99、最大），以及耗时最多的阶段 |
+| `health` | 服务端状态快照：TPS、MSPT、CPU、内存、各维度的数量统计、工作队列和卡顿尖峰 |
+| `profile ...` | 内置性能分析器：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（见[性能分析](profiling.md)） |
 | `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
+| `restart`, `restart transfer`, `restart into <path>` | 重启服务端，并尽可能保持玩家连接。`restart into` 仅限控制台使用，设置了 `restart-into-from-rcon=true` 时 RCON 也可使用（见[热重启](../hosting.md#hot-restarts)） |
+| `update [check\|rollback\|<tag>] [--plugins] [--force]` | 安装同一 Minecraft 版本的最新构建、检查是否有新构建，或退回上一个构建（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
+| `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 升级到更新的 Minecraft 版本，或列出有哪些更新的版本（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
+| `quarantine list`, `quarantine release <id>` | 列出导致过服务端崩溃、被隔离在世界之外的对象，或释放其中一项（见[崩溃报告与隔离机制](../hosting.md#the-crash-report-and-the-quarantine)） |
 | `flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
 | `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |

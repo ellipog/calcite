@@ -99,7 +99,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 
 ## Konteksttokener {#context-tokens}
 
-Hosten oppretter et konteksttoken av typen `u64` for hvert kall. Bit 0–31 angir plassen til kallet, bit 32–55 serienummeret, bit 56–59 konteksten (1 region, 2 global, 3 worldgen, 4 net) og bit 60–63 flaggene. Bit 60 markerer innlastingsfasen. Alle funksjoner tar tokenet først. Hvis tokenet ikke er nøyaktig det hosten opprettet for et aktivt kall, får du `stale_context`.
+Hosten oppretter et konteksttoken av typen `u64` for hvert kall. Bit 0–31 angir plassen til kallet, bit 32–55 serienummeret, bit 56–59 konteksten (1 region, 2 global, 3 worldgen, 4 net, 5 storage) og bit 60–63 flaggene. Bit 60 markerer innlastingsfasen. Alle funksjoner tar tokenet først. Hvis tokenet ikke er nøyaktig det hosten opprettet for et aktivt kall, får du `stale_context`.
 
 ## Handles {#handles}
 
@@ -145,7 +145,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 
 ## Rettigheter {#capabilities}
 
-En plugin ber om rettigheter i `plugin.toml`. Noen innvilges automatisk. Resten må operatøren gi i `plugins/capabilities.toml` (D15).
+En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntatt dem operatøren har satt under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` får den fortsatt rettighetene som gis på forespørsel. Resten må operatøren gi i den filen. For alle unntatt seks av dem holder det også å klarere pluginen med `trusted-plugins` (D15, D2514).
 
 | Rettighet | Bit | Innvilges på forespørsel | Gir tilgang til |
 | --- | --- | --- | --- |
@@ -167,14 +167,14 @@ En plugin ber om rettigheter i `plugin.toml`. Noen innvilges automatisk. Resten 
 | `raw_packets` | 15 | nei | Lese, endre og avbryte råpakker til og fra klienter, sende råpakker og endre håndtrykk. |
 | `auth` | 16 | nei | Avgjøre hvem som får logge inn, i rollen som autentiseringsleverandør. |
 | `modded_clients` | 17 | nei | Registrere egendefinerte datakanaler og konfigurasjonsoppgaver, sende egendefinerte nyttelaster og omtilordne register-ID-er per tilkobling. Registrere items uten `base` som bare moddede klienter viser, blokker som en vanilla-klient ville vist annerledes enn de er på serveren, og entiteter med andre mål enn i vanillas `template`. |
-| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Krever uttrykkelig godkjenning, også for klarerte plugins. |
+| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `management_rpc` | 19 | nei | Registrere metoder i administrasjonsserverens JSON-RPC-API, som klientene kaller med den delte administrasjonshemmeligheten. |
 | `moderation` | 20 | nei | Lese, opprette og på visse vilkår oppheve en ban. |
-| `mine_as_player` | 21 | nei | Be om mer gruvedrift i overlevelsesmodus etter at en spiller har utvunnet en blokk. |
-| `protect_mining` | 22 | nei | Stopp spillerens utvinning før blokken fjernes. Operatøren må gi denne rettigheten eksplisitt, også til klarerte pluginer. |
-| `action_audit` | 23 | nei | Les data om blokkenheter og inventar i handlingslogger og stans utvinning før simulering. Også klarerte pluginer må få eksplisitt tillatelse. |
-| `udp_listen` | 24 | nei | Motta UDP-datagrammer i sanntid og svare nylige avsendere. Også betrodde programtillegg må ha uttrykkelig tillatelse. |
-| `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken. Operatøren må gi både `mine_as_player` og `mine_from_origin` uttrykkelig, også til betrodde programtillegg. |
+| `mine_as_player` | 21 | nei | Be om mer gruvedrift i survival etter at en spiller har utvunnet en blokk. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `protect_mining` | 22 | nei | Stopp spillerens utvinning før blokken fjernes. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `action_audit` | 23 | nei | Les data om blokkentiteter og inventar i handlingslogger og stans utvinning før simulering. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `udp_listen` | 24 | nei | Motta UDP-datagrammer i sanntid og svare nylige avsendere. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken. Krever også `mine_as_player`. Med `require-trusted-plugins=true` må begge rettighetene gis eksplisitt, også til klarerte plugins. |
 
 ### Importer etter rettighet {#imports-by-capability}
 

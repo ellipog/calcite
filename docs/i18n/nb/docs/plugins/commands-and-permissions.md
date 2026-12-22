@@ -101,6 +101,51 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 
 Hjelpefunksjonene med prefikset `arg_` gir `none` for et utelatt argument og en feil av typen `Text` hvis argumentet ikke kan leses som den angitte typen.
 
+### Spesifikasjonen {#the-spec}
+
+En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller et tall med grenser. Den er en sammensatt NBT-tagg:
+
+| Nøkkel | Innhold |
+| --- | --- |
+| `path` | En liste med de faste ordene i kommandoen, 1 til 8. |
+| `args` | En liste med argumentene, opptil 16. |
+| `optional_from` | Indeksen til det første argumentet som kan utelates, eller antallet argumenter hvis ingen kan utelates. |
+| `permission` | Noden kommandoen krever, eller en tom streng. |
+| `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. |
+
+Hvert argument har `name`, `parser`, eventuelt `props` og, med `suggest: "ask_server"`, forslag fra pluginen. Parserne er de samme som i vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` og `word`.
+
+`props` avhenger av parseren:
+
+- `integer`, `long`, `float` og `double` tar `min` og `max` i samme type som parseren. Begge må være endelige, og `min` kan ikke være større enn `max`. Klienten avviser et tall utenfor grensene før det sendes.
+- `entity` tar bytene `single` (bare ett treff) og `players` (bare spillere).
+- `resource` tar `registry`, registeret ID-en må finnes i.
+
+Denne delen registrerer `/kit give <player> <count>`, med et antall fra 1 til 64:
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.kit.{Part, arg_spec, command_spec}
+import std.nbt.{Tag}
+
+pub struct KitCommand {}
+
+impl Part for KitCommand {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var who = LinkedMap<String, Tag>()
+        who.insert(String("single"), Tag.Byte(1))
+        who.insert(String("players"), Tag.Byte(1))
+        var limits = LinkedMap<String, Tag>()
+        limits.insert(String("min"), Tag.Int(1))
+        limits.insert(String("max"), Tag.Int(64))
+        let args: List<Tag> = [arg_spec("player", String("entity"), who, false), arg_spec("count", String("integer"), limits, false)]
+        _ = try ctx.command_register(command_spec(["kit", "give"], args, 2, String("kits.give"), "region"))
+    }
+}
+```
+
+`part_call` i samme del håndterer deretter kallet, som i eksempelet Homes.
+
 ## Tillatelsesnoder {#permission-nodes}
 
 Sett `@permission("node")` på en tom struktur for å registrere noden ved innlasting. Strukturen får `node()` og `check(ctx, player)`, som kaller `permission_check`. En node er på 1 til 128 byte og består av små bokstaver, tall, `_` og `-` i deler skilt med punktum, for eksempel `homes.use` eller `homes.admin.reload`.
@@ -123,12 +168,13 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
-| `command_register(spec)` | Registrerer en kommando fra en NBT-spesifikasjon med fast kommandosti, argumenter og parsere, første valgfrie argument, tillatelsesnode og virkeområde. Returnerer kommandoens handle. Kalles av `@command`. Bare i den globale instansen ved innlasting. Krever `commands`. | `bad_layout` for en ugyldig spesifikasjon. Serverloggen viser årsaken. Stien kan ha opptil 8 ord på 1 til 64 tegn, med små bokstaver, tall, `_`, `-` eller `.`. Det kan være opptil 16 argumenter med ulike navn, og parserne må være tillatt for pluginkommandoer. `conflict` for en sti pluginen allerede har registrert, eller en fast tekst og et argument med samme navn på samme sted. `bad_argument` for plugin-ID-er med `.`, som ikke kan brukes som kommandoprefiks. `wrong_phase` etter innlasting. |
+| `command_register(spec)` | Registrerer en kommando fra en NBT-spesifikasjon med fast kommandosti, argumenter og parsere, første valgfrie argument, tillatelsesnode og virkeområde. Returnerer kommandoens handle. Kalles av `@command`. Bare i den globale instansen ved innlasting. Krever `commands`. | `bad_layout` for en ugyldig spesifikasjon. Serverloggen viser årsaken. Stien kan ha opptil 8 ord på 1 til 64 tegn, med små bokstaver, tall, `_`, `-` eller `.`. Det kan være opptil 16 argumenter med ulike navn, og navnet på et `message`-argument kan ha opptil 16 tegn. Grenser må passe til parseren, og parserne må være tillatt for pluginkommandoer. `conflict` for en sti pluginen allerede har registrert, eller en fast tekst og et argument med samme navn på samme sted. `bad_argument` for plugin-ID-er med `.`, som ikke kan brukes som kommandoprefiks. `wrong_phase` etter innlasting. |
 | `command_reply(text, failure)` | Svarer den som kjørte kommandoen, i rødt når `failure` er true. `text` er en tekstkomponent i NBT. Svar sendes i rekkefølge når kallet returnerer, og forkastes ved feil. Regional eller global instans. | `bad_argument` hvis `text` ikke er en tekstkomponent eller er større enn 1 MiB. `budget_exceeded` når endringene kallet har lagt i kø, overstiger 8 MiB. |
-| `command_run_console(line)` | Legger en kommando uten `/` i kø. Den kjøres som konsollen ved barrieren. Kommandoer fra et tilbakekall som gir feil, forkastes. Global instans. Krever `console`, som bare operatøren kan gi. | `bad_argument` for tom linje eller linjeskift i kommandoen. `budget_exceeded` når kallet har brukt opp bytebudsjettet for effekter. |
+| `command_run_console(line)` | Legger en kommando uten `/` i kø. Den kjøres som konsollen ved barrieren. Kommandoer fra en callback som gir feil, forkastes. Global instans. Krever `console`, som lar pluginen kjøre alle kommandoer som finnes. Med `require-trusted-plugins=true` må derfor en operatør [gi rettigheten](capabilities-and-budgets.md#capabilities) eller klarere pluginen. | `bad_argument` for tom linje eller linjeskift i kommandoen. `budget_exceeded` når kallet har brukt opp bytebudsjettet for effekter. |
 | `permission_register(node, granted_to)` | Registrerer en node med tilhørende `PermissionDefault`. Ny registrering endrer standarden. Kalles av `@permission`. Bare i den globale instansen ved innlasting. | `bad_argument` for ugyldig node eller standardverdi over 5. `conflict` for en node en annen plugin har registrert. `wrong_phase` etter innlasting. |
+| `permission_register_namespace(prefix, granted_to)` | Angir standarden for alle noder under `prefix`, også noder som først tas i bruk senere, for eksempel `homes.warp.spawn` under `homes.warp`. Selve prefikset er ikke med. Standarden gjelder til pluginen lastes ut. Bare i den globale instansen ved innlasting. | `bad_argument` for et prefiks som ikke er plugin-ID-en eller ligger under den, et prefiks over 126 byte eller en standardverdi over 5. `wrong_phase` etter innlasting. |
 | `permission_check(player, node)` | Sjekker om spilleren har noden. 1 betyr ja og 0 betyr nei. Spør en eventuell tillatelsesleverandør, ellers brukes standarden og spillerens operatørnivå. Regional instans, global instans og nettverk. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `denied` i tillatelsesleverandørens egen sjekk. |
 
-Kall `permission_register_namespace("homes.warp", granted_to)` ved innlasting for å angi en standard for warp-noder som opprettes senere, for eksempel `homes.warp.spawn`. Bruk plugin-ID-en eller en node med punktum under den. Dette gir ikke tilgang til selve prefikset. Et uttrykkelig svar fra leverandøren har forrang. Deretter kommer nøyaktig registrering, så det lengste navnerommet som passer.
+Når flere av disse gjelder, har svaret fra tillatelsesleverandøren forrang. Deretter kommer registreringen av selve noden, og så det lengste prefikset.
 
 Se referansen for [kommandoer](../../../../../docs/plugins/api/command.md) og [tillatelser](../../../../../docs/plugins/api/permission.md).

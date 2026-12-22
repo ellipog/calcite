@@ -1,6 +1,6 @@
 ---
 title: Inventarier
-description: Läsa och ändra spelares inventarier, bygga föremålsstackar och öppna behållare som inte har något block bakom sig.
+description: Läsa och ändra spelares inventarier, skapa egna föremål och bestämma vad de gör, och öppna behållare som inte har något block bakom sig.
 ---
 
 # Inventarier
@@ -48,11 +48,13 @@ En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten,
 | `player_inventory(player)` | Spelarens inventarium. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Antalet platser, 41. | `stale_handle` för ett handtag från ett annat anrop eller en spelare som har lämnat. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_grant_items` i samma anrop. `stale_handle`, `out_of_region`. |
+
+De här anropen fungerar också på andra inventarier: det som en `"container_open"`-hanterare får, som går att ändra, de skrivskyddade som `"inventory_click"`, `"virtual_menu"` och `"container_close"` ger (`denied` för `inventory_set`), och en [virtuell behållare](#virtual-containers) medan anropet som öppnade den körs. De har egna storlekar, så fråga `inventory_size`.
 
 ## Egna föremål {#custom-items}
 
-Registrera typen vid laddningen med behörigheten `registries`. Både native- och Wasm-pluginer kan använda samma SDK. Servern sparar `smith:charm`. En vanlig klient ser en smaragd om inte ett resurspaket tillhandahåller den egna modellen. Sätt `creative: false` för ett föremål som spelare bara ska kunna få från servern.
+Registrera typen vid laddningen, med behörigheten `registries`. Både native- och Wasm-pluginer kan använda samma SDK. Servern sparar `smith:charm`. En vanlig klient ser en smaragd om inte ett resurspaket tillhandahåller den egna modellen. Sätt `creative: false` för ett föremål som spelare bara ska kunna få från servern.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -97,25 +99,96 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 }
 ```
 
-`player_item_lore` ersätter en plugins visade rader för en betraktare. Använd `ViewerLore.put` med en lokal sökväg och skicka sedan hela tabellen med `send` från betraktarens region. Skicka om den efter en ändring, eller skicka en tom tabell för att rensa den. För ett eget föremål är nyckeln som standard dess registrerade id. `viewer_key` sätter den synliga väljaren `calcite:lore` i `custom_data` på vilken stack som helst. Använd bara den här väljaren för visning. Kreativt läge visar den sparade beskrivningen. En frånkoppling eller omladdning av pluginen rensar tabellen.
-
 I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` till `spend`. Anropa bara `inventory_set` om den returnerar `some`. `build` kontrollerar hela stacken utan att röra inventariet. Skriv aldrig tillbaka en ögonblicksbild från ett tidigare återanrop.
 
 `change` granskar patchen. `component` läser det gällande värdet. `unset` döljer ett standardvärde, `reset` återställer det och `copy_component` för över ett beräknat värde. Använd `set` för varje sparad komponent som dess codec godtar. `Tool`-regler avgör hastighet och drops var för sig i ordning. `modifier` ersätter ett par av attribut och id. `on_consume` lägger till en effekt.
 
 `put_data` och `put_tag` lagrar klientvisad `custom_data` med namnrymd. Lita aldrig på den för laddningar eller ägarskap. En privat komponent stannar på servern och kan läsas av andra serverpluginer.
 
-## Föremål och behållare {#items-and-containers}
+### Beskrivning per betraktare {#lore-per-viewer}
+
+`player_item_lore(player, rows)` visar en spelare en annan beskrivning (lore) på föremål, utan att ändra föremålen. I SDK:n fyller du en `ViewerLore` med `put(ctx, key, lines)` och skickar den med `send` från spelarens region. Varje sändning ersätter allt som pluginen visade den spelaren tidigare, och en tom tar bort alltihop. Den gäller tills spelaren kopplar från eller pluginen laddas om.
+
+`key` är sökvägen för ett av pluginens egna föremål, som `charm`. För att ge en rad till vilken annan stack som helst sätter du en nyckel på den med `viewer_key`. Andra klienter kan se nyckeln, så använd den bara för visning. En nyckel utan rader döljer föremålets beskrivning. Spelare i kreativt läge ser den sparade beskrivningen.
+
+Anropet misslyckas med `denied` för en nyckel i en annan namnrymd, och med `bad_argument` efter 32 nycklar, 16 rader per nyckel, 256 byte per rad eller 8192 byte totalt.
+
+### Föremålsförmågor {#item-abilities}
+
+`calcite.item_abilities` gör ett klick med ett föremål till en enda åtgärd. Prenumerera med `@on` på händelserna som förmågan startar från: `"player_use_item"` (ett högerklick), `"player_interact_block"`, `"player_interact_entity"` eller `"player_swing"`. `ability_input(ctx, e)` läser händelsen, och ger `none` för en tom hand eller ett klick som en annan hanterare redan har tagit. `claim(ctx, rule)` kontrollerar föremålet, handen och om spelaren smyger, tittar på platsen igen och markerar klicket som hanterat, så anropa den innan du gör något annat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.kit.{Event}
+
+@plugin(id: "mender", name: "Mender", version: "0.1.0")
+pub struct Mender {
+    mend: Mend
+}
+
+// Sneak and right-click with an amethyst shard to heal two hearts, every five seconds.
+@on("player_use_item")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 100 }
+    var click = (try ability_input(ctx, e)) else return
+    if try click.claim(ctx, rule) {
+        try ctx.player_heal(click.player, 4.0f32)
+    }
+}
+```
+
+- `cooldown_ticks` (0 till 72000) visar vanillas nedkylning på föremålet, och fungerar bara med `"player_use_item"`. Ett slag går inte att avbryta, så attacken sker även om förmågan tar det.
+- Ett klick på ett block kan också skicka en användning. `AbilityGate`, som sparas per spelare, låter en förmåga köras högst en gång per tick.
+- Matcha på föremålets id eller en privat komponent, aldrig på dess namn eller beskrivning, som en spelare kan kopiera.
+
+Andra moduler hjälper till med resten:
+
+| Modul | För |
+| --- | --- |
+| `calcite.item_cooldowns` | Nedkylningar och laddningar som pluginen håller själv, delade mellan föremål eller utlösare via `group`. `Cooldowns.claim(tick, rule)` förbrukar en laddning och säger om det fanns någon, och `read` säger hur många som är kvar. En tabell per spelare, med 64 grupper i varje. Den sparas inte och syns inte på klienten. |
+| `calcite.item_triggers` | `first_trigger(ctx, e, rules)` ger indexet för den första regeln som matchar en händelse, efter föremål, hand, block, värld, behörighet och så vidare. Den kör ingenting. |
+| `calcite.item_instances` | Föremål som det bara finns ett av. Varje föremål får ett serienummer och en revision i privata komponenter och en sparad post, och en kopia med en gammal revision nekas. Anropa den bara från den globala instansen. Modulens filhuvud förklarar hur du levererar ett föremål säkert. |
+| `calcite.item_models` | För ett byggverktyg: skapar föremålsdefinitionerna, modellerna, texturerna och utrustningsfilerna i ett resurspaket (`ModelPack`), som läggs i pluginens mapp innan den paketeras. |
+
+### Utrustningsset och egenskaper {#equipment-sets-and-stats}
+
+`calcite.equipment` läser vad en spelare har på sig i en `"player_equipment_changed"`-hanterare. `set_count(e, pieces)` räknar hur många delar av ett set spelaren har på sig, och `Bonuses` samlar upp till åtta effekter och skickar dem med [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` summerar ett eget tal för pluginen, som chans till kritisk träff, över det som spelaren har på sig. Pluginen bestämmer vad det gör.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.equipment.{Bonuses, Piece, Slot, set_count}
+import calcite.kit.{Event}
+
+@plugin(id: "goldset", name: "Gold set", version: "0.1.0")
+pub struct GoldSet {
+    dress: Dress
+}
+
+// Two pieces of gold armor give Haste I, all four give Haste II.
+@on("player_equipment_changed")
+pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("unavailable") ?? false { return }
+    let worn = try set_count(e, [
+        Piece { slot: Slot.Head, item: "minecraft:golden_helmet" },
+        Piece { slot: Slot.Chest, item: "minecraft:golden_chestplate" },
+        Piece { slot: Slot.Legs, item: "minecraft:golden_leggings" },
+        Piece { slot: Slot.Feet, item: "minecraft:golden_boots" },
+    ])
+    var gains = Bonuses {}
+    if worn >= 2 { try gains.offer("minecraft:haste", if worn == 4 { 1 } else { 0 }) }
+    try gains.apply(ctx, e)
+}
+```
+
+## Bygga stackar utan SDK:n {#building-stacks-without-the-sdk}
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Bygger en stack med `count` av `item`, ett föremåls registerpost, med `components`: ett compound med patchar för datakomponenter, som en stacks `components` håller dem, där `!` före ett id tar bort den komponenten, eller tomma bytes för inga. Returnerar stacken som NBT, som `inventory_set` tar den. Stacken kontrolleras som vanilla kontrollerar en som skapats från ett kommandos föremålsargument: varje komponent mot sin codec, och antalet från 1 till föremålets stackstorlek. | `bad_handle` för en post som inte är ett föremål. `bad_argument` för luft, ett antal utanför 1 till stackstorleken, en komponenttyp som inte finns, ett värde som dess codec inte tar, en pluginkomponent som skickas men aldrig sparas, en `custom_data` som sätter `"calcite:item"`, en stack som blir mer än 2 MiB NBT, eller `components` som inte är ett compound. `bad_layout` om `components` inte är NBT. `wrong_phase` innan världen har sina register, som i `on_load`. |
 | `item_component(stack, component)` | En datakomponent för en stack som NBT, givet komponenttypens registerpost: stackens eget värde, eller annars föremålets standard. Tomma bytes där ingen av dem har den, eller för en tom stack. | `bad_handle` för en post som inte är en komponenttyp. `bad_argument` för en stack som inte går att läsa som en. `bad_layout` om `stack` inte är NBT. `wrong_phase` innan världen har sina register. |
-| `inventory_open_virtual(player, menu, title)` | Öppnar en behållarskärm utan något block bakom och returnerar dess inventarium. Kräver featuren och behörigheten `virtual`. | `unsupported`, `bad_handle`, `bad_layout`, `bad_argument`, `denied`. |
-
-Öppnar kistmenyer (`minecraft:generic_9x1` till `minecraft:generic_9x6`), `minecraft:anvil` och `minecraft:hopper`. Använd det returnerade handtaget för att fylla platser under återanropet för öppningen. `inventory_click` ger en skrivskyddad ögonblicksbild. Klick flyttar aldrig menyns eller spelarens föremål; när menyn stängs återställs markören.
-
-I en virtuell meny kräver `inventory_click` det aktuella fönstret och menytillståndet. Om ett andra klick kommer med tillståndet från före det första klicket skickar Calcite om innehållet och markören utan att anropa hanteraren igen.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -126,12 +199,78 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
-## Ändra en kistas titel utan att öppna den igen {#change-a-chest-title-without-reopening-it}
+## Virtuella behållare {#virtual-containers}
 
-För att byta sida i en spårad kista skickar du ändringen från `inventory_edit_virtual` till `inventory_set_virtual_title` i samma återanrop. Förbered de nya platserna på samma ändring också. En misslyckad skrivning kastar hela ändringen.
+En plugin kan öppna en behållarskärm som inte har något block bakom sig, för en meny med knappar. Föremålen i den visas bara: ett klick flyttar aldrig något i menyn eller spelarens inventarium, och när den stängs återställs markören. De här anropen kräver `virtual`, och en spelare i den anropande regionen.
 
-## Tilldela ett helt paket {#grant-a-complete-kit}
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `inventory_open_virtual(player, menu, title)` | Öppnar skärmen när anropet har lyckats och returnerar dess inventarium, som du fyller med `inventory_set` i samma anrop. `menu` är `minecraft:generic_9x1` till `minecraft:generic_9x6` (9 till 54 platser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` är en textkomponent. | `unsupported` för en annan meny. `bad_handle` för något som inte är en meny. `denied` i en `"container_open"`- eller `"container_close"`-hanterare. `bad_layout` eller `bad_argument` för titeln. |
+| `inventory_track_virtual(inventory, key)` | Ber i samma anrop om `"virtual_menu"`-händelser om den här skärmen, och returnerar dess vynummer. `key` är ett tal som pluginen väljer för att skilja sina menyer åt. | `bad_argument` för en negativ nyckel. `conflict` när den redan spåras. `denied` för en annan plugins skärm. |
+| `inventory_edit_virtual(player, view)` | En kopia av den öppna skärmens platser att ändra med `inventory_set`. Alla ändras tillsammans när anropet har lyckats. | `stale_handle` när den skärmen inte är öppen längre. `denied` för en annan plugins. `conflict` när en ändring eller stängning väntar. |
+| `inventory_set_virtual_title(inventory, title)` | Byter titel med en sådan ändring, utan att stänga skärmen. | `unsupported` för ett städ eller en tratt. `denied` för ett inventarium som inte är en ändring. |
+| `inventory_close_virtual(player, view)` | Stänger skärmen, om det fortfarande är den som är öppen. | Som `inventory_edit_virtual`. |
 
-För ett paketkommando i spelarens region läser du `player_grant_sequence` och skickar nästa nummer till `player_grant_items`. Om hela paketet inte får plats läggs ingenting till. Kontrollera sekvensen igen i ett senare kommando innan du markerar paketet som uthämtat.
+Om en skrivning till en ändring misslyckas kastas hela ändringen. För en meny med sidor byter du platserna och titeln på samma ändring.
+
+`"virtual_menu"` säger när skärmen öppnades, när spelaren klickade och när den stängdes. `/menu` öppnar en rad med en smaragd i mitten, och ett klick på den stänger menyn:
+
+```calx
+import calcite.{AbiError, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, command, on, permission, plugin, session}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Source, Text, tell}
+
+@plugin(id: "menus", name: "Menus", version: "0.1.0")
+pub struct Menus {
+    use_menu: UseMenu
+    open_menu: OpenMenu
+    menu: Menu
+    clicked: Clicked
+}
+
+const MAIN: i64 = 1
+
+@permission("menus.use")
+pub struct UseMenu {}
+
+// The menu the player has open, for the clicks in it.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+}
+
+@command("menu", requires: "menus.use")
+pub fn menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+    let screen = try ctx.inventory_open_virtual(player, row, try Text.plain("Menu").component(ctx))
+    var button = try new_item("minecraft:emerald")
+    try button.named("Say hello")
+    try ctx.inventory_set(screen, 4, try button.build(ctx))
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MAIN) }).put(ctx, player)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if e.get<i64>("key") != some(MAIN) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    if e.get<i32>("slot") == some(4) {
+        try tell(ctx, player, Text.plain("Hello!"))
+        try ctx.inventory_close_virtual(player, (try OpenMenu.of(ctx, player)).number)
+    }
+}
+```
+
+Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället.
+
+## Ge ett helt paket {#giving-a-whole-kit}
+
+`player_grant_items(player, sequence, items)` ger en spelare flera stackar, eller inga om inte alla får plats. Det fungerar bara i ett kommando som spelaren kör i sin egen region (`denied` någon annanstans) och kräver `world_write`.
+
+- `items` är en NBT-lista med 1 till 36 stackar, högst 262 144 byte. De hamnar i snabbfältet och de 27 platserna ovanför det, och ingenting hamnar på marken. När de inte får plats misslyckas det med `denied`, även i kreativt läge.
+- `sequence` är ett mer än numret som `player_grant_sequence(player)` ger, som börjar på 0. Ett annat nummer misslyckas med `conflict`, så ett kommando som körs om kan inte ge ett paket två gånger. Att ge ett paket i ett anrop som redan har ändrat inventariet misslyckas på samma sätt.
+- Föremålen kommer efter att kommandot har lyckats, och bara om spelarens inventarium, position och valda plats är som de var. Kontrollera därför i ett senare kommando att numret har ökat innan du antecknar att paketet är uthämtat.
+- Numren är pluginens egna för varje spelare, och börjar om när spelaren återansluter eller servern startar om.
 
 Referens: [inventory](api/inventory.md).

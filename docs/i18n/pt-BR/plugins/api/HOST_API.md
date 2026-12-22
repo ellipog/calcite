@@ -9,13 +9,15 @@ Um plugin do Calcite é uma biblioteca nativa em Calx ou um módulo WebAssembly.
 
 ## O SDK {#the-sdk}
 
-Plugins escritos em Calx usam o SDK em [`plugins/sdk/`](../../../../../plugins/sdk/), que tem três módulos:
+Plugins escritos em Calx usam o SDK em [`plugins/sdk/`](../../../../../plugins/sdk/), e a maioria precisa de três dos módulos dele:
 
 | Módulo | O que é |
 | --- | --- |
 | `calcite` | Gerado a partir do esquema: constantes como `LOG_LEVEL_INFO` e `CAP_FILES`, registros como `PlayerInfo`, um tipo por tipo de handle, como `Player`, e um tipo de contexto por escopo, cujos métodos são as funções que esse escopo pode chamar. |
 | `calcite.attrs` | Os atributos: `@plugin`, `@on`, `@command`, `@every`, `@override` e os demais. Eles escrevem as exportações do plugin e registram cada parte no carregamento. |
 | `calcite.kit` | Funções auxiliares escritas à mão que os atributos usam e os plugins chamam: `Text`, `Event`, `tell`, `reply`, registros armazenados, tarefas, mensagens e E/S assíncrona. |
+
+Os módulos de itens, como `calcite.items`, `calcite.item_types`, `calcite.item_models` e `calcite.equipment`, editam e montam itens: veja [Inventários](../../docs/plugins/inventories.md) e [Eventos](../../docs/plugins/events.md). `calcite.abi` tem as funções brutas que os outros módulos chamam.
 
 Um plugin lista suas partes em uma única struct `@plugin`. Cada função com atributo vira uma parte com o nome dela em UpperCamelCase, então `count` vira `Count`:
 
@@ -45,14 +47,15 @@ Uma parte que a struct não lista nunca é executada. A menos que o plugin a nom
 
 ## Contextos e escopos {#contexts-and-scopes}
 
-Cada chamada roda em um contexto que o host criou para ela, e toda função recebe esse contexto como primeiro argumento. O SDK entrega o contexto ao handler como um de quatro tipos, e cada tipo só tem os métodos que seu escopo pode chamar, então uma chamada do escopo errado não compila.
+Cada chamada roda em um contexto que o host criou para ela, e toda função recebe esse contexto como primeiro argumento. O SDK entrega o contexto ao handler como um de cinco tipos, e cada tipo só tem os métodos que seu escopo pode chamar, então uma chamada do escopo errado não compila.
 
 | Escopo | Contexto | Executa |
 | --- | --- | --- |
-| region | `RegionCtx` | Eventos, comandos de jogador e tarefas e mensagens de um jogador, entidade ou chunk, na região dona deles. Views de qualquer coisa na região valem até o handler retornar. |
+| region | `RegionCtx` | Eventos, comandos de jogador, mensagens para um jogador e tarefas de um jogador ou chunk, na região dona deles. Views de qualquer coisa na região valem até o handler retornar. |
 | global | `GlobalCtx` | O carregamento e o descarregamento, os timers `@every`, as mensagens para a instância global e os comandos do console. |
-| worldgen | `WorldgenCtx` | Os estágios de chunk de um provedor de worldgen, nas threads de trabalho de chunks. |
-| net | `NetCtx` | Conexões fora do jogo: pings de status, logins, configuração e pacotes brutos. |
+| worldgen | `WorldgenCtx` | As chamadas de um provedor de worldgen: os estágios de chunk nas threads de trabalho de chunks, o ponto de nascimento e a busca de estruturas. |
+| net | `NetCtx` | O tratamento de rede de uma conexão: pings de status, logins, configuração, pacotes brutos e payloads personalizados. |
+| storage | `StorageCtx` | As chamadas de um provedor de armazenamento de mundos, na própria thread de trabalho dele. Veja [Armazenamento de mundos](../../../../../docs/plugins/STORAGE.md) (em inglês). |
 
 Um contexto dura o mesmo que seu handler. Handles, como `Player` ou `Task`, podem ser guardados e enviados entre regiões. Um handle cujo jogador saiu ou cuja entidade não existe mais gera `stale_handle`.
 
@@ -81,22 +84,24 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Das 21 capacidades, 9 são concedidas mediante solicitação, como `files`. As outras 12, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
+Por padrão, um plugin recebe todas as capacidades que solicita, a menos que o operador as liste em `deny` em `plugins/capabilities.toml`.
+
+Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 26 capacidades são concedidas mediante solicitação, como `files`. As outras 17, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais são quais.
+Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as seis que sempre precisam de uma. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais são concedidas mediante solicitação, e [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md) tem as regras. Sem o modo estrito, o servidor registra no log da inicialização quais das 17 um plugin recebeu sem uma concessão.
 
 ## Versões {#versions}
 
-Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI. Versões menores apenas adicionam funções, eventos e provedores, então um plugin verifica `has_feature` antes de depender de algo mais novo que sua própria compilação. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
+A ABI está na versão 1.7. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`, então `"1.0"` serve para todo plugin. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
 
 ## Status {#status}
 
-As páginas descrevem o esquema 1.0 atual, que ainda pode receber adições antes do lançamento da 1.0. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
+As páginas descrevem a ABI 1.7. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
 
 ## Páginas {#pages}
 

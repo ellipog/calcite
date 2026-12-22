@@ -9,13 +9,15 @@ Calcite 插件可以是原生 Calx 库，也可以是 WebAssembly 模块。两�
 
 ## SDK {#the-sdk}
 
-用 Calx 编写的插件使用 [`plugins/sdk/`](../../../../../plugins/sdk/) 中的 SDK，它包含三个模块：
+用 Calx 编写的插件使用 [`plugins/sdk/`](../../../../../plugins/sdk/) 中的 SDK。大多数插件需要其中的三个模块：
 
 | 模块 | 内容 |
 | --- | --- |
 | `calcite` | 由架构生成：常量（如 `LOG_LEVEL_INFO` 和 `CAP_FILES`）、记录（如 `PlayerInfo`）、每种句柄对应的类型（如 `Player`），以及每个作用域对应的上下文类型，其方法即该作用域可以调用的函数。 |
 | `calcite.attrs` | 属性：`@plugin`、`@on`、`@command`、`@every`、`@override` 等。它们生成插件的导出函数，并在加载时注册各个组件。 |
 | `calcite.kit` | 属性所用、插件也会调用的手写辅助功能：`Text`、`Event`、`tell`、`reply`、存储的记录、任务、消息和异步 I/O。 |
+
+物品模块用于编辑和构建物品，例如 `calcite.items`、`calcite.item_types`、`calcite.item_models` 和 `calcite.equipment`，见[物品栏](../../docs/plugins/inventories.md)和[事件](../../docs/plugins/events.md)。`calcite.abi` 包含其他模块所调用的原始函数。
 
 插件在一个 `@plugin` 结构体中列出其组件。每个带属性的函数都会成为一个以其名称的大驼峰形式命名的组件，例如 `count` 对应 `Count`：
 
@@ -45,14 +47,15 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## 上下文与作用域 {#contexts-and-scopes}
 
-每次调用都在宿主为其创建的上下文中运行，每个函数的第一个参数都是该上下文。SDK 以四种类型之一将上下文交给处理函数，每种类型只有其作用域可以调用的方法，因此从错误的作用域发起调用无法通过编译。
+每次调用都在宿主为其创建的上下文中运行，每个函数的第一个参数都是该上下文。SDK 以五种类型之一将上下文交给处理函数，每种类型只有其作用域可以调用的方法，因此从错误的作用域发起调用无法通过编译。
 
 | 作用域 | 上下文 | 运行内容 |
 | --- | --- | --- |
-| region | `RegionCtx` | 事件、玩家命令，以及针对玩家、实体或区块的任务和消息，在拥有它们的区域中运行。区域内任何对象的视图在处理函数返回前一直有效。 |
+| region | `RegionCtx` | 事件、玩家命令、发给玩家的消息，以及针对玩家或区块的任务，在拥有它们的区域中运行。区域内任何对象的视图在处理函数返回前一直有效。 |
 | global | `GlobalCtx` | 加载和卸载、`@every` 定时器、发给全局实例的消息以及控制台命令。 |
-| worldgen | `WorldgenCtx` | 世界生成提供者的区块阶段，在区块工作线程上运行。 |
-| net | `NetCtx` | 游戏阶段之外的连接：状态查询、登录、配置和原始数据包。 |
+| worldgen | `WorldgenCtx` | 世界生成提供者的调用：在区块工作线程上运行的区块阶段、出生点和结构查找。 |
+| net | `NetCtx` | 连接的网络处理：状态查询、登录、配置、原始数据包和自定义负载。 |
+| storage | `StorageCtx` | 世界存储提供者的调用，在它自己的工作线程上运行。见[世界存储](../../../../../docs/plugins/STORAGE.md)。 |
 
 上下文的有效期与其处理函数相同。句柄（如 `Player` 或 `Task`）可以存储，也可以在区域之间传递。如果句柄对应的玩家已离开或实体已消失，会得到 `stale_handle`。
 
@@ -81,22 +84,24 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-21 种能力中有 9 种在申请后即授予，例如 `files`。另外 12 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
+默认情况下，插件会获得它申请的所有能力，除非管理员在 `plugins/capabilities.toml` 的 `deny` 中列出了该能力。
+
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，26 种能力中只有 9 种在申请后即授予，例如 `files`。另外 17 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了各能力属于哪一类。
+在该模式下，`trusted-plugins` 中的 ID 无需授予即可获得这些能力，但其中六种始终需要授予。[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了哪些能力在申请后即授予，规则见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。未启用严格设置时，服务器会在启动时记录插件未经授予就获得了这 17 种能力中的哪些。
 
 ## 版本 {#versions}
 
-为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载。次版本只会新增函数、事件和提供者，因此插件在依赖比自身构建版本更新的内容之前，应先用 `has_feature` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
+ABI 的当前版本为 1.7。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本，因此 `"1.0"` 适用于所有插件。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
 
 ## 状态 {#status}
 
-这些页面描述的是当前的 1.0 架构，在 1.0 发布前仍可能增加内容。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
+这些页面描述的是 ABI 1.7。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
 
 ## 页面 {#pages}
 

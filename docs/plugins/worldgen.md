@@ -32,19 +32,19 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 }
 ```
 
-The claim works as on [Providers](providers.md): it needs the `providers` capability, `replace: true`, and a target that is a dimension ID such as `minecraft:overworld`, or `*` for every dimension. The highest priority wins a dimension, and the operator can pin one in `plugins/overrides.toml`.
+The claim works as on [Providers](providers.md): it needs the `providers` capability and a target that is a dimension ID such as `minecraft:overworld`, or `*` for every dimension. It also needs `replace: true`, unless it wraps stages. The highest priority wins a dimension, and the operator can pin one in `plugins/overrides.toml`. Without `stages:`, the claim covers only the `terrain` stage, which fills the block states, and can't wrap.
+
+`stages:` picks what the claim covers, as a mask: `1 << stage` for each [`WorldgenStage`](api/types.md#worldgenstage), 128 for the spawn position and 256 for structure lookup. `stages: 36` covers `terrain` and `features`. Leave out `replace: true` to wrap the chunk stages. With `stages:`, `@override` registers with `worldgen_claim` instead of `provider_claim`. `worldgen_claim` fails with `bad_argument` for an empty mask, an unknown bit or a target that isn't `*` or a namespaced ID, with `conflict` when the plugin already claims one of the stages for the target, and with `wrong_phase` after load.
 
 ## When it runs
 
-Native providers must be built from source with the SDK worker table and listed in `trusted-source-plugins`, not `trusted-plugins`. WASM providers can run when Wasmtime and live terrain are enabled. Recordings keep committed terrain results; replay reads those results without calling the provider.
+Native providers must be built from source by the server, with `compile-source-plugins=true` and the ID listed in `trusted-source-plugins`, not `trusted-plugins`. A prebuilt native library can't generate terrain. A WASM provider needs neither setting. Recordings keep committed terrain results; replay reads those results without calling the provider.
 
 Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration. One way is a plugin of its own for the provider. Another keeps one plugin: implement `Part` by hand, have its `part_target` call the generated provider's `part_target` only when `has_feature(FEATURE_WORLDGEN)` is true, and forward `part_call` to it.
 
-A legacy dimension claim replaces only vanilla's `terrain` stage, which fills the block states.
-
 An `initial_mobs` wrapper can keep or suppress vanilla spawning and add entities with `worldgen_add_entity`, but cannot inspect or rewrite vanilla's mobs. Vanilla spawning still runs after lighting; provider entities use the normal entity IDs and seeds. Replay uses the recorded spawn decision and entities.
 
-The explicit `worldgen_claim` registration uses a stage mask. In that mask, surface rules and carving form one stage, `surface_and_carvers`. Vanilla interleaves them, so they cannot be claimed separately. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
+In the stage mask, surface rules and carving form one stage, `surface_and_carvers`. Vanilla interleaves them, so they cannot be claimed separately. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
 
 Spawn position and structure lookup are replace-only for now. A wrap mask that includes either operation returns `bad_argument`.
 
@@ -60,9 +60,9 @@ Build the same bytes from the same inputs. Don't keep state in native globals or
 
 ## Calls
 
-Only a `WorldgenCtx` has these. Called through the ABI from another scope, they fail with `wrong_scope`. In a worldgen call that isn't a chunk stage, such as the `spawn_position` op or a chunk storage op once the host makes those calls, the chunk-stage calls fail with `wrong_phase`.
+Only a `WorldgenCtx` has these. Called through the ABI from another scope, they fail with `wrong_scope`. In a worldgen call that isn't a chunk stage, such as the `spawn_position` op, the chunk-stage calls fail with `wrong_phase`.
 
-| Call | Returns | Fails with |
+| Call | Returns | Rules and errors |
 | --- | --- | --- |
 | `worldgen_stage()` | A `StageInfo`: the world's handle, the dimension type, `chunk_x`, `chunk_z`, the world's `min_y` and `height`, and the `stage`. | |
 | `worldgen_seed()` | A `u64` seed made from the world seed, the plugin's ID, the chunk and the stage, the same each time the chunk is generated. | |

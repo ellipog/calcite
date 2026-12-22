@@ -51,7 +51,7 @@ Registren som ett id med namnrymd slås upp i eller registreras i.
 | `particle_type` | 8 | Partikeltyper. |
 | `mob_effect` | 9 | Effekter. |
 | `enchantment` | 10 | Förtrollningar. |
-| `data_component_type` | 11 | Typer av datakomponenter, med deras kodekar för tråden och NBT. |
+| `data_component_type` | 11 | Typer av datakomponenter, med deras codecs för tråden och NBT. |
 | `menu` | 12 | Menytyper (skärmtyper). |
 | `recipe_type` | 13 | Recepttyper. |
 | `recipe_serializer` | 14 | Receptserialiserare. |
@@ -62,7 +62,7 @@ Registren som ett id med namnrymd slås upp i eller registreras i.
 | `game_event` | 19 | Spelhändelser, som sculkvibrationer. |
 | `density_function` | 20 | Densitetsfunktioner för världsgenerering. |
 | `structure` | 21 | Strukturer för världsgenerering. |
-| `loot_table` | 22 | Loottabeller. |
+| `loot_table` | 22 | Loot-tabeller. |
 | `dimension` | 23 | Dimensioner (level stems). |
 | `villager_profession` | 24 | Bybornas yrken. |
 
@@ -149,7 +149,7 @@ Vad en sparad post tillhör och flyttar med (D36).
 | --- | --- | --- |
 | `global` | 0 | Pluginens globala instans. Nyckeln är 0. |
 | `player` | 1 | En spelare, efter spelarhandtag, sparad efter UUID. |
-| `entity` | 2 | En entitet, efter entitetshandtag, sparad efter UUID. |
+| `entity` | 2 | En entitet, efter entitetshandtag. Fungerar inte ännu: varje nyckel returnerar `stale_handle`. |
 | `chunk` | 3 | En chunk, efter chunkhandtag, som flyttar med genom delningar och sammanslagningar av regioner. |
 | `world` | 4 | En värld, efter världshandtag. |
 
@@ -159,8 +159,8 @@ Hur länge en sparad post finns kvar.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
-| `saved` | 0 | Sparas bredvid världen vid automatiskt sparande, vid avstängning och i rescue-journalen. |
-| `session` | 1 | Behålls i minnet tills dess ägare försvinner eller servern stoppas, och förs över genom hot restart. |
+| `saved` | 0 | Sparas bredvid världen vid autosparning, vid avstängning och i rescue-journalen. |
+| `session` | 1 | Behålls i minnet tills dess spelare lämnar, dess värld försvinner eller servern stoppas, och förs över genom hot restart. En chunks poster finns kvar efter att den laddats ur. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ Vad en schemalagd uppgift följer. Den körs i den region där dess ägare är n
 | --- | --- | --- |
 | `global` | 0 | Den globala instansen. Nyckeln är 0. |
 | `player` | 1 | En spelare, släpps när spelaren loggar ut. |
-| `entity` | 2 | En entitet, släpps när den tas bort. |
-| `chunk` | 3 | En chunk, släpps när den laddas ur. |
+| `entity` | 2 | En entitet. Fungerar inte ännu: varje nyckel returnerar `stale_handle`. |
+| `chunk` | 3 | En chunk. En körning som infaller medan chunken inte är helt inläst hoppas över. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ Vart ett meddelande går. Meddelanden levereras vid barriären, i stigande avsä
 | --- | --- | --- |
 | `global` | 0 | Pluginens globala instans. Nyckeln är 0. |
 | `player` | 1 | Regionen som håller en spelare. |
-| `entity` | 2 | Regionen som håller en entitet. |
-| `chunk` | 3 | Regionen som håller en chunk. |
+| `entity` | 2 | Regionen som håller en entitet. Fungerar inte ännu: varje nyckel returnerar `stale_handle`. |
+| `chunk` | 3 | Regionen som håller en chunk. Levereras inte ännu: meddelandet godtas men kommer aldrig fram. |
 
 ### ProviderMode
 
@@ -210,11 +210,11 @@ Typerna av objekt som bara finns i paket.
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `fake_block` | 0 | Block som visas i stället för de riktiga. |
-| `fake_entity` | 1 | En entitet, även displayentiteter, som bara finns i paket. |
+| `fake_entity` | 1 | En entitet, även visningsentiteter, som bara finns i paket. |
 | `hologram` | 2 | Textrader som svävar på en position. |
-| `boss_bar` | 3 | En boss bar. |
-| `scoreboard` | 4 | En sidopanel med konfigurerbara poäng, ett mål i listan eller under namnet, eller ett lag med regler på betraktarens sida, utan att ändra världens resultattavla. |
-| `tab_list` | 5 | En syntetisk post, sidhuvud och sidfot, eller en uppsättning spelare som döljs i den här betraktarens spelarlista. |
+| `boss_bar` | 3 | En bossmätare. |
+| `scoreboard` | 4 | En sidopanel med konfigurerbara poäng, ett mål i listan eller under namnet, eller ett lag med regler på betraktarens sida, utan att ändra världens poängtavla. |
+| `tab_list` | 5 | En syntetisk post, sidhuvud och sidfot, eller en uppsättning spelare som döljs i den här betraktarens tab-lista. |
 | `dialog` | 6 | En dialogskärm. |
 | `camera` | 7 | En kameraposition som spelaren ser från. |
 | `world_border` | 8 | En världsgräns som bara visas för spelaren. |
@@ -292,7 +292,7 @@ Varför värden anropar en plugins `calcite_v1_on_call`. Eventuell indata läses
 | --- | --- | --- |
 | `event` | 0 | En händelse. Målet är händelsens id. Bara när den här pluginen prenumererar på samma händelse med flera prioriteter håller de höga 32 bitarna prioriteten plus ett. Indata är en NBT-compound av händelsens fält. |
 | `command` | 1 | Ett kommando. Målet är kommandohandtaget och indata dess argument som en NBT-compound. |
-| `task` | 2 | En uppgift utlöstes. Målet är återanropets nummer som gavs till `task_schedule` och indata dess fångade värden. |
+| `task` | 2 | En uppgift utlöstes. Målet är återanropets nummer som gavs till `task_schedule` och indata dess fångster. |
 | `message` | 3 | Ett meddelande kom fram. Målet är dess kanal och indata dess payload. |
 | `provider` | 4 | En leverantörsåtgärd. Målet är leverantörens handtag, eller för `mob_ai`s åtgärd `goal` det handtag som `goal_add` gav; åtgärden och indata är som leverantörens åtgärd anger. |
 | `service` | 5 | En annan plugin anropade en exporterad tjänst. Målet är tjänstens handtag. Indata är funktionsindex som en little-endian u32, den anropande pluginens id som en längdbyte och så många byte, och sedan anroparens indata. En tjänst kontrollerar anroparens id innan den agerar för den. |
@@ -301,10 +301,10 @@ Varför värden anropar en plugins `calcite_v1_on_call`. Eventuell indata läses
 | `config_task` | 8 | Ett steg i en konfigurationsuppgift. Målet är uppgiftshandtaget. Vid start är indata klientens NUL-separerade kanallista (eventuellt tom). Vid svar är det kanalen som en protokollsträng följd av payloaden. |
 | `reload` | 9 | Pluginen laddades om under drift, efter att dess nya versions `calcite_v1_on_load` lyckats och den tagit över. Målet är 0 och indata versionen den ersatte, som UTF-8. |
 | `rpc` | 10 | En klient till hanteringsservern anropade en metod som registrerats med `rpc_register`. Målet är metodens handtag och indata förfrågans `params` som JSON-text, tom när den inte har några. Resultatet, som sätts med `invocation_output`, är JSON-text, och inget resultat svarar `null`. En negativ status svarar fel -32603, med utdatatexten, högst 1 KiB, som dess `data`, och är inget fel för pluginen, liksom en tjänsts misslyckande inte är det; en panik eller ett budgetstopp svarar utan `data`. |
-| `callback` | 11 | Ett eget blocks eller en egen entitetstyps återanrop, ett som dess `callbacks` anger, anropat på den plugin som registrerade typen. Målet är typens registerposthandtag. Indata är återanropets bit, ett `BlockCallback` eller `EntityCallback`, som en little-endian u32, och sedan den layout som återanropet anger. Det körs på ticktråden, i blockets eller entitetens region, på tickbudgeten: `use`, `break` och `interact` när spelaren agerar, en entitets `tick` när dess tur slutar, och ett blocks `neighbor`, `place`, `tick` och `random_tick` när steget som orsakade dem slutar, i den ordning de orsakades. Det kan läsa blocken i sin region med `block_get`, `blocks_read` och `world_top_y`. Svaret är tomt, eller för `use` och `interact` en byte, 1 när pluginen hanterade det och mallens egen inte körs, eller för `neighbor`, `tick`, `random_tick` och `place` en little-endian u32-fördröjning på 1 till 72000 tickar, som schemalägger en tick på blockets position när blocket där fortfarande har det tillståndet. Alla andra svar är ett misslyckande, och ett anrop som misslyckas gör inget mer. |
+| `callback` | 11 | Ett eget blocks eller en egen entitetstyps återanrop, ett som dess `callbacks` anger, anropat på den plugin som registrerade typen. Målet är typens registerposthandtag. Indata är återanropets bit, ett `BlockCallback` eller `EntityCallback`, som en little-endian u32, och sedan den layout som återanropet anger. Det körs på ticktråden, i blockets eller entitetens region, på tickbudgeten: `use`, `break` och `interact` när spelaren agerar, en entitets `tick` och sedan dess `physics` när dess tur slutar, dess `hurt` efter stridskedjan, och ett blocks `neighbor`, `place`, `tick` och `random_tick` när steget som orsakade dem slutar, i den ordning de orsakades. Det kan läsa och sätta blocken i sin region. Svaret är tomt, eller för `use` och `interact` en byte, 1 när pluginen hanterade det och mallens egen inte körs, eller för `hurt` en byte, 1 för att godta träffen, eller för `physics` en `Vec3`, eller för `neighbor`, `tick`, `random_tick` och `place` en little-endian u32-fördröjning på 1 till 72000 tickar, som schemalägger en tick på blockets position när blocket där fortfarande har det tillståndet. Alla andra svar är ett misslyckande, och ett anrop som misslyckas gör inget mer. |
 | `dialog` | 12 | Spelarens första giltiga svar på en virtuell dialog, skickat bara till dess ägare på klientbudgeten. Målet är det virtuella objektets handtag. Indata är en NBT-compound med player (ett Long-spelarhandtag), button (en Int, nollbaserad) och fields (en compound av obetrodda Strings). Dess returvärde är en status, inte ett paket. |
 | `service_undo` | 13 | Ett tjänsteanrop som valt att delta ångrades. Levereras efter att det yttersta anropet slutat, i anropets omfång, med det ursprungliga tjänstehandtaget och indata. |
-| `frame` | 14 | En rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`, eller dess besked om stängning eller godkänd inloggning. `target` packar protokolltillståndet (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 till servern, 1 till klienten, 2 stängd, 3 godkänd) och paket-id:t på tråden (`target >> 16`, eller 0 vid `closed` och `accepted`). Indata (`packet_read` eller `invocation_input`) är paketets kropp utan dess längd eller paket-id, tom vid `closed`, eller den färdiga NBT-profilen vid `accepted`. Använd `packet_cancel` för att släppa, `packet_replace` för att behålla samma paket-id med en ny kropp, `frame_replace` för att ändra både paket-id och kropp, och `frame_emit` för att skicka extra ramar i endera riktningen (bara `clientbound` vid `accepted`). Vid `closed` är anropet skrivskyddat. Om ett `frame`-anrop misslyckas eller får en trap stänger Calcite säkert och kopplar bort klienten. |
+| `frame` | 14 | En rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`, eller dess besked om stängning eller godkänd inloggning. `target` packar protokolltillståndet (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 till servern, 1 till klienten, 2 stängd, 3 godkänd) och paket-id:t på tråden (`target >> 16`, eller 0 vid `closed` och `accepted`). Indata (`packet_read` eller `invocation_input`) är paketets kropp utan dess längd eller paket-id, tom vid `closed`, eller den färdiga NBT-profilen vid `accepted`. Använd `packet_cancel` för att släppa, `packet_replace` för att behålla samma paket-id med en ny kropp, `frame_replace` för att ändra både paket-id och kropp, och `frame_emit` för att skicka extra ramar i endera riktningen (bara `clientbound` vid `accepted`). Vid `closed` är anropet skrivskyddat. Om ett `frame`-anrop misslyckas eller får en trap stänger Calcite säkert och kopplar från klienten. |
 
 ### TranslateFlag
 
@@ -365,7 +365,7 @@ Vad en mobbs målväljare frågar ett pluginmål i `mob_ai`s åtgärd `goal`.
 
 ### MoveCause
 
-Varför en spelare rörde sig.
+Varför en spelare rörde sig. `player_move_block` rapporterar bara `walk` i dag.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
@@ -376,7 +376,7 @@ Varför en spelare rörde sig.
 
 ### TeleportCause
 
-Varför en spelare teleporteras utanför återupplivning.
+Varför en spelare teleporteras utanför återuppståndelse.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
@@ -449,7 +449,7 @@ Vad ett klick i ett inventarium gör, som vanillas klicktyper.
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `pickup` | 0 | Plocka upp eller lägga ner. |
-| `quick_move` | 1 | Skift-klick. |
+| `quick_move` | 1 | Shift-klick. |
 | `swap` | 2 | Byta med en plats i snabbfältet eller den andra handen. |
 | `clone` | 3 | Mittenklick för att klona, i kreativt läge. |
 | `throw` | 4 | Släppa. |
@@ -463,7 +463,7 @@ Varför en entitet spawnade.
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `natural` | 0 | Naturlig spawning. |
-| `spawner` | 1 | En spawner eller prövningsspawner. |
+| `spawner` | 1 | En spawner eller trial spawner. |
 | `spawn_egg` | 2 | Ett spawnägg. |
 | `breeding` | 3 | Avel. |
 | `command` | 4 | Ett kommando. |

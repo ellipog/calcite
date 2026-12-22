@@ -17,7 +17,7 @@ record-inputs=true
 
 Varje start skriver då en ny indatalogg i `recordings/`, namngiven efter dagen: `2026-10-28-1.inputs`, sedan `-2` och så vidare. Den innehåller vad nätverket gav servern och när, varje tick, klockan, de slumpbytes servern drog, Mojangs svar, varje rad som skrevs i konsolen och vad servern läste av världens filer, i den ordning servern bad om dem, med en hash av varje paket den skickade och varje rad den loggade.
 
-Med pluginer inlästa innehåller den också vad klockan bestämde om deras anrop under ticken: vilka som fick slut på tid, vilka som hoppades över för att deras plugin hade använt upp sin tid för ticken, och när varje fel kom. En uppspelning följer dessa, inte sin egen klocka, så den stoppar, hoppar över och inaktiverar pluginer vid samma anrop på en snabbare eller långsammare dator. Vad klockan bestämmer medan en plugin läses in spelas inte in ännu.
+Med pluginer inlästa innehåller den också vad klockan bestämde om deras anrop, under ticken och när de läses in och laddas ur: vilka som fick slut på tid, vilka som hoppades över för att deras plugin hade använt upp sin tid för ticken, och när varje fel kom. En uppspelning följer dessa, inte sin egen klocka, så den stoppar, hoppar över och inaktiverar pluginer vid samma anrop på en snabbare eller långsammare dator. Pluginer kan inte laddas om under drift medan servern spelar in.
 
 En egen tråd skriver loggen efter varje varv i loopen, så ticken väntar aldrig på disken. Inspelningen kostar ungefär en mikrosekund för varje skickad chunk på 7 kB, för att hasha den. När den är av kostar den ingenting.
 

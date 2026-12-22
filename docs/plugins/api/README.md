@@ -99,7 +99,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 
 ## Context tokens
 
-The context token is a `u64` minted by the host for each invocation: the invocation slot in bits 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net) in bits 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it first. A token that doesn't match the exact token the host minted for a live invocation gives `stale_context`.
+The context token is a `u64` minted by the host for each invocation: the invocation slot in bits 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net, 5 storage) in bits 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it first. A token that doesn't match the exact token the host minted for a live invocation gives `stale_context`.
 
 ## Handles
 
@@ -145,7 +145,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 
 ## Capabilities
 
-A plugin requests capabilities in `plugin.toml`. Those granted on request need nothing more; the rest need the operator to grant them in `plugins/capabilities.toml` (D15).
+A plugin requests capabilities in `plugin.toml`. By default it gets all of them, except those the operator lists under `deny` in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, those granted on request need nothing more. The rest need the operator to grant them there or, for all but six, to trust the plugin with `trusted-plugins` (D15, D2514).
 
 | Capability | Bit | Granted on request | Allows |
 | --- | --- | --- | --- |
@@ -167,14 +167,14 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `raw_packets` | 15 | no | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, register blocks a vanilla client would be shown otherwise than the server has them, and register entities whose dimensions differ from their vanilla `template`. |
-| `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
+| `session_op` | 18 | no | Override online players' operator levels until disconnect. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
 | `moderation` | 20 | no | Read, create and conditionally remove player bans. |
-| `mine_as_player` | 21 | no | Request additional survival mining actions after a player mines a block. |
-| `protect_mining` | 22 | no | Veto player mining before a block is removed. Requires an explicit operator grant, even for trusted plugins. |
-| `action_audit` | 23 | no | Inspect block entity and inventory data in action records and veto mining before simulation. Even trusted plugins need an explicit grant. |
-| `udp_listen` | 24 | no | Listen for live UDP datagrams and reply to recent peers. Even trusted plugins need an explicit grant. |
-| `mine_from_origin` | 25 | no | Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Requires explicit operator grants for both `mine_as_player` and `mine_from_origin`, even for trusted plugins. |
+| `mine_as_player` | 21 | no | Request additional survival mining actions after a player mines a block. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `protect_mining` | 22 | no | Veto player mining before a block is removed. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `action_audit` | 23 | no | Inspect block entity and inventory data in action records and veto mining before simulation. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `udp_listen` | 24 | no | Listen for live UDP datagrams and reply to recent peers. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `mine_from_origin` | 25 | no | Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins. |
 
 ### Imports by capability
 

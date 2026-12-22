@@ -149,7 +149,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | --- | --- | --- |
 | `global` | 0 | 插件的全局实例。键为 0。 |
 | `player` | 1 | 玩家，以玩家句柄标识，按 UUID 存储。 |
-| `entity` | 2 | 实体，以实体句柄标识，按 UUID 存储。 |
+| `entity` | 2 | 实体，以实体句柄标识。尚不支持：每个键都返回 `stale_handle`。 |
 | `chunk` | 3 | 以区块句柄标识的区块，随区域的拆分和合并迁移。 |
 | `world` | 4 | 世界，以世界句柄标识。 |
 
@@ -160,7 +160,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
 | `saved` | 0 | 随自动保存和关服一同保存到世界旁，也写入救援日志。 |
-| `session` | 1 | 保存在内存中，直到所有者离开或服务器停止；热重启时会保留。 |
+| `session` | 1 | 保存在内存中，直到所属玩家离开、所属世界消失或服务器停止；热重启时会保留。区块的记录在区块卸载后仍会保留。 |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ description: calcite_v1 的枚举及批量记录布局。
 | --- | --- | --- |
 | `global` | 0 | 全局实例。键为 0。 |
 | `player` | 1 | 玩家，在其登出时丢弃。 |
-| `entity` | 2 | 实体，在移除时丢弃。 |
-| `chunk` | 3 | 区块，在卸载时丢弃。 |
+| `entity` | 2 | 实体。尚不支持：每个键都返回 `stale_handle`。 |
+| `chunk` | 3 | 区块。运行时间到来时如果区块没有完全加载，则跳过这一次。 |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ description: calcite_v1 的枚举及批量记录布局。
 | --- | --- | --- |
 | `global` | 0 | 插件的全局实例。键为 0。 |
 | `player` | 1 | 玩家所在的区域。 |
-| `entity` | 2 | 实体所在的区域。 |
-| `chunk` | 3 | 区块所在的区域。 |
+| `entity` | 2 | 实体所在的区域。尚不支持：每个键都返回 `stale_handle`。 |
+| `chunk` | 3 | 区块所在的区域。尚不能送达：消息会被接受，但从不到达。 |
 
 ### ProviderMode
 
@@ -301,7 +301,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `config_task` | 8 | 配置任务的一步。目标是任务句柄。开始时，输入是客户端的频道列表，以 NUL 分隔，列表可以为空。回复时，输入是以协议字符串编码的频道，后接负载。 |
 | `reload` | 9 | 插件已热重载：新版的 `calcite_v1_on_load` 成功运行，且新版已经接管。目标为 0，输入是用 UTF-8 编码的旧版本号。 |
 | `rpc` | 10 | 管理服务器客户端调用了通过 `rpc_register` 注册的方法。目标是方法句柄，输入是请求的 `params` JSON 文本，没有参数时为空。用 `invocation_output` 设置的结果是 JSON 文本，未设置时回复 `null`。负状态码返回错误 -32603，将最多 1 KiB 的输出文本作为 `data`，与服务失败一样不算故障。发生 panic 或因预算耗尽而停止时，返回同一错误但不带 `data`。 |
-| `callback` | 11 | 由 `callbacks` 指定的自定义方块或实体类型回调，在注册该类型的插件中调用。目标是该类型的注册表条目句柄。输入先是以小端 u32 编码的 `BlockCallback` 或 `EntityCallback` 位，然后是该回调指定的布局。它在刻线程上、方块或实体所在的区域内运行，计入刻预算。玩家行动时运行 `use`、`break` 和 `interact`；实体回合结束时运行其 `tick`；触发步骤结束时，按触发顺序运行方块的 `neighbor`、`place`、`tick` 和 `random_tick`。可用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域内的方块。返回值可以为空；对于 `use` 和 `interact`，可以返回一个字节，值为 1 时表示插件已处理，不再运行模板自身的逻辑；对于 `neighbor`、`tick`、`random_tick` 和 `place`，可以返回小端 u32，表示延迟 1 到 72000 刻，在该位置仍为同一方块状态时安排一次刻更新。其他返回值均视为失败，失败后不再执行任何操作。 |
+| `callback` | 11 | 由 `callbacks` 指定的自定义方块或实体类型回调，在注册该类型的插件中调用。目标是该类型的注册表条目句柄。输入先是以小端 u32 编码的 `BlockCallback` 或 `EntityCallback` 位，然后是该回调指定的布局。它在刻线程上、方块或实体所在的区域内运行，计入刻预算。玩家行动时运行 `use`、`break` 和 `interact`；实体回合结束时依次运行其 `tick` 和 `physics`；战斗链之后运行其 `hurt`；触发步骤结束时，按触发顺序运行方块的 `neighbor`、`place`、`tick` 和 `random_tick`。它可以读取和设置所在区域内的方块。返回值可以为空；对于 `use` 和 `interact`，可以返回一个字节，值为 1 时表示插件已处理，不再运行模板自身的逻辑；对于 `hurt`，可以返回一个字节，值为 1 时表示接受这次攻击；对于 `physics`，可以返回一个 `Vec3`；对于 `neighbor`、`tick`、`random_tick` 和 `place`，可以返回小端 u32，表示延迟 1 到 72000 刻，在该位置仍为同一方块状态时安排一次刻更新。其他返回值均视为失败，失败后不再执行任何操作。 |
 | `dialog` | 12 | 玩家对虚拟对话框的首次有效回答仅发送给拥有该对话框的插件，并在客户端预算内处理。目标是虚拟对象句柄。输入是一个 NBT 复合标签，包含 `player`（Long 类型的玩家句柄）、`button`（从 0 开始编号的 Int）和 `fields`（由不可信 String 组成的复合标签）。返回值是状态，而不是数据包。 |
 | `service_undo` | 13 | 已启用通知的服务调用被撤销。最外层调用结束后，通知会在原调用的作用域内发出，并携带原服务句柄和输入。 |
 | `frame` | 14 | 此插件通过 `connection_translate` 接管的连接上的原始协议帧，或其关闭或登录获准通知。`target` 打包了协议状态（`target & 0xFF`）、`FrameDirection`（`(target >> 8) & 0xFF`：0 为发往服务端，1 为发往客户端，2 为关闭，3 为获准）以及线上包 ID（`target >> 16`，`closed` 和 `accepted` 时为 0）。输入（`packet_read` 或 `invocation_input`）为不含长度与包 ID 的包体，`closed` 时为空，`accepted` 时为最终 NBT 档案。可用 `packet_cancel` 丢弃、`packet_replace` 保留原 ID 替换包体、`frame_replace` 同时替换 ID 与包体、`frame_emit` 向任意方向额外发送帧（`accepted` 时仅限 `clientbound`）。`closed` 调用只读。若 `frame` 调用失败，Calcite 按失败即关闭断开客户端。 |
@@ -365,7 +365,7 @@ description: calcite_v1 的枚举及批量记录布局。
 
 ### MoveCause
 
-玩家移动的原因。
+玩家移动的原因。`player_move_block` 目前只报告 `walk`。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
