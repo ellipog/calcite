@@ -9758,6 +9758,10 @@ pub struct Network {
     // blame as it broke, and the crystal, in the order broken, heard once no owner's turn runs,
     // `split_crystals_done` (CAL-2625).
     split_crystals: List<(usize, (i64, i64), bool, Follower?, CrystalGone)> = List<(usize, (i64, i64), bool, Follower?, CrystalGone)>()
+    // The levels whose fight looked for the end crystals on their spikes in an owner's turn, which
+    // sees none another owner holds, and whether to reset them, else count them, each done again
+    // after the turns, `split_crystals_done` (CAL-2654).
+    split_spikes: List<(usize, bool)> = List<(usize, bool)>()
     // Whether, replaying, the entity chunks come from the log, as the recording opened its
     // `entities` folders (CAL-148).
     entities_logged: bool = false
@@ -22704,9 +22708,13 @@ impl Network {
 
     // `resetSpikeCrystals` in the level `d` (CAL-167): each end crystal whose box meets a spike's
     // top box, spike by spike for the world's seed, `getSpikesForLevel`, invulnerable no longer,
-    // `setPermanentlyInvulnerable(false)`, and its beam at none.
+    // `setPermanentlyInvulnerable(false)`, and its beam at none. In an owner's turn, the others'
+    // after the turns (CAL-2654).
     fn reset_spike_crystals(mut self, d: usize) {
         var es = self.take_entities(d)
+        if es.list.sender() != none {
+            self.split_spikes.push((d, true))
+        }
         for (x, z, radius) in spike_tops(self.world.seed) {
             let b = Aabb { min_x: f64(x - radius), min_y: LOWEST, min_z: f64(z - radius), max_x: f64(x + radius), max_y: HIGHEST, max_z: f64(z + radius) }
             for (id, _) in es.list.crystals_found(b) {
@@ -53771,6 +53779,10 @@ impl Network {
         let by = self.snapshot_shooter(d, es, uuid, id)
         es.list.restore_view(previous)
         es.list.observe_cause(if let o = by { some(o.id) } else { none })
+        // One that owns itself has no shooter, but its owner is there (CAL-2635).
+        if es.list.uuid_of(id) == some(uuid) {
+            return
+        }
         es.list.impact_owner = some(self.impact_owners.len())
         self.impact_owners.push((uuid, by))
     }
@@ -54338,8 +54350,8 @@ impl Network {
                             self.play_item_sound(d, sound)
                         }
                     },
-                    EntityMail.Mount(id, vehicle, force) => {
-                        _ = self.mount_entity(d, id, vehicle, force)
+                    EntityMail.Mount(id, vehicle, force, at) => {
+                        _ = self.mount_entity(d, id, vehicle, force, some(at))
                     },
                     EntityMail.Pearl(od, id, uuid, at) => {
                         if self.entities[od] != none and self.entities[od]!.value!.list.id_with_uuid(uuid) == some(id) {
@@ -60399,9 +60411,10 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_raid_hurt(mut self, es: own LevelEntities, d: usize, id: i32, shown: (i32, f32)) -> LevelEntities {
         let (raid, health) = shown
-        let sent = self.raider_hurt_bar(d, es, id, some(raid), health)
+        var all = es
+        let sent = self.raider_hurt_bar(d, mut all, id, some(raid), health)
         self.send_boss(sent)
-        return es
+        return all
     }
 
     // `show_one`'s `Shown.RaidJoin`, in a function of its own, so its locals aren't in a debug
@@ -60697,8 +60710,8 @@ impl Network {
         // nothing and nothing rides that, `canRide` and `canAddPassenger`; then
         // `ENTITY_MOUNT` where what it boarded is, made by it (CAL-275). Another owner's vehicle
         // and riders it reads as the cut has them, and a boarding onto them is mailed to the
-        // barrier, whose boarding posts its `ENTITY_MOUNT` and triggers where it boards, as
-        // `mount_entity` has it (CAL-2572).
+        // barrier, whose boarding posts its `ENTITY_MOUNT` and triggers, as `mount_entity` has it
+        // (CAL-2572).
         var all = es
         let view = all.list.callback_view()
         let on = all.list.start_riding(id, v, false)
@@ -68772,14 +68785,14 @@ impl Network {
     // before its hurt, is in a raid that's active, `hasActiveRaid`, its own, `raid` (CAL-1071),
     // the raid's bar's progress again, `updateBossbar`, the others' healths read from `es`, which
     // needn't hold it.
-    fn raider_hurt_bar(mut self, d: usize, es: LevelEntities, id: i32, raid: i32?, health: f32) -> List<BossSent> {
+    fn raider_hurt_bar(mut self, d: usize, es: mut LevelEntities, id: i32, raid: i32?, health: f32) -> List<BossSent> {
         var sent = List<BossSent>()
         let r = raid else return sent
         let k = self.world.dims[d].raids.index_of(r) else return sent
         if not self.world.dims[d].raids.raids[k].active {
             return sent
         }
-        let total = raid_health(es.list, self.world.dims[d].raids.raids[k], some((id, health)))
+        let total = raid_health(mut es.list, self.world.dims[d].raids.raids[k], some((id, health)))
         let p = total / self.world.dims[d].raids.raids[k].total_health
         let progress = if p < 0.0f32 { 0.0f32 } else { p.min(1.0f32) }
         self.world.dims[d].raids.raids[k].bar.set_progress(progress, mut sent)
@@ -68830,7 +68843,7 @@ impl Network {
                 m.saved_raid = none
                 es.list.give_back_mob(m)
             }
-            update_raid_bar_in(es, mut held, mut sent)
+            update_raid_bar_in(mut es, mut held, mut sent)
             self.put_entities(d, es)
             self.world.dims[d].raids.dirty = true
         }
@@ -68841,7 +68854,7 @@ impl Network {
 
     // `Raider.die`'s part of the raider `mob` lent out of `es` in the level `d`, killed by the
     // player `con` whose connection is out of its slot (CAL-1447).
-    fn raider_died_lent(mut self, con: mut Connection, d: usize, es: LevelEntities, mob: mut Mob, by_player: (i64, i64)?) -> bool {
+    fn raider_died_lent(mut self, con: mut Connection, d: usize, es: mut LevelEntities, mob: mut Mob, by_player: (i64, i64)?) -> bool {
         let raid_id = mob.raid else return false
         let wave = mob.wave
         let k = self.world.dims[d].raids.index_of(raid_id) else return false
@@ -68857,7 +68870,7 @@ impl Network {
         if left {
             mob.raid = none
             mob.saved_raid = none
-            update_raid_bar_in(es, mut held, mut sent)
+            update_raid_bar_in(mut es, mut held, mut sent)
             self.world.dims[d].raids.dirty = true
         }
         self.world.dims[d].raids.raids.insert(k, held)
@@ -68941,8 +68954,8 @@ impl Network {
     // `Raid.updateBossbar` of `raid` in the level `d` (CAL-167): its bar's progress the health
     // of its raiders over its total, between 0 and 1.
     fn update_raid_bar(mut self, d: usize, raid: mut Raid, sent: mut List<BossSent>) {
-        let es = self.take_entities(d)
-        update_raid_bar_in(es, mut raid, mut sent)
+        var es = self.take_entities(d)
+        update_raid_bar_in(mut es, mut raid, mut sent)
         self.put_entities(d, es)
     }
 
@@ -71933,7 +71946,7 @@ impl Network {
         }
         if mob.raid != none {
             // `Raider.hurtServer`: its raid's bar first (CAL-397).
-            let sent = self.raider_hurt_bar(d, all, target, mob.raid, mob.living.health())
+            let sent = self.raider_hurt_bar(d, mut all, target, mob.raid, mob.living.health())
             self.send_boss(sent)
         }
         // Whether the player trading with the merchant has a payment in its menu, and their Hero
@@ -75548,6 +75561,9 @@ impl Network {
         } else {
             fight.alive_crystals = self.crystals_alive(d)
             fight.since_crystals = 0
+            if self.entities[d]!.value!.list.sender() != none {
+                self.split_spikes.push((d, false))
+            }
             if let u = fight.dragon {
                 let es = self.take_entities(d)
                 dragon = es.list.id_with_uuid((u.most, u.least))
@@ -75576,11 +75592,25 @@ impl Network {
     // whether it was healed by the crystal, `nearestCrystal`, and the player to blame as it broke,
     // since the turns after may tick the dragon before it hears, and have it pick another crystal
     // to be healed by, or move or kill that player, where a single owner's run has it hear first.
-    // Where its own owner's turn ticks it first, it ticks as though the crystal stood (CAL-2653).
     // Each dragon is found again by its UUID, so one gone by now hears nothing; and what its hurt
     // posted is heard now, as a single owner's run hears it before the block entities tick
-    // (CAL-2625).
+    // (CAL-2625). The spikes' crystals are reset and counted first, as a single owner's run does as
+    // each breaks (CAL-2654).
     fn split_crystals_done(mut self) {
+        if not self.split_spikes.is_empty() {
+            let spikes = self.split_spikes.copy()
+            self.split_spikes.clear()
+            for (d, reset) in spikes {
+                if reset {
+                    self.reset_spike_crystals(d)
+                    continue
+                }
+                let alive = self.crystals_alive(d)
+                if let fight = mut self.world.dims[d].fight {
+                    fight.alive_crystals = alive
+                }
+            }
+        }
         if self.split_crystals.is_empty() {
             return
         }
@@ -75723,6 +75753,51 @@ impl Network {
             none => none,
         }
         return some((dr.phase, target, dr.nearest_crystal))
+    }
+
+    /// For tests (CAL-2654): how many end crystals the fight of the level `d` counted on its spikes.
+    pub fn crystals_counted(self, d: usize) -> i32 {
+        let fight = self.world.dims[d].fight else return -1
+        return fight.alive_crystals
+    }
+
+    /// For tests (CAL-2654): the fight of the level `d` respawning its dragon with the end crystal
+    /// `id` alone.
+    pub fn stage_respawn(mut self, d: usize, id: i32) {
+        let (most, least) = self.entities[d]!.value!.list.uuid_of(id) ?? panic("no end crystal {id}")
+        if let fight = mut self.world.dims[d].fight {
+            fight.respawn_stage = some(RESPAWN_START)
+            fight.respawn_crystals = [Uuid { most: most, least: least }]
+        }
+    }
+
+    /// For tests (CAL-2633): a raid of the raiders `raiders` in the level `d`, won, so its tick
+    /// leaves them and its bar be for a while, its total health `total`. Its ID.
+    pub fn stage_raid(mut self, d: usize, raiders: List<i32>, total: f32) -> i32 {
+        var id = 1
+        while self.world.dims[d].raids.index_of(id) != none {
+            id += 1
+        }
+        var raid = Raid.new(id, (0, 64, 0), 1, 0)
+        raid.status = VICTORY
+        raid.groups_spawned = 1
+        raid.total_health = total
+        var es = self.take_entities(d)
+        for r in raiders {
+            raid.raiders.push((1, r))
+            var m = es.list.lend_mob(r) ?? panic("no raider {r}")
+            m.join_raid(id, 1, false)
+            es.list.give_back_mob(m)
+        }
+        self.put_entities(d, es)
+        self.world.dims[d].raids.put(raid)
+        return id
+    }
+
+    /// For tests (CAL-2633): the progress of the bar of the level `d`'s raid `id`.
+    pub fn raid_progress(self, d: usize, id: i32) -> f32 {
+        let k = self.world.dims[d].raids.index_of(id) else return -1.0f32
+        return self.world.dims[d].raids.raids[k].bar.progress
     }
 
     /// For tests (CAL-2626): how many tickets the bed at `pos` of the level `d` has free, one taken
@@ -115924,7 +115999,7 @@ impl Network {
         }
         if mob.raid != none {
             // `Raider.hurtServer`: its raid's bar first (CAL-397).
-            let sent = self.raider_hurt_bar(d, es, mob.living.body.id, mob.raid, mob.living.health())
+            let sent = self.raider_hurt_bar(d, mut es, mob.living.body.id, mob.raid, mob.living.health())
             self.send_boss_with(sent, mut con)
         }
         // The hero of the village of the player hurting it, which a villager trading with them
@@ -117174,7 +117249,7 @@ impl Network {
         }
         // `Raider.die`: remove leader, add hero of the village, remove from raid and clear
         // `mob.raid`, updating the bossbar immediately, before `super.die` (CAL-1447).
-        let in_raid = self.raider_died_lent(mut con, d, es, mut mob, source.player)
+        let in_raid = self.raider_died_lent(mut con, d, mut es, mut mob, source.player)
         let kind = source.kind
         let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         if mob.living.hurt_by_player_memory > 0 {
@@ -135877,7 +135952,7 @@ impl Network {
                     self.grants_due_slots()
                 }
             },
-            Picked.Entity(d, id) => on = self.mount_entity(d, id, vid, true),
+            Picked.Entity(d, id) => on = self.mount_entity(d, id, vid, true, none),
         }
         if not on {
             fail Failure.alone(Component.translatable("commands.ride.mount.failure.generic", [name, vname]))
@@ -135886,7 +135961,11 @@ impl Network {
         return 1
     }
 
-    fn mount_entity(mut self, d: usize, id: i32, vid: i32, force: bool) -> bool {
+    // `startRiding` of the entity `id` of the level `d` onto the entity `vid`, `force` as
+    // `start_riding` has it, and its game event and triggers. One an owner's turn deferred has
+    // where `vid` was then in `seen`, which its game event comes from, as a single owner's run has
+    // it (CAL-2632).
+    fn mount_entity(mut self, d: usize, id: i32, vid: i32, force: bool, seen: (f64, f64, f64)?) -> bool {
         var es = self.take_entities(d)
         // The players here where they are now, which a happy ghast boarded looks for above
         // it (CAL-950).
@@ -135903,7 +135982,8 @@ impl Network {
         var events = List<RideEvent>()
         if on {
             let boarded = es.list.vehicle_of(id) ?? vid
-            if let p = es.list.ridden_place(boarded) {
+            let at = if boarded == vid { seen ?? es.list.ridden_place(boarded) } else { es.list.ridden_place(boarded) }
+            if let p = at {
                 events.push(RideEvent { mount: true, at: p, by: id, riders: es.list.indirect_player_riders(boarded) })
             }
             es = self.follow_listeners(d, es, none)
@@ -168744,15 +168824,17 @@ impl Network {
 // summed wave by wave, the lowest first, as its `HashMap` of small waves has them, each wave's in
 // the order they joined, as vanilla's `HashSet`, by identity hashes, can't be followed; one gone
 // from the level as it was when it went, which vanilla adds till `updateRaiders` takes it out;
-// and `hurt`'s, a raider and its health before its hurt, that health.
-fn update_raid_bar_in(es: LevelEntities, raid: mut Raid, sent: mut List<BossSent>) {
-    let health = raid_health(es.list, raid, none)
+// and `hurt`'s, a raider and its health before its hurt, that health. In an owner's turn, another
+// owner's raiders as the cut has them (CAL-2633).
+fn update_raid_bar_in(es: mut LevelEntities, raid: mut Raid, sent: mut List<BossSent>) {
+    let health = raid_health(mut es.list, raid, none)
     let p = health / raid.total_health
     let progress = if p < 0.0f32 { 0.0f32 } else { p.min(1.0f32) }
     raid.bar.set_progress(progress, mut sent)
 }
 
-fn raid_health(es: Entities, raid: Raid, hurt: (i32, f32)?) -> f32 {
+fn raid_health(es: mut Entities, raid: Raid, hurt: (i32, f32)?) -> f32 {
+    let view = es.callback_view()
     var waves = List<i32>()
     for (w, _) in raid.raiders {
         if not waves.contains(w) {
@@ -168779,6 +168861,7 @@ fn raid_health(es: Entities, raid: Raid, hurt: (i32, f32)?) -> f32 {
             }
         }
     }
+    es.restore_view(view)
     return total
 }
 
