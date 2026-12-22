@@ -39,6 +39,8 @@ pub struct HashSlot {
 pub struct TypeSlot {
     pub key: i64 = 0
     pub gen: u32 = 0
+    /// Its place in `KeptSearches.typed`, where one mob's searches keep what they find.
+    pub at: u16 = 0
     pub val: u8 = 0
 }
 
@@ -46,6 +48,85 @@ pub struct FloorSlot {
     pub key: i64 = 0
     pub val: f64 = 0.0
     pub gen: u32 = 0
+}
+
+/// What the first search to reach a node did for its neighbours, for the ones after it to do again
+/// (CAL-2756): a node's type and malus set, `RAISED`, `SHUT` or `CLOSED`, or a node looked at as one to
+/// go to, a side's, a diagonal's or one above or below.
+pub struct NearStep {
+    pub node: u32
+    pub cost: f32 = 0.0f32
+    pub kind: u8 = 0
+    pub what: u8
+}
+
+pub const STEP_RAISED: u8 = 0
+pub const STEP_SHUT: u8 = 1
+pub const STEP_CLOSED: u8 = 2
+pub const STEP_SIDE: u8 = 3
+pub const STEP_DIAGONAL: u8 = 4
+pub const STEP_VERTICAL: u8 = 5
+
+/// A node's neighbours as its first search found them: their steps, the places whose types it asked for,
+/// and the last search that went on from the node, and when in it.
+pub struct NearNodes {
+    pub steps_from: usize
+    pub steps_to: usize
+    pub asks_from: usize
+    pub asks_to: usize
+    pub search: u32
+    pub order: u32
+}
+
+/// A place whose type for the mob was worked out: the reads that took, and when the last search that
+/// asked for it first did.
+pub struct TypedPlace {
+    pub from: usize
+    pub to: usize
+    pub when: u64 = 0
+}
+
+/// What one mob's searches keep for the next of them while it stays as it is and no block changes, as a
+/// frog's do that looks for a place to leap to it can't walk to (CAL-2756): each node, what it did for
+/// its neighbours and each place's type. What a search changes of a node, its costs, its place in the
+/// open set and the node it was reached from, starts over with each.
+pub struct KeptSearches {
+    pub on: bool = false
+    pub recording: bool = false
+    pub search: u32 = 0
+    pub order: u32 = 0
+    /// For each node, the last search that reached it, and its neighbours' place in `near`, -1 for none.
+    pub node_search: List<u32> = List<u32>()
+    pub node_near: List<i32> = List<i32>()
+    /// The start's, then each node's in the order they were first gone on from.
+    pub near: List<NearNodes> = List<NearNodes>()
+    pub steps: List<NearStep> = List<NearStep>()
+    pub asks: List<u16> = List<u16>()
+    pub typed: List<TypedPlace> = List<TypedPlace>()
+    steps_at: usize = 0
+    asks_at: usize = 0
+}
+
+impl KeptSearches {
+    /// Begins to note what the search does for a node's neighbours, or finds its start by.
+    pub fn record(mut self) {
+        self.recording = true
+        self.steps_at = self.steps.len()
+        self.asks_at = self.asks.len()
+    }
+
+    /// Ends `record`, and gives what it noted its place in `near`.
+    pub fn recorded(mut self) -> usize {
+        self.recording = false
+        self.near.push(NearNodes { steps_from: self.steps_at, steps_to: self.steps.len(), asks_from: self.asks_at, asks_to: self.asks.len(), search: self.search, order: self.order })
+        return self.near.len() - 1
+    }
+
+    pub fn step(mut self, node: usize, what: u8, kind: u8, cost: f32) {
+        if self.recording {
+            self.steps.push(NearStep { node: u32.wrap(node), cost: cost, kind: kind, what: what })
+        }
+    }
 }
 
 /// Reusable A* search buffers owned by a `PathTypeCache` (per level or per parallel lane),
@@ -71,6 +152,7 @@ pub struct PathSearchScratch {
     pub node_f: List<f32> = List<f32>()
     pub node_from: List<i32> = List<i32>()
     pub heap: List<usize> = List<usize>()
+    pub kept: KeptSearches = KeptSearches()
 }
 
 impl PathSearchScratch {
@@ -142,9 +224,47 @@ pub struct PathTypeCache {
     noted: Noted? = none
     // Reusable A* search buffers, taken during `find_path` and returned on exit.
     scratch: PathSearchScratch? = none
+    // What's read of it while one mob's searches keep what they find (CAL-2756).
+    held: HeldReads? = none
+    /// How many times one mob's searches kept what they found to the end, how many times they were
+    /// undone, and how often a read between them went by what searches made apart would have left its slot
+    /// to, for tests, which may have none keep it (CAL-2756).
+    pub kept_runs: u64 = 0
+    pub kept_undone: u64 = 0
+    pub kept_told: u64 = 0
+    pub keeps_none: bool = false
     // Bumped whenever a cached slot is written or invalidated.
     pub gen: u64 = 0u64
 }
+
+// What's read of a cache while one mob's searches keep what they find (CAL-2756). They read each place's
+// type once, where each search would read it again, which finds the same type but may leave another
+// place in a slot that two of them share.
+struct HeldReads {
+    // Each read, in order, with the type it gave.
+    reads: List<(i64, u8)> = List<(i64, u8)>()
+    // For each slot, 0 where it wasn't read, 1 where one place was read there, and where more were, 2
+    // and up, 2 more than its place in `shared`.
+    slots: List<u16>
+    shared: List<usize> = List<usize>()
+    // The reads no search made, as whether a leap may land: from, to, and how many searches came before.
+    loose: List<(usize, usize, u32)> = List<(usize, usize, u32)>()
+    accounted: usize = 0
+    // What each slot written since held before, in order.
+    before: List<(usize, i64, u8)> = List<(usize, i64, u8)>()
+    // Whether a slot gave a type its block no longer does, which it gives only till another place takes
+    // the slot, or more places were typed than fit. The searches are then to be made again apart.
+    wrong: bool = false
+    // For each slot of `shared`, when searches made apart would have read it last and which of the reads
+    // that is, `tell_last`, as of so many reads and searches.
+    told: List<(u64, usize)> = List<(u64, usize)>()
+    told_reads: usize = 0
+    told_search: u32 = u32.MAX
+}
+
+// What `when` counts by: a search, a node it went on from, and a place asked for there.
+const SEARCH_SHIFT: u64 = 40
+const ORDER_SHIFT: u64 = 16
 
 impl Equal for PathTypeCache {
     fn eq(self, other: Self) -> bool {
@@ -295,6 +415,139 @@ impl PathTypeCache {
         }
     }
 
+    /// Has the searches from here on keep what they find for the next of them (CAL-2756), till
+    /// `let_go` or `undo_kept`: those of one mob that stays as it is, with no block changed.
+    pub fn keep_searches(mut self) {
+        self.ensure_init()
+        var s = self.take_scratch()
+        s.reset()
+        s.kept = KeptSearches { on: true }
+        self.scratch = some(s)
+        self.held = some(HeldReads { slots: [0u16; CACHE_SLOTS] })
+    }
+
+    /// Whether the kept searches may differ from those made apart, so are to be undone, `undo_kept`, and
+    /// made again.
+    pub fn kept_wrong(self) -> bool {
+        if let h = self.held {
+            return h.wrong
+        }
+        return false
+    }
+
+    pub fn doubt_kept(mut self) {
+        if let h = mut self.held {
+            h.wrong = true
+        }
+    }
+
+    /// How many reads were made since `keep_searches`.
+    pub fn reads_held(self) -> usize {
+        if let h = self.held {
+            return h.reads.len()
+        }
+        return 0
+    }
+
+    /// Counts the reads made since a search ended as none's, `searches` having been made, or those of the
+    /// search that just ended as its own.
+    pub fn account_reads(mut self, searches: u32, searched: bool) {
+        if let h = mut self.held {
+            if not searched and h.reads.len() > h.accounted {
+                h.loose.push((h.accounted, h.reads.len(), searches))
+            }
+            h.accounted = h.reads.len()
+        }
+    }
+
+    /// Ends `keep_searches`, each slot left as the searches made apart would leave it: of the places that
+    /// share one, with the last read. A search made apart reads for a place's type where it first asks
+    /// for it.
+    pub fn let_go(mut self) {
+        self.tell_last()
+        let held = self.held.take()
+        if let h = held {
+            for k in 0..h.told.len() {
+                let (key, t) = h.reads[h.told[k].1]
+                self.positions[h.shared[k]] = key
+                self.types[h.shared[k]] = t
+            }
+            if not h.told.is_empty() {
+                self.gen += 1u64
+            }
+        }
+        var s = self.take_scratch()
+        s.kept = KeptSearches()
+        self.scratch = some(s)
+        self.kept_runs += 1u64
+    }
+
+    // Works out `told`, for each slot places share, by the reads there are by now. The reads made between
+    // the same two searches come one after another, so from the second time on only those since count.
+    fn tell_last(mut self) {
+        var s = self.take_scratch()
+        self.account_reads(s.kept.search, false)
+        if let h = mut self.held {
+            let again = h.told_search == s.kept.search
+            if not again {
+                h.told.clear()
+            }
+            while h.told.len() < h.shared.len() {
+                h.told.push((0u64, 0usize))
+            }
+            if again {
+                let (from, to) = (h.told_reads, h.reads.len())
+                h.last_reads(from, to, loose_when(s.kept.search))
+            } else if not h.shared.is_empty() {
+                for n in s.kept.near {
+                    let began = (u64(n.search) << SEARCH_SHIFT) | (u64(n.order) << ORDER_SHIFT)
+                    for j in n.asks_from..n.asks_to {
+                        let t = usize(s.kept.asks[j])
+                        let when = began | u64(j - n.asks_from)
+                        let was = s.kept.typed[t].when
+                        if when >> SEARCH_SHIFT > was >> SEARCH_SHIFT or (when >> SEARCH_SHIFT == was >> SEARCH_SHIFT and when < was) {
+                            s.kept.typed[t].when = when
+                        }
+                    }
+                }
+                for t in s.kept.typed {
+                    h.last_reads(t.from, t.to, t.when)
+                }
+                for j in 0..h.loose.len() {
+                    let (from, to, searches) = h.loose[j]
+                    h.last_reads(from, to, loose_when(searches))
+                }
+            }
+            h.told_reads = h.reads.len()
+            h.told_search = s.kept.search
+        }
+        self.scratch = some(s)
+    }
+
+    /// Ends `keep_searches` with every slot as it was when it began.
+    pub fn undo_kept(mut self) {
+        let held = self.held.take()
+        if let h = held {
+            var k = h.before.len()
+            while k > 0 {
+                k -= 1
+                let (i, key, t) = h.before[k]
+                self.positions[i] = key
+                self.types[i] = t
+            }
+            self.gen += 1u64
+        }
+        var s = self.take_scratch()
+        s.kept = KeptSearches()
+        self.scratch = some(s)
+        self.kept_undone += 1u64
+    }
+
+    // Whether its slots may be read with nothing noted.
+    fn plain(self) -> bool {
+        return self.noted == none and self.held == none
+    }
+
     /// Takes the reusable A* scratch buffers, initializing them lazily on first use.
     pub fn take_scratch(mut self) -> PathSearchScratch {
         if let s = self.scratch.take() {
@@ -343,6 +596,9 @@ impl PathTypeCache {
             n.worked.push((key, t))
             return t
         }
+        if self.held != none {
+            return self.held_read(p, blocks, key, x, y, z)
+        }
         if self.positions[i] == key {
             let cached = self.types[i]
             if cached != NO_TYPE {
@@ -354,6 +610,66 @@ impl PathTypeCache {
         self.types[i] = t
         self.gen += 1u64
         return t
+    }
+
+    // `get_or_compute` while one mob's searches keep what they find (CAL-2756). A read made between them, as
+    // whether a leap may land, is of the level, so it asks the server's chunk cache for the place's chunk
+    // where a search made apart would have left the slot to another place, and only there. Inside a search
+    // the cache is aside, and none asks it.
+    fn held_read<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, key: i64, x: i32, y: i32, z: i32) -> u8 {
+        let i = slot(key)
+        let had = self.positions[i] == key and self.types[i] != NO_TYPE
+        let seen = self.held!.slots[i]
+        // Whether its block is read, and whether that's without the chunk cache, as only these searches do.
+        var looks = not had or seen == 0
+        var unasked = false
+        if (seen >= 2 or (seen == 0 and had)) and blocks.asks_anew(x, z) {
+            unasked = had
+            if seen >= 2 {
+                self.tell_last()
+                unasked = self.held!.last_place(usize(seen) - 2) == key
+                looks = not had or not unasked
+                self.kept_told += 1u64
+            }
+        }
+        var t = self.types[i]
+        if looks {
+            let was = if unasked { blocks.asks_aside(true) } else { false }
+            t = p.of(state_at(blocks, x, y, z))
+            if unasked {
+                _ = blocks.asks_aside(was)
+            }
+        }
+        if let h = mut self.held {
+            if had {
+                if t != self.types[i] {
+                    h.wrong = true
+                }
+            } else {
+                h.before.push((i, self.positions[i], self.types[i]))
+                self.positions[i] = key
+                self.types[i] = t
+                self.gen += 1u64
+            }
+            if seen == 0 {
+                h.slots[i] = 1
+            } else if seen == 1 and not had {
+                h.slots[i] = u16.wrap(h.shared.len() + 2)
+                h.shared.push(i)
+            }
+            h.reads.push((key, self.types[i]))
+        }
+        return self.types[i]
+    }
+
+    /// Sets the type its slot holds for `x`, `y`, `z`, as though its block had been another when it was
+    /// read, for tests of types out of date.
+    pub fn hold_for_test(mut self, x: i32, y: i32, z: i32, t: u8) {
+        self.ensure_init()
+        let key = pack(x, y, z)
+        self.positions[slot(key)] = key
+        self.types[slot(key)] = t
+        self.gen += 1u64
     }
 
     pub fn snapshot_for_test(self) -> String {
@@ -368,6 +684,32 @@ impl PathTypeCache {
         }
         return out
     }
+}
+
+impl HeldReads {
+    // Sets `told`, for each slot places share, to the last read of it so far, with those from `from` to
+    // `to`, made at `when`, among them.
+    fn last_reads(mut self, from: usize, to: usize, when: u64) {
+        for r in from..to {
+            let s = self.slots[slot(self.reads[r].0)]
+            if s >= 2 {
+                let k = usize(s) - 2
+                if when >= self.told[k].0 {
+                    self.told[k] = (when, r)
+                }
+            }
+        }
+    }
+
+    // The place whose type searches made apart would have left in the slot `shared` has at `k`.
+    fn last_place(self, k: usize) -> i64 {
+        return self.reads[self.told[k].1].0
+    }
+}
+
+// When the reads made after so many searches, by none of them, were, after all those of the last.
+fn loose_when(searches: u32) -> u64 {
+    return (u64(searches) << SEARCH_SHIFT) | ((1u64 << SEARCH_SHIFT) - 1u64)
 }
 
 /// The slot the place `x`, `y`, `z` takes in a cache, for tests of places that share one.
@@ -565,7 +907,7 @@ impl PathStates {
     /// snow or a trapdoor over one, and over any other walkable, unless a block around it says
     /// otherwise. Each block's type is read through `cache`.
     pub fn at<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> u8 {
-        if cache.noted == none {
+        if cache.plain() {
             cache.ensure_init()
             var dirty = false
             let t = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y, z), x, y, z, mut dirty) }
@@ -708,7 +1050,7 @@ impl PathStates {
     /// cautious in a neighbour; else it's `otherwise`.
     pub fn around<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
         cache.ensure_init()
-        if cache.noted == none {
+        if cache.plain() {
             return self.around_direct(blocks, mut cache, x, y, z, otherwise)
         }
         for dx in -1..2 {

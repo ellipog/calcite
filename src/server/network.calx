@@ -10444,6 +10444,12 @@ pub struct Network {
     pub waypoint_fast_enabled: bool = true
     pub waypoint_fast_looks: u64 = 0
     pub waypoint_full_looks: u64 = 0
+    // Whether reading who's about an entity, as each copy for a cut does, reads every player in its
+    // level again, which tests turn on to compare; how many players `looted_in_level` has read in
+    // all; and each copy as it was made, where a test asks.
+    pub copy_reads_all: bool = false
+    pub copy_players_read: u64 = 0
+    pub copies_for_test: List<String>? = none
     pub compact_falling_online_enabled: bool = true
     pub items_see_full_scans: u64 = 0
     pub items_see_snap_scans: u64 = 0
@@ -16726,7 +16732,7 @@ impl Network {
                 var es = self.take_entities(d)
                 if let held = es.jobs.take() {
                     var jobs = held
-                    if let p = jobs.flush_probe_at(batch_seq) {
+                    if let p = jobs.prune_probe_at(batch_seq) {
                         probes.push(p)
                     }
                     es.jobs = some(jobs)
@@ -16735,7 +16741,7 @@ impl Network {
             }
             for d in self.all_levels() {
                 if self.journaled_dynamic_anvil.contains(d) {
-                    if let p = self.levels[d].poi_flush_probe_at(batch_seq) { probes.push(p) }
+                    if let p = self.levels[d].poi_prune_probe_at(batch_seq) { probes.push(p) }
                 }
             }
             self.journal_probes = some((at, gen, probes))
@@ -31480,6 +31486,35 @@ impl Network {
         self.fresh_player_lists = on
     }
 
+    /// How many times a mob's searches for a leap in the level `d` kept what they found to the end, how many
+    /// times they were made again apart, and how often a read between them went by what searches made apart
+    /// would have left its slot to (CAL-2756).
+    pub fn leap_searches_kept(self, d: usize) -> (u64, u64, u64) {
+        let cx_eb = self.entities[d] else return (0u64, 0u64, 0u64)
+        let es = cx_eb.value else panic("empty es")
+        let types = es.list.path_types else return (0u64, 0u64, 0u64)
+        return (types.kept_runs, types.kept_undone, types.kept_told)
+    }
+
+    /// Has no mob's searches for a leap in the level `d` keep what they find, for tests (CAL-2756).
+    pub fn make_leap_searches_apart_for_test(mut self, d: usize) {
+        var es = self.take_entities(d)
+        if let types = mut es.list.path_types {
+            types.keeps_none = true
+        }
+        self.put_entities(d, es)
+    }
+
+    /// Sets the path type the level `d` holds for the block at x, y, z, for tests of ones out of date
+    /// (CAL-2756).
+    pub fn hold_path_type_for_test(mut self, d: usize, x: i32, y: i32, z: i32, t: u8) {
+        var es = self.take_entities(d)
+        if let types = mut es.list.path_types {
+            types.hold_for_test(x, y, z, t)
+        }
+        self.put_entities(d, es)
+    }
+
     /// Has each level check its mob waves' columns against its own as they're made (CAL-1748).
     pub fn check_mob_terrain(mut self, on: bool) {
         for d in 0..self.levels.len() {
@@ -32076,6 +32111,17 @@ impl Network {
     pub fn decorated_count_for_test(self, d: usize, x: i32, z: i32) -> usize? {
         let pos = ChunkPos { x: x, z: z }
         return if self.levels[d].holds_decorated(pos) { some(self.levels[d].decorated_entities(pos).len()) } else { none }
+    }
+
+    /// For tests: the UUIDs of the entities the chunk `x`, `z` of the dimension `d` has as it's held
+    /// decorated and no further, as SNBT (CAL-2837).
+    pub fn decorated_uuids_for_test(self, d: usize, x: i32, z: i32) -> List<String> {
+        var out = List<String>()
+        for tag in self.levels[d].decorated_entities(ChunkPos { x: x, z: z }) {
+            let Tag.Compound(data) = tag else continue
+            out.push(if let uuid = data.find("UUID") { uuid.to_snbt() } else { String("none") })
+        }
+        return out
     }
 
     /// For tests: the actor that owns the chunk `x`, `z` of the dimension `d` (CAL-2455).
@@ -54178,7 +54224,11 @@ impl Network {
         if asks.related {
             me = self.player_related(c.player.dim, c.player.entity_id, c.player.vehicle, me, asks)
         }
-        return self.with_teams(me, true)
+        let seen = self.with_teams(me, true)
+        if let made = mut self.copies_for_test {
+            made.push("player {seen}")
+        }
+        return seen
     }
 
     fn freeze_subject(mut self, d: usize, subject: LootEntity?) -> LootEntity? {
@@ -54223,22 +54273,34 @@ impl Network {
     fn freeze_listed(mut self, d: usize, list: Entities, id: i32, lightning: bool = false) -> LootEntity {
         let asks = self.combat_asks.copy()
         var players = List<(i32, LootEntity)>()
+        let turn = list.sender() != none and not list.commanding
         if asks.related {
-            if list.sender() == none or list.commanding {
-                players = self.players_looted(d, asks)
-            } else {
+            var about = List<i32>()
+            list.ids_about(id, 2, mut about)
+            let everyone = self.reads_everyone()
+            if not turn {
+                players = self.players_about(d, about, asks)
+            } else if everyone or not about.is_empty() {
                 // A passenger may already have left the level. Resolve it
                 // from the same cut as the vehicle, not the current roster.
                 for (who, p) in list.area_players {
                     if list.remote_player(who) != none {
-                        players.push((who, self.shooter_gear[(d, who)].me.copy()))
-                    } else if let (local, me) = self.looted_in_level(d, p.slot, asks) {
-                        players.push((local, self.with_teams(me, true)))
+                        if everyone or about.contains(who) {
+                            players.push((who, self.shooter_gear[(d, who)].me.copy()))
+                        }
+                    } else if everyone or self.slot_among(p.slot, about) {
+                        if let (local, me) = self.looted_in_level(d, p.slot, asks) {
+                            players.push((local, self.with_teams(me, true)))
+                        }
                     }
                 }
             }
         }
-        return self.with_teams(list.loot_entity_asked(id, asks, 2, players), true, lightning)
+        let seen = self.with_teams(list.loot_entity_asked(id, asks, 2, players), true, lightning)
+        if let made = mut self.copies_for_test {
+            made.push("{if turn { "turn" } else { "cut" }} {seen}")
+        }
+        return seen
     }
 
     // A last damaging player, tame owner or igniter need not own a
@@ -132596,7 +132658,17 @@ impl Network {
         if d >= self.entities.len() or self.entities[d] == none {
             return e
         }
-        let players = self.players_looted(d, asks)
+        var about = List<i32>()
+        if let boxed = self.entities[d] {
+            if let here = boxed.value {
+                here.list.ids_about(id, 2, mut about)
+                if let v = rides {
+                    about.push(v)
+                    here.list.ids_about(v, 1, mut about)
+                }
+            }
+        }
+        let players = self.players_about(d, about, asks)
         let es = self.take_entities(d)
         var riders = List<LootEntity>()
         for p in es.list.passengers_of(id) {
@@ -132626,6 +132698,40 @@ impl Network {
         return out
     }
 
+    // `players_looted` of those whose IDs are in `about`, `ids_about`: whom the reading they're
+    // for can come to, mostly nobody. Every player's copy at a cut asks for them, so reading the
+    // whole level each time took the square of its players (CAL-2793).
+    fn players_about(mut self, d: usize, about: List<i32>, asks: Asks) -> List<(i32, LootEntity)> {
+        if self.reads_everyone() {
+            return self.players_looted(d, asks)
+        }
+        var out = List<(i32, LootEntity)>()
+        if about.is_empty() {
+            return out
+        }
+        for slot in 0..self.connections.len() {
+            if self.slot_among(slot, about) {
+                if let player = self.looted_in_level(d, slot, asks) {
+                    out.push(player)
+                }
+            }
+        }
+        return out
+    }
+
+    // Whether every player is read, not only whom `ids_about` has. `looted` makes the item facts
+    // where there are none, and what comes after goes by whether there are.
+    fn reads_everyone(self) -> bool {
+        return self.copy_reads_all or self.item_facts == none
+    }
+
+    // Whether the player in `slot` now has one of the IDs in `about`.
+    fn slot_among(self, slot: usize, about: List<i32>) -> bool {
+        let boxed = self.connections[slot] else return false
+        let con = boxed.value else return false
+        return about.contains(con.player.entity_id)
+    }
+
     fn looted_in_level(mut self, d: usize, slot: usize, asks: Asks) -> (i32, LootEntity)? {
         let con_box = self.connections[slot].take() else return none
         var id = 0
@@ -132634,6 +132740,7 @@ impl Network {
             id = con.player.entity_id
             if in_world(con) and con.player.dim == d {
                 seen = self.looted(con)
+                self.copy_players_read += 1
             }
         }
         self.connections[slot] = some(con_box)
@@ -159456,9 +159563,13 @@ impl Network {
     // finished, by how far the generator was when it was asked, while vanilla makes each entity
     // once. So one that the chunk is held with already keeps the UUID it has and draws nothing
     // (CAL-2791): the one at the same place in the list, which only grows as the chunk's decorated,
-    // whose data is all the same but for the UUID. One that differs draws its own.
+    // whose data is all the same but for the UUID. One that differs draws its own. Where the chunk
+    // isn't held but was saved part-way, the one it was saved with keeps its UUID the same way, as
+    // vanilla's `ProtoChunk` reads its entities back as they were (CAL-2837).
     fn with_ids(mut self, d: usize, pos: ChunkPos, given: own SavedChunk) -> SavedChunk {
         var saved = given
+        let named_before = saved.named
+        saved.named = List<Tag?>()
         let rest = saved.rest.take() else return saved
         let entities = rest.entities()
         if entities.is_empty() {
@@ -159471,6 +159582,14 @@ impl Network {
             if i < held.len() and same_but_uuid(held[i], tag) {
                 named.push(seeded_whole(tag) ?? held[i].copy())
                 continue
+            }
+            if i < named_before.len() {
+                if let before = named_before[i] {
+                    if same_but_uuid(before, tag) {
+                        named.push(before.copy())
+                        continue
+                    }
+                }
             }
             self.generated_ids += 1
             let id = self.generated_ids
@@ -173760,6 +173879,32 @@ fn a_chunk_that_comes_twice_draws_once_for_an_entity() {
     for i in [0usize, 2, 3] { assert(not further.contains(again[i])) }
 }
 
+// CAL-2837: an entity its chunk was saved with, part-way, keeps the UUID it was saved with and
+// draws nothing. One saved without a UUID it was given, one whose data differs and one added since
+// draw their own.
+@test
+fn an_entity_saved_part_way_keeps_its_uuid() {
+    let net = Net.new()!
+    let pos = ChunkPos { x: 2, z: 0 }
+    let crystal = made_entity("end_crystal")
+    let made: List<Tag> = [crystal.copy(), crystal.copy(), made_entity("shulker"), made_entity("ghast")]
+    let saved_as = |n: i32| Tag.IntArray([n, n, n, n])
+    let (joined, _, _) = connected_server(net)
+    var server = joined
+    server.levels[1].hold_decorated_for_test(pos, made_chunk([], true))
+    for init_only in [true, false] {
+        var chunk = made_chunk(made, init_only)
+        chunk.named = [some(made_entity("end_crystal", [("UUID", saved_as(7))])), none, some(made_entity("shulker", [("UUID", saved_as(8)), ("Peek", Tag.Byte(1))]))]
+        let before = server.generated_ids
+        let given = server.fresh_ids(1, pos, Loaded.Saved(chunk))
+        let uuids = uuids_in(entities_of(given))
+        assert(uuids[0] == saved_as(7).to_snbt() and server.generated_ids == before + 3, "{uuids}, {server.generated_ids - before} drawn")
+        for i in 1..4usize { assert(uuids[i] != saved_as(8).to_snbt() and uuids.count(|u| u == uuids[i]) == 1, "{uuids}") }
+        let Loaded.Saved(s) = given else panic("no saved chunk")
+        assert(s.named.is_empty(), "what it was saved with is kept past its hand-over")
+    }
+}
+
 @test
 fn replay_keeps_block_updates_from_an_empty_dimension() {
     let net = Net.new()!
@@ -173866,6 +174011,22 @@ fn freezing_after_attribute_drain() {
     let synced = con.player.attributes.take_synced()
     assert(updated.len() == 1 and updated[0] == speed)
     assert(synced.len() == 1 and synced[0].attribute == speed)
+}
+
+// A copy reads only the players about it, but every player while there are no item facts: reading
+// one makes them, and what comes after goes by whether there are any (CAL-2793).
+@test
+fn players_about_a_copy() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.item_facts == none)
+    assert(server.players_about(0, List<i32>(), Asks()).len() == 1)
+    assert(server.item_facts != none)
+    assert(server.players_about(0, List<i32>(), Asks()).is_empty())
+    assert(server.players_about(0, [7], Asks()).is_empty())
+    let seen = server.players_about(0, [7, 2], Asks())
+    assert(seen.len() == 1 and seen[0].0 == 2)
 }
 
 @test
