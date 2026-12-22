@@ -1,0 +1,1232 @@
+module jrt.files
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, charset_of, compare_texts, decode_strict, encode, new_byte_array}
+import jrt.classes.{ACCESS_DENIED_EXCEPTION, DIRECTORY_NOT_EMPTY_EXCEPTION, FILE, FILE_ALREADY_EXISTS_EXCEPTION, FILE_ARRAY, FILE_NOT_FOUND_EXCEPTION, FILE_SYSTEM_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, LINK_OPTION, NOT_DIRECTORY_EXCEPTION, NO_SUCH_FILE_EXCEPTION, STANDARD_COPY_OPTION, STANDARD_OPEN_OPTION, STRING_ARRAY, UNIX_PATH, UNSUPPORTED_OPERATION_EXCEPTION, UTF_8}
+import jrt.host.{FileError, FileInfo}
+import jrt.object.{text_of}
+import jrt.vm.{Vm}
+
+// `java.io.File` and `java.nio.file`. A path is kept as the plugin gave it, tidied as Java tidies
+// it, and is from the server's folder as on Paper. The rest of the library uses `new_file`,
+// `file_path`, `read_path` and `write_path`.
+
+const MISSING: str = "No such file or directory"
+
+// Paths as text.
+
+/// A path as `File` keeps it: no double slash and none at the end.
+pub fn tidy(path: String) -> String {
+    var out = String()
+    out.reserve(path.len())
+    for r in path.runes() {
+        if r != '/' or not out.ends_with("/") {
+            out.push(r)
+        }
+    }
+    if out.len() > 1 and out.ends_with("/") {
+        out.truncate(out.len() - 1)
+    }
+    return out
+}
+
+// Two tidy paths as one.
+fn below(parent: String, child: String) -> String {
+    if child.is_empty() {
+        return parent.copy()
+    }
+    if parent == "/" {
+        return "/{child.trim_prefix("/")}"
+    }
+    return if child.starts_with("/") { "{parent}{child}" } else { "{parent}/{child}" }
+}
+
+fn absolute(vm: Vm, path: String) -> String {
+    if path.starts_with("/") {
+        return path.copy()
+    }
+    let root = vm.host.server_folder()
+    return if path.is_empty() { root } else { below(root, path) }
+}
+
+// Takes out each `.`, and each `..` with the folder before it.
+fn without_dots(path: String) -> String {
+    let from_root = path.starts_with("/")
+    var parts: List<String> = []
+    for p in path.split("/") {
+        if p.is_empty() or p == "." {
+            continue
+        }
+        if p != ".." or (not from_root and (parts.is_empty() or parts[parts.len() - 1] == "..")) {
+            parts.push(p.copy())
+        } else {
+            _ = parts.pop()
+        }
+    }
+    return "{if from_root { "/" } else { "" }}{parts.join("/")}"
+}
+
+/// The path as the host wants it, from the server's folder, or absolute if it's outside.
+pub fn host_path(vm: Vm, path: String) -> String {
+    let full = without_dots(absolute(vm, path))
+    let root = vm.host.server_folder()
+    if full == root {
+        return ""
+    }
+    let inside = "{root}/"
+    return if full.starts_with(inside) { full[inside.len()..].copy() } else { full }
+}
+
+// The path before the last name, or `none`.
+fn parent_of(path: String) -> String? {
+    let at = path.find_last("/") else return none
+    if at == 0 {
+        return if path.len() > 1 { some("/") } else { none }
+    }
+    return some(path[..at].copy())
+}
+
+fn name_of(path: String) -> String {
+    return path[(path.find_last("/") ?? 0)..].trim_prefix("/").copy()
+}
+
+// Reading and writing for the rest of the library.
+
+fn why(e: FileError) -> String {
+    return match e {
+        Missing => MISSING,
+        Denied(_) => "Permission denied",
+        Failed(text) => text.copy(),
+    }
+}
+
+// Java's `File` calls nothing a file when its path is empty.
+fn info(vm: Vm, path: String) -> FileInfo? {
+    return if path.is_empty() { none } else { vm.host.file_info(host_path(vm, path)) }
+}
+
+/// Everything in the file, or the `FileNotFoundException` Java throws when it opens one it can't.
+pub fn read_path(vm: mut Vm, path: String) -> List<u8> ! Thrown {
+    if let i = info(vm, path) {
+        if i.is_folder {
+            fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} (Is a directory)")
+        }
+    } else {
+        fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} ({MISSING})")
+    }
+    let at = host_path(vm, path)
+    match vm.host.read_file(at) {
+        ok(bytes) => return bytes,
+        err(e) => fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} ({why(e)})"),
+    }
+}
+
+/// Writes the whole file, or on the end of it, with `read_path`'s exception if it can't be opened.
+pub fn write_path(vm: mut Vm, path: String, bytes: List<u8>, append: bool) ! Thrown {
+    if path.is_empty() {
+        fail vm.raise(FILE_NOT_FOUND_EXCEPTION, " ({MISSING})")
+    }
+    let at = host_path(vm, path)
+    if let err(e) = vm.host.write_file(at, bytes, append) {
+        fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} ({why(e)})")
+    }
+}
+
+/// Writes on the end of a file that's open, where Java throws a plain `IOException`.
+pub fn write_more(vm: mut Vm, path: String, bytes: List<u8>) ! Thrown {
+    let at = host_path(vm, path)
+    if let err(e) = vm.host.write_file(at, bytes, true) {
+        fail vm.raise(IOEXCEPTION, why(e))
+    }
+}
+
+/// Makes a folder and every one above it that's missing. False if it was there or can't be made.
+pub fn make_folders(vm: mut Vm, path: String) -> bool {
+    let at = host_path(vm, path)
+    return folders_at(mut vm, at)
+}
+
+fn folders_at(vm: mut Vm, at: String) -> bool {
+    if vm.host.file_info(at) != none {
+        return false
+    }
+    if vm.host.make_folder(at) {
+        return true
+    }
+    let above = parent_of(at) else return false
+    return folders_at(mut vm, above) and vm.host.make_folder(at)
+}
+
+// java.io.File
+
+/// A `File` for this path.
+pub fn new_file(vm: mut Vm, path: String) -> Ref {
+    let o = vm.new_object(FILE)
+    let text = vm.new_text(tidy(path))
+    vm.put_r(o, 0, text)
+    return o
+}
+
+/// A `File`'s path.
+pub fn file_path(vm: Vm, file: Ref) -> String ! Thrown {
+    return try vm.text(try vm.get_r(file, 0))
+}
+
+fn set_path(vm: mut Vm, this: Ref, path: String) {
+    let text = vm.new_text(path.copy())
+    vm.put_r(this, 0, text)
+}
+
+//@ java/io/File.<init>(Ljava/lang/String;)V
+pub fn file_init(vm: mut Vm, this: Ref, path: Ref) ! Thrown {
+    let given = try vm.text(path)
+    set_path(mut vm, this, tidy(given))
+}
+
+//@ java/io/File.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn file_init_in(vm: mut Vm, this: Ref, parent: Ref, child: Ref) ! Thrown {
+    let name = tidy(try vm.text(child))
+    if parent == NULL {
+        set_path(mut vm, this, name)
+        return
+    }
+    let folder = tidy(try vm.text(parent))
+    set_path(mut vm, this, below(if folder.is_empty() { "/" } else { folder }, name))
+}
+
+//@ java/io/File.<init>(Ljava/io/File;Ljava/lang/String;)V
+pub fn file_init_under(vm: mut Vm, this: Ref, parent: Ref, child: Ref) ! Thrown {
+    let name = tidy(try vm.text(child))
+    if parent == NULL {
+        set_path(mut vm, this, name)
+        return
+    }
+    let folder = try file_path(vm, parent)
+    set_path(mut vm, this, below(if folder.is_empty() { "/" } else { folder }, name))
+}
+
+//@ java/io/File.exists()Z
+//@ java/io/File.canRead()Z
+//@ java/io/File.canWrite()Z
+pub fn file_exists(vm: Vm, this: Ref) -> bool ! Thrown {
+    return info(vm, try file_path(vm, this)) != none
+}
+
+//@ java/io/File.isFile()Z
+pub fn is_file(vm: Vm, this: Ref) -> bool ! Thrown {
+    let i = info(vm, try file_path(vm, this)) else return false
+    return not i.is_folder
+}
+
+//@ java/io/File.isDirectory()Z
+pub fn is_directory(vm: Vm, this: Ref) -> bool ! Thrown {
+    let i = info(vm, try file_path(vm, this)) else return false
+    return i.is_folder
+}
+
+//@ java/io/File.isHidden()Z
+pub fn is_hidden(vm: Vm, this: Ref) -> bool ! Thrown {
+    return name_of(try file_path(vm, this)).starts_with(".")
+}
+
+//@ java/io/File.isAbsolute()Z
+pub fn is_absolute(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try file_path(vm, this)).starts_with("/")
+}
+
+//@ java/io/File.length()J
+pub fn file_length(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let i = info(vm, try file_path(vm, this)) else return 0
+    return i.size
+}
+
+//@ java/io/File.lastModified()J
+pub fn last_modified(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let i = info(vm, try file_path(vm, this)) else return 0
+    return i.modified
+}
+
+//@ java/io/File.getName()Ljava/lang/String;
+pub fn file_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try file_path(vm, this)
+    return vm.new_text(name_of(path))
+}
+
+//@ java/io/File.getPath()Ljava/lang/String;
+//@ java/io/File.toString()Ljava/lang/String;
+pub fn get_path(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/io/File.getAbsolutePath()Ljava/lang/String;
+pub fn absolute_path(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = absolute(vm, try file_path(vm, this))
+    return vm.new_text(path)
+}
+
+//@ java/io/File.getAbsoluteFile()Ljava/io/File;
+pub fn absolute_file(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = absolute(vm, try file_path(vm, this))
+    return new_file(mut vm, path)
+}
+
+//@ java/io/File.getCanonicalPath()Ljava/lang/String;
+pub fn canonical_path(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = absolute(vm, try file_path(vm, this))
+    return vm.new_text(without_dots(path))
+}
+
+//@ java/io/File.getCanonicalFile()Ljava/io/File;
+pub fn canonical_file(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = absolute(vm, try file_path(vm, this))
+    return new_file(mut vm, without_dots(path))
+}
+
+//@ java/io/File.getParent()Ljava/lang/String;
+pub fn get_parent(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let above = parent_of(try file_path(vm, this)) else return NULL
+    return vm.new_text(above)
+}
+
+//@ java/io/File.getParentFile()Ljava/io/File;
+pub fn get_parent_file(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let above = parent_of(try file_path(vm, this)) else return NULL
+    return new_file(mut vm, above)
+}
+
+//@ java/io/File.mkdir()Z
+pub fn mkdir(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let path = try file_path(vm, this)
+    let at = host_path(vm, path)
+    return not path.is_empty() and vm.host.make_folder(at)
+}
+
+//@ java/io/File.mkdirs()Z
+pub fn mkdirs(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let path = try file_path(vm, this)
+    return not path.is_empty() and make_folders(mut vm, path)
+}
+
+//@ java/io/File.createNewFile()Z
+pub fn create_new_file(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let path = try file_path(vm, this)
+    if path.is_empty() {
+        fail vm.raise(IOEXCEPTION, MISSING)
+    }
+    if info(vm, path) != none {
+        return false
+    }
+    let at = host_path(vm, path)
+    if let err(e) = vm.host.write_file(at, [], false) {
+        fail vm.raise(IOEXCEPTION, why(e))
+    }
+    return true
+}
+
+//@ java/io/File.delete()Z
+pub fn delete(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let path = try file_path(vm, this)
+    let at = host_path(vm, path)
+    return not path.is_empty() and vm.host.delete_file(at)
+}
+
+//@ java/io/File.renameTo(Ljava/io/File;)Z
+pub fn rename_to(vm: mut Vm, this: Ref, to: Ref) -> bool ! Thrown {
+    let from = try file_path(vm, this)
+    let into = try file_path(vm, to)
+    let a = host_path(vm, from)
+    let b = host_path(vm, into)
+    return not from.is_empty() and not into.is_empty() and vm.host.rename_file(a, b)
+}
+
+// The names in the folder, or `none` if it isn't one. Java gives them in no order it promises.
+fn names_in(vm: Vm, this: Ref) -> List<String>? ! Thrown {
+    let path = try file_path(vm, this)
+    return if path.is_empty() { none } else { vm.host.list_folder(host_path(vm, path)) }
+}
+
+fn text_array(vm: mut Vm, items: List<String>) -> Ref {
+    var refs: List<Ref> = []
+    for t in items {
+        refs.push(vm.new_text(t.copy()))
+    }
+    return vm.new_array_of(STRING_ARRAY, refs)
+}
+
+//@ java/io/File.list()[Ljava/lang/String;
+pub fn list_names(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let names = (try names_in(vm, this)) else return NULL
+    return text_array(mut vm, names)
+}
+
+//@ java/io/File.list(Ljava/io/FilenameFilter;)[Ljava/lang/String;
+pub fn list_names_by(vm: mut Vm, this: Ref, filter: Ref) -> Ref ! Thrown {
+    let names = (try names_in(vm, this)) else return NULL
+    var kept: List<String> = []
+    for n in names {
+        if filter == NULL or try accepts_name(mut vm, filter, this, n) {
+            kept.push(n.copy())
+        }
+    }
+    return text_array(mut vm, kept)
+}
+
+fn accepts_name(vm: mut Vm, filter: Ref, folder: Ref, name: String) -> bool ! Thrown {
+    let text = vm.new_text(name.copy())
+    return (try (vm.hooks.accept_name)(mut vm, filter, folder, text)) != 0
+}
+
+//@ java/io/File.listFiles()[Ljava/io/File;
+pub fn list_files(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let names = (try names_in(vm, this)) else return NULL
+    let path = try file_path(vm, this)
+    var files: List<Ref> = []
+    for n in names {
+        files.push(new_file(mut vm, below(path, n)))
+    }
+    return vm.new_array_of(FILE_ARRAY, files)
+}
+
+//@ java/io/File.listFiles(Ljava/io/FilenameFilter;)[Ljava/io/File;
+pub fn list_files_by_name(vm: mut Vm, this: Ref, filter: Ref) -> Ref ! Thrown {
+    let names = (try names_in(vm, this)) else return NULL
+    let path = try file_path(vm, this)
+    var files: List<Ref> = []
+    for n in names {
+        if filter == NULL or try accepts_name(mut vm, filter, this, n) {
+            files.push(new_file(mut vm, below(path, n)))
+        }
+    }
+    return vm.new_array_of(FILE_ARRAY, files)
+}
+
+//@ java/io/File.listFiles(Ljava/io/FileFilter;)[Ljava/io/File;
+pub fn list_files_by(vm: mut Vm, this: Ref, filter: Ref) -> Ref ! Thrown {
+    let names = (try names_in(vm, this)) else return NULL
+    let path = try file_path(vm, this)
+    var files: List<Ref> = []
+    for n in names {
+        let f = new_file(mut vm, below(path, n))
+        if filter == NULL or (try (vm.hooks.accept_file)(mut vm, filter, f)) != 0 {
+            files.push(f)
+        }
+    }
+    return vm.new_array_of(FILE_ARRAY, files)
+}
+
+//@ java/io/File.toPath()Ljava/nio/file/Path;
+pub fn to_path(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try file_path(vm, this)
+    return new_path(mut vm, path)
+}
+
+//@ java/io/File.hashCode()I
+pub fn file_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try file_path(vm, this)).java_hash() ^ 1234321
+}
+
+//@ java/io/File.equals(Ljava/lang/Object;)Z
+pub fn file_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, FILE) and (try file_path(vm, this)) == (try file_path(vm, other))
+}
+
+//@ java/io/File.compareTo(Ljava/io/File;)I
+//@ java/io/File.compareTo(Ljava/lang/Object;)I
+pub fn file_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return compare_texts(try file_path(vm, this), try file_path(vm, other))
+}
+
+//@ java/io/File.separator:Ljava/lang/String;
+pub fn separator(vm: mut Vm) -> Ref {
+    return vm.new_text("/")
+}
+
+//@ java/io/File.pathSeparator:Ljava/lang/String;
+pub fn path_separator(vm: mut Vm) -> Ref {
+    return vm.new_text(":")
+}
+
+//@ java/io/File.separatorChar:C
+pub fn separator_char() -> u16 {
+    return 0x2F
+}
+
+//@ java/io/File.pathSeparatorChar:C
+pub fn path_separator_char() -> u16 {
+    return 0x3A
+}
+
+// java.nio.file.Path
+
+/// A `Path` for this text.
+pub fn new_path(vm: mut Vm, path: String) -> Ref {
+    let o = vm.new_object(UNIX_PATH)
+    let text = vm.new_text(tidy(path))
+    vm.put_r(o, 0, text)
+    return o
+}
+
+/// A `Path`'s text.
+pub fn path_text(vm: Vm, path: Ref) -> String ! Thrown {
+    return try vm.text(try vm.get_r(path, 0))
+}
+
+fn names_of(path: String) -> List<String> {
+    if path.is_empty() {
+        return [""]
+    }
+    var out: List<String> = []
+    for p in path.split("/") {
+        if not p.is_empty() {
+            out.push(p.copy())
+        }
+    }
+    return out
+}
+
+fn resolved(path: String, other: String) -> String {
+    if other.starts_with("/") or path.is_empty() {
+        return other.copy()
+    }
+    return below(path, other)
+}
+
+//@ java/nio/file/Paths.get(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;
+//@ java/nio/file/Path.of(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;
+pub fn path_of(vm: mut Vm, first: Ref, more: Ref) -> Ref ! Thrown {
+    var path = try vm.text(first)
+    let n = try vm.array_length(more)
+    for i in 0..n {
+        let part = try vm.text(try vm.load_r(more, i))
+        if not part.is_empty() {
+            path = if path.is_empty() { part } else { "{path}/{part}" }
+        }
+    }
+    return new_path(mut vm, path)
+}
+
+//@ java/nio/file/Path.toString()Ljava/lang/String;
+pub fn path_string(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/nio/file/Path.toFile()Ljava/io/File;
+pub fn to_file(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try path_text(vm, this)
+    return new_file(mut vm, path)
+}
+
+//@ java/nio/file/Path.isAbsolute()Z
+pub fn path_is_absolute(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try path_text(vm, this)).starts_with("/")
+}
+
+//@ java/nio/file/Path.getRoot()Ljava/nio/file/Path;
+pub fn path_root(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not (try path_text(vm, this)).starts_with("/") {
+        return NULL
+    }
+    return new_path(mut vm, "/")
+}
+
+//@ java/nio/file/Path.getFileName()Ljava/nio/file/Path;
+pub fn path_file_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try path_text(vm, this)
+    return if path == "/" { NULL } else { new_path(mut vm, name_of(path)) }
+}
+
+//@ java/nio/file/Path.getParent()Ljava/nio/file/Path;
+pub fn path_parent(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let above = parent_of(try path_text(vm, this)) else return NULL
+    return new_path(mut vm, above)
+}
+
+//@ java/nio/file/Path.getNameCount()I
+pub fn name_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(names_of(try path_text(vm, this)).len())
+}
+
+//@ java/nio/file/Path.getName(I)Ljava/nio/file/Path;
+pub fn path_name(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    let names = names_of(try path_text(vm, this))
+    if index < 0 or usize.wrap(index) >= names.len() {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    return new_path(mut vm, names[usize.wrap(index)])
+}
+
+//@ java/nio/file/Path.subpath(II)Ljava/nio/file/Path;
+pub fn subpath(vm: mut Vm, this: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    let names = names_of(try path_text(vm, this))
+    if from < 0 or to <= from or usize.wrap(to) > names.len() {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    return new_path(mut vm, names[usize.wrap(from)..usize.wrap(to)].join("/"))
+}
+
+//@ java/nio/file/Path.resolve(Ljava/lang/String;)Ljava/nio/file/Path;
+pub fn resolve_text(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let path = try path_text(vm, this)
+    let to = tidy(try vm.text(other))
+    return new_path(mut vm, resolved(path, to))
+}
+
+//@ java/nio/file/Path.resolve(Ljava/nio/file/Path;)Ljava/nio/file/Path;
+pub fn resolve_path(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let path = try path_text(vm, this)
+    let to = try path_text(vm, other)
+    return new_path(mut vm, resolved(path, to))
+}
+
+//@ java/nio/file/Path.resolveSibling(Ljava/lang/String;)Ljava/nio/file/Path;
+pub fn sibling_text(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let to = tidy(try vm.text(other))
+    let above = parent_of(try path_text(vm, this)) ?? ""
+    return new_path(mut vm, resolved(above, to))
+}
+
+//@ java/nio/file/Path.resolveSibling(Ljava/nio/file/Path;)Ljava/nio/file/Path;
+pub fn sibling_path(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let to = try path_text(vm, other)
+    let above = parent_of(try path_text(vm, this)) ?? ""
+    return new_path(mut vm, resolved(above, to))
+}
+
+//@ java/nio/file/Path.relativize(Ljava/nio/file/Path;)Ljava/nio/file/Path;
+pub fn relativize(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, this)
+    let to = try path_text(vm, other)
+    if from == to {
+        return new_path(mut vm, "")
+    }
+    if from.starts_with("/") != to.starts_with("/") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'other' is different type of Path")
+    }
+    let a = if from.is_empty() { List<String>() } else { names_of(from) }
+    let b = if to.is_empty() { List<String>() } else { names_of(to) }
+    var same: usize = 0
+    while same < a.len() and same < b.len() and a[same] == b[same] {
+        same += 1
+    }
+    var out: List<String> = []
+    for _ in same..a.len() {
+        out.push("..")
+    }
+    out.extend(b[same..])
+    return new_path(mut vm, out.join("/"))
+}
+
+//@ java/nio/file/Path.normalize()Ljava/nio/file/Path;
+pub fn normalize(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try path_text(vm, this)
+    return new_path(mut vm, without_dots(path))
+}
+
+//@ java/nio/file/Path.toAbsolutePath()Ljava/nio/file/Path;
+pub fn to_absolute(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = absolute(vm, try path_text(vm, this))
+    return new_path(mut vm, path)
+}
+
+//@ java/nio/file/Path.toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;
+pub fn to_real(vm: mut Vm, this: Ref, _options: Ref) -> Ref ! Thrown {
+    let path = try path_text(vm, this)
+    if vm.host.file_info(host_path(vm, path)) == none {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
+    }
+    let full = absolute(vm, path)
+    return new_path(mut vm, without_dots(full))
+}
+
+fn starts(path: String, other: String) -> bool {
+    if path.starts_with("/") != other.starts_with("/") {
+        return false
+    }
+    let a = names_of(path)
+    let b = names_of(other)
+    return b.len() <= a.len() and a[..b.len()] == b and (not other.is_empty() or path.is_empty())
+}
+
+fn ends(path: String, other: String) -> bool {
+    let a = names_of(path)
+    let b = names_of(other)
+    if other.starts_with("/") {
+        return path == other
+    }
+    return b.len() <= a.len() and a[a.len() - b.len()..] == b and (not other.is_empty() or path.is_empty())
+}
+
+//@ java/nio/file/Path.startsWith(Ljava/lang/String;)Z
+pub fn starts_with_text(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return starts(try path_text(vm, this), tidy(try vm.text(other)))
+}
+
+//@ java/nio/file/Path.startsWith(Ljava/nio/file/Path;)Z
+pub fn starts_with_path(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return starts(try path_text(vm, this), try path_text(vm, other))
+}
+
+//@ java/nio/file/Path.endsWith(Ljava/lang/String;)Z
+pub fn ends_with_text(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return ends(try path_text(vm, this), tidy(try vm.text(other)))
+}
+
+//@ java/nio/file/Path.endsWith(Ljava/nio/file/Path;)Z
+pub fn ends_with_path(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return ends(try path_text(vm, this), try path_text(vm, other))
+}
+
+//@ java/nio/file/Path.iterator()Ljava/util/Iterator;
+pub fn path_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let names = names_of(try path_text(vm, this))
+    var refs: List<Ref> = []
+    for n in names {
+        refs.push(new_path(mut vm, n))
+    }
+    let all = vm.new_list(refs)
+    return try (vm.hooks.iterator)(mut vm, all)
+}
+
+//@ java/nio/file/Path.hashCode()I
+pub fn path_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    // The bytes, where a String's hash has its UTF-16 units.
+    var h = 0
+    for b in (try path_text(vm, this)).to_bytes() {
+        h = h * 31 + i32(b)
+    }
+    return h
+}
+
+//@ java/nio/file/Path.equals(Ljava/lang/Object;)Z
+pub fn path_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, UNIX_PATH) and (try path_text(vm, this)) == (try path_text(vm, other))
+}
+
+//@ java/nio/file/Path.compareTo(Ljava/nio/file/Path;)I
+//@ java/nio/file/Path.compareTo(Ljava/lang/Object;)I
+pub fn path_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let a = (try path_text(vm, this)).to_bytes()
+    let b = (try path_text(vm, other)).to_bytes()
+    for (x, y) in a.zip(b) {
+        if x != y {
+            return i32(x) - i32(y)
+        }
+    }
+    return i32.wrap(a.len()) - i32.wrap(b.len())
+}
+
+// The options, which are enums.
+
+/// The constant `name` of the enum `class`, whose constants are `all` in order.
+pub fn enum_constant(vm: mut Vm, class: i32, all: str, name: String) -> Ref {
+    let holder = vm.single(class)
+    let at = all.split_whitespace().position(|n| n == name) ?? 0
+    let had = vm.peek_r(holder, at)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(class)
+    let text = vm.new_text(name.copy())
+    vm.put_r(made, 0, text)
+    vm.put_i(made, 0, i32.wrap(at))
+    vm.put_r(holder, at, made)
+    return made
+}
+
+//@ java/nio/file/StandardOpenOption.*:Ljava/nio/file/StandardOpenOption;
+pub fn open_option(vm: mut Vm, name: String) -> Ref {
+    return enum_constant(mut vm, STANDARD_OPEN_OPTION, "READ WRITE APPEND TRUNCATE_EXISTING CREATE CREATE_NEW DELETE_ON_CLOSE SPARSE SYNC DSYNC", name)
+}
+
+//@ java/nio/file/StandardCopyOption.*:Ljava/nio/file/StandardCopyOption;
+pub fn copy_option(vm: mut Vm, name: String) -> Ref {
+    return enum_constant(mut vm, STANDARD_COPY_OPTION, "REPLACE_EXISTING COPY_ATTRIBUTES ATOMIC_MOVE", name)
+}
+
+//@ java/nio/file/LinkOption.*:Ljava/nio/file/LinkOption;
+pub fn link_option(vm: mut Vm, name: String) -> Ref {
+    return enum_constant(mut vm, LINK_OPTION, "NOFOLLOW_LINKS", name)
+}
+
+//@ java/nio/file/StandardOpenOption.name()Ljava/lang/String;
+//@ java/nio/file/StandardOpenOption.toString()Ljava/lang/String;
+//@ java/nio/file/StandardCopyOption.name()Ljava/lang/String;
+//@ java/nio/file/StandardCopyOption.toString()Ljava/lang/String;
+//@ java/nio/file/LinkOption.name()Ljava/lang/String;
+//@ java/nio/file/LinkOption.toString()Ljava/lang/String;
+pub fn option_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/nio/file/StandardOpenOption.ordinal()I
+//@ java/nio/file/StandardCopyOption.ordinal()I
+//@ java/nio/file/LinkOption.ordinal()I
+pub fn option_ordinal(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+// The names of the options in an array.
+fn names_given(vm: Vm, options: Ref) -> List<String> ! Thrown {
+    var out: List<String> = []
+    let n = try vm.array_length(options)
+    for i in 0..n {
+        out.push(try vm.text(try vm.get_r(try vm.load_r(options, i), 0)))
+    }
+    return out
+}
+
+// java.nio.file.Files
+
+/// A `FileSystemException` or one of its kind, whose message is the path, or both, and why.
+pub fn failure(vm: mut Vm, class: i32, file: String, other: String, reason: String) -> Thrown {
+    var message = file.copy()
+    if not other.is_empty() {
+        message.push_str(" -> {other}")
+    }
+    if not reason.is_empty() {
+        message.push_str(": {reason}")
+    }
+    let e = vm.new_throwable(class, message)
+    for (i, t) in [file.copy(), other.copy(), reason.copy()].enumerate() {
+        if i == 0 or not t.is_empty() {
+            let text = vm.new_text(t.copy())
+            vm.put_r(e, 3 + i, text)
+        }
+    }
+    return Thrown.Ex(e)
+}
+
+fn failed(vm: mut Vm, path: String, e: FileError) -> Thrown {
+    return match e {
+        Missing => failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", ""),
+        Denied(_) => failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", ""),
+        Failed(text) => failure(mut vm, FILE_SYSTEM_EXCEPTION, path, "", text),
+    }
+}
+
+//@ java/nio/file/FileSystemException.getFile()Ljava/lang/String;
+pub fn failure_file(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 3)
+}
+
+//@ java/nio/file/FileSystemException.getOtherFile()Ljava/lang/String;
+pub fn failure_other(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 4)
+}
+
+//@ java/nio/file/FileSystemException.getReason()Ljava/lang/String;
+pub fn failure_reason(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 5)
+}
+
+// What a Path's file is, where an empty path is the server's folder.
+fn at_path(vm: Vm, path: String) -> FileInfo? {
+    return vm.host.file_info(host_path(vm, path))
+}
+
+/// Everything in a `Path`'s file, with `Files`' exceptions.
+pub fn read_file(vm: mut Vm, path: String) -> List<u8> ! Thrown {
+    if let i = at_path(vm, path) {
+        if i.is_folder {
+            fail vm.raise(IOEXCEPTION, "Is a directory")
+        }
+    }
+    let at = host_path(vm, path)
+    match vm.host.read_file(at) {
+        ok(bytes) => return bytes,
+        err(e) => fail failed(mut vm, path, e),
+    }
+}
+
+/// Opens a `Path`'s file to write as the options say, and gives whether it's written from its
+/// start over what's there, which only `Files.write` can do.
+pub fn open_to_write(vm: mut Vm, path: String, options: Ref) -> bool ! Thrown {
+    var given = try names_given(vm, options)
+    if given.is_empty() {
+        given = ["CREATE", "TRUNCATE_EXISTING", "WRITE"]
+    }
+    let append = has_option(given, "APPEND")
+    if has_option(given, "READ") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "READ not allowed")
+    }
+    if append and has_option(given, "TRUNCATE_EXISTING") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "APPEND + TRUNCATE_EXISTING not allowed")
+    }
+    if has_option(given, "DELETE_ON_CLOSE") {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "DELETE_ON_CLOSE isn't supported here")
+    }
+    let is_new = has_option(given, "CREATE_NEW")
+    if let i = at_path(vm, path) {
+        if is_new {
+            fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, path, "", "")
+        }
+        if i.is_folder {
+            fail failure(mut vm, FILE_SYSTEM_EXCEPTION, path, "", "Is a directory")
+        }
+        if not has_option(given, "TRUNCATE_EXISTING") {
+            return not append and i.size > 0
+        }
+    } else if not is_new and not has_option(given, "CREATE") {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
+    }
+    let at = host_path(vm, path)
+    if let err(e) = vm.host.write_file(at, [], false) {
+        fail failed(mut vm, path, e)
+    }
+    return false
+}
+
+fn has_option(given: List<String>, name: str) -> bool {
+    return given.contains(name)
+}
+
+fn write_file(vm: mut Vm, path: String, bytes: List<u8>, options: Ref) ! Thrown {
+    let over = try open_to_write(mut vm, path, options)
+    let at = host_path(vm, path)
+    var all = bytes.copy()
+    if over {
+        let had = try read_file(mut vm, path)
+        if had.len() > all.len() {
+            let tail = had[all.len()..]
+            all.extend(tail)
+        }
+    }
+    if let err(e) = vm.host.write_file(at, all, not over) {
+        fail failed(mut vm, path, e)
+    }
+}
+
+/// The text of any `CharSequence`.
+pub fn sequence(vm: mut Vm, o: Ref) -> String ! Thrown {
+    try vm.not_null(o)
+    if let Text(s) = vm.objects[usize(o.id)].data {
+        return s.text.copy()
+    }
+    return try text_of(mut vm, o)
+}
+
+//@ java/nio/file/Files.write(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;
+pub fn files_write(vm: mut Vm, path: Ref, bytes: Ref, options: Ref) -> Ref ! Thrown {
+    let data = try byte_array(vm, bytes)
+    let to = try path_text(vm, path)
+    try write_file(mut vm, to, data, options)
+    return path
+}
+
+//@ java/nio/file/Files.writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;
+pub fn write_string(vm: mut Vm, path: Ref, text: Ref, options: Ref) -> Ref ! Thrown {
+    let charset = charset_of(mut vm, UTF_8)
+    return try write_string_in(mut vm, path, text, charset, options)
+}
+
+//@ java/nio/file/Files.writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;
+pub fn write_string_in(vm: mut Vm, path: Ref, text: Ref, charset: Ref, options: Ref) -> Ref ! Thrown {
+    let to = try path_text(vm, path)
+    let written = try sequence(mut vm, text)
+    let bytes = try encode(vm, written, charset)
+    try write_file(mut vm, to, bytes, options)
+    return path
+}
+
+//@ java/nio/file/Files.write(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;
+pub fn write_lines(vm: mut Vm, path: Ref, lines: Ref, options: Ref) -> Ref ! Thrown {
+    let charset = charset_of(mut vm, UTF_8)
+    return try write_lines_in(mut vm, path, lines, charset, options)
+}
+
+//@ java/nio/file/Files.write(Ljava/nio/file/Path;Ljava/lang/Iterable;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;
+pub fn write_lines_in(vm: mut Vm, path: Ref, lines: Ref, charset: Ref, options: Ref) -> Ref ! Thrown {
+    let to = try path_text(vm, path)
+    try vm.not_null(lines)
+    var text = String()
+    let it = try (vm.hooks.iterator)(mut vm, lines)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let line = try (vm.hooks.next)(mut vm, it)
+        text.push_str(try sequence(mut vm, line))
+        text.push('\n')
+    }
+    let bytes = try encode(vm, text, charset)
+    try write_file(mut vm, to, bytes, options)
+    return path
+}
+
+//@ java/nio/file/Files.readAllBytes(Ljava/nio/file/Path;)[B
+pub fn read_all_bytes(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, path)
+    let bytes = try read_file(mut vm, from)
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ java/nio/file/Files.readString(Ljava/nio/file/Path;)Ljava/lang/String;
+pub fn read_string(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let charset = charset_of(mut vm, UTF_8)
+    return try read_string_in(mut vm, path, charset)
+}
+
+//@ java/nio/file/Files.readString(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;
+pub fn read_string_in(vm: mut Vm, path: Ref, charset: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, path)
+    let bytes = try read_file(mut vm, from)
+    let text = try decode_strict(mut vm, bytes, charset)
+    return vm.new_text(text)
+}
+
+//@ java/nio/file/Files.readAllLines(Ljava/nio/file/Path;)Ljava/util/List;
+pub fn read_all_lines(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let charset = charset_of(mut vm, UTF_8)
+    return try read_all_lines_in(mut vm, path, charset)
+}
+
+//@ java/nio/file/Files.readAllLines(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/util/List;
+pub fn read_all_lines_in(vm: mut Vm, path: Ref, charset: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, path)
+    let bytes = try read_file(mut vm, from)
+    let text = try decode_strict(mut vm, bytes, charset)
+    var lines: List<Ref> = []
+    for line in text.lines() {
+        lines.push(vm.new_text(line.copy()))
+    }
+    return vm.new_list(lines)
+}
+
+//@ java/nio/file/Files.lines(Ljava/nio/file/Path;)Ljava/util/stream/Stream;
+pub fn files_lines(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let all = try read_all_lines(mut vm, path)
+    return try (vm.hooks.stream)(mut vm, all)
+}
+
+//@ java/nio/file/Files.exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z
+pub fn files_exists(vm: Vm, path: Ref, _options: Ref) -> bool ! Thrown {
+    return at_path(vm, try path_text(vm, path)) != none
+}
+
+//@ java/nio/file/Files.notExists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z
+pub fn files_missing(vm: Vm, path: Ref, _options: Ref) -> bool ! Thrown {
+    return at_path(vm, try path_text(vm, path)) == none
+}
+
+//@ java/nio/file/Files.isReadable(Ljava/nio/file/Path;)Z
+//@ java/nio/file/Files.isWritable(Ljava/nio/file/Path;)Z
+pub fn files_usable(vm: Vm, path: Ref) -> bool ! Thrown {
+    return at_path(vm, try path_text(vm, path)) != none
+}
+
+//@ java/nio/file/Files.isDirectory(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z
+pub fn files_is_directory(vm: Vm, path: Ref, _options: Ref) -> bool ! Thrown {
+    let i = at_path(vm, try path_text(vm, path)) else return false
+    return i.is_folder
+}
+
+//@ java/nio/file/Files.isRegularFile(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z
+pub fn files_is_file(vm: Vm, path: Ref, _options: Ref) -> bool ! Thrown {
+    let i = at_path(vm, try path_text(vm, path)) else return false
+    return not i.is_folder
+}
+
+//@ java/nio/file/Files.size(Ljava/nio/file/Path;)J
+pub fn files_size(vm: mut Vm, path: Ref) -> i64 ! Thrown {
+    let from = try path_text(vm, path)
+    let i = at_path(vm, from) else fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, from, "", "")
+    return i.size
+}
+
+//@ java/nio/file/Files.createDirectory(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn create_directory(vm: mut Vm, path: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let to = try path_text(vm, path)
+    if at_path(vm, to) != none {
+        fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, to, "", "")
+    }
+    let at = host_path(vm, to)
+    if not vm.host.make_folder(at) {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, to, "", "")
+    }
+    return path
+}
+
+//@ java/nio/file/Files.createDirectories(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn create_directories(vm: mut Vm, path: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let to = try path_text(vm, path)
+    if let i = at_path(vm, to) {
+        if not i.is_folder {
+            fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, to, "", "")
+        }
+        return path
+    }
+    if not make_folders(mut vm, to) {
+        // Something on the way is a file.
+        fail failure(mut vm, FILE_SYSTEM_EXCEPTION, to, "", "Not a directory")
+    }
+    return path
+}
+
+//@ java/nio/file/Files.createFile(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn create_file(vm: mut Vm, path: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let to = try path_text(vm, path)
+    if at_path(vm, to) != none {
+        fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, to, "", "")
+    }
+    let at = host_path(vm, to)
+    if let err(e) = vm.host.write_file(at, [], false) {
+        fail failed(mut vm, to, e)
+    }
+    return path
+}
+
+// Deletes a file or an empty folder that's there.
+fn remove(vm: mut Vm, path: String) ! Thrown {
+    let at = host_path(vm, path)
+    let inside = vm.host.list_folder(at) ?? List<String>()
+    if not inside.is_empty() {
+        fail failure(mut vm, DIRECTORY_NOT_EMPTY_EXCEPTION, path, "", "")
+    }
+    if not vm.host.delete_file(at) {
+        fail failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", "")
+    }
+}
+
+//@ java/nio/file/Files.delete(Ljava/nio/file/Path;)V
+pub fn files_delete(vm: mut Vm, path: Ref) ! Thrown {
+    let at = try path_text(vm, path)
+    if at_path(vm, at) == none {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, at, "", "")
+    }
+    try remove(mut vm, at)
+}
+
+//@ java/nio/file/Files.deleteIfExists(Ljava/nio/file/Path;)Z
+pub fn delete_if_exists(vm: mut Vm, path: Ref) -> bool ! Thrown {
+    let at = try path_text(vm, path)
+    if at_path(vm, at) == none {
+        return false
+    }
+    try remove(mut vm, at)
+    return true
+}
+
+// Clears the way for a copy or a move. False if both are the same file, so there's nothing to do.
+fn make_way(vm: mut Vm, from: String, to: String, replace: bool) -> bool ! Thrown {
+    if at_path(vm, from) == none {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, from, "", "")
+    }
+    if host_path(vm, from) == host_path(vm, to) {
+        return false
+    }
+    if at_path(vm, to) != none {
+        if not replace {
+            fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, to, "", "")
+        }
+        try remove(mut vm, to)
+    }
+    return true
+}
+
+//@ java/nio/file/Files.copy(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;
+pub fn files_copy(vm: mut Vm, source: Ref, target: Ref, options: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, source)
+    let to = try path_text(vm, target)
+    let given = try names_given(vm, options)
+    if has_option(given, "ATOMIC_MOVE") {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Unsupported option")
+    }
+    if not try make_way(mut vm, from, to, has_option(given, "REPLACE_EXISTING")) {
+        return target
+    }
+    let at = host_path(vm, to)
+    let i = at_path(vm, from) else return target
+    if i.is_folder {
+        if not vm.host.make_folder(at) {
+            fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, to, "", "")
+        }
+        return target
+    }
+    let bytes = try read_file(mut vm, from)
+    if let err(e) = vm.host.write_file(at, bytes, false) {
+        fail failed(mut vm, to, e)
+    }
+    return target
+}
+
+//@ java/nio/file/Files.move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;
+pub fn files_move(vm: mut Vm, source: Ref, target: Ref, options: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, source)
+    let to = try path_text(vm, target)
+    let given = try names_given(vm, options)
+    if has_option(given, "COPY_ATTRIBUTES") {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Unsupported option")
+    }
+    let replace = has_option(given, "REPLACE_EXISTING") or has_option(given, "ATOMIC_MOVE")
+    if not try make_way(mut vm, from, to, replace) {
+        return target
+    }
+    let a = host_path(vm, from)
+    let b = host_path(vm, to)
+    if not vm.host.rename_file(a, b) {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, from, to, "")
+    }
+    return target
+}
+
+fn listed(vm: mut Vm, path: String) -> List<String> ! Thrown {
+    let at = host_path(vm, path)
+    if let names = vm.host.list_folder(at) {
+        return names
+    }
+    let class = if at_path(vm, path) == none { NO_SUCH_FILE_EXCEPTION } else { NOT_DIRECTORY_EXCEPTION }
+    fail failure(mut vm, class, path, "", "")
+}
+
+//@ java/nio/file/Files.list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;
+pub fn files_list(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, path)
+    var paths: List<Ref> = []
+    for n in try listed(mut vm, from) {
+        paths.push(new_path(mut vm, resolved(from, n)))
+    }
+    let all = vm.new_list(paths)
+    return try (vm.hooks.stream)(mut vm, all)
+}
+
+//@ java/nio/file/Files.walk(Ljava/nio/file/Path;[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;
+pub fn files_walk(vm: mut Vm, path: Ref, options: Ref) -> Ref ! Thrown {
+    return try files_walk_to(mut vm, path, i32.MAX, options)
+}
+
+//@ java/nio/file/Files.walk(Ljava/nio/file/Path;I[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;
+pub fn files_walk_to(vm: mut Vm, path: Ref, depth: i32, _options: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, path)
+    if depth < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'maxDepth' is negative")
+    }
+    if at_path(vm, from) == none {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, from, "", "")
+    }
+    // Each folder comes before what's in it.
+    var waiting: List<(String, i32)> = [(from, 0)]
+    var paths: List<Ref> = []
+    while let (at, level) = waiting.pop() {
+        paths.push(new_path(mut vm, at))
+        let is_folder = if let i = at_path(vm, at) { i.is_folder } else { false }
+        if is_folder and level < depth {
+            for n in (try listed(mut vm, at)).rev() {
+                waiting.push((resolved(at, n), level + 1))
+            }
+        }
+    }
+    let all = vm.new_list(paths)
+    return try (vm.hooks.stream)(mut vm, all)
+}
+
+/// Clears the way for `Files.copy` from a stream: makes the empty file the copy goes in.
+pub fn make_way_for(vm: mut Vm, to: String, options: Ref) ! Thrown {
+    let replace = has_option(try names_given(vm, options), "REPLACE_EXISTING")
+    if at_path(vm, to) != none {
+        if not replace {
+            fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, to, "", "")
+        }
+        try remove(mut vm, to)
+    }
+    let at = host_path(vm, to)
+    if let err(e) = vm.host.write_file(at, [], false) {
+        fail failed(mut vm, to, e)
+    }
+}
