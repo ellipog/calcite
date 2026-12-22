@@ -1,0 +1,154 @@
+/// Checks a live instance with players far apart (CAL-2676): what its own entity does to mobs that
+/// have yet to tick, and to one by the other player, is the same whether a level's entities tick in
+/// one pass or split by region.
+module test.plugin_live_apart
+
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child_on}
+
+const ID: str = "probe"
+
+const APART: i32 = 1024
+
+const IMPORTS: str = "AbiError, Aabb, ENTITY_CALLBACK_PHYSICS, Entity, EntityPhysicsCall, LIVE_CALL_LEVEL_TICK, LIVE_ENTITIES_LIVING, LIVE_PLACE_SET, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE, Vec3"
+
+const CODE: str = #"
+struct Site {
+    x: f64
+    cart: u64
+    cows: List<u64>
+}
+
+struct Probe {
+    sites: List<Site> = List<Site>()
+    world: u64 = 0
+    // How many sites' carts have yet to act, and whether what came of it is to be told.
+    due: usize = 0
+    told: bool = true
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "cart", nbt("\{template:'minecraft:interaction',width:2f,height:1f,callbacks:['physics']\}"))
+}
+
+impl Probe {
+    // What the cart of the site `k` does before the cows tick: one is moved, one seated, one hurt, and
+    // one of the other site's taken away.
+    fn act(self, ctx: LiveCtx, k: usize) ! AbiError {
+        let here = self.sites[k].copy()
+        try ctx.live_entity_place(Entity { raw: here.cows[0] }, Location { x: here.x + 40.5, y: -60.0, z: -40.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_SET)
+        say(ctx, "{k} seats {try ctx.live_entity_ride(Entity { raw: here.cows[1] }, some(Entity { raw: here.cart }), true)}")
+        say(ctx, "{k} hurts {try ctx.live_entity_hurt(Entity { raw: here.cows[2] }, String("minecraft:generic"), 3.0f32, none, none)}")
+        try ctx.live_entity_remove(Entity { raw: self.sites[1 - k].cows[3] }, LIVE_REMOVE_DISCARD)
+    }
+
+    fn tell(self, ctx: LiveCtx, k: usize) ! AbiError {
+        let here = self.sites[k].copy()
+        let (x, z) = (here.x + 40.5, -40.5)
+        let there = try ctx.live_entities(World { raw: self.world }, Aabb { min_x: x - 2.0, min_y: -61.0, min_z: z - 2.0, max_x: x + 2.0, max_y: -57.0, max_z: z + 2.0 }, LIVE_ENTITIES_LIVING)
+        let seated = try ctx.live_entity(Entity { raw: here.cows[1] })
+        let hurt = try ctx.live_entity(Entity { raw: here.cows[2] })
+        let gone = match ctx.live_entity(Entity { raw: here.cows[3] }) {
+            ok(_) => "there",
+            err(_) => "gone",
+        }
+        say(ctx, "{k}: moved found {there.any(|e| e.entity == here.cows[0])}, seated {seated.vehicle == here.cart} {(seated.x - here.x - 24.5).abs() < 0.1} aged {seated.age - hurt.age}, health {hurt.health}, fourth {gone}")
+    }
+
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_LEVEL_TICK {
+            if self.due == 0 and not self.told and u64(u32_le(input, 0)) == self.world & 0xFFFFFFFF {
+                self.told = true
+                for k in 0..self.sites.len() { try self.tell(ctx, k) }
+            }
+            return false
+        }
+        if what != 1000 or u32_le(input, 0) != ENTITY_CALLBACK_PHYSICS { return false }
+        let c = EntityPhysicsCall.read(input, 4)
+        for k in 0..self.sites.len() {
+            if self.sites[k].cart == c.entity and self.due > 0 {
+                self.due -= 1
+                try self.act(ctx, k)
+            }
+        }
+        _ = abi.invocation_output(ctx.token, Vec3 { x: 0.0, y: 0.0, z: 0.0 }.encode())
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        if n == 0 {
+            self.world = world.raw
+            let cart = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:cart")
+            let cow = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:cow")
+            for x in [0.0, 1024.0] {
+                let mine = try ctx.live_entity_spawn(world, cart, Location { x: x + 24.5, y: -60.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 }, [])
+                var cows = List<u64>()
+                // Far enough from each other and the players to tick ahead of their turn.
+                for i in 0..20 {
+                    let at = Location { x: x + 20.5 + f64(i % 5) * 7.0, y: -60.0, z: 20.5 + f64(i / 5) * 7.0, yaw: 0.0f32, pitch: 0.0f32 }
+                    cows.push((try ctx.live_entity_spawn(world, cow, at, [])).raw)
+                }
+                self.sites.push(Site { x: x, cart: mine.raw, cows: cows })
+            }
+        } else if n == 1 {
+            self.due = self.sites.len()
+            self.told = false
+        }
+    }
+}
+"#
+
+fn scene(dir: String, split: bool) {
+    let threads = case_workers()
+    set_workers(threads)
+    var rig = probe_server(dir.copy(), ID)
+    if split { rig.server.split_entities_for_test() }
+    let west = joined(mut rig, "West")
+    let east = joined(mut rig, "East")
+    rig.console("tp East {APART + 2}.0 -60 3")
+    rig.accept_pending(east)
+    rig.tick_n(20)
+    assert(rig.server.chunk_owner_for_test(0, 0, 0) != rig.server.chunk_owner_for_test(0, APART >> 4, 0), "one region")
+    _ = lines(mut rig)
+    var got = step(mut rig, west, 0)
+    rig.tick_n(5)
+    got.extend(lines(mut rig))
+    got.extend(step(mut rig, west, 1))
+    rig.tick_n(3)
+    got.extend(lines(mut rig))
+    write_text(join(dir, "{split}-{threads}.txt"), got.join("\n"))!
+    stopped(mut rig)
+    went(got, [
+        "0 seats true",
+        "0 hurts true",
+        "1 seats true",
+        "1 hurts true",
+        "0: moved found true, seated true true aged 0, health 7.0, fourth gone",
+        "1: moved found true, seated true true aged 0, health 7.0, fourth gone",
+    ])
+}
+
+pub fn main() {
+    for split in [false, true] {
+        if let dir = variable("CALCITE_LIVE_APART_{split}") {
+            scene(dir, split)
+            return
+        }
+    }
+    let built = live_fixture("apart", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+    var all = List<String>()
+    for split in [false, true] {
+        for threads in [1usize, 4] {
+            run_child_on("plugin_live_apart", if split { "CALCITE_LIVE_APART_true" } else { "CALCITE_LIVE_APART_false" }, built.copy(), threads, true)
+            all.push(read_text(join(built.copy(), "{split}-{threads}.txt"))! ?? panic("no lines"))
+        }
+    }
+    for one in all { assert(one == all[0]) }
+    remove_dir_all(built)!
+    println("ok")
+}
