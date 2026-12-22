@@ -3177,7 +3177,53 @@ impl Living {
         }
     }
 
-    pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
+    /// `amount` of the damage `d` of `types` as `hurtServer` has it hit this, before any cooldown or
+    /// armor: no less than none, five times as much of freezing to a kind in
+    /// `#freeze_hurts_extra_types`, a quarter less of what damages a helmet where it wears something
+    /// on its head, and the most there is for what's no number.
+    fn hit_damage(self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32) -> f32 {
+        var damage = if amount < 0.0f32 { 0.0f32 } else { amount }
+        if types.is(d.kind, IS_FREEZING) and lf.freeze_hurts_extra.contains(self.kind) {
+            damage = damage * 5.0f32
+        }
+        if types.is(d.kind, DAMAGES_HELMET) and 5 < self.equipment.len() and self.equipment[5] != none {
+            // `hurtHelmet` does nothing but for a player's (CAL-641).
+            damage = damage * 0.75f32
+        }
+        if damage.is_nan() or damage == f32.INFINITY or damage == f32.NEG_INFINITY {
+            damage = f32.MAX
+        }
+        return damage
+    }
+
+    /// What its cooldown makes of a hit of `damage`, `hit_damage`, by `d` of `types`: vanilla's
+    /// rule, or plugins' `combat` `invulnerability` op's answer where a claim on its type asks it
+    /// (CAL-2186).
+    fn hit_cooldown<B: Warding>(self, types: DamageTypes, d: Damage, damage: f32, blocks: B) -> (u32, i32) {
+        if blocks.combat_asks(self.kind, COMBAT_COOLDOWN) {
+            if let answer = blocks.combat_cooldown(self.victim(), d, types, damage, self.last_hurt, self.damage_cooldown) { return answer }
+        }
+        return cooldown_rule(damage, self.last_hurt, self.damage_cooldown, types.is(d.kind, BYPASSES_COOLDOWN))
+    }
+
+    /// The hit of `amount` by `d` of `types` on this, the mob at `mob`, as plugins' `entity_damage`
+    /// leaves it, for `hurt_server` to deal: none where one cancels it (CAL-2822). They're asked
+    /// before anything of the hit is done, about what it's to deal before its armor and how hard
+    /// it's to push it; but not about a hit its cooldown has come to nothing.
+    pub fn ask_hit<B: Warding>(self, mob: u64, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, blocks: B) -> AskedHit? {
+        let damage = self.hit_damage(lf, types, d, amount)
+        let (rule, cooldown) = self.hit_cooldown(types, d, damage, blocks)
+        if rule == HIT_IGNORE {
+            return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: 0.0f32, push: 0.0 })
+        }
+        let full = rule == HIT_FULL
+        let deals = if full { damage } else { damage - self.last_hurt }
+        let push = if full and not types.is(d.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
+        let (left, pushed) = blocks.ask_hurt(mob, self.victim(), d, deals, push) else return none
+        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left, push: pushed })
+    }
+
+    pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>, asked: AskedHit? = none) -> Hurt {
         self.wolf_armor_broke = false
         self.sync_tags(lf)
         var out = Hurt()
@@ -3188,46 +3234,27 @@ impl Living {
         if types.is(d.kind, IS_FIRE) and fire_resistant {
             return out
         }
-        var damage = if amount < 0.0f32 { 0.0f32 } else { amount }
-        out.dealt = damage
-        if types.is(d.kind, IS_FREEZING) and lf.freeze_hurts_extra.contains(self.kind) {
-            // Five times as much to a kind in `#freeze_hurts_extra_types`.
-            damage = damage * 5.0f32
+        out.dealt = if amount < 0.0f32 { 0.0f32 } else { amount }
+        // Where plugins were asked about it, the hit as it came to them (CAL-2822).
+        let damage = if let a = asked { a.damage } else { self.hit_damage(lf, types, d, amount) }
+        let hit = if let a = asked { (a.rule, a.cooldown) } else { self.hit_cooldown(types, d, damage, blocks) }
+        if hit.0 == HIT_IGNORE {
+            return Hurt()
         }
-        if types.is(d.kind, DAMAGES_HELMET) and 5 < self.equipment.len() and self.equipment[5] != none {
-            // A quarter less where it wears something on its head, `hurtHelmet` doing nothing but
-            // for a player's (CAL-641).
-            damage = damage * 0.75f32
-        }
-        if damage.is_nan() or damage == f32.INFINITY or damage == f32.NEG_INFINITY {
-            damage = f32.MAX
-        }
-        out.taken = damage
-        out.full = true
-        // Vanilla's cooldown rule, or plugins' `combat` `invulnerability` op's answer where a claim
-        // on its type asks it (CAL-2186).
-        var hit = cooldown_rule(damage, self.last_hurt, self.damage_cooldown, types.is(d.kind, BYPASSES_COOLDOWN))
-        if blocks.combat_asks(self.kind, COMBAT_COOLDOWN) {
-            if let answer = blocks.combat_cooldown(self.victim(), d, types, damage, self.last_hurt, self.damage_cooldown) { hit = answer }
-        }
-        if hit.0 != HIT_FULL {
-            if hit.0 == HIT_IGNORE {
-                return Hurt()
-            }
-            let more = damage - self.last_hurt
-            let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, more, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
-            out.resisted = resisted
-            out.absorbed = absorbed
-            out.actually = ran
-            self.last_hurt = damage
-            out.full = false
-        } else {
-            self.last_hurt = damage
+        out.full = hit.0 == HIT_FULL
+        let comes = if out.full { damage } else { damage - self.last_hurt }
+        // What they left of it is dealt, but the hits after are held against it as it came.
+        let deals = if let a = asked { a.deals } else { comes }
+        out.taken = if deals == comes { damage } else { damage - comes + deals }
+        self.last_hurt = damage
+        if out.full {
             self.damage_cooldown = hit.1
-            let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, damage, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
-            out.resisted = resisted
-            out.absorbed = absorbed
-            out.actually = ran
+        }
+        let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, deals, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
+        out.resisted = resisted
+        out.absorbed = absorbed
+        out.actually = ran
+        if out.full {
             self.hurt_time = 10
         }
         if self.still_on_hurt and not self.dead_or_dying() {
@@ -3246,27 +3273,26 @@ impl Living {
             out.still_draws = some((a, b))
         }
         _ = self.blame(lf, types, d)
-        if out.full {
-            if not types.is(d.kind, NO_IMPACT) {
-                self.body.sync_velocity = true
+        if out.full and not types.is(d.kind, NO_IMPACT) {
+            self.body.sync_velocity = true
+        }
+        let push = if let a = asked { a.push } else if out.full and not types.is(d.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
+        if push != 0.0 {
+            // `dealDefaultKnockback`: along a projectile's way, else toward where it came
+            // from (CAL-159), a sulfur cube's holding a block its own, by the damage taken,
+            // `knockback_from` (CAL-1138).
+            var xd = 0.0
+            var zd = 0.0
+            if let way = d.knock {
+                let (kx, kz) = way
+                xd = -kx
+                zd = -kz
+            } else if let at = d.at {
+                let (x, _, z) = at
+                xd = x - self.body.x
+                zd = z - self.body.z
             }
-            if not types.is(d.kind, NO_KNOCKBACK) {
-                // `dealDefaultKnockback`: along a projectile's way, else toward where it came
-                // from (CAL-159), a sulfur cube's holding a block its own, by the damage taken,
-                // `knockback_from` (CAL-1138).
-                var xd = 0.0
-                var zd = 0.0
-                if let way = d.knock {
-                    let (kx, kz) = way
-                    xd = -kx
-                    zd = -kz
-                } else if let at = d.at {
-                    let (x, _, z) = at
-                    xd = x - self.body.x
-                    zd = z - self.body.z
-                }
-                self.knockback_from(lf, f64(0.4f32), xd, zd, d, damage, false, KNOCK_HURT, blocks, mut sounds)
-            }
+            self.knockback_from(lf, push, xd, zd, d, out.taken, false, KNOCK_HURT, blocks, mut sounds)
         }
         if self.dead_or_dying() {
             if self.death_protection(lf, types, d, totem, mut sounds, mut missing) {
@@ -8111,6 +8137,20 @@ pub const HEARS_DAMAGE: u32 = 1
 pub const HEARS_HEAL: u32 = 2
 pub const HEARS_ALWAYS: u32 = 1u32 << 31
 
+/// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
+pub const HURT_PUSH: f64 = 0.4000000059604645
+
+/// A hit plugins' `entity_damage` was asked about, `Living.ask_hit` (CAL-2822): what it deals and
+/// how its cooldown takes it, a `HIT_*` and the cooldown a full one starts, as it came; and what
+/// they left of what it deals before armor, and of how hard it pushes, 0 for not at all.
+pub struct AskedHit {
+    pub damage: f32
+    pub rule: u32
+    pub cooldown: i32
+    pub deals: f32
+    pub push: f64
+}
+
 /// What a hit does against its victim's damage cooldown, the ABI's `HitCooldown` (CAL-2186):
 /// nothing, only its damage past the hit that began the cooldown, or all of it, starting a new
 /// cooldown.
@@ -8280,6 +8320,7 @@ pub interface CombatCalls {
     fn damage(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32?
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
+    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
 }
 
 /// The ops plugins' `combat` claims ask of hurts in a level this tick, by the victim's entity type
@@ -8403,6 +8444,18 @@ pub interface Warding {
     /// of `types`: its new motion; none for vanilla's own (CAL-2187).
     fn combat_knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
         return none
+    }
+    /// Whether plugins are asked about `what`, `HEARS_DAMAGE` or `HEARS_HEAL`, here this tick
+    /// (CAL-2822).
+    fn hears_of(self, what: u32) -> bool {
+        return false
+    }
+    /// What plugins' `entity_damage` leaves of a hit by `d` on `victim`, the mob at the address
+    /// `mob`, that's to deal it `amount` and push it by `push`: none where one cancels it. On a
+    /// worker's view it's as it came, and the turn is dropped as it ends, to be run again where
+    /// they can be asked (CAL-2822).
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
+        return some((amount, push))
     }
 }
 

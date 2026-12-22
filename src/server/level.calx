@@ -4396,6 +4396,10 @@ pub struct Level {
     /// `HEARS_DAMAGE` and `HEARS_HEAL`, or `HEARS_ALWAYS` for a test: a worker's turn that comes
     /// to one is dropped and runs again on the server's thread (CAL-2822).
     pub hears: u32 = 0
+    /// Whether something here plugins were to be asked about went on without them, as there's no
+    /// one to ask on a worker's view: the turn it's in is dropped (CAL-2822). Never on the
+    /// network's own levels, which a test checks.
+    pub unasked: Box<bool> = Box(false)
     /// What calls plugins' `combat` ops for hurts in it, which the network lends it around what
     /// may hurt an entity a claim covers on the server's thread and takes away after; none
     /// otherwise, and always on a worker's view of it, whose mobs no such claim covers (CAL-2186).
@@ -32704,6 +32708,16 @@ impl PredAccess for Level {
 // What a living entity's enchanted equipment does against a damage, `Warding` (D439), as the
 // level's loot works it out: its predicates tested with the level's random, `random`, and
 // protection's value effects drawn from the entity's own, `theirs` (CAL-681).
+impl Level {
+    // Keeps that plugins were to be asked about something here and there was no one to ask,
+    // `unasked` (CAL-2822). A hurt borrows the level, but this box is its thread's alone, and no
+    // other reference to what's in it is held here.
+    fn note_unasked(self) {
+        let cell = [unsafe { u64(addr_of(self.unasked.value).addr()) }]
+        unsafe { cell.as_ptr().cast<*bool>().read().write(true) }
+    }
+}
+
 impl Warding for Level {
     fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
         var missing = List<String>()
@@ -32886,6 +32900,20 @@ impl Warding for Level {
     fn combat_knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
         let calls = self.plugin_combat else return none
         return calls.knockback(unsafe { u64(addr_of(self).addr()) }, victim, d, types, k)
+    }
+
+    fn hears_of(self, what: u32) -> bool {
+        return self.hears & what != 0
+    }
+
+    // What plugins' `entity_damage` leaves of a hit, as `combat_damage` (CAL-2822). A worker's view
+    // has no caller: it keeps that they weren't asked, `turn_asked`.
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
+        let calls = self.plugin_combat else {
+            self.note_unasked()
+            return some((amount, push))
+        }
+        return calls.hurt(unsafe { u64(addr_of(self).addr()) }, mob, victim, d, amount, push)
     }
 }
 
@@ -38927,10 +38955,11 @@ impl EntityTicking for Level {
     }
 
     fn turn_asked(self) -> bool {
-        return (self.hears & HEARS_ALWAYS) != 0
+        return self.unasked.value or (self.hears & HEARS_ALWAYS) != 0
     }
 
     fn drop_turn(mut self) {
+        self.unasked.value = false
         self.asked_chunks.clear()
         self.asked_chunks.taken()
         self.rule_skips = RuleSkips {}
