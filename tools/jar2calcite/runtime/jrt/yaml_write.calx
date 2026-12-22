@@ -18,11 +18,16 @@ pub struct Layout {
 /// The document whose root is `root`. `anchors` counts the names given to nodes that are there more
 /// than once, `id001` and on, and goes on from one document to the next as Bukkit's does.
 pub fn write(tree: Tree, root: usize, layout: Layout, anchors: mut i32) -> String {
-    var s = Serializer { events: [], names: Map(), done: Set() }
+    var s = Serializer { events: [], names: [], done: [] }
+    for _ in tree.nodes {
+        s.names.push(-1)
+        s.done.push(false)
+    }
     s.name(tree, root, mut anchors)
     s.node(tree, root)
     s.events.push(simple(What.DocumentEnd))
-    var e = Emitter { events: s.events.copy(), indent_by: layout.indent, width: if layout.width > layout.indent * 2 { layout.width } else { 80 }, comments: layout.comments, states: [], indents: [], block: [], inline: [], state: State.Root }
+    let events = s.events
+    var e = Emitter { events: events, indent_by: layout.indent, width: if layout.width > layout.indent * 2 { layout.width } else { 80 }, comments: layout.comments, states: [], indents: [], block: [], inline: [], state: State.Root }
     while e.next < e.events.len() {
         e.event = e.next
         e.next += 1
@@ -86,21 +91,21 @@ fn simple(what: What) -> Event {
 
 struct Serializer {
     events: List<Event>
-    /// Each node, and its number if it's there more than once.
-    names: Map<usize, i32>
-    done: Set<usize>
+    /// Each node's number if it's there more than once, 0 if it's there once, or -1 before it's met.
+    names: List<i32>
+    done: List<bool>
 }
 
 impl Serializer {
     fn name(mut self, tree: Tree, at: usize, last: mut i32) {
-        if let had = self.names.get(at) {
-            if had == 0 {
+        if self.names[at] >= 0 {
+            if self.names[at] == 0 {
                 last += 1
-                self.names.insert(at, last)
+                self.names[at] = last
             }
             return
         }
-        self.names.insert(at, 0)
+        self.names[at] = 0
         match tree.nodes[at].content {
             Scalar(_) => {},
             Sequence(items) => {
@@ -124,13 +129,13 @@ impl Serializer {
     }
 
     fn node(mut self, tree: Tree, at: usize) {
-        let number = self.names.get(at) ?? 0
+        let number = self.names[at]
         let anchor = if number > 0 { "id{number:03}" } else { String() }
-        if self.done.contains(at) {
+        if self.done[at] {
             self.events.push(Event { what: What.Alias, anchor: anchor })
             return
         }
-        self.done.insert(at)
+        self.done[at] = true
         if let above = tree.nodes[at].above {
             self.comments(above)
         }
@@ -254,7 +259,34 @@ fn has_leading_zero(text: String) -> bool {
     return true
 }
 
+fn is_word_byte(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+// Whether text is a word or a number with nothing in it that means something in YAML, as most of a
+// configuration is. It can be written in every style, on one line.
+fn is_word(text: String) -> bool {
+    let n = text.len()
+    if n == 0 {
+        return false
+    }
+    let is_negative = text.byte_at(0) == b'-' and n > 1 and is_word_byte(text.byte_at(1))
+    if not is_negative and not is_word_byte(text.byte_at(0)) {
+        return false
+    }
+    for i in 1..n {
+        let b = text.byte_at(i)
+        if not is_word_byte(b) and b != b'.' and b != b'-' and b != b'/' {
+            return false
+        }
+    }
+    return true
+}
+
 fn analyze(text: String) -> Analysis {
+    if is_word(text) {
+        return Analysis { plain: not has_leading_zero(text) }
+    }
     if text.is_empty() {
         return Analysis { is_empty: true, block: false }
     }
@@ -324,6 +356,10 @@ fn analyze(text: String) -> Analysis {
         single: not (break_space or only_double),
         block: not (space_last or only_double),
     }
+}
+
+fn short_tag_length(tag: String) -> usize {
+    return if tag.starts_with(TAG) and tag.len() > TAG.len() { tag.len() - TAG.len() + 2 } else { short_tag(tag).len() }
 }
 
 fn short_tag(tag: String) -> String {
@@ -549,14 +585,15 @@ impl Emitter {
 
     // Whether this key fits on a line before its `:`.
     fn is_simple_key(self) -> bool {
-        let e = self.events[self.event].copy()
-        if e.what == What.Alias {
-            return e.anchor.len() < 128
+        let i = self.event
+        let what = self.events[i].what
+        if what == What.Alias {
+            return self.events[i].anchor.len() < 128
         }
-        var length = e.anchor.len() + short_tag(e.tag).len()
-        if e.what == What.Scalar {
-            let a = analyze(e.text)
-            length += e.text.utf16_len()
+        var length = self.events[i].anchor.len() + short_tag_length(self.events[i].tag)
+        if what == What.Scalar {
+            let a = analyze(self.events[i].text)
+            length += self.events[i].text.utf16_len()
             return length < 128 and not a.is_empty and not a.has_breaks
         }
         let end = self.events[self.next].what
@@ -599,7 +636,9 @@ impl Emitter {
         if n > 0 {
             self.after_space = true
             self.column += n
-            self.out.push_str(" ".repeat(usize.wrap(n)))
+            for _ in 0..n {
+                self.out.push(' ')
+            }
         }
     }
 
@@ -678,6 +717,11 @@ impl Emitter {
         }
         self.after_space = false
         self.is_indent = false
+        if is_word(text) {
+            self.column += i32.wrap(text.len())
+            self.out.push_str(text)
+            return
+        }
         let units = units_of(text)
         var spaces = false
         var breaks = false
