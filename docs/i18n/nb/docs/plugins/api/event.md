@@ -62,7 +62,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## event_set_field
 
-Endrer et skrivbart felt i den aktive hendelsen. Senere håndterere ser endringen, og ved en pluginhendelse ser også den som utløste hendelsen den. Gir `denied` i en `observe`-håndterer, for skrivebeskyttede felt i en pluginhendelse og for felt som ikke lenger kan endres, som `drops` i `block_break` når noen items allerede har spawnet. For pluginhendelser gir ukjente feltnavn `not_found` og verdier med feil NBT-tagg `bad_argument`.
+Endrer et skrivbart felt i den aktive hendelsen. Senere håndterere ser endringen, og ved en pluginhendelse ser også den som utløste hendelsen den. Gir `denied` i en `observe`-håndterer, for skrivebeskyttede felt i en pluginhendelse og for felt som ikke lenger kan endres, som `drops` i `block_break` når noen items allerede har spawnet. For innebygde hendelser gir en verdi av feil type eller utenfor feltets grenser `bad_argument`. Det gjør også et item, alene eller i en liste, som er ugyldig eller ikke kan lagres, for eksempel fordi det mangler `id`, er ukjent eller har for dypt nøstede data. `drops` i `block_break` kan heller ikke ha et verktøy uten holdbarhet igjen. For pluginhendelser gir ukjente feltnavn `not_found` og verdier med feil NBT-tagg `bad_argument`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
