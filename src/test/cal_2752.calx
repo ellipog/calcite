@@ -1,0 +1,98 @@
+/// CAL-2752: what a level's entities are looked through for doesn't wait for an entity chunk to have
+/// just unloaded there. Players a hot restart carries over are shown the mob and the players around
+/// them, which their joins held back, and a rod used twice in a tick reels its hook in and casts
+/// another that its next use reels in, as `FishingHook.remove` unlinks the first before the second
+/// is cast.
+module test.cal_2752
+
+import protocol.codec.{Codec}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import std.env.{os}
+import std.net.{Net}
+import std.time.{Instant}
+import test.support.hostile.{Client, Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, stopped, ticked_answer, use_item}
+
+const HOOKS: str = "execute if entity @e[type=minecraft:fishing_bobber]"
+
+// A server in `folder`, made empty first where `wipe`, with nothing spawning.
+fn served(v: Vanilla, folder: str, now: u64, wipe: bool) -> Rig {
+    let net = Net.new()!
+    let server = open_server(v, net, RsaKey.generate(1024), "{WORLDS}/{folder}", wipe)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    return rig
+}
+
+fn carried_players(v: Vanilla) {
+    // Net.pair is Unix-only.
+    if os() == "windows" { return }
+    var old = served(v, "cal-2752-carried", 0, true)
+    for name in ["Steve", "Alex"] { _ = old.join(String(name)) }
+    old.tick_n(5)
+    let summoned = answer(mut old, "summon minecraft:pig 3.5 -60 3.5 \{NoAI:1b\}")
+    assert(summoned.starts_with("Summoned"), "no pig: {summoned}")
+    old.tick_n(5)
+    var handed = old.server.handed(old.net, -1, old.port, none, 0, old.now)
+    assert(handed.players.len() == 2, "{handed.players.len()} players handed over")
+    stopped(mut old)
+
+    var rig = served(v, "cal-2752-carried", old.now, false)
+    rig.server.continue_counts(handed)
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy() })
+    }
+    rig.server.stage_handed(handed.players, rig.now)
+    // With no tick meanwhile, as a restart waits: a chunk that ticks before the joins leaves them
+    // nothing to hold back.
+    let start = unsafe { Instant.now() }
+    while not rig.server.staged_ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the players weren't staged")
+        rig.wait_step()
+    }
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 2, "the players weren't taken over")
+    rig.settle()
+    rig.tick_n(10)
+    for i in 0usize..2 {
+        let seen = rig.clients[i].seen.copy()
+        let other = handed.players[1 - i].entity_id
+        let mobs = seen.filter(|id| id != handed.players[0].entity_id and id != handed.players[1].entity_id)
+        assert(seen.contains(other), "{rig.clients[i].name} wasn't shown the other player, {other}, but {seen}")
+        assert(not mobs.is_empty(), "{rig.clients[i].name} wasn't shown the pig, but {seen}")
+    }
+    stopped(mut rig)
+    println("ok carried players")
+}
+
+fn rod_used_twice(v: Vanilla) {
+    let (made, angler) = one_player(v, RsaKey.generate(1024), "cal-2752-rod", "Angler", disable_spawns: true)
+    var rig = made
+    rig.console("gamemode creative Angler")
+    rig.console("item replace entity Angler weapon.mainhand with minecraft:fishing_rod")
+    rig.console("tp Angler 0.5 -60 0.5 0 90")
+    rig.accept_pending(angler)
+    rig.tick()
+    rig.send(angler, use_item(1, 0.0f32, 90.0f32))
+    rig.tick_n(10)
+    let cast = answer(mut rig, String(HOOKS))
+    assert(cast.contains("Count: 1"), "the hook wasn't cast: {cast}")
+    for sequence in [2, 3] { rig.send(angler, use_item(sequence, 0.0f32, 90.0f32)) }
+    rig.tick_n(10)
+    let again = answer(mut rig, String(HOOKS))
+    assert(again.contains("Count: 1"), "the hook wasn't reeled in and another cast: {again}")
+    rig.send(angler, use_item(4, 0.0f32, 90.0f32))
+    let left = ticked_answer(mut rig, String(HOOKS))
+    assert(left.contains("failed"), "the rod's next use didn't reel the second hook in: {left}")
+    stopped(mut rig)
+    println("ok rod used twice")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    rod_used_twice(v)
+    carried_players(v)
+    println("ok")
+}
