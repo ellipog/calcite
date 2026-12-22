@@ -62,6 +62,71 @@ fn check_nbt(tag: Tag) ! String {
     }
 }
 
+/// What writes the shapes that hold a stack, text, a block state or a registry's entry, which
+/// need the server's registries, `R`. `registry.streams` has the server's own.
+pub interface HeldWriter<R> {
+    /// Writes `value`, as NBT holds it, as the wire carries it, or says why it isn't one.
+    fn write_held(self, shape: Codec, value: Tag, r: R, w: mut Writer) ! String
+}
+
+/// What reads them, against the registries `R` and with the codecs `C`.
+pub interface HeldReader<C, R> {
+    /// Reads a value of `shape` off the wire, as NBT holds it.
+    fn read_held(self, shape: Codec, rd: mut Reader, c: C, r: R) -> Tag ! DecodeError
+}
+
+/// The shapes with no server to ask, as a definition is checked before the registries are there.
+/// Nothing in an empty stack, list of stacks or patch needs one, so those are written as the
+/// server writes them. `lenient` writes a byte in place of anything else, for a check of what's
+/// around it.
+pub struct NoServer {
+    pub lenient: bool = false
+}
+
+impl HeldWriter<NoServer> for NoServer {
+    fn write_held(self, shape: Codec, value: Tag, r: NoServer, w: mut Writer) ! String {
+        _ = r
+        let empty = match value {
+            Tag.Compound(m) => m.is_empty(),
+            Tag.List(items) => items.is_empty(),
+            _ => false,
+        }
+        match shape {
+            Codec.Item | Codec.Items => if empty {
+                w.u8(0)
+                return
+            },
+            Codec.Components => if empty {
+                w.u8(0)
+                w.u8(0)
+                return
+            },
+            Codec.Entry(_) => {
+                let Tag.Str(name) = value else fail "not an ID: {value.to_snbt()}"
+                _ = try Identifier.parse(name)
+            },
+            _ => {},
+        }
+        if not self.lenient {
+            fail "{value.to_snbt()} needs the server's registries"
+        }
+        w.u8(0)
+    }
+}
+
+impl HeldReader<NoServer, NoServer> for NoServer {
+    fn read_held(self, shape: Codec, rd: mut Reader, c: NoServer, r: NoServer) -> Tag ! DecodeError {
+        _ = (c, r)
+        _ = try rd.u8()
+        if let Codec.Components = shape {
+            if rd.left() > 0 {
+                _ = try rd.u8()
+            }
+        }
+        return Tag.Compound(JavaHashMap<String, Tag>())
+    }
+}
+
 /// A value's shape on the wire and in NBT, which a custom data component type, particle,
 /// recipe serializer or argument type gives for its values (`DataComponentType`'s
 /// `StreamCodec` and `Codec`). In a definition it's a string, `"int"` and so on, or a compound,
@@ -86,6 +151,112 @@ pub enum Codec {
     List(Box<Codec>)
     Optional(Box<Codec>)
     Record(List<(String, Codec)>)
+    /// A byte array in NBT, its bytes alone on the wire, up to the end.
+    Raw
+    /// `ComponentSerialization.CODEC` and `TRUSTED_STREAM_CODEC`.
+    Text
+    /// `ItemStack.OPTIONAL_CODEC` and `OPTIONAL_STREAM_CODEC`, `{}` for an empty one.
+    Item
+    /// `ItemContainerContents`.
+    Items
+    /// `DataComponentPatch`.
+    Components
+    /// `BlockState.CODEC`, its network ID on the wire.
+    State
+    /// Three doubles.
+    Vec3
+    /// An int array in NBT, three varints on the wire.
+    Vec3i
+    /// An enum's name in NBT, its place as a varint on the wire.
+    Names(List<String>)
+    /// An entry of the registry named, by its ID in NBT and its network ID on the wire.
+    Entry(String)
+    /// A tag of the registry named, `#` and its ID in NBT, its ID on the wire.
+    TagOf(String)
+    /// A compound with ints as its keys, on the wire a count, then each key as an int and its
+    /// value.
+    IntMap(Box<Codec>)
+    /// A record's field that NBT leaves out where it's the value given, always on the wire.
+    Default(Box<Codec>, Tag)
+    /// `Codec.dispatch`: the kind's name under the key given and that kind's fields beside it, on
+    /// the wire its place as a varint, then its fields.
+    Dispatch(String, List<(String, List<(String, Codec)>)>)
+}
+
+// The fields a definition lists under `fields`.
+fn parse_fields(tag: Tag) -> List<(String, Codec)> ! String {
+    let Tag.List(fields) = tag else fail "a record codec's `fields` isn't a list"
+    var out = List<(String, Codec)>()
+    for f in fields {
+        let Tag.Compound(fm) = f else fail "a record's field isn't a compound"
+        let name = try str_key(fm, "name")
+        if not fm.contains("type") {
+            fail "the record field {name} has no `type`"
+        }
+        for (seen, _) in out {
+            if seen == name {
+                fail "the record has two fields named {name}"
+            }
+        }
+        out.push((name, try Codec.parse(fm["type"])))
+    }
+    return out
+}
+
+fn parse_names(tag: Tag) -> List<String> ! String {
+    let Tag.List(values) = tag else fail "an enum codec's `values` isn't a list"
+    var out = List<String>()
+    for value in values {
+        let Tag.Str(name) = value else fail "an enum codec's value isn't a string"
+        if out.contains(name) {
+            fail "the enum has two values named {name}"
+        }
+        out.push(name.copy())
+    }
+    if out.is_empty() {
+        fail "an enum codec has no values"
+    }
+    return out
+}
+
+fn parse_kinds(key: String, tag: Tag) -> List<(String, List<(String, Codec)>)> ! String {
+    let Tag.List(kinds) = tag else fail "a dispatch codec's `of` isn't a list"
+    var out = List<(String, List<(String, Codec)>)>()
+    for kind in kinds {
+        let Tag.Compound(km) = kind else fail "a dispatch codec's kind isn't a compound"
+        let name = try str_key(km, "name")
+        if out.any(|k| k.0 == name) {
+            fail "the dispatch has two kinds named {name}"
+        }
+        let fields = if km.contains("fields") { try parse_fields(km["fields"]) } else { List<(String, Codec)>() }
+        if fields.any(|f| f.0 == key) {
+            fail "the kind {name} has a field named {key}, which names the kind"
+        }
+        out.push((name, fields))
+    }
+    if out.is_empty() {
+        fail "a dispatch codec has no kinds"
+    }
+    return out
+}
+
+fn registry_key(m: JavaHashMap<String, Tag>) -> String ! String {
+    return (try Identifier.parse(try str_key(m, "of"))).to_string()
+}
+
+// A tag's ID from NBT, `#` and it, as `TagKey.hashedCodec` reads it.
+fn tag_id(value: Tag) -> Identifier ! String {
+    let Tag.Str(text) = value else fail "not a tag: {value.to_snbt()}"
+    if not text.starts_with("#") {
+        fail "Not a tag id"
+    }
+    return try Identifier.parse(text[1..].copy())
+}
+
+// A map's key, as `Integer.parseInt` reads it.
+fn int_key(key: String) -> i32 ! String {
+    let n = i32.parse(key) else fail "not an int key: {key}"
+    return n
 }
 
 impl Codec {
@@ -106,22 +277,46 @@ impl Codec {
                     if not m.contains("fields") {
                         fail "a record codec has no `fields`"
                     }
-                    let Tag.List(fields) = m["fields"] else fail "a record codec's `fields` isn't a list"
-                    var out = List<(String, Codec)>()
-                    for f in fields {
-                        let Tag.Compound(fm) = f else fail "a record's field isn't a compound"
-                        let name = try str_key(fm, "name")
-                        if not fm.contains("type") {
-                            fail "the record field {name} has no `type`"
-                        }
-                        for (seen, _) in out {
-                            if seen == name {
-                                fail "the record has two fields named {name}"
-                            }
-                        }
-                        out.push((name, try Codec.parse(fm["type"])))
+                    return Codec.Record(try parse_fields(m["fields"]))
+                }
+                if kind == "enum" {
+                    if not m.contains("values") {
+                        fail "an enum codec has no `values`"
                     }
-                    return Codec.Record(out)
+                    return Codec.Names(try parse_names(m["values"]))
+                }
+                if kind == "entry" {
+                    return Codec.Entry(try registry_key(m))
+                }
+                if kind == "tag" {
+                    return Codec.TagOf(try registry_key(m))
+                }
+                if kind == "map" or kind == "default" or kind == "dispatch" {
+                    if not m.contains("of") {
+                        fail "a {kind} codec has no `of`"
+                    }
+                }
+                if kind == "map" {
+                    let key = try str_key(m, "key")
+                    if key != "int" {
+                        fail "a map codec's key is an int, not {key}"
+                    }
+                    return Codec.IntMap(Box(try Codec.parse(m["of"])))
+                }
+                if kind == "default" {
+                    if not m.contains("value") {
+                        fail "a default codec has no `value`"
+                    }
+                    let inner = try Codec.parse(m["of"])
+                    if let err(e) = inner.check(m["value"]) {
+                        fail "a default codec's value: {e}"
+                    }
+                    return Codec.Default(Box(inner), m["value"].copy())
+                }
+                if kind == "dispatch" {
+                    let key = try str_key(m, "key")
+                    let kinds = try parse_kinds(key, m["of"])
+                    return Codec.Dispatch(key, kinds)
                 }
                 return try simple_codec(kind)
             },
@@ -129,7 +324,21 @@ impl Codec {
         }
     }
 
-    /// Plain JSON has no numeric widths. Assign them before the usual save and wire checks.
+    /// Whether a value reads with the server's codecs, as one with a stack, text, an entry or a
+    /// default in it does, and not from its tags alone.
+    pub fn is_held(self) -> bool {
+        return match self {
+            Codec.List(of) => of.value.is_held(),
+            Codec.Optional(of) => of.value.is_held(),
+            Codec.Record(fields) => fields.any(|field| field.1.is_held()),
+            Codec.Raw | Codec.Text | Codec.Item | Codec.Items | Codec.Components | Codec.State | Codec.Vec3 | Codec.Vec3i => true,
+            Codec.Names(_) | Codec.Entry(_) | Codec.TagOf(_) | Codec.IntMap(_) | Codec.Default(_, _) | Codec.Dispatch(_, _) => true,
+            _ => false,
+        }
+    }
+
+    /// Plain JSON has no numeric widths. Assign them before the usual save and wire checks. Only
+    /// for a shape that isn't `is_held`.
     pub fn from_json(self, input: Json) -> Tag ! String {
         match self {
             Codec.Byte => return Tag.Byte(i8.wrap(try integer(input, -128, 127))),
@@ -190,13 +399,18 @@ impl Codec {
     }
 
     /// Writes `tag`, a value of this shape as NBT holds it, as the wire carries it, or says why
-    /// it isn't one.
+    /// it isn't one. A value that needs the server's registries takes `write_with`.
     pub fn write(self, tag: Tag, w: mut Writer) ! String {
-        var remaining = MAX_EMPTY_VALUES
-        try self.write_value(tag, mut w, mut remaining)
+        try self.write_with(tag, NoServer(), NoServer(), mut w)
     }
 
-    fn write_value(self, tag: Tag, w: mut Writer, remaining: mut usize) ! String {
+    /// `write`, with `server` for what needs its registries, `r`.
+    pub fn write_with<R, S: HeldWriter<R>>(self, tag: Tag, server: S, r: R, w: mut Writer) ! String {
+        var remaining = MAX_EMPTY_VALUES
+        try self.write_value(tag, server, r, mut w, mut remaining)
+    }
+
+    fn write_value<R, S: HeldWriter<R>>(self, tag: Tag, server: S, r: R, w: mut Writer, remaining: mut usize) ! String {
         let start = w.len()
         match self {
             Codec.Unit => {},
@@ -271,28 +485,78 @@ impl Codec {
                 let Tag.List(items) = tag else fail "not a list: {tag.to_snbt()}"
                 w.count_at_most(items.len(), usize.wrap(i32.MAX))
                 for item in items {
-                    try of.value.write_value(item, mut w, mut remaining)
+                    try of.value.write_value(item, server, r, mut w, mut remaining)
                 }
             },
             Codec.Optional(of) => {
                 // A value that's there; a field that isn't is written by its record.
                 w.bool(true)
-                try of.value.write_value(tag, mut w, mut remaining)
+                try of.value.write_value(tag, server, r, mut w, mut remaining)
             },
+            Codec.Default(of, _) => try of.value.write_value(tag, server, r, mut w, mut remaining),
             Codec.Record(fields) => {
                 let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
-                for (name, codec) in fields {
-                    match codec {
-                        Codec.Optional(_) => if not m.contains(name) {
-                            w.bool(false)
-                            continue
-                        },
-                        _ => if not m.contains(name) {
-                            fail "no field {name} in {tag.to_snbt()}"
-                        },
-                    }
-                    try codec.write_value(m[name], mut w, mut remaining)
+                try write_fields(fields, m, server, r, mut w, mut remaining)
+            },
+            Codec.Dispatch(key, kinds) => {
+                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
+                if not m.contains(key) {
+                    fail "no {key} in {tag.to_snbt()}"
                 }
+                let Tag.Str(kind) = m[key] else fail "{key} isn't a string"
+                let place = kinds.position(|k| k.0 == kind) else fail "{kind} isn't one of its kinds"
+                w.varint(i32.wrap(place))
+                try write_fields(kinds[place].1, m, server, r, mut w, mut remaining)
+            },
+            Codec.IntMap(of) => {
+                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
+                var keys = List<(i32, String)>()
+                for (key, _) in m {
+                    keys.push((try int_key(key), key.copy()))
+                }
+                keys.sort_by(|a, b| a.0.cmp(b.0))
+                w.count_at_most(keys.len(), usize.wrap(i32.MAX))
+                for (n, key) in keys {
+                    w.i32(n)
+                    try of.value.write_value(m[key], server, r, mut w, mut remaining)
+                }
+            },
+            Codec.Names(values) => {
+                let Tag.Str(name) = tag else fail "not a string: {tag.to_snbt()}"
+                let place = values.position(|v| v == name) else fail "Unknown element name:{name}"
+                w.varint(i32.wrap(place))
+            },
+            Codec.TagOf(_) => {
+                let id = try tag_id(tag)
+                w.string(id.to_string(), 32767)
+            },
+            Codec.Raw => {
+                let Tag.ByteArray(bytes) = tag else fail "not a byte array: {tag.to_snbt()}"
+                for b in bytes {
+                    w.i8(b)
+                }
+            },
+            Codec.Vec3 => {
+                let Tag.List(parts) = tag else fail "not three doubles: {tag.to_snbt()}"
+                if parts.len() != 3 {
+                    fail "a vector has 3 doubles, not {parts.len()}"
+                }
+                for part in parts {
+                    let Tag.Double(v) = part else fail "not a double: {part.to_snbt()}"
+                    w.f64(v)
+                }
+            },
+            Codec.Vec3i => {
+                let Tag.IntArray(v) = tag else fail "not three ints: {tag.to_snbt()}"
+                if v.len() != 3 {
+                    fail "a vector has 3 ints, not {v.len()}"
+                }
+                for x in v {
+                    w.varint(x)
+                }
+            },
+            Codec.Text | Codec.Item | Codec.Items | Codec.Components | Codec.State | Codec.Entry(_) => {
+                try server.write_held(self, tag, r, mut w)
             },
         }
         if w.len() == start {
@@ -304,12 +568,18 @@ impl Codec {
     }
 
     /// Reads a value of this shape off the wire, as NBT holds it, or says why it doesn't read.
+    /// One that names what the server's registries have takes `read_with`.
     pub fn read(self, r: mut Reader) -> Tag ! DecodeError {
-        var remaining = MAX_EMPTY_VALUES
-        return try self.read_value(mut r, mut remaining)
+        return try self.read_with(mut r, NoServer(), NoServer(), NoServer())
     }
 
-    fn read_value(self, r: mut Reader, remaining: mut usize) -> Tag ! DecodeError {
+    /// `read`, with `server` for what needs its registries, `regs`, and codecs, `c`.
+    pub fn read_with<C, R, S: HeldReader<C, R>>(self, r: mut Reader, server: S, c: C, regs: R) -> Tag ! DecodeError {
+        var remaining = MAX_EMPTY_VALUES
+        return try self.read_value(mut r, server, c, regs, mut remaining)
+    }
+
+    fn read_value<C, R, S: HeldReader<C, R>>(self, r: mut Reader, server: S, c: C, regs: R, remaining: mut usize) -> Tag ! DecodeError {
         let start = r.position()
         let value = match self {
             Codec.Unit => Tag.Compound(JavaHashMap<String, Tag>()),
@@ -355,29 +625,84 @@ impl Codec {
                 }
                 var items = List<Tag>()
                 for _ in 0..n {
-                    items.push(try of.value.read_value(mut r, mut remaining))
+                    items.push(try of.value.read_value(mut r, server, c, regs, mut remaining))
                 }
                 Tag.List(items)
+            },
+            Codec.IntMap(of) => {
+                let n = try r.varint()
+                if n < 0 or usize.wrap(n) > r.left() / 4 {
+                    fail DecodeError { message: "invalid map size {n}" }
+                }
+                var m = JavaHashMap<String, Tag>()
+                for _ in 0..n {
+                    let key = try r.i32()
+                    m.insert("{key}", try of.value.read_value(mut r, server, c, regs, mut remaining))
+                }
+                Tag.Compound(m)
             },
             Codec.Optional(of) => {
                 if not (try r.bool()) {
                     fail DecodeError { message: "an optional value that isn't there has no value" }
                 }
-                try of.value.read_value(mut r, mut remaining)
+                try of.value.read_value(mut r, server, c, regs, mut remaining)
             },
+            Codec.Default(of, _) => try of.value.read_value(mut r, server, c, regs, mut remaining),
             Codec.Record(fields) => {
                 var m = JavaHashMap<String, Tag>()
-                for (name, codec) in fields {
-                    match codec {
-                        Codec.Optional(of) => {
-                            if try r.bool() {
-                                m.insert(name.copy(), try of.value.read_value(mut r, mut remaining))
-                            }
-                        },
-                        _ => m.insert(name.copy(), try codec.read_value(mut r, mut remaining)),
-                    }
-                }
+                try read_fields(fields, mut m, mut r, server, c, regs, mut remaining)
                 Tag.Compound(m)
+            },
+            Codec.Dispatch(key, kinds) => {
+                let place = try r.varint()
+                if place < 0 or usize.wrap(place) >= kinds.len() {
+                    fail DecodeError { message: "no kind with ID {place}" }
+                }
+                let kind = kinds[usize.wrap(place)].copy()
+                var m = JavaHashMap<String, Tag>()
+                m.insert(key.copy(), Tag.Str(kind.0.copy()))
+                try read_fields(kind.1, mut m, mut r, server, c, regs, mut remaining)
+                Tag.Compound(m)
+            },
+            Codec.Names(values) => {
+                // `CatnipStreamCodecBuilders.ofEnum` takes the constant at its place, with nothing
+                // for one out of range.
+                let place = try r.varint()
+                if place < 0 or usize.wrap(place) >= values.len() {
+                    fail DecodeError { message: "no value with ID {place}" }
+                }
+                Tag.Str(values[usize.wrap(place)].copy())
+            },
+            Codec.TagOf(_) => {
+                match Identifier.parse(try r.string(32767)) {
+                    ok(id) => Tag.Str("#{id.to_string()}"),
+                    err(e) => fail DecodeError { message: e },
+                }
+            },
+            Codec.Raw => {
+                var bytes = List<i8>()
+                let left = r.left()
+                for b in try r.bytes(left) {
+                    bytes.push(i8.wrap(b))
+                }
+                Tag.ByteArray(bytes)
+            },
+            Codec.Vec3 => {
+                var parts = List<Tag>()
+                for _ in 0..3 {
+                    parts.push(Tag.Double(try r.f64()))
+                }
+                Tag.List(parts)
+            },
+            Codec.Vec3i => {
+                var parts = List<i32>()
+                for _ in 0..3 {
+                    parts.push(try r.varint())
+                }
+                Tag.IntArray(parts)
+            },
+            Codec.Text | Codec.Item | Codec.Items | Codec.Components | Codec.State | Codec.Entry(_) => {
+                try server.read_held(self, mut r, c, regs)
             },
         }
         if r.position() == start {
@@ -394,16 +719,21 @@ impl Codec {
             Codec.Nbt => true,
             Codec.List(of) => of.value.has_nbt(),
             Codec.Optional(of) => of.value.has_nbt(),
+            Codec.Default(of, _) => of.value.has_nbt(),
+            Codec.IntMap(of) => of.value.has_nbt(),
             Codec.Record(fields) => fields.any(|field| field.1.has_nbt()),
+            Codec.Dispatch(_, kinds) => kinds.any(|kind| kind.1.any(|field| field.1.has_nbt())),
             _ => false,
         }
     }
 
-    /// Check saved values before accepting them, not on each send to a recipient.
+    /// Check saved values before accepting them, not on each send to a recipient. What needs the
+    /// server's registries is checked by the codecs that read it, not here.
     pub fn check(self, tag: Tag, synced: bool = true) ! String {
+        let around = NoServer { lenient: true }
         try check_nbt(tag)
         var w = Writer.new()
-        try self.write(tag, mut w)
+        try self.write_with(tag, around, around, mut w)
         if let problem = w.problem() {
             fail problem
         }
@@ -414,6 +744,40 @@ impl Codec {
             if let err(e) = self.read(mut r) {
                 fail e.message
             }
+        }
+    }
+}
+
+// A record's fields from the compound `m`, one NBT leaves out as its codec does.
+fn write_fields<R, S: HeldWriter<R>>(fields: List<(String, Codec)>, m: JavaHashMap<String, Tag>, server: S, r: R, w: mut Writer, remaining: mut usize) ! String {
+    for (name, codec) in fields {
+        if m.contains(name) {
+            try codec.write_value(m[name], server, r, mut w, mut remaining)
+            continue
+        }
+        match codec {
+            Codec.Optional(_) => w.bool(false),
+            Codec.Default(of, value) => try of.value.write_value(value, server, r, mut w, mut remaining),
+            _ => fail "no field {name} in {Tag.Compound(m.copy()).to_snbt()}",
+        }
+    }
+}
+
+fn read_fields<C, R, S: HeldReader<C, R>>(fields: List<(String, Codec)>, m: mut JavaHashMap<String, Tag>, r: mut Reader, server: S, c: C, regs: R, remaining: mut usize) ! DecodeError {
+    for (name, codec) in fields {
+        match codec {
+            Codec.Optional(of) => {
+                if try r.bool() {
+                    m.insert(name.copy(), try of.value.read_value(mut r, server, c, regs, mut remaining))
+                }
+            },
+            Codec.Default(of, value) => {
+                let read = try of.value.read_value(mut r, server, c, regs, mut remaining)
+                if read != value {
+                    m.insert(name.copy(), read)
+                }
+            },
+            _ => m.insert(name.copy(), try codec.read_value(mut r, server, c, regs, mut remaining)),
         }
     }
 }
@@ -452,6 +816,14 @@ fn simple_codec(name: String) -> Codec ! String {
         "nbt" => Codec.Nbt,
         "uuid" => Codec.Uuid,
         "block_pos" => Codec.BlockPos,
+        "raw" => Codec.Raw,
+        "text" => Codec.Text,
+        "item" => Codec.Item,
+        "items" => Codec.Items,
+        "components" => Codec.Components,
+        "block_state" => Codec.State,
+        "vec3" => Codec.Vec3,
+        "vec3i" => Codec.Vec3i,
         _ => fail "{name} isn't a codec",
     }
 }

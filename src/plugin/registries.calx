@@ -32,7 +32,7 @@ import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import plugin.block_views.{BlockView, ClientFacts, box_keys, matched_state}
-import plugin.value_codec.{Codec, ComponentDef, str_key}
+import plugin.value_codec.{Codec, ComponentDef, HeldWriter, NoServer, str_key}
 import protocol.wire.{MAX_STRING, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{bind_item_views}
@@ -664,7 +664,7 @@ impl PluginRegistries {
         let components = previous.custom_count(REGISTRY_DATA_COMPONENT_TYPE)
         var r = synced.value.copy()
         self.bind_tags(mut r)
-        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) {
+        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) {
             return Shared(r)
         }
         let extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
@@ -798,6 +798,10 @@ impl PluginRegistries {
                     _ => {},
                 }
             }
+        }
+        // What names a block state in a component or a file finds the plugins' too.
+        if let b = r.find_builtin(String("block")) {
+            ext.states = some(Shared(self.states_codec(StateCodec.new(r.builtin[b]))))
         }
         r.item_extensions = some(Shared(ext))
     }
@@ -1502,6 +1506,11 @@ impl PluginRegistries {
     /// The vanilla view sends only slots in the template's layout, in index order. Or why
     /// not: the type isn't custom, or a value isn't its slot's shape.
     pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool = false) -> List<u8> ! String {
+        return try self.entity_data_with(kind, values, all, vanilla_view, NoServer(), NoServer())
+    }
+
+    /// `entity_data`, with `server` for the slots that need its registries, `regs`.
+    pub fn entity_data_with<R, S: HeldWriter<R>>(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool, server: S, regs: R) -> List<u8> ! String {
         let e = self.entry(REGISTRY_ENTITY_TYPE, kind) else fail "{kind} isn't a custom entity type"
         let Def.Entity(en) = e.def else fail "{e.name} isn't an entity type"
         for (key, _) in values {
@@ -1534,12 +1543,15 @@ impl PluginRegistries {
             w.u8(s.index)
             w.varint(s.serializer)
             if values.contains(s.name) {
-                try s.codec.write(values[s.name], mut w)
+                try s.codec.write_with(values[s.name], server, regs, mut w)
             } else {
-                try s.codec.write(s.default, mut w)
+                try s.codec.write_with(s.default, server, regs, mut w)
             }
         }
         w.u8(0xFF)
+        if let problem = w.problem() {
+            fail problem
+        }
         return w.into_bytes()
     }
 
@@ -1773,15 +1785,35 @@ fn codec_bytes(codec: Codec) -> usize {
     match codec {
         Codec.List(of) => return 64 + codec_bytes(of.value),
         Codec.Optional(of) => return 64 + codec_bytes(of.value),
-        Codec.Record(fields) => {
-            var bytes = 56 * fields.capacity()
-            for (name, field) in fields {
-                bytes += text_bytes(name) + codec_bytes(field)
+        Codec.IntMap(of) => return 64 + codec_bytes(of.value),
+        Codec.Default(of, value) => return 128 + codec_bytes(of.value) + tag_bytes(value),
+        Codec.Record(fields) => return field_bytes(fields),
+        Codec.Names(values) => {
+            var bytes = 24 * values.capacity()
+            for value in values {
+                bytes += text_bytes(value)
+            }
+            return bytes
+        },
+        Codec.Entry(of) => return text_bytes(of),
+        Codec.TagOf(of) => return text_bytes(of),
+        Codec.Dispatch(key, kinds) => {
+            var bytes = text_bytes(key) + 48 * kinds.capacity()
+            for (name, fields) in kinds {
+                bytes += text_bytes(name) + field_bytes(fields)
             }
             return bytes
         },
         _ => return 0,
     }
+}
+
+fn field_bytes(fields: List<(String, Codec)>) -> usize {
+    var bytes = 88 * fields.capacity()
+    for (name, field) in fields {
+        bytes += text_bytes(name) + codec_bytes(field)
+    }
+    return bytes
 }
 
 // Entry keeps the entire compound, including ignored fields, alongside Def.

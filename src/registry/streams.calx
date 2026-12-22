@@ -10,10 +10,11 @@ import java.uuid.{Uuid}
 import json.tree.{Json, Member}
 import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, FLIGHT, Tag, flight_duration, is_calcite_mark}
+import plugin.value_codec.{Codec as Shape, HeldReader, HeldWriter}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.codec.{Codec, Codecs, Read, Refs, Then}
 import registry.item_views.{CUSTOM_DATA, MARKER, has_views, marked_item, restored_patch, shown_patch, view_of}
-import registry.registries.{Registries}
+import registry.registries.{Registries, block_states}
 import resources.identifier.{Identifier}
 
 /// How a value goes over the network, between the wire and the NBT its codec writes.
@@ -1640,7 +1641,7 @@ impl Streams {
                 if not part.synced {
                     fail DecodeError { message: "unsynced component {name}" }
                 }
-                return (try part.codec.read(mut rd)).to_typed_json()
+                return (try part.codec.read_with(mut rd, self, c, r)).to_typed_json()
             }
         }
         fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
@@ -1658,7 +1659,7 @@ impl Streams {
         }
         if let ext = r.item_extensions {
             if let part = ext.value.components.find(name.copy()) {
-                if let err(e) = part.codec.write(value, mut w) {
+                if let err(e) = part.codec.write_with(value, self, r, mut w) {
                     w.refuse(e)
                 }
                 return
@@ -1900,6 +1901,84 @@ impl Streams {
         }
         return Decoded.Stack(WireStack { item: item, count: count, patch: components })
     }
+}
+
+// The parts of a plugin's values that hold a stack, text, a block state or an entry.
+impl HeldWriter<Registries> for Streams {
+    fn write_held(self, shape: Shape, value: Tag, r: Registries, w: mut Writer) ! String {
+        match shape {
+            Shape.Text => self.write(self.names[String("trusted text")], value, Json.Null, r, mut w),
+            Shape.Item => {
+                let empty = match value {
+                    Tag.Compound(m) => m.is_empty(),
+                    _ => fail "not a stack: {value.to_snbt()}",
+                }
+                self.write_stack(if empty { none } else { some(value.copy()) }, Json.Null, r, mut w)
+            },
+            Shape.Items => self.write(self.types[String("minecraft:container")], value, Json.Null, r, mut w),
+            Shape.Components => self.write_patch_of(value, Json.Null, r, mut w),
+            Shape.State => {
+                let states = block_states(r) else fail "no block states to write"
+                w.varint(i32.wrap(try states.decode(value)))
+            },
+            Shape.Entry(of) => {
+                let Tag.Str(name) = value else fail "not an ID: {value.to_snbt()}"
+                let id = network_id(r, of, name) else fail "no {name} in {of}"
+                w.varint(id)
+            },
+            _ => fail "a shape the server's registries aren't needed for",
+        }
+    }
+}
+
+impl HeldReader<Codecs, Registries> for Streams {
+    fn read_held(self, shape: Shape, rd: mut Reader, c: Codecs, r: Registries) -> Tag ! DecodeError {
+        match shape {
+            Shape.Text => return Tag.from_typed_json(try self.read(self.names[String("trusted text")], mut rd, c, r)),
+            Shape.Item => {
+                match self.read_stack(mut rd, c, r) {
+                    Decoded.Empty => return empty_compound(),
+                    Decoded.Stack(s) => return stack_tag(s),
+                    Decoded.Missing(name) => fail DecodeError { message: "Calcite reads the stream of {name} not yet" },
+                    Decoded.Bad(message) => fail DecodeError { message: message },
+                }
+            },
+            Shape.Items => return Tag.from_typed_json(try self.read(self.types[String("minecraft:container")], mut rd, c, r)),
+            Shape.Components => return Tag.from_typed_json(Json.Object(try self.read_patch(mut rd, c, r))),
+            Shape.State => {
+                let id = try rd.varint()
+                let states = block_states(r) else fail no_value(id)
+                if id < 0 or u32.wrap(id) >= states.total() {
+                    fail no_value(id)
+                }
+                return states.encode(u32.wrap(id))
+            },
+            Shape.Entry(of) => {
+                let id = try rd.varint()
+                let name = entry_of(r, of, id) else fail no_value(id)
+                return Tag.Str(name)
+            },
+            _ => fail DecodeError { message: "a shape the server's registries aren't needed for" },
+        }
+    }
+}
+
+// A stack off the network as NBT.
+fn stack_tag(stack: WireStack) -> Tag {
+    var members = List<Member>()
+    members.push(Member { key: String("id"), value: Json.Str(stack.item.copy()) })
+    members.push(Member { key: String("count"), value: number(stack.count) })
+    if not stack.patch.is_empty() {
+        var patch = List<Member>()
+        for (name, value) in stack.patch {
+            match value {
+                some(v) => patch.push(Member { key: name.copy(), value: v.copy() }),
+                none => patch.push(Member { key: "!{name}", value: Json.Object(List<Member>()) }),
+            }
+        }
+        members.push(Member { key: String("components"), value: Json.Object(patch) })
+    }
+    return Tag.from_typed_json(Json.Object(members))
 }
 
 fn synced_component(r: Registries, key: String) -> bool {
