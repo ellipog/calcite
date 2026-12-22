@@ -64,7 +64,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 `paragraph(text)` と `item(stack, description: "", tooltip: true, decorations: true)` は、メッセージの下にテキストとアイテムを合わせて最大 16 個追加します。`stack` は `item_make` が返す値、`description` はその横に表示されるテキスト、`decorations` は個数と耐久値バーです。
 
-仕様の NBT を自分で書くプラグインは `inputs` を使います。これは `kind`（`text`、`checkbox`、`choice`、`number`）、`name`、`label` と、上の引数を同じ名前で持つコンパウンドのリストで、`options` は `{id, label}` のリストです。`body` は `{text}` と `{item, description, tooltip, decorations}` のリストです。`max_length` と `lines` は int、スライダーの値は float、オンかオフかは byte です。
+仕様の NBT を自分で書くプラグインは `inputs` を使います。これは `kind`（`text`、`checkbox`、`choice`、`number`）、`name`、`label` と、上の引数を同じ名前で持つコンパウンドのリストで、`options` は `{id, label}` のリストです。`body` は `{text}` と `{item, description, tooltip, decorations}` のリストです。`max_length` と `lines` は int、スライダーの値は float、オンかオフかは byte です。`inputs` と `body` が追加される前のサーバーは、どちらかを含む仕様に `bad_argument` を返します。API バージョンでは見分けられません。
 
 `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` を定義し、そのパートを `@plugin` に含めます。回答にはオブジェクト、プレイヤー、0 始まりのボタン番号、入力欄の名前ごとの値が含まれます。値はクライアントから届くため、テキストの中身は信頼しないでください。`§` のように、入力欄では打てない文字が含まれることもあります。存在しない選択肢や長すぎるテキストなど、そのダイアログではありえない回答はプラグインに届きません。新しいダイアログは前のものを置き換え、1 回の表示につき回答は最大 1 回です。リロードは古い表示を無効にし、ホット再起動でダイアログは引き継がれません。
 

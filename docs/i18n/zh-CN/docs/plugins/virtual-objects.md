@@ -64,7 +64,7 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 `paragraph(text)` 和 `item(stack, description: "", tooltip: true, decorations: true)` 在消息下方添加最多 16 个文本和物品。`stack` 是 `item_make` 返回的内容，`description` 显示在物品旁边，`decorations` 是数量和耐久条。
 
-自行编写规格 NBT 的插件使用 `inputs`：一个复合标签列表，每个包含 `kind`（`text`、`checkbox`、`choice` 或 `number`）、`name`、`label` 以及上述同名参数，其中 `options` 是 `{id, label}` 的列表。`body` 是 `{text}` 和 `{item, description, tooltip, decorations}` 的列表。`max_length` 和 `lines` 为 int，滑块的值为 float，开关值为 byte。
+自行编写规格 NBT 的插件使用 `inputs`：一个复合标签列表，每个包含 `kind`（`text`、`checkbox`、`choice` 或 `number`）、`name`、`label` 以及上述同名参数，其中 `options` 是 `{id, label}` 的列表。`body` 是 `{text}` 和 `{item, description, tooltip, decorations}` 的列表。`max_length` 和 `lines` 为 int，滑块的值为 float，开关值为 byte。在加入 `inputs` 和 `body` 之前的服务器会对包含其中任一项的规格返回 `bad_argument`，而且无法通过 API 版本区分。
 
 定义 `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` 并将对应组件加入 `@plugin`。应答包含对象、玩家、从零开始的按钮索引以及按输入项名称排列的值。这些值来自客户端，因此不要信任其中的文本：它可能包含在文本框中无法输入的字符，例如 `§`。对话框不可能给出的应答，例如包含不存在的选项或过长的文本，不会到达插件。新对话框替换旧对话框，每次显示只接受一次应答。重载会使旧显示失效，热重启不会保留对话框。
 
