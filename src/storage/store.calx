@@ -363,6 +363,12 @@ const MUTATE_BATCH_MAX: usize = 64
 // The most bytes of payload in one such call, unless its first record alone is larger.
 const MUTATE_BATCH_BYTES: usize = 8 * 1024 * 1024
 
+// Bounded session-scoped caches on `Repair` so `StoreService` skips redundant `load_revision`
+// calls for records whose absence or latest provider revision it already observed in this session.
+const PRESENCE_CACHE_MAX: usize = 256
+const KNOWN_REVS_MAX: usize = 16384
+const KNOWN_ABSENT_MAX: usize = 16384
+
 // How many records the next such call holds, after one of `sent` was answered in `ns`: as many as
 // would be answered within a hundredth of `bound`, the time a call may take, at the same pace. So
 // a slow instance gets one record at a time, as few enough calls fit in the bound, and other
@@ -416,6 +422,12 @@ struct Repair {
     bound: u64
     accepted: Map<(u8, i64), JournalRevision> = Map<(u8, i64), JournalRevision>()
     pending: String? = none
+    // Region presence bitmaps returned by `Call.Presence` for non-deletable kinds (`Chunk`, `Poi`).
+    presence_cache: LinkedMap<(u8, i64), List<u64>> = LinkedMap<(u8, i64), List<u64>>()
+    // Keys confirmed absent in this open session (via `Call.Load` for `Chunk`/`Poi`, or `Call.Revision`).
+    known_absent: Set<(u8, i64)> = Set<(u8, i64)>()
+    // Latest accepted provider revision for non-section records (`Entities`, `Poi`, whole-NBT `Chunk`).
+    known_revs: LinkedMap<(u8, i64), [u8; 16]> = LinkedMap<(u8, i64), [u8; 16]>()
 }
 
 unsafe impl Send for Repair {}
@@ -457,6 +469,82 @@ fn checked_out_store_health_keeps_the_queue_open() {
 }
 
 impl Repair {
+    fn clear_caches(mut self) {
+        self.presence_cache = LinkedMap<(u8, i64), List<u64>>()
+        self.known_absent = Set<(u8, i64)>()
+        self.known_revs = LinkedMap<(u8, i64), [u8; 16]>()
+    }
+
+    fn record_presence(mut self, kind: RecordKind, region: ChunkPos, bits: List<u64>) {
+        if kind != RecordKind.Chunk and kind != RecordKind.Poi { return }
+        if bits.len() != 16 { return }
+        let key = (kind.bit(), region.pack())
+        _ = self.presence_cache.remove(key)
+        while self.presence_cache.len() >= PRESENCE_CACHE_MAX {
+            _ = self.presence_cache.pop_first()
+        }
+        self.presence_cache.insert(key, bits.copy())
+    }
+
+    fn is_known_absent(self, kind: RecordKind, pos: ChunkPos) -> bool {
+        if self.known_absent.contains((kind.bit(), pos.pack())) {
+            return true
+        }
+        if kind == RecordKind.Chunk or kind == RecordKind.Poi {
+            let region = ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }
+            if let bits = self.presence_cache.find((kind.bit(), region.pack())) {
+                if bits.len() == 16 {
+                    let slot = usize.wrap((pos.x & 31) + ((pos.z & 31) << 5))
+                    return (bits[slot >> 6] & (1u64 << u64(slot & 63))) == 0
+                }
+            }
+        }
+        return false
+    }
+
+    fn mark_absent(mut self, kind: RecordKind, pos: ChunkPos) {
+        if self.known_absent.len() >= KNOWN_ABSENT_MAX {
+            self.known_absent = Set<(u8, i64)>()
+        }
+        let key = (kind.bit(), pos.pack())
+        self.known_absent.insert(key)
+        _ = self.known_revs.remove(key)
+    }
+
+    fn set_presence_bit(mut self, kind: RecordKind, pos: ChunkPos) {
+        if kind != RecordKind.Chunk and kind != RecordKind.Poi { return }
+        let region = ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }
+        let rkey = (kind.bit(), region.pack())
+        if let existing = self.presence_cache.remove(rkey) {
+            var bits = existing
+            if bits.len() == 16 {
+                let slot = usize.wrap((pos.x & 31) + ((pos.z & 31) << 5))
+                bits[slot >> 6] |= 1u64 << u64(slot & 63)
+                self.presence_cache.insert(rkey, bits)
+            }
+        }
+    }
+
+    fn mark_present(mut self, kind: RecordKind, pos: ChunkPos, rev: [u8; 16]?) {
+        let key = (kind.bit(), pos.pack())
+        self.known_absent.remove(key)
+        self.set_presence_bit(kind, pos)
+        _ = self.known_revs.remove(key)
+        if let r = rev {
+            while self.known_revs.len() >= KNOWN_REVS_MAX {
+                _ = self.known_revs.pop_first()
+            }
+            self.known_revs.insert(key, r)
+        }
+    }
+
+    fn forget_key(mut self, kind: RecordKind, pos: ChunkPos) {
+        let key = (kind.bit(), pos.pack())
+        self.known_absent.remove(key)
+        _ = self.known_revs.remove(key)
+        self.set_presence_bit(kind, pos)
+    }
+
     fn ready(mut self, epoch: u64) -> String? {
         let current = health_now(mut self.health, self.bound)
         if let (_, why) = current.fault { return some(why.copy()) }
@@ -488,6 +576,7 @@ impl Repair {
     }
 
     fn replace(mut self, id: StoreId, began: Instant, instance: mut InstanceBox, open: mut bool) -> String? {
+        self.clear_caches()
         // The service is back from the timed-out call. Close without flushing its volatile state.
         if open {
             instance.inner.close()
@@ -606,7 +695,15 @@ impl Repair {
 
     fn write(mut self, id: StoreId, kind: RecordKind, instance: mut InstanceBox, write: JournalWrite) -> String? {
         if let why = validate_journal(id, kind, write) { return some(why) }
-        if write.provider != none { return apply_journal(mut instance, write) }
+        if let rev = write.provider {
+            let why = apply_journal(mut instance, write)
+            if why == none {
+                self.mark_present(kind, write.pos, if write.sections == none { some(rev.next) } else { none })
+            } else {
+                self.forget_key(kind, write.pos)
+            }
+            return why
+        }
         let key = (kind.bit(), write.pos.pack())
         if let latest = self.accepted.find(key) {
             if write.revision.precedes(latest) { return some(String("the journal revision has been superseded")) }
@@ -621,15 +718,26 @@ impl Repair {
 
     fn mutate(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, instance: mut InstanceBox, epoch: u64) -> String? {
         if let why = self.pending { return some(why.copy()) }
-        let base: [u8; 16]? = match instance.inner.load_revision(kind, pos) {
-            RevisionRead.Absent => none,
-            RevisionRead.Found(revision, _) => some(revision),
-            RevisionRead.Sections(_, _) => return some(String("the provider requires section saves")),
-            RevisionRead.Corrupt(why) => return some(why.copy()),
-            RevisionRead.Failed(_, why) => return some(why.copy()),
+        var base: [u8; 16]? = none
+        var have_base = false
+        if let rev = self.known_revs.get((kind.bit(), pos.pack())) {
+            base = some(rev)
+            have_base = true
+        } else if self.is_known_absent(kind, pos) {
+            base = none
+            have_base = true
         }
-        if let why = instance.inner.instance_fault() { return some(why) }
-        if let why = self.ready(epoch) { return some(why) }
+        if not have_base {
+            base = match instance.inner.load_revision(kind, pos) {
+                RevisionRead.Absent => none,
+                RevisionRead.Found(revision, _) => some(revision),
+                RevisionRead.Sections(_, _) => return some(String("the provider requires section saves")),
+                RevisionRead.Corrupt(why) => return some(why.copy()),
+                RevisionRead.Failed(_, why) => return some(why.copy()),
+            }
+            if let why = instance.inner.instance_fault() { return some(why) }
+            if let why = self.ready(epoch) { return some(why) }
+        }
         let bytes = random_bytes(16)
         var next = [0u8; 16]
         for i in 0..16usize { next[i] = bytes[i] }
@@ -660,33 +768,44 @@ impl Repair {
         journal_items.reserve(items.len())
         for i in 0..items.len() {
             let (pos, nbt) = items[i]
-            let read = instance.inner.load_revision(kind, pos)
-            // Before what it read: a faulted instance is asked nothing more.
-            let stop_why: String? = if let why = instance.inner.instance_fault() {
-                some(why)
-            } else {
-                self.ready(epoch)
+            var base: [u8; 16]? = none
+            var have_base = false
+            if let rev = self.known_revs.get((kind.bit(), pos.pack())) {
+                base = some(rev)
+                have_base = true
+            } else if self.is_known_absent(kind, pos) {
+                base = none
+                have_base = true
             }
-            if let why = stop_why {
-                for idx in prepared_idx { results[idx] = some(why.copy()) }
-                for j in i..items.len() { results[j] = some(why.copy()) }
-                return results
-            }
-            let base: [u8; 16]? = match read {
-                RevisionRead.Absent => none,
-                RevisionRead.Found(revision, _) => some(revision),
-                RevisionRead.Sections(_, _) => {
-                    results[i] = some(String("the provider requires section saves"))
-                    continue
-                },
-                RevisionRead.Corrupt(why) => {
-                    results[i] = some(why.copy())
-                    continue
-                },
-                RevisionRead.Failed(_, why) => {
-                    results[i] = some(why.copy())
-                    continue
-                },
+            if not have_base {
+                let read = instance.inner.load_revision(kind, pos)
+                // Before what it read: a faulted instance is asked nothing more.
+                let stop_why: String? = if let why = instance.inner.instance_fault() {
+                    some(why)
+                } else {
+                    self.ready(epoch)
+                }
+                if let why = stop_why {
+                    for idx in prepared_idx { results[idx] = some(why.copy()) }
+                    for j in i..items.len() { results[j] = some(why.copy()) }
+                    return results
+                }
+                base = match read {
+                    RevisionRead.Absent => none,
+                    RevisionRead.Found(revision, _) => some(revision),
+                    RevisionRead.Sections(_, _) => {
+                        results[i] = some(String("the provider requires section saves"))
+                        continue
+                    },
+                    RevisionRead.Corrupt(why) => {
+                        results[i] = some(why.copy())
+                        continue
+                    },
+                    RevisionRead.Failed(_, why) => {
+                        results[i] = some(why.copy())
+                        continue
+                    },
+                }
             }
             let bytes = random_bytes(16)
             var next = [0u8; 16]
@@ -734,18 +853,23 @@ impl Repair {
     fn mutate_sections(mut self, id: StoreId, pos: ChunkPos, desired: SectionState, instance: mut InstanceBox, epoch: u64) -> String? {
         if let why = self.pending { return some(why.copy()) }
         if not instance.inner.takes_sections() { return some(String("the provider did not negotiate section saves")) }
-        let base = match instance.inner.load_revision(RecordKind.Chunk, pos) {
-            RevisionRead.Absent => SectionState(),
-            RevisionRead.Sections(revision, state) => {
-                if section_revision(revision) != some(state.revision) { return some(String("invalid provider section revision")) }
-                state
-            },
-            RevisionRead.Corrupt(why) => return some(why.copy()),
-            RevisionRead.Failed(_, why) => return some(why.copy()),
-            _ => return some(String("the provider did not return sections")),
+        let base = if self.is_known_absent(RecordKind.Chunk, pos) {
+            SectionState()
+        } else {
+            let loaded = match instance.inner.load_revision(RecordKind.Chunk, pos) {
+                RevisionRead.Absent => SectionState(),
+                RevisionRead.Sections(revision, state) => {
+                    if section_revision(revision) != some(state.revision) { return some(String("invalid provider section revision")) }
+                    state
+                },
+                RevisionRead.Corrupt(why) => return some(why.copy()),
+                RevisionRead.Failed(_, why) => return some(why.copy()),
+                _ => return some(String("the provider did not return sections")),
+            }
+            if let why = self.ready(epoch) { return some(why) }
+            if let why = instance.inner.instance_fault() { return some(why) }
+            loaded
         }
-        if let why = self.ready(epoch) { return some(why) }
-        if let why = instance.inner.instance_fault() { return some(why) }
         if base.revision == 0xFFFFFFFFFFFFFFFFu64 { return some(String("section revision exhausted")) }
         let entry = match base.change(desired, base.revision + 1, false) {
             ok(e) => e,
@@ -762,6 +886,11 @@ impl Repair {
         var why = result.problem()
         if result == RevisionWrite.Conflict and not entry.snapshot {
             why = self.retry_sections(id, pos, base, desired, mut instance, epoch)
+        }
+        if why == none {
+            self.mark_present(RecordKind.Chunk, pos, none)
+        } else {
+            self.forget_key(RecordKind.Chunk, pos)
         }
         self.pending = why.copy()
         return why
@@ -790,39 +919,43 @@ impl Repair {
         journal_items.reserve(items.len())
         for i in 0..items.len() {
             let (pos, desired) = items[i]
-            let read = instance.inner.load_revision(RecordKind.Chunk, pos)
-            // Before what it read: a faulted instance is asked nothing more.
-            let stop_why: String? = if let why = instance.inner.instance_fault() {
-                some(why)
+            let base = if self.is_known_absent(RecordKind.Chunk, pos) {
+                SectionState()
             } else {
-                self.ready(epoch)
-            }
-            if let why = stop_why {
-                for idx in prepared_idx { results[idx] = some(why.copy()) }
-                for j in i..items.len() { results[j] = some(why.copy()) }
-                return results
-            }
-            let base = match read {
-                RevisionRead.Absent => SectionState(),
-                RevisionRead.Sections(revision, state) => {
-                    if section_revision(revision) != some(state.revision) {
-                        results[i] = some(String("invalid provider section revision"))
+                let read = instance.inner.load_revision(RecordKind.Chunk, pos)
+                // Before what it read: a faulted instance is asked nothing more.
+                let stop_why: String? = if let why = instance.inner.instance_fault() {
+                    some(why)
+                } else {
+                    self.ready(epoch)
+                }
+                if let why = stop_why {
+                    for idx in prepared_idx { results[idx] = some(why.copy()) }
+                    for j in i..items.len() { results[j] = some(why.copy()) }
+                    return results
+                }
+                match read {
+                    RevisionRead.Absent => SectionState(),
+                    RevisionRead.Sections(revision, state) => {
+                        if section_revision(revision) != some(state.revision) {
+                            results[i] = some(String("invalid provider section revision"))
+                            continue
+                        }
+                        state
+                    },
+                    RevisionRead.Corrupt(why) => {
+                        results[i] = some(why.copy())
                         continue
-                    }
-                    state
-                },
-                RevisionRead.Corrupt(why) => {
-                    results[i] = some(why.copy())
-                    continue
-                },
-                RevisionRead.Failed(_, why) => {
-                    results[i] = some(why.copy())
-                    continue
-                },
-                _ => {
-                    results[i] = some(String("the provider did not return sections"))
-                    continue
-                },
+                    },
+                    RevisionRead.Failed(_, why) => {
+                        results[i] = some(why.copy())
+                        continue
+                    },
+                    _ => {
+                        results[i] = some(String("the provider did not return sections"))
+                        continue
+                    },
+                }
             }
             if base.revision == 0xFFFFFFFFFFFFFFFFu64 {
                 results[i] = some(String("section revision exhausted"))
@@ -872,7 +1005,10 @@ impl Repair {
                 let (pos, desired) = items[idx]
                 why = self.retry_sections(id, pos, prepared_bases[k], desired, mut instance, epoch)
             }
-            if why != none {
+            if why == none {
+                self.mark_present(RecordKind.Chunk, items[idx].0, none)
+            } else {
+                self.forget_key(RecordKind.Chunk, items[idx].0)
                 self.pending = why.copy()
                 results[idx] = why
             }
@@ -1106,6 +1242,9 @@ impl Task for StoreService {
                     let closing = instance.inner.close_checked()
                     if why == none { why = closing }
                     open = false
+                    if let live = mut repair {
+                        live.clear_caches()
+                    }
                     // A close given up on doesn't let go of the dimension either.
                     if heard(mut faults, mut faulted) {
                         reply_faulted(mut reply, mut gate, mut faults, mut faulted)
@@ -1157,8 +1296,31 @@ impl Task for StoreService {
             let answered = match req.call {
                 Call.Open => Answer.Done(none),
                 Call.SectionMode => Answer.SectionMode(instance.inner.takes_sections()),
-                Call.Load(pos) => Answer.Read(instance.inner.load(kind, pos)),
-                Call.Revision(pos) => Answer.Revision(instance.inner.load_revision(kind, pos)),
+                Call.Load(pos) => {
+                    let read = instance.inner.load(kind, pos)
+                    if let live = mut repair {
+                        if instance.inner.instance_fault() == none {
+                            if read == InstanceRead.Absent and (kind == RecordKind.Chunk or kind == RecordKind.Poi) {
+                                live.mark_absent(kind, pos)
+                            }
+                        }
+                    }
+                    Answer.Read(read)
+                },
+                Call.Revision(pos) => {
+                    let read = instance.inner.load_revision(kind, pos)
+                    if let live = mut repair {
+                        if instance.inner.instance_fault() == none {
+                            match read {
+                                RevisionRead.Absent => live.mark_absent(kind, pos),
+                                RevisionRead.Found(rev, _) => live.mark_present(kind, pos, some(rev)),
+                                RevisionRead.Sections(_, _) => live.mark_present(kind, pos, none),
+                                _ => live.forget_key(kind, pos),
+                            }
+                        }
+                    }
+                    Answer.Revision(read)
+                },
                 Call.Save(records) => {
                     // Asked whether it batches, a call too, before it's handed them.
                     if (instance.inner.batches() or records.len() <= 1) and not heard(mut faults, mut faulted) {
@@ -1194,6 +1356,13 @@ impl Task for StoreService {
                     } else {
                         instance.inner.write_revision_checked(write)
                     }
+                    if let live = mut repair {
+                        if result == RevisionWrite.Accepted {
+                            live.mark_present(kind, write.pos, none)
+                        } else {
+                            live.forget_key(kind, write.pos)
+                        }
+                    }
                     Answer.RevisionWritten(result)
                 },
                 Call.RepairRevision(write) => {
@@ -1203,6 +1372,14 @@ impl Task for StoreService {
                         RevisionWrite.Failed(String("corrupt record repair requires a known journal base"))
                     } else {
                         instance.inner.write_revision_checked(write)
+                    }
+                    if let live = mut repair {
+                        if result == RevisionWrite.Accepted {
+                            let rev: [u8; 16]? = if write.sections == none { some(write.provider!.next) } else { none }
+                            live.mark_present(kind, write.pos, rev)
+                        } else {
+                            live.forget_key(kind, write.pos)
+                        }
                     }
                     Answer.RevisionWritten(result)
                 },
@@ -1253,7 +1430,15 @@ impl Task for StoreService {
                         Answer.Saved(each)
                     }
                 },
-                Call.Presence(region) => Answer.Bits(instance.inner.presence(kind, region)),
+                Call.Presence(region) => {
+                    let bits = instance.inner.presence(kind, region)
+                    if let live = mut repair {
+                        if instance.inner.instance_fault() == none {
+                            live.record_presence(kind, region, bits)
+                        }
+                    }
+                    Answer.Bits(bits)
+                },
                 Call.Regions => Answer.Regions(instance.inner.regions(kind)),
                 Call.Flush => Answer.Done(instance.inner.flush()),
                 Call.Drain | Call.Release => Answer.Done(none),
