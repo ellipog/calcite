@@ -1745,3 +1745,103 @@ int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int3
 | `delay` | `i32` | In how many ticks, or -1 to take out those waiting. |
 
 Returns 0 on success.
+
+## live_scores
+
+The scores of a scoreboard objective. `not_found` where there's no such objective.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+
+Result: `bytes`. Its title as an unnamed NBT text component with its length before it as a little-endian `u32`, then for each score whose it is, a player's name or an entity's UUID, with its length before it in the same way, and the score as a little-endian `i32`.
+
+## live_objective_add
+
+Adds a scoreboard objective. `not_found` for an unknown criterion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | Its name. |
+| `criterion` | `str` | What it counts, `dummy` for what's set alone. |
+| `title` | `bytes` | Its title, an unnamed NBT text component, or nothing for its name. |
+
+Returns the count. 1 if it's new, or 0 where there's one of that name, which stays as it is.
+
+## live_score_set
+
+Sets a score. `not_found` where there's no such objective, `conflict` for one whose criterion the game counts by itself, as `health`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `holder` | `str` | Whose score it is: a player's name, or any other text. |
+| `value` | `i32` | The score. |
+
+Returns 0 on success.
+
+## live_player_stat_value
+
+Reads a player's statistic, 0 for one that never counted. `not_found` for an unknown one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `kind` | `str` | The statistic's type, `minecraft:custom` or `minecraft:used` for example. |
+| `name` | `str` | What it counts. |
+
+Returns the count. How much it counts.
+
+## live_text_resolve
+
+Puts what scores, selectors and NBT in a text component stand for in their place, `ComponentUtils.resolve`, as a command block at a position would. `bad_argument` where one of them can't be read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `text` | `bytes` | The text, an unnamed NBT text component. |
+| `x` | `i32` | X of the block it's for. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+
+Result: `bytes`. The text, an unnamed NBT text component.

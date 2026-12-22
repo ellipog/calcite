@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 334u
+#define CALCITE_V1_FN_COUNT 339u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -328,6 +328,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_CONTAINER_SET 27u
 #define CALCITE_V1_LIVE_CALL_CHUNK_WATCH 28u
 #define CALCITE_V1_LIVE_CALL_BLOCK_FIT 29u
+#define CALCITE_V1_LIVE_CALL_PROJECTILE_HIT 30u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS 0u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS_EXCEPT 1u
 #define CALCITE_V1_LIVE_UPDATE_COMPARATORS 2u
@@ -535,6 +536,10 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_NO_PHYSICS 16u
 #define CALCITE_V1_LIVE_FIELD_SNEAKING 17u
 #define CALCITE_V1_LIVE_FIELD_FIRE_IMMUNE 18u
+#define CALCITE_V1_LIVE_FIELD_GLIDING 64u
+#define CALCITE_V1_LIVE_FIELD_FLOAT_TICKS 65u
+#define CALCITE_V1_LIVE_FIELD_NO_ACTION_TICKS 66u
+#define CALCITE_V1_LIVE_FIELD_STEP_HEIGHT 67u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -1477,8 +1482,12 @@ typedef struct CalciteV1LiveEntity {
     int32_t id;
     uint32_t flags;
     uint32_t item;
+    float step_base;
+    float sideways;
+    float forward;
+    int32_t no_action_ticks;
 } CalciteV1LiveEntity;
-CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveEntity) == 192, "CalciteV1LiveEntity is 192 bytes");
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveEntity) == 208, "CalciteV1LiveEntity is 208 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, entity) == 0, "CalciteV1LiveEntity.entity is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, kind) == 8, "CalciteV1LiveEntity.kind is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, uuid_most) == 16, "CalciteV1LiveEntity.uuid_most is at 16");
@@ -1508,6 +1517,10 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, age) == 176, "CalciteV1Li
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, id) == 180, "CalciteV1LiveEntity.id is at 180");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, flags) == 184, "CalciteV1LiveEntity.flags is at 184");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, item) == 188, "CalciteV1LiveEntity.item is at 188");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, step_base) == 192, "CalciteV1LiveEntity.step_base is at 192");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, sideways) == 196, "CalciteV1LiveEntity.sideways is at 196");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, forward) == 200, "CalciteV1LiveEntity.forward is at 200");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, no_action_ticks) == 204, "CalciteV1LiveEntity.no_action_ticks is at 204");
 
 /* A player as they are now. */
 typedef struct CalciteV1LivePlayer {
@@ -1973,6 +1986,11 @@ typedef struct CalciteHostV1 {
     int32_t (*live_portal_exit)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_effect)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
     int32_t (*live_fluid_tick)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+    int32_t (*live_scores)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_objective_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+    int32_t (*live_score_set)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+    int32_t (*live_player_stat_value)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*live_text_resolve)(void* host, uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3312,6 +3330,23 @@ CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(ui
  * Nothing happens where there's no fluid to tick. (ID 333)
  */
 CALCITE_V1_IMPORT("live_fluid_tick") int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+/* The scores of a scoreboard objective. `not_found` where there's no such objective. (ID 334) */
+CALCITE_V1_IMPORT("live_scores") int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+/* Adds a scoreboard objective. `not_found` for an unknown criterion. (ID 335) */
+CALCITE_V1_IMPORT("live_objective_add") int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+/* Sets a score. `not_found` where there's no such objective, `conflict` for one whose criterion
+ * the game counts by itself, as `health`. (ID 336)
+ */
+CALCITE_V1_IMPORT("live_score_set") int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+/* Reads a player's statistic, 0 for one that never counted. `not_found` for an unknown one. (ID
+ * 337)
+ */
+CALCITE_V1_IMPORT("live_player_stat_value") int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+/* Puts what scores, selectors and NBT in a text component stand for in their place,
+ * `ComponentUtils.resolve`, as a command block at a position would. `bad_argument` where one of
+ * them can't be read. (ID 338)
+ */
+CALCITE_V1_IMPORT("live_text_resolve") int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -330,7 +330,8 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `container_may` | 26 | Whether a stack may go into a slot `container_read` gave, `canPlaceItem` and `canPlaceItemThroughFace`, or be taken from it, `canTakeItem` and `canTakeItemThroughFace`. Input as for `container_read`, then the slot and 1 to take or 0 to put as little-endian `u32`s, and the stack: one that's put, or all of the slot's. Answer 1 if it may, or 0. |
 | `container_set` | 27 | A slot `container_read` gave holds another stack now. Input as for `container_read`, then the slot as a little-endian `u32` and the stack. |
 | `chunk_watch` | 28 | A player's client is about to get a chunk with block entities of the plugin's: `live_block_entity_write` what changed in them since, and the client gets that. Input: the player's handle as a little-endian `u64`, then as for `chunk_load`. |
-| `block_fit` | 29 | `/setblock` or `/fill` is about to put down one of the plugin's blocks whose definition has the `shape` callback, `updateFromNeighbourShapes`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`. Answer the state it has among the blocks around it as a little-endian `u32`, or nothing to leave it. Properties the command names keep their values. |
+| `block_fit` | 29 | `/setblock` or `/fill` is about to put down one of the plugin's blocks whose definition has the `shape` callback, or a structure just did, `updateFromNeighbourShapes`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`. Answer the state it has among the blocks around it as a little-endian `u32`, or nothing to leave it. Properties the command names keep their values. |
+| `projectile_hit` | 30 | A projectile hit a block, any block, where one of the plugin's has the `projectile` callback. It comes as the step that did it ends: a thrown item is gone by then, and what came of it, though nothing did where the block's definition `absorbs` it. Input: the world's, the projectile's and its owner's handles as little-endian `u64`s, the last 0 where that isn't a player here, X, Y and Z of the block as little-endian `i32`s, its state and the side as little-endian `u32`s, where it hit as three little-endian `f64`s, the projectile's type with its length before it as a little-endian `u32`, then the stack a thrown item or an arrow is, if any. |
 
 ### LiveUpdate
 
@@ -769,6 +770,10 @@ A number of an entity's that `live_entity_set` sets.
 | `no_physics` | 16 | Whether it goes through blocks. |
 | `sneaking` | 17 | Whether it sneaks. |
 | `fire_immune` | 18 | Whether fire doesn't hurt an item entity. |
+| `gliding` | 64 | Whether a living entity glides, `setSharedFlag(7)`. A player glides on as long as they may. |
+| `float_ticks` | 65 | For how many ticks a player has been in the air without a reason of the game's: at 80 they're kicked for flying. What they ride counts too. |
+| `no_action_ticks` | 66 | `setNoActionTime`: for how many ticks a mob has done nothing. |
+| `step_height` | 67 | The base value of a living entity's step height. |
 
 ### LiveSlot
 
@@ -1369,7 +1374,7 @@ Where a line met a block. 48 bytes, aligned to 8.
 
 ### LiveEntity
 
-An entity as it is now. 192 bytes, aligned to 8.
+An entity as it is now. 208 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -1402,6 +1407,10 @@ An entity as it is now. 192 bytes, aligned to 8.
 | `id` | `i32` | 180 | Its network ID. |
 | `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it. |
 | `item` | `u32` | 188 | An item entity's item, its runtime ID, else 0. |
+| `step_base` | `f32` | 192 | The base value of a living entity's step height, without its modifiers. |
+| `sideways` | `f32` | 196 | How much a living entity walks to its left by itself, `xxa`, 0 for a player. |
+| `forward` | `f32` | 200 | How much it walks forward by itself, `zza`. |
+| `no_action_ticks` | `i32` | 204 | For how many ticks a mob has done nothing, `getNoActionTime`. |
 
 ### LivePlayer
 
