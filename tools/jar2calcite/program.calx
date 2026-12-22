@@ -37,6 +37,8 @@ pub struct Class {
     pub prims: i32
     /// Whether the plugin makes one.
     pub made: bool = false
+    /// Whether something of the library's that the plugin gets to can make one.
+    pub there: bool = false
 }
 
 /// A plugin method that can run.
@@ -130,6 +132,10 @@ pub struct Program {
     /// The places that take a monitor and can wait for it: `FUNCTION/BLOCK.STATEMENT`, or `FUNCTION`
     /// for a `synchronized` method.
     pub waiting_entries: Set<String> = Set()
+    /// Whether each of the library's hooks is one that something calls. The rest of `virtuals` always are.
+    pub live: List<bool> = []
+    /// The library's functions it gets to, by their nodes in `Lib.reach`.
+    used: List<bool> = []
     /// Calls to a library type that has nothing for them itself, with the method that makes each.
     unsure: List<(usize, String)> = []
     function_ids: Map<String, usize>
@@ -159,18 +165,48 @@ pub fn build(lib: own Lib, files: own List<ClassFile>, main_class: String) -> Pr
     try p.add_classes()
     for k in 0..p.lib.hooks.len() {
         let h = p.lib.hooks[k].copy()
-        _ = p.need_virtual(h.owner, h.name, h.desc)
+        p.virtual_ids.insert("{h.owner}.{h.name}{h.desc}", p.virtuals.len())
+        p.virtuals.push(Virtual { owner: h.owner.copy(), name: h.name.copy(), desc: h.desc.copy() })
+        p.live.push(false)
     }
-    // The library on its own, for its tests.
+    // The library on its own, for its tests, has all of it.
     if main_class.is_empty() {
+        for i in 0..p.classes.len() {
+            p.classes[i].there = true
+        }
+        for v in 0..p.live.len() {
+            p.live[v] = true
+        }
         return p
     }
+    // The server's own code, and what the converter writes itself: joining strings, boxes and their
+    // comparisons.
+    var start = p.lib.reach.roots()
+    for (key, f) in p.lib.functions {
+        let is_box = key.starts_with("java/util/Objects.equals(") or (key.starts_with("java/lang/") and (key.contains("Value()") or key.contains(".valueOf(") or key.contains(".compare(")))
+        if is_box {
+            if let node = p.lib.reach.place("{f.module_name}.{f.name}") {
+                start.push(node)
+            }
+        }
+    }
+    p.follow_library(start)
     let root = p.class_ids.get(main_class) else fail "the jar has no class {main_class}, which plugin.yml names as its main class"
     p.need_setup(root)
     p.make(root)
     try p.need_exact(main_class, "<init>", "()V")
     while let next = p.queue.pop() {
         try p.follow(next)
+        if p.queue.is_empty() and p.asks_constants {
+            // Listing an enum of the library's leads somewhere too.
+            for id in p.enums.copy() {
+                let list = values_of(p.classes[usize.wrap(id)].name)
+                let listed = if let f = p.lib.functions.find(list) { some(f.copy()) } else { none }
+                if let f = listed {
+                    p.use_library(f)
+                }
+            }
+        }
     }
     p.link_arrays()
     for (v, where_at) in p.unsure.copy() {
@@ -388,8 +424,74 @@ impl Program {
         }
         self.classes[i].made = true
         self.add_handlers(class)
+        self.can_be(class)
+    }
+
+    // A `class` can be behind any call from now on.
+    fn can_be(mut self, class: i32) {
+        let i = usize.wrap(class)
+        if self.classes[i].there {
+            return
+        }
+        self.classes[i].there = true
         for v in 0..self.virtuals.len() {
-            self.reach(class, v)
+            if self.is_live(v) {
+                self.reach(class, v)
+            }
+        }
+    }
+
+    /// Whether anything makes the call `v`.
+    pub fn is_live(self, v: usize) -> bool {
+        return v >= self.live.len() or self.live[v]
+    }
+
+    // The library's function gets used, with all it leads to.
+    fn use_library(mut self, f: LibFn) {
+        if let node = self.lib.reach.place("{f.module_name}.{f.name}") {
+            if node >= self.used.len() or not self.used[node] {
+                self.follow_library([node])
+            }
+        }
+    }
+
+    fn follow_library(mut self, nodes: List<usize>) {
+        var used = self.used.copy()
+        let brought = self.lib.reach.follow(nodes, mut used)
+        self.used = used
+        for c in brought.classes {
+            if let id = self.class_ids.get(c) {
+                self.can_be(id)
+            }
+        }
+        for h in brought.hooks {
+            if let v = self.lib.hooks.position(|k| k.field == h) {
+                self.wake(v)
+            }
+        }
+    }
+
+    // Something calls the hook `v`, so it has to reach every class there is.
+    fn wake(mut self, v: usize) {
+        if self.live[v] {
+            return
+        }
+        self.live[v] = true
+        self.reach_all(v)
+    }
+
+    // Finds what the call `v` can run now: what its own type has, and what each class has.
+    fn reach_all(mut self, v: usize) {
+        let call = self.virtuals[v].copy()
+        if not self.is_plugin(call.owner) {
+            if let f = self.lib.find(call.owner, call.name, call.desc) {
+                self.use_library(f)
+            }
+        }
+        for c in 0..self.classes.len() {
+            if self.classes[c].there {
+                self.reach(i32.wrap(c), v)
+            }
         }
     }
 
@@ -509,16 +611,15 @@ impl Program {
     pub fn need_virtual(mut self, owner: String, name: String, desc: String) -> usize {
         let key = "{owner}.{name}{desc}"
         if let v = self.virtual_ids.get(key) {
+            if v < self.live.len() {
+                self.wake(v)
+            }
             return v
         }
         let v = self.virtuals.len()
         self.virtuals.push(Virtual { owner: owner.copy(), name: name.copy(), desc: desc.copy() })
         self.virtual_ids.insert(key, v)
-        for c in 0..self.classes.len() {
-            if self.classes[c].made {
-                self.reach(i32.wrap(c), v)
-            }
-        }
+        self.reach_all(v)
         return v
     }
 
@@ -642,6 +743,9 @@ impl Program {
         }
         if let Lambda(k) = t {
             self.use_lambda(k)
+        }
+        if let Library(f) = t {
+            self.use_library(f)
         }
         return t.copy()
     }
@@ -808,7 +912,7 @@ impl Program {
         // The classes the plugin or the library can have an object of, by what they are.
         var below: Map<i32, List<i32>> = Map()
         for i in 0..self.classes.len() {
-            if self.classes[i].made or is_library(self.classes[i].origin) {
+            if self.classes[i].there {
                 for a in self.classes[i].above {
                     if let had = mut below.find(a) {
                         had.push(i32.wrap(i))
@@ -834,7 +938,7 @@ impl Program {
         let owner = self.class_ids.get(self.virtuals[v].owner) ?? 0
         var of: List<i32> = []
         for (i, c) in self.classes.enumerate() {
-            if (c.made or is_library(c.origin)) and self.is_a(i32.wrap(i), owner) {
+            if c.there and self.is_a(i32.wrap(i), owner) {
                 of.push(i32.wrap(i))
             }
         }
@@ -889,7 +993,9 @@ impl Program {
                     GetStatic(m) => {
                         if let class = self.field_class(m) {
                             self.need_setup(class)
-                        } else if self.library_static(m) == none {
+                        } else if let (f, _) = self.library_static(m) {
+                            self.use_library(f)
+                        } else {
                             self.miss("{m.owner}.{m.name}:{m.desc}", where_at)
                         }
                     },
@@ -906,6 +1012,10 @@ impl Program {
                     IsA(name, _) => _ = self.class_id(name),
                     ClassOf(name) => {
                         let id = self.class_id(name)
+                        // Whatever it's given to can make one.
+                        if is_library(self.classes[usize.wrap(id)].origin) {
+                            self.can_be(id)
+                        }
                         // The library can ask it for its constants, which are made as it's set up.
                         let is_enum = self.is_a(id, self.class_ids.get("java/lang/Enum") ?? 0) and not self.enums.contains(id)
                         if is_enum and self.is_plugin(name) {
