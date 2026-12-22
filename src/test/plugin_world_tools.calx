@@ -40,10 +40,12 @@ const CAPABILITIES: str = "\"commands\", \"events\", \"action_audit\", \"world_w
 // Another plugin, which wards' boxes hold off.
 const PAINTER_CODE: str = #"
 import calcite
-import calcite.{AbiError, BlockBox, BlockPos, Location, RegionCtx, Vec3}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Source, Text}
+import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, Location, RegionCtx, Vec3}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
 import calcite.world_tools.{Edit}
+import std.nbt.{Tag}
+import std.uuid.{Uuid}
 
 @plugin(id: "painter")
 pub struct Painter {
@@ -52,7 +54,36 @@ pub struct Painter {
     heave: Heave
     mend: Mend
     poke: Poke
+    reclaim: Reclaim
+    reclaimed: Reclaimed
     toss: Toss
+}
+
+// Takes the item dropped at `x` off the ground, as undoing its drop does.
+fn reclaims(ctx: RegionCtx, x: i32) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    var items = List<Tag>()
+    for e in try ctx.entities_in_box(world, BlockBox { min_x: x - 1, min_y: -61, min_z: 138, max_x: x + 1, max_y: -58, max_z: 139 }) {
+        let Tag.Compound(data) = try from_bytes(try ctx.entity_nbt_read(calcite.Entity { raw: e.entity })) else fail AbiError { code: -1 }
+        var item = LinkedMap<String, Tag>()
+        item.insert(String("uuid"), Tag.String("{Uuid.new(e.uuid_most, e.uuid_least)}"))
+        item.insert(String("expect"), data["Item"].copy())
+        items.push(Tag.Compound(item))
+    }
+    let n = items.len()
+    var plan = LinkedMap<String, Tag>()
+    plan.insert(String("items"), Tag.List(items))
+    _ = try ctx.world_restore(world, to_bytes(Tag.Compound(plan)))
+    return "reclaiming {n}"
+}
+
+@command("reclaim")
+pub fn reclaim(ctx: RegionCtx, x: i32) -> Text { return Text.plain(match reclaims(ctx, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+@on("world_restore_result")
+pub fn reclaimed(ctx: GlobalCtx, e: Event) ! AbiError {
+    _ = ctx
+    _ = e
 }
 
 // Takes what's about `x` to the other side (0), or throws it up and hurts it (1).
@@ -1561,6 +1592,7 @@ fn moved_scenes(rig: mut Rig, steve: usize) {
         for x in [-9, 9] {
             rig.console("summon pig {x}.5 -60 122.5 \{NoAI:1b,Health:8.0f,Tags:[p{x}]\}")
             rig.console("summon armor_stand {x}.5 -60 125.5 \{Tags:[s{x}],equipment:\{mainhand:\{id:\"minecraft:iron_sword\",count:1\}\}\}")
+            rig.console("summon item {x}.5 -60 138.5 \{PickupDelay:32767s,Tags:[d{x}],Item:\{id:\"minecraft:diamond\",count:3\}\}")
         }
         rig.console("summon pig 9.5 -60 130.5 \{NoAI:1b,Tags:[roam]\}")
         if turn != 0 { claimed(mut rig, turn) }
@@ -1571,6 +1603,9 @@ fn moved_scenes(rig: mut Rig, steve: usize) {
             rig.console("ride @e[tag=roam,limit=1] dismount")
             rig.console("tp @e[tag=roam] 9.5 -60 130.5")
         }
+        // None moved, none told of.
+        assert(answer(mut rig, String("spreadplayers -9.5 130.5 0 1 under -50 false @e[tag=roam]")).contains("Spread") != held, "spread into the box, claim {turn}")
+        rig.console("tp @e[tag=roam] 9.5 -60 130.5")
         rig.console("spreadplayers 9.5 134.5 0 1 under -50 false @e[tag=p-9]")
         assert(try_test(mut rig, String("execute if entity @e[tag=p-9,x=-9.5,y=-60,z=122.5,distance=..0.5]")) == held, "spread from the box, claim {turn}")
         rig.console("tp @e[tag=p-9] -9.5 -60 122.5")
@@ -1588,13 +1623,19 @@ fn moved_scenes(rig: mut Rig, steve: usize) {
         for x in [-9, 9] {
             let kept = held and x < 0
             _ = expect(mut rig, "mend {x}", String("mended 1"))
-            assert(try_test(mut rig, "execute if entity @e[tag=p{x},nbt=\{Health:7.0f\}]") != kept, "another plugin's healing at {x}, claim {turn}")
+            assert(try_test(mut rig, "execute if entity @e[tag=p{x},nbt=\{Health:{if kept { 8 } else { 7 }}.0f\}]"), "another plugin's healing at {x}, claim {turn}")
+            _ = expect(mut rig, "reclaim {x}", String("reclaiming 1"))
+            rig.tick_n(2)
+            assert(try_test(mut rig, "execute if entity @e[tag=d{x}]") == kept, "another plugin's taking of an item at {x}, claim {turn}")
+            rig.console("loot spawn {x}.5 -60 134.5 mine 0 -61 118 diamond_pickaxe")
+            assert(try_test(mut rig, "execute if entity @e[type=item,x={x}.5,y=-60,z=134.5,distance=..2]") != kept, "a command's drop at {x}, claim {turn}")
             for (command, change) in [
                 (String(), "tag=p{x},nbt=\{active_effects:[\{id:\"minecraft:glowing\"\}]\}"),
                 ("effect give @e[tag=p{x}] speed 1000", "tag=p{x},nbt=\{active_effects:[\{id:\"minecraft:speed\"\}]\}"),
                 ("attribute @e[tag=p{x},limit=1] max_health base set 20", "tag=p{x},nbt=\{attributes:[\{id:\"minecraft:max_health\",base:20.0d\}]\}"),
                 ("tag @e[tag=p{x}] add marked", "tag=p{x},tag=marked"),
                 ("rotate @e[tag=p{x},limit=1] 90 0", "tag=p{x},y_rotation=80..100"),
+                ("waypoint modify @e[tag=p{x},limit=1] style set bowtie", "tag=p{x},nbt=\{locator_bar_icon:\{style:\"minecraft:bowtie\"\}\}"),
                 ("enchant @e[tag=s{x}] sharpness", "tag=s{x},nbt=\{equipment:\{mainhand:\{components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":1\}\}\}\}\}"),
             ] {
                 if not command.is_empty() { rig.console(command) }
@@ -2215,7 +2256,7 @@ fn run(dir: String) {
 pub fn main() {
     // A native library stays loaded till its process exits, so each run is a child of its own.
     if let dir = variable("CALCITE_WORLD_TOOLS_DIR") {
-        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.wards]\ngrant = [\"action_audit\", \"world_write\", \"dynamic_worlds\"]\n[plugins.painter]\ngrant = [\"world_write\"]\n")!
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.wards]\ngrant = [\"action_audit\", \"world_write\", \"dynamic_worlds\"]\n[plugins.painter]\ngrant = [\"action_audit\", \"world_write\"]\n")!
         run(dir)
         return
     }
@@ -2235,7 +2276,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             assert(build_plugin(dir.copy(), ID, String(WARDS), CAPABILITIES, runtime == "wasm", "1.11"), "building wards needs calx")
-            assert(build_plugin(dir.copy(), PAINTER, String(PAINTER_CODE), "\"commands\", \"world_write\"", runtime == "wasm", "1.11"), "building painter needs calx")
+            assert(build_plugin(dir.copy(), PAINTER, String(PAINTER_CODE), "\"commands\", \"events\", \"action_audit\", \"world_write\"", runtime == "wasm", "1.11"), "building painter needs calx")
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_world_tools", "CALCITE_WORLD_TOOLS_DIR", dir.copy(), true)

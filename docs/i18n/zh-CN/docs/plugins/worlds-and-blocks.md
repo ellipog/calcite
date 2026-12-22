@@ -226,7 +226,7 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 计划在下一个游戏刻开始时运行，每个游戏刻最多 16 个，按发起顺序执行，所有插件合计最多 256 个等待，本游戏刻要运行的计划和尚未送达的结果也计入。然后服务器将每一项与世界进行比较：
 
 - 方块所在区块未完全加载（`unloaded`），其状态或方块实体不是计划所预期的（`changed`），它带有 `entity` 但其 `state` 没有可接收数据的方块实体（`no_block_entity`），或者被其他插件的区域框拒绝（`guarded`）时，该方块冲突。
-- 该世界中没有该 UUID 的掉落物（`missing`），或其物品堆不是 `expect`（`changed`）时，该物品冲突。已合并到其他物品中、进入漏斗或已消失的物品视为缺失。
+- 该世界中没有该 UUID 的掉落物（`missing`），其物品堆不是 `expect`（`changed`），或者被其他插件的区域框拒绝（`guarded`）时，该物品冲突。已合并到其他物品中、进入漏斗或已消失的物品视为缺失。
 - 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。
 
 如果有冲突，服务器什么都不更改。否则它会收回物品、设置槽位，然后按顺序设置方块，每个方块都带上其 `entity`。所有方块都设置完毕后，若 `flags` 含 `BLOCK_UPDATE_NEIGHBORS`，才按同样的顺序通知它们的相邻方块，因此一个方块的消失不会破坏计划要设置的另一个方块，例如活塞头之后的活塞底座。形状更新仍在每个方块设置时进行，因此计划同时移除一个方块和立在它上面的东西时，应先列出上面的东西。无论哪种情况，插件的每个 `"world_restore_result"` 处理函数都会收到一次 `record`（插件的预算已没有剩余时间的处理函数晚一个游戏刻收到），包含：
@@ -238,7 +238,7 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 | `tick`、`time` | 服务器游戏刻和以毫秒为单位的 Unix 时间。 |
 | `world` | 维度 ID。世界已卸载时省略。 |
 | `outcome` | `"applied"` 或 `"conflict"`。 |
-| `conflicts` | 每个冲突一个复合标签：`kind`（`"block"`、`"item"`、`"slot"` 或 `"world"`）、`index`（它在计划列表中的位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"` 或 `"no_block_entity"`），对于 `changed` 还有 `found`：以文本表示的状态，或找到的方块实体、物品堆或槽位，没有时为空复合标签。成功应用时为空。 |
+| `conflicts` | 每个冲突一个复合标签：`kind`（`"block"`、`"item"`、`"slot"` 或 `"world"`）、`index`（它在计划列表中的位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"no_block_entity"` 或 `"guarded"`），对于 `changed` 还有 `found`：以文本表示的状态，或找到的方块实体、物品堆或槽位，没有时为空复合标签。成功应用时为空。 |
 | `op` | 成功应用时为会话内的操作编号，与记录的 `op` 来自同一个计数器。 |
 | `failed` | 成功应用时，每个未生效的条目一个复合标签，包含 `kind`、`index` 和值为 `"failed"` 的 `reason`：无法设置数量的物品，或所有方块设置完毕时不是其 `state` 的方块（例如放置时就被点燃的 TNT），或 `entity` 未能载入、或丢失了它给出的物品堆（例如放在容器没有的槽位中）的方块。所有条目都生效时省略。 |
 | `trimmed` | 记录会超过 1 MiB 的事件上限时为 Byte 1，此时每个冲突的 `found` 都被省略。 |
