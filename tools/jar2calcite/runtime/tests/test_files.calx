@@ -1,0 +1,475 @@
+// What `java.io` and `java.nio.file` have beyond plain reading and writing: files read anywhere in them, channels,
+// attributes, trees, temporary files, addresses and folders that are watched.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{allocate, flip, take_bytes, wrap_bytes}
+import jrt.classes.{BASIC_FILE_ATTRIBUTES, FILE, OPEN_OPTION_ARRAY, POSIX_FILE_ATTRIBUTES, RANDOM_ACCESS_FILE, SIMPLE_FILE_VISITOR, WATCH_KIND_ARRAY}
+import jrt.file_systems
+import jrt.file_trees
+import jrt.files.{create_directories, delete, file_path, files_move, new_file, new_path, open_option, path_text, read_path, write_path}
+import jrt.net.{new_uri}
+import jrt.open_files
+import jrt.streams_io.{drain, new_input}
+import jrt.times.{time_unit}
+import jrt.vm.{MESSAGE, Vm}
+
+fn main() {
+    var vm = start()
+    anywhere(mut vm)
+    channels(mut vm)
+    locks(mut vm)
+    attributes(mut vm)
+    trees(mut vm)
+    temporary(mut vm)
+    addresses(mut vm)
+    patterns(mut vm)
+    watching(mut vm)
+    println("files: all passed")
+}
+
+fn is(got: String, want: String, why: String) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let o1 = vm.class_of(o)!
+    let class = vm.class_name(o1)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { class } else { "{class}: {vm.text(message)!}" }
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    let text = (vm.hooks.to_string)(mut vm, o)!
+    return vm.text(text)!
+}
+
+fn put(vm: mut Vm, path: str, text: str) {
+    write_path(mut vm, path, text.to_bytes(), false)!
+}
+
+fn content(vm: mut Vm, path: str) -> String {
+    return String.from_utf8(read_path(mut vm, path)!) ?? "?"
+}
+
+fn open_random(vm: mut Vm, path: str, mode: str) -> Ref {
+    let o = vm.new_object(RANDOM_ACCESS_FILE)
+    let o2 = t(mut vm, path)
+    let o3 = t(mut vm, mode)
+    open_files.random_init_text(mut vm, o, o2, o3)!
+    return o
+}
+
+fn anywhere(vm: mut Vm) {
+    let r = open_random(mut vm, "data.bin", "rw")
+    open_files.random_put_int(mut vm, r, 0x01020304)!
+    let o4 = t(mut vm, "blå")
+    open_files.random_put_utf(mut vm, r, o4)!
+    open_files.random_put_long(mut vm, r, -2)!
+    assert(open_files.random_length(mut vm, r)! == 18 and open_files.random_position(mut vm, r)! == 18)
+    open_files.random_seek(mut vm, r, 4)!
+    let o5 = open_files.random_utf(mut vm, r)!
+    is(vm.text(o5)!, "blå", "text in the middle")
+    open_files.random_seek(mut vm, r, 1)!
+    open_files.random_write(mut vm, r, 9)!
+    assert(read_path(mut vm, "data.bin")![..4] == [1, 9, 3, 4])
+    // Past the end there are zeros between.
+    open_files.random_seek(mut vm, r, 20)!
+    open_files.random_write(mut vm, r, 7)!
+    assert(read_path(mut vm, "data.bin")![18..] == [0, 0, 7])
+    open_files.random_set_length(mut vm, r, 3)!
+    assert(read_path(mut vm, "data.bin")! == [1, 9, 3] and open_files.random_position(mut vm, r)! == 3)
+    assert(open_files.random_read(mut vm, r)! == -1)
+    if let err(e) = open_files.random_int(mut vm, r) {
+        is(told(mut vm, e), String("java.io.EOFException"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    open_files.random_close(mut vm, r)!
+    if let err(e) = open_files.random_length(mut vm, r) {
+        is(told(mut vm, e), String("java.io.IOException: Stream Closed"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+
+    // A log that's written to while it's read, as a plugin that follows one does.
+    put(mut vm, "latest.log", "one\r\ntwo\nthree")
+    let log = open_random(mut vm, "latest.log", "r")
+    var lines: List<String> = []
+    for _ in 0..3 {
+        let o6 = open_files.random_line(mut vm, log)!
+        lines.push(vm.text(o6)!)
+    }
+    is(lines.join("|"), "one|two|three", "lines")
+    assert(open_files.random_line(mut vm, log)! == NULL)
+    write_path(mut vm, "latest.log", "\nfour".to_bytes(), true)!
+    assert(open_files.random_length(mut vm, log)! == 19)
+    let o7 = open_files.random_line(mut vm, log)!
+    is(vm.text(o7)!, "", "the rest of a line")
+    let o8 = open_files.random_line(mut vm, log)!
+    is(vm.text(o8)!, "four", "a new line")
+    if let err(e) = open_files.random_write(mut vm, log, 1) {
+        is(told(mut vm, e), String("java.io.IOException: Bad file descriptor"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let fresh = vm.new_object(RANDOM_ACCESS_FILE)
+    let o9 = t(mut vm, "none.txt")
+    let o10 = t(mut vm, "r")
+    if let err(e) = open_files.random_init_text(mut vm, fresh, o9, o10) {
+        is(told(mut vm, e), String("java.io.FileNotFoundException: none.txt (No such file or directory)"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let o11 = t(mut vm, "x")
+    let o12 = t(mut vm, "w")
+    if let err(e) = open_files.random_init_text(mut vm, fresh, o11, o12) {
+        is(told(mut vm, e), String("java.lang.IllegalArgumentException: Illegal mode \"w\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\""), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}
+
+fn options(vm: mut Vm, names: List<str>) -> Ref {
+    var all: List<Ref> = []
+    for n in names {
+        all.push(open_option(mut vm, n))
+    }
+    return vm.new_array_of(OPEN_OPTION_ARRAY, all)
+}
+
+fn channels(vm: mut Vm) {
+    let path = new_path(mut vm, "chan.bin")
+    let none_given = options(mut vm, [])
+    if let err(e) = open_files.channel_open(mut vm, path, none_given) {
+        is(told(mut vm, e), String("java.nio.file.NoSuchFileException: chan.bin"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let o13 = options(mut vm, ["CREATE", "WRITE", "READ"])
+    let c = open_files.channel_open(mut vm, path, o13)!
+    let o14 = wrap_bytes(mut vm, [1, 2, 3, 4, 5])
+    assert(open_files.channel_write(mut vm, c, o14)! == 5)
+    let o15 = wrap_bytes(mut vm, [9])
+    assert(open_files.channel_write_at(mut vm, c, o15, 1)! == 1)
+    assert(open_files.channel_position(mut vm, c)! == 5 and open_files.channel_size(mut vm, c)! == 5)
+    _ = open_files.channel_seek(mut vm, c, 0)!
+    let b = allocate(mut vm, 3)!
+    assert(open_files.channel_read(mut vm, c, b)! == 3 and open_files.channel_read(mut vm, c, b)! == 0)
+    _ = flip(mut vm, b)!
+    assert(take_bytes(mut vm, b, 9)! == [1, 9, 3])
+    let o16 = allocate(mut vm, 9)!
+    assert(open_files.channel_read_at(mut vm, c, o16, 5)! == -1)
+
+    // A download: a channel on a stream, into the file.
+    var many: List<u8> = []
+    for _ in 0..20000 {
+        many.push(7)
+    }
+    let stream = new_input(mut vm, many)
+    let from = open_files.channel_from_input(mut vm, stream)!
+    assert(open_files.channel_transfer_from(mut vm, c, from, 0, i64.MAX)! == 20000 and open_files.channel_size(mut vm, c)! == 20000)
+    _ = open_files.channel_truncate(mut vm, c, 4)!
+    assert(read_path(mut vm, "chan.bin")! == [7, 7, 7, 7])
+
+    // Copying one file to another, and reading a channel as a stream.
+    let o17 = new_path(mut vm, "copy.bin")
+    let o18 = options(mut vm, ["CREATE_NEW", "WRITE"])
+    let to = open_files.channel_open(mut vm, o17, o18)!
+    assert(open_files.channel_transfer_to(mut vm, c, 1, i64.MAX, to)! == 3)
+    assert(read_path(mut vm, "copy.bin")! == [7, 7, 7])
+    let o19 = allocate(mut vm, 1)!
+    if let err(e) = open_files.channel_read(mut vm, to, o19) {
+        is(told(mut vm, e), String("java.nio.channels.NonReadableChannelException"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    _ = open_files.channel_seek(mut vm, c, 2)!
+    let as_stream = open_files.input_from_channel(mut vm, c)!
+    assert(drain(mut vm, as_stream)! == [7, 7])
+    let mode = open_files.map_mode(mut vm, "READ_ONLY")
+    let mapped = open_files.channel_map(mut vm, c, mode, 0, 4)!
+    is(shown(mut vm, mapped), "java.nio.DirectByteBufferR[pos=0 lim=4 cap=4]", "a mapped file")
+    open_files.channel_close(mut vm, c)!
+    assert(not open_files.channel_is_open(vm, c)!)
+    if let err(e) = open_files.channel_size(mut vm, c) {
+        is(told(mut vm, e), String("java.nio.channels.ClosedChannelException"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+
+    let o20 = options(mut vm, ["APPEND"])
+    let adding = open_files.channel_open(mut vm, path, o20)!
+    let o21 = wrap_bytes(mut vm, [8])
+    _ = open_files.channel_write(mut vm, adding, o21)!
+    assert(read_path(mut vm, "chan.bin")! == [7, 7, 7, 7, 8])
+    let o22 = options(mut vm, ["CREATE_NEW", "WRITE"])
+    if let err(e) = open_files.channel_open(mut vm, path, o22) {
+        is(told(mut vm, e), String("java.nio.file.FileAlreadyExistsException: chan.bin"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}
+
+fn locks(vm: mut Vm) {
+    let r = open_random(mut vm, "a.lock", "rw")
+    let c = open_files.random_channel(mut vm, r)!
+    let l = open_files.channel_lock(mut vm, c)!
+    assert(open_files.lock_valid(vm, l)!)
+    if let err(e) = open_files.channel_lock(mut vm, c) {
+        is(told(mut vm, e), String("java.nio.channels.OverlappingFileLockException"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    open_files.lock_release(mut vm, l)!
+    assert(not open_files.lock_valid(vm, l)!)
+    _ = open_files.channel_lock(mut vm, c)!
+}
+
+fn attributes(vm: mut Vm) {
+    put(mut vm, "about.txt", "12345")
+    let path = new_path(mut vm, "about.txt")
+    let kind = vm.class_object(BASIC_FILE_ATTRIBUTES)
+    let about = file_trees.read_attributes(mut vm, path, kind, NULL)!
+    assert(file_trees.attribute_size(vm, about)! == 5 and file_trees.attribute_file(vm, about)! and not file_trees.attribute_folder(vm, about)!)
+    let time = file_trees.last_modified_time(mut vm, path, NULL)!
+    is(shown(mut vm, time), "2023-11-14T22:13:20Z", "its time")
+    assert(file_trees.time_to_millis(vm, time)! == 1700000000000)
+    let posix = vm.class_object(POSIX_FILE_ATTRIBUTES)
+    if let err(e) = file_trees.read_attributes(mut vm, path, posix, NULL) {
+        is(told(mut vm, e), String("java.lang.UnsupportedOperationException"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let o23 = new_path(mut vm, "gone")
+    if let err(e) = file_trees.last_modified_time(mut vm, o23, NULL) {
+        is(told(mut vm, e), String("java.nio.file.NoSuchFileException: gone"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let o24 = t(mut vm, "size")
+    let o25 = file_trees.read_named(mut vm, path, o24, NULL)!
+    is(shown(mut vm, o25), "\{size=5\}", "by name")
+    let days = time_unit(mut vm, "DAYS")!
+    let ms = time_unit(mut vm, "MILLISECONDS")!
+    let early = file_trees.time_from_unit(mut vm, -1, ms)!
+    is(shown(mut vm, early), "1969-12-31T23:59:59.999Z", "before 1970")
+    assert(file_trees.time_to_unit(vm, time, days)! == 19675 and file_trees.time_to_unit(vm, early, days)! == -1 and file_trees.time_to_unit(vm, early, ms)! == -1)
+    let o26 = file_trees.time_from_millis(mut vm, 1700000000000)
+    assert(file_trees.time_compare(vm, early, time)! < 0 and file_trees.time_equals(vm, time, o26)!)
+}
+
+fn note(vm: mut Vm, what: str, path: Ref) {
+    let text = path_text(vm, path)!
+    vm.host.done.push("{what} {text}")
+}
+
+fn before(vm: mut Vm, _this: Ref, path: Ref, _about: Ref) -> Ref ! Thrown {
+    note(mut vm, "into", path)
+    let text = try path_text(vm, path)
+    return file_trees.visit_result(mut vm, if text.ends_with("skipped") { "SKIP_SUBTREE" } else { "CONTINUE" })
+}
+
+fn at_file(vm: mut Vm, _this: Ref, path: Ref, _about: Ref) -> Ref ! Thrown {
+    note(mut vm, "file", path)
+    let text = try path_text(vm, path)
+    return file_trees.visit_result(mut vm, if text.ends_with("last") { "SKIP_SIBLINGS" } else { "CONTINUE" })
+}
+
+fn after(vm: mut Vm, _this: Ref, path: Ref, _problem: Ref) -> Ref ! Thrown {
+    note(mut vm, "out of", path)
+    return file_trees.visit_result(mut vm, "CONTINUE")
+}
+
+fn trees(vm: mut Vm) {
+    for folder in ["tree/a/deep", "tree/b", "tree/skipped"] {
+        let o27 = new_path(mut vm, folder)
+        _ = create_directories(mut vm, o27, NULL)!
+    }
+    for file in ["tree/a/1", "tree/a/deep/2", "tree/b/last", "tree/b/never", "tree/skipped/3", "tree/z"] {
+        put(mut vm, file, "x")
+    }
+    let top = new_path(mut vm, "tree")
+    let visitor = vm.new_object(SIMPLE_FILE_VISITOR)
+    let hooks = (vm.hooks.visit_before, vm.hooks.visit_file, vm.hooks.visit_after)
+    vm.hooks.visit_before = before
+    vm.hooks.visit_file = at_file
+    vm.hooks.visit_after = after
+    vm.host.done.clear()
+    assert(file_trees.walk_tree(mut vm, top, visitor)! == top)
+    is(vm.host.done.join(", "), "into tree, into tree/a, file tree/a/1, into tree/a/deep, file tree/a/deep/2, out of tree/a/deep, out of tree/a, into tree/b, file tree/b/last, out of tree/b, into tree/skipped, file tree/z, out of tree", "the way through a tree")
+    vm.host.done.clear()
+    _ = file_trees.walk_tree_to(mut vm, top, NULL, 1, visitor)!
+    is(vm.host.done.join(", "), "into tree, file tree/a, file tree/b, file tree/skipped, file tree/z, out of tree", "one deep")
+    vm.host.done.clear()
+    vm.hooks.visit_before = hooks.0
+    vm.hooks.visit_file = hooks.1
+    vm.hooks.visit_after = hooks.2
+    // A SimpleFileVisitor throws what it's told of.
+    let o28 = new_path(mut vm, "gone")
+    if let err(e) = file_trees.walk_tree(mut vm, o28, visitor) {
+        is(told(mut vm, e), String("java.nio.file.NoSuchFileException: gone"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    _ = file_trees.walk_tree(mut vm, top, visitor)!
+
+    let o29 = t(mut vm, "\{a,z*\}")
+    let s = file_trees.directory_stream_glob(mut vm, top, o29)!
+    let it = file_trees.stream_iterator(mut vm, s)!
+    var names: List<String> = []
+    while (vm.hooks.has_next)(mut vm, it)! != 0 {
+        let p = (vm.hooks.next)(mut vm, it)!
+        names.push(path_text(vm, p)!)
+    }
+    is(names.join(","), "tree/a,tree/z", "a folder by a glob")
+    if let err(e) = file_trees.stream_iterator(mut vm, s) {
+        is(told(mut vm, e), String("java.lang.IllegalStateException: Iterator already obtained"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let o30 = new_path(mut vm, "tree/z")
+    if let err(e) = file_trees.directory_stream(mut vm, o30) {
+        is(told(mut vm, e), String("java.nio.file.NotDirectoryException: tree/z"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}
+
+fn temporary(vm: mut Vm) {
+    let o31 = t(mut vm, "download")
+    let f = file_trees.file_temp(mut vm, o31, NULL)!
+    let path = file_path(vm, f)!
+    assert(path.starts_with("/tmp/download") and path.ends_with(".tmp"), path)
+    write_path(mut vm, path, "new".to_bytes(), false)!
+    let o32 = file_systems.file_to_uri(mut vm, f)!
+    is(shown(mut vm, o32), "file:{path}", "its address")
+    // It's in memory until it's moved to where it belongs.
+    assert(not vm.host.files.contains(path))
+    let o33 = new_path(mut vm, path)
+    let o34 = new_path(mut vm, "moved.txt")
+    let o35 = options(mut vm, [])
+    _ = files_move(mut vm, o33, o34, o35)!
+    is(content(mut vm, "moved.txt"), "new", "moved")
+    assert(vm.disk.info(path) == none)
+    let o36 = t(mut vm, "ab")
+    if let err(e) = file_trees.file_temp(mut vm, o36, NULL) {
+        is(told(mut vm, e), String("java.lang.IllegalArgumentException: Prefix string \"ab\" too short: length must be at least 3"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let o37 = t(mut vm, "work")
+    let folder = file_trees.create_temp_folder(mut vm, o37, NULL)!
+    let inside = "{path_text(vm, folder)!}/a.txt"
+    write_path(mut vm, inside, [1], false)!
+    assert(read_path(mut vm, inside)! == [1])
+    let o38 = new_path(mut vm, "tree")
+    let o39 = t(mut vm, ".yml")
+    let in_place = file_trees.create_temp_in(mut vm, o38, NULL, o39, NULL)!
+    assert(path_text(vm, in_place)!.starts_with("tree/") and path_text(vm, in_place)!.ends_with(".yml"))
+    put(mut vm, "bye.txt", "x")
+    let o40 = new_file(mut vm, "bye.txt")
+    file_systems.delete_on_exit(mut vm, o40)!
+    file_systems.at_exit(mut vm)
+    assert(not vm.host.files.contains("bye.txt"))
+}
+
+fn addresses(vm: mut Vm) {
+    put(mut vm, "my file+å.txt", "x")
+    let f = new_file(mut vm, "my file+å.txt")
+    let o41 = file_systems.file_to_uri(mut vm, f)!
+    is(shown(mut vm, o41), "file:/server/my%20file+å.txt", "a File's")
+    let p = new_path(mut vm, "my file+å.txt")
+    let uri = file_systems.path_to_uri(mut vm, p)!
+    is(shown(mut vm, uri), "file:///server/my%20file+%C3%A5.txt", "a Path's")
+    let o42 = file_systems.path_of_uri(mut vm, uri)!
+    is(path_text(vm, o42)!, "/server/my file+å.txt", "and back")
+    let o43 = new_file(mut vm, "tree")
+    let o44 = file_systems.file_to_uri(mut vm, o43)!
+    is(shown(mut vm, o44), "file:/server/tree/", "a folder's")
+    let g = vm.new_object(FILE)
+    file_systems.file_init_uri(mut vm, g, uri)!
+    is(file_path(vm, g)!, "/server/my file+å.txt", "a File from one")
+    let o45 = new_uri(mut vm, "http://a/b")!
+    if let err(e) = file_systems.file_init_uri(mut vm, g, o45) {
+        is(told(mut vm, e), String("java.lang.IllegalArgumentException: URI scheme is not \"file\""), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    let o46 = new_uri(mut vm, "a/b")!
+    if let err(e) = file_systems.path_of_uri(mut vm, o46) {
+        is(told(mut vm, e), String("java.lang.IllegalArgumentException: Missing scheme"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}
+
+fn patterns(vm: mut Vm) {
+    let system = file_systems.default_system(mut vm)
+    let o47 = t(mut vm, "glob:**/*.\{yml,json\}")
+    let m = file_systems.path_matcher(mut vm, system, o47)!
+    let o48 = new_path(mut vm, "a/b/c.yml")
+    assert(file_systems.matcher_matches(mut vm, m, o48)!)
+    let o49 = new_path(mut vm, "c.yml")
+    assert(not file_systems.matcher_matches(mut vm, m, o49)!)
+    let o50 = t(mut vm, "regex:[a-c]+")
+    let r = file_systems.path_matcher(mut vm, system, o50)!
+    let o51 = new_path(mut vm, "abc")
+    assert(file_systems.matcher_matches(mut vm, r, o51)!)
+    let o52 = t(mut vm, "x:y")
+    if let err(e) = file_systems.path_matcher(mut vm, system, o52) {
+        is(told(mut vm, e), String("java.lang.UnsupportedOperationException: Syntax 'x' not recognized"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}
+
+fn seen(vm: mut Vm, key: Ref) -> String {
+    let events = file_systems.key_events(mut vm, key)!
+    var out: List<String> = []
+    for i in 0..(vm.hooks.size)(mut vm, events)! {
+        let e = (vm.hooks.get_at)(mut vm, events, i)!
+        let o53 = file_systems.event_of_kind(vm, e)!
+        let kind = shown(mut vm, o53)
+        out.push("{kind} {path_text(vm, file_systems.event_file(vm, e)!)!} {file_systems.event_count(vm, e)!}")
+    }
+    return out.join(", ")
+}
+
+fn watching(vm: mut Vm) {
+    let o54 = new_path(mut vm, "watched")
+    _ = create_directories(mut vm, o54, NULL)!
+    put(mut vm, "watched/old.yml", "a")
+    put(mut vm, "watched/gone.yml", "a")
+    let service = file_systems.new_watch_service(mut vm, NULL)
+    var kinds: List<Ref> = []
+    for k in ["ENTRY_CREATE", "ENTRY_DELETE", "ENTRY_MODIFY"] {
+        kinds.push(file_systems.event_kind(mut vm, k))
+    }
+    let all = vm.new_array_of(WATCH_KIND_ARRAY, kinds)
+    let folder = new_path(mut vm, "watched")
+    let key = file_systems.watch(mut vm, folder, service, all)!
+    assert(file_systems.service_poll(mut vm, service)! == NULL)
+    put(mut vm, "watched/old.yml", "ab")
+    put(mut vm, "watched/new.yml", "x")
+    let o55 = new_file(mut vm, "watched/gone.yml")
+    assert(delete(mut vm, o55)!)
+    assert(file_systems.service_poll(mut vm, service)! == key)
+    is(seen(mut vm, key), "ENTRY_CREATE new.yml 1, ENTRY_MODIFY new.yml 1, ENTRY_MODIFY old.yml 1, ENTRY_DELETE gone.yml 1", "what changed")
+    // It isn't given again before it's reset.
+    put(mut vm, "watched/old.yml", "abc")
+    assert(file_systems.service_poll(mut vm, service)! == NULL)
+    assert(file_systems.key_reset(mut vm, key)! and file_systems.service_poll(mut vm, service)! == key)
+    is(seen(mut vm, key), "ENTRY_MODIFY old.yml 1", "after a reset")
+    file_systems.service_close(mut vm, service)!
+    assert(not file_systems.key_reset(mut vm, key)!)
+    if let err(e) = file_systems.service_poll(mut vm, service) {
+        is(told(mut vm, e), String("java.nio.file.ClosedWatchServiceException"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}

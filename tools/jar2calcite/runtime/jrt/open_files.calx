@@ -1,0 +1,1099 @@
+module jrt.open_files
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{give_bytes, new_mapped, one_of, position as buffer_position, remaining, set_limit, set_position, take_bytes, wrap, wrap_bytes, wrap_part}
+import jrt.charsets.{Coding, byte_array, decode_as, encode_as, signed, units_of, unsigned}
+import jrt.classes.{BYTE_ARRAY, CHANNEL_READER, CHANNEL_WRITER, CLOSED_CHANNEL_EXCEPTION, EOFEXCEPTION, FILE_ALREADY_EXISTS_EXCEPTION, FILE_CHANNEL_IMPL, FILE_DESCRIPTOR, FILE_LOCK_IMPL, FILE_SYSTEM_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, IN_FROM_CHANNEL, IOEXCEPTION, NON_READABLE_CHANNEL_EXCEPTION, NON_WRITABLE_CHANNEL_EXCEPTION, NO_SUCH_FILE_EXCEPTION, MAP_MODE, OPEN_FILE, OUT_TO_CHANNEL, OVERLAPPING_FILE_LOCK_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, UTFDATA_FORMAT_EXCEPTION}
+import jrt.data.{Data}
+import jrt.files.{at_path, disk_delete_file, disk_write_file, failed, failure, file_path, has_option, host_path, names_given, path_text, read_file, read_path, write_path}
+import jrt.streams_io.{put_bytes}
+import jrt.vm.{Vm}
+import std.text.mutf8.{decode as decode_mutf8, encode as encode_mutf8}
+
+// A file that's read and written anywhere in it: `RandomAccessFile`, `FileChannel`, and the channels around streams.
+//
+// The host reads a file whole, and writes one whole or adds to its end. So an open file has a copy here. A
+// change goes to the host at once, as in Java, and the copy is read again when the file isn't as it was.
+
+// An open file's path, and its numbers.
+const PATH: usize = 0
+const POS: usize = 0
+const FLAGS: usize = 1
+const CLOSED: usize = 2
+const SIZE: usize = 3
+const TIME: usize = 4
+
+const READS: i32 = 1
+const WRITES: i32 = 2
+const ADDS: i32 = 4
+const DELETES: i32 = 8
+
+// What a `RandomAccessFile` and a channel have.
+const FILE: usize = 0
+const CHANNEL: usize = 1
+const LOCK: usize = 1
+
+fn bare(vm: mut Vm, class: i32) -> Thrown {
+    return Thrown.Ex(vm.new_object(class))
+}
+
+fn illegal(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+fn new_open(vm: mut Vm, path: String, bytes: List<u8>, flags: i32) -> Ref {
+    let f = vm.new_object(OPEN_FILE)
+    let text = vm.new_text(path.copy())
+    vm.put_r(f, PATH, text)
+    vm.put_i(f, FLAGS, flags)
+    vm.set_data(f, Data.Bytes(signed(bytes)))
+    note(mut vm, f, path)
+    return f
+}
+
+// Remembers how the file is now.
+fn note(vm: mut Vm, f: Ref, path: String) {
+    if let i = at_path(vm, path) {
+        vm.put_l(f, SIZE, i.size)
+        vm.put_l(f, TIME, i.modified)
+    }
+}
+
+// Reads it again if something else has changed it. One that's gone stays as it was, as Unix keeps it.
+fn refresh(vm: mut Vm, f: Ref) ! Thrown {
+    let path = try vm.text(vm.peek_r(f, PATH))
+    let i = at_path(vm, path) else return
+    if i.size == vm.peek_l(f, SIZE) and i.modified == vm.peek_l(f, TIME) {
+        return
+    }
+    let bytes = try read_file(mut vm, path)
+    vm.set_data(f, Data.Bytes(signed(bytes)))
+    note(mut vm, f, path)
+}
+
+fn size_of(vm: Vm, f: Ref) -> i64 {
+    if let Bytes(xs) = vm.objects[f.page()].value[f.slot()].data {
+        return i64.wrap(xs.len())
+    }
+    return 0
+}
+
+// At most `n` bytes from `at` on.
+fn read_at(vm: Vm, f: Ref, at: i64, n: i64) -> List<u8> {
+    let size = size_of(vm, f)
+    if at >= size or n <= 0 {
+        return []
+    }
+    let end = if n < size - at { at + n } else { size }
+    if let Bytes(xs) = vm.objects[f.page()].value[f.slot()].data {
+        return unsigned(xs[usize.wrap(at)..usize.wrap(end)])
+    }
+    return []
+}
+
+fn is_there(vm: Vm, path: String) -> bool {
+    return at_path(vm, path) != none
+}
+
+// Puts the bytes at `at`, past the end too, where zeros fill what's between.
+fn write_at(vm: mut Vm, f: Ref, at: i64, bytes: List<u8>) ! Thrown {
+    if bytes.is_empty() {
+        return
+    }
+    try refresh(mut vm, f)
+    let size = size_of(vm, f)
+    if at > i64(i32.MAX) - i64.wrap(bytes.len()) {
+        fail vm.raise(IOEXCEPTION, "File too large")
+    }
+    let from = usize.wrap(at)
+    var added: List<u8> = []
+    if let Bytes(xs) = mut vm.objects[f.page()].value[f.slot()].data {
+        while xs.len() < from {
+            xs.push(0)
+            added.push(0)
+        }
+        for (i, b) in bytes.enumerate() {
+            if from + i < xs.len() {
+                xs[from + i] = i8.wrap(b)
+            } else {
+                xs.push(i8.wrap(b))
+            }
+        }
+    }
+    let path = try vm.text(vm.peek_r(f, PATH))
+    if not is_there(vm, path) {
+        return
+    }
+    if at >= size {
+        added.extend(bytes)
+        try store(mut vm, path, added, true)
+    } else {
+        try store_whole(mut vm, f, path)
+    }
+    note(mut vm, f, path)
+}
+
+fn store(vm: mut Vm, path: String, bytes: List<u8>, append: bool) ! Thrown {
+    let to = host_path(vm, path)
+    if let err(e) = disk_write_file(mut vm, to, bytes, append) {
+        fail failed(mut vm, path, e)
+    }
+}
+
+fn store_whole(vm: mut Vm, f: Ref, path: String) ! Thrown {
+    let all = read_at(vm, f, 0, i64.MAX)
+    try store(mut vm, path, all, false)
+}
+
+fn set_size(vm: mut Vm, f: Ref, size: i64) ! Thrown {
+    try refresh(mut vm, f)
+    let had = size_of(vm, f)
+    if size > had {
+        // Only the last byte needs to be there for the rest to be zeros.
+        try write_at(mut vm, f, size - 1, [0])
+    } else if size < had {
+        if let Bytes(xs) = mut vm.objects[f.page()].value[f.slot()].data {
+            xs.truncate(usize.wrap(size))
+        }
+        let path = try vm.text(vm.peek_r(f, PATH))
+        if is_there(vm, path) {
+            try store_whole(mut vm, f, path)
+            note(mut vm, f, path)
+        }
+    }
+}
+
+fn close_file(vm: mut Vm, f: Ref) ! Thrown {
+    if vm.peek_i(f, CLOSED) != 0 {
+        return
+    }
+    vm.put_i(f, CLOSED, 1)
+    vm.set_data(f, Data.Bytes([]))
+    if vm.peek_i(f, FLAGS) & DELETES != 0 {
+        let path = try vm.text(vm.peek_r(f, PATH))
+        let at = host_path(vm, path)
+        _ = disk_delete_file(mut vm, at)
+    }
+}
+
+// java.io.RandomAccessFile
+
+//@ java/io/RandomAccessFile.<init>(Ljava/io/File;Ljava/lang/String;)V
+pub fn random_init(vm: mut Vm, this: Ref, file: Ref, mode: Ref) ! Thrown {
+    let path = try file_path(vm, file)
+    try open_random(mut vm, this, path, mode)
+}
+
+//@ java/io/RandomAccessFile.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn random_init_text(vm: mut Vm, this: Ref, path: Ref, mode: Ref) ! Thrown {
+    let text = try vm.text(path)
+    try open_random(mut vm, this, text, mode)
+}
+
+fn open_random(vm: mut Vm, this: Ref, path: String, mode: Ref) ! Thrown {
+    let how = try vm.text(mode)
+    if how != "r" and how != "rw" and how != "rws" and how != "rwd" {
+        fail illegal(mut vm, "Illegal mode \"{how}\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\"")
+    }
+    if how != "r" and not is_there(vm, path) {
+        try write_path(mut vm, path, [], true)
+    }
+    let bytes = try read_path(mut vm, path)
+    let f = new_open(mut vm, path, bytes, if how == "r" { READS } else { READS | WRITES })
+    vm.put_r(this, FILE, f)
+}
+
+// The open file behind it, which has to be open still.
+fn opened(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let f = try vm.get_r(this, FILE)
+    if vm.peek_i(f, CLOSED) != 0 {
+        fail vm.raise(IOEXCEPTION, "Stream Closed")
+    }
+    return f
+}
+
+// The next bytes, at most `n` of them.
+fn next_bytes(vm: mut Vm, this: Ref, n: i32) -> List<u8> ! Thrown {
+    let f = try opened(mut vm, this)
+    try refresh(mut vm, f)
+    let at = vm.peek_l(f, POS)
+    let got = read_at(vm, f, at, i64(n))
+    vm.put_l(f, POS, at + i64.wrap(got.len()))
+    return got
+}
+
+fn exactly(vm: mut Vm, this: Ref, n: i32) -> List<u8> ! Thrown {
+    let got = try next_bytes(mut vm, this, n)
+    if got.len() < usize.wrap(n) {
+        fail bare(mut vm, EOFEXCEPTION)
+    }
+    return got
+}
+
+fn put_next(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    let f = try opened(mut vm, this)
+    if vm.peek_i(f, FLAGS) & WRITES == 0 {
+        fail vm.raise(IOEXCEPTION, "Bad file descriptor")
+    }
+    let at = vm.peek_l(f, POS)
+    try write_at(mut vm, f, at, bytes)
+    vm.put_l(f, POS, at + i64.wrap(bytes.len()))
+}
+
+fn check_part(vm: mut Vm, array: Ref, off: i32, len: i32) ! Thrown {
+    let size = try vm.array_length(array)
+    if off < 0 or len < 0 or off > size - len {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{off}, {off} + {len}) out of bounds for length {size}")
+    }
+}
+
+fn put_in(vm: mut Vm, to: Ref, off: i32, bytes: List<u8>) {
+    if let Bytes(xs) = mut vm.objects[to.page()].value[to.slot()].data {
+        for (i, b) in bytes.enumerate() {
+            xs[usize.wrap(off) + i] = i8.wrap(b)
+        }
+    }
+}
+
+//@ java/io/RandomAccessFile.read()I
+pub fn random_read(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let got = try next_bytes(mut vm, this, 1)
+    return if got.is_empty() { -1 } else { i32(got[0]) }
+}
+
+//@ java/io/RandomAccessFile.read([BII)I
+pub fn random_read_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    try check_part(mut vm, to, off, len)
+    if len == 0 {
+        return 0
+    }
+    let got = try next_bytes(mut vm, this, len)
+    put_in(mut vm, to, off, got)
+    return if got.is_empty() { -1 } else { i32.wrap(got.len()) }
+}
+
+//@ java/io/RandomAccessFile.read([B)I
+pub fn random_read_array(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    let n = try vm.array_length(to)
+    return try random_read_part(mut vm, this, to, 0, n)
+}
+
+//@ java/io/RandomAccessFile.readFully([BII)V
+pub fn random_read_fully(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) ! Thrown {
+    try check_part(mut vm, to, off, len)
+    let got = try exactly(mut vm, this, len)
+    put_in(mut vm, to, off, got)
+}
+
+//@ java/io/RandomAccessFile.readFully([B)V
+pub fn random_read_whole(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let n = try vm.array_length(to)
+    try random_read_fully(mut vm, this, to, 0, n)
+}
+
+//@ java/io/RandomAccessFile.skipBytes(I)I
+pub fn random_skip(vm: mut Vm, this: Ref, n: i32) -> i32 ! Thrown {
+    let f = try opened(mut vm, this)
+    try refresh(mut vm, f)
+    let at = vm.peek_l(f, POS)
+    let left = size_of(vm, f) - at
+    if n <= 0 or left <= 0 {
+        return 0
+    }
+    let by = if i64(n) < left { i64(n) } else { left }
+    vm.put_l(f, POS, at + by)
+    return i32.wrap(by)
+}
+
+//@ java/io/RandomAccessFile.getFilePointer()J
+pub fn random_position(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let f = try opened(mut vm, this)
+    return vm.peek_l(f, POS)
+}
+
+//@ java/io/RandomAccessFile.seek(J)V
+pub fn random_seek(vm: mut Vm, this: Ref, at: i64) ! Thrown {
+    if at < 0 {
+        fail vm.raise(IOEXCEPTION, "Negative seek offset")
+    }
+    let f = try opened(mut vm, this)
+    vm.put_l(f, POS, at)
+}
+
+//@ java/io/RandomAccessFile.length()J
+pub fn random_length(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let f = try opened(mut vm, this)
+    try refresh(mut vm, f)
+    return size_of(vm, f)
+}
+
+//@ java/io/RandomAccessFile.setLength(J)V
+pub fn random_set_length(vm: mut Vm, this: Ref, size: i64) ! Thrown {
+    let f = try opened(mut vm, this)
+    if vm.peek_i(f, FLAGS) & WRITES == 0 or size < 0 {
+        fail vm.raise(IOEXCEPTION, "Invalid argument")
+    }
+    try set_size(mut vm, f, size)
+    if vm.peek_l(f, POS) > size {
+        vm.put_l(f, POS, size)
+    }
+}
+
+//@ java/io/RandomAccessFile.close()V
+pub fn random_close(vm: mut Vm, this: Ref) ! Thrown {
+    let f = try vm.get_r(this, FILE)
+    try close_file(mut vm, f)
+}
+
+//@ java/io/RandomAccessFile.write(I)V
+//@ java/io/RandomAccessFile.writeByte(I)V
+pub fn random_write(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    try put_next(mut vm, this, [u8.wrap(b)])
+}
+
+//@ java/io/RandomAccessFile.write([BII)V
+pub fn random_write_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    try check_part(mut vm, from, off, len)
+    let bytes = try byte_array(vm, from)
+    try put_next(mut vm, this, bytes[usize.wrap(off)..usize.wrap(off + len)])
+}
+
+//@ java/io/RandomAccessFile.write([B)V
+pub fn random_write_array(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try byte_array(vm, from)
+    try put_next(mut vm, this, bytes)
+}
+
+fn number(vm: mut Vm, this: Ref, n: i32) -> i64 ! Thrown {
+    var v = 0i64
+    for b in try exactly(mut vm, this, n) {
+        v = v << 8 | i64(b)
+    }
+    return v
+}
+
+fn put_number(vm: mut Vm, this: Ref, v: i64, n: i32) ! Thrown {
+    var bytes: List<u8> = []
+    for i in (0..n).rev() {
+        bytes.push(u8.wrap(v >> (i * 8)))
+    }
+    try put_next(mut vm, this, bytes)
+}
+
+//@ java/io/RandomAccessFile.readBoolean()Z
+pub fn random_boolean(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try number(mut vm, this, 1)) != 0
+}
+
+//@ java/io/RandomAccessFile.readByte()B
+pub fn random_byte(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try number(mut vm, this, 1))
+}
+
+//@ java/io/RandomAccessFile.readUnsignedByte()I
+pub fn random_unsigned_byte(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try number(mut vm, this, 1))
+}
+
+//@ java/io/RandomAccessFile.readShort()S
+pub fn random_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try number(mut vm, this, 2))
+}
+
+//@ java/io/RandomAccessFile.readUnsignedShort()I
+pub fn random_unsigned_short(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try number(mut vm, this, 2))
+}
+
+//@ java/io/RandomAccessFile.readChar()C
+pub fn random_char(vm: mut Vm, this: Ref) -> u16 ! Thrown {
+    return u16.wrap(try number(mut vm, this, 2))
+}
+
+//@ java/io/RandomAccessFile.readInt()I
+pub fn random_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try number(mut vm, this, 4))
+}
+
+//@ java/io/RandomAccessFile.readLong()J
+pub fn random_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try number(mut vm, this, 8)
+}
+
+//@ java/io/RandomAccessFile.readFloat()F
+pub fn random_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try number(mut vm, this, 4)))
+}
+
+//@ java/io/RandomAccessFile.readDouble()D
+pub fn random_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try number(mut vm, this, 8)))
+}
+
+//@ java/io/RandomAccessFile.readUTF()Ljava/lang/String;
+pub fn random_utf(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = i32.wrap(try number(mut vm, this, 2))
+    let bytes = try exactly(mut vm, this, n)
+    match decode_mutf8(bytes, 0, bytes.len()) {
+        ok(text) => return vm.new_text(text),
+        err(_) => fail vm.raise(UTFDATA_FORMAT_EXCEPTION, "malformed input"),
+    }
+}
+
+//@ java/io/RandomAccessFile.readLine()Ljava/lang/String;
+pub fn random_line(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let f = try opened(mut vm, this)
+    try refresh(mut vm, f)
+    let at = vm.peek_l(f, POS)
+    // A line is mostly short, so it's looked for a piece at a time.
+    var line: List<u8> = []
+    var next = at
+    loop {
+        let part = read_at(vm, f, next, 256)
+        if part.is_empty() {
+            break
+        }
+        if let end = part.position(|b| b == b'\n' or b == b'\r') {
+            line.extend(part[..end])
+            next += i64.wrap(end) + 1
+            if part[end] == b'\r' and read_at(vm, f, next, 1) == [b'\n'] {
+                next += 1
+            }
+            break
+        }
+        next += i64.wrap(part.len())
+        line.extend(part)
+    }
+    if next == at {
+        return NULL
+    }
+    vm.put_l(f, POS, next)
+    return vm.new_text(decode_as(line, Coding.Latin1))
+}
+
+//@ java/io/RandomAccessFile.writeBoolean(Z)V
+pub fn random_put_boolean(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try put_number(mut vm, this, if v { 1 } else { 0 }, 1)
+}
+
+//@ java/io/RandomAccessFile.writeShort(I)V
+//@ java/io/RandomAccessFile.writeChar(I)V
+pub fn random_put_short(vm: mut Vm, this: Ref, v: i32) ! Thrown {
+    try put_number(mut vm, this, i64(v), 2)
+}
+
+//@ java/io/RandomAccessFile.writeInt(I)V
+pub fn random_put_int(vm: mut Vm, this: Ref, v: i32) ! Thrown {
+    try put_number(mut vm, this, i64(v), 4)
+}
+
+//@ java/io/RandomAccessFile.writeLong(J)V
+pub fn random_put_long(vm: mut Vm, this: Ref, v: i64) ! Thrown {
+    try put_number(mut vm, this, v, 8)
+}
+
+//@ java/io/RandomAccessFile.writeFloat(F)V
+pub fn random_put_float(vm: mut Vm, this: Ref, v: f32) ! Thrown {
+    try put_number(mut vm, this, i64(v.to_bits()), 4)
+}
+
+//@ java/io/RandomAccessFile.writeDouble(D)V
+pub fn random_put_double(vm: mut Vm, this: Ref, v: f64) ! Thrown {
+    try put_number(mut vm, this, i64.wrap(v.to_bits()), 8)
+}
+
+//@ java/io/RandomAccessFile.writeBytes(Ljava/lang/String;)V
+pub fn random_put_bytes(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let units = units_of(try vm.text(text))
+    try put_next(mut vm, this, units.map(|u| u8.wrap(u)))
+}
+
+//@ java/io/RandomAccessFile.writeChars(Ljava/lang/String;)V
+pub fn random_put_chars(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let bytes = encode_as(try vm.text(text), Coding.Utf16Big)
+    try put_next(mut vm, this, bytes)
+}
+
+//@ java/io/RandomAccessFile.writeUTF(Ljava/lang/String;)V
+pub fn random_put_utf(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    var body: List<u8> = []
+    encode_mutf8(try vm.text(text), mut body)
+    if body.len() > 65535 {
+        fail vm.raise(UTFDATA_FORMAT_EXCEPTION, "encoded string is too long: {body.len()} bytes")
+    }
+    var bytes: List<u8> = [u8.wrap(body.len() >> 8), u8.wrap(body.len())]
+    bytes.extend(body)
+    try put_next(mut vm, this, bytes)
+}
+
+// What's written is at the host already, so there's nothing for a sync to do.
+
+//@ java/io/RandomAccessFile.getFD()Ljava/io/FileDescriptor;
+//@ java/io/FileInputStream.getFD()Ljava/io/FileDescriptor;
+//@ java/io/FileOutputStream.getFD()Ljava/io/FileDescriptor;
+pub fn get_descriptor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_object(FILE_DESCRIPTOR)
+}
+
+//@ java/io/FileDescriptor.sync()V
+pub fn descriptor_sync(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/io/FileDescriptor.valid()Z
+pub fn descriptor_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+// java.nio.channels.FileChannel. refs: the open file, and the lock it has. The file's place is the channel's.
+
+fn new_channel(vm: mut Vm, f: Ref) -> Ref {
+    let c = vm.new_object(FILE_CHANNEL_IMPL)
+    vm.put_r(c, FILE, f)
+    return c
+}
+
+//@ java/io/RandomAccessFile.getChannel()Ljava/nio/channels/FileChannel;
+pub fn random_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CHANNEL)
+    if had != NULL {
+        return had
+    }
+    let f = vm.peek_r(this, FILE)
+    let made = new_channel(mut vm, f)
+    vm.put_r(this, CHANNEL, made)
+    return made
+}
+
+//@ java/io/FileInputStream.getChannel()Ljava/nio/channels/FileChannel;
+pub fn input_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try vm.text(try vm.get_r(this, 0))
+    let at = vm.peek_l(this, 0)
+    let bytes = try read_path(mut vm, path)
+    let f = new_open(mut vm, path, bytes, READS)
+    vm.put_l(f, POS, at)
+    return new_channel(mut vm, f)
+}
+
+//@ java/io/FileOutputStream.getChannel()Ljava/nio/channels/FileChannel;
+pub fn output_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try vm.text(try vm.get_r(this, 0))
+    let bytes = try read_path(mut vm, path)
+    let f = new_open(mut vm, path, bytes, WRITES)
+    vm.put_l(f, POS, i64.wrap(bytes.len()))
+    return new_channel(mut vm, f)
+}
+
+fn open_channel(vm: mut Vm, path: String, given: List<String>) -> Ref ! Thrown {
+    let adds = has_option(given, "APPEND")
+    let writes = adds or has_option(given, "WRITE")
+    let reads = has_option(given, "READ") or not writes
+    if adds and has_option(given, "READ") {
+        fail illegal(mut vm, "READ + APPEND not allowed")
+    }
+    if adds and has_option(given, "TRUNCATE_EXISTING") {
+        fail illegal(mut vm, "APPEND + TRUNCATE_EXISTING not allowed")
+    }
+    let is_new = has_option(given, "CREATE_NEW")
+    if let i = at_path(vm, path) {
+        if writes and is_new {
+            fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, path, "", "")
+        }
+        if writes and i.is_folder {
+            fail failure(mut vm, FILE_SYSTEM_EXCEPTION, path, "", "Is a directory")
+        }
+        if writes and i.size > 0 and has_option(given, "TRUNCATE_EXISTING") {
+            try store(mut vm, path, [], false)
+        }
+    } else if writes and (is_new or has_option(given, "CREATE")) {
+        try store(mut vm, path, [], false)
+    } else {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
+    }
+    let bytes = try read_file(mut vm, path)
+    var flags = if reads { READS } else { 0 }
+    if writes {
+        flags |= WRITES
+    }
+    if adds {
+        flags |= ADDS
+    }
+    if has_option(given, "DELETE_ON_CLOSE") {
+        flags |= DELETES
+    }
+    let f = new_open(mut vm, path, bytes, flags)
+    return new_channel(mut vm, f)
+}
+
+//@ java/nio/channels/FileChannel.open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;
+//@ java/nio/file/Files.newByteChannel(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/SeekableByteChannel;
+pub fn channel_open(vm: mut Vm, path: Ref, options: Ref) -> Ref ! Thrown {
+    let text = try path_text(vm, path)
+    let given = try names_given(vm, options)
+    return try open_channel(mut vm, text, given)
+}
+
+//@ java/nio/channels/FileChannel.open(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/FileChannel;
+//@ java/nio/file/Files.newByteChannel(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/SeekableByteChannel;
+pub fn channel_open_set(vm: mut Vm, path: Ref, options: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let all = try (vm.hooks.to_array)(mut vm, options)
+    return try channel_open(mut vm, path, all)
+}
+
+// The channel's file, if the channel is open and may do it.
+fn channel_file(vm: mut Vm, this: Ref, need: i32) -> Ref ! Thrown {
+    let f = try vm.get_r(this, FILE)
+    if vm.peek_i(f, CLOSED) != 0 {
+        fail bare(mut vm, CLOSED_CHANNEL_EXCEPTION)
+    }
+    if vm.peek_i(f, FLAGS) & need != need {
+        fail bare(mut vm, if need == READS { NON_READABLE_CHANNEL_EXCEPTION } else { NON_WRITABLE_CHANNEL_EXCEPTION })
+    }
+    return f
+}
+
+fn read_into(vm: mut Vm, f: Ref, at: i64, to: Ref) -> i32 ! Thrown {
+    try refresh(mut vm, f)
+    let room = try remaining(vm, to)
+    if room == 0 {
+        return 0
+    }
+    let got = read_at(vm, f, at, i64(room))
+    if got.is_empty() {
+        return -1
+    }
+    try give_bytes(mut vm, to, got)
+    return i32.wrap(got.len())
+}
+
+//@ java/nio/channels/FileChannel.read(Ljava/nio/ByteBuffer;)I
+pub fn channel_read(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    try vm.not_null(to)
+    let f = try channel_file(mut vm, this, READS)
+    let at = vm.peek_l(f, POS)
+    let n = try read_into(mut vm, f, at, to)
+    if n > 0 {
+        vm.put_l(f, POS, at + i64(n))
+    }
+    return n
+}
+
+//@ java/nio/channels/FileChannel.read(Ljava/nio/ByteBuffer;J)I
+pub fn channel_read_at(vm: mut Vm, this: Ref, to: Ref, at: i64) -> i32 ! Thrown {
+    try vm.not_null(to)
+    if at < 0 {
+        fail illegal(mut vm, "Negative position")
+    }
+    let f = try channel_file(mut vm, this, READS)
+    return try read_into(mut vm, f, at, to)
+}
+
+//@ java/nio/channels/FileChannel.read([Ljava/nio/ByteBuffer;)J
+pub fn channel_read_all(vm: mut Vm, this: Ref, all: Ref) -> i64 ! Thrown {
+    var total = 0i64
+    for i in 0..try vm.array_length(all) {
+        let to = try vm.load_r(all, i)
+        let n = try channel_read(mut vm, this, to)
+        if n < 0 {
+            return if total == 0 { -1 } else { total }
+        }
+        total += i64(n)
+    }
+    return total
+}
+
+//@ java/nio/channels/FileChannel.write(Ljava/nio/ByteBuffer;)I
+pub fn channel_write(vm: mut Vm, this: Ref, from: Ref) -> i32 ! Thrown {
+    try vm.not_null(from)
+    let f = try channel_file(mut vm, this, WRITES)
+    if vm.peek_i(f, FLAGS) & ADDS != 0 {
+        try refresh(mut vm, f)
+        let end = size_of(vm, f)
+        vm.put_l(f, POS, end)
+    }
+    let at = vm.peek_l(f, POS)
+    let bytes = try take_bytes(mut vm, from, i32.MAX)
+    try write_at(mut vm, f, at, bytes)
+    vm.put_l(f, POS, at + i64.wrap(bytes.len()))
+    return i32.wrap(bytes.len())
+}
+
+//@ java/nio/channels/FileChannel.write(Ljava/nio/ByteBuffer;J)I
+pub fn channel_write_at(vm: mut Vm, this: Ref, from: Ref, at: i64) -> i32 ! Thrown {
+    try vm.not_null(from)
+    if at < 0 {
+        fail illegal(mut vm, "Negative position")
+    }
+    let f = try channel_file(mut vm, this, WRITES)
+    let bytes = try take_bytes(mut vm, from, i32.MAX)
+    try write_at(mut vm, f, at, bytes)
+    return i32.wrap(bytes.len())
+}
+
+//@ java/nio/channels/FileChannel.write([Ljava/nio/ByteBuffer;)J
+pub fn channel_write_all(vm: mut Vm, this: Ref, all: Ref) -> i64 ! Thrown {
+    var total = 0i64
+    for i in 0..try vm.array_length(all) {
+        let from = try vm.load_r(all, i)
+        total += i64(try channel_write(mut vm, this, from))
+    }
+    return total
+}
+
+//@ java/nio/channels/FileChannel.position()J
+pub fn channel_position(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let f = try channel_file(mut vm, this, 0)
+    return vm.peek_l(f, POS)
+}
+
+//@ java/nio/channels/FileChannel.position(J)Ljava/nio/channels/FileChannel;
+//@ java/nio/channels/FileChannel.position(J)Ljava/nio/channels/SeekableByteChannel;
+pub fn channel_seek(vm: mut Vm, this: Ref, at: i64) -> Ref ! Thrown {
+    let f = try channel_file(mut vm, this, 0)
+    if at < 0 {
+        fail bare(mut vm, ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    vm.put_l(f, POS, at)
+    return this
+}
+
+//@ java/nio/channels/FileChannel.size()J
+pub fn channel_size(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let f = try channel_file(mut vm, this, 0)
+    try refresh(mut vm, f)
+    return size_of(vm, f)
+}
+
+//@ java/nio/channels/FileChannel.truncate(J)Ljava/nio/channels/FileChannel;
+//@ java/nio/channels/FileChannel.truncate(J)Ljava/nio/channels/SeekableByteChannel;
+pub fn channel_truncate(vm: mut Vm, this: Ref, size: i64) -> Ref ! Thrown {
+    if size < 0 {
+        fail illegal(mut vm, "Negative size")
+    }
+    let f = try channel_file(mut vm, this, WRITES)
+    try refresh(mut vm, f)
+    if size < size_of(vm, f) {
+        try set_size(mut vm, f, size)
+    }
+    if vm.peek_l(f, POS) > size {
+        vm.put_l(f, POS, size)
+    }
+    return this
+}
+
+//@ java/nio/channels/FileChannel.force(Z)V
+pub fn channel_force(vm: mut Vm, this: Ref, _all: bool) ! Thrown {
+    _ = try channel_file(mut vm, this, 0)
+}
+
+//@ java/nio/channels/FileChannel.isOpen()Z
+pub fn channel_is_open(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.peek_i(try vm.get_r(this, FILE), CLOSED) == 0
+}
+
+//@ java/nio/channels/FileChannel.close()V
+pub fn channel_close(vm: mut Vm, this: Ref) ! Thrown {
+    let f = try vm.get_r(this, FILE)
+    try close_file(mut vm, f)
+    vm.put_r(this, LOCK, NULL)
+}
+
+//@ java/nio/channels/FileChannel.transferTo(JJLjava/nio/channels/WritableByteChannel;)J
+pub fn channel_transfer_to(vm: mut Vm, this: Ref, at: i64, count: i64, to: Ref) -> i64 ! Thrown {
+    try vm.not_null(to)
+    let f = try channel_file(mut vm, this, READS)
+    if at < 0 or count < 0 {
+        fail bare(mut vm, ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    try refresh(mut vm, f)
+    let bytes = read_at(vm, f, at, if count < i64(i32.MAX) { count } else { i64(i32.MAX) })
+    if bytes.is_empty() {
+        return 0
+    }
+    return i64(try put_channel(mut vm, to, bytes))
+}
+
+// Writes to any channel, and says how many it took.
+fn put_channel(vm: mut Vm, to: Ref, bytes: List<u8>) -> i32 ! Thrown {
+    let buffer = wrap_bytes(mut vm, bytes)
+    return try (vm.hooks.channel_write)(mut vm, to, buffer)
+}
+
+//@ java/nio/channels/FileChannel.transferFrom(Ljava/nio/channels/ReadableByteChannel;JJ)J
+pub fn channel_transfer_from(vm: mut Vm, this: Ref, from: Ref, at: i64, count: i64) -> i64 ! Thrown {
+    try vm.not_null(from)
+    let f = try channel_file(mut vm, this, WRITES)
+    if at < 0 or count < 0 {
+        fail bare(mut vm, ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    try refresh(mut vm, f)
+    if at > size_of(vm, f) {
+        return 0
+    }
+    let all = try drain_channel(mut vm, from, count)
+    try write_at(mut vm, f, at, all)
+    return i64.wrap(all.len())
+}
+
+// At most `most` bytes from any channel.
+fn drain_channel(vm: mut Vm, from: Ref, most: i64) -> List<u8> ! Thrown {
+    var all: List<u8> = []
+    let array = try vm.new_bytes(BYTE_ARRAY, 8192)
+    let buffer = try wrap(mut vm, array)
+    while i64.wrap(all.len()) < most {
+        _ = try set_position(mut vm, buffer, 0)
+        let left = most - i64.wrap(all.len())
+        _ = try set_limit(mut vm, buffer, if left < 8192 { i32.wrap(left) } else { 8192 })
+        if (try (vm.hooks.channel_read)(mut vm, from, buffer)) <= 0 {
+            break
+        }
+        let n = try buffer_position(vm, buffer)
+        if let Bytes(xs) = vm.objects[array.page()].value[array.slot()].data {
+            all.extend(unsigned(xs[..usize.wrap(n)]))
+        }
+    }
+    return all
+}
+
+//@ java/nio/channels/FileChannel$MapMode.*:Ljava/nio/channels/FileChannel$MapMode;
+pub fn map_mode(vm: mut Vm, name: String) -> Ref {
+    return one_of(mut vm, MAP_MODE, 3, match name {
+        "READ_ONLY" => 0,
+        "READ_WRITE" => 1,
+        _ => 2,
+    })
+}
+
+//@ java/nio/channels/FileChannel$MapMode.toString()Ljava/lang/String;
+pub fn map_mode_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let how = try vm.get_i(this, 0)
+    return vm.new_text(if how == 0 { "READ_ONLY" } else if how == 1 { "READ_WRITE" } else { "PRIVATE" })
+}
+
+//@ java/nio/channels/FileChannel.map(Ljava/nio/channels/FileChannel$MapMode;JJ)Ljava/nio/MappedByteBuffer;
+pub fn channel_map(vm: mut Vm, this: Ref, mode: Ref, at: i64, size: i64) -> Ref ! Thrown {
+    let how = try vm.get_i(mode, 0)
+    let f = try channel_file(mut vm, this, READS)
+    if at < 0 or size < 0 {
+        fail illegal(mut vm, if at < 0 { "Negative position" } else { "Negative size" })
+    }
+    if size > i64(i32.MAX) {
+        fail illegal(mut vm, "Size exceeds Integer.MAX_VALUE")
+    }
+    if how == 1 {
+        // Its changes would have to go to the file without a call that says so.
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "A file can't be mapped to write here")
+    }
+    try refresh(mut vm, f)
+    let bytes = read_at(vm, f, at, size)
+    if bytes.len() < usize.wrap(size) {
+        fail vm.raise(IOEXCEPTION, "Channel not open for writing - cannot extend file to required size")
+    }
+    return new_mapped(mut vm, bytes, how == 0)
+}
+
+//@ java/nio/MappedByteBuffer.load()Ljava/nio/MappedByteBuffer;
+//@ java/nio/MappedByteBuffer.force()Ljava/nio/MappedByteBuffer;
+pub fn mapped_same(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ java/nio/MappedByteBuffer.isLoaded()Z
+pub fn mapped_loaded(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+// Locks. Only this plugin has its files open, so one can always be had unless the channel has it already.
+
+fn lock(vm: mut Vm, this: Ref, from: i64, size: i64, shared: bool) -> Ref ! Thrown {
+    _ = try channel_file(mut vm, this, if shared { READS } else { WRITES })
+    if vm.peek_r(this, LOCK) != NULL {
+        fail bare(mut vm, OVERLAPPING_FILE_LOCK_EXCEPTION)
+    }
+    let o = vm.new_object(FILE_LOCK_IMPL)
+    vm.put_r(o, 0, this)
+    vm.put_l(o, 0, from)
+    vm.put_l(o, 1, size)
+    vm.put_i(o, 2, if shared { 1 } else { 0 })
+    vm.put_r(this, LOCK, o)
+    return o
+}
+
+//@ java/nio/channels/FileChannel.lock()Ljava/nio/channels/FileLock;
+//@ java/nio/channels/FileChannel.tryLock()Ljava/nio/channels/FileLock;
+pub fn channel_lock(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try lock(mut vm, this, 0, i64.MAX, false)
+}
+
+//@ java/nio/channels/FileChannel.lock(JJZ)Ljava/nio/channels/FileLock;
+//@ java/nio/channels/FileChannel.tryLock(JJZ)Ljava/nio/channels/FileLock;
+pub fn channel_lock_part(vm: mut Vm, this: Ref, from: i64, size: i64, shared: bool) -> Ref ! Thrown {
+    return try lock(mut vm, this, from, size, shared)
+}
+
+//@ java/nio/channels/FileLock.isValid()Z
+pub fn lock_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.peek_r(try vm.get_r(this, 0), LOCK) == this
+}
+
+//@ java/nio/channels/FileLock.release()V
+//@ java/nio/channels/FileLock.close()V
+pub fn lock_release(vm: mut Vm, this: Ref) ! Thrown {
+    let channel = try vm.get_r(this, 0)
+    if vm.peek_i(vm.peek_r(channel, FILE), CLOSED) != 0 {
+        fail bare(mut vm, CLOSED_CHANNEL_EXCEPTION)
+    }
+    if vm.peek_r(channel, LOCK) == this {
+        vm.put_r(channel, LOCK, NULL)
+    }
+}
+
+//@ java/nio/channels/FileLock.isShared()Z
+pub fn lock_shared(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 2)) != 0
+}
+
+//@ java/nio/channels/FileLock.position()J
+pub fn lock_position(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ java/nio/channels/FileLock.size()J
+pub fn lock_size(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 1)
+}
+
+//@ java/nio/channels/FileLock.channel()Ljava/nio/channels/FileChannel;
+//@ java/nio/channels/FileLock.acquiredBy()Ljava/nio/channels/Channel;
+pub fn lock_channel(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// java.nio.channels.Channels: a channel around a stream, and a stream around a channel. refs: what's inside.
+
+fn around(vm: mut Vm, class: i32, inner: Ref) -> Ref ! Thrown {
+    try vm.not_null(inner)
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, inner)
+    return o
+}
+
+//@ java/nio/channels/Channels.newChannel(Ljava/io/InputStream;)Ljava/nio/channels/ReadableByteChannel;
+pub fn channel_from_input(vm: mut Vm, stream: Ref) -> Ref ! Thrown {
+    return try around(mut vm, CHANNEL_READER, stream)
+}
+
+//@ java/nio/channels/Channels.newChannel(Ljava/io/OutputStream;)Ljava/nio/channels/WritableByteChannel;
+pub fn channel_from_output(vm: mut Vm, stream: Ref) -> Ref ! Thrown {
+    return try around(mut vm, CHANNEL_WRITER, stream)
+}
+
+//@ java/nio/channels/Channels.newInputStream(Ljava/nio/channels/ReadableByteChannel;)Ljava/io/InputStream;
+pub fn input_from_channel(vm: mut Vm, channel: Ref) -> Ref ! Thrown {
+    return try around(mut vm, IN_FROM_CHANNEL, channel)
+}
+
+//@ java/nio/channels/Channels.newOutputStream(Ljava/nio/channels/WritableByteChannel;)Ljava/io/OutputStream;
+pub fn output_from_channel(vm: mut Vm, channel: Ref) -> Ref ! Thrown {
+    return try around(mut vm, OUT_TO_CHANNEL, channel)
+}
+
+fn still_open(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) != 0 {
+        fail bare(mut vm, CLOSED_CHANNEL_EXCEPTION)
+    }
+    return vm.peek_r(this, 0)
+}
+
+//@ java/nio/channels/Channels$ReadableByteChannelImpl.read(Ljava/nio/ByteBuffer;)I
+pub fn reader_read(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    let inner = try still_open(mut vm, this)
+    let room = try remaining(vm, to)
+    if room == 0 {
+        return 0
+    }
+    let part = try vm.new_bytes(BYTE_ARRAY, if room < 8192 { room } else { 8192 })
+    var total = 0
+    while total < room {
+        let want = if room - total < 8192 { room - total } else { 8192 }
+        let n = try (vm.hooks.read_bytes)(mut vm, inner, part, 0, want)
+        if n < 0 {
+            break
+        }
+        let got = try byte_array(vm, part)
+        try give_bytes(mut vm, to, got[..usize.wrap(n)])
+        total += n
+        // It fills the buffer only as far as nobody has to wait.
+        if n < want {
+            break
+        }
+    }
+    return if total == 0 { -1 } else { total }
+}
+
+//@ java/nio/channels/Channels$WritableByteChannelImpl.write(Ljava/nio/ByteBuffer;)I
+pub fn writer_write(vm: mut Vm, this: Ref, from: Ref) -> i32 ! Thrown {
+    let inner = try still_open(mut vm, this)
+    let bytes = try take_bytes(mut vm, from, i32.MAX)
+    try put_bytes(mut vm, inner, signed(bytes))
+    return i32.wrap(bytes.len())
+}
+
+//@ java/nio/channels/Channels$ReadableByteChannelImpl.isOpen()Z
+//@ java/nio/channels/Channels$WritableByteChannelImpl.isOpen()Z
+pub fn around_is_open(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == 0
+}
+
+//@ java/nio/channels/Channels$ReadableByteChannelImpl.close()V
+//@ java/nio/channels/Channels$WritableByteChannelImpl.close()V
+//@ sun/nio/ch/ChannelInputStream.close()V
+//@ sun/nio/ch/ChannelOutputStream.close()V
+pub fn around_close(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, 0)) != 0 {
+        return
+    }
+    vm.put_i(this, 0, 1)
+    let inner = vm.peek_r(this, 0)
+    try (vm.hooks.close)(mut vm, inner)
+}
+
+//@ sun/nio/ch/ChannelInputStream.read([BII)I
+pub fn from_channel_read(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    try check_part(mut vm, to, off, len)
+    if len == 0 {
+        return 0
+    }
+    let buffer = try wrap_part(mut vm, to, off, len)
+    let channel = vm.peek_r(this, 0)
+    return try (vm.hooks.channel_read)(mut vm, channel, buffer)
+}
+
+//@ sun/nio/ch/ChannelInputStream.read()I
+pub fn from_channel_byte(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let one = try vm.new_bytes(BYTE_ARRAY, 1)
+    let n = try from_channel_read(mut vm, this, one, 0, 1)
+    return if n <= 0 { -1 } else { (try vm.load_b(one, 0)) & 0xFF }
+}
+
+//@ sun/nio/ch/ChannelOutputStream.write([BII)V
+pub fn to_channel_write(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    try check_part(mut vm, from, off, len)
+    let buffer = try wrap_part(mut vm, from, off, len)
+    let channel = vm.peek_r(this, 0)
+    while (try remaining(vm, buffer)) > 0 {
+        if (try (vm.hooks.channel_write)(mut vm, channel, buffer)) <= 0 {
+            fail vm.raise(IOEXCEPTION, "no bytes written")
+        }
+    }
+}
+
+//@ sun/nio/ch/ChannelOutputStream.write(I)V
+pub fn to_channel_byte(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    let one = vm.new_with(BYTE_ARRAY, Data.Bytes([i8.wrap(b)]))
+    try to_channel_write(mut vm, this, one, 0, 1)
+}

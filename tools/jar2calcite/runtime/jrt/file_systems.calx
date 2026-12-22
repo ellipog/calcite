@@ -1,0 +1,581 @@
+module jrt.file_systems
+
+import java.glob.{glob_regex}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{one_of}
+
+import jrt.classes.{CLOSED_WATCH_SERVICE_EXCEPTION, FILE_ARRAY, FILE_MATCHER, FILE_SYSTEM_NOT_FOUND_EXCEPTION, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINUX_FILE_SYSTEM, LINUX_FILE_SYSTEM_PROVIDER, LINUX_WATCH_KEY, LINUX_WATCH_SERVICE, LONG_ARRAY, NOT_DIRECTORY_EXCEPTION, NO_SUCH_FILE_EXCEPTION, OBJECT, PATH, STD_WATCH_EVENT, STD_WATCH_EVENT_KIND, STRING_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, URL}
+import jrt.data.{Data, Str}
+import jrt.files.{absolute, at_path, disk_delete_file, disk_list_folder, failure, file_path, host_path, info, new_file, new_path, path_of, path_text, resolved, tidy}
+import jrt.net.{get_path as uri_path, new_uri, open_url}
+import jrt.object.{new_table}
+import jrt.regex.{compile_text, matcher_for, matches, wrong_syntax}
+import jrt.vm.{Vm}
+
+// `FileSystem`, the patterns and the watch services it gives, and what `File` and `Path` have beyond the files
+// themselves: their addresses, and what a file may do.
+
+// Addresses.
+
+// Escapes what a URI's path can't have. A `File`'s keeps letters outside ASCII, and a `Path`'s has their bytes.
+fn escaped(path: String, only_ascii: bool) -> String {
+    var out = String()
+    for r in path.runes() {
+        let c = u32(r)
+        let is_plain = (c > 32 and c < 127 and not "\"#%<>?[\\]^`\{|\}".contains("{r}")) or (c >= 0xA0 and not only_ascii)
+        if is_plain {
+            out.push(r)
+        } else {
+            for b in "{r}".to_bytes() {
+                out.push_str("%{b:02X}")
+            }
+        }
+    }
+    return out
+}
+
+// The whole path, with a `/` at the end of a folder's.
+fn full_path(vm: Vm, path: String) -> String {
+    let full = absolute(vm, path)
+    let i = info(vm, full) else return full
+    return if i.is_folder and not full.ends_with("/") { "{full}/" } else { full }
+}
+
+//@ java/io/File.toURI()Ljava/net/URI;
+pub fn file_to_uri(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let full = full_path(vm, try file_path(vm, this))
+    return try new_uri(mut vm, "file:{escaped(full, false)}")
+}
+
+//@ java/nio/file/Path.toUri()Ljava/net/URI;
+pub fn path_to_uri(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let full = full_path(vm, try path_text(vm, this))
+    return try new_uri(mut vm, "file://{escaped(full, true)}")
+}
+
+//@ java/io/File.toURL()Ljava/net/URL;
+pub fn file_to_url(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let full = full_path(vm, try file_path(vm, this))
+    let o = vm.new_object(URL)
+    try open_url(mut vm, o, "file:{full}")
+    return o
+}
+
+// The places of a URI's parts.
+const SCHEME: usize = 1
+const AUTHORITY: usize = 2
+const PATH_PART: usize = 5
+const QUERY: usize = 6
+const FRAGMENT: usize = 7
+
+// The path a `file:` address names.
+fn path_in(vm: mut Vm, uri: Ref) -> String ! Thrown {
+    let scheme = try vm.get_r(uri, SCHEME)
+    let why = if scheme == NULL {
+        "URI is not absolute"
+    } else if vm.peek_r(uri, PATH_PART) == NULL {
+        "URI is not hierarchical"
+    } else if (try vm.text(scheme)).to_lower_root() != "file" {
+        "URI scheme is not \"file\""
+    } else if vm.peek_r(uri, AUTHORITY) != NULL {
+        "URI has an authority component"
+    } else if vm.peek_r(uri, FRAGMENT) != NULL {
+        "URI has a fragment component"
+    } else if vm.peek_r(uri, QUERY) != NULL {
+        "URI has a query component"
+    } else {
+        ""
+    }
+    if not why.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+    }
+    let told = try uri_path(mut vm, uri)
+    let path = try vm.text(told)
+    if path.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "URI path component is empty")
+    }
+    return tidy(path)
+}
+
+//@ java/io/File.<init>(Ljava/net/URI;)V
+pub fn file_init_uri(vm: mut Vm, this: Ref, uri: Ref) ! Thrown {
+    let path = try path_in(mut vm, uri)
+    let text = vm.new_text(path)
+    vm.put_r(this, 0, text)
+}
+
+//@ java/nio/file/Path.of(Ljava/net/URI;)Ljava/nio/file/Path;
+//@ java/nio/file/Paths.get(Ljava/net/URI;)Ljava/nio/file/Path;
+pub fn path_of_uri(vm: mut Vm, uri: Ref) -> Ref ! Thrown {
+    let named = try vm.get_r(uri, SCHEME)
+    if named == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Missing scheme")
+    }
+    let scheme = try vm.text(named)
+    if scheme.to_lower_root() != "file" {
+        fail vm.raise(FILE_SYSTEM_NOT_FOUND_EXCEPTION, "Provider \"{scheme}\" not installed")
+    }
+    let path = try path_in(mut vm, uri)
+    return new_path(mut vm, path)
+}
+
+// What a file may do. The host says only that it's there, and a plugin that has a file may read and write it.
+
+//@ java/io/File.canExecute()Z
+pub fn can_execute(vm: Vm, this: Ref) -> bool ! Thrown {
+    let i = info(vm, try file_path(vm, this)) else return false
+    return i.is_folder
+}
+
+//@ java/io/File.setReadable(Z)Z
+//@ java/io/File.setWritable(Z)Z
+pub fn set_usable(vm: Vm, this: Ref, to: bool) -> bool ! Thrown {
+    return info(vm, try file_path(vm, this)) != none and to
+}
+
+//@ java/io/File.setReadable(ZZ)Z
+//@ java/io/File.setWritable(ZZ)Z
+pub fn set_usable_by(vm: Vm, this: Ref, to: bool, _owner: bool) -> bool ! Thrown {
+    return try set_usable(vm, this, to)
+}
+
+//@ java/io/File.setExecutable(Z)Z
+pub fn set_executable(vm: Vm, this: Ref, _to: bool) -> bool ! Thrown {
+    _ = try file_path(vm, this)
+    return false
+}
+
+//@ java/io/File.setExecutable(ZZ)Z
+pub fn set_executable_by(vm: Vm, this: Ref, _to: bool, _owner: bool) -> bool ! Thrown {
+    _ = try file_path(vm, this)
+    return false
+}
+
+//@ java/io/File.setReadOnly()Z
+pub fn set_read_only(vm: Vm, this: Ref) -> bool ! Thrown {
+    _ = try file_path(vm, this)
+    return false
+}
+
+//@ java/io/File.setLastModified(J)Z
+pub fn set_last_modified(vm: mut Vm, this: Ref, time: i64) -> bool ! Thrown {
+    // The host has no call for it, and Java's answer says whether it worked.
+    _ = try file_path(vm, this)
+    if time < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative time")
+    }
+    return false
+}
+
+//@ java/io/File.listRoots()[Ljava/io/File;
+pub fn list_roots(vm: mut Vm) -> Ref {
+    let root = new_file(mut vm, "/")
+    return vm.new_array_of(FILE_ARRAY, [root])
+}
+
+//@ java/io/File.deleteOnExit()V
+pub fn delete_on_exit(vm: mut Vm, this: Ref) ! Thrown {
+    let path = try file_path(vm, this)
+    vm.disk.at_exit.push(host_path(vm, path))
+}
+
+/// Deletes what `deleteOnExit` was called for, the last first, once the plugin is done.
+pub fn at_exit(vm: mut Vm) {
+    while let path = vm.disk.at_exit.pop() {
+        _ = disk_delete_file(mut vm, path)
+    }
+}
+
+// java.nio.file.FileSystem
+
+//@ java/nio/file/FileSystems.getDefault()Ljava/nio/file/FileSystem;
+pub fn default_system(vm: mut Vm) -> Ref {
+    return vm.single(LINUX_FILE_SYSTEM)
+}
+
+//@ java/nio/file/Path.getFileSystem()Ljava/nio/file/FileSystem;
+pub fn path_system(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return default_system(mut vm)
+}
+
+//@ java/nio/file/FileSystem.getPath(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;
+pub fn system_path(vm: mut Vm, _this: Ref, first: Ref, more: Ref) -> Ref ! Thrown {
+    return try path_of(mut vm, first, more)
+}
+
+//@ java/nio/file/FileSystem.getSeparator()Ljava/lang/String;
+pub fn system_separator(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("/")
+}
+
+//@ java/nio/file/FileSystem.isOpen()Z
+pub fn system_open(_this: Ref) -> bool {
+    return true
+}
+
+//@ java/nio/file/FileSystem.isReadOnly()Z
+pub fn system_read_only(_this: Ref) -> bool {
+    return false
+}
+
+//@ java/nio/file/FileSystem.close()V
+pub fn system_close(vm: mut Vm, _this: Ref) ! Thrown {
+    fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+}
+
+//@ java/nio/file/FileSystem.getRootDirectories()Ljava/lang/Iterable;
+pub fn system_roots(vm: mut Vm, _this: Ref) -> Ref {
+    let root = new_path(mut vm, "/")
+    return vm.new_list([root])
+}
+
+//@ java/nio/file/FileSystem.supportedFileAttributeViews()Ljava/util/Set;
+pub fn system_views(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let set = new_table(mut vm, HASH_SET, false)
+    let name = vm.new_text("basic")
+    _ = try (vm.hooks.add)(mut vm, set, name)
+    return set
+}
+
+//@ java/nio/file/FileSystem.provider()Ljava/nio/file/spi/FileSystemProvider;
+pub fn system_provider(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(LINUX_FILE_SYSTEM_PROVIDER)
+}
+
+//@ java/nio/file/spi/FileSystemProvider.getScheme()Ljava/lang/String;
+pub fn provider_scheme(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("file")
+}
+
+//@ java/nio/file/spi/FileSystemProvider.getPath(Ljava/net/URI;)Ljava/nio/file/Path;
+pub fn provider_path(vm: mut Vm, _this: Ref, uri: Ref) -> Ref ! Thrown {
+    let path = try path_in(mut vm, uri)
+    return new_path(mut vm, path)
+}
+
+// `PathMatcher`. refs: the regular expression, a Pattern.
+
+fn regex_matcher(vm: mut Vm, regex: String) -> Ref ! Thrown {
+    let pattern = try compile_text(mut vm, Str.new(regex.copy()), 0)
+    let o = vm.new_object(FILE_MATCHER)
+    vm.put_r(o, 0, pattern)
+    return o
+}
+
+pub fn glob_matcher(vm: mut Vm, glob: String) -> Ref ! Thrown {
+    match glob_regex(glob, false) {
+        ok(regex) => return try regex_matcher(mut vm, regex),
+        err(e) => fail wrong_syntax(mut vm, e),
+    }
+}
+
+//@ java/nio/file/FileSystem.getPathMatcher(Ljava/lang/String;)Ljava/nio/file/PathMatcher;
+pub fn path_matcher(vm: mut Vm, _this: Ref, given: Ref) -> Ref ! Thrown {
+    let text = try vm.text(given)
+    let at = text.find(":") ?? 0
+    if at == 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let what = text[at + 1..].copy()
+    match text[..at].to_lower_root() {
+        "glob" => return try glob_matcher(mut vm, what),
+        "regex" => return try regex_matcher(mut vm, what),
+        _ => fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Syntax '{text[..at]}' not recognized"),
+    }
+}
+
+/// Whether a matcher takes a path.
+pub fn fits(vm: mut Vm, matcher: Ref, path: String) -> bool ! Thrown {
+    let pattern = vm.peek_r(matcher, 0)
+    let m = try matcher_for(mut vm, pattern, Str.new(path.copy()))
+    return try matches(mut vm, m)
+}
+
+//@ calx/FileMatcher.matches(Ljava/nio/file/Path;)Z
+pub fn matcher_matches(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    let text = try path_text(vm, path)
+    return try fits(mut vm, this, text)
+}
+
+// `WatchService`. The host doesn't say when a file changes, so a service looks at its folders when it's asked,
+// and compares them with how they were.
+
+// A service's refs: the list of its keys. prims: whether it's closed.
+// A key's refs: its folder as it was given, its service, the list of the kinds it's for, the list of events
+// that wait, and the names in the folder with their sizes and times. prims: whether it's cancelled, and
+// whether it has been given and not been reset.
+const K_FOLDER: usize = 0
+const K_SERVICE: usize = 1
+const K_KINDS: usize = 2
+const K_EVENTS: usize = 3
+const K_NAMES: usize = 4
+const K_STATES: usize = 5
+const K_CANCELLED: usize = 0
+const K_GIVEN: usize = 1
+// An event's refs: its kind and the file. prims: how many times over.
+const E_KIND: usize = 0
+const E_FILE: usize = 1
+
+const KINDS: [str; 4] = ["OVERFLOW", "ENTRY_CREATE", "ENTRY_DELETE", "ENTRY_MODIFY"]
+const CREATED: i32 = 1
+const DELETED: i32 = 2
+const MODIFIED: i32 = 3
+
+//@ java/nio/file/StandardWatchEventKinds.*:Ljava/nio/file/WatchEvent$Kind;
+pub fn event_kind(vm: mut Vm, name: String) -> Ref {
+    return one_of(mut vm, STD_WATCH_EVENT_KIND, 4, i32.wrap(KINDS.position(|k| name == k) ?? 0))
+}
+
+//@ java/nio/file/StandardWatchEventKinds$StdWatchEventKind.name()Ljava/lang/String;
+//@ java/nio/file/StandardWatchEventKinds$StdWatchEventKind.toString()Ljava/lang/String;
+pub fn kind_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return vm.new_text(String(KINDS[usize.wrap(at)]))
+}
+
+//@ java/nio/file/StandardWatchEventKinds$StdWatchEventKind.type()Ljava/lang/Class;
+pub fn kind_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let is_overflow = (try vm.get_i(this, 0)) == 0
+    return vm.class_object(if is_overflow { OBJECT } else { PATH })
+}
+
+//@ java/nio/file/FileSystem.newWatchService()Ljava/nio/file/WatchService;
+pub fn new_watch_service(vm: mut Vm, _this: Ref) -> Ref {
+    let o = vm.new_object(LINUX_WATCH_SERVICE)
+    let keys = vm.new_list([])
+    vm.put_r(o, 0, keys)
+    return o
+}
+
+//@ java/nio/file/Path.register(Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;)Ljava/nio/file/WatchKey;
+pub fn watch(vm: mut Vm, this: Ref, service: Ref, kinds: Ref) -> Ref ! Thrown {
+    let path = try path_text(vm, this)
+    try vm.not_null(service)
+    try check_open(mut vm, service)
+    if (try vm.array_length(kinds)) == 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No events to register")
+    }
+    if let i = at_path(vm, path) {
+        if not i.is_folder {
+            fail failure(mut vm, NOT_DIRECTORY_EXCEPTION, path, "", "")
+        }
+    } else {
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
+    }
+    // The same folder keeps its key.
+    let all = keys_of(vm, service)
+    for k in all {
+        let had = try path_text(vm, vm.peek_r(k, K_FOLDER))
+        if vm.peek_i(k, K_CANCELLED) == 0 and host_path(vm, had) == host_path(vm, path) {
+            vm.put_r(k, K_KINDS, kinds)
+            return k
+        }
+    }
+    let key = vm.new_object(LINUX_WATCH_KEY)
+    vm.put_r(key, K_FOLDER, this)
+    vm.put_r(key, K_SERVICE, service)
+    vm.put_r(key, K_KINDS, kinds)
+    let events = vm.new_list([])
+    vm.put_r(key, K_EVENTS, events)
+    _ = look(mut vm, key, path)
+    let keys = vm.peek_r(service, 0)
+    _ = try (vm.hooks.add)(mut vm, keys, key)
+    return key
+}
+
+//@ java/nio/file/Path.register(Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;[Ljava/nio/file/WatchEvent$Modifier;)Ljava/nio/file/WatchKey;
+pub fn watch_by(vm: mut Vm, this: Ref, service: Ref, kinds: Ref, _modifiers: Ref) -> Ref ! Thrown {
+    return try watch(mut vm, this, service, kinds)
+}
+
+fn check_open(vm: mut Vm, service: Ref) ! Thrown {
+    if (try vm.get_i(service, 0)) != 0 {
+        fail Thrown.Ex(vm.new_object(CLOSED_WATCH_SERVICE_EXCEPTION))
+    }
+}
+
+fn keys_of(vm: Vm, service: Ref) -> List<Ref> {
+    let keys = vm.peek_r(service, 0)
+    if let Items(xs) = vm.objects[keys.page()].value[keys.slot()].data {
+        return xs.list.copy()
+    }
+    return []
+}
+
+struct Seen {
+    name: String
+    size: i64
+    time: i64
+}
+
+// How the folder was when it was last looked at.
+fn seen_before(vm: Vm, key: Ref) -> List<Seen> {
+    let names = vm.peek_r(key, K_NAMES)
+    let states = vm.peek_r(key, K_STATES)
+    var out: List<Seen> = []
+    if names == NULL {
+        return out
+    }
+    if let Refs(refs) = vm.objects[names.page()].value[names.slot()].data {
+        if let Longs(numbers) = vm.objects[states.page()].value[states.slot()].data {
+            for (i, r) in refs.enumerate() {
+                if let Text(s) = vm.objects[r.page()].value[r.slot()].data {
+                    out.push(Seen { name: s.text.copy(), size: numbers[i * 2], time: numbers[i * 2 + 1] })
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Looks at the folder, and keeps how it is now. `none` if it's gone.
+fn look(vm: mut Vm, key: Ref, path: String) -> List<Seen>? {
+    let names = disk_list_folder(vm, host_path(vm, path)) else return none
+    var now: List<Seen> = []
+    for n in names {
+        if let i = at_path(vm, resolved(path, n)) {
+            now.push(Seen { name: n.copy(), size: if i.is_folder { -1 } else { i.size }, time: if i.is_folder { 0 } else { i.modified } })
+        }
+    }
+    var refs: List<Ref> = []
+    var numbers: List<i64> = []
+    for s in now {
+        refs.push(vm.new_text(s.name.copy()))
+        numbers.push(s.size)
+        numbers.push(s.time)
+    }
+    let held = vm.new_array_of(STRING_ARRAY, refs)
+    vm.put_r(key, K_NAMES, held)
+    let states = vm.new_with(LONG_ARRAY, Data.Longs(numbers))
+    vm.put_r(key, K_STATES, states)
+    return some(now)
+}
+
+// Adds an event, or counts one more of the last if it's the same.
+fn tell(vm: mut Vm, key: Ref, kind: i32, name: String) ! Thrown {
+    let kinds = vm.peek_r(key, K_KINDS)
+    var wanted = false
+    for i in 0..try vm.array_length(kinds) {
+        if (try vm.get_i(try vm.load_r(kinds, i), 0)) == kind {
+            wanted = true
+        }
+    }
+    if not wanted {
+        return
+    }
+    let events = vm.peek_r(key, K_EVENTS)
+    let n = try (vm.hooks.size)(mut vm, events)
+    for i in 0..n {
+        let had = try (vm.hooks.get_at)(mut vm, events, i)
+        if vm.peek_i(vm.peek_r(had, E_KIND), 0) == kind and (try path_text(vm, vm.peek_r(had, E_FILE))) == name and (kind == MODIFIED or i == n - 1) {
+            let count = vm.peek_i(had, 0)
+            vm.put_i(had, 0, count + 1)
+            return
+        }
+    }
+    let event = vm.new_object(STD_WATCH_EVENT)
+    let k = one_of(mut vm, STD_WATCH_EVENT_KIND, 4, kind)
+    vm.put_r(event, E_KIND, k)
+    let file = new_path(mut vm, name)
+    vm.put_r(event, E_FILE, file)
+    vm.put_i(event, 0, 1)
+    _ = try (vm.hooks.add)(mut vm, events, event)
+}
+
+// Looks at a key's folder again. True if there's something to tell.
+fn has_changed(vm: mut Vm, key: Ref) -> bool ! Thrown {
+    let path = try path_text(vm, vm.peek_r(key, K_FOLDER))
+    let was = seen_before(vm, key)
+    if let now = look(mut vm, key, path) {
+        for s in now {
+            if let old = was.position(|x| x.name == s.name) {
+                if was[old].size != s.size or was[old].time != s.time {
+                    try tell(mut vm, key, MODIFIED, s.name)
+                }
+            } else {
+                try tell(mut vm, key, CREATED, s.name)
+                if s.size > 0 {
+                    try tell(mut vm, key, MODIFIED, s.name)
+                }
+            }
+        }
+        for s in was {
+            if not now.any(|x| x.name == s.name) {
+                try tell(mut vm, key, DELETED, s.name)
+            }
+        }
+    } else {
+        // The folder is gone, and the key with it.
+        vm.put_i(key, K_CANCELLED, 1)
+        return true
+    }
+    let events = vm.peek_r(key, K_EVENTS)
+    return (try (vm.hooks.size)(mut vm, events)) > 0
+}
+
+//@ java/nio/file/WatchService.poll()Ljava/nio/file/WatchKey;
+pub fn service_poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    let all = keys_of(vm, this)
+    for k in all {
+        if vm.peek_i(k, K_CANCELLED) == 0 and vm.peek_i(k, K_GIVEN) == 0 and try has_changed(mut vm, k) {
+            vm.put_i(k, K_GIVEN, 1)
+            return k
+        }
+    }
+    return NULL
+}
+
+//@ java/nio/file/WatchService.close()V
+pub fn service_close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, 0, 1)
+    let all = keys_of(vm, this)
+    for k in all {
+        vm.put_i(k, K_CANCELLED, 1)
+    }
+}
+
+//@ java/nio/file/WatchKey.pollEvents()Ljava/util/List;
+pub fn key_events(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let events = try vm.get_r(this, K_EVENTS)
+    let none_yet = vm.new_list([])
+    vm.put_r(this, K_EVENTS, none_yet)
+    return events
+}
+
+//@ java/nio/file/WatchKey.reset()Z
+pub fn key_reset(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.set_i(this, K_GIVEN, 0)
+    return vm.peek_i(this, K_CANCELLED) == 0
+}
+
+//@ java/nio/file/WatchKey.isValid()Z
+pub fn key_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, K_CANCELLED)) == 0
+}
+
+//@ java/nio/file/WatchKey.cancel()V
+pub fn key_cancel(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, K_CANCELLED, 1)
+}
+
+//@ java/nio/file/WatchKey.watchable()Ljava/nio/file/Watchable;
+pub fn key_folder(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, K_FOLDER)
+}
+
+//@ java/nio/file/WatchEvent.kind()Ljava/nio/file/WatchEvent$Kind;
+pub fn event_of_kind(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, E_KIND)
+}
+
+//@ java/nio/file/WatchEvent.context()Ljava/lang/Object;
+pub fn event_file(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, E_FILE)
+}
+
+//@ java/nio/file/WatchEvent.count()I
+pub fn event_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
