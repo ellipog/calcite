@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 334u
+#define CALCITE_V1_FN_COUNT 339u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -328,6 +328,9 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_CONTAINER_SET 27u
 #define CALCITE_V1_LIVE_CALL_CHUNK_WATCH 28u
 #define CALCITE_V1_LIVE_CALL_BLOCK_FIT 29u
+#define CALCITE_V1_LIVE_CALL_ENTITY_SEEN 40u
+#define CALCITE_V1_LIVE_CALL_ENTITY_DISMOUNT 41u
+#define CALCITE_V1_LIVE_CALL_ENTITY_SAVE 42u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS 0u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS_EXCEPT 1u
 #define CALCITE_V1_LIVE_UPDATE_COMPARATORS 2u
@@ -1973,6 +1976,11 @@ typedef struct CalciteHostV1 {
     int32_t (*live_portal_exit)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_effect)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
     int32_t (*live_fluid_tick)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+    int32_t (*live_entity_box)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
+    int32_t (*live_entity_seat)(void* host, uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
+    int32_t (*live_entity_held)(void* host, uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_spawn_data)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
+    int32_t (*live_entity_numbered)(void* host, uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3081,7 +3089,9 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
 CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
 /* Takes the oldest callback the plugin's blocks are owed, which its own changes brought about: the
  * target as a little-endian `u64`, then the input. Gives 0 bytes when none waits. Those not taken
- * are called as the call ends. (ID 249)
+ * are called as the call ends. A rider that left one of the plugin's entities comes first, with 0
+ * for the target, then the `LiveCall` `entity_dismount` as a little-endian `u32` and its input:
+ * `live_entity_place` puts it elsewhere. (ID 249)
  */
 CALCITE_V1_IMPORT("live_event") int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The block state at a position. Gives `not_found` where its chunk isn't fully loaded, and air's
@@ -3312,6 +3322,30 @@ CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(ui
  * Nothing happens where there's no fluid to tick. (ID 333)
  */
 CALCITE_V1_IMPORT("live_fluid_tick") int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+/* Sets the box of an entity of the plugin's type, `setBoundingBox`. It moves along with the
+ * entity, staying as it is relative to its position, until it's set again. What looks for entities
+ * in a box finds it only where its position is within 2 blocks of the 16-block sections the box
+ * touches, as in vanilla. It isn't saved. (ID 334)
+ */
+CALCITE_V1_IMPORT("live_entity_box") int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
+/* Sets where a rider's feet are on an entity of the plugin's type, in place of its seat. One that
+ * rides it already is there at once, and each tick from then on, until it's set again or the rider
+ * is off. Set it before `live_entity_ride` for one that's about to ride it. (ID 335)
+ */
+CALCITE_V1_IMPORT("live_entity_seat") int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
+/* How far above its feet an entity is held by what it rides, `getVehicleAttachmentPoint`, turned
+ * as it is: a seat less this is where its feet are. (ID 336)
+ */
+CALCITE_V1_IMPORT("live_entity_held") int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
+/* What clients that know the type get in place of `add_entity` as they start to see an entity of
+ * the plugin's type: a custom payload whose body is `add_entity`'s, the entity's ID first, then
+ * the payload given here. It isn't saved. Players near an entity that `live_entity_spawn` adds get
+ * its packets as the live call ends, before any payload that call sends, so set it right after
+ * that. Nothing is sent to those who see it already. (ID 337)
+ */
+CALCITE_V1_IMPORT("live_entity_spawn_data") int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
+/* The entity with a network ID in a world, a player's too, `Level.getEntity`. (ID 338) */
+CALCITE_V1_IMPORT("live_entity_numbered") int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

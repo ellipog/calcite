@@ -77,7 +77,7 @@ import world.lightning.{BoltDue, LightningBolt, thunder_fire}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{INTERACTION, ITEM_DISPLAY, MARKER, Prop, prop_type}
 import world.callbacks.{BodyAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
-import world.custom_entity.{CustomEntity}
+import world.custom_entity.{CustomEntity, CustomSpawn}
 import world.entity_classes.{entity_class_place, entity_type_index}
 import world.leash.{Held, Holding, Leash, lead_stack, leash_area}
 import world.goals.{GoalTable, Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
@@ -393,6 +393,8 @@ pub struct Unseat {
     // so multi-rider dismounts interleave them per rider in Vanilla order (CAL-1481).
     pub said: List<EntitySound> = List<EntitySound>()
     pub synced: List<GhastSync> = List<GhastSync>()
+    // The type of what it rode where that's a plugin's, else -1 (CAL-2676).
+    pub custom: i32 = -1
 }
 
 /// A chicken a baby zombie being finalized may ride (D709), as `getEntitiesOfClass` finds it:
@@ -2373,6 +2375,8 @@ pub struct Entities {
     /// The plugins' entities that came into the level and left it since `take_customs_told`, in
     /// order (CAL-2676).
     customs_told: List<CustomTold> = List<CustomTold>()
+    /// Those that got off the plugins' entities since `take_customs_left`, in order.
+    customs_left: List<CustomLeft> = List<CustomLeft>()
     /// How many `shown` entries had been queued when each entity in `gone` was removed, so `shown`
     /// items emitted after `Entity.setRemoved` at the same sound index (such as `ENTITY_DIE` and
     /// vehicle drops) run after `ClientboundRemoveEntities` (CAL-1463).
@@ -12577,7 +12581,24 @@ impl Entities {
         let (_, _, _, _, alive) = self.riding_at(self.at[rider]) else return
         if alive and not removed {
             self.unseated.push(off)
+        } else if off.custom >= 0 {
+            let at = self.place(rider) ?? (off.x, off.y, off.z)
+            self.left_custom(off, at, false)
         }
+    }
+
+    // `off` got off one of a plugin's entities and is at `at`, for its live instance to be told, and
+    // asked for where it goes instead where that `moves` it (CAL-2676).
+    fn left_custom(mut self, off: Unseat, at: (f64, f64, f64), moves: bool) {
+        self.customs_left.push(CustomLeft { vehicle: off.vehicle, kind: off.custom, rider: off.rider, at: at, moves: moves and not off.gone })
+    }
+
+    /// Those that got off the plugins' entities here since it was last asked, in order (CAL-2676).
+    pub fn take_customs_left(mut self) -> List<CustomLeft> {
+        if self.customs_left.is_empty() { return [] }
+        let out = self.customs_left.copy()
+        self.customs_left.clear()
+        return out
     }
 
     // `rider` off what rides `vehicle`, `removePassenger`, and what it got off, where that's
@@ -12644,6 +12665,14 @@ impl Entities {
                     }
                 }
                 off.boat = self.is_boat(vehicle)
+                if let cx_eb = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] {
+                    if let Entity.Custom(c) = cx_eb.value {
+                        off.custom = c.kind
+                    }
+                }
+                if off.custom >= 0 {
+                    _ = self.live_touch(vehicle, none, LiveTouch.Seat(rider, none))
+                }
                 if let cx_eb = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] {
                     if let Entity.Cart(c) = cx_eb.value {
                         off.cart = true
@@ -12798,9 +12827,6 @@ impl Entities {
             Entity.Knot(_) => false,
             Entity.Bolt(_) => false,
             Entity.Thrown(t) => not t.bobber,
-            // A plugin's type, which has no riding of its own yet and which a client that doesn't
-            // map it never sees (CAL-1592).
-            Entity.Custom(_) => false,
             _ => true,
         }
     }
@@ -12852,6 +12878,10 @@ impl Entities {
         let e = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] else return false
         if let Entity.Boat(b) = e.value {
             return b.has_room()
+        }
+        // Only what's forced on one of a plugin's gets on it (CAL-2676).
+        if let Entity.Custom(_) = e.value {
+            return false
         }
         if let Entity.Mob(__mb158) = e.value {
             let m = __mb158.value else panic("empty mob")
@@ -13794,6 +13824,7 @@ impl Entities {
         for off in offs {
             let b = self.body_at(off.rider) else continue
             if b.removed or b.vehicle != none {
+                if off.custom >= 0 { self.left_custom(off, (b.x, b.y, b.z), false) }
                 continue
             }
             // A mob gets off in its standing size, `getDismountPoses`' `STANDING` and
@@ -13829,7 +13860,16 @@ impl Entities {
             } else {
                 self.snap_to(off.rider, at)
             }
+            if off.custom >= 0 { self.left_custom(off, at, true) }
         }
+    }
+
+    /// The entity `id`, which rides nothing, put at `at` with what rides it, as a plugin's vehicle
+    /// it got off has it (CAL-2676).
+    pub fn put_off(mut self, id: i32, at: (f64, f64, f64)) {
+        let b = self.body_at(id) else return
+        if b.removed or b.vehicle != none { return }
+        self.snap_to(id, at)
     }
 
     // The shulker `id` put at its block's middle from `raw`, `Shulker.setPos` as `snapTo`'s
@@ -14153,7 +14193,7 @@ impl Entities {
         self.invalidate_hot(ri)
         if let bx = mut self.stores[self.home[ri]].rows[self.offset[ri]] {
             if let e = mut bx.value {
-                let (rb_y_rot, h_off) = (body_y_rot_of(e), held_at(e, vb.width))
+                let (rb_y_rot, h_off) = (body_y_rot_of(e), if vb.feet { (0.0, 0.0, 0.0) } else { held_at(e, vb.width) })
                 let (hx, hy, hz) = turned(h_off, rb_y_rot)
                 let (x, y, z) = (vb.x + sx - hx, vb.y + sy - hy, vb.z + sz - hz)
                 set_pos_in_place(mut e, x, y, z, snap)
@@ -14307,6 +14347,15 @@ impl Entities {
             return some((base, cart_seat(lowered), none, (0.0, 0.0, 0.0)))
         }
         let (base, h) = seat_base_of(ve, rider)
+        if let Entity.Custom(c) = ve {
+            // Where its plugin has it, not turned with it (CAL-2676).
+            if let at = c.seat_of(rider) {
+                var fixed = base
+                fixed.y_rot = 0.0f32
+                fixed.feet = true
+                return some((fixed, at, none, (0.0, 0.0, 0.0)))
+            }
+        }
         return some((base, (0.0, f64(h), 0.0), none, (0.0, 0.0, 0.0)))
     }
 
@@ -31995,6 +32044,60 @@ impl Entities {
         return if gone { none } else { some((x, y, z)) }
     }
 
+    /// The plugins' entities saved with the chunk at `pos`, each with its type: those there and those
+    /// that ride what's there (CAL-2676).
+    pub fn customs_in(self, pos: ChunkPos) -> List<(i32, i32)> {
+        var out = List<(i32, i32)>()
+        var at = self.in_chunk(pos)
+        var k: usize = 0
+        while k < at.len() and k < 1000000 {
+            let id = at[k]
+            k += 1
+            let i = self.at.get(id) else continue
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
+            if let Entity.Custom(c) = e.value! {
+                if not c.body.removed and not out.contains((id, c.kind)) { out.push((id, c.kind)) }
+            }
+            if not passengers_empty(e.value!) {
+                for p in body_of(e.value!).passengers {
+                    if not at.contains(p) { at.push(p) }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Where the entity `rider` is held by `vehicle` from its feet, `getVehicleAttachmentPoint`,
+    /// turned as it is; none where it isn't here (CAL-2676).
+    pub fn live_held(self, rider: i32, vehicle_width: f32) -> (f64, f64, f64)? {
+        let i = self.at.get(rider) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return some(turned(held_at(e.value!, vehicle_width), body_y_rot_of(e.value!)))
+    }
+
+    /// The type of the plugin's entity `id` and what a client gets in place of its `add_entity`; none
+    /// where it isn't here, is gone or isn't a plugin's (CAL-2676).
+    pub fn live_spawn(self, id: i32) -> (i32, CustomSpawn?)? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        if let Entity.Custom(c) = e.value! {
+            if not c.body.removed { return some((c.kind, c.spawn.copy())) }
+        }
+        return none
+    }
+
+    /// How wide the entity `id` is; none where it isn't here.
+    pub fn live_width(self, id: i32) -> f32? {
+        let b = self.body_at(id) else return none
+        return some(b.width)
+    }
+
+    /// The plugin's entity `vehicle` positions `rider` where it rides it, `positionRider`
+    /// (CAL-2676).
+    pub fn live_seated(mut self, vehicle: i32, rider: i32) {
+        self.position_rider(vehicle, rider, false)
+    }
+
     /// What the entity `id`'s custom data, `data`, holds under `key`.
     pub fn live_kept(self, id: i32, key: String) -> Tag? {
         let b = self.body_at(id) else return none
@@ -35482,6 +35585,9 @@ struct SeatBase {
     y_rot: f32
     width: f32
     carries: bool
+    // Whether the seat is where the rider's feet are, as a plugin's entity has it, not where it's
+    // held (CAL-2676).
+    feet: bool = false
 }
 
 fn seat_base_of_body(b: Body, rider: i32) -> (SeatBase, f32) {
@@ -35528,7 +35634,7 @@ fn player_seat_at(vb: SeatBase, seat: (f64, f64, f64), turn: f32?, rise: (f64, f
     }
     let (ax, ay, az) = turned(seat, vb.y_rot)
     let (ex, ey, ez) = turned(rise, vb.y_rot)
-    let (hx, hy, hz) = turned((0.0, 0.6, 0.0), y_rot)
+    let (hx, hy, hz) = if vb.feet { (0.0, 0.0, 0.0) } else { turned((0.0, 0.6, 0.0), y_rot) }
     return some(((vb.x + (ax + ex) - hx, vb.y + (ay + ey) - hy, vb.z + (az + ez) - hz), turn))
 }
 
@@ -35867,8 +35973,24 @@ pub struct CustomTold {
     pub for_good: bool = false
 }
 
+/// `rider` that got off the plugin's entity `vehicle` of the type `kind`, where the server put it, and
+/// whether its plugin may have it elsewhere (CAL-2676).
+pub struct CustomLeft {
+    pub vehicle: i32
+    pub kind: i32
+    pub rider: i32
+    pub at: (f64, f64, f64)
+    pub moves: bool
+}
+
 /// A change a plugin's live instance makes to an entity at once (CAL-2676).
 pub enum LiveTouch {
+    /// `setBoundingBox` of a plugin's own.
+    Box(Aabb)
+    /// Where a plugin's own seats a rider, from its position to the rider's feet, or its own seat.
+    Seat(i32, (f64, f64, f64)?)
+    /// What a client gets in place of a plugin's own's `add_entity`, or that again.
+    Spawn(CustomSpawn?)
     /// `setPos` to a place, then its yaw and pitch.
     Place(f64, f64, f64, f32, f32)
     /// `setDeltaMovement`, and whether it's `hurtMarked` with it.
@@ -36132,11 +36254,27 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
         Entity.Omen(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Prop(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Custom(t) => {
-            if let LiveTouch.Field(what, value) = to {
-                if what == LIVE_FIELD_NO_PHYSICS {
-                    t.ghost = value != 0.0
+            match to {
+                LiveTouch.Field(what, value) => {
+                    if what == LIVE_FIELD_NO_PHYSICS {
+                        t.ghost = value != 0.0
+                        return true
+                    }
+                },
+                LiveTouch.Box(b) => {
+                    let (x, y, z) = (t.body.x, t.body.y, t.body.z)
+                    t.body.own_box = some((b.min_x - x, b.min_y - y, b.min_z - z, b.max_x - x, b.max_y - y, b.max_z - z))
                     return true
-                }
+                },
+                LiveTouch.Seat(rider, at) => {
+                    t.seat(rider, at)
+                    return true
+                },
+                LiveTouch.Spawn(given) => {
+                    t.spawn = given.copy()
+                    return true
+                },
+                _ => {},
             }
             live_change_body(mut t.body, mut t.data, to)
         },
@@ -36264,6 +36402,7 @@ fn live_change_body(b: mut Body, data: mut EntityData, to: LiveTouch) -> bool {
             if let v = value { m.insert(key.copy(), v.copy()) } else { _ = m.remove(key) }
             if m.is_empty() { _ = b.extras.remove("data") } else { b.extras.insert(String("data"), Tag.Compound(m)) }
         },
+        _ => return false,
     }
     return true
 }
