@@ -7,7 +7,7 @@ description: La ABI de plugins calcite_v1, generada a partir de su única defini
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.8, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.9, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -175,6 +175,8 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `action_audit` | 23 | no | Consultar datos de entidades de bloque e inventarios en los registros de acciones y vetar la minería antes de simularla. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `udp_listen` | 24 | no | Recibir datagramas UDP en vivo y responder a remitentes recientes. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `mine_from_origin` | 25 | no | Permite que `try_break_as_player` alcance bloques fuera del alcance normal a un máximo de 16 bloques de la extracción original. También requiere `mine_as_player`. Con `require-trusted-plugins=true`, ambas requieren una concesión explícita, incluso para los plugins de confianza. |
+| `mining_observer` | 26 | no | Lee observaciones limitadas de extracciones y bloques mostrados cerca del jugador. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
+| `visibility_control` | 27 | no | Controla temporalmente una visibilidad más estricta para un jugador de la región. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -205,6 +207,8 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
 | `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
 | `udp_listen` | `async_udp_listen` |
+| `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
+| `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 
 ## Exportaciones {#exports}
 

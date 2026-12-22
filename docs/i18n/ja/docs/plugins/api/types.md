@@ -564,6 +564,15 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `closed` | 2 | ビューが閉じられ、無効になりました。 |
 | `rejected` | 3 | 要求したメニューは開きませんでした。 |
 
+### VisibilityProfile
+
+`hide-ores-raycast` が 1 人のプレイヤーに見せる範囲で、`player_set_visibility_profile` に使います。プロファイルは運営者の設定より見せるものを減らすだけで、増やすことはありません。今後のバージョンで追加されることがあります。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `ordinary` | 0 | 運営者の設定のままです。 |
+| `strict_rays` | 1 | 視線は、少し先の予測位置ではなく、プレイヤーの今の目の位置から引かれます。 |
+
 ## レイアウト {#layouts}
 
 レイアウトは固定のリトルエンディアンレコードで、C、Calx、WASM で共通です。オフセットとサイズの単位はバイトです。

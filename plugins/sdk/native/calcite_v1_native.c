@@ -2064,4 +2064,44 @@ int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const ui
     return t->resource_pack_url(t->host, ctx, connection, name_ptr, name_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 253u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_mining_views) + sizeof(t->player_mining_views) || t->player_mining_views == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_mining_views(t->host, ctx, player, after, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 254u || (size_t)t->struct_size < offsetof(CalciteHostV1, mining_visibility_settings) + sizeof(t->mining_visibility_settings) || t->mining_visibility_settings == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->mining_visibility_settings(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 255u || (size_t)t->struct_size < offsetof(CalciteHostV1, mining_visibility_stats) + sizeof(t->mining_visibility_stats) || t->mining_visibility_stats == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->mining_visibility_stats(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 256u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_visibility_profile) + sizeof(t->player_visibility_profile) || t->player_visibility_profile == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_visibility_profile(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 257u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_visibility_profile) + sizeof(t->player_set_visibility_profile) || t->player_set_visibility_profile == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_visibility_profile(t->host, ctx, player, revision, profile, ticks);
+}
+
 #endif

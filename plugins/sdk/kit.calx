@@ -269,6 +269,49 @@ pub interface Part {
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         return none
     }
+
+    /// Handles a call as `part_call` does, which it runs unless the part has its own. `@plugin`
+    /// calls this one, with what its parts registered in `part_target`, so that's read at most once
+    /// a call however many parts look for theirs.
+    fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+        return Self.part_call(token, kind, target, data)
+    }
+}
+
+/// What a plugin's parts registered in `part_target`, for the call `token`: read from the host the
+/// first time one is asked for.
+pub struct PartTargets {
+    token: u64
+    read: bool = false
+    kept: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+impl PartTargets {
+    pub fn of(token: u64) -> PartTargets {
+        return PartTargets { token: token }
+    }
+
+    /// The target registered under `key`, or `none`.
+    pub fn find(mut self, key: String) -> u64? {
+        if not self.read {
+            self.read = true
+            var out = List<u8>()
+            if abi.scratch_read(self.token, 0x0800000100000000, 0, 0xffffffff, mut out) > 0 {
+                if let ok(Tag.Compound(m)) = from_bytes(out) {
+                    self.kept = m
+                }
+            }
+        }
+        if let Tag.Long(v) = self.kept.find(key) {
+            return some(u64.wrap(v))
+        }
+        return none
+    }
+
+    /// Whether `target` is the one registered under `key`.
+    pub fn matches(mut self, key: String, target: u64) -> bool {
+        return self.find(key) == some(target)
+    }
 }
 
 /// Keeps a handle the host gave, such as a provider's or a service's, under `key` for the plugin's
@@ -306,19 +349,13 @@ pub fn publish_targets(ctx: GlobalCtx, targets: LinkedMap<String, u64>) -> i32 {
     return abi.invocation_output(ctx.token, to_bytes(Tag.Compound(m)))
 }
 
+/// The target a part of the plugin registered under `key`, read from the host.
 pub fn registered_target(token: u64, key: String) -> u64? {
-    var out = List<u8>()
-    if abi.scratch_read(token, 0x0800000100000000, 0, 0xffffffff, mut out) <= 0 {
-        return none
-    }
-    if let ok(Tag.Compound(m)) = from_bytes(out) {
-        if let Tag.Long(v) = m.find(key) {
-            return some(u64.wrap(v))
-        }
-    }
-    return none
+    var targets = PartTargets.of(token)
+    return targets.find(key)
 }
 
+/// Whether `target` is the one a part of the plugin registered under `key`, read from the host.
 pub fn matches_target(token: u64, key: String, target: u64) -> bool {
     return registered_target(token, key) == some(target)
 }
@@ -1506,6 +1543,30 @@ pub fn poll_breaks<C: TickCtx>(c: C, ticket: i64, offset: i32 = 0) -> BreakBatch
         results.push(BreakOutcome { pos: pos, op: op, reason: reason.copy() })
     }
     return BreakBatch { origin: origin, count: count, offset: start, results: results }
+}
+
+/// A bounded slice of one live player's mining observations. Discard earlier evidence
+/// on a gap or a change of session or world. These are queue observations only.
+pub struct MiningViewPage {
+    pub session: Player
+    pub world: World
+    pub next: i64
+    pub gap: bool
+    pub rows: List<Tag>
+}
+
+/// Pass zero for the oldest retained row and the returned cursor for subsequent pages.
+pub fn read_mining_views(c: RegionCtx, player: Player, after: i64 = 0) -> MiningViewPage ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(m) = try one_tag(try c.player_mining_views(player, after)) else fail bad
+    let Tag.Int(version) = m.find("version") else fail bad
+    let Tag.Long(session) = m.find("session") else fail bad
+    let Tag.Long(world) = m.find("world") else fail bad
+    let Tag.Long(cursor) = m.find("next") else fail bad
+    let Tag.Byte(gap) = m.find("gap") else fail bad
+    let Tag.List(rows) = m.find("rows") else fail bad
+    if version != 1 or u64.wrap(session) != player.raw or cursor < 0 or rows.len() > 32 or (gap != 0 and gap != 1) { fail bad }
+    return MiningViewPage { session: player, world: World { raw: u64.wrap(world) }, next: cursor, gap: gap != 0, rows: rows.copy() }
 }
 
 /// Whether `p` has the permission `node`, asking the permission provider if one is claimed.

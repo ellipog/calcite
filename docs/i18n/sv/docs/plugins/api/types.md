@@ -564,6 +564,15 @@ Vad som hände med en virtuell meny som följs.
 | `closed` | 2 | Vyn stängdes och är inte längre giltig. |
 | `rejected` | 3 | Den begärda menyn öppnades inte. |
 
+### VisibilityProfile
+
+Hur mycket `hide-ores-raycast` visar en spelare, för `player_set_visibility_profile`. En profil visar alltid mindre än operatörens inställningar, aldrig mer. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `ordinary` | 0 | Operatörens inställningar. |
+| `strict_rays` | 1 | Linjerna dras från där spelarens ögon är, inte från där de snart kommer att vara. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

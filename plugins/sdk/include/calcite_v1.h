@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 8u
-#define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 253u
+#define CALCITE_V1_ABI_MINOR 9u
+#define CALCITE_V1_ABI_VERSION 0x10009u
+#define CALCITE_V1_FN_COUNT 258u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -147,6 +147,8 @@ extern "C" {
 #define CALCITE_V1_CAP_ACTION_AUDIT 23u
 #define CALCITE_V1_CAP_UDP_LISTEN 24u
 #define CALCITE_V1_CAP_MINE_FROM_ORIGIN 25u
+#define CALCITE_V1_CAP_MINING_OBSERVER 26u
+#define CALCITE_V1_CAP_VISIBILITY_CONTROL 27u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -418,6 +420,8 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLICK 1u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLOSED 2u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
+#define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
+#define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -1423,6 +1427,11 @@ typedef struct CalciteHostV1 {
     int32_t (*resource_pack_withdraw)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*resource_pack_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*resource_pack_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_mining_views)(void* host, uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_stats)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_visibility_profile)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_visibility_profile)(void* host, uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2555,6 +2564,24 @@ CALCITE_V1_IMPORT("resource_pack_list") int32_t calcite_v1_resource_pack_list(ui
  * a host that isn't a plain name or IP address. (ID 252)
  */
 CALCITE_V1_IMPORT("resource_pack_url") int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Read up to 32 recent mining observations for one online player in this region. Packet evidence
+ * describes a queued presentation, without confirming receipt, vision or intent. Unsupported or
+ * missing observations remain unknown. (ID 253)
+ */
+CALCITE_V1_IMPORT("player_mining_views") int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+/* Read the active ore visibility settings without revealing world seeds or decoy keys. (ID 254) */
+CALCITE_V1_IMPORT("mining_visibility_settings") int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read aggregate ore visibility counters, without player identities or positions. (ID 255) */
+CALCITE_V1_IMPORT("mining_visibility_stats") int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read the current visibility lease and supported restrictions for one player in this region. (ID
+ * 256)
+ */
+CALCITE_V1_IMPORT("player_visibility_profile") int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queue a temporary stricter profile using the revision returned by player_visibility_profile.
+ * Only the owning plugin can renew or clear its lease. The operator's world settings remain the
+ * minimum. Read back the next frame to confirm. (ID 257)
+ */
+CALCITE_V1_IMPORT("player_set_visibility_profile") int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
