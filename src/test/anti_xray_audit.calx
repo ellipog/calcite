@@ -63,11 +63,14 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
+import nbt.tag.{Tag as Nbt}
+import plugin.mining_views.{CAUSE_DIG, MiningViews, Presentation, PresentationCause, PresentationEdits, VIEW_CONCEALED, VIEW_MINED, VIEW_REAL, view_page}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
+import server.sending.{PendingChunk, encode_chunk_packet}
 import std.palette.{BitStorage}
 import storage.chunk.{ChunkFormat}
-import world.anti_xray.{defaults}
+import world.anti_xray.{VEIN_SIDES, defaults}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
@@ -205,8 +208,8 @@ fn fill(level: mut Level, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, 
 
 // What the chunk at 0, 0 is sent as: its blocks, by section from the bottom and index in it,
 // its light, and where its block entities are, in the chunk.
-struct Sent {
-    sections: List<List<u32>>
+pub struct Sent {
+    pub sections: List<List<u32>>
     light: LightData
     entities: List<(i32, i32, i32)>
 }
@@ -269,7 +272,12 @@ fn sent(level: mut Level, registry: u32) -> Sent {
 // What the chunk at `pos` is sent as, as `sent` reads the one at 0, 0.
 fn sent_of(level: mut Level, pos: ChunkPos, registry: u32) -> Sent {
     level.pump()
-    var r = Reader.new(bytes_of(level.packet(pos, flat_world(), false)))
+    return read_sent(bytes_of(level.packet(pos, flat_world(), false)), registry)
+}
+
+/// What a chunk's packet, its ID and fields, sends.
+pub fn read_sent(bytes: List<u8>, registry: u32) -> Sent {
+    var r = Reader.new(bytes.copy())
     _ = r.varint()!
     let p = ClientboundLevelChunkWithLight.read(mut r)!
     var sections = List<List<u32>>()
@@ -1411,9 +1419,187 @@ fn margin_crater(ray: bool) -> String? {
     return none
 }
 
+// Pick an actual arm from a chunk's serialized sparse vein, then remove a
+// block five steps behind its anchor. The far arm is six steps from the edit.
+// Neither the player nor the cause can be inferred from this geometry.
+fn observed_margin(ray: bool) -> String? {
+    let f = facts()
+    let g = grounds()[0]
+    var level = margin_level(f, ray, true, g)
+    var view = view_of(sent(mut level, f.table.len()))
+    let cfg = level.anti_xray() else return some("missing xray settings")
+    for y in g.mid - 4..g.mid + 5 {
+        for z in 0..16 {
+            for x in 0..16 {
+                let old = view[spot(x, y, z)]
+                if old == level.spawn_state(x, y, z) { continue }
+                let arm = level.mining_presentation(x, y, z, old)
+                let (ax, ay, az) = arm.anchor else continue
+                if ax < 0 or ax > 15 or az < 0 or az > 15 or (ax == x and ay == y and az == z) { continue }
+                var anchors = 0
+                for (dx, dy, dz) in VEIN_SIDES {
+                    if cfg.value.anchor_at(x + dx, y + dy, z + dz) { anchors += 1 }
+                }
+                if anchors != 1 { continue }
+                let anchor = view[spot(ax, ay, az)]
+                let (px, py, pz) = (ax + (ax - x) * 5, ay + (ay - y) * 5, az + (az - z) * 5)
+                if py < g.mid - BOX_DOWN or py > g.mid + BOX_UP { continue }
+                level.presentation_edits = some(Box(PresentationEdits()))
+                let cause = PresentationCause { kind: CAUSE_DIG, actor: 17, op: 45, pos: some((px, py, pz)) }
+                let saved = level.observe_write(cause)
+                set(mut level, px, py, pz, AIR_STATE)
+                _ = level.observe_write(saved)
+                _ = take_tick(mut level, mut view)
+                for (tx, ty, tz, prior) in [(ax, ay, az, anchor), (x, y, z, old)] {
+                    let now = view[spot(tx, ty, tz)]
+                    let trace = level.presentation_edits!.value.sent(tx, ty, tz)
+                    if now == prior or now != level.spawn_state(tx, ty, tz) { return some("expected the real ground at {tx},{ty},{tz}") }
+                    if trace.actor != 17 or trace.op != 45 or trace.kind != CAUSE_DIG or trace.pos != cause.pos or trace.was != i32.wrap(prior) or trace.now != i32.wrap(now) {
+                        return some("lost the correction at {tx},{ty},{tz}")
+                    }
+                }
+                return none
+            }
+        }
+    }
+    return some("the ground sample had no sparse vein arm")
+}
+
+// The chunk queued to a viewer, still to be encoded, as the network gives it to a codec thread.
+fn queued(level: mut Level, keep: bool) -> Shared<PendingChunk> {
+    level.pump()
+    return match level.packet_deferred(ChunkPos { x: 0, z: 0 }, flat_world(), keep) {
+        ChunkPacket.Pending(p) => Shared(p),
+        ChunkPacket.PendingRef(p) => p,
+        ChunkPacket.PendingShared { pending, .. } => pending,
+        _ => panic("the chunk wasn't left to be encoded"),
+    }
+}
+
+fn whole(m: JavaHashMap<String, Nbt>, key: str) -> i64 {
+    if let Nbt.Long(v) = m.find(key) { return v }
+    if let Nbt.Int(v) = m.find(key) { return i64(v) }
+    return -1
+}
+
+// Blocks mined, two at once at times, and put back at random in a box of ground, and its chunk
+// queued again to one of two viewers at random, at times as it was kept from ticks before. A
+// repaired fake said to have been sent to a viewer is what the bytes that viewer was sent, then
+// each change since, had there; and most of those that could be said are.
+fn repairs_vouched(ray: bool) -> String? {
+    let f = facts()
+    let g = grounds()[0]
+    let stone = named(f, g.stone)
+    var level = margin_level(f, ray, true, g)
+    level.trace_presentations(true)
+    var views: List<List<u32>> = [[], []]
+    var journals = [MiningViews { dim: 0 }, MiningViews { dim: 0 }]
+    var cursors = [0i64, 0i64]
+    var holes = List<(i32, i32, i32)>()
+    var seed = 77u64
+    var said = 0
+    var silent = 0
+    var twice = 0
+    for step in 1..700 {
+        let tick = i64(step)
+        var rolls = List<i32>()
+        for _ in 0..8 {
+            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            rolls.push(i32.wrap(seed >> 40) & 0xffff)
+        }
+        // Queued before the tick's writes, or after them, and encoded only once they're done.
+        var waiting: (usize, Shared<PendingChunk>)? = none
+        let viewer = usize.wrap(rolls[0] & 1)
+        let send = views[viewer].is_empty() or rolls[1] % 7 == 0
+        let early = rolls[2] % 3 != 0
+        if send and early {
+            waiting = some((viewer, queued(mut level, rolls[3] % 2 == 0)))
+            let (made, count, missing) = level.packet_evidence()
+            journals[viewer].forget(0, 0, tick)
+            journals[viewer].chunk_sent(0, 0, tick, made, count, missing)
+        }
+        var digs = List<(i32, i32, i32)>()
+        if holes.len() > 3 or (holes.len() > 0 and rolls[4] % 4 == 0) {
+            let (x, y, z) = holes.remove(0)
+            set(mut level, x, y, z, stone)
+        } else {
+            for i in 0usize..(if rolls[4] % 6 == 1 { 2usize } else { 1 }) {
+                let roll = rolls[5 + i]
+                let cell = (roll & 15, g.mid - 8 + (roll >> 8) % 16, (roll >> 4) & 15)
+                if level.spawn_state(cell.0, cell.1, cell.2) != stone { continue }
+                let saved = level.observe_write(PresentationCause { kind: CAUSE_DIG, actor: 17, pos: some(cell) })
+                set(mut level, cell.0, cell.1, cell.2, AIR_STATE)
+                _ = level.observe_write(saved)
+                digs.push(cell)
+                holes.push(cell)
+            }
+        }
+        if digs.len() == 2 { twice += 1 }
+        if send and not early {
+            waiting = some((viewer, queued(mut level, rolls[3] % 2 == 0)))
+            let (made, count, missing) = level.packet_evidence()
+            journals[viewer].forget(0, 0, tick)
+            journals[viewer].chunk_sent(0, 0, tick, made, count, missing)
+        }
+        if let (who, job) = waiting {
+            views[who] = view_of(read_sent(encode_chunk_packet(job.value.pos, job.value.chunk.value, job.value.light.copy(), job.value.block_entities.copy(), job.value.hiding.copy()), f.table.len()))
+        }
+        let changes = level.take_changes()
+        _ = level.take_withheld()
+        for who in 0usize..2 {
+            if views[who].is_empty() { continue }
+            for (x, y, z) in digs { journals[who].action(tick, VIEW_MINED, x, y, z, 0) }
+            let packet = journals[who].next_packet()
+            var had = Map<(i32, i32, i32), u32>()
+            for c in changes {
+                if c.chunk.x != 0 or c.chunk.z != 0 { continue }
+                for i in 0..c.places.len() {
+                    let p = i32(c.places[i])
+                    let (x, y, z) = ((p >> 8) & 15, (c.section_y << 4) + (p & 15), (p >> 4) & 15)
+                    had.insert((x, y, z), views[who][spot(x, y, z)])
+                    views[who][spot(x, y, z)] = c.states[i]
+                    let real = level.spawn_state(x, y, z) == c.states[i]
+                    let cause = level.presentation_edits!.value.sent(x, y, z)
+                    journals[who].record(x, y, z, Presentation { kind: if real { VIEW_REAL } else { VIEW_CONCEALED }, state: i32.wrap(c.states[i]), packet: packet, source: 2, tick: tick }, cause)
+                    journals[who].cell_sent(x, y, z)
+                    if cause.was >= 0 and cause.was == i32.wrap(had[(x, y, z)]) { silent += 1 }
+                }
+            }
+            for _ in 0..5 {
+                let Nbt.Compound(page) = view_page(17, 1, cursors[who], journals[who].snapshot()) else return some("no page")
+                cursors[who] = whole(page, "next")
+                let Nbt.List(rows) = page["rows"] else return some("no rows")
+                if rows.is_empty() { break }
+                for row in rows {
+                    let Nbt.Compound(m) = row else return some("no row")
+                    let Nbt.Compound(prior) = m["prior"] else return some("no prior")
+                    if m["type"] != Nbt.Str(String("update")) or prior["kind"] != Nbt.Str(String("fake")) { continue }
+                    let Nbt.IntArray(at) = m["pos"] else return some("no place")
+                    let was = had.get((at[0], at[1], at[2])) else continue
+                    if whole(prior, "state") != i64(was) {
+                        return some("tick {tick}: viewer {who} is said to have had {whole(prior, "state")} at {at[0]}, {at[1]}, {at[2]}, but was sent {was}")
+                    }
+                    if whole(prior, "group") <= 0 or whole(prior, "chunk_packet") <= 0 or digs.len() == 0 {
+                        return some("tick {tick}: an incomplete image")
+                    }
+                    said += 1
+                    silent -= 1
+                }
+            }
+        }
+        if let e = mut level.presentation_edits { e.value.clear() }
+    }
+    var sum = journals[0].tally
+    sum.add(journals[1].tally)
+    println("  {said} repairs vouched for, {silent} true ones left unsaid, {twice} double digs; cached {sum.cached}, unsent {sum.unsent}, stale {sum.stale}, late {sum.late}, edge {sum.edge}, sent again {sum.replaced}, mixed {sum.mixed}")
+    if said < 20 { return some("only {said} repairs were vouched for") }
+    if sum.stale == 0 or sum.late == 0 { return some("the run never met a stale or a late chunk") }
+    return none
+}
+
 pub fn main() {
     var failed = List<String>()
-    let cases: List<(str, fn(bool) -> String?)> = [("buried_chest", buried_chest), ("ender_chest_light", ender_chest_light), ("traced_chest_light", traced_chest_light), ("covered_lit", covered_lit), ("covered_oxidizes", covered_oxidizes), ("break_shows_covered", break_shows_covered), ("thin_lava", thin_lava), ("lava_recedes", lava_recedes), ("dark_block_entity", dark_block_entity), ("piston_uncovers", piston_uncovers), ("lit_not_hidden", lit_not_hidden), ("unlit_still_hidden", unlit_still_hidden), ("entity_only_update", entity_only_update), ("held_change", held_change), ("restate_then_uncover", restate_then_uncover), ("restate_then_cover", restate_then_cover), ("named_spawner_states", named_spawner_states), ("scatter_uncover", scatter_uncover), ("open_already", open_already), ("margin_tunnel", margin_tunnel), ("margin_crater", margin_crater)]
+    let cases: List<(str, fn(bool) -> String?)> = [("buried_chest", buried_chest), ("ender_chest_light", ender_chest_light), ("traced_chest_light", traced_chest_light), ("covered_lit", covered_lit), ("covered_oxidizes", covered_oxidizes), ("break_shows_covered", break_shows_covered), ("thin_lava", thin_lava), ("lava_recedes", lava_recedes), ("dark_block_entity", dark_block_entity), ("piston_uncovers", piston_uncovers), ("lit_not_hidden", lit_not_hidden), ("unlit_still_hidden", unlit_still_hidden), ("entity_only_update", entity_only_update), ("held_change", held_change), ("restate_then_uncover", restate_then_uncover), ("restate_then_cover", restate_then_cover), ("named_spawner_states", named_spawner_states), ("scatter_uncover", scatter_uncover), ("open_already", open_already), ("observed_margin", observed_margin), ("repairs_vouched", repairs_vouched), ("margin_tunnel", margin_tunnel), ("margin_crater", margin_crater)]
     for (name, run) in cases {
         for ray in [false, true] {
             match run(ray) {

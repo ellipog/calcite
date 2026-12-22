@@ -564,6 +564,15 @@ Qué ha ocurrido con un menú virtual en seguimiento.
 | `closed` | 2 | La vista se cerró y ya no es válida. |
 | `rejected` | 3 | El menú solicitado no se abrió. |
 
+### VisibilityProfile
+
+Cuánto muestra `hide-ores-raycast` a un jugador, para `player_set_visibility_profile`. Un perfil siempre muestra menos que los ajustes del operador, nunca más. Versiones posteriores pueden añadir otros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `ordinary` | 0 | Los ajustes del operador. |
+| `strict_rays` | 1 | Las líneas salen de donde están los ojos del jugador, no de donde estarán en breve. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

@@ -108,7 +108,7 @@ En plugin i butikken installeres med `/plugin install` ([Installere plugins](../
 
 Start serveren. En pakke som ikke står på listen, kjører som standard `plugin.wasm` hvis den finnes, ellers native-biblioteket. Med `require-trusted-plugins=true` må du legge manifest-ID-en i `trusted-plugins` for å tillate native-biblioteket eller velge WASM-utgaven med `wasm-plugins`. `trusted-source-plugins` gir bare tillatelse til å bygge lokalt fra kildekode med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 
-Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. Som standard får alle plugins rettighetene de ber om, enten de står på listen eller ikke. Med `require-trusted-plugins=true` gir `trusted-plugins` alle rettigheter pluginen ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
+Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. Som standard får alle plugins rettighetene de ber om, enten de står på listen eller ikke. Med `require-trusted-plugins=true` gir `trusted-plugins` alle rettigheter pluginen ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
 
 ## Ranger for spillere {#player-ranks}
 

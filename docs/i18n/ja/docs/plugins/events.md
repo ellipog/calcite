@@ -170,7 +170,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-既定では、サーバー管理者が拒否しない限り、サーバーはマニフェストが要求する権限を付与します。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
+既定では、サーバー管理者が拒否しない限り、サーバーはマニフェストが要求する権限を付与します。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
 ## イベント {#events}
 
@@ -347,6 +347,14 @@ API 1.6 の `player_break_result` で `reason = "denied"` かつ `check_failed =
 直接の採掘イベント、リージョンコマンド、またはそのプレイヤーに対して予約したタスクから要求します。道具の破損、起点の期限切れ、対象ブロックの変化により、直ちに `STATUS_CONFLICT` が返ることがあります。キューに入った後で対象が変わると結果は `stale` です。サーバーは最大 256 件をキューに保持し、1 ティックに最大 16 件処理します。
 
 返された要求番号を記録します。結果は要求元のプラグインだけに届きます。`reason` が `mined` の場合だけ成功として数えます。追加の破壊には固有の `op` と元と同じ `origin` があります。新しい一連の要求を始めるときは `secondary = true` のイベントを無視してください。再読み込み時や無効化時には未処理の番号を破棄します。コールバックの実行予算を使い切ると結果が届かないことがあります。結果がなくてもブロックが残っているとは限りません。
+
+**採掘の観測（API 1.9）。** マニフェストで `mining_observer` を要求します。`require-trusted-plugins=true` では、信頼済みプラグインでも管理者の明示的な許可が必要です。それ以外では、`deny` に書かれていない限り付与されます。読み取り専用です。履歴が保存されるのは、この権限を持つプラグインが動いている間だけで、なくなると破棄されます。プレイヤーのリージョンで `player_mining_views(player, after)` を呼び出し、初回はゼロ、以降は同じセッションとワールドの `next` を渡します。NBT の各ページには直近 128 件のうち最大 32 件が入ります。空のページで終了します。欠落や無効化、セッションやワールドの変更があれば、それまでの判断を破棄します。
+
+各行は採掘操作か、送信キューに入った近くの表示更新です。近くとは、プレイヤーが最後に掘った位置から各軸 6 ブロック以内、その 3 ティック後までです。プラグインが変換や横取りをしたパケットや、偽のブロックを重ねたパケットは読み取られず、`invalidated` の行になります。受信や視認、意図の証拠にはなりません。不明なデータは不明として扱います。偽の鉱石が本物を覆う場合があります。ローカルのグループ ID が付くのはまばらな鉱脈だけです。全面モード、曖昧なグループ、原因不明の修正は除外します。`mining_visibility_settings()` と `mining_visibility_stats()` はグローバルまたはリージョンで読み取れます。20 ティックごとに更新されます。記録・再生時は統計を取得できません。アンチ X-ray がオンの場合は、`player_mining_views` と設定の 2 つの呼び出しも `not_found` を返します。プレイヤーに何が表示されたかは、記録に残らないタイミングに左右されるためです。設定の変更には再起動が必要です。
+
+各行のフィールドは `tick`, `type`, `pos`, `actor`, `op`, `prior`, `current`, `cause`, `cause_pos` で、サーバーが把握しているものだけが入ります。`prior` と `current` は表示内容を `real`, `concealed`, `fake` 、`unknown` のいずれかで示します。`cause` は `direct`, `other_player`, `secondary`, `explosion`, `piston`, `ray`, `proximity`, `refresh`, `unknown` のいずれかです。おとりが取り除かれると、`prior` にはその `state`、鉱脈の `group`、下に貴重なブロックがなければ `underlay = "ground_only"`、チャンクが送信キューに入った `tick` が入ります。`kit.read_mining_views` でページをデコードできます。`type` は `start`, `stop`, `abort`, `mined`, `update`, `invalidated` のいずれかです。各行には `seq`、`gamemode`、`secondary`、`origin`、`restored` も入ります。`restored` は、隠されていたものが本来の姿で表示されたとき 1 です。表示内容には `packet`、`tick`、`source`（`single`、`section`、`chunk`、`chunk_repair` のいずれか）もあり、そのチャンクのパケットが記録されていれば `chunk_packet` も入ります。`fake` の場合は `mode`（`veins` か `full`）と `underlay` もあり、`ground_only` でなければ `mixed_or_unknown` です。無効化の後は `kind` と行の `cause` が `invalidated` になります。
+
+**厳格な光線設定（API 1.9）。** 別の権限 `visibility_control`（付与の条件は同じ）があると、プレイヤーの地域で `player_visibility_profile(player)` と `player_set_visibility_profile(player, revision, profile, ticks)` を利用できます。読み取った直後のリビジョンを使います。`strict_supported` が有効な場合、`strict_rays` は 1〜1200 ティックの間予測を無効にします。次の計算後に確認してください。所有者は `ordinary` と 0 ティックで解除できます。プレイヤーがワールドを移動するかスペクテイターになったとき、プラグインが無効になるか権限を失ったとき、プラグインが再読み込みされたときにも終了します。共有のおとりの符号化は変わりません。変更の重複や記録不足では `cause` は不明です。時刻から行為者を推定しないでください。
 
 **順序付きの一括処理（API 1.6）。** `events` と `mine_as_player` を宣言します。リージョンで `player_mined` を購読します。一括処理では `player_break_result` は届きません。プレイヤーが直接採掘した後、`queue_breaks(ctx, player, world, origin, targets, reserve)` を `calcite.kit` から呼び出すか、`break_blocks_as_player` を直接呼び出します。返されたチケットを保存してください。
 
