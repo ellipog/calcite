@@ -1,6 +1,6 @@
 module tools.jar2calcite.ir
 
-import tools.jar2calcite.bytecode.{ACONST_NULL, ALOAD, ANEWARRAY, ARRAYLENGTH, ASTORE, ATHROW, CHECKCAST, DCMPG, DCONST, DUP, DUP2_X1, DUP2_X2, DUP_X1, DUP_X2, FCONST, GETFIELD, GETSTATIC, GOTO, I2L, I2S, IADD, IALOAD, IASTORE, ICONST, IFEQ, IFNONNULL, IFNULL, IF_ACMPNE, IF_ICMPEQ, IINC, ILOAD, INEG, INSTANCEOF, INVOKEDYNAMIC, INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISHL, ISTORE, Ins, LCMP, LCONST, LDC, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, NEW, NEWARRAY, POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SWAP, TABLESWITCH, decode, jumps, leaves}
+import tools.jar2calcite.bytecode.{ACONST_NULL, ALOAD, ANEWARRAY, ARRAYLENGTH, ASTORE, ATHROW, CHECKCAST, DCMPG, DCONST, DUP, DUP2_X1, DUP2_X2, DUP_X1, DUP_X2, FCONST, GETFIELD, GETSTATIC, GOTO, I2L, I2S, IADD, IALOAD, IASTORE, ICONST, IFEQ, IFNONNULL, IFNULL, IF_ACMPNE, IF_ICMPEQ, IINC, ILOAD, IMUL, INEG, INSTANCEOF, INVOKEDYNAMIC, INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISHL, ISTORE, Ins, LCMP, LCONST, LDC, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, NEW, NEWARRAY, POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SWAP, TABLESWITCH, decode, jumps, leaves}
 import tools.jar2calcite.classfile.{ClassFile, Code, Member, Method, Signature, signature}
 
 // Turns a method's stack instructions into blocks of statements over named values. It only reads
@@ -40,6 +40,10 @@ pub struct Lambda {
     /// How it calls its target: a method handle's kind, 5 to 9.
     pub handle: u8
     pub target: Member
+    /// Other types its method has, where an interface narrows the one it inherits.
+    pub bridges: List<String>
+    /// Other interfaces it has.
+    pub markers: List<String>
 }
 
 pub enum Op {
@@ -73,8 +77,8 @@ pub enum Op {
     /// The text with `\u{1}` for each value, the constants it takes for `\u{2}`, and the values' types.
     Concat(String, List<String>, List<Val>, List<String>)
     MakeLambda(Lambda, List<Val>)
-    /// A record's `toString`, `hashCode` or `equals`, with its class, its fields and the values.
-    RecordMethod(String, String, List<Member>, List<Val>)
+    /// A record's `equals`, with its class, its fields, the record and the other object.
+    RecordEquals(String, List<Member>, Val, Val)
     NullCheck(Val)
     /// Something the converter can't do yet.
     Unsupported(String)
@@ -175,18 +179,7 @@ pub fn translate(class: ClassFile, m: Method) -> Body ! String {
 }
 
 fn translate_code(class: ClassFile, m: Method, code: Code) -> Body ! String {
-    let sig: Signature = try signature(m.desc)
-    var params: List<(i32, Kind)> = []
-    var at = 0
-    if not m.is_static() {
-        params.push((0, Kind.R))
-        at = 1
-    }
-    for p in sig.params {
-        let k = kind_of(p)
-        params.push((at, k))
-        at += if is_wide(k) { 2 } else { 1 }
-    }
+    let params = params_of(try signature(m.desc), m)
     var b = Builder {
         class: class.copy(),
         code: try decode(code.bytes),
@@ -206,6 +199,7 @@ fn translate_code(class: ClassFile, m: Method, code: Code) -> Body ! String {
     while let next = b.pending.pop() {
         try b.translate_block(next)
     }
+    try b.body.check_locals()
     b.body.drop_unread()
     return b.body
 }
@@ -678,12 +672,15 @@ impl Builder {
                 parts.push(try self.constant_text(k))
             }
             let recipe = try self.constant_text(given[0])
+            if recipe.split("\u{1}").len() != args.len() + 1 {
+                fail "a string joined from {args.len()} values has places for another number of them"
+            }
             self.give(Kind.R, Op.Concat(recipe, parts, args, sig.params))
         } else if made_by == "java/lang/invoke/StringConcatFactory.makeConcat" {
             self.give(Kind.R, Op.Concat("\u{1}".repeat(args.len()), [], args, sig.params))
-        } else if maker.owner == "java/lang/invoke/LambdaMetafactory" and given.len() >= 3 {
+        } else if maker.owner == "java/lang/invoke/LambdaMetafactory" and given.len() >= 3 and sig.result.starts_with("L") {
             let (kind, target) = try self.handle(given[1])
-            let made = Lambda {
+            var made = Lambda {
                 interface_name: sig.result[1..sig.result.len() - 1].copy(),
                 method: name,
                 erased: try self.method_type(given[0]),
@@ -691,18 +688,135 @@ impl Builder {
                 captures: sig.params,
                 handle: kind,
                 target: target,
+                bridges: [],
+                markers: [],
             }
+            if maker.name == "altMetafactory" {
+                try self.lambda_extras(given[3..].copy(), mut made)
+            }
+            _ = try signature(made.erased)
+            _ = try signature(made.exact)
+            _ = try signature(made.target.desc)
             self.give(Kind.R, Op.MakeLambda(made, args))
         } else if made_by == "java/lang/runtime/ObjectMethods.bootstrap" and given.len() >= 2 {
-            var fields: List<Member> = []
-            for k in given[2..] {
-                fields.push((try self.handle(k)).1)
-            }
-            let of = try self.class.class_name(given[0])
-            self.finish_call(sig.result, Op.RecordMethod(name, of, fields, args))
+            try self.record_method(name, desc, given, args)
         } else {
             self.finish_call(sig.result, Op.Unsupported("a call set up by {made_by}"))
         }
+    }
+
+    // What `altMetafactory` is given after the rest: flags, and with them the other interfaces and
+    // the other types, each after how many there are.
+    fn lambda_extras(self, given: List<usize>, made: mut Lambda) ! String {
+        let flags = try self.whole_at(given, 0)
+        var at: usize = 1
+        if flags & 1 != 0 {
+            made.markers.push("java/io/Serializable")
+        }
+        if flags & 2 != 0 {
+            let n = try self.whole_at(given, at)
+            at += 1
+            for _ in 0..n {
+                made.markers.push(try self.class.class_name(try nth(given, at)))
+                at += 1
+            }
+        }
+        if flags & 4 != 0 {
+            let n = try self.whole_at(given, at)
+            at += 1
+            for _ in 0..n {
+                let bridge = try self.method_type(try nth(given, at))
+                _ = try signature(bridge)
+                made.bridges.push(bridge)
+                at += 1
+            }
+        }
+    }
+
+    fn whole_at(self, given: List<usize>, at: usize) -> i32 ! String {
+        return match try self.class.constant(try nth(given, at)) {
+            Int(v) => v,
+            _ => fail "a lambda's flags aren't a number",
+        }
+    }
+
+    // A record's own `toString`, `hashCode` and `equals`, which the machine makes from its fields. Java
+    // gives the names apart from the fields, since a tool that shortens names leaves them as they were.
+    fn record_method(mut self, name: String, desc: String, given: List<usize>, args: List<Val>) ! String {
+        let of = try self.class.class_name(given[0])
+        let written = try self.constant_text(given[1])
+        let names: List<String> = if written.is_empty() { [] } else { written.split(";") }
+        var fields: List<Member> = []
+        for k in given[2..] {
+            let (kind, m) = try self.handle(k)
+            if kind != 1 {
+                fail "the record {of} has something else than its fields"
+            }
+            fields.push(m)
+        }
+        if names.len() != fields.len() {
+            fail "the record {of} has {names.len()} names for {fields.len()} fields"
+        }
+        let result = (try signature(desc)).result
+        match (name.copy(), args.len(), result) {
+            ("toString", 1, "Ljava/lang/String;") => {
+                // `Point[x=1, y=2]`, with the name as `getSimpleName` gives it.
+                self.give(Kind.R, Op.ClassOf(of))
+                let class = try self.pop()
+                let called = Member { owner: "java/lang/Class", name: "getSimpleName", desc: "()Ljava/lang/String;", on_interface: false }
+                self.give(Kind.R, Op.Call(CallKind.Virtual, called, [class]))
+                var values: List<Val> = [try self.pop()]
+                var types: List<String> = ["Ljava/lang/String;"]
+                var recipe = String("\u{1}[")
+                for (i, m) in fields.enumerate() {
+                    values.push(try self.field_of(args[0], m))
+                    types.push(m.desc.copy())
+                    recipe.push_str(if i == 0 { "\u{2}=\u{1}" } else { ", \u{2}=\u{1}" })
+                }
+                recipe.push(']')
+                self.give(Kind.R, Op.Concat(recipe, names, values, types))
+            },
+            ("hashCode", 1, "I") => {
+                var hash = Val.Int(0)
+                for m in fields {
+                    let v = try self.field_of(args[0], m)
+                    let own_hash = try self.hash_of(v, m.desc)
+                    hash = try self.sum(IMUL, hash, Val.Int(31))
+                    hash = try self.sum(IADD, hash, own_hash)
+                }
+                self.stack.push(hash)
+            },
+            ("equals", 2, "Z") => self.give(Kind.I, Op.RecordEquals(of, fields, args[0], args[1])),
+            _ => fail "a record's {name}{desc}",
+        }
+    }
+
+    fn field_of(mut self, of: Val, m: Member) -> Val ! String {
+        self.give(kind_of(m.desc), Op.GetField(m.copy(), of))
+        return try self.pop()
+    }
+
+    // What a value adds to its record's hash: its box's, which is itself for the small numbers.
+    fn hash_of(mut self, v: Val, desc: String) -> Val ! String {
+        let (owner, takes) = match desc.byte_at(0) {
+            b'Z' => ("java/lang/Boolean", "Z"),
+            b'J' => ("java/lang/Long", "J"),
+            b'F' => ("java/lang/Float", "F"),
+            b'D' => ("java/lang/Double", "D"),
+            b'L' | b'[' => ("java/util/Objects", "Ljava/lang/Object;"),
+            _ => return v,
+        }
+        let called = Member { owner: String(owner), name: "hashCode", desc: "({takes})I", on_interface: false }
+        self.give(Kind.I, Op.Call(CallKind.Static, called, [v]))
+        return try self.pop()
+    }
+
+    fn sum(mut self, op: u8, a: Val, b: Val) -> Val ! String {
+        if let known = worked_out(op, a, b) {
+            return known
+        }
+        self.give(Kind.I, Op.Binary(op, a, b))
+        return try self.pop()
     }
 
     fn handle(self, i: usize) -> (u8, Member) ! String {
@@ -730,6 +844,36 @@ impl Builder {
             _ => fail "constant {i} can't go in a text",
         }
     }
+}
+
+fn nth(given: List<usize>, at: usize) -> usize ! String {
+    if at >= given.len() {
+        fail "a lambda with too few parts"
+    }
+    return given[at]
+}
+
+/// A method in the place of one that can't be translated, for the reason `why`. It throws when it's
+/// called, so the rest of the plugin still works.
+pub fn unsupported(m: Method, why: String) -> Body ! String {
+    let stmts: List<Stmt> = [Stmt { dst: -1, kind: Kind.I, op: Op.Unsupported(why.copy()), landing: -1 }]
+    return Body { blocks: [Block { stmts: stmts, end: End.Throw(Val.Null, -1) }], landings: [], texts: [], uses: [], locals: [], slots: [], params: params_of(try signature(m.desc), m) }
+}
+
+// The locals a method's parameters are in. A `long` and a `double` take two.
+fn params_of(sig: Signature, m: Method) -> List<(i32, Kind)> {
+    var params: List<(i32, Kind)> = []
+    var at = 0
+    if not m.is_static() {
+        params.push((0, Kind.R))
+        at = 1
+    }
+    for p in sig.params {
+        let k = kind_of(p)
+        params.push((at, k))
+        at += if is_wide(k) { 2 } else { 1 }
+    }
+    return params
 }
 
 // The kinds in the order Java numbers their instructions.
@@ -876,7 +1020,7 @@ pub fn reads(op: Op) -> List<Val> {
         Call(_, _, vs) => vs.copy(),
         Concat(_, _, vs, _) => vs.copy(),
         MakeLambda(_, vs) => vs.copy(),
-        RecordMethod(_, _, _, vs) => vs.copy(),
+        RecordEquals(_, _, a, b) => [a, b],
         GetStatic(_) | New(_) | ClassOf(_) | Unsupported(_) => [],
     }
 }
@@ -891,6 +1035,30 @@ fn is_quiet(op: Op) -> bool {
 }
 
 impl Body {
+    // Java's verifier refuses code that reads a local nothing sets.
+    fn check_locals(self) ! String {
+        for b in self.blocks {
+            var all: List<Val> = []
+            for s in b.stmts {
+                all.extend(reads(s.op))
+            }
+            match b.end {
+                If(_, a, c, _, _) => all.extend([a, c]),
+                Switch(v, _, _) => all.push(v),
+                Return(some(v)) => all.push(v),
+                Throw(v, _) => all.push(v),
+                _ => {},
+            }
+            for v in all {
+                if let Local(n, k) = v {
+                    if not self.locals.contains((n, k)) and not self.params.contains((n, k)) {
+                        fail "it reads local {n}, which nothing sets"
+                    }
+                }
+            }
+        }
+    }
+
     // Counts how often each temporary is read, and drops the statements whose value nobody reads.
     fn drop_unread(mut self) {
         for b in self.blocks {

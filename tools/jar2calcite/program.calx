@@ -1,12 +1,15 @@
 module tools.jar2calcite.program
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_PRIVATE, ACC_STATIC, ClassFile, Member}
-import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, signature}
+import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate, unsupported}
 import tools.jar2calcite.library.{Lib, LibFn}
 
 // Finds the part of a plugin that can run, from its main class and the methods the server calls.
 // A method counts once something calls it on a class the plugin makes, so a library packed into
 // the jar costs only what the plugin uses of it.
+
+// `ACC_BRIDGE` and `ACC_SYNTHETIC`: a method the Java compiler added.
+const ADDED: u16 = 0x1040
 
 /// What every array is.
 const ARRAY_TYPES: [str; 3] = ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable"]
@@ -95,6 +98,8 @@ pub struct Program {
     pub lambdas: List<LambdaClass>
     pub virtuals: List<Virtual>
     pub handlers: List<Handler> = []
+    /// The plugin's enums whose `Class` it names.
+    pub enums: List<i32> = []
     /// The static fields' places, by `OWNER.NAME:TYPE`.
     pub statics: Map<String, Place>
     pub fields: Map<String, Place>
@@ -151,7 +156,7 @@ pub fn build(lib: own Lib, files: own List<ClassFile>, main_class: String) -> Pr
     }
     p.link_arrays()
     for (v, where_at) in p.unsure.copy() {
-        if not p.is_answered(v) {
+        if p.is_missing(v) {
             let call = p.virtuals[v].copy()
             p.miss("{call.owner}.{call.name}{call.desc}", where_at)
         }
@@ -371,8 +376,8 @@ impl Program {
     }
 
     // The server finds these by their annotation. As Bukkit does, it takes every method of the
-    // listener's own class, and the public ones it inherits and doesn't override. A method the Java
-    // compiler added, such as a bridge, has a copy of the annotation and doesn't count.
+    // listener's own class, static ones too, and the public ones it inherits and doesn't override. A
+    // method the Java compiler added, such as a bridge, has a copy of the annotation and doesn't count.
     fn add_handlers(mut self, class: i32) {
         var seen = Set<String>()
         var at = class
@@ -385,7 +390,7 @@ impl Program {
                         continue
                     }
                     seen.insert(key)
-                    if method.flags & 0x1048 != 0 or (at != class and method.flags & 1 == 0) {
+                    if method.flags & ADDED != 0 or (at != class and method.flags & ACC_PUBLIC == 0) {
                         continue
                     }
                     self.add_handler(class, k, m)
@@ -393,15 +398,39 @@ impl Program {
             }
             at = self.classes[usize.wrap(at)].parent
         }
+        for up in self.classes[usize.wrap(class)].above.copy() {
+            let k = match self.classes[usize.wrap(up)].origin {
+                Plugin(file) => file,
+                _ => continue,
+            }
+            if not self.classes[usize.wrap(up)].is_interface {
+                continue
+            }
+            for m in 0..self.files[k].methods.len() {
+                let method = self.files[k].methods[m].copy()
+                if method.flags & (ADDED | ACC_STATIC | ACC_ABSTRACT) != 0 or method.flags & ACC_PUBLIC == 0 or seen.contains("{method.name}{method.desc}") {
+                    continue
+                }
+                if let Function(key) = self.resolve(class, method.name, method.desc) {
+                    if key == method_key(k, m) {
+                        self.add_handler(class, k, m)
+                    }
+                }
+            }
+        }
     }
 
     fn add_handler(mut self, class: i32, file: usize, m: usize) {
         let method = self.files[file].methods[m].copy()
         let a = method.annotations.position(|x| x.desc == "Lorg/bukkit/event/EventHandler;") else return
-        let name = method.desc.trim_prefix("(L").trim_suffix(";)V").copy()
-        if name.contains(";") or not method.desc.starts_with("(L") {
+        let takes = match signature(method.desc) {
+            ok(sig) => sig.params,
+            err(_) => return,
+        }
+        if takes.len() != 1 or not takes[0].starts_with("L") or method.code == none {
             return
         }
+        let name = takes[0][1..takes[0].len() - 1].copy()
         var priority = 2
         var ignore = false
         for (key, value) in method.annotations[a].values {
@@ -488,7 +517,7 @@ impl Program {
             },
             Lambda(k) => {
                 let l = self.lambdas[k].lambda.copy()
-                if l.method == name and (l.erased == desc or l.exact == desc) {
+                if l.method == name and (l.erased == desc or l.exact == desc or (l.bridges.contains(desc) and same_kinds(l.erased, desc))) {
                     return Target.Lambda(k)
                 }
             },
@@ -703,6 +732,22 @@ impl Program {
         return self.classes[usize.wrap(id)].above.find(|up| self.statics.contains("{self.classes[usize.wrap(up)].name}.{m.name}:{m.desc}"))
     }
 
+    /// The library's function for the static field `m`, which a class has from what it extends too.
+    pub fn library_static(self, m: Member) -> (LibFn, bool)? {
+        if let f = self.lib.find_static(m.owner, m.name, m.desc) {
+            return some(f)
+        }
+        let id = self.class_ids.get(m.owner) else return none
+        for up in self.classes[usize.wrap(id)].above {
+            if let Library(k) = self.classes[usize.wrap(up)].origin {
+                if let f = self.lib.find_static(self.lib.classes[k].name, m.name, m.desc) {
+                    return some(f)
+                }
+            }
+        }
+        return none
+    }
+
     pub fn method_class(self, t: Target) -> i32? {
         if let Function(i) = t {
             return self.class_ids.get(self.files[self.functions[i].class].name)
@@ -735,9 +780,13 @@ impl Program {
         let method = self.functions[at].method
         let where_at = "{self.files[file].name}.{self.files[file].methods[method].name}"
         let here = self.class_ids.get(self.files[file].name) ?? 0
+        // A method that can't be translated only matters if the plugin gets to it.
         let body = match translate(self.files[file], self.files[file].methods[method]) {
             ok(b) => b,
-            err(why) => fail "{where_at}: {why}",
+            err(why) => {
+                self.miss("{where_at}: {why}", where_at)
+                try unsupported(self.files[file].methods[method], "{where_at}: {why}")
+            },
         }
         for (b, block) in body.blocks.enumerate() {
             for (s, stmt) in block.stmts.enumerate() {
@@ -750,23 +799,39 @@ impl Program {
                     GetStatic(m) => {
                         if let class = self.field_class(m) {
                             self.need_setup(class)
-                        } else if self.lib.find_static(m.owner, m.name, m.desc) == none {
+                        } else if self.library_static(m) == none {
                             self.miss("{m.owner}.{m.name}:{m.desc}", where_at)
                         }
                     },
+                    GetField(m, _) => self.need_field(m, where_at),
+                    PutField(m, _, _) => self.need_field(m, where_at),
                     PutStatic(m, _) => {
                         if let class = self.field_class(m) {
                             self.need_setup(class)
+                        } else {
+                            self.miss("{m.owner}.{m.name}:{m.desc}", where_at)
                         }
                     },
                     Cast(name, _) => _ = self.class_id(name),
                     IsA(name, _) => _ = self.class_id(name),
-                    ClassOf(name) => _ = self.class_id(name),
+                    ClassOf(name) => {
+                        let id = self.class_id(name)
+                        // The library can ask it for its constants, which are made as it's set up.
+                        if self.is_plugin(name) and self.is_a(id, self.class_ids.get("java/lang/Enum") ?? 0) and not self.enums.contains(id) {
+                            self.enums.push(id)
+                            self.need_setup(id)
+                        }
+                    },
                     NewArray(of, _) => _ = self.class_id("[{of}"),
                     NewMulti(name, _) => _ = self.class_id(name),
                     Call(how, m, _) => try self.need_call(how, m, where_at),
                     MakeLambda(l, _) => try self.need_lambda("{at}/{b}.{s}", l, here, where_at),
-                    RecordMethod(name, _, _, _) => self.miss("a record's {name}", where_at),
+                    RecordEquals(name, fields, _, _) => {
+                        _ = self.class_id(name)
+                        for m in fields {
+                            self.need_field(m, where_at)
+                        }
+                    },
                     Unsupported(what) => self.miss(what, where_at),
                     _ => {},
                 }
@@ -780,6 +845,12 @@ impl Program {
             }
         }
         self.functions[at].body = body
+    }
+
+    fn need_field(mut self, m: Member, where_at: String) {
+        if self.field(m, false) == none {
+            self.miss("{m.owner}.{m.name}:{m.desc}", where_at)
+        }
     }
 
     fn miss(mut self, what: String, where_at: String) {
@@ -811,24 +882,41 @@ impl Program {
             return
         }
         let v = self.need_virtual(m.owner, m.name, m.desc)
-        // The library's own objects can be behind any of its types.
-        if not self.is_plugin(m.owner) and self.lib.find(m.owner, m.name, m.desc) == none {
+        let id = self.class_id(m.owner)
+        if not self.is_declared(id, m.name, m.desc) {
             self.unsure.push((v, where_at.copy()))
         }
     }
 
-    // Whether a class that can be behind the call `v` has the method, as only the classes of an
-    // interface such as `Iterator` or `Consumer` do. Only once every class the plugin makes is known.
-    fn is_answered(self, v: usize) -> bool {
+    // Whether `class` or anything above it has the method, even one that's abstract there.
+    fn is_declared(self, class: i32, name: String, desc: String) -> bool {
+        return self.classes[usize.wrap(class)].above.any(|up| match self.classes[usize.wrap(up)].origin {
+            Plugin(k) => self.files[k].find_method(name, desc) != none,
+            _ => not is_nothing(self.found_in(up, name, desc)),
+        })
+    }
+
+    // Whether the call `v`, to a method its own type has nothing for, can end up at nothing. The type
+    // may be an interface such as `Iterator` or `Consumer`, where only the classes that have it know
+    // the method. The library's own objects can be behind any of its types, and one of them that has
+    // it is enough. Only once every class the plugin makes is known.
+    fn is_missing(self, v: usize) -> bool {
         let call = self.virtuals[v].copy()
-        let owner = self.class_ids.get(call.owner) else return false
+        let owner = self.class_ids.get(call.owner) else return true
+        var is_answered = false
         for (i, c) in self.classes.enumerate() {
             let id = i32.wrap(i)
-            if (c.made or is_library(c.origin)) and self.is_a(id, owner) and not is_nothing(self.resolve(id, call.name, call.desc)) {
+            if not (c.made or is_library(c.origin)) or not self.is_a(id, owner) {
+                continue
+            }
+            if not is_nothing(self.resolve(id, call.name, call.desc)) {
+                is_answered = true
+            } else if c.made {
                 return true
             }
         }
-        return false
+        // Nothing is ever behind a type of the plugin's that it makes none of.
+        return not is_answered and not self.is_plugin(call.owner)
     }
 
     fn need_lambda(mut self, id: String, l: Lambda, maker: i32, where_at: String) ! String {
@@ -843,13 +931,19 @@ impl Program {
         self.add_class("{l.interface_name}$$Lambda${k}", Origin.Lambda(k))
         let c = usize.wrap(class)
         self.classes[c].parent = object
-        self.classes[c].interfaces = [interface_id]
+        var interfaces: List<i32> = [interface_id]
+        for name in l.markers {
+            interfaces.push(self.class_id(name))
+        }
         var above: List<i32> = [class, object]
-        for a in self.classes[usize.wrap(interface_id)].above {
-            if not above.contains(a) {
-                above.push(a)
+        for up in interfaces {
+            for a in self.classes[usize.wrap(up)].above {
+                if not above.contains(a) {
+                    above.push(a)
+                }
             }
         }
+        self.classes[c].interfaces = interfaces
         self.classes[c].above = above
         for t in l.captures {
             if kind_of(t) == Kind.R {
@@ -859,6 +953,14 @@ impl Program {
             }
         }
         self.lambdas.push(LambdaClass { lambda: l.copy(), class: class, maker: maker })
+        if let err(why) = check_lambda(l) {
+            self.miss(lambda_trouble(l, why), where_at)
+            self.make(class)
+            return
+        }
+        if let (name, desc) = number_method(given_by(l), (try signature(l.erased)).result) {
+            _ = self.need_virtual("java/lang/Number", name, desc)
+        }
         let how = match l.handle {
             6 => CallKind.Static,
             7 | 8 => CallKind.Special,
@@ -872,6 +974,128 @@ impl Program {
         }
         try self.need_call(how, l.target, where_at)
         self.make(class)
+    }
+}
+
+// Lambdas. Java makes a class whose method calls the one behind it, and boxes, opens boxes and widens
+// what goes in and what comes out.
+
+/// The type of what the method behind a lambda gives.
+pub fn given_by(l: Lambda) -> String {
+    if l.handle == 8 {
+        return "L{l.target.owner};"
+    }
+    return l.target.desc[(l.target.desc.find_last(")") ?? 0) + 1..].copy()
+}
+
+/// The types of what the method behind a lambda takes, its object first if it has one.
+pub fn taken_by(l: Lambda) -> List<String> ! String {
+    var wants = (try signature(l.target.desc)).params
+    if l.handle != 6 and l.handle != 8 {
+        wants.insert(0, if l.target.owner.starts_with("[") { l.target.owner.copy() } else { "L{l.target.owner};" })
+    }
+    return wants
+}
+
+/// Fails if a lambda's types don't fit the method behind it, which Java finds as it makes one.
+pub fn check_lambda(l: Lambda) ! String {
+    let erased = try signature(l.erased)
+    let exact = try signature(l.exact)
+    let wants = try taken_by(l)
+    if erased.params.len() != exact.params.len() or l.captures.len() + exact.params.len() != wants.len() {
+        fail "it has the wrong number of values"
+    }
+    for (i, c) in l.captures.enumerate() {
+        if kind_of(c) != kind_of(wants[i]) {
+            fail "it keeps a {c} for a {wants[i]}"
+        }
+    }
+    for (i, p) in exact.params.enumerate() {
+        let want = wants[l.captures.len() + i].copy()
+        if kind_of(erased.params[i]) != kind_of(p) or not fits(p, want, false) {
+            fail "it takes a {p} for a {want}"
+        }
+    }
+    let gives = given_by(l)
+    if erased.result != "V" and (gives == "V" or not fits(gives, erased.result, true)) {
+        fail "it gives a {gives} for a {erased.result}"
+    }
+}
+
+/// What to call a lambda that `check_lambda` refused.
+pub fn lambda_trouble(l: Lambda, why: String) -> String {
+    return "a lambda for {l.target.owner}.{l.target.name}{l.target.desc}: {why}"
+}
+
+// Whether Java turns a `from` into a `to` for a lambda. Only what a method gives can be an object that
+// may or may not hold the number that's wanted.
+fn fits(from: String, to: String, is_result: bool) -> bool {
+    if kind_of(to) == Kind.R {
+        return true
+    }
+    if kind_of(from) != Kind.R {
+        return widens(from, to)
+    }
+    if let of = primitive_of(from) {
+        return widens(of, to)
+    }
+    return is_result
+}
+
+fn widens(from: String, to: String) -> bool {
+    let all = match from {
+        "B" => "BSIJFD",
+        "S" => "SIJFD",
+        "C" => "CIJFD",
+        "I" => "IJFD",
+        "J" => "JFD",
+        "F" => "FD",
+        "D" => "D",
+        _ => "Z",
+    }
+    return all.contains(to)
+}
+
+/// The method of `Number` that turns a `from`, which isn't a number's box, into the number `to`.
+pub fn number_method(from: String, to: String) -> (str, str)? {
+    if to == "V" or kind_of(to) == Kind.R or kind_of(from) != Kind.R or primitive_of(from) != none {
+        return none
+    }
+    return match to {
+        "B" => some(("byteValue", "()B")),
+        "S" => some(("shortValue", "()S")),
+        "I" => some(("intValue", "()I")),
+        "J" => some(("longValue", "()J")),
+        "F" => some(("floatValue", "()F")),
+        "D" => some(("doubleValue", "()D")),
+        _ => none,
+    }
+}
+
+/// The primitive a box class holds.
+pub fn primitive_of(desc: String) -> String? {
+    let of = match desc {
+        "Ljava/lang/Boolean;" => "Z",
+        "Ljava/lang/Byte;" => "B",
+        "Ljava/lang/Short;" => "S",
+        "Ljava/lang/Character;" => "C",
+        "Ljava/lang/Integer;" => "I",
+        "Ljava/lang/Long;" => "J",
+        "Ljava/lang/Float;" => "F",
+        "Ljava/lang/Double;" => "D",
+        _ => return none,
+    }
+    return some(String(of))
+}
+
+// Whether two method types are the same to the machine.
+fn same_kinds(a: String, b: String) -> bool {
+    match signature(a) {
+        ok(x) => match signature(b) {
+            ok(y) => return x.params.map(|p| kind_of(p)) == y.params.map(|p| kind_of(p)) and (x.result == "V") == (y.result == "V") and kind_of(x.result) == kind_of(y.result),
+            err(_) => return false,
+        },
+        err(_) => return false,
     }
 }
 

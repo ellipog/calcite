@@ -3,7 +3,7 @@ module tools.jar2calcite.emit
 import tools.jar2calcite.classfile.{Member, Signature, signature}
 import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Stmt, Val, kind_of}
 import tools.jar2calcite.library.{LibFn, VmUse}
-import tools.jar2calcite.program.{Program, Target, is_library, is_nothing, is_unseen, plain}
+import tools.jar2calcite.program.{Program, Target, check_lambda, given_by, is_library, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
@@ -44,6 +44,8 @@ struct Writer {
     body: Body
     loops: bool = false
     extra: i32 = 0
+    /// The records whose `equals` needs a function, each with its fields.
+    records: List<(String, List<Member>)> = []
     /// Temporaries that can't be null.
     sure: Set<i32> = Set()
     indent: str = "    "
@@ -69,6 +71,11 @@ pub fn write(p: own Program, main_class: String, resources: List<(String, List<u
         done += 1
     }
     w.handler_lists()
+    w.handler_functions()
+    for n in 0..w.records.len() {
+        try w.record_function(n)
+    }
+    w.enum_setup()
     if not main_class.is_empty() {
         let main_id = w.p.class_id(main_class)
         if w.p.has_setup(main_id) {
@@ -539,21 +546,29 @@ impl Writer {
             },
             GetField(m, v) => {
                 let of = self.val(v)
-                let place = self.p.field(m, false) else fail "no field {m.owner}.{m.name}"
-                self.give(s, may_fail("_vm.get_{letter(place.kind)}({of}, {place.at})"))
+                if let place = self.p.field(m, false) {
+                    self.give(s, may_fail("_vm.get_{letter(place.kind)}({of}, {place.at})"))
+                } else {
+                    let c = self.absent("{m.owner}.{m.name}", m.desc)
+                    self.give(s, c)
+                }
             },
             PutField(m, v, x) => {
                 let of = self.val(v)
                 let value = self.val(x)
-                let place = self.p.field(m, false) else fail "no field {m.owner}.{m.name}"
-                self.run(may_fail("_vm.set_{letter(place.kind)}({of}, {place.at}, {value})"), s.landing)
+                if let place = self.p.field(m, false) {
+                    self.run(may_fail("_vm.set_{letter(place.kind)}({of}, {place.at}, {value})"), s.landing)
+                } else {
+                    let c = self.absent("{m.owner}.{m.name}", "V")
+                    self.run(c, s.landing)
+                }
             },
             GetStatic(m) => {
                 let has_it = self.p.field_class(m)
                 self.class_ready(has_it, s.landing)
                 if let place = self.p.field(m, true) {
                     self.give(s, plain_call("_vm.static_{letter(place.kind)}({place.at})"))
-                } else if let (f, by_name) = self.p.lib.find_static(m.owner, m.name, m.desc) {
+                } else if let (f, by_name) = self.p.library_static(m) {
                     var args: List<String> = []
                     if by_name {
                         args.push(quoted(m.name))
@@ -569,8 +584,12 @@ impl Writer {
                 let has_it = self.p.field_class(m)
                 self.class_ready(has_it, s.landing)
                 let value = self.val(v)
-                let place = self.p.field(m, true) else fail "no field {m.owner}.{m.name}"
-                self.line("_vm.set_static_{letter(place.kind)}({place.at}, {value})")
+                if let place = self.p.field(m, true) {
+                    self.line("_vm.set_static_{letter(place.kind)}({place.at}, {value})")
+                } else {
+                    let c = self.absent("{m.owner}.{m.name}", "V")
+                    self.run(c, s.landing)
+                }
             },
             New(name) => {
                 let id = self.p.class_id(name)
@@ -647,20 +666,70 @@ impl Writer {
                 self.sure.insert(s.dst)
                 self.give(s, plain_call(name))
             },
-            RecordMethod(name, class, _, args) => {
-                _ = self.vals(args)
-                let result = match name {
-                    "toString" => "Ljava/lang/String;",
-                    _ => "I",
-                }
-                let c = self.absent("{class}.{name} of a record", result)
-                self.give(s, c)
-            },
+            RecordEquals(name, fields, a, b) => self.record_equals(s, name, fields, a, b),
             Unsupported(what) => {
                 let c = self.absent(what, if s.kind == Kind.R { "Ljava/lang/Object;" } else { "I" })
                 self.give(s, c)
             },
         }
+    }
+
+    fn record_equals(mut self, s: Stmt, name: String, fields: List<Member>, a: Val, b: Val) {
+        let this = self.val(a)
+        let other = self.val(b)
+        if let m = fields.find(|f| self.p.field(f, false) == none) {
+            let c = self.absent("{m.owner}.{m.name}", "Z")
+            self.give(s, c)
+            return
+        }
+        let n = self.records.len()
+        self.records.push((name.copy(), fields.copy()))
+        self.give(s, may_fail("equals_{n}(mut _vm, {this}, {other})"))
+    }
+
+    // Whether two records are of one class with equal fields: a `float` and a `double` as `compare`
+    // says, and an object as `Objects.equals` does. It stops at the first that differs.
+    fn record_function(mut self, n: usize) ! String {
+        let (name, fields) = self.records[n].copy()
+        self.extra = 0
+        self.out.push_str(comment("{name}.equals(Ljava/lang/Object;)Z, by its fields"))
+        self.header("equals_{n}", [Kind.R, Kind.R], ["_a", "_b"], "Z")
+        self.line("try _vm.not_null(_a)")
+        self.line("if _a == _b \{")
+        self.line("    return 1")
+        self.line("\}")
+        let id = self.p.class_id(name)
+        self.line("if not _vm.is_a(_b, {id}) \{")
+        self.line("    return 0")
+        self.line("\}")
+        for m in fields {
+            let place = self.p.field(m, false) else continue
+            let left = "_vm.peek_{letter(place.kind)}(_a, {place.at})"
+            let right = "_vm.peek_{letter(place.kind)}(_b, {place.at})"
+            let compare = match place.kind {
+                F => "java/lang/Float.compare(FF)I",
+                D => "java/lang/Double.compare(DD)I",
+                R => "java/util/Objects.equals(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                _ => "",
+            }
+            if compare.is_empty() {
+                self.line("if {left} != {right} \{")
+            } else {
+                // The machine can't be read and changed in one call.
+                let one = self.name()
+                self.line("let {one} = {left}")
+                let two = self.name()
+                self.line("let {two} = {right}")
+                let f = try self.library_function(compare)
+                let c = self.library_call(f, if place.kind == Kind.R { "Z" } else { "I" }, [one, two])
+                let text = if c.fails { "(try {c.text})" } else { c.text.copy() }
+                self.line("if {if place.kind == Kind.R { "not " } else { "" }}{text}{if place.kind == Kind.R { "" } else { " != 0" }} \{")
+            }
+            self.line("    return 0")
+            self.line("\}")
+        }
+        self.line("return 1")
+        self.out.push_str("\}\n")
     }
 
     // The lambda this statement makes: they're numbered as they're found, by function and place.
@@ -1013,11 +1082,17 @@ impl Writer {
         }
         self.out.push_str(comment("{l.interface_name}.{l.method}, as {l.target.owner}.{l.target.name}"))
         self.header("lambda_{k}", kinds, names, erased.result)
-        // What the target takes, the object first unless it's static or makes one.
-        var wants = target.params.copy()
-        if l.handle != 6 and l.handle != 8 {
-            wants.insert(0, "L{l.target.owner};")
+        if let err(why) = check_lambda(l) {
+            let c = self.absent(lambda_trouble(l, why), erased.result)
+            if erased.result == "V" {
+                self.run(c, -1)
+            } else {
+                self.bind("return ", c, -1)
+            }
+            self.out.push_str("\}\n")
+            return
         }
+        let wants = try taken_by(l)
         var args: List<String> = []
         var refs = 0
         var prims = 0
@@ -1033,12 +1108,17 @@ impl Writer {
             self.line("let {name} = _vm.peek_{letter(kind)}(_o, {at})")
             args.push(name)
         }
-        for i in 0..exact.params.len() {
-            let at = args.len()
-            if at >= wants.len() {
-                fail "a lambda for {l.target.name} with too many values"
+        for (i, p) in exact.params.enumerate() {
+            var is_wider = erased.params[i] != p
+            for b in l.bridges {
+                let bridge = try signature(b)
+                if i < bridge.params.len() and bridge.params[i] != p {
+                    is_wider = true
+                }
             }
-            args.push(try self.adapt("_a{i}", erased.params[i], exact.params[i], wants[at]))
+            // Generic code hands the lambda any object, and Java casts it first.
+            let given = if is_wider and kind_of(p) == Kind.R and p != "Ljava/lang/Object;" { self.cast_to("_a{i}", p) } else { "_a{i}" }
+            args.push(try self.adapt(given, p, wants[args.len()]))
         }
         let what = "{l.target.owner}.{l.target.name}{l.target.desc}"
         // Java sets the class up when the lambda is called, not when it's made.
@@ -1055,7 +1135,10 @@ impl Writer {
             let t = self.p.exact_target(l.target.owner, "<init>", l.target.desc)
             let c = self.target_call(t, target, args, what)
             self.run(c, -1)
-            self.line("return _made")
+            if erased.result != "V" {
+                let given = try self.adapt("_made", given_by(l), erased.result)
+                self.line("return {given}")
+            }
             self.out.push_str("\}\n")
             return
         }
@@ -1067,6 +1150,9 @@ impl Writer {
         }
         let c = if self.p.is_exact(how, l.target) {
             let t = self.p.exact_target(l.target.owner, l.target.name, l.target.desc)
+            if l.handle != 6 and l.captures.is_empty() {
+                self.run(may_fail("_vm.not_null({args[0]})"), -1)
+            }
             self.target_call(t, target, args, what)
         } else {
             let v = self.p.need_virtual(l.target.owner, l.target.name, l.target.desc)
@@ -1078,28 +1164,37 @@ impl Writer {
             self.bind("_ = ", c, -1)
         } else {
             self.bind("let _r = ", c, -1)
-            let given = try self.adapt("_r", target.result, target.result, erased.result)
+            let given = try self.adapt("_r", target.result, erased.result)
             self.line("return {given}")
         }
         self.out.push_str("\}\n")
     }
 
-    // A value of the type `from`, which is really an `exact`, as a `to`: Java boxes and widens
-    // between a lambda and the method behind it.
-    fn adapt(mut self, v: String, from: String, exact: String, to: String) -> String ! String {
+    fn cast_to(mut self, v: String, desc: String) -> String {
+        let id = self.p.class_id(if desc.starts_with("[") { desc.copy() } else { desc[1..desc.len() - 1].copy() })
+        return self.checked(may_fail("_vm.cast({v}, {id})"), -1)
+    }
+
+    // A value of the type `from` as a `to`, where `check_lambda` allows it: Java boxes, opens boxes and
+    // widens between a lambda and the method behind it.
+    fn adapt(mut self, v: String, from: String, to: String) -> String ! String {
         let is_ref = kind_of(from) == Kind.R
         if is_ref and kind_of(to) == Kind.R {
-            if exact != from and exact.starts_with("L") {
-                let id = self.p.class_id(exact[1..exact.len() - 1].copy())
-                return self.checked(may_fail("_vm.cast({v}, {id})"), -1)
-            }
             return v.copy()
         }
+        if let (name, desc) = number_method(from, to) {
+            let number = self.cast_to(v, "Ljava/lang/Number;")
+            let n = self.p.need_virtual("java/lang/Number", name, desc)
+            let c = try self.virtual_call(n, none, [number], -1)
+            return self.checked(c, -1)
+        }
         if is_ref {
-            let of = primitive_of(exact) else fail "a lambda turns {exact} into {to}"
+            let is_box = primitive_of(from) != none
+            let of = primitive_of(from) ?? to.copy()
             let (class, method) = boxes(of)
+            let box = if not is_box { self.cast_to(v, "L{class};") } else { v.copy() }
             let f = try self.library_function("{class}.{method}(){of}")
-            let opening = self.library_call(f, of, [v.copy()])
+            let opening = self.library_call(f, of, [box])
             let opened = self.checked(opening, -1)
             return widened(opened, of, to)
         }
@@ -1133,6 +1228,53 @@ impl Writer {
             self.line("return {if c.fails { "try " } else { "" }}{c.text}")
             self.out.push_str("\}\n")
         }
+    }
+
+    // What the server calls for the handler numbered `n`. It calls them all with the listener and the
+    // event, so one that's static or gives something, which Paper runs too, gets a function for that.
+    fn handler_name(self, n: usize) -> (String, bool) {
+        let f = self.p.handlers[n].function
+        let m = self.p.files[self.p.functions[f].class].methods[self.p.functions[f].method].copy()
+        if m.is_static() or not m.desc.ends_with(")V") {
+            return ("handle_{n}", true)
+        }
+        return (self.p.functions[f].name.copy(), false)
+    }
+
+    fn handler_functions(mut self) {
+        for n in 0..self.p.handlers.len() {
+            let (name, is_own) = self.handler_name(n)
+            if not is_own {
+                continue
+            }
+            let f = self.p.handlers[n].function
+            let file = self.p.functions[f].class
+            let m = self.p.files[file].methods[self.p.functions[f].method].copy()
+            let called = self.p.functions[f].name.copy()
+            let owner = self.p.files[file].name.copy()
+            self.out.push_str(comment("{owner}.{m.name}{m.desc}, as the server calls it"))
+            self.header(name, [Kind.R, Kind.R], ["_o", "_a0"], "V")
+            self.line("{if m.desc.ends_with(")V") { "" } else { "_ = " }}try {called}(mut _vm{if m.is_static() { "" } else { ", _o" }}, _a0)")
+            self.out.push_str("\}\n")
+        }
+    }
+
+    // The library asks for the constants of an enum that nothing may have used yet, such as
+    // `getEnumConstants` on a class the plugin only names. Using it is up to the code written here.
+    fn enum_setup(mut self) {
+        if self.p.enums.is_empty() {
+            return
+        }
+        self.out.push_str("\n// Sets up an enum the library needs the constants of\nfn set_up_enum(_vm: mut Vm, _class: i32) -> bool ! Thrown \{\n    _vm.touch()\n    match _class \{\n")
+        for id in self.p.enums.copy() {
+            if self.p.has_setup(id) {
+                self.need_ready(id)
+                self.line("    {id} => try ready_{id}(mut _vm),")
+            } else {
+                self.line("    {id} => \{\},")
+            }
+        }
+        self.out.push_str("        _ => return false,\n    \}\n    return true\n\}\n")
     }
 
     // Everything the machine needs before the plugin runs.
@@ -1181,9 +1323,12 @@ impl Writer {
             }
             self.out.push_str("    {name} {c.refs} {c.prims} {c.above.map(|a| "{a}").join(",")}{mark}\n")
         }
-        for h in self.p.handlers.copy() {
+        if not self.p.enums.is_empty() {
+            rows.push_str("    vm.set_up = set_up_enum\n")
+        }
+        for (n, h) in self.p.handlers.copy().enumerate() {
             _ = self.from_vm("Handler")
-            let run = self.p.functions[h.function].name.copy()
+            let (run, _) = self.handler_name(n)
             rows.push_str("    vm.handlers.push(Handler \{ listener: {h.class}, event: {h.event}, priority: {h.priority}, ignore_cancelled: {h.ignore_cancelled}, list: list_{h.event}, run: {run} \})\n")
         }
         // A Calx array holds at least one.
@@ -1328,22 +1473,6 @@ fn array_kind(of: String) -> str {
         b'D' => "doubles",
         _ => "refs",
     }
-}
-
-// The primitive a box class holds.
-fn primitive_of(desc: String) -> String? {
-    let of = match desc {
-        "Ljava/lang/Boolean;" => "Z",
-        "Ljava/lang/Byte;" => "B",
-        "Ljava/lang/Short;" => "S",
-        "Ljava/lang/Character;" => "C",
-        "Ljava/lang/Integer;" => "I",
-        "Ljava/lang/Long;" => "J",
-        "Ljava/lang/Float;" => "F",
-        "Ljava/lang/Double;" => "D",
-        _ => return none,
-    }
-    return some(String(of))
 }
 
 fn boxes(primitive: String) -> (str, str) {
