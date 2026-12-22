@@ -5,10 +5,14 @@
 /// hurt, killed, moved and pushed as they go. One finds them early; the other waits, with every
 /// check on, which panics where a goal asks for one it hasn't looked for or finds others than
 /// there were as the tick began. Their entity traces are the same, line by line.
+///
+/// An iron golem walks on toward the wolf that hurt it once another has, and the first is out of its
+/// follow range: its goal alone still names that wolf, a kind golems don't look for.
 module test.cal_2684
 
 import std.crypto.{RsaKey}
-import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.goals.{Goal}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -72,13 +76,17 @@ fn kinds(who: String) -> List<(str, String, i32)> {
 }
 
 // A few kinds alone, for what they seldom do in a crowd: evokers that count their vexes before they
-// summon more, evokers with no target who turn blue sheep red, and iron golems who stroll to
-// villagers.
+// summon more, evokers with no target who turn blue sheep red, iron golems who stroll to
+// villagers, and zombies whose spears meet villagers whose thorns hurt them in their own turn.
 fn few(scene: str) -> List<(str, String, i32)> {
     return match scene {
         "vexes" => [("evoker", String("PersistenceRequired:1b"), 8), ("vex", String("PersistenceRequired:1b"), 12)],
         "sheep" => [("evoker", String("PersistenceRequired:1b"), 8), ("sheep", String("Color:11b"), 12)],
         "village" => [("iron_golem", String(""), 12), ("villager", String(""), 12)],
+        "spears" => [
+            ("zombie", String("PersistenceRequired:1b,active_effects:[\{id:\"minecraft:resistance\",amplifier:3,duration:-1\}],equipment:\{mainhand:\{id:\"minecraft:iron_spear\",count:1\}\}"), 12),
+            ("villager", String("active_effects:[\{id:\"minecraft:resistance\",amplifier:3,duration:-1\}],equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}"), 24),
+        ],
         _ => panic("no scene {scene}"),
     }
 }
@@ -164,9 +172,78 @@ fn traced(v: Vanilla, early: bool, scene: str) -> (List<String>, i32) {
     return (lines, targets)
 }
 
+// The one the iron golem `id` walks toward, where its goal to does.
+fn walks_toward(rig: mut Rig, id: i32) -> i32? {
+    let (goals, _, _) = rig.server.mob_goals_for_test(0, id)
+    let entries = goals.entries_for_test()
+    for i in 0..entries.len() {
+        if let g = entries[i].2 {
+            if let Goal.Towards(t) = g {
+                return if goals.running(i) { t.target } else { none }
+            }
+        }
+    }
+    return none
+}
+
+// Eight iron golems, one after another, each hurt by a wolf it walks toward, then by a second as the
+// first is taken 24 blocks off: it takes up the second and walks on toward the first.
+fn golems_walk_on(v: Vanilla, early: bool) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-walk-{early}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("tp Alice 0 -60 8"))
+    rig.console(String("gamemode creative Alice"))
+    rig.server.find_prey_early(early)
+    rig.server.check_entities(not early)
+    var walked = 0
+    var kept = 0
+    for _ in 0..8 {
+        rig.console(String("kill @e[type=!minecraft:player]"))
+        rig.tick_n(30)
+        rig.console_fast(String("summon minecraft:iron_golem 0 -60 0"))
+        rig.console_fast(String("summon minecraft:wolf 6 -60 0 \{NoAI:1b,Tags:[\"first\"]\}"))
+        rig.console_fast(String("summon minecraft:wolf -6 -60 0 \{NoAI:1b,Tags:[\"second\"]\}"))
+        var ids = rig.server.mob_ids_for_test(0)
+        ids.sort()
+        check(ids.len() == 3, "{ids.len()} mobs, not a golem and two wolves")
+        let (golem, first, second) = (ids[0], ids[1], ids[2])
+        rig.tick_n(2)
+        rig.console_fast(String("damage @e[type=minecraft:iron_golem,limit=1] 1 minecraft:mob_attack by @e[tag=first,limit=1]"))
+        for _ in 0..6 {
+            if walks_toward(mut rig, golem) == none {
+                rig.tick()
+            }
+        }
+        if walks_toward(mut rig, golem) != some(first) {
+            continue
+        }
+        walked += 1
+        rig.console_fast(String("tp @e[tag=first,limit=1] 24 -60 0"))
+        rig.console_fast(String("damage @e[type=minecraft:iron_golem,limit=1] 2 minecraft:mob_attack by @e[tag=second,limit=1]"))
+        // Its attack starts instead a second after it last looked to.
+        var on = true
+        for _ in 0..6 {
+            rig.tick()
+            on = on and walks_toward(mut rig, golem) == some(first)
+        }
+        if on and rig.server.mob_target_for_test(0, golem) == some(second) {
+            kept += 1
+        }
+    }
+    // Some places it finds to walk to are so near that it's there before then.
+    check(walked >= 6 and kept * 2 >= walked, "early {early}: {walked} golems walked toward the first wolf, {kept} on toward it")
+    stopped(mut rig)
+    println("ok golems: {kept} of {walked} walked on toward a wolf only their walk still names (early {early})")
+}
+
 pub fn main() {
     let v = load_vanilla_data()
-    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "split"]
+    golems_walk_on(v, true)
+    golems_walk_on(v, false)
+    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "spears", "split"]
     for scene in scenes {
         let (early, wanted) = traced(v, true, scene)
         let (late, found) = traced(v, false, scene)
