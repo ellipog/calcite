@@ -176,7 +176,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `udp_listen` | 24 | não | Escutar datagramas UDP ao vivo e responder a remetentes recentes. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
 | `mine_from_origin` | 25 | não | Permite que `try_break_as_player` atinja blocos fora do alcance normal a até 16 blocos da extração original. Também requer `mine_as_player`. Com `require-trusted-plugins=true`, as duas requerem concessões explícitas, mesmo para plugins confiáveis. |
 | `mining_observer` | 26 | não | Leia um histórico limitado de mineração e dos blocos exibidos nas proximidades. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
-| `visibility_control` | 27 | não | Controla temporariamente uma visibilidade mais restrita. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
+| `visibility_control` | 27 | não | Controla temporariamente uma visibilidade mais restrita para um jogador da região. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 
 ### Importações por capacidade {#imports-by-capability}
 

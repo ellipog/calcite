@@ -956,7 +956,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_mining_views
 
-Leia até 32 observações recentes de um jogador conectado nesta região. Um pacote na fila não confirma recebimento, visibilidade nem intenção. Observações indisponíveis permanecem desconhecidas.
+Leia até 32 observações de mineração recentes de um jogador conectado nesta região. Um pacote na fila não confirma recebimento, visibilidade nem intenção. Observações indisponíveis permanecem desconhecidas.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1021,7 +1021,7 @@ Resultado: `bytes`. Composto NBT sem nome com mundo, revisão, perfil, ticks res
 
 ## player_set_visibility_profile
 
-Solicita um perfil mais restrito. Só o titular pode renovar ou remover. O mínimo do operador permanece. Confira no próximo ciclo.
+Coloca na fila um perfil temporário mais restrito com a revisão retornada por `player_visibility_profile`. Só o plugin titular pode renovar ou remover a concessão. As configurações de mundo do operador continuam sendo o mínimo. Leia de novo no próximo ciclo para confirmar.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1036,6 +1036,6 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `player` | [`handle:player`](README.md#handles) | A sessão atual do jogador. |
 | `revision` | `i64` | Revisão atual no mundo. Divergências retornam conflict. |
 | `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` remove a sua concessão. Um valor que este servidor não tenha retorna `bad_argument`, e `strict_rays` sem `hide-ores-raycast` retorna `unsupported`. |
-| `ticks` | `i32` | De 1 a 1200 ticks ou 0 para remover. |
+| `ticks` | `i32` | Duração da concessão, de 1 a 1200 ticks do servidor, ou 0 para remover. |
 
 Retorna 0 se a operação for bem-sucedida.

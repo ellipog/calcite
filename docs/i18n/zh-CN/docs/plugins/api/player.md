@@ -956,7 +956,7 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 
 ## player_mining_views
 
-读取当前区域内一名在线玩家最近的最多 32 条记录。数据包进入发送队列并不证明玩家已经接收、看见或有特定意图。缺失或不支持的记录保持未知。
+读取当前区域内一名在线玩家最近的最多 32 条采矿观察记录。数据包进入发送队列并不证明玩家已经接收、看见或有特定意图。缺失或不支持的记录保持未知。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1021,7 +1021,7 @@ int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint
 
 ## player_set_visibility_profile
 
-请求更严格的配置。仅所有者可以续期或清除，不得降低管理员设置的防护。下一帧读取确认。
+使用 `player_visibility_profile` 返回的修订号，将临时的更严格配置加入队列。只有拥有该租约的插件可以续期或清除。管理员的世界设置仍是最低限度。请在下一帧重新读取以确认。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1036,6 +1036,6 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `player` | [`handle:player`](README.md#handles) | 玩家当前的会话。 |
 | `revision` | `i64` | 当前世界的修订号。不匹配时返回 conflict。 |
 | `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` 会取消你的租约。此服务器没有的取值返回 `bad_argument`，未启用 `hide-ores-raycast` 时 `strict_rays` 返回 `unsupported`。 |
-| `ticks` | `i32` | 1 至 1200 刻，清除时为 0。 |
+| `ticks` | `i32` | 租约时长，1 至 1200 服务器刻，清除时为 0。 |
 
 成功时返回 0。

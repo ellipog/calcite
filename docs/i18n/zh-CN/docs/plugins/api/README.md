@@ -176,7 +176,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `udp_listen` | 24 | 否 | 实时接收 UDP 数据报并回复近期的发送方。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 | `mine_from_origin` | 25 | 否 | 允许 `try_break_as_player` 在正常触及范围外开采距最初采掘位置不超过 16 格的方块。还需要 `mine_as_player`。设为 `require-trusted-plugins=true` 时，即使是受信任的插件，这两项能力也都需要显式授权。 |
 | `mining_observer` | 26 | 否 | 读取有限的挖掘记录和附近方块的显示记录。严格模式下，受信任的插件也需要显式授权。 |
-| `visibility_control` | 27 | 否 | 临时加强玩家的可见性限制。严格模式下，受信任的插件也需要显式授权。 |
+| `visibility_control` | 27 | 否 | 临时加强区域内一名玩家的可见性限制。严格模式下，受信任的插件也需要显式授权。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 

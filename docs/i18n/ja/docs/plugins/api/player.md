@@ -956,7 +956,7 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 
 ## player_mining_views
 
-このリージョンで接続中のプレイヤー 1 人について、最近の観測記録を最大 32 件読み取ります。送信キューの記録から受信、視認、意図は確認できません。未対応の観測や欠落は不明として扱います。
+このリージョンで接続中のプレイヤー 1 人について、最近の採掘の観測記録を最大 32 件読み取ります。送信キューの記録から受信、視認、意図は確認できません。未対応の観測や欠落は不明として扱います。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1021,7 +1021,7 @@ int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint
 
 ## player_set_visibility_profile
 
-より厳しい設定を要求します。更新や解除は所有者のみ可能です。管理者の保護設定を維持します。次のフレームで確認してください。
+`player_visibility_profile` が返したリビジョンを使って、一時的なより厳しい設定をキューに入れます。更新や解除ができるのは、それを所有するプラグインだけです。管理者のワールド設定が下限のままです。次のフレームで読み直して確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1036,6 +1036,6 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `player` | [`handle:player`](README.md#handles) | 現在のプレイヤーセッション。 |
 | `revision` | `i64` | 現在のワールドのリビジョン。不一致は conflict を返します。 |
 | `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` は自分のリースを解除します。このサーバーにない値は `bad_argument`、`hide-ores-raycast` なしの `strict_rays` は `unsupported` を返します。 |
-| `ticks` | `i32` | 1 から 1200 ティック、解除時は 0。 |
+| `ticks` | `i32` | リースの長さ。1 から 1200 サーバーティック、解除時は 0。 |
 
 成功時は 0 を返します。

@@ -956,7 +956,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_mining_views
 
-Lee hasta 32 observaciones recientes de un jugador conectado en esta región. Un paquete en cola no confirma que se recibiera, que el jugador lo viera ni su intención. Los datos no disponibles quedan como desconocidos.
+Lee hasta 32 observaciones de minería recientes de un jugador conectado en esta región. Un paquete en cola no confirma que se recibiera, que el jugador lo viera ni su intención. Los datos no disponibles quedan como desconocidos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1021,7 +1021,7 @@ Resultado: `bytes`. Compuesto NBT sin nombre con mundo, revisión, perfil, ticks
 
 ## player_set_visibility_profile
 
-Solicita un perfil más estricto. Solo el titular puede renovarlo o retirarlo. Se conserva el mínimo del operador. Comprueba el resultado en el siguiente ciclo.
+Pone en cola un perfil temporal más estricto con la revisión que devolvió `player_visibility_profile`. Solo el plugin titular puede renovar o retirar su concesión. Los ajustes de mundo del operador siguen siendo el mínimo. Vuelve a leer en el siguiente ciclo para confirmarlo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1036,6 +1036,6 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `player` | [`handle:player`](README.md#handles) | La sesión actual del jugador. |
 | `revision` | `i64` | Revisión actual en el mundo. Si no coincide devuelve conflict. |
 | `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` retira tu concesión. Un valor que este servidor no tenga devuelve `bad_argument`, y `strict_rays` sin `hide-ores-raycast` devuelve `unsupported`. |
-| `ticks` | `i32` | De 1 a 1200 ticks, o 0 para retirarlo. |
+| `ticks` | `i32` | Duración de la concesión, de 1 a 1200 ticks del servidor, o 0 para retirarla. |
 
 Devuelve 0 si la operación se completa correctamente.
