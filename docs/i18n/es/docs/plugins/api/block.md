@@ -333,3 +333,23 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | Índice inicial desde cero. Los valores inferiores a cero o superiores a `count` devuelven `bad_argument`. Al llegar al final de los resultados disponibles o superarlo, la página está vacía. |
 
 Resultado: `bytes`. Un compuesto NBT sin nombre con `origin:Long`, `count:Int`, `offset:Int` y `results:List<Compound>`. Cada entrada incluye `pos:IntArray`, `op:Long` y `reason:String`. A los motivos de `player_break_result` se añaden `blocked` si falló el padre y `tool_reserve` para conservar la durabilidad mínima.
+
+## block_decay_leaves
+
+Encola un tick natural para hojas no persistentes a distancia 7. Usa las comprobaciones, el presupuesto y el orden de block_set. El éxito solo confirma la puesta en cola. Se omiten los estados modificados, otros bloques, las hojas con soporte o persistentes y las posiciones protegidas. Se aplican las reglas y el botín habituales.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición, en esta región. |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+
+Devuelve 0 si la operación se completa correctamente.

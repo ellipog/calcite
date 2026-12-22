@@ -196,7 +196,7 @@ Cuánta memoria y pila puede usar aquí este plugin, que su operador puede cambi
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.19 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

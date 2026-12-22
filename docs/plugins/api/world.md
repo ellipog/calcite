@@ -608,7 +608,7 @@ Whether a chunk of any loaded world is loaded, so its blocks can be read. It loa
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.19 | region, global, server | none | `core` | version-resilient |
+| 279 | 1.20 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -628,7 +628,7 @@ Loads a chunk before it returns, making it if nothing has, so its blocks can be 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.19 | server | `world_write` | `core` | version-resilient |
+| 291 | 1.20 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -648,7 +648,7 @@ A world's own UUID, the same after a restart: the one Bukkit left in `uid.dat` i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.19 | region, global, server | none | `core` | version-resilient |
+| 295 | 1.20 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -666,7 +666,7 @@ Plays a sound to every player near enough to hear it, named as `player_sound` na
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.19 | region, server | none | `core` | version-resilient |
+| 298 | 1.20 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

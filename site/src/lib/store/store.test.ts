@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { hasLocalMatch } from 'next/dist/shared/lib/match-local-pattern';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
@@ -26,6 +27,12 @@ import { apiListingOf, eventOf, imageOf, listingOf, objectPosition, shelfOf } fr
 import { hostOf, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { matches, rank, tagsOf, withEvent } from '@/lib/store/search';
 import { dayRange, tagLabel } from '@/lib/store/format';
+import nextConfig from '../../../next.config';
+
+test('the image optimizer takes no page of this site, which could be behind the staging password', () => {
+	const { images } = nextConfig('phase-production-server');
+	assert.equal(hasLocalMatch(images?.localPatterns, '/plugins/sample/opengraph-image'), false);
+});
 
 test('lists owner-granted capabilities from the optional directory extension', () => {
 	assert.deepEqual(listedCapabilities({ capabilities: ['events'] }), ['events']);

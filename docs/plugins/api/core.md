@@ -196,7 +196,7 @@ How much memory and stack this plugin may use here, which its operator can chang
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.19 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
