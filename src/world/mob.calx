@@ -172,7 +172,7 @@ import world.navigation.{same_nodes, BodyRotation, HEAD_ROT_SPEED, LookControl, 
 import world.paths.{PathTypeCache, state_at}
 import world.poi.{HOME, MEETING, Occupancy, Pois, types_of, valid_range}
 import world.path_ahead.{PathAhead, PathAsk}
-import world.path_finder.{Path}
+import world.path_finder.{Path, same_found}
 import world.pos.{BlockPos}
 import world.vibrations.{Carried, EntityListener, Hearing, Vibration}
 import world.warden.{Anger, Suspect, ANGRY, SUSPECT_VALID, SUSPECT_GONE, warden_anger_sound}
@@ -23083,8 +23083,21 @@ impl Mob {
     // `LongJumpToRandomPos.pickCandidate` (CAL-207): while blocks are left, one drawn by weight
     // from its level's random, `WeightedRandom.getRandomItem`, and taken out; one it may land on,
     // with a jump to its middle, is looked at, and where no path of 8 at most reaches it,
-    // `createPath(pos, 0, 8)`, it's chosen, now.
+    // `createPath(pos, 0, 8)`, it's chosen, now. Its searches keep what they find for the next (CAL-2756).
     fn pick_leap<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) {
+        var searches = LeapSearches()
+        self.pick_leap_by(mut searches, mut brain, mut keep, now, mut random, lf, f, m, blocks, mut cache, min_y)
+        if searches.kept {
+            cache.let_go()
+        }
+        if let apart = searches.apart {
+            if cache != apart {
+                panic("CALCITE_CHECK_TERRAIN: the searches for a leap of the mob {self.living.body.id} leave other path types than made apart")
+            }
+        }
+    }
+
+    fn pick_leap_by<B: CollisionBlocks + MobLight + NavLevel>(mut self, searches: mut LeapSearches, brain: mut Brain, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) {
         while not keep.leaps.is_empty() {
             var total = 0
             for (_, w) in keep.leaps {
@@ -23109,21 +23122,91 @@ impl Mob {
                 target = p
             }
             let (tx, ty, tz) = target
-            if not self.leap_lands(tx, ty, tz, lf, f, blocks, mut cache, min_y) {
+            if not self.leap_lands_by(mut searches, tx, ty, tz, lf, f, m, blocks, mut cache, min_y) {
                 continue
             }
             let jump = self.leap_vector(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, lf, f, m, blocks) else continue
             brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Block(Spot.of_block(tx, ty, tz))))
-            let nf = nav_facts(lf, blocks, min_y)
-            let w = self.walker(lf)
-            let found = self.live_ai[0].navigation.create_path_within(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, tx, ty, tz, 0, 8.0f32)
-            let reaches = if let p = found { p.reached } else { false }
-            if not reaches {
+            if not self.walks_to_leap(mut searches, tx, ty, tz, lf, f, m, blocks, mut cache, min_y) {
                 keep.leap = some(jump)
                 keep.leap_chosen = now
                 return
             }
         }
+    }
+
+    // Whether a path of 8 at most reaches x, y, z, `createPath(pos, 0, 8)`. From the second on, `searches`
+    // keep what they find where they may (CAL-2756).
+    fn walks_to_leap<B: CollisionBlocks + MobLight + NavLevel>(mut self, searches: mut LeapSearches, x: i32, y: i32, z: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) -> bool {
+        let nf = nav_facts(lf, blocks, min_y)
+        let w = self.walker(lf)
+        if searches.made == 1 and self.live_ai[0].navigation.may_keep_searches(nf, blocks, w) {
+            if blocks.checks_paths_ahead() {
+                searches.apart = some(cache.copy())
+            }
+            cache.keep_searches()
+            searches.kept = true
+        }
+        let numbered = self.live_ai[0].navigation.paths_made()
+        let found = self.live_ai[0].navigation.create_path_within(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, x, y, z, 0, 8.0f32)
+        var reaches = if let p = found { p.reached } else { false }
+        // None is made where its navigation already has a path there.
+        if self.live_ai[0].navigation.paths_made() == numbered {
+            return reaches
+        }
+        searches.made += 1
+        if searches.kept {
+            searches.asked.push((x, y, z, true))
+            if cache.kept_wrong() {
+                reaches = self.leap_asks_apart(mut searches, lf, f, m, blocks, mut cache, min_y)
+            }
+        }
+        if let apart = mut searches.apart {
+            let alone = self.live_ai[0].navigation.search_within(lf, f, nf, m, blocks, mut apart, mut self.living.body.random, w, x, y, z, 0, 8.0f32)
+            let reached = if let p = alone { p.reached } else { false }
+            if reached != reaches or (searches.kept and not same_found(found, alone)) {
+                panic("CALCITE_CHECK_TERRAIN: the mob {self.living.body.id} finds another path to {x}, {y}, {z} than by a search made apart")
+            }
+        }
+        return reaches
+    }
+
+    // `leap_lands` for x, y, z, which reads the path types its `searches` do.
+    fn leap_lands_by<B: CollisionBlocks + MobLight + NavLevel>(mut self, searches: mut LeapSearches, x: i32, y: i32, z: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) -> bool {
+        var lands = self.leap_lands(x, y, z, lf, f, blocks, mut cache, min_y)
+        if searches.kept {
+            searches.asked.push((x, y, z, false))
+            if cache.kept_wrong() {
+                lands = self.leap_asks_apart(mut searches, lf, f, m, blocks, mut cache, min_y)
+            }
+        }
+        if let apart = mut searches.apart {
+            if self.leap_lands(x, y, z, lf, f, blocks, mut apart, min_y) != lands {
+                panic("CALCITE_CHECK_TERRAIN: the mob {self.living.body.id} may land at {x}, {y}, {z} or not by path types read apart")
+            }
+        }
+        return lands
+    }
+
+    // All its `searches` asked since they began to keep what they find, asked again with nothing kept, from
+    // the path types there were then, for those from here on to go by, as a type kept may not be what a
+    // search made apart reads (CAL-2756). What the last of them found.
+    fn leap_asks_apart<B: CollisionBlocks + MobLight + NavLevel>(mut self, searches: mut LeapSearches, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) -> bool {
+        cache.undo_kept()
+        searches.kept = false
+        let nf = nav_facts(lf, blocks, min_y)
+        let w = self.walker(lf)
+        var last = false
+        for (x, y, z, walks) in searches.asked {
+            if walks {
+                let found = self.live_ai[0].navigation.search_within(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, x, y, z, 0, 8.0f32)
+                last = if let p = found { p.reached } else { false }
+            } else {
+                last = self.leap_lands(x, y, z, lf, f, blocks, mut cache, min_y)
+            }
+        }
+        searches.asked.clear()
+        return last
     }
 
     // `isAcceptableLandingPosition` (CAL-207): not its own column, and
@@ -48962,6 +49045,17 @@ fn frog_lands_anyway<B: CollisionBlocks>(x: i32, y: i32, z: i32, lf: LivingFacts
     let t = lf.paths.at(blocks, mut cache, min_y, x, y, z)
     let below = lf.paths.at(blocks, mut cache, min_y, x, y - 1, z)
     return t == PATH_DROP_DOWN or (f.is_air(here) and below == PATH_DROP_DOWN)
+}
+
+// The searches a mob makes in one tick for a place to leap to that it can't walk to (CAL-2756): how many,
+// whether they keep what they find, and what was asked since they do, each place and whether it was a path
+// there or only whether it may land. With `CALCITE_CHECK_TERRAIN`, the path types as they are where each
+// is made apart.
+struct LeapSearches {
+    made: i32 = 0
+    kept: bool = false
+    asked: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
+    apart: PathTypeCache? = none
 }
 
 fn nav_facts<B: NavLevel>(lf: LivingFacts, blocks: B, min_y: i32) -> NavFacts {
