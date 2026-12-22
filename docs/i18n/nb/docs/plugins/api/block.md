@@ -15,7 +15,7 @@ Blokktilstanden på en posisjon slik verdenen er under kallet. I `sense` for `mo
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 58 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 59 | 1.0 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ Leser alle blokktilstandene i et område med ett kall, slik `block_get` leser hv
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 60 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Setter alle blokktilstandene i et område med ett kall, slik `block_set` setter 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 61 | 1.0 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ Blokkentitetens NBT slik `/data get block` viser den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 62 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ Fletter NBT inn i en blokkentitet slik `/data merge block` gjør, og synkroniser
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 63 | 1.0 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ Blokktilstander og biomer i en hel chunkseksjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 64 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ Erstatter blokktilstandene og biomene i en hel chunkseksjon, beregner lyset på 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 65 | 1.0 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ Chunken på de angitte chunkkoordinatene, for chunkdata og oppgaver knyttet til 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 66 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ Chunkens ukomprimerte Anvil-NBT i filformat, i en midlertidig buffer.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 67 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ Angir loot table og seed for en innlastet blokkbeholder i regionen, uten å trek
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 165 | 1.0 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -237,7 +237,7 @@ Legger én blokk i kø til en senere tick. Abonner først på `player_mined` og 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | versjonsuavhengig |
+| 205 | 1.2 | region, live | `mine_as_player` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ Leser en blokk i en ferdig chunk i en publisert verden, også utenfor regionen t
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | ingen | `core` | versjonsuavhengig |
+| 224 | 1.5 | region, global, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ Resultat: `u32`. Blokktilstandens ID ved kjøring.
 
 ## blocks_transform
 
-Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla. Egendefinerte tilstander beholder ID-ene sine. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
+Speil en boks med blokktilstander, og roter den deretter. Posisjoner og tilstander følger strukturplasseringen i vanilla. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data for blokkentiteter eller entiteter. Gir `wrong_phase` uten regionens aktive register og `bad_argument` for en ugyldig boks, bufferlengde, tilstands-ID, speiling eller rotasjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+| 239 | 1.6 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -299,7 +299,7 @@ Legg 1 til 1024 ulike blokker i kø i angitt rekkefølge etter at spilleren selv
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | versjonsuavhengig |
+| 244 | 1.6 | region, live | `mine_as_player` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ Fra neste tick kan du lese opptil 64 ferdige resultater i rekkefølge. Gå fram 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | versjonsuavhengig |
+| 245 | 1.6 | region, global, live | `mine_as_player` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);

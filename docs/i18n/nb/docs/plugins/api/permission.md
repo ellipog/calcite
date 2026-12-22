@@ -34,7 +34,7 @@ Om en spiller har en tillatelsesnode. Spør tilgangsleverandøren hvis en plugin
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 84 | 1.0 | region, global, net, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);

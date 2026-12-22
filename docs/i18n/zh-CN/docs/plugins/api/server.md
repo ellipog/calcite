@@ -15,7 +15,7 @@ description: calcite_v1 服务器组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 10 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -29,7 +29,7 @@ int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 11 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 11 | 1.0 | region, global, net, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
@@ -43,7 +43,7 @@ int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 12 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 12 | 1.0 | region, global, net, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -57,7 +57,7 @@ int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 13 | 1.0 | region, global | 无 | `core` | 不绑定协议版本 |
+| 13 | 1.0 | region, global, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
@@ -76,7 +76,7 @@ int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 14 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 15 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -104,7 +104,7 @@ int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t ou
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 16 | 1.0 | region, global, worldgen | 无 | `core` | 不绑定协议版本 |
+| 16 | 1.0 | region, global, worldgen, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
@@ -118,7 +118,7 @@ int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 17 | 1.0 | region, global, worldgen | 无 | `core` | 不绑定协议版本 |
+| 17 | 1.0 | region, global, worldgen, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);

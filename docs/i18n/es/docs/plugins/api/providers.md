@@ -211,3 +211,15 @@ Propagación programada de agua y lava. Reclama `minecraft:water` o `minecraft:l
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Tras comprobar el fluido actual, antes de mutaciones o sorteos. | ID de operación `u32` little-endian, seguido de `FluidTickCall`. | Un `FluidTickAnswer`. Vanilla devuelve la acción 0 sin ejecutar el tick. |
 | `spread` | 1 | Antes de colocar el fluido. Omitir el destino no repite la búsqueda de pendiente. | ID de operación `u32` little-endian, seguido de `FluidSpreadCall`. | `u32` little-endian: 0 coloca como vanilla, 1 omite el destino. |
+
+## feature
+
+Un tipo de característica del plugin. El destino de la reclamación es el ID del tipo, como `create:layered_ore`, nunca uno de los de vanilla. Los archivos `worldgen/feature` de los paquetes de datos pueden tener entonces ese `type`, y la colocan `/place feature`, las características colocadas y los biomas. Se ejecuta en el hilo que coloca la característica, varias a la vez, y nunca en la instancia live del plugin.
+
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
+| --- | --- | --- | --- | --- |
+| 15 | 1.16 | worldgen | `feature_types` | sí |
+
+| Operación | ID | Descripción | Entrada | Salida |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Coloca una característica, `Feature.place`. Lee y escribe el mundo con `worldgen_height`, `worldgen_blocks_read` y `worldgen_blocks_write`, y saca valores al azar con `worldgen_random_next`. Una llamada que falla no coloca nada más, y lo que ya había puesto se queda. | El ID de la operación, después la X, Y y Z del origen, la Y más baja del mundo y su altura, todos números little-endian de 4 bytes, y después el JSON de la característica en UTF-8 como lo tiene su paquete. | Un byte, 1 si colocó algo. Nada o 0 si no. |

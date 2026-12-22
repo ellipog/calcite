@@ -34,7 +34,7 @@ Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse f
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 75 | 1.0 | region, global, net, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Om den aktuella händelsen hittills är avbruten.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 76 | 1.0 | region, global, net, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -66,7 +66,7 @@ Returnerar 1 för ja och 0 för nej.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 77 | 1.0 | region, global, net, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Utlöser en pluginhändelse som pluginen definierat, och kör dess prenumeranter
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | versionstålig |
+| 79 | 1.0 | region, global, live | `messaging` | `plugin_events` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);

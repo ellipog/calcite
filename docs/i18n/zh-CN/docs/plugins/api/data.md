@@ -15,7 +15,7 @@ description: calcite_v1 数据组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 85 | 1.0 | region, global | `persistence` | `core` | 不绑定协议版本 |
+| 85 | 1.0 | region, global, live | `persistence` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -36,7 +36,7 @@ int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 86 | 1.0 | region, global | `persistence` | `core` | 不绑定协议版本 |
+| 86 | 1.0 | region, global, live | `persistence` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -58,7 +58,7 @@ int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 87 | 1.0 | region, global | `persistence` | `core` | 不绑定协议版本 |
+| 87 | 1.0 | region, global, live | `persistence` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len);
@@ -79,7 +79,7 @@ int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint3
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | global | `persistence` | `core` | 不绑定协议版本 |
+| 178 | 1.0 | global, live | `persistence` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -98,7 +98,7 @@ int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.0 | global | `persistence` | `core` | 不绑定协议版本 |
+| 179 | 1.0 | global, live | `persistence` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);

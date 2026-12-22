@@ -15,7 +15,7 @@ description: calcite_v1 实体组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 40 | 1.0 | region, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 41 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 41 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -54,7 +54,7 @@ int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, con
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 42 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 42 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
@@ -72,7 +72,7 @@ int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 43 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 43 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
@@ -91,7 +91,7 @@ int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 44 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 44 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
@@ -110,7 +110,7 @@ int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 45 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 45 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
@@ -131,7 +131,7 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 46 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 46 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
@@ -150,7 +150,7 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 47 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 47 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
@@ -172,7 +172,7 @@ int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t eff
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 48 | 1.0 | region, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -190,7 +190,7 @@ int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 49 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 49 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -209,7 +209,7 @@ int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 50 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 50 | 1.0 | region, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -228,7 +228,7 @@ int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 147 | 1.0 | region | `providers` | `providers` | 不绑定协议版本 |
+| 147 | 1.0 | region, live | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
@@ -248,7 +248,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 148 | 1.0 | region | `providers` | `providers` | 不绑定协议版本 |
+| 148 | 1.0 | region, live | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
@@ -266,7 +266,7 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 149 | 1.0 | region | `providers` | `providers` | 不绑定协议版本 |
+| 149 | 1.0 | region, live | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
@@ -285,7 +285,7 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 150 | 1.0 | region | `providers` | `providers` | 不绑定协议版本 |
+| 150 | 1.0 | region, live | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
@@ -304,7 +304,7 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 151 | 1.0 | region | `providers` | `providers` | 不绑定协议版本 |
+| 151 | 1.0 | region, live | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
@@ -323,7 +323,7 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 152 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 152 | 1.0 | region, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);

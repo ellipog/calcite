@@ -7,7 +7,7 @@ description: A ABI de plugins calcite_v1, gerada a partir de sua única definiç
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.15, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.16, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -57,6 +57,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Protocolo e conexões](net.md) | Pacotes brutos, handshake, canais de payload personalizado, tarefas de configuração, remapeamento de registros e decisões de login. As funções de pacotes brutos são vinculadas à versão do protocolo. |
 | [RPC de gerenciamento](rpc.md) | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento para os clientes desse servidor chamarem. |
 | [Pacotes de recursos](resource_pack.md) | Pacotes que um plugin publica com o servidor em execução e o endereço de onde um jogador baixa cada um. |
+| [Instância live](live.md) | O que a instância live de um plugin chama. Cada função age na hora e vê o que as anteriores fizeram. As posições podem estar em qualquer chunk carregado de qualquer mundo. Quando uma delas recebe ou dá uma pilha, é o ID em tempo de execução do seu item como `u32` little-endian, sua quantidade como `i32` little-endian e, se houver, seu patch de componentes como composto NBT binário sem nome, um removido como `!` e seu ID; nenhum byte é uma pilha vazia. Um componente que não pode ser codificado fica de fora de uma pilha dada, e um item que não está registrado a torna vazia. Uma posição além de 30.000.000 blocos em x ou z, ou 20.000.000 em y, e NBT com mais de 496 níveis são `bad_argument`. O que outro plugin protege contra plugins com `world_guards_set` dá `conflict`, ou false quando a função diz se algo mudou. As entidades e os blocos do próprio plugin que estão ali podem ser alterados, mas não se podem pôr novos. |
 | [Eventos](events.md) | Todos os eventos, seus escopos e campos. |
 | [Provedores](providers.md) | Todos os sistemas de jogo substituíveis e suas operações. |
 | [Tipos](types.md) | Enums e layouts de registros em lote. |
@@ -96,10 +97,11 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | `worldgen` | 3 | `WorldgenCtx` | Uma thread de chunks: uma etapa de geração ou chamada de armazenamento. Não mantém estado e deriva a semente da do mundo, do plugin, do chunk e da etapa, então as chamadas podem rodar em qualquer ordem e em paralelo. |
 | `net` | 4 | `NetCtx` | Processamento de rede de uma conexão: consultas de estado, login, configuração, pacotes brutos e payloads personalizados, antes ou fora do tick da região. |
 | `storage` | 5 | `StorageCtx` | Thread de armazenamento de uma instância de provedor vinculada. Seu identificador de armazenamento não é válido em outras chamadas. |
+| `live` | 6 | `LiveCtx` | A instância live do plugin, na thread do servidor, entre os passos do próprio servidor: um `LiveCall`, ou um callback do plugin. O que ela altera no mundo muda na hora. Precisa da capacidade `live`. |
 
 ## Tokens de contexto {#context-tokens}
 
-O token de contexto é um `u64` emitido pelo host a cada invocação: o slot nos bits 0 a 31, seu número de série nos bits 32 a 55, o escopo (1 região, 2 global, 3 geração de mundo, 4 rede, 5 armazenamento) nos bits 56 a 59 e os sinalizadores nos bits 60 a 63, sendo o bit 60 a marca da fase de carregamento. Toda função o recebe primeiro. Um token diferente daquele emitido para uma invocação ativa resulta em `stale_context`.
+O token de contexto é um `u64` que o host cria para cada invocação: a posição da invocação nos bits 0 a 31, seu número de série nos bits 32 a 55, o escopo (1 region, 2 global, 3 worldgen, 4 net, 5 storage, 6 live) nos bits 56 a 59 e sinalizadores nos bits 60 a 63, onde o bit 60 marca a fase de carregamento. Toda função o recebe primeiro. Um token que não é exatamente o que o host criou para uma invocação em andamento dá `stale_context`.
 
 ## Identificadores {#handles}
 
@@ -142,6 +144,8 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 | `plugin_events` | 10 | 1.0 | Eventos que um plugin define e dispara e que outros plugins assinam. Disponível para plugins nativos e WebAssembly, mas não para os de outros ambientes de execução. |
 | `management_rpc` | 11 | 1.0 | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento. |
 | `resource_packs` | 12 | 1.8 | Pacotes de recursos que um plugin publica com o servidor em execução e que os jogadores baixam pela própria porta do servidor ou pelo endereço do operador. |
+| `live` | 13 | 1.16 | Uma instância live: memória que dura entre as chamadas do plugin, exceto as de geração do mundo e as de pacotes brutos, e funções que leem e alteram o mundo na hora. Só para plugins nativos. |
+| `feature_types` | 14 | 1.16 | Tipos de característica do plugin que os pacotes de dados podem usar na geração do mundo. Uma biblioteca nativa em `trusted-plugins` também a tem, embora não tenha `worldgen`. |
 
 ## Capacidades {#capabilities}
 
@@ -177,6 +181,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `mine_from_origin` | 25 | não | Permite que `try_break_as_player` atinja blocos fora do alcance normal a até 16 blocos da extração original. Também requer `mine_as_player`. Com `require-trusted-plugins=true`, as duas requerem concessões explícitas, mesmo para plugins confiáveis. |
 | `mining_observer` | 26 | não | Leia um histórico limitado de mineração e dos blocos exibidos nas proximidades. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `visibility_control` | 27 | não | Controla temporariamente uma visibilidade mais restrita para um jogador da região. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
+| `live` | 28 | não | Mantém memória entre chamadas e altera qualquer mundo, entidade e jogador na hora, na thread do servidor, sem orçamento de tick. Um plugin que a recebe e não é nativo, ou que foi compilado com um SDK anterior ao 1.16, não é carregado. |
 
 ### Importações por capacidade {#imports-by-capability}
 
@@ -210,6 +215,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed` |
 
 ## Exportações {#exports}
 

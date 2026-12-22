@@ -34,7 +34,7 @@ int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+| 84 | 1.0 | region, global, net, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);

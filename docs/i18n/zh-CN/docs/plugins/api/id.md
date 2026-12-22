@@ -15,7 +15,7 @@ description: calcite_v1 的 ID 相关函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 18 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 19 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_
 
 ## id_in_tag
 
-根据当前数据包的定义，判断注册表条目是否属于指定标签。宿主尚未实现：返回 `unsupported`。
+注册表条目是否在某个标签中，以数据包当前的定义为准。目前仅支持 `feature` 提供者调用中的方块，其他情况返回 `unsupported`。在 live 调用中，可用 `live_tag` 获取标签的内容。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 20 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 21 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, s
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 22 | 1.0 | region, global, worldgen, net, storage, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);

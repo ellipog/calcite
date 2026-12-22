@@ -15,7 +15,7 @@ description: calcite_v1 任务组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 90 | 1.0 | region, global | 无 | `core` | 不绑定协议版本 |
+| 90 | 1.0 | region, global, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
@@ -38,7 +38,7 @@ int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 91 | 1.0 | region, global | 无 | `core` | 不绑定协议版本 |
+| 91 | 1.0 | region, global, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);

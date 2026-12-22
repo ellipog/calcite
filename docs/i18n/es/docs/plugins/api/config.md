@@ -15,7 +15,7 @@ Lee la configuración del plugin para el tick actual. Las recargas se aplican en
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+| 88 | 1.0 | region, global, net, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

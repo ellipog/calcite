@@ -211,3 +211,15 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | 在确认当前流体之后、修改或抽取随机数之前调用。 | 小端 `u32` 操作 ID，后接 `FluidTickCall`。 | `FluidTickAnswer`。原版返回动作 0，不执行流体刻。 |
 | `spread` | 1 | 放置之前调用。跳过目标不会重新搜索坡度。 | 小端 `u32` 操作 ID，后接 `FluidSpreadCall`。 | 小端 `u32`：0 按原版放置，1 跳过目标。 |
+
+## feature
+
+插件的一种特征类型。声明的目标是该类型的 ID，例如 `create:layered_ore`，不能是原版的。之后数据包的 `worldgen/feature` 文件可以使用该 `type`，并由 `/place feature`、已放置的特征和生物群系放置。在放置特征的线程上运行，可同时运行多个，绝不在插件的 live 实例中运行。
+
+| ID | 引入版本 | 作用域 | 特性 | 独占 |
+| --- | --- | --- | --- | --- |
+| 15 | 1.16 | worldgen | `feature_types` | 是 |
+
+| 操作 | ID | 说明 | 输入 | 输出 |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | 放置一个特征，`Feature.place`。用 `worldgen_height`、`worldgen_blocks_read` 和 `worldgen_blocks_write` 读写世界，用 `worldgen_random_next` 取随机数。失败的调用不再放置任何东西，已放下的保留。 | 操作 ID，然后是原点的 X、Y 和 Z、世界的最低 Y 及其高度，均为 4 字节小端序数，最后是该特征在其数据包中的 JSON，采用 UTF-8。 | 一个字节，放置了任何东西则为 1。没有放置则没有内容或为 0。 |

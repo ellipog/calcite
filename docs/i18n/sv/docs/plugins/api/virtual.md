@@ -15,7 +15,7 @@ Skapar ett objekt som bara finns i paket, och som inte visas för någon ännu. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 110 | 1.0 | region, global | `virtual` | `virtual` | versionstålig |
+| 110 | 1.0 | region, global, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -34,7 +34,7 @@ Resultat: [`handle:virtual_object`](README.md#handles). Objektet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 111 | 1.0 | region, global | `virtual` | `virtual` | versionstålig |
+| 111 | 1.0 | region, global, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
@@ -53,7 +53,7 @@ Visar ett objekt som bara finns i paket för en spelare. Att visa det igen gör 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 112 | 1.0 | region | `virtual` | `virtual` | versionstålig |
+| 112 | 1.0 | region, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
@@ -72,7 +72,7 @@ Döljer ett objekt som bara finns i paket för en spelare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 113 | 1.0 | region | `virtual` | `virtual` | versionstålig |
+| 113 | 1.0 | region, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -91,7 +91,7 @@ Förstör ett objekt som bara finns i paket, och tar bort det från varje spelar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 114 | 1.0 | region, global | `virtual` | `virtual` | versionstålig |
+| 114 | 1.0 | region, global, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);

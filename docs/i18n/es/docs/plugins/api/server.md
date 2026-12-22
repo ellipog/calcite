@@ -15,7 +15,7 @@ Ticks desde la creación del mundo, el tiempo de juego de vanilla.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 10 | 1.0 | region, global, worldgen, net, storage, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -29,7 +29,7 @@ La hora real, leída una vez al inicio del tick y guardada en el registro de ent
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 11 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+| 11 | 1.0 | region, global, net, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
@@ -43,7 +43,7 @@ El directorio de jugadores al comienzo del tick, en un orden fijo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 12 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+| 12 | 1.0 | region, global, net, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -57,7 +57,7 @@ Envía un mensaje del sistema a todos los jugadores conectados o a los que tenga
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 13 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 13 | 1.0 | region, global, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
@@ -76,7 +76,7 @@ La versión del protocolo que usa el servidor.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 14 | 1.0 | region, global, worldgen, net, storage, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ La versión de Minecraft que ejecuta el servidor, por ejemplo `26.4`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 15 | 1.0 | region, global, worldgen, net, storage, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -104,7 +104,7 @@ El siguiente valor del flujo aleatorio del plugin en esta región, instancia glo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 16 | 1.0 | region, global, worldgen | ninguna | `core` | independiente de la versión del protocolo |
+| 16 | 1.0 | region, global, worldgen, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
@@ -118,7 +118,7 @@ Bytes del mismo flujo que `random_u64`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 17 | 1.0 | region, global, worldgen | ninguna | `core` | independiente de la versión del protocolo |
+| 17 | 1.0 | region, global, worldgen, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);

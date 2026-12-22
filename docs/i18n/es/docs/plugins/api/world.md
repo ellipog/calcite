@@ -15,7 +15,7 @@ Obtiene un mundo cargado por el ID de su dimensión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 51 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 51 | 1.0 | region, global, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -33,7 +33,7 @@ El ID de dimensión de un mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 52 | 1.0 | region, global, worldgen | ninguna | `core` | independiente de la versión del protocolo |
+| 52 | 1.0 | region, global, worldgen, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -51,7 +51,7 @@ Crea o carga un mundo durante la ejecución. El identificador se devuelve en est
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 53 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 53 | 1.0 | global, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -70,7 +70,7 @@ Encola la descarga de un mundo creado por el plugin en la barrera de tick y devu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 54 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 54 | 1.0 | global, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
@@ -89,7 +89,7 @@ Obtiene la parte superior de una columna según uno de los mapas de altura de va
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 55 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 55 | 1.0 | region, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -110,7 +110,7 @@ Reproduce un sonido en el mundo de la región que hace la llamada, para los juga
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 56 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 56 | 1.0 | region, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -132,7 +132,7 @@ Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posició
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 57 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 57 | 1.0 | region, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -155,7 +155,7 @@ Indica si el mundo solicitado está pendiente, publicado o si su apertura falló
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 170 | 1.0 | global, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
@@ -173,7 +173,7 @@ Lee el borde real de un mundo cargado, incluidos los cambios encolados en esta l
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 190 | 1.1 | global | ninguna | `core` | independiente de la versión del protocolo |
+| 190 | 1.1 | global, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Encola un cambio del diámetro del borde real para aplicarlo en la barrera del t
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 191 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+| 191 | 1.1 | global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
@@ -211,7 +211,7 @@ Encola un cambio del centro del borde real para aplicarlo en la barrera del tick
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 192 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+| 192 | 1.1 | global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
@@ -231,7 +231,7 @@ Encola el ajuste de combate entre jugadores del mundo seleccionado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 193 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+| 193 | 1.1 | global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -250,7 +250,7 @@ Encola el ajuste de aparición de criaturas del mundo seleccionado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 194 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+| 194 | 1.1 | global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -269,7 +269,7 @@ Establece la dificultad del mundo seleccionado. Se aplica en la barrera del tick
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 195 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+| 195 | 1.1 | global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
@@ -288,7 +288,7 @@ Establece el reloj predeterminado del mundo seleccionado. Se aplica en la barrer
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 196 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+| 196 | 1.1 | global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
@@ -307,7 +307,7 @@ Establece el clima del mundo seleccionado. Se aplica en la barrera del tick.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 197 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+| 197 | 1.1 | global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
@@ -327,7 +327,7 @@ Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 199 | 1.1 | global, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -345,7 +345,7 @@ Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del ti
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 200 | 1.1 | global, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -363,7 +363,7 @@ Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del t
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 201 | 1.1 | global, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
@@ -381,7 +381,7 @@ Lee una columna de un mapa de alturas de un chunk completo de un mundo publicado
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 225 | 1.5 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 225 | 1.5 | region, global, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Encola un ticket temporal de carga para un chunk de destino tras una llamada cor
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 226 | 1.5 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 226 | 1.5 | region, global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
@@ -422,7 +422,7 @@ Encola una restauración condicional de bloques, objetos del suelo y ranuras de 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.5 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 230 | 1.5 | region, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
@@ -441,7 +441,7 @@ Define qué cambios de un mundo observa este plugin. Mientras algún plugin obse
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.11 | region, global | `action_audit` | `core` | independiente de la versión del protocolo |
+| 258 | 1.11 | region, global, live | `action_audit` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ Lee una página de los cambios guardados de un mundo observado, del más antiguo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | region, global | `action_audit` | `core` | independiente de la versión del protocolo |
+| 259 | 1.11 | region, global, live | `action_audit` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ Sustituye las cajas de un mundo que protege este plugin. El servidor rechaza por
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.11 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 260 | 1.11 | region, global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ Pone en cola una edición de cualquier número de bloques, biomas y entidades en
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 261 | 1.11 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 261 | 1.11 | region, global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ Indica cuánto ha avanzado una edición de este plugin y, cuando termina, da las
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 262 | 1.11 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 262 | 1.11 | region, global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ Detiene una edición de este plugin donde esté al empezar el tick siguiente, co
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 263 | 1.11 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 263 | 1.11 | region, global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ Pone en cola la copia de una caja de cualquier parte de un mundo en filas que ac
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 264 | 1.11 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 264 | 1.11 | region, global, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);

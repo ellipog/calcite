@@ -34,7 +34,7 @@ Om en spelare har en behörighetsnod, och frågar behörighetsleverantören om n
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 84 | 1.0 | region, global, net, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);

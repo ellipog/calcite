@@ -211,3 +211,15 @@ Planlagt spredning av vann og lava. Reserver `minecraft:water` eller `minecraft:
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Kjører etter kontroll av gjeldende væske, før endringer eller tilfeldige trekninger. | Operasjons-ID-en som en `u32` i little-endian-format, deretter en `FluidTickCall`. | En `FluidTickAnswer`. Vanilla returnerer handling 0 uten å kjøre ticken i selve kallet. |
 | `spread` | 1 | Kjører før en valgt plassering. Hvis plasseringen hoppes over, gjentas ikke søket etter en skråning. | Operasjons-ID-en som en `u32` i little-endian-format, deretter en `FluidSpreadCall`. | En `u32` i little-endian-format der 0 plasserer som i vanilla og 1 hopper over denne posisjonen. |
+
+## feature
+
+En feature-type fra pluginen. Målet for kravet er typens ID, for eksempel `create:layered_ore`, aldri en av vanillas. Filene i `worldgen/feature` i datapacks kan da ha den som `type`, og `/place feature`, plasserte features og biomer plasserer dem. Kjører på tråden som plasserer featuren, flere samtidig, og aldri i pluginens live-instans.
+
+| ID | Siden | Kontekst | Funksjon | Eksklusiv |
+| --- | --- | --- | --- | --- |
+| 15 | 1.16 | worldgen | `feature_types` | ja |
+
+| Operasjon | ID | Virkning | Inndata | Utdata |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Plasserer én feature, `Feature.place`. Den leser og skriver verdenen med `worldgen_height`, `worldgen_blocks_read` og `worldgen_blocks_write`, og trekker med `worldgen_random_next`. Et kall som mislykkes, plasserer ikke noe mer, og det som allerede er lagt ned, blir stående. | Operasjons-ID-en, deretter origoets X, Y og Z, verdenens laveste Y og høyden, alle som tall på 4 byte i little-endian-format, og så featurens JSON i UTF-8 slik pakken har den. | Én byte, 1 når den plasserte noe. Ingenting eller 0 når den ikke gjorde det. |

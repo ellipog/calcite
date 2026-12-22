@@ -15,7 +15,7 @@ Agenda uma tarefa após um atraso, para executar uma vez ou de forma recorrente.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 90 | 1.0 | region, global | nenhuma | `core` | independente da versão do protocolo |
+| 90 | 1.0 | region, global, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
@@ -38,7 +38,7 @@ Cancela uma tarefa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 91 | 1.0 | region, global | nenhuma | `core` | independente da versão do protocolo |
+| 91 | 1.0 | region, global, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);

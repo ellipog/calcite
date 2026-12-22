@@ -34,7 +34,7 @@ Hittar en annan plugins tjänst utifrån ett versionskrav.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 95 | 1.0 | region, global, net | `messaging` | `services` | versionstålig |
+| 95 | 1.0 | region, global, net, live | `messaging` | `services` | versionstålig |
 
 ```c
 int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
@@ -54,7 +54,7 @@ Anropar en funktion i en annan plugins tjänst, i anroparens omfång. Det tjäns
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 96 | 1.0 | region, global, net | `messaging` | `services` | versionstålig |
+| 96 | 1.0 | region, global, net, live | `messaging` | `services` | versionstålig |
 
 ```c
 int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);

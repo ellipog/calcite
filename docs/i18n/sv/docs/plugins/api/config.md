@@ -15,7 +15,7 @@ Pluginens konfiguration som den är den här ticken. En omladdning börjar gäll
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 88 | 1.0 | region, global, net, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

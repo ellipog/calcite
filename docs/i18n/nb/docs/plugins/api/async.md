@@ -15,7 +15,7 @@ Starter en HTTP- eller HTTPS-forespørsel utenfor ticken. I net-konteksten kan b
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global, net | `net_http` | `async_io` | versjonsuavhengig |
+| 115 | 1.0 | region, global, net, live | `net_http` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -34,7 +34,7 @@ Starter en filoperasjon i `plugins/<id>/files/` utenfor ticken.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 116 | 1.0 | region, global | `files` | `async_io` | versjonsuavhengig |
+| 116 | 1.0 | region, global, live | `files` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
@@ -55,7 +55,7 @@ Kjører en SQL-setning på pluginens egen SQLite-database utenfor ticken. I net-
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | versjonsuavhengig |
+| 117 | 1.0 | region, global, net, live | `sqlite` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
@@ -75,7 +75,7 @@ Resultat: [`handle:async_op`](README.md#handles). Operasjonen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global | `sockets` | `async_io` | versjonsuavhengig |
+| 118 | 1.0 | region, global, live | `sockets` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -95,7 +95,7 @@ Sender byte gjennom en åpen socket.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global | ingen | `async_io` | versjonsuavhengig |
+| 119 | 1.0 | region, global, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -114,7 +114,7 @@ Resultatet av en fullført operasjon slik det er registrert i inndataloggen. Gir
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global | ingen | `async_io` | versjonsuavhengig |
+| 120 | 1.0 | region, global, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Avbryter en operasjon eller lukker en socket.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global | ingen | `async_io` | versjonsuavhengig |
+| 121 | 1.0 | region, global, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -150,7 +150,7 @@ Lytter utenfor ticken. Første vellykkede svar bekrefter at porten er åpnet. Se
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global | `udp_listen` | `async_io` | versjonsuavhengig |
+| 232 | 1.6 | global, live | `udp_listen` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

@@ -15,7 +15,7 @@ Tolkar markering i MiniMessage-stil till en textkomponent: färger, stilar, klic
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 23 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 23 | 1.0 | region, global, worldgen, net, storage, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_text_parse(uint64_t ctx, const uint8_t* markup_ptr, size_t markup_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ En textkomponents vanliga text, med översättningsbara delar på engelska.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 24 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 24 | 1.0 | region, global, worldgen, net, storage, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_text_plain(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);

@@ -219,3 +219,82 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 Resultat: `i64`. Världens signerade 64-bitars seed.
+
+## worldgen_random_next
+
+Nästa bitar av slumpen som en feature placeras med, `BitRandomSource.next`. Det som placerar features efter den fortsätter där den slutar. Bara i ett anrop från leverantören `feature`: `wrong_phase` i alla andra. `bad_argument` för ett annat antal bitar än 1 till 32.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.16 | worldgen | ingen | `feature_types` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `bits` | `u32` | Hur många bitar, 1 till 32. |
+
+Resultat: `i32`. Bitarna, som ett tal från 0, eller vilken `i32` som helst med 32 av dem.
+
+## worldgen_height
+
+`getHeight` där en feature placeras: ett över det högsta blocket som en heightmap räknar i en kolumn, eller världens lägsta Y när den inte räknar något. Bara i ett anrop från leverantören `feature`: `wrong_phase` i alla andra. `bad_argument` för en heightmap som inte finns, och `out_of_region` utanför chunkarna som featuren får skriva i, 3 gånger 3 omkring den som dekoreras.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.16 | worldgen | ingen | `feature_types` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `heightmap` | `u32` | Heightmapens nummer i `Heightmap.Types`: 0 `WORLD_SURFACE_WG`, 1 `WORLD_SURFACE`, 2 `OCEAN_FLOOR_WG`, 3 `OCEAN_FLOOR`, 4 `MOTION_BLOCKING`, 5 `MOTION_BLOCKING_NO_LEAVES`. De två med `_WG` är som terrängen lämnade dem. |
+| `x` | `i32` | X. |
+| `z` | `i32` | Z. |
+
+Resultat: `i32`. Höjden.
+
+## worldgen_blocks_read
+
+Blocktillstånden i en låda där en feature placeras, även det som featuren har skrivit i den. Bara i ett anrop från leverantören `feature`: `wrong_phase` i alla andra. `bad_argument` för en låda vars andra hörn är under det första, eller med mer än 33 block per sida.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.16 | worldgen | ingen | `feature_types` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `x0` | `i32` | X för dess lägsta hörn. |
+| `y0` | `i32` | Blockets Y. |
+| `z0` | `i32` | Blockets Z. |
+| `x1` | `i32` | X för dess högsta hörn, som ingår i lådan. |
+| `y1` | `i32` | Blockets Y. |
+| `z1` | `i32` | Blockets Z. |
+
+Resultat: `bytes`. Ett tillstånd per block som en little-endian `u32`, efter Y, sedan Z, sedan X. Den största `u32` där featuren inte får skriva, `ensureCanWrite`, eller utanför världen.
+
+## worldgen_blocks_write
+
+Lägger ner blocktillstånd där en feature placeras, direkt i deras sektioner som malm gör, `BulkSectionAccess`: ingen heightmap ändras, inget block bredvid får en annan form, och ingen blockentitet skapas. Bara i ett anrop från leverantören `feature`: `wrong_phase` i alla andra. `bad_argument` för ett tillstånd som inte finns, `bad_layout` för en rad som inte är hel, och `out_of_region` där featuren inte får skriva eller utanför världen. Då läggs inget av dem ner.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.16 | worldgen | ingen | `feature_types` | versionstålig |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `blocks` | `bytes` | En rad per block: X, Y och Z som little-endian `i32`, sedan tillståndet som en `u32`. |
+
+Returnerar 0 vid framgång.

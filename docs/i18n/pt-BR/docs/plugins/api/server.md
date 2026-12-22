@@ -15,7 +15,7 @@ Ticks desde a criação do mundo, o tempo de jogo original.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 10 | 1.0 | region, global, worldgen, net, storage, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -29,7 +29,7 @@ A hora real, lida uma vez no início do tick e gravada no log de entrada. Todas 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 11 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 11 | 1.0 | region, global, net, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
@@ -43,7 +43,7 @@ O diretório de jogadores no início do tick, em ordem fixa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 12 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 12 | 1.0 | region, global, net, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -57,7 +57,7 @@ Envia uma mensagem do sistema a todos os jogadores online ou aos que têm uma pe
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 13 | 1.0 | region, global | nenhuma | `core` | independente da versão do protocolo |
+| 13 | 1.0 | region, global, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
@@ -76,7 +76,7 @@ A versão do protocolo que o servidor usa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 14 | 1.0 | region, global, worldgen, net, storage, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ A versão do Minecraft que o servidor executa, como `26.4`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 15 | 1.0 | region, global, worldgen, net, storage, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -104,7 +104,7 @@ O próximo valor do fluxo aleatório do plugin nesta região, na instância glob
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 16 | 1.0 | region, global, worldgen | nenhuma | `core` | independente da versão do protocolo |
+| 16 | 1.0 | region, global, worldgen, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
@@ -118,7 +118,7 @@ Bytes do mesmo fluxo que `random_u64`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 17 | 1.0 | region, global, worldgen | nenhuma | `core` | independente da versão do protocolo |
+| 17 | 1.0 | region, global, worldgen, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);

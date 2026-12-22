@@ -15,7 +15,7 @@ Läser en sparad post. Värden äger bytena, så de flyttar med sin ägare mella
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 85 | 1.0 | region, global | `persistence` | `core` | versionstålig |
+| 85 | 1.0 | region, global, live | `persistence` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -36,7 +36,7 @@ Skriver en sparad post, som sparas med världens autosparning och journalförs i
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 86 | 1.0 | region, global | `persistence` | `core` | versionstålig |
+| 86 | 1.0 | region, global, live | `persistence` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -58,7 +58,7 @@ Tar bort en sparad post.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 87 | 1.0 | region, global | `persistence` | `core` | versionstålig |
+| 87 | 1.0 | region, global, live | `persistence` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len);
@@ -79,7 +79,7 @@ Läser den anropande pluginens sparade spelarpost utan att kräva en levande spe
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | global | `persistence` | `core` | versionstålig |
+| 178 | 1.0 | global, live | `persistence` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -98,7 +98,7 @@ Skriver den anropande pluginens sparade spelarpost, även för ett UUID som aldr
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.0 | global | `persistence` | `core` | versionstålig |
+| 179 | 1.0 | global, live | `persistence` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);

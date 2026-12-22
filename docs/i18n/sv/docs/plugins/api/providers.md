@@ -211,3 +211,15 @@ Schemalagd spridning av vatten och lava. Gör anspråk på `minecraft:water` ell
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Körs efter kontrollen av den aktiva vätskan och före någon ändring eller slumpdragning. | Åtgärdens id som en little-endian `u32` följt av en `FluidTickCall`. | Ett `FluidTickAnswer`. Vanilla returnerar åtgärden 0 utan att köra ticken inne i anropet. |
 | `spread` | 1 | Körs före en vald placering. Att hoppa över den upprepar inte sökningen efter lutning. | Åtgärdens id som en little-endian `u32` följt av en `FluidSpreadCall`. | En little-endian `u32`: 0 placera som vanilla, 1 hoppa över det här målet. |
+
+## feature
+
+En feature-typ från pluginen. Anspråkets mål är typens id, till exempel `create:layered_ore`, aldrig en av vanillas. Datapaketens filer i `worldgen/feature` kan då ha den som `type`, och `/place feature`, placerade features och biomer placerar dem. Körs på tråden som placerar featuren, flera på en gång, och aldrig i pluginens liveinstans.
+
+| ID | Sedan | Omfång | Feature | Exklusiv |
+| --- | --- | --- | --- | --- |
+| 15 | 1.16 | worldgen | `feature_types` | ja |
+
+| Åtgärd | ID | Gör | Indata | Utdata |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Placerar en feature, `Feature.place`. Den läser och skriver världen med `worldgen_height`, `worldgen_blocks_read` och `worldgen_blocks_write`, och slumpar med `worldgen_random_next`. Ett anrop som misslyckas placerar inget mer, och det som redan har lagts ner står kvar. | Åtgärdens id, sedan origos X, Y och Z, världens lägsta Y och dess höjd, alla som little-endian tal på 4 byte, sedan featurens JSON i UTF-8 så som dess paket har den. | En byte, 1 när den placerade något. Ingenting eller 0 när den inte gjorde det. |

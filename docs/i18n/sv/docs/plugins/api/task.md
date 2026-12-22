@@ -15,7 +15,7 @@ Schemalägger en uppgift efter en fördröjning, en gång eller upprepat. Dess f
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 90 | 1.0 | region, global | ingen | `core` | versionstålig |
+| 90 | 1.0 | region, global, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
@@ -38,7 +38,7 @@ Avbryter en uppgift.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 91 | 1.0 | region, global | ingen | `core` | versionstålig |
+| 91 | 1.0 | region, global, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);

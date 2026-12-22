@@ -65,6 +65,7 @@ Os registros em que um ID com namespace é resolvido ou registrado.
 | `loot_table` | 22 | Tabelas de saque. |
 | `dimension` | 23 | Dimensões (level stems). |
 | `villager_profession` | 24 | Profissões de aldeões. |
+| `map_decoration_type` | 25 | A aparência das marcas em mapas, as de `live_map_mark`. |
 
 ### Heightmap
 
@@ -116,6 +117,15 @@ Como aplicar uma alteração de bloco, segundo os sinalizadores de `setBlock` do
 | `skip_shape_update_on_wire` | 128 | Ignora as atualizações de forma do fio de redstone ao redor do bloco. |
 | `skip_block_entity_sideeffects` | 256 | A entidade de bloco removida não executa sua lógica de remoção: um contêiner não derruba o que contém. |
 | `skip_on_place` | 512 | Não executa `onPlace` do bloco novo. |
+
+### BlockPlaceFlag
+
+Como um bloco personalizado foi colocado ou retirado, no `moved` de `BlockPlaceCall`. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `piston` | 1 | Um pistão o moveu. |
+| `skip_side_effects` | 2 | Para `remove`: foi retirado com o `skip_block_entity_sideeffects` de `BlockUpdate`, como fazem `/setblock`, `/fill`, `/clone` e os pistões, então o que sua entidade de bloco contém não é solto. |
 
 ### Priority
 
@@ -230,6 +240,7 @@ O que uma operação assíncrona de arquivo faz dentro da pasta do próprio plug
 | `append` | 2 | Acrescenta dados ao fim do arquivo. |
 | `delete` | 3 | Remove o arquivo. |
 | `list` | 4 | Lista os nomes em uma pasta, um por linha. |
+| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.16. |
 
 ### PackSource
 
@@ -301,10 +312,95 @@ Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela �
 | `config_task` | 8 | Uma etapa de uma tarefa de configuração. O alvo é o handle da tarefa. No início, a entrada é a lista de canais do cliente, separada por NUL e possivelmente vazia. Na resposta, é o canal como string do protocolo, seguido da carga útil. |
 | `reload` | 9 | O plugin foi recarregado a quente depois que `calcite_v1_on_load` da nova versão concluiu com sucesso e ela assumiu a operação. O alvo é 0 e a entrada é a versão substituída, em UTF-8. |
 | `rpc` | 10 | Um cliente do servidor de administração chamou um método registrado com `rpc_register`. O alvo é o handle do método e a entrada é o texto JSON de `params` da solicitação, vazio se não houver parâmetros. O resultado é definido com `invocation_output` como texto JSON. Se não for definido, a resposta é `null`. Um status negativo retorna o erro -32603 com até 1 KiB do texto de saída em `data`. Assim como uma falha de serviço, isso não é uma falha do plugin. Um pânico ou interrupção por esgotar o orçamento retorna o mesmo erro sem `data`. |
-| `callback` | 11 | Um callback de um bloco personalizado ou tipo de entidade personalizado, indicado em `callbacks`. É chamado no plugin que registrou o tipo. O alvo é o handle da entrada do tipo no registro. A entrada é o bit de `BlockCallback` ou `EntityCallback` em um u32 little-endian, seguido do layout indicado pelo callback. Executa na thread do tick, na região do bloco ou da entidade e dentro do orçamento do tick. `use`, `break` e `interact` executam quando o jogador age, o `tick` da entidade e depois o `physics` dela no fim do seu turno, o `hurt` dela após a cadeia de combate e `neighbor`, `place`, `tick` e `random_tick` do bloco no fim da etapa que os provocou, na ordem em que ocorreram. Pode ler e definir os blocos da região. A resposta pode ser vazia. Para `use` e `interact`, pode retornar um byte: 1 indica que o plugin tratou a ação, então o código do modelo não roda. Para `hurt`, pode retornar um byte: 1 aceita o golpe. Para `physics`, pode retornar um `Vec3`. Para `neighbor`, `tick`, `random_tick` e `place`, pode retornar um u32 little-endian com um atraso de 1 a 72000 ticks para agendar um tick naquela posição, se o bloco continuar no mesmo estado. Qualquer outra resposta é uma falha. Uma chamada que falha não faz mais nada. |
+| `callback` | 11 | Um callback de um bloco, item ou tipo de entidade personalizado, um dos que seu `callbacks` nomeia, chamado no plugin que registrou o tipo. O alvo é o identificador da entrada de registro do tipo. A entrada é o bit do callback, um `BlockCallback`, `ItemCallback` ou `EntityCallback`, como u32 little-endian, seguido do layout que o callback indica. Executa na thread do tick, na região do bloco ou da entidade, com o orçamento do tick: `use`, `before_break`, `break` e `interact` quando o jogador age, o `tick` de uma entidade e depois seu `physics` quando seu turno termina, seu `hurt` depois da cadeia de combate, e os `neighbor`, `place`, `tick` e `random_tick` de um bloco quando termina o passo que os causou, na ordem em que foram causados. Pode ler e alterar os blocos da sua região. A resposta é vazia; ou, para `use`, `fall_on`, `before_break`, `interact`, `finish` e `release`, um byte, 1 se o plugin tratou a ação e a lógica do modelo não executa; ou, para `drops`, `pick`, `stacked_on` e `stacked_on_me`, pilhas; ou, para `hurt`, um byte, 1 para aceitar o golpe; ou, para `physics`, um `Vec3`; ou, para `neighbor`, `tick`, `random_tick` e `place`, um atraso u32 little-endian de 1 a 72000 ticks, que agenda um tick na posição do bloco se o bloco ainda tem esse estado. Qualquer outra resposta é uma falha, e uma chamada que falha não faz mais nada. |
 | `dialog` | 12 | A primeira resposta válida do jogador a um diálogo virtual é enviada apenas ao plugin proprietário e processada no orçamento do cliente. O alvo é o handle do objeto virtual. A entrada é um composto NBT com `player` (um Long com o handle do jogador), `button` (um Int com índice a partir de zero) e `fields` (um composto de Strings não confiáveis). O retorno é um status, não um pacote. |
 | `service_undo` | 13 | Uma chamada a um serviço que optou pela notificação foi desfeita. O aviso é entregue após a chamada externa terminar, no escopo da chamada original, com seu handle de serviço e sua entrada. |
 | `frame` | 14 | Um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`, ou seu aviso de fechamento ou de login aceito. `target` empacota o estado do protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 servidor, 1 cliente, 2 fechada, 3 aceita) e o ID do pacote na rede (`target >> 16`, ou 0 em `closed` e `accepted`). A entrada (`packet_read` ou `invocation_input`) é o corpo do pacote sem comprimento nem ID, vazio em `closed`, ou o perfil NBT final em `accepted`. Use `packet_cancel` para descartar, `packet_replace` para manter o mesmo ID com novo corpo, `frame_replace` para trocar ID e corpo, e `frame_emit` para emitir quadros extras em qualquer direção (somente `clientbound` em `accepted`). Em `closed`, a chamada é somente leitura. Se uma chamada `frame` falhar, o Calcite falha em modo fechado e desconecta o cliente. |
+| `live` | 15 | Uma chamada da instância live do plugin. O alvo é um `LiveCall` e a entrada, o que essa chamada diz. |
+
+### LiveCall
+
+Para que o servidor chama uma instância live, além das chamadas que todo plugin recebe.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `start` | 1 | Os mundos estão abertos. É a primeira chamada da instância e vem de novo após uma falha ou um recarregamento, antes de qualquer outra. Depois de uma chamada que entrou em pânico ou ficou sem tempo ou memória, é uma instância nova, pois a memória da antiga é liberada. Depois de uma que retornou um status negativo, é a mesma instância com sua memória, que recomeça: `chunk_load`, `entity_load` e `player_join` vêm de novo para tudo o que existe. O que uma chamada que falhou mudou com as funções `live_*` permanece, e o que pediu às demais, `data_write` inclusive, é descartado. Sem entrada. |
+| `stop` | 2 | A última chamada da instância, depois de `save`: o servidor está parando, antes do seu último salvamento, ou o plugin está sendo recarregado. Se a versão nova é recusada depois disso, a antiga continua e a mesma instância recebe `start` de novo. Sem entrada. |
+| `level_tick` | 3 | As entidades de bloco de um mundo executaram o tick. Entrada: o identificador do mundo como `u64` little-endian. |
+| `tick_end` | 4 | Todos os mundos executaram o tick. Sem entrada. |
+| `chunk_load` | 5 | Um chunk com entidades de bloco do plugin está totalmente carregado. Entrada: o identificador do mundo como `u64` little-endian, o X e o Z do chunk como `i32` little-endian e, para cada uma dessas entidades de bloco, seu X, Y e Z como `i32` little-endian e seu estado de bloco como `u32` little-endian. |
+| `save` | 6 | O servidor está prestes a salvar tudo, ou `stop` vem a seguir: grave o que mudou. Sem entrada. |
+| `chunk_unload` | 7 | Um chunk com entidades de bloco do plugin já não está totalmente carregado: grave o que mudou nele. Entrada como em `chunk_load`. |
+| `use_block` | 8 | Um jogador usa um bloco, qualquer bloco com qualquer coisa na mão, antes que o bloco e o que ele segura façam algo. Entrada `BlockUseCall`. Responda o byte 1 se foi tratado, 2 se o bloco deve ser usado mesmo com o jogador agachado e com algo na mão, o que normalmente só usa o que ele segura, ou 0. |
+| `item_use_on` | 9 | Um jogador usa um dos itens do plugin em um bloco que não tratou isso. Entrada `BlockUseCall`. Responda o byte 1 se foi tratado, ou 0. |
+| `item_use` | 10 | Um jogador usa no ar o que segura. Entrada `EntityInteractCall`, sem entidade. Responda o byte 1 se foi tratado, ou 0. |
+| `use_entity` | 11 | Um jogador usa uma entidade, qualquer uma com qualquer coisa na mão, antes que a entidade faça algo. Entrada `EntityInteractCall`. Responda o byte 1 se foi tratado, ou 0. |
+| `attack_block` | 12 | Um jogador começa a quebrar um bloco. Entrada `BlockUseCall`. Responda o byte 1 se foi tratado e o bloco fica, ou 0. |
+| `attack_entity` | 13 | Um jogador ataca uma entidade. Entrada `EntityInteractCall`. Responda o byte 1 se foi tratado e a entidade não sofre dano, ou 0. |
+| `menu_click` | 14 | Um jogador clicou em um menu que `live_menu_open` abriu. Entrada `LiveMenuCall`. O plugin move as pilhas e envia o menu de novo. |
+| `menu_button` | 15 | Um jogador apertou um botão de um menu que `live_menu_open` abriu. Entrada `LiveMenuCall`. |
+| `menu_close` | 16 | Um jogador fechou um menu que `live_menu_open` abriu, saiu, morreu ou teve outro aberto no lugar. Entrada `LiveMenuCall`. Vem depois que termina a chamada que fez isso. |
+| `entity_load` | 17 | Uma entidade de um dos tipos do plugin chegou a um mundo, nova ou com seu chunk, ou já estava lá quando a instância começou; ou seus dados foram gravados enquanto estava lá, por `/data` ou qualquer coisa que não as chamadas live do próprio plugin, então leia de novo o que está guardado nela. Entrada `LiveEntityCall`, seguida de um `u32` little-endian: 1 se já estava lá e seus dados foram gravados, senão 0. Para uma que uma chamada live criou, vem depois dessa chamada. |
+| `entity_unload` | 18 | Uma entidade de um dos tipos do plugin deixou um mundo: seu chunk foi salvo, ela foi para outro mundo ou deixou de existir de vez. Entrada `LiveEntityCall`, seguida de 1 como `u32` little-endian se deixou de existir de vez, senão 0. Já é tarde para guardar algo nela: guarde com `live_entity_keep` o que deve durar assim que mudar. |
+| `living_drops` | 19 | Uma criatura morreu, antes de aparecer o que ela solta; se uma chamada live a matou, depois dessa chamada. Não se pergunta por jogadores nem por suportes de armaduras. Entrada `LiveEntityCall`, o ID do tipo de dano precedido do seu tamanho como `u32` little-endian e, do mesmo modo, cada pilha. Não responda nada para deixar os itens soltos como estão, ou o byte 1 e, do mesmo modo, cada pilha que ela solta no lugar deles. |
+| `reload` | 20 | Os pacotes de dados foram lidos de novo: tags, receitas e o resto podem ter mudado. Sem entrada. |
+| `player_join` | 21 | Um jogador entrou e está no mundo, ou já estava lá quando a instância começou. Entrada: seu identificador como `u64` little-endian. |
+| `player_leave` | 22 | Um jogador está prestes a sair, antes de ser salvo: ainda pode ser lido e alterado. Entrada: seu identificador como `u64` little-endian. |
+| `payload` | 23 | O cliente de um jogador enviou um payload personalizado em um canal cujo namespace é o ID do plugin, registrado ou não. Entrada: o identificador do jogador como `u64` little-endian, o canal precedido do seu tamanho como `u32` little-endian e os dados do payload. |
+| `block_entity_data` | 24 | O servidor pôs NBT em uma das entidades de bloco do plugin: `/data`, `/setblock`, `/fill` e `/clone`, uma estrutura ou o item com que foi colocada; ou ela chegou ao mundo sem o `place` do seu bloco, que o `strict` de `/setblock`, `/fill`, `/clone` e `/place template` omite, com ou sem NBT. Vem depois do `place` do bloco, se houver, quando termina o passo que o fez. O que uma estrutura pôs ali tem `calcite:placed`, um byte 1, também em um chunk que é gerado, até que `live_block_entity_write` ponha outra coisa. O que `live_block_entity_write` põe não é avisado. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian e o estado do bloco como `u32` little-endian, seguidos do que ela contém agora, como `live_block_entity_read` o dá. |
+| `container_read` | 25 | Um funil, carrinho com funil, liberador ou fabricador quer colocar uma pilha em um dos blocos do plugin cuja definição tem `container`, ou retirar uma. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado do bloco como `u32` little-endian e o lado pelo qual é acessado como `u32` little-endian. Não responda nada se agora não há contêiner; do contrário o byte 1 e, para cada slot que esse lado alcança, em ordem, seu número e o tamanho da sua pilha como `u32` little-endian e a pilha. |
+| `container_may` | 26 | Se uma pilha pode entrar em um slot que `container_read` deu, `canPlaceItem` e `canPlaceItemThroughFace`, ou ser retirada dele, `canTakeItem` e `canTakeItemThroughFace`. Entrada como em `container_read`, seguida do slot e de 1 para retirar ou 0 para colocar, como `u32` little-endian, e da pilha: a que é colocada, ou toda a do slot. Responda o byte 1 se pode, ou 0. A um plugin que responde `container_fits`, isto só é perguntado para uma pilha a retirar. |
+| `container_set` | 27 | Um slot que `container_read` deu tem agora outra pilha. Entrada como em `container_read`, seguida do slot como `u32` little-endian e da pilha. |
+| `chunk_watch` | 28 | O cliente de um jogador está prestes a receber um chunk com entidades de bloco do plugin: grave com `live_block_entity_write` o que mudou nelas desde então, e é isso que o cliente recebe. Entrada: o identificador do jogador como `u64` little-endian, e depois como em `chunk_load`. |
+| `block_fit` | 29 | `/setblock` ou `/fill` está prestes a colocar um bloco do plugin cuja definição tem o callback `shape`, ou uma estrutura acabou de fazê-lo, `updateFromNeighbourShapes`. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian e o estado do bloco como `u32` little-endian. Responda com o estado que ele tem entre os blocos ao redor como `u32` little-endian, ou nada para deixá-lo como está. As propriedades que o comando nomeia mantêm seus valores. |
+| `projectile_hit` | 30 | Um projétil atingiu um bloco, qualquer bloco, quando um dos blocos do plugin tem o callback `projectile`. Vem quando termina o passo que o fez: um item arremessado já não existe a essa altura, e o que resultou dele já aconteceu, embora nada resulte se a definição do bloco o absorve com `absorbs`. Entrada: os identificadores do mundo, do projétil e do seu dono como `u64` little-endian, o último 0 se não é um jogador que está aqui, o X, Y e Z do bloco como `i32` little-endian, seu estado e o lado como `u32` little-endian, onde atingiu como três `f64` little-endian, o tipo do projétil precedido do seu tamanho como `u32` little-endian e, por fim, a pilha que é um item arremessado ou uma flecha, se houver. |
+| `block_entity_read` | 31 | O servidor está prestes a ler uma das entidades de bloco do plugin: `/data`, `/clone`, `/loot`, `/execute if`, um jogador que salva um bloco de estrutura, que seleciona o bloco com seus dados ou os copia com F3+I. Grave com `live_block_entity_write` o que mudou nela. Um bloco de estrutura que a redstone faz salvar encontra o que foi gravado por último. Entrada como em `block_fit`. Sem resposta. |
+| `block_mined` | 32 | Um jogador quebrou um bloco, logo depois de `mineBlock` desgastar o que ele segura e antes de o bloco soltar algo. Entrada: os identificadores do jogador e do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado que o bloco tinha como `u32` little-endian, 1 como `u32` little-endian se `mineBlock` foi chamado ou 0 no criativo, e depois a pilha que ele tem agora na mão principal. Sem resposta. |
+| `entity_hit` | 33 | O ataque de um jogador, ou a estocada de uma lança, atingiu uma entidade viva, logo antes do `hurtEnemy` da arma: o dano está feito, a arma ainda não se desgastou. A mão é a da arma. Um suporte de armaduras não pode ser lido nem alterado durante a chamada. Entrada `EntityInteractCall`. Sem resposta. |
+| `entity_seen` | 40 | Um jogador começa a ver uma entidade para a qual `live_entity_spawn_data` pediu isto. Entrada `LiveEntityCall`, seguida do identificador do jogador como `u64` little-endian. Responda com o payload que ele recebe com ela, ou nada para quem não recebe mais do que os pacotes de qualquer entidade. |
+| `entity_dismount` | 41 | Um passageiro deixou uma entidade de um dos tipos do plugin: por conta própria, pelo plugin ou porque um dos dois foi removido. Entrada `LiveEntityCall` do veículo, o identificador do passageiro como `u64` little-endian e o lugar onde o servidor o põe como `Vec3`. Não responda nada, ou um `Vec3` para pô-lo ali, também no caso de um jogador. A resposta não é usada se a essa altura o veículo ou o passageiro já não existe. A que foi causada por uma chamada live do próprio plugin pode ser obtida com `live_event` antes de essa chamada terminar; se não, é chamada depois dela. |
+| `entity_save` | 42 | Uma entidade de um dos tipos do plugin está prestes a ser salva, com seu chunk, com o mundo, com o jogador que está montado nela ou em uma estrutura, ou a ser levada a outra dimensão; ou seus dados estão prestes a ser lidos, por `/data`, por `nbt=` em um seletor e similares, o que pergunta no máximo uma vez por tick. Uma chamada live não pode ser feita dentro de outra, então o que uma chamada live lê ou executa é o que foi guardado por último. Entrada `LiveEntityCall`. Responda com o que fica guardado nela a partir de agora, como `live_entity_keep` o recebe, ou nada para deixar como está. |
+| `entity_tick` | 43 | Uma entidade de um tipo que `live_entity_watch` pediu está prestes a executar seu tick, montada ou não. Entrada `LiveEntityCall`. Sem resposta. |
+| `item_come` | 44 | Uma entidade de item com um dos itens do plugin chegou a um mundo, nova ou com seu chunk, onde `live_entity_watch` pediu isto, e nenhum cliente a tem ainda: o plugin pode retirá-la com `live_entity_remove` e pôr ali uma entidade própria. Entrada `LiveEntityCall`. Sem resposta. |
+| `craft` | 45 | O que uma grade de fabricação produz com uma receita de um dos `recipe_serializer` do plugin cuja definição tem `crafting`, `matches` e `assemble` de `CustomRecipe`: em uma bancada de trabalho, na grade do próprio jogador ou em um fabricador, antes das receitas que vêm depois dela na ordem do gerenciador de receitas. Entrada: a largura e a altura da grade como `u32` little-endian, recortada ao que há nela como em `CraftingInput`, o ID da receita precedido do seu tamanho como `u32` little-endian e, do mesmo modo, a pilha de cada slot, linha por linha, com quantidade 1. Responda com a pilha que ela produz, ou nada se não corresponde. A resposta é guardada para a mesma grade até as receitas serem lidas de novo ou a instância recomeçar, então não pode depender de mais nada. |
+| `map_mark_check` | 46 | Um mapa que alguém leva na mão foi redesenhado onde está uma das marcas do plugin, `checkBanners`: o plugin pode mudá-la com `live_map_mark` ou tirá-la com `live_map_unmark` se o que ela representava já não está ali. Vem pela coluna de blocos em que a marca foi posta, logo depois de ela ser desenhada, para um mapa que não está bloqueado e em uma dimensão sem teto. Entrada: o identificador do mundo como `u64` little-endian, o ID do mapa como `i32` little-endian, a chave da marca precedida do seu tamanho como `u32` little-endian e seus dados. Sem resposta. |
+| `container_fits` | 60 | `container_may` para uma pilha a colocar, perguntado uma só vez para todos os slots: em quais dos que `container_read` dá a pilha pode entrar, segundo `canPlaceItem` e `canPlaceItemThroughFace`. Entrada como em `container_read`, seguida da pilha. Responda o byte 1 e depois os números desses slots como `u32` little-endian em qualquer ordem, nenhum se não entra em nenhum. Deixe de fora um slot sem espaço para ela agora, no qual nada entraria mesmo: um funil pergunta isto primeiro e só lê o contêiner se há um slot. Se o bloco não é um contêiner por esse lado, responda só o byte 1. A um plugin que não responde nada, ou 0, passa-se a perguntar `container_may` para cada slot, até sua instância recomeçar, então responda para todos os contêineres do plugin ou para nenhum. |
+
+### LiveWatch
+
+O que `live_entity_watch` pede, bits a combinar.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `come` | 1 | `entity_load` e `entity_unload` para elas, como para as do próprio plugin. |
+| `tick` | 2 | `entity_tick` antes de cada um dos seus ticks. |
+| `items` | 4 | Para `minecraft:item`, e sozinho: `item_come` para cada uma com um dos itens do plugin. |
+
+### LiveUpdate
+
+O que `live_block_update` avisa.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `neighbors` | 0 | `updateNeighborsAt`: os seis blocos ao redor. |
+| `neighbors_except` | 1 | `updateNeighborsAtExceptFromFacing`: os blocos ao redor, menos o de `side`. |
+| `comparators` | 2 | `updateNeighbourForOutputSignal`: os comparadores que o leem. |
+| `one` | 3 | `neighborChanged` para o próprio bloco. |
+| `clients` | 4 | `sendBlockUpdated`: o bloco e sua entidade de bloco são enviados de novo. |
+| `shapes` | 5 | `updateNeighbourShapes`: os blocos ao redor se ajustam ao estado `source` dali. |
+| `indirect` | 6 | `updateIndirectNeighbourShapes`: os blocos mais distantes que o estado `source` alcança ali, como faz o pó de redstone. |
+
+### LiveSignal
+
+Que sinal de redstone `live_signal` lê.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `best` | 0 | `getBestNeighborSignal`: o sinal mais forte que os blocos ao redor lhe dão. |
+| `from` | 1 | `getSignal`: o que o bloco da posição dá a um bloco do seu outro lado a partir de `side`. |
+| `direct_from` | 2 | `getDirectSignal`, como `from`. |
+| `direct_to` | 3 | `getDirectSignalTo`: o sinal direto mais forte que os blocos ao redor lhe dão. |
+| `analog` | 4 | `getAnalogOutputSignal`: o que um comparador em `side` lê dele. |
 
 ### TranslateFlag
 
@@ -323,12 +419,25 @@ Os callbacks de um bloco personalizado, um bit por callback, conforme os nomes e
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `neighbor` | 1 | `neighborChanged`: um bloco vizinho mudou. Executa depois da lógica do modelo, se o bloco continuar no mesmo estado. A entrada é `BlockNeighborCall`. |
+| `neighbor` | 1 | `neighborChanged`: um bloco ao lado mudou. Depois da lógica do modelo, enquanto o bloco ainda tem esse estado. Entrada `BlockNeighborCall` e, para uma instância live, em seguida o `BlockPos` da mudança. |
 | `tick` | 2 | `tick`: um tick agendado nessa posição foi executado. Executa depois da lógica do modelo. A entrada é `BlockTickCall`. |
 | `random_tick` | 4 | `randomTick`: o bloco recebeu um tick aleatório. Seus estados recebem ticks aleatórios. Executa depois da lógica do modelo. A entrada é `BlockTickCall`. |
 | `use` | 8 | `useWithoutItem` e `useItemOn`: um jogador usou o bloco. Executa antes da lógica do modelo. A entrada é `BlockUseCall`. |
 | `break` | 16 | `playerDestroy`: um jogador quebrou o bloco. Executa depois da lógica do modelo. A entrada é `BlockBreakCall`. |
 | `place` | 32 | `onPlace`: o bloco foi colocado. Executa depois da lógica do modelo. A entrada é `BlockPlaceCall`. |
+| `remove` | 64 | Foi substituído por um bloco que não é ele. Entrada `BlockPlaceCall`, em que `state` é o estado que tinha e `old` o que está ali agora. Quando `moved` tem `skip_side_effects`, ele não solta nada do que contém. |
+| `shape` | 128 | `updateShape`: um bloco ao lado mudou de forma. Depois da lógica do modelo. Entrada `BlockNeighborCall`, em que `source` é o bloco dali e `orientation` o lado em que está: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+| `inside` | 256 | `entityInside`: a caixa de uma entidade entrou no espaço do bloco durante seus movimentos em um tick, qualquer que seja a forma do bloco. Uma vez por bloco e tick, depois que as entidades do mundo executaram o tick, e a de um jogador depois do seu próprio tick. Entrada `BlockEntityCall`. |
+| `land` | 512 | Uma entidade se moveu e este é o bloco em que ela está, `getOnPosLegacy`, tenha caído ou não: a cada movimento próprio enquanto está ali. Depois dos mesmos ticks que `inside`. Entrada `BlockEntityCall`. |
+| `step_on` | 1024 | `stepOn`: uma entidade está no chão sobre ele quando os blocos agem sobre a entidade, a cada tick. Depois dos mesmos ticks que `inside`. Entrada `BlockEntityCall`. |
+| `fall_on` | 2048 | `fallOn`: uma entidade caiu sobre o bloco. Entrada `BlockEntityCall`, em que `amount` é a altura da queda. A pergunta vem antes de a queda causar dano, para tudo que não é jogador depois dos mesmos ticks que `inside`, e uma resposta 1 impede o dano, no caso de um carrinho o de quem está nele. Do contrário, o `fall_damage` do bloco, ou aquilo como que ele conta em `counts_as`, diz o que resta da queda. Uma resposta não muda nada para um bloco em queda nem para um carrinho com dinamite que explode. |
+| `projectile` | 4096 | `onProjectileHit`: um projétil o atingiu. Entrada `BlockEntityCall`, em que `side` e `at` dizem onde e `by` é o jogador que o disparou. A esta altura o projétil pode já não existir. |
+| `minecart` | 8192 | Um carrinho passou por ele, sendo um trilho: a cada tick, e no primeiro trilho de um tick com `minecart_improvements`. Depois dos mesmos ticks que `inside`. Entrada `BlockEntityCall`. |
+| `neighbor_changed_entity` | 16384 | O que um comparador lê do bloco ao lado, a norte, sul, oeste ou leste, mudou, como fazem as pilhas de um contêiner. Entrada `BlockNeighborCall`, em que `source` é o bloco dali, e depois, para uma instância live, seu `BlockPos`. |
+| `before_break` | 32768 | `playerWillDestroy`: um jogador está quebrando o bloco, e ele e sua entidade de bloco ainda estão ali. Entrada `BlockBreakCall`. Uma resposta 1 deixa o bloco como o plugin o deixou, sem soltar nada, como quando `removeBlock` não muda nada. |
+| `drops` | 65536 | `getDrops`: o bloco está prestes a soltar o que solta, no lugar da tabela de saque, com `block_drops` ativado. Entrada `BlockEntityCall`, em que `entity` é quem o quebrou ou 0 e `amount` é o raio da explosão que o quebrou ou 0, seguida da ferramenta, uma pilha como as funções live a recebem, ou nada. Quando um jogador o quebra, ele e sua entidade de bloco ainda estão ali. Nos demais casos, a pergunta vem quando o passo termina, antes do `remove` do próprio bloco. Responda com cada pilha a soltar, precedida do seu tamanho como `u32` little-endian. Uma chamada que falha solta o que a tabela de saque diz. Obtido com `live_event`, não é respondido: o próprio plugin solta as pilhas. |
+| `pick` | 131072 | `getCloneItemStack`: um jogador o seleciona. Entrada `BlockEntityCall`, em que `entity` é o jogador e `amount` é 1 se os dados do bloco também vão para a pilha, senão 0. Responda com a pilha precedida do seu tamanho como `u32` little-endian, ou nada para nenhuma. Uma chamada que falha seleciona o item `picked` do estado ou, sem ele, o do próprio bloco. |
+| `open` | 262144 | `DoorBlock.setOpen`: uma criatura ou uma carga de vento o abre ou fecha, para um bloco cuja definição tem `door`. Entrada `BlockEntityCall`, em que `entity` é a criatura ou 0 e `amount` é 1 para abrir e 0 para fechar. O plugin o altera, toca seu som e gera seu evento de jogo. Sem este callback, só o `open` é alterado. |
 
 ### EntityCallback
 
@@ -338,9 +447,22 @@ Os callbacks de um tipo de entidade personalizado, um bit por callback, conforme
 | --- | --- | --- |
 | `tick` | 1 | Seu tick, depois do tick do modelo. A entrada é `EntityTickCall`. |
 | `physics` | 2 | Seu movimento e sua física. A entrada é `EntityPhysicsCall`. Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. |
-| `collide` | 4 | A colisão com outras entidades. A entrada é `EntityCollideCall`. Só informa sobreposições; não empurra. |
+| `collide` | 4 | Sua colisão com outras entidades, inclusive as que estão montadas nela. Entrada `EntityCollideCall`. Só informa sobreposições, sem empurrões. |
 | `interact` | 8 | A interação de um jogador com a entidade, antes da lógica do modelo. A entrada é `EntityInteractCall`. |
 | `hurt` | 16 | O dano que recebe. A entrada é `EntityHurtCall`. Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora. |
+
+### ItemCallback
+
+Os callbacks de um item personalizado, um bit cada, como o `callbacks` da definição os nomeia. Cada um é chamado quando um jogador age, e `dispense` quando o tick de um ejetor termina, com o orçamento do tick.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `use_tick` | 1 | `onUseTick`: um jogador continuou a usá-lo por um tick, antes de esse tick ser descontado do que resta. As partículas e o som de um consumível vêm antes, e uma pilha com `minecraft:kinetic_weapon` não o recebe. Entrada `ItemUseCall`. |
+| `finish` | 2 | `finishUsingItem`: o uso durou todos os seus ticks. Entrada `ItemUseCall`. Responda 1 se o plugin fez o que o item faz, e o que a mão tem depois da chamada fica nela; do contrário ele é gasto como diz seu `minecraft:consumable`. Sua recarga e seu `minecraft:use_remainder` vêm depois nos dois casos. |
+| `release` | 4 | `releaseUsing`: o jogador o soltou antes de o uso terminar, ainda com o mesmo item na mão. Entrada `ItemUseCall`. Responda 1 se ele fez algo, e então vêm sua recarga e seu `minecraft:use_remainder`. |
+| `stacked_on` | 8 | `overrideStackedOnOther`: um jogador clicou em um slot com ele no cursor. Entrada `ItemClickCall`. Não responda nada para o efeito normal do clique, ou responda o que o slot e depois o cursor passam a ter, cada um uma pilha precedida do seu tamanho como `u32` little-endian. Uma mudança que o slot não permite não é feita, e o clique não faz nada. |
+| `stacked_on_me` | 16 | `overrideOtherStackedOnMe`: um jogador clicou em um slot em que ele está, com outra pilha ou nada no cursor, e essa pilha não ficou com o clique. Entrada e resposta como em `stacked_on`. |
+| `dispense` | 32 | `DispenseBehavior.execute`: um ejetor o escolheu para soltar. Entrada `ItemDispenseCall`. Responda 1 se uma unidade da pilha foi gasta, com o som e a fumaça de um ejetor; do contrário acontece o que diz seu `minecraft:dispense_behavior`. |
 
 ### GoalSelector
 
@@ -573,6 +695,200 @@ Quanto `hide-ores-raycast` mostra a um jogador, para `player_set_visibility_prof
 | `ordinary` | 0 | As configurações do operador. |
 | `strict_rays` | 1 | As linhas partem de onde estão os olhos do jogador, e não de onde estarão em breve. |
 
+### SoundSource
+
+Que ajuste de volume um som segue.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `master` | 0 | Principal. |
+| `music` | 1 | Música. |
+| `records` | 2 | Jukeboxes e blocos musicais. |
+| `weather` | 3 | Clima. |
+| `blocks` | 4 | Blocos. |
+| `hostile` | 5 | Criaturas hostis. |
+| `neutral` | 6 | Criaturas amistosas. |
+| `players` | 7 | Jogadores. |
+| `ambient` | 8 | Ambiente. |
+| `voice` | 9 | Voz. |
+| `ui` | 10 | A interface. |
+
+### LiveClip
+
+Que forma de um bloco uma linha encontra, `ClipContext.Block`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `collider` | 0 | Sua forma de colisão. |
+| `outline` | 1 | Seu contorno. |
+| `visual` | 2 | Sua forma visual. |
+| `fall_damage` | 3 | Sua forma de colisão, ou o bloco inteiro se ele zera as quedas. |
+
+### LiveClipFluid
+
+Que fluidos uma linha encontra, `ClipContext.Fluid`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Nenhum. |
+| `source` | 1 | Fontes. |
+| `any` | 2 | Todos. |
+| `water` | 3 | Água. |
+
+### LiveExplosion
+
+O que uma explosão faz com os blocos, `Level.ExplosionInteraction`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Nada. |
+| `block` | 1 | Quebra-os, como uma cama. |
+| `mob` | 2 | Quebra-os onde as criaturas podem. |
+| `tnt` | 3 | Quebra-os, como a dinamite. |
+| `trigger` | 4 | Aciona-os, como uma carga de vento. |
+
+### LiveLight
+
+Que luz `live_light` lê.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `sky` | 0 | A do céu, sem diminuir à noite. |
+| `block` | 1 | A que os blocos dão. |
+| `both` | 2 | `getMaxLocalRawBrightness`: a mais clara das duas, com a do céu tão escura quanto está agora. |
+
+### LiveEntities
+
+Que entidades `live_entities` dá. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `players` | 1 | Jogadores. |
+| `items` | 2 | Entidades de item. |
+| `living` | 4 | Outras entidades vivas. |
+| `own` | 8 | Entidades dos tipos do plugin. |
+| `others` | 16 | As demais. |
+
+### LiveRemove
+
+Como `live_entity_remove` retira uma entidade.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `discard` | 0 | Desaparece, como com `discard`. |
+| `kill` | 1 | Morre, como com `kill`, soltando o que solta. |
+
+### LivePlace
+
+Como `live_entity_place` move uma entidade.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 0 | `setPos` e sua rotação: os clientes a veem se mover até lá. Para um jogador, só o lado do servidor muda. |
+| `teleport` | 1 | `teleportTo`: os clientes a veem lá na hora. |
+
+### LiveMover
+
+O que move uma entidade, `MoverType`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `self` | 0 | Ela mesma. |
+| `player` | 1 | Um jogador. |
+| `piston` | 2 | Um pistão. |
+| `shulker_box` | 3 | Uma caixa de shulker. |
+| `shulker` | 4 | Um shulker. |
+
+### LiveField
+
+Um número de uma entidade que `live_entity_set` define. O que diz se algo é ou não é vale 0 ou 1. As distâncias são em blocos.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `on_ground` | 0 | Se está no chão. |
+| `fall_distance` | 1 | Quanto já caiu, em blocos. |
+| `fire_ticks` | 2 | Por quantos ticks queima. |
+| `no_gravity` | 3 | Se a gravidade não a puxa. |
+| `air` | 4 | Seu ar, em ticks. |
+| `invulnerable` | 5 | Se não pode sofrer dano. |
+| `silent` | 6 | Se não faz sons. |
+| `glowing` | 7 | Se brilha. |
+| `invisible` | 8 | Se é invisível. |
+| `head_yaw` | 9 | O giro da sua cabeça, em graus. Uma entidade do próprio plugin tem um a partir da primeira vez que é definido, enviado como o de uma entidade viva. Não é salvo. |
+| `body_yaw` | 10 | O giro do seu corpo, em graus. Não é enviado, pois os clientes o calculam sozinhos, e não faz nada para uma entidade do próprio plugin. |
+| `health` | 11 | Sua vida, em meios corações. |
+| `item_age` | 12 | A idade de uma entidade de item, em ticks. |
+| `pickup_delay` | 13 | Por quantos ticks uma entidade de item não pode ser recolhida. |
+| `portal_cooldown` | 14 | Por quantos ticks não pode usar um portal. |
+| `exhaustion` | 15 | O que se soma à exaustão de um jogador; cada 4 tiram um ponto de saturação ou de comida. |
+| `no_physics` | 16 | Se atravessa blocos. |
+| `sneaking` | 17 | Se está agachada. |
+| `fire_immune` | 18 | Se o fogo não fere uma entidade de item, um jogador ou uma entidade do próprio plugin. O de um jogador e o de uma entidade do próprio plugin não são salvos. |
+| `gliding` | 64 | Se uma entidade viva plana, com ou sem élitros. O servidor faz parar no tick seguinte um jogador que não pode planar. |
+| `closed` | 65 | Se nada pode montar nela a não ser por `live_entity_ride` com `force` ou por `/ride`. As entidades do próprio plugin são sempre assim. Não é salvo. |
+| `shaken` | 66 | Um barco ou um carrinho treme como um que foi golpeado, com este dano acumulado, que diminui 1 por tick: ele quebra quando o próximo golpe passa de 40. |
+| `sitting` | 67 | Se um lobo, um gato, um papagaio ou um náutilo está na pose sentada. |
+| `float_ticks` | 68 | Por quantos ticks um jogador flutuou no ar, por si mesmo e no que conduz: o servidor expulsa quem flutua por mais de 80. Defina 0 a cada tick para quem é mantido no ar. |
+| `furnace_fuel` | 69 | O combustível de um carrinho com fornalha, em ticks. |
+| `step_height` | 70 | O valor base do atributo de altura do passo de uma entidade viva, em blocos. É salvo. |
+| `xxa` | 71 | Como uma criatura anda sozinha para a sua esquerda, `xxa`, abaixo de 0 para a direita, até decidir seu próximo movimento. |
+| `zza` | 72 | Como uma criatura anda sozinha para a frente, `zza`, abaixo de 0 para trás, até decidir seu próximo movimento. |
+| `no_action_time` | 73 | Por quantos ticks uma entidade viva não fez nada: uma criatura acima de 100 não passeia, e para as demais isso não muda nada. |
+| `breathes` | 74 | Como um jogador respira: 0 como no vanilla, 1 também debaixo d'água, como com respiração aquática, 2 de jeito nenhum, como se seus olhos estivessem debaixo d'água, onde quer que esteja. Não é salvo. |
+| `unseen` | 75 | Se as criaturas só veem um jogador a até 2 blocos, `getVisibilityPercent` 0, e as que o perseguem ou estão com raiva dele o deixam a cada 16 dos seus ticks. Não é salvo. |
+| `box_width` | 76 | A largura da caixa de um jogador, em blocos, no lugar da largura da sua pose, ou 0 para voltar a ela. Não é salvo. |
+| `box_height` | 77 | A altura da caixa de um jogador, em blocos, no lugar da altura da sua pose, ou 0 para voltar a ela. Não é salvo. |
+| `box_eyes` | 78 | A que altura dos pés estão os olhos de um jogador, em blocos, no lugar da altura da sua pose, ou 0 para voltar a ela. Não é salvo. |
+| `heavy` | 79 | Se um jogador debaixo d'água conta como se não estivesse, `isUnderWater`, de modo que anda ali e não começa a nadar. Sua respiração e a velocidade com que cava não seguem isso. Não é salvo. |
+| `damage_cooldown` | 80 | Por quantos ticks mais uma entidade viva só recebe o dano que passa do último que sofreu, `damageCooldownTime`: conta enquanto está acima de 10. |
+| `needs_sync` | 81 | Se sua posição e seu movimento são enviados na próxima atualização, `needsSync`, mesmo que ainda não fosse a vez. |
+
+### LiveSlot
+
+Onde uma entidade tem uma pilha.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `main_hand` | 0 | Sua mão principal. |
+| `off_hand` | 1 | Sua mão secundária. |
+| `feet` | 2 | Seus pés. |
+| `legs` | 3 | Suas pernas. |
+| `chest` | 4 | Seu peito. |
+| `head` | 5 | Sua cabeça. |
+| `body` | 6 | Seu corpo, como a armadura de um cavalo. |
+| `saddle` | 7 | Sua sela. |
+| `item` | 8 | A pilha que uma entidade de item é, ou o primeiro `item` no `data` de um dos tipos do plugin. |
+
+### LiveActKind
+
+O que `live_act` faz.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `use_item_on` | 0 | Usa o bloco da posição e depois a pilha nele, como um clique direito. |
+| `use_item` | 1 | Usa a pilha no ar. |
+| `use_entity` | 2 | Usa a entidade e depois a pilha nela. |
+| `attack_entity` | 3 | Golpeia a entidade. |
+| `hit_block` | 4 | Começa a quebrar o bloco, como um clique esquerdo, sem quebrá-lo. |
+| `break_block` | 5 | Quebra o bloco com a pilha, `ServerPlayerGameMode.destroyBlock`. |
+| `place_only` | 6 | Usa a pilha no bloco sem usar o bloco antes. |
+| `use_block` | 7 | Usa o bloco com a pilha, `useItemOn` e depois `useWithoutItem`, e nada mais, esteja agachado ou não. |
+| `eat` | 8 | Faz o jogador `entity` comer ou beber na hora uma unidade da pilha, `finishUsingItem`. Não faz nada com comida que ele não pode comer nem com uma pilha que não é uma coisa nem outra. Só `entity` e a ação são lidos, e o que sobra e não cabe na pilha fica com o jogador. |
+
+### LiveMenuInput
+
+O que um jogador fez em um menu do plugin, `ContainerInput`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `pickup` | 0 | Clicou em um slot. |
+| `quick_move` | 1 | Clicou em um slot com shift. |
+| `swap` | 2 | Apertou uma tecla de número ou a da mão secundária sobre um slot. |
+| `clone` | 3 | Clicou em um slot com o botão do meio. |
+| `throw` | 4 | Apertou a tecla de largar sobre um slot. |
+| `quick_craft` | 5 | Arrastou sobre slots. |
+| `pickup_all` | 6 | Clicou duas vezes em um slot. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
@@ -735,6 +1051,66 @@ O callback `neighbor` de um bloco personalizado, após os 4 bytes que codificam 
 | `moved` | `u32` | 32 | 1 se um pistão o moveu, ou 0 caso contrário. |
 | `orientation` | `u32` | 36 | O índice `getIndex` da `Orientation` do vanilla que veio com a atualização, de 0 a 47 se o mundo tiver `redstone_experiments`. Se não, 4294967295, o máximo de `u32`. |
 
+### BlockEntityCall
+
+O que uma entidade fez a um bloco personalizado, depois do bit de callback de 4 bytes. 80 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O handle do mundo. |
+| `x` | `i32` | 8 | Coordenada X. |
+| `y` | `i32` | 12 | Coordenada Y. |
+| `z` | `i32` | 16 | Coordenada Z. |
+| `state` | `u32` | 20 | O ID de estado de bloco em tempo de execução. |
+| `entity` | `u64` | 24 | O identificador da entidade, também a de um jogador. |
+| `by` | `u64` | 32 | O identificador do jogador que a entidade é, ou que está por trás dela, ou 0. |
+| `side` | `u32` | 40 | O lado que encontrou: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+| `reserved` | `u32` | 44 | Zero. |
+| `amount` | `f64` | 48 | Quanto, como o callback diz. |
+| `at_x` | `f64` | 56 | Onde a entidade estava, ou onde atingiu, X. |
+| `at_y` | `f64` | 64 | Onde a entidade estava, ou onde atingiu, Y. |
+| `at_z` | `f64` | 72 | Onde a entidade estava, ou onde atingiu, Z. |
+
+### ItemUseCall
+
+O uso de um item personalizado, depois do bit de callback de 4 bytes. Em seguida vem a pilha em uso, como as funções live a recebem. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O handle do mundo. |
+| `player` | `u64` | 8 | O handle do jogador. |
+| `hand` | `u32` | 16 | 0 para a mão principal e 1 para a secundária. |
+| `remaining` | `i32` | 20 | Quantos ticks do uso restam. |
+| `duration` | `i32` | 24 | Quantos ticks o uso dura. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### ItemClickCall
+
+Um clique em um menu sobre o qual um item personalizado é consultado, depois do bit de callback de 4 bytes. Em seguida vêm o que o slot contém e depois o que o cursor carrega, cada um uma pilha precedida do seu tamanho como `u32` little-endian. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O handle do mundo. |
+| `player` | `u64` | 8 | O handle do jogador. |
+| `slot` | `u32` | 16 | O slot do menu que foi clicado. |
+| `button` | `u32` | 20 | 0 para o botão principal, 1 para o secundário. |
+| `changeable` | `u32` | 24 | 1 se o jogador pode pegar o que está no slot e pôr de volta, `allowModification`, senão 0. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### ItemDispenseCall
+
+Um ejetor prestes a soltar um item personalizado, depois do bit de callback de 4 bytes. Em seguida vem a pilha inteira do seu slot. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O handle do mundo. |
+| `x` | `i32` | 8 | O X do ejetor. |
+| `y` | `i32` | 12 | O Y do ejetor. |
+| `z` | `i32` | 16 | O Z do ejetor. |
+| `side` | `u32` | 20 | O lado para o qual aponta, na ordem de `Direction`. |
+| `slot` | `u32` | 24 | O slot do ejetor. |
+| `reserved` | `u32` | 28 | Zero. |
+
 ### BlockUseCall
 
 O callback `use` de um bloco personalizado, após os 4 bytes que codificam o bit do callback. 72 bytes, com alinhamento de 8.
@@ -780,7 +1156,7 @@ O callback `place` de um bloco personalizado, após os 4 bytes que codificam o b
 | `z` | `i32` | 16 | Coordenada Z. |
 | `state` | `u32` | 20 | O ID de estado de bloco em tempo de execução. |
 | `old` | `u32` | 24 | O ID de estado de bloco em tempo de execução que substituiu. |
-| `moved` | `u32` | 28 | 1 se um pistão o moveu, ou 0 caso contrário. |
+| `moved` | `u32` | 28 | Como veio ou se foi, em bits: `BlockPlaceFlag`. |
 
 ### EntityTickCall
 
@@ -841,7 +1217,7 @@ O callback `collide` de uma entidade personalizada, após os 4 bytes que codific
 
 ### EntityHurtCall
 
-O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora. 40 bytes, com alinhamento de 8.
+O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora. 48 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -851,6 +1227,7 @@ O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam 
 | `attacker` | `u64` | 24 | O handle do atacante, ou 0 se não houver atacante. |
 | `amount` | `f32` | 32 | A quantidade de dano. |
 | `reserved` | `u32` | 36 | Zero. |
+| `direct` | `u64` | 40 | O identificador da entidade que o causou, `getDirectEntity`, como a flecha do atacante, ou 0 para nenhuma. |
 
 ### WorldBorderState
 
@@ -1017,6 +1394,200 @@ O nível de alimento e a saturação do jogador. 8 bytes, com alinhamento de 4.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Nível de alimento de 0 a 20. |
 | `saturation` | `f32` | 4 | Saturação de 0 até o nível de alimento. |
+
+### Aabb
+
+Uma caixa entre dois cantos. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `min_x` | `f64` | 0 | O valor mínimo de X. |
+| `min_y` | `f64` | 8 | O valor mínimo de Y. |
+| `min_z` | `f64` | 16 | O valor mínimo de Z. |
+| `max_x` | `f64` | 24 | O valor máximo de X. |
+| `max_y` | `f64` | 32 | O valor máximo de Y. |
+| `max_z` | `f64` | 40 | O valor máximo de Z. |
+
+### LiveWorld
+
+A hora, o clima e a altura de um mundo. 64 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `game_time` | `i64` | 0 | Por quantos ticks já executou, `getGameTime`. |
+| `day_time` | `i64` | 8 | A hora do seu relógio, `getOverworldClockTime` no overworld, em ticks. |
+| `seed` | `i64` | 16 | Sua semente. |
+| `rain` | `f32` | 24 | Com que força chove, de 0 a 1. |
+| `thunder` | `f32` | 28 | Com que força troveja, de 0 a 1. |
+| `min_y` | `i32` | 32 | Seu bloco mais baixo. |
+| `height` | `i32` | 36 | Quantos blocos tem de altura. |
+| `sea_level` | `i32` | 40 | Seu nível do mar. |
+| `sky_darken` | `i32` | 44 | Quanto mais escuro que ao meio-dia está seu céu, `getSkyDarken`. |
+| `difficulty` | `u32` | 48 | Sua dificuldade: 0 pacífico, 1 fácil, 2 normal, 3 difícil. |
+| `flags` | `u32` | 52 | Bits: 1 chove, 2 há trovoada, 4 tem céu, 8 tem teto, 16 a água evapora nele, 32 seu tempo corre, 64 os ticks do servidor estão congelados, e as regras de jogo 128 `block_drops`, 256 `water_source_conversion`, 512 `lava_source_conversion`, 1024 `entity_drops` e 2048 `mob_griefing`, e 4096 o experimento `minecart_improvements`, `useExperimentalMovement`. |
+| `tick_rate` | `f32` | 56 | Ticks por segundo, 20 normalmente. |
+| `max_entity_cramming` | `i32` | 60 | A regra de jogo `max_entity_cramming`. |
+
+### LiveMap
+
+O que um mapa tem. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo a que pertence, ou 0 se ele não está aberto. |
+| `center_x` | `i32` | 8 | O X do seu centro. |
+| `center_z` | `i32` | 12 | O Z do seu centro. |
+| `scale` | `u32` | 16 | Sua escala, de 0 a 4: cada pixel tem de lado 1 deslocado à esquerda por ela, em blocos. |
+| `counted` | `i32` | 20 | Quantas das suas decorações contam para o seu limite, `trackCount`. O vanilla não adiciona nenhum estandarte acima de 256, `isTrackedCountOverLimit`. |
+| `flags` | `u32` | 24 | Bits: 1 está bloqueado, 2 mostra quem o carrega e suas molduras, 4 mostra-os por mais longe que estejam. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LivePortalExit
+
+Aonde um portal leva. 40 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O handle do mundo. |
+| `x` | `f64` | 8 | Coordenada X. |
+| `y` | `f64` | 16 | Coordenada Y. |
+| `z` | `f64` | 24 | Coordenada Z. |
+| `yaw` | `f32` | 32 | Quanto gira, em graus. |
+| `reserved` | `u32` | 36 | Zero. |
+
+### LiveHit
+
+Onde uma linha encontrou um bloco. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Onde o encontrou, X, ou o fim da linha. |
+| `y` | `f64` | 8 | Onde o encontrou, Y, ou o fim da linha. |
+| `z` | `f64` | 16 | Onde o encontrou, Z, ou o fim da linha. |
+| `block_x` | `i32` | 24 | O X do bloco. |
+| `block_y` | `i32` | 28 | O Y do bloco. |
+| `block_z` | `i32` | 32 | O Z do bloco. |
+| `side` | `u32` | 36 | O lado que encontrou: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+| `hit` | `u32` | 40 | 1 se encontrou um bloco, senão 0. |
+| `inside` | `u32` | 44 | 1 se a linha começa dentro do bloco, senão 0. |
+
+### LiveEntity
+
+Uma entidade como está agora. 248 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | O handle da entidade. |
+| `kind` | `u64` | 8 | O handle `registry_entry` do tipo de entidade. |
+| `uuid_most` | `u64` | 16 | A metade mais significativa do UUID da entidade. |
+| `uuid_least` | `u64` | 24 | A metade menos significativa do UUID da entidade. |
+| `world` | `u64` | 32 | O mundo em que está. |
+| `vehicle` | `u64` | 40 | Aquilo em que está montada, o dragão do End de que uma parte é, ou 0. |
+| `x` | `f64` | 48 | Coordenada X. |
+| `y` | `f64` | 56 | O Y, dos seus pés. |
+| `z` | `f64` | 64 | Coordenada Z. |
+| `vx` | `f64` | 72 | A velocidade em X, em blocos por tick. A de um jogador é o quanto se moveu por último. |
+| `vy` | `f64` | 80 | Velocidade no eixo Y, em blocos por tick. |
+| `vz` | `f64` | 88 | Velocidade no eixo Z, em blocos por tick. |
+| `min_x` | `f64` | 96 | O menor X da sua caixa. |
+| `min_y` | `f64` | 104 | O menor Y da sua caixa. |
+| `min_z` | `f64` | 112 | O menor Z da sua caixa. |
+| `max_x` | `f64` | 120 | O maior X da sua caixa. |
+| `max_y` | `f64` | 128 | O maior Y da sua caixa. |
+| `max_z` | `f64` | 136 | O maior Z da sua caixa. |
+| `fall_distance` | `f64` | 144 | Quanto já caiu, em blocos. |
+| `yaw` | `f32` | 152 | Ângulo de rotação horizontal, em graus. |
+| `pitch` | `f32` | 156 | Ângulo de inclinação vertical, em graus. |
+| `head_yaw` | `f32` | 160 | O giro da sua cabeça, em graus. |
+| `eye_height` | `f32` | 164 | A que altura dos pés estão seus olhos. |
+| `health` | `f32` | 168 | Vida, ou 0 se não for uma entidade viva. |
+| `step_height` | `f32` | 172 | Que altura sobe em um passo, `maxUpStep`. |
+| `age` | `i32` | 176 | Há quantos ticks vive, ou a idade de uma entidade de item. |
+| `id` | `i32` | 180 | Seu ID de rede. |
+| `flags` | `u32` | 184 | Bits: 1 no chão, 2 agachada, 4 correndo, 8 em chamas, 16 invisível, 32 brilhando, 64 viva, 128 um jogador, 256 morta ou sumida, 512 uma entidade de item, 1024 na água, 2048 um filhote, 4096 sem gravidade, 8192 tem passageiros, 16384 outras colidem com ela, 32768 outras a empurram, 65536 um espectador, 131072 o fogo não a fere, 262144 os pistões a ignoram (`PushReaction.IGNORE_ENTITY`; empurram todas as outras), 524288 atravessa blocos (`noPhysics`), 1048576 plana, 2097152 seus olhos estão na água, 4194304 está na lava, 8388608 uma parte de um dragão do End. Uma que está agachada também não quica. |
+| `item` | `u32` | 188 | O item de uma entidade de item, seu ID em tempo de execução, senão 0. |
+| `xo` | `f64` | 192 | O X no início do seu último tick. |
+| `yo` | `f64` | 200 | O Y no início do seu último tick. |
+| `zo` | `f64` | 208 | O Z no início do seu último tick. |
+| `leash_holder` | `u64` | 216 | A entidade que segura sua guia, ou 0. |
+| `xxa` | `f32` | 224 | Como anda sozinha para a sua esquerda, `xxa`: 0 para uma que não anda assim e para jogadores, que são movidos pelos clientes. |
+| `zza` | `f32` | 228 | Como anda sozinha para a frente, `zza`, como `xxa`. |
+| `step_base` | `f32` | 232 | O valor base do seu atributo de altura do passo, que `live_entity_set` define, ou `step_height` para uma sem atributos. |
+| `air` | `i32` | 236 | Seu ar, em ticks. |
+| `no_action_time` | `i32` | 240 | Por quantos ticks uma criatura não fez nada, `getNoActionTime`. |
+| `category` | `u32` | 244 | A categoria de criatura do seu tipo: 0 monstro, 1 animal, 2 ambiente, 3 axolotes, 4 aquática subterrânea, 5 aquática, 6 ambiente aquático, 7 outras. Todas menos a primeira são amistosas. |
+
+### LivePlayer
+
+Um jogador como está agora. 112 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `player` | `u64` | 0 | O handle do jogador. |
+| `entity` | `u64` | 8 | O identificador da sua entidade. |
+| `connection` | `u64` | 16 | O identificador da sua conexão. |
+| `world` | `u64` | 24 | O mundo em que o jogador está. |
+| `x` | `f64` | 32 | Coordenada X. |
+| `y` | `f64` | 40 | O Y, dos seus pés. |
+| `z` | `f64` | 48 | Coordenada Z. |
+| `eye_y` | `f64` | 56 | O Y, dos seus olhos. |
+| `block_reach` | `f64` | 64 | A que distância alcança blocos. |
+| `entity_reach` | `f64` | 72 | A que distância alcança entidades. |
+| `yaw` | `f32` | 80 | Ângulo de rotação horizontal, em graus. |
+| `pitch` | `f32` | 84 | Ângulo de inclinação vertical, em graus. |
+| `game_mode` | `u32` | 88 | O `GameMode` do jogador. |
+| `selected` | `u32` | 92 | O slot da barra rápida que tem na mão, de 0 a 8. |
+| `flags` | `u32` | 96 | Bits: 1 agachado, 2 correndo, 4 no chão, 8 voando, 16 pode construir, 32 não gasta o que coloca, 64 não pode sofrer dano, 128 nadando, 256 canhoto, 512 morto, 1024 usando um item, 2048 na água. |
+| `food` | `i32` | 100 | Comida, de 0 a 20. |
+| `levels` | `i32` | 104 | Níveis de experiência. |
+| `using_ticks` | `i32` | 108 | Por quantos ticks mais usa o que segura. |
+
+### LiveAct
+
+O que `live_act` faz, onde e por quem. 104 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | A metade mais significativa do UUID do jogador para quem é feito, ou 0. |
+| `owner_least` | `u64` | 8 | Sua metade menos significativa. |
+| `entity` | `u64` | 16 | A entidade usada ou golpeada, ou 0. |
+| `x` | `f64` | 24 | Onde está quem o faz, X. |
+| `y` | `f64` | 32 | Onde está quem o faz, Y, o dos seus pés. |
+| `z` | `f64` | 40 | Onde está quem o faz, Z. |
+| `hit_x` | `f64` | 48 | Onde o clique atinge, X. |
+| `hit_y` | `f64` | 56 | Onde o clique atinge, Y. |
+| `hit_z` | `f64` | 64 | Onde o clique atinge, Z. |
+| `yaw` | `f32` | 72 | Para que lado olha, em graus. |
+| `pitch` | `f32` | 76 | Quanto olha para baixo, em graus. |
+| `block_x` | `i32` | 80 | O X do bloco. |
+| `block_y` | `i32` | 84 | O Y do bloco. |
+| `block_z` | `i32` | 88 | O Z do bloco. |
+| `kind` | `u32` | 92 | Um `LiveActKind`. |
+| `side` | `u32` | 96 | O lado do bloco: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+| `flags` | `u32` | 100 | Bits: 1 agachado, 2 como no modo criativo. |
+
+### LiveMenuCall
+
+A entrada das chamadas live `menu_click`, `menu_button` e `menu_close`. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `player` | `u64` | 0 | O handle do jogador. |
+| `window` | `u32` | 8 | O número da janela, dado por `live_menu_open`. |
+| `slot` | `i32` | 12 | O slot clicado, ou -999 fora. O botão de `menu_button`. |
+| `button` | `i32` | 16 | O botão do mouse, o slot da barra rápida ou a etapa de um arrasto, como o cliente envia. |
+| `input` | `u32` | 20 | Um `LiveMenuInput`. |
+
+### LiveEntityCall
+
+O início da entrada das chamadas live sobre uma entidade. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | O handle da entidade. |
+| `world` | `u64` | 8 | O handle do mundo. |
+| `kind` | `u64` | 16 | O handle `registry_entry` do tipo de entidade. |
+| `source` | `u64` | 24 | Quem está por trás, para `living_drops`, ou 0. |
 
 ### ExperienceStatus
 

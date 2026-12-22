@@ -15,7 +15,7 @@ Sender en melding til en av pluginens egne instanser. Den leveres ved barrieren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 92 | 1.0 | region, global, net, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
@@ -37,7 +37,7 @@ Sender en melding til den globale instansen av en annen plugin. Meldingen levere
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 93 | 1.0 | region, global | `messaging` | `core` | versjonsuavhengig |
+| 93 | 1.0 | region, global, live | `messaging` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len);

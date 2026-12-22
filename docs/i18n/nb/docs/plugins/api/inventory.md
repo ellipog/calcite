@@ -15,7 +15,7 @@ Hvor mange plasser et inventar har.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 68 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -33,7 +33,7 @@ Itemstabelen på en plass.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 69 | 1.0 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikk
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 70 | 1.0 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Legger åpning av en virtuell kiste, ambolt eller trakt i kø. Det trengs ingen 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 71 | 1.0 | region, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Lager en itemstabel og sjekker datakomponentene mot de tilhørende kodekene.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 72 | 1.0 | region, global, worldgen, net, storage, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Resultat: `bytes`. Itemstabelen som NBT.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 73 | 1.0 | region, global, worldgen, net, storage, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Begynn å følge en virtuell meny én gang i kallet som åpner den. Bare eieren 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 221 | 1.4 | region, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Rediger en kopi av plassene som vises i den åpne menyen din. Endringene trer i 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 222 | 1.4 | region, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Legger en forespørsel om å lukke den åpne menyen din i kø. Menyen lukkes bar
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 223 | 1.4 | region, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Angi en ny tittel ved redigering av en sporet virtuell kiste. Tittelen og plasse
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 231 | 1.6 | region, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Les det siste bekreftede tildelingsnummeret for denne pluginen og spilleren som 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+| 237 | 1.6 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Klargjør én samlet tildeling til avsenderens 36 plasser i hotbaren og inventar
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+| 238 | 1.6 | region, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Erstatter beskrivelsene fra denne pluginen i inventaret og den åpne beholderen 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region | ingen | `core` | versjonsuavhengig |
+| 246 | 1.7 | region, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);

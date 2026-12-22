@@ -219,3 +219,82 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 Resultat: `i64`. Verdensseedet som et 64-biters heltall med fortegn.
+
+## worldgen_random_next
+
+De neste bitene av tilfeldighetene en feature plasseres med, `BitRandomSource.next`. Det som plasserer features etter den, fortsetter der den stopper. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for et antall biter utenom 1 til 32.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.16 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `bits` | `u32` | Hvor mange biter, 1 til 32. |
+
+Resultat: `i32`. Bitene, som et tall fra 0, eller en hvilken som helst `i32` med 32 av dem.
+
+## worldgen_height
+
+`getHeight` der en feature plasseres: én over den høyeste blokken et heightmap teller i en kolonne, eller verdenens laveste Y når det ikke teller noen. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for et heightmap som ikke finnes, og `out_of_region` utenfor chunkene featuren får skrive i, 3 ganger 3 rundt den som dekoreres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.16 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `heightmap` | `u32` | Nummeret på heightmapet i `Heightmap.Types`: 0 `WORLD_SURFACE_WG`, 1 `WORLD_SURFACE`, 2 `OCEAN_FLOOR_WG`, 3 `OCEAN_FLOOR`, 4 `MOTION_BLOCKING`, 5 `MOTION_BLOCKING_NO_LEAVES`. De to med `_WG` er slik terrenget etterlot dem. |
+| `x` | `i32` | X-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `i32`. Høyden.
+
+## worldgen_blocks_read
+
+Blokktilstandene i en boks der en feature plasseres, også det featuren har skrevet i den. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for en boks der det andre hjørnet er under det første, eller med mer enn 33 blokker per side.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.16 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `x0` | `i32` | X for det laveste hjørnet. |
+| `y0` | `i32` | Blokkens Y. |
+| `z0` | `i32` | Blokkens Z. |
+| `x1` | `i32` | X for det høyeste hjørnet, som er med i boksen. |
+| `y1` | `i32` | Blokkens Y. |
+| `z1` | `i32` | Blokkens Z. |
+
+Resultat: `bytes`. En tilstand per blokk som en `u32` i little-endian-format, etter Y, så Z, så X. Den største `u32` der featuren ikke får skrive, `ensureCanWrite`, eller utenfor verdenen.
+
+## worldgen_blocks_write
+
+Legger ned blokktilstander der en feature plasseres, rett i seksjonene slik malm gjør, `BulkSectionAccess`: ingen heightmap endres, ingen naboblokk får en annen form, og ingen blokkentitet lages. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for en tilstand som ikke finnes, `bad_layout` for en rad som ikke er hel, og `out_of_region` der featuren ikke får skrive eller utenfor verdenen. Da legges ingen av dem ned.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.16 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `blocks` | `bytes` | En rad per blokk: X, Y og Z som `i32` i little-endian-format, og deretter tilstanden som en `u32`. |
+
+Returnerer 0 når kallet lykkes.

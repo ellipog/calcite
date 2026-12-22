@@ -82,7 +82,7 @@ Sender en pakke pluginen har laget, over en tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 126 | 1.0 | region, global, net, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ Sender en egendefinert nyttelast på en registrert kanal. I regionale og globale
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 130 | 1.0 | region, global, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ Avgjør en innlogging håndtert av en autentiseringsleverandør. Bruk tilkobling
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global | `auth` | `providers` | versjonsuavhengig |
+| 134 | 1.0 | net, global, live | `auth` | `providers` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ Slår av eller på én av pluginens avlyttinger av pakker til klienten. Endringe
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 160 | 1.0 | global, region, net, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ Sender en rå protokollramme på en tilkobling denne pluginen har tatt over med 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 208 | 1.3 | net, global, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ Leser denne pluginens private bytebuffer per tilkobling lagret på `connection`,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+| 209 | 1.3 | net, region, global, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ Lagrer denne pluginens private bytebuffer per tilkobling på `connection` (oppti
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+| 210 | 1.3 | net, region, global, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -389,7 +389,7 @@ Returnerer metadata for `connection` som en navnløs binær NBT-compound med `ha
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global | ingen | `core` | versjonsuavhengig |
+| 212 | 1.3 | net, region, global, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ Kobler fra `connection` på en ryddig måte med `reason`, og sender riktig frako
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global | `raw_packets` | `core` | versjonsuavhengig |
+| 213 | 1.3 | net, global, live | `raw_packets` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ Slår på AES-128-CFB8-transportkryptering på en tilkobling tatt over med `conn
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 214 | 1.3 | net, global, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ Setter zlib-komprimering på en tilkobling tatt over med `connection_translate`,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 215 | 1.3 | net, global, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ Fullfører innlogging for en tilkobling tatt over med `connection_translate` og 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 216 | 1.3 | net, global, live | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);

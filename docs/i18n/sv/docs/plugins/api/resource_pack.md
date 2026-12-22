@@ -15,7 +15,7 @@ Publicerar ett resurspaket som spelare kan hämta, utanför ticken. Calcite läs
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region, global | ingen | `resource_packs` | versionstålig |
+| 249 | 1.8 | region, global, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
@@ -37,7 +37,7 @@ Drar tillbaka ett av pluginens publicerade paket, eller alla. Från regionens sc
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | region, global | ingen | `resource_packs` | versionstålig |
+| 250 | 1.8 | region, global, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -55,7 +55,7 @@ Listar pluginens publicerade paket efter namn.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | region, global, net | ingen | `resource_packs` | versionstålig |
+| 251 | 1.8 | region, global, net, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ Adressen en spelare hämtar ett av pluginens paket från. Den är `plugin-resour
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region, global, net | ingen | `resource_packs` | versionstålig |
+| 252 | 1.8 | region, global, net, live | ingen | `resource_packs` | versionstålig |
 
 ```c
 int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);

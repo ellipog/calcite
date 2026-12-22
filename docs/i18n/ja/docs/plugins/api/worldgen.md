@@ -219,3 +219,82 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 結果: `i64`. 符号付き 64 ビットのワールドシード。
+
+## worldgen_random_next
+
+地物の配置に使う乱数の次のビット。`BitRandomSource.next`。その後に地物を配置するものは、止まったところから続けます。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。ビット数が 1 から 32 でなければ `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.16 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `bits` | `u32` | ビット数。1 から 32。 |
+
+結果: `i32`. ビット。0 からの数で、32 ビットなら任意の `i32`。
+
+## worldgen_height
+
+地物を配置している場所の `getHeight`。ある列でハイトマップが数える最も高いブロックの 1 つ上、数えるものがなければワールドの最も低い Y です。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。存在しないハイトマップでは `bad_argument`、地物が書き込めるチャンク、つまり装飾中のチャンクを中心とする 3 かける 3 の外では `out_of_region`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.16 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `heightmap` | `u32` | `Heightmap.Types` でのハイトマップの番号。0 `WORLD_SURFACE_WG`、1 `WORLD_SURFACE`、2 `OCEAN_FLOOR_WG`、3 `OCEAN_FLOOR`、4 `MOTION_BLOCKING`、5 `MOTION_BLOCKING_NO_LEAVES`。2 つの `_WG` は地形が残したままの状態です。 |
+| `x` | `i32` | X 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `i32`. 高さ。
+
+## worldgen_blocks_read
+
+地物を配置している場所の、直方体内のブロック状態。地物自身が書き込んだものも含みます。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。2 つ目の角が 1 つ目より低い直方体や、一辺が 33 ブロックを超える直方体では `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.16 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `x0` | `i32` | 最も低い角の X。 |
+| `y0` | `i32` | その Y。 |
+| `z0` | `i32` | その Z。 |
+| `x1` | `i32` | 最も高い角の X。この角も直方体に含みます。 |
+| `y1` | `i32` | その Y。 |
+| `z1` | `i32` | その Z。 |
+
+結果: `bytes`. ブロックごとにリトルエンディアンの `u32` の状態を、Y、次に Z、次に X の順で並べます。地物が書き込めない場所（`ensureCanWrite`）とワールドの外は最大の `u32` です。
+
+## worldgen_blocks_write
+
+地物を配置している場所に、鉱石と同じようにセクションへ直接ブロック状態を置きます。`BulkSectionAccess`。ハイトマップは変わらず、隣のブロックの形も変わらず、ブロックエンティティも作られません。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。存在しない状態では `bad_argument`、不完全な行では `bad_layout`、地物が書き込めない場所やワールドの外では `out_of_region`。これらの場合は 1 つも置きません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.16 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `blocks` | `bytes` | ブロックごとに 1 行。X、Y、Z をリトルエンディアンの `i32` で、続いて状態を `u32` で表します。 |
+
+成功時は 0 を返します。

@@ -7,7 +7,7 @@ description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugi
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.15, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.16, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -57,6 +57,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Protokoll och anslutningar](net.md) | Råa paket, handskakningen, egna payload-kanaler, konfigurationsuppgifter, ommappning av register och inloggningsbeslut. Funktionerna för råa paket är protokollbundna. |
 | [RPC för hantering](rpc.md) | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API, som dess klienter anropar. |
 | [Resurspaket](resource_pack.md) | Paket som en plugin publicerar medan servern kör, och adressen en spelare hämtar vart och ett från. |
+| [Liveinstans](live.md) | Det som en plugins liveinstans anropar. Varje funktion verkar direkt och ser det som de före den gjorde. Positioner är i vilken laddad chunk som helst i vilken värld som helst. När en av dem tar eller ger en stack är det föremålets id vid körning som en little-endian `u32`, antalet som en little-endian `i32`, sedan, när den har några, dess komponentändringar som ett binärt NBT-compound utan namn, en borttagen som `!` och dess id. Inga byte är en tom stack. En komponent som inte går att koda utelämnas ur en stack som ges, och ett föremål som inte är registrerat gör den till en tom stack. En position mer än 30 000 000 block ut längs x eller z, eller 20 000 000 längs y, och NBT med fler än 496 nivåer är `bad_argument`. Det som en annan plugin skyddar mot plugins med `world_guards_set` ger `conflict`, eller false där funktionen säger om något ändrades. Pluginens egna entiteter och block där kan fortfarande ändras, men nya kan inte sättas dit. |
 | [Händelser](events.md) | Varje händelse, dess omfång och dess fält. |
 | [Leverantörer](providers.md) | Varje utbytbart spelsystem och dess åtgärder. |
 | [Typer](types.md) | Enum-typer och layouterna för bulkposter. |
@@ -96,10 +97,11 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | `worldgen` | 3 | `WorldgenCtx` | En chunkarbetartråd: ett genereringssteg eller ett anrop till chunklagringen. Tillståndslös, och seedad per världsseed, plugin, chunk och steg, så anrop kan köras i vilken ordning som helst och parallellt. |
 | `net` | 4 | `NetCtx` | En anslutnings nätverkshantering: statusping, inloggning, konfiguration, råa paket och egna payloads, före eller utanför regionens tick. |
 | `storage` | 5 | `StorageCtx` | En låst leverantörsinstans lagringsarbetare. Dess lagringshandtag är inte giltigt i andra anrop. |
+| `live` | 6 | `LiveCtx` | Pluginens liveinstans, på servertråden, mellan serverns egna steg: en `LiveCall`, eller ett av pluginens återanrop. Det som den ändrar i världen ändras direkt. Kräver behörigheten `live`. |
 
 ## Kontexttokens {#context-tokens}
 
-Kontexttoken är en `u64` som värden skapar för varje anrop: anropsplatsen i bit 0 till 31, dess löpnummer i bit 32 till 55, omfånget (1 region, 2 global, 3 världsgenerering, 4 nät, 5 lagring) i bit 56 till 59, och flaggor i bit 60 till 63, där bit 60 markerar laddningsfasen. Varje funktion tar den först. En token som inte stämmer exakt med den token som värden skapade för ett pågående anrop ger `stale_context`.
+Kontexttoken är en `u64` som värden skapar för varje anrop: anropets plats i bit 0 till 31, dess serienummer i bit 32 till 55, omfånget (1 region, 2 global, 3 worldgen, 4 net, 5 storage, 6 live) i bit 56 till 59 och flaggor i bit 60 till 63, där bit 60 markerar laddningsfasen. Alla funktioner tar den först. En token som inte är exakt den som värden skapade för ett pågående anrop ger `stale_context`.
 
 ## Handtag {#handles}
 
@@ -142,6 +144,8 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `plugin_events` | 10 | 1.0 | Händelser som en plugin definierar och utlöser, och som andra pluginer prenumererar på. Native pluginer och WebAssembly-pluginer har det; en plugin på en annan körmiljö har det inte. |
 | `management_rpc` | 11 | 1.0 | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Resurspaket som en plugin publicerar medan servern kör, och som spelarna hämtar från serverns egen port eller från adressen som operatören har angett. |
+| `live` | 13 | 1.16 | En liveinstans: minne som varar mellan pluginens anrop, utom de för worldgen och råpaket, och funktioner som läser och ändrar världen direkt. Bara native-pluginer. |
+| `feature_types` | 14 | 1.16 | Feature-typer från pluginen som datapaket kan använda i världsgenereringen. Ett native-bibliotek i `trusted-plugins` har det också, men inte `worldgen`. |
 
 ## Behörigheter {#capabilities}
 
@@ -177,6 +181,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `mine_from_origin` | 25 | nej | Tillåter `try_break_as_player` utanför vanlig räckvidd inom 16 block från den ursprungliga brytningen. Kräver också `mine_as_player`. Med `require-trusted-plugins=true` krävs uttryckliga tilldelningar för båda, även för betrodda pluginer. |
 | `mining_observer` | 26 | nej | Läs begränsade observationer av brytning och av vilka block som visats i närheten. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `visibility_control` | 27 | nej | Styr tillfälligt striktare synlighet för en spelare. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
+| `live` | 28 | nej | Behåll minne mellan anrop och ändra alla världar, entiteter och spelare direkt, på servertråden och utan tickbudget. En plugin som får detta och inte är native, eller är byggd med ett SDK från före 1.16, laddas inte. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
@@ -210,6 +215,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed` |
 
 ## Exporter {#exports}
 

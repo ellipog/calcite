@@ -219,3 +219,82 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 Resultado: `i64`. La semilla del mundo, un entero con signo de 64 bits.
+
+## worldgen_random_next
+
+Los siguientes bits del azar con el que se coloca una característica, `BitRandomSource.next`. Lo que coloca características después continúa donde este se detiene. Solo en una llamada del proveedor `feature`: `wrong_phase` en cualquier otra. `bad_argument` para un número de bits que no esté entre 1 y 32.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.16 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `bits` | `u32` | Cuántos bits, de 1 a 32. |
+
+Resultado: `i32`. Los bits, como un número desde 0, o con 32 de ellos cualquier `i32`.
+
+## worldgen_height
+
+`getHeight` donde se está colocando una característica: uno por encima del bloque más alto que cuenta un mapa de alturas en una columna, o la Y más baja del mundo si no cuenta ninguno. Solo en una llamada del proveedor `feature`: `wrong_phase` en cualquier otra. `bad_argument` para un mapa de alturas que no existe, y `out_of_region` más allá de los chunks en los que puede escribir la característica, 3 por 3 alrededor del que se decora.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.16 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `heightmap` | `u32` | El número del mapa de alturas en `Heightmap.Types`: 0 `WORLD_SURFACE_WG`, 1 `WORLD_SURFACE`, 2 `OCEAN_FLOOR_WG`, 3 `OCEAN_FLOOR`, 4 `MOTION_BLOCKING`, 5 `MOTION_BLOCKING_NO_LEAVES`. Los dos `_WG` están como los dejó el terreno. |
+| `x` | `i32` | Coordenada X. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `i32`. La altura.
+
+## worldgen_blocks_read
+
+Los estados de bloque de una caja donde se está colocando una característica, también lo que ella misma ha escrito. Solo en una llamada del proveedor `feature`: `wrong_phase` en cualquier otra. `bad_argument` para una caja cuya segunda esquina está por debajo de la primera, o con más de 33 bloques por lado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.16 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `x0` | `i32` | La X de su esquina más baja. |
+| `y0` | `i32` | Su Y. |
+| `z0` | `i32` | Su Z. |
+| `x1` | `i32` | La X de su esquina más alta, que está dentro de la caja. |
+| `y1` | `i32` | Su Y. |
+| `z1` | `i32` | Su Z. |
+
+Resultado: `bytes`. Un estado `u32` little-endian por bloque, por Y, después Z, después X. El mayor `u32` donde la característica no puede escribir, `ensureCanWrite`, o fuera del mundo.
+
+## worldgen_blocks_write
+
+Pone estados de bloque donde se está colocando una característica, en sus secciones como las menas, `BulkSectionAccess`: no cambia ningún mapa de alturas, ningún bloque vecino cambia de forma y no se crea ninguna entidad de bloque. Solo en una llamada del proveedor `feature`: `wrong_phase` en cualquier otra. `bad_argument` para un estado que no existe, `bad_layout` para una fila incompleta y `out_of_region` donde la característica no puede escribir o fuera del mundo. En esos casos no se pone ninguno.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.16 | worldgen | ninguna | `feature_types` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `blocks` | `bytes` | Una fila por bloque: X, Y y Z como `i32` little-endian, y después el estado como `u32`. |
+
+Devuelve 0 si la operación se completa correctamente.

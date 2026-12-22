@@ -219,3 +219,82 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 结果： `i64`. 有符号 64 位世界种子。
+
+## worldgen_random_next
+
+放置特征所用随机数的接下来若干位，`BitRandomSource.next`。之后放置特征的东西从它停下之处继续。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。位数不在 1 至 32 之间时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `bits` | `u32` | 多少位，1 至 32。 |
+
+结果： `i32`. 这些位，为从 0 起的数；取 32 位时为任意 `i32`。
+
+## worldgen_height
+
+正在放置特征处的 `getHeight`：某列中高度图所计最高方块的上一格；没有则为世界的最低 Y。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。高度图不存在时返回 `bad_argument`；超出特征可写入的区块，即以所装饰区块为中心的 3 乘 3 区块时，返回 `out_of_region`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `heightmap` | `u32` | 高度图在 `Heightmap.Types` 中的编号：0 `WORLD_SURFACE_WG`、1 `WORLD_SURFACE`、2 `OCEAN_FLOOR_WG`、3 `OCEAN_FLOOR`、4 `MOTION_BLOCKING`、5 `MOTION_BLOCKING_NO_LEAVES`。两个 `_WG` 为地形生成后的样子。 |
+| `x` | `i32` | X 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `i32`. 高度。
+
+## worldgen_blocks_read
+
+正在放置特征处某个区域的方块状态，包括该特征已写入的内容。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。区域的第二个角低于第一个，或每边超过 33 格时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `x0` | `i32` | 其最低角的 X。 |
+| `y0` | `i32` | 其 Y。 |
+| `z0` | `i32` | 其 Z。 |
+| `x1` | `i32` | 其最高角的 X，该角包含在区域内。 |
+| `y1` | `i32` | 其 Y。 |
+| `z1` | `i32` | 其 Z。 |
+
+结果： `bytes`. 每个方块一个小端序 `u32` 状态，先按 Y，再按 Z，再按 X。特征不可写入之处（`ensureCanWrite`）或世界之外为最大的 `u32`。
+
+## worldgen_blocks_write
+
+在正在放置特征处放下方块状态，像矿石那样直接写入其分段，`BulkSectionAccess`：高度图不变，相邻方块不改变形状，也不创建方块实体。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。状态不存在时返回 `bad_argument`，有不完整的行时返回 `bad_layout`，特征不可写入之处或世界之外返回 `out_of_region`。出现这些情况时一个也不会放下。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `blocks` | `bytes` | 每个方块一行：X、Y 和 Z（小端序 `i32`），然后是状态（`u32`）。 |
+
+成功时返回 0。
