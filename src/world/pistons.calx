@@ -32,9 +32,14 @@ pub const MAX_PUSH: usize = 12
 /// done (CAL-2537): the blocks it moves, those it breaks, and every position it writes, the
 /// piston's own and its head's included, once each in the order found.
 pub struct PistonPlan {
-    pub moved: List<BlockPos>
-    pub destroyed: List<BlockPos>
-    pub affected: List<BlockPos>
+    pub moved: List<BlockPos> = []
+    pub destroyed: List<BlockPos> = []
+    pub affected: List<BlockPos> = []
+    // A receipt is collected during the move itself. A sticky piston may
+    // resolve its pull again after the check, or finish without pulling.
+    pub committed: bool = false
+    pub destinations: List<BlockPos> = []
+    pub states: List<i32> = []
 }
 
 impl PistonPlan {
@@ -70,7 +75,7 @@ fn pushed_out<L: BlockAccess + BlockLevel>(f: Facts, level: L, p: BlockPos, faci
 // `planned` moves, from and to, and breaks. A piston going back in with nothing to pull has only
 // the first two.
 fn piston_plan(pos: BlockPos, facing: i32, planned: Moves?) -> PistonPlan {
-    var plan = PistonPlan { moved: List<BlockPos>(), destroyed: List<BlockPos>(), affected: List<BlockPos>() }
+    var plan = PistonPlan {}
     plan.affect(pos)
     plan.affect(offset(pos, facing, 1))
     if let r = planned {
@@ -133,7 +138,7 @@ pub fn check_if_extend<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, stat
 /// another's still going out, which it finishes instead; else the head's taken away, with flags
 /// 3; and its sound and `BLOCK_DEACTIVATE` of the moving piston. Each event is made by nothing,
 /// `Context.of(state)` (CAL-703).
-pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockPos, bool, PistonPlan) -> bool>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, b0: i32, b1: i32, listening: bool, cancel: F) -> bool ! Thrown {
+pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockPos, bool, PistonPlan) -> bool>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, b0: i32, b1: i32, listening: bool, observing: bool, notify: F) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let facing = try facing_of(f, state)
     let out = try f.with_bool(state, "extended", true)
@@ -172,17 +177,19 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
         // which sets it there.
         let ahead = offset(pos, facing, 2)
         if sticky and b0 != 0 and try pushed_out(f, level, ahead, facing) { plan.affect(ahead) }
-        if cancel(pos, b0 == 0, plan.copy()) { return false }
+        if notify(pos, b0 == 0, plan.copy()) { return false }
         asked = some(plan)
     }
+    var receipt: PistonPlan? = if observing { some(PistonPlan { committed: true }) } else { none }
     if b0 == 0 {
-        if not try move_blocks(e, mut level, x, y, z, facing, true, sticky, planned) {
+        if not try move_blocks(e, mut level, x, y, z, facing, true, sticky, planned, mut receipt) {
             return false
         }
         _ = level.set_block_limited(x, y, z, out, 67, UPDATE_LIMIT)
         let pitch = level.next_float() * 0.25f32 + 0.6f32
         level.play_sound(x, y, z, "block.piston.extend", 0.5f32, pitch)
         try post_at_block(f, mut level, "block_activate", x, y, z, some(out))
+        if let done = receipt { _ = notify(pos, true, done) }
         return true
     }
     if b0 != 1 and b0 != 2 {
@@ -225,12 +232,12 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
                     let pulled = if f.block(try level.state(f, hx, hy, hz)) == f.ids.piston_head { some(head) } else { none }
                     let found = try resolve(f, level, x, y, z, facing, false, pulled)
                     if plan.covers(piston_plan(pos, facing, found.copy())) {
-                        _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, found)
+                        _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, found, mut receipt)
                     } else {
                         _ = try remove_block(f, mut level, hx, hy, hz)
                     }
                 } else {
-                    _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, none)
+                    _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, none, mut receipt)
                 }
             } else {
                 _ = try remove_block(f, mut level, hx, hy, hz)
@@ -242,6 +249,7 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
     let pitch = level.next_float() * 0.15f32 + 0.6f32
     level.play_sound(x, y, z, "block.piston.contract", 0.5f32, pitch)
     try post_at_block(f, mut level, "block_deactivate", x, y, z, some(moving))
+    if let done = receipt { _ = notify(pos, false, done) }
     return true
 }
 
@@ -619,7 +627,7 @@ fn typed(f: Facts, block: u32, facing: i32, sticky: bool) -> u32 ! Thrown {
 // head's place is the head's moving piston. Where a block was and none's come, it's air, with
 // flags 82; then each place a block left is given its shapes, each broken block tells the
 // blocks around it went, and each pushed one, then the head, tells those around where it was.
-fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, facing: i32, extending: bool, sticky: bool, planned: Moves?) -> bool ! Thrown {
+fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, facing: i32, extending: bool, sticky: bool, planned: Moves?, receipt: mut PistonPlan?) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let hx = x + step_x(facing)
     let hy = y + step_y(facing)
@@ -647,7 +655,10 @@ fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L,
         // `dropResources(state, level, pos, blockEntity)`.
         let be = if f.has_block_entity(s) { level.block_entity_tag(p.x, p.y, p.z) } else { none }
         level.drop_resources(f, s, p.x, p.y, p.z, be, none, none)
-        _ = level.set_block_limited(p.x, p.y, p.z, f.ids.air_state, 18, UPDATE_LIMIT)
+        let removed = level.set_block_limited(p.x, p.y, p.z, f.ids.air_state, 18, UPDATE_LIMIT)
+        if removed {
+            if let done = mut receipt { done.destroyed.push(p) }
+        }
         try post_at_block(f, mut level, "block_destroy", p.x, p.y, p.z, some(s))
         affected.push(s)
     }
@@ -661,6 +672,17 @@ fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L,
         _ = left.remove(to)
         _ = level.set_block_limited(to.x, to.y, to.z, moving, 324, UPDATE_LIMIT)
         level.put_moving_piston(to.x, to.y, to.z, MovingPiston { moved: states[i], facing: facing, extending: extending, source: false })
+        if let done = mut receipt {
+            // Record the installed moving block, before neighbour updates.
+            // Settlement can still change its state or remove it entirely.
+            if let m = level.moving_piston(to.x, to.y, to.z) {
+                if not m.source and m.moved == states[i] and m.facing == facing and m.extending == extending {
+                    done.moved.push(p)
+                    done.destinations.push(to)
+                    done.states.push(i32.wrap(states[i]))
+                }
+            }
+        }
         affected.push(s)
     }
     if extending {
