@@ -71,9 +71,22 @@ fn kinds(who: String) -> List<(str, String, i32)> {
     return all
 }
 
-// The crowd's entity trace, and how many had another as their target as each round ended.
-fn traced(v: Vanilla, early: bool) -> (List<String>, i32) {
-    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-{early}", String("Alice"))
+// A few kinds alone, for what they seldom do in a crowd: evokers that count their vexes before they
+// summon more, evokers with no target who turn blue sheep red, and iron golems who stroll to
+// villagers.
+fn few(scene: str) -> List<(str, String, i32)> {
+    return match scene {
+        "vexes" => [("evoker", String("PersistenceRequired:1b"), 8), ("vex", String("PersistenceRequired:1b"), 12)],
+        "sheep" => [("evoker", String("PersistenceRequired:1b"), 8), ("sheep", String("Color:11b"), 12)],
+        "village" => [("iron_golem", String(""), 12), ("villager", String(""), 12)],
+        _ => panic("no scene {scene}"),
+    }
+}
+
+// The scene's entity trace, and how many had another as their target as each round ended. The crowd's
+// is also taken where its level splits its tick, a smaller one around each of two players far apart.
+fn traced(v: Vanilla, early: bool, scene: str) -> (List<String>, i32) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-{scene}-{early}", String("Alice"))
     var rig = made
     for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing true", "mob_drops false"] {
         rig.console("gamerule {rule}")
@@ -81,8 +94,17 @@ fn traced(v: Vanilla, early: bool) -> (List<String>, i32) {
     rig.console(String("difficulty normal"))
     rig.console(String("time set 18000"))
     rig.console(String("tp Alice 0 -60 0"))
+    let split = scene == "split"
+    var places: List<i32> = [0]
+    if split {
+        let bob = rig.join("Bob")
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 0"))
+        rig.accept_pending(bob)
+        places.push(720)
+    }
     // Hurt, but not killed, by those that attack them.
-    rig.console(String("gamemode survival Alice"))
+    rig.console("gamemode {if scene == "sheep" { "creative" } else { "survival" }} Alice")
     rig.console(String("effect give Alice minecraft:resistance infinite 3"))
     rig.console(String("effect give Alice minecraft:regeneration infinite 9"))
     let named = answer(mut rig, String("data get entity Alice UUID"))
@@ -90,11 +112,14 @@ fn traced(v: Vanilla, early: bool) -> (List<String>, i32) {
     rig.server.find_prey_early(early)
     rig.server.check_entities(not early)
     var n = 0
-    for (kind, data, count) in kinds(who) {
-        for _ in 0..count {
+    let crowd = scene == "crowd" or split
+    for (kind, data, most) in if crowd { kinds(who) } else { few(scene) } {
+        for _ in 0..if split { (most + 2) / 3 } else { most } {
             // Two blocks apart, in rows of twelve, the kinds spread among each other.
             let at = n * 7 % 144
-            rig.console_fast("summon minecraft:{kind} {at % 12 * 2 - 11} -60 {at / 12 * 2 - 11} \{{data}\}")
+            for x in places {
+                rig.console_fast("summon minecraft:{kind} {x + at % 12 * 2 - 11} -60 {at / 12 * 2 - 11} \{{data}\}")
+            }
             n += 1
         }
     }
@@ -102,15 +127,25 @@ fn traced(v: Vanilla, early: bool) -> (List<String>, i32) {
     rig.server.trace_mob_controls()
     var lines = List<String>()
     var targets = 0
-    for round in 0..8 {
+    var width = 0usize
+    for round in 0..if split { 4 } else { 8 } {
         if round == 4 {
             rig.console(String("time set 6000"))
         }
-        rig.tick_n(30)
+        for _ in 0..if split { 15 } else { 30 } {
+            rig.tick()
+            width = width.max(rig.server.mob_turn_width(0))
+        }
         for id in 1..1000 {
             if rig.server.mob_target(0, id) != none {
                 targets += 1
             }
+        }
+        for line in rig.server.take_trace().split("\n") {
+            lines.push(line.copy())
+        }
+        if not crowd {
+            continue
         }
         // Someone for the player's wolves to take up: whoever hurts the player, or is hurt by them.
         rig.console_fast("damage {if round % 2 == 0 { "Alice" } else { "@e[type=minecraft:enderman,limit=1,sort=nearest,x=0,y=-60,z=0]" }} 1 minecraft:mob_attack by {if round % 2 == 0 { "@e[type=minecraft:witch,limit=1,sort=nearest,x=0,y=-60,z=0]" } else { "Alice" }}")
@@ -123,25 +158,26 @@ fn traced(v: Vanilla, early: bool) -> (List<String>, i32) {
                 rig.console_fast("kill @e[type=minecraft:{kind},limit=1,sort=nearest,x=0,y=-60,z=0]")
             }
         }
-        for line in rig.server.take_trace().split("\n") {
-            lines.push(line.copy())
-        }
     }
+    check(width == if split { 2usize } else { 0usize }, "{scene}: {width} regions' mobs took their turns")
     stopped(mut rig)
     return (lines, targets)
 }
 
 pub fn main() {
     let v = load_vanilla_data()
-    let (early, wanted) = traced(v, true)
-    let (late, found) = traced(v, false)
-    check(early.len() > 10000, "only {early.len()} lines traced")
-    check(wanted > 50, "only {wanted} targets")
-    for i in 0..early.len().min(late.len()) {
-        check(early[i] == late[i], "line {i} is\n{late[i]}\nand with all found early\n{early[i]}")
+    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "split"]
+    for scene in scenes {
+        let (early, wanted) = traced(v, true, scene)
+        let (late, found) = traced(v, false, scene)
+        check(early.len() > 4000, "{scene}: only {early.len()} lines traced")
+        check(wanted > 20 or scene == "sheep" or scene == "village", "{scene}: only {wanted} targets")
+        for i in 0..early.len().min(late.len()) {
+            check(early[i] == late[i], "{scene}: line {i} is\n{late[i]}\nand with all found early\n{early[i]}")
+        }
+        check(early.len() == late.len(), "{scene}: {late.len()} lines, not {early.len()}")
+        check(wanted == found, "{scene}: {found} targets, not {wanted}")
+        println("ok {scene}: mobs do the same with those they look for found late ({early.len()} lines, {wanted} targets)")
     }
-    check(early.len() == late.len(), "{late.len()} lines, not {early.len()}")
-    check(wanted == found, "{found} targets, not {wanted}")
-    println("ok 1 a crowd does the same with those it looks for found late ({early.len()} lines, {wanted} targets)")
     println("ok")
 }
