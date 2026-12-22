@@ -1039,3 +1039,42 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `ticks` | `i32` | 租约时长，1 至 1200 服务器刻，清除时为 0。 |
 
 成功时返回 0。
+
+## player_set_time
+
+调用成功后，按玩家所在世界的默认时钟，向一名玩家显示其专属的时间。服务器和其他玩家不受影响。持续到再次设置、玩家离开、服务器重启，或插件停止或重新加载。如果两个插件都设置了，以最后一次为准。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `mode` | `i32` | 0 为世界时间，1 将其固定在 `ticks`，2 比世界时间快 `ticks`。 |
+| `ticks` | `i32` | 时钟刻，一天为 24,000，仅模式 2 可小于零。模式 0 忽略此值。 |
+
+成功时返回 0。
+
+## player_set_weather
+
+调用成功后，在有天气的世界中向一名玩家显示其专属的天气。服务器和其他玩家不受影响，闪电仍会照常落下。持续时间与 `player_set_time` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `weather` | `i32` | 0 晴天，1 下雨，2 雷暴，-1 为世界天气。 |
+
+成功时返回 0。

@@ -35,13 +35,16 @@ import {
 	type StudioProject,
 } from '@/lib/store/studio';
 import { directoryText } from '@/lib/store/safe';
+import { pendingPixels } from '@/lib/store/sharp';
 import { Requirement } from '../admin/shell';
 import { Crystal } from '../art';
 import { Avatar } from '../avatar';
 import { useStore } from '../context';
+import { CreatorName } from '../creator-name';
 import { Icon } from '../icons';
 import { Player } from '../player';
 import { Rich } from '../rich';
+import { SharpImage } from '../sharp-image';
 import { useStudio } from './shell';
 
 /** The listing's media, or why it can't be read: null while loading. */
@@ -70,8 +73,7 @@ function useMedia(id: string, enabled: boolean): [MediaItem[] | null, string | n
 
 function Picture({ m }: { m: MediaItem }) {
 	const src = mediaSrc(m.url);
-	// eslint-disable-next-line @next/next/no-img-element
-	return src ? <img src={src} alt={m.alt} width={m.width} height={m.height} /> : <span className="no-picture" />;
+	return src ? <SharpImage src={src} alt={m.alt} width={m.width} height={m.height} pixels={m.pixels} /> : <span className="no-picture" />;
 }
 
 function MediaState({ m }: { m: MediaItem }) {
@@ -162,15 +164,19 @@ function AddMedia({ id, kind, disabled, replacing = false, onDone }: { id: strin
 }
 
 function PendingPicture({ file }: { file: File }) {
-	const image = useRef<HTMLImageElement>(null);
+	const [picture, setPicture] = useState<{ src: string; width: number; height: number } | null>(null);
 	useEffect(() => {
-		const element = image.current;
 		const src = URL.createObjectURL(file);
-		if (element) element.src = src;
-		return () => URL.revokeObjectURL(src);
+		const image = new Image();
+		image.onload = () => setPicture({ src, width: image.naturalWidth, height: image.naturalHeight });
+		image.src = src;
+		return () => {
+			image.onload = null;
+			URL.revokeObjectURL(src);
+		};
 	}, [file]);
-	// eslint-disable-next-line @next/next/no-img-element
-	return <img ref={image} alt="" draggable={false} />;
+	if (!picture) return <span className="no-picture" />;
+	return <SharpImage {...picture} alt="" pixels={pendingPixels(file.type, picture.width, picture.height)} draggable={false} />;
 }
 
 function AddGallery({ id, remaining, onDone }: { id: string; remaining: number; onDone: () => Promise<void> }) {
@@ -303,8 +309,7 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 				)}
 			</div>
 			<span className="picture" data-crop={axis ?? undefined} onPointerDown={drag}>
-				{/* eslint-disable-next-line @next/next/no-img-element */}
-				{src ? <img alt="" src={src} draggable={false} style={{ objectPosition: objectPosition(focus) }} /> : <span className="no-picture" />}
+				{src ? <SharpImage alt="" src={src} width={m.width} height={m.height} pixels={m.pixels} draggable={false} style={{ objectPosition: objectPosition(focus) }} /> : <span className="no-picture" />}
 			</span>
 			{axis && (
 				<label className="crop">
@@ -462,29 +467,28 @@ export function MediaEditor({ id, onEdit }: { id: string; onEdit: () => void }) 
 /** The project as the store will show it, with pending media in place of what it replaces. */
 export function Preview({ p, card = false }: { p: StudioProject; card?: boolean }) {
 	const { d } = useStore();
-	const { account, profile } = useStudio();
+	const { account, profile, verified } = useStudio();
 	const owned = p.releases.some((u) => u.state === 'approved');
 	const [media] = useMedia(p.id, owned);
 	const icon = media ? iconOf(media) : null;
 	const gallery = media ? galleryOf(media) : [];
-	const iconSrc = icon ? mediaSrc(icon.url) : null;
-	const sceneSrc = gallery[0] ? mediaSrc(gallery[0].url) : null;
+	const iconSrc = icon && mediaSrc(icon.url);
+	const scene = gallery[0];
+	const sceneSrc = scene && mediaSrc(scene.url);
 	const tags = p.draft?.tags ?? [];
 	return (
 		<article className={card ? 'preview card-preview' : 'preview'}>
 			<span className="picture">
-				{/* eslint-disable-next-line @next/next/no-img-element */}
-				{sceneSrc ? <img alt="" src={sceneSrc} style={{ objectPosition: objectPosition(gallery[0]?.focus) }} /> : <Crystal seed={p.id} />}
+				{sceneSrc ? <SharpImage alt="" src={sceneSrc} width={scene.width} height={scene.height} pixels={scene.pixels} style={{ objectPosition: objectPosition(scene.focus) }} /> : <Crystal seed={p.id} />}
 			</span>
-			{/* eslint-disable-next-line @next/next/no-img-element */}
-			{iconSrc ? <img className="emblem" alt="" src={iconSrc} /> : <Crystal icon seed={p.id} className="emblem" />}
+			{iconSrc ? <SharpImage className="emblem" alt="" src={iconSrc} width={icon.width} height={icon.height} pixels={icon.pixels} /> : <Crystal icon seed={p.id} className="emblem" />}
 			<div className="preview-text">
 				<h3>{directoryText(p.name)}</h3>
 				{p.draft?.summary && <p>{p.draft.summary}</p>}
 				{tags.length > 0 && <small>{tags.join(', ')}</small>}
 				<span className="creator">
 					<Avatar account={account} />
-					<span>{profile.name || fill(d.admin.account, { provider: d.admin.providers[account.provider], id: account.account_id })}</span>
+					<span><CreatorName name={profile.name || fill(d.admin.account, { provider: d.admin.providers[account.provider], id: account.account_id })} verified={verified} /></span>
 				</span>
 			</div>
 			{!card && gallery.length > 1 && (

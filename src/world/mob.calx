@@ -686,6 +686,36 @@ pub fn camel_kind(species: i32) -> bool {
     return species == CAMEL or species == CAMEL_HUSK
 }
 
+/// Whether the client of the player `p` who steers a mob, `player_controller`, moves it,
+/// `isClientAuthoritative`: not where the server does for them, `Follower.server_steers`, and not
+/// where nobody steers it.
+pub fn client_moves(p: Follower?) -> bool {
+    if let rider = p {
+        return not rider.server_steers
+    }
+    return false
+}
+
+/// How the player `p` walks by the keys their client holds, `KeyboardInput.tick` and
+/// `LocalPlayer.modifyInput`, to the left and ahead: each way 1, together as long as one, then
+/// 0.98 of it and as far as a square a step wide lets it, so 0.7071 each way across a corner.
+pub fn rider_walk(p: Follower) -> (f32, f32) {
+    let ahead = if p.input_forward == p.input_backward { 0.0f32 } else if p.input_forward { 1.0f32 } else { -1.0f32 }
+    let side = if p.input_left == p.input_right { 0.0f32 } else if p.input_left { 1.0f32 } else { -1.0f32 }
+    if ahead == 0.0f32 and side == 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let long = f32.nearest(f64(side * side + ahead * ahead).sqrt())
+    let (sx, sz) = (side / long * 0.98f32, ahead / long * 0.98f32)
+    let length = f32.nearest(f64(sx * sx + sz * sz).sqrt())
+    let (dx, dz) = (sx / length, sz / length)
+    let (ax, az) = (dx.abs(), dz.abs())
+    let tan = if az > ax { ax / az } else { az / ax }
+    let most = length * f32.nearest(f64(1.0f32 + tan * tan).sqrt())
+    let far = if most > 1.0f32 { 1.0f32 } else { most }
+    return (dx * far, dz * far)
+}
+
 /// What a plugin's `mob_ai` `act` told a mob whose type it claims to do, which it does where its
 /// goals would run, in their place unless the claims reached vanilla's AI: the last of each kind
 /// it gave (CAL-1568, CAL-1800).
@@ -2291,6 +2321,11 @@ pub struct Mob {
     /// A nautilus's ticks till its rider may dash again, `dashCooldown` (CAL-316), and a camel's
     /// (CAL-207).
     dash_cooldown: i32 = 0
+    /// The jump its rider let go of that it's yet to make, `playerJumpPendingScale`, and whether
+    /// it may walk on as it stands for one, `allowStandSliding`: only where the server moves it
+    /// for its rider, `Follower.server_steers`, as it's else their client's to know.
+    jump_pending: f32 = 0.0f32
+    stand_sliding: bool = false
     /// Whether a nautilus in water draws for its bubbles once it's pushed this tick,
     /// `nautilus_bubbles` (CAL-420).
     bubbles_due: bool = false
@@ -2708,6 +2743,9 @@ pub struct FrozenMobAi {
     pub golem_detected_recently: bool
     pub vibration_cooldown: bool
     pub liked_noteblock: GlobalPos?
+    /// What a hoglin avoids, and what a piglin told of a target reads (CAL-2631, CAL-2634).
+    pub avoided: i32?
+    pub piglin_told_reads: ((i64, i64)?, i32?)
     pub packed_brain: Tag?
 }
 
@@ -2932,6 +2970,9 @@ impl Mob {
             r.some_id(fa.value.target_unchecked)
             r.uuid(fa.value.allay_liked_player)
             r.some_id(fa.value.interaction_target)
+            r.some_id(fa.value.avoided)
+            r.uuid(fa.value.piglin_told_reads.0)
+            r.some_id(fa.value.piglin_told_reads.1)
             r.some_tag(fa.value.packed_brain)
         }
         if let os = self.ai_orders {
@@ -3105,6 +3146,8 @@ impl Mob {
         var vibration_cooldown = false
         var hunted_recently = false
         var hurt_by = false
+        var avoided: i32? = none
+        var piglin_told_reads: ((i64, i64)?, i32?) = (none, none)
         var packed_brain: Tag? = none
         if let b = self.live_ai[0].brain {
             if self.species == ALLAY {
@@ -3120,6 +3163,12 @@ impl Mob {
             }
             if self.species == WARDEN {
                 vibration_cooldown = b.has(MEMORY_VIBRATION_COOLDOWN)
+            }
+            if self.species == HOGLIN {
+                avoided = b.entity(MEMORY_AVOID_TARGET)
+            }
+            if self.species == PIGLIN or self.species == PIGLIN_BRUTE {
+                piglin_told_reads = (b.uuid(MEMORY_ANGRY_AT), b.entity(MEMORY_NEAREST_VISIBLE_TARGETABLE_PLAYER))
             }
             hunted_recently = b.has(MEMORY_HUNTED_RECENTLY)
             hurt_by = b.has(MEMORY_HURT_BY)
@@ -3143,6 +3192,8 @@ impl Mob {
             golem_detected_recently: golem_detected_recently,
             vibration_cooldown: vibration_cooldown,
             liked_noteblock: liked_noteblock,
+            avoided: avoided,
+            piglin_told_reads: piglin_told_reads,
             packed_brain: packed_brain,
         }
     }
@@ -10989,8 +11040,11 @@ impl Mob {
         // (`Entity.canSimulateMovement` / `Entity.isEffectiveAi` false, even while dying when its
         // saddle stays valid), so `ai_start_as` decays its motion by 0.98 before the 0.003 clamp
         // and it skips `serverAiStep` (`LivingEntity.aiStep`, CAL-179, CAL-1459, CAL-1497).
-        let controlled = self.player_controller(players) != none
-        let thinks = self.living.ai_start_as(immobile, not controlled) and not self.no_ai() and self.species != MANNEQUIN and not controlled
+        // One the server moves for its rider, `Follower.server_steers`, is simulated here, so its
+        // motion isn't slowed so, and thinks no more than it does on a rider's client.
+        let controller = self.player_controller(players)
+        let controlled = controller != none
+        let thinks = self.living.ai_start_as(immobile, not client_moves(controller)) and not self.no_ai() and self.species != MANNEQUIN and not controlled
         if thinks {
             self.no_action_time += 1
             if self.monster {
@@ -11472,6 +11526,8 @@ impl Mob {
     /// A happy ghast's, `HappyGhast.tickRidden` (CAL-384), turns only 0.08 of the way to where
     /// they look, `setRot` keeping its turns within a whole one.
     /// A nautilus's, `AbstractNautilus.tickRidden` (CAL-316), half the way.
+    /// Where the server moves it, `Follower.server_steers`, its motion's kept, `ride_travel`'s to
+    /// use.
     fn tick_ridden(mut self, p: Follower) {
         let ghast = self.species == HAPPY_GHAST
         let turning = ghast or nautilus_kind(self.species)
@@ -11487,9 +11543,11 @@ impl Mob {
         self.living.y_rot_o = y_rot
         self.living.y_body_rot = y_rot
         self.living.y_head_rot = y_rot
-        self.living.body.vx = 0.0
-        self.living.body.vy = 0.0
-        self.living.body.vz = 0.0
+        if not p.server_steers {
+            self.living.body.vx = 0.0
+            self.living.body.vy = 0.0
+            self.living.body.vz = 0.0
+        }
         // `AbstractHorse.tickRidden` (26.4, CAL-1522): reset server `gallopSoundCounter` when the
         // controlling `ServerPlayer` stops pressing forward or presses backward.
         if self.equine() and (not p.input_forward or p.input_backward) {
@@ -11505,6 +11563,180 @@ impl Mob {
                 self.living.data.set(OWN, Value.Number(0))
             }
         }
+    }
+
+    // `getRiddenInput`, how the player `p` who steers it would have it walk, by the keys their
+    // client holds, `rider_walk`: a horse half that sideways and a quarter of it back, nothing
+    // while it stands on the ground for no jump, nor a camel that won't move; a pig or strider
+    // always ahead; a happy ghast or nautilus along where they look, half as fast back, and a
+    // happy ghast up as they jump, all by its flying speed.
+    fn ridden_input(self, p: Follower, lf: LivingFacts) -> (f32, f32, f32) {
+        if self.species == PIG or self.species == STRIDER {
+            return (0.0f32, 0.0f32, 1.0f32)
+        }
+        let (side, ahead) = rider_walk(p)
+        let ghast = self.species == HAPPY_GHAST
+        if ghast or nautilus_kind(self.species) {
+            var forward = 0.0f32
+            var up = 0.0f32
+            if ahead != 0.0f32 {
+                let pitch = f64(p.x_rot * 0.017453292f32)
+                let share = if ahead < 0.0f32 { -0.5f32 } else { 1.0f32 }
+                forward = table_cos(pitch) * share
+                up = -table_sin(pitch) * share
+            }
+            if not ghast {
+                return (side, up, forward)
+            }
+            if p.input_jump {
+                up += 0.5f32
+            }
+            let by = f64(3.9f32) * self.living.attributes.value(lf.flying_speed)
+            return (f32.nearest(f64(side) * by), f32.nearest(f64(up) * by), f32.nearest(f64(forward) * by))
+        }
+        if self.refuse_to_move() or (self.living.body.on_ground and self.jump_pending == 0.0f32 and self.horse_flag(32) and not self.stand_sliding) {
+            return (0.0f32, 0.0f32, 0.0f32)
+        }
+        return (side * 0.5f32, 0.0f32, if ahead <= 0.0f32 { ahead * 0.25f32 } else { ahead })
+    }
+
+    // `getRiddenSpeed` for the player `p`: its movement speed, a camel's 0.1 more as they sprint
+    // with its dash ready; a pig's 0.225 of it and a strider's 0.55, 0.35 suffocating, each by its
+    // boost, `boostFactor`; a nautilus's 0.0325 of it in water, else 0.02. A happy ghast flies by
+    // its own, so its speed's as it was.
+    fn ridden_speed(self, p: Follower, lf: LivingFacts) -> f32 {
+        if self.species == HAPPY_GHAST {
+            return self.living.speed
+        }
+        let speed = self.living.attributes.value(lf.movement_speed)
+        if self.species == PIG or self.species == STRIDER {
+            let total = self.living.data.number(OWN)
+            let boost = if self.boosting { 1.0f32 + 1.15f32 * table_sin(f64(f32.nearest(self.boost_time) / f32.nearest(total) * 3.1415927f32)) } else { 1.0f32 }
+            let share = if self.species == PIG { 0.225 } else if self.suffocating() { f64(0.35f32) } else { f64(0.55f32) }
+            return f32.nearest(speed * share * f64(boost))
+        }
+        if nautilus_kind(self.species) {
+            return (if self.living.body.in_water { 0.0325f32 } else { 0.02f32 }) * f32.nearest(speed)
+        }
+        let bonus = if camel_kind(self.species) and p.sprinting and self.dash_cooldown == 0 { 0.1f32 } else { 0.0f32 }
+        return f32.nearest(speed) + bonus
+    }
+
+    // The jump its rider `p` let go of, `executeRidersJump`, with it told to walk `ahead`: a horse
+    // up at its jump's strength, and 0.4 the way it faces as it goes ahead; a camel dashing the
+    // way it faces and up; a nautilus where its rider looks; each as strong as the jump. A horse
+    // or camel makes it on the ground alone, and its jump waits for that.
+    fn make_ridden_jump<B: CollisionBlocks>(mut self, p: Follower, ahead: f32, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B) {
+        let amount = self.jump_pending
+        let swims = nautilus_kind(self.species)
+        if not swims and not self.living.body.on_ground {
+            return
+        }
+        self.jump_pending = 0.0f32
+        if not (amount > 0.0f32) or self.living.jumping {
+            return
+        }
+        if swims or camel_kind(self.species) {
+            let factor = self.living.body.block_speed_factor(f, m, t, blocks)
+            let speed = self.living.attributes.value(lf.movement_speed)
+            if swims {
+                let (lx, ly, lz) = view_vector(p.x_rot, p.yaw)
+                let by = f64((if self.living.body.in_water { 1.2f32 } else { 0.5f32 }) * amount) * speed * f64(factor)
+                self.living.body.vx = self.living.body.vx + lx * by
+                self.living.body.vy = self.living.body.vy + ly * by
+                self.living.body.vz = self.living.body.vz + lz * by
+                self.set_dashing(true)
+                self.dash_cooldown = 40
+            } else {
+                let (lx, _, lz) = view_vector(self.living.body.x_rot, self.living.body.y_rot)
+                let across = (lx * lx + lz * lz).sqrt()
+                let (nx, nz) = if across < f64(1.0e-5f32) { (0.0, 0.0) } else { (lx / across, lz / across) }
+                let by = f64(22.2222f32 * amount) * speed * f64(factor)
+                self.living.body.vx = self.living.body.vx + nx * by
+                self.living.body.vy = self.living.body.vy + f64(1.4285f32 * amount * self.living.jump_power(lf, f, m, t, blocks, 1.0f32))
+                self.living.body.vz = self.living.body.vz + nz * by
+                self.set_camel_dashing(true)
+                self.dash_cooldown = 55
+            }
+            self.living.body.needs_sync = true
+            return
+        }
+        self.living.body.vy = f64(self.living.jump_power(lf, f, m, t, blocks, amount))
+        self.living.body.needs_sync = true
+        if ahead > 0.0f32 {
+            let turn = f64(self.living.body.y_rot * 0.017453292f32)
+            self.living.body.vx = self.living.body.vx + f64(-0.4f32 * table_sin(turn) * amount)
+            self.living.body.vz = self.living.body.vz + f64(0.4f32 * table_cos(turn) * amount)
+        }
+    }
+
+    /// `onPlayerJump` with the strength `data`, what the client of the player steering it does
+    /// itself as it tells of the jump, done here where the server moves it for them,
+    /// `Follower.server_steers`: saddled, its dash ready and not refusing to move, its jump's
+    /// kept, `getPlayerJumpPendingScale`, from 0.4 to all of it at 90, a camel's on the ground
+    /// alone; and a horse stands for it, `standIfPossible`, walking on as it does.
+    pub fn rider_jumps(mut self, data: i32) {
+        if not self.saddled() or self.dash_cooldown > 0 {
+            return
+        }
+        let camel = camel_kind(self.species)
+        if camel and (self.refuse_to_move() or not self.living.body.on_ground) {
+            return
+        }
+        if not nautilus_kind(self.species) {
+            if not self.equine() {
+                return
+            }
+            if data >= 0 {
+                self.stand_sliding = true
+                if not camel {
+                    self.set_horse_flag(16, false)
+                    self.set_horse_flag(32, true)
+                    self.stand_counter = 20
+                }
+            }
+        }
+        let strength = if data < 0 { 0 } else { data }
+        self.jump_pending = if strength >= 90 { 1.0f32 } else { 0.4f32 + 0.4f32 * f32.nearest(strength) / 90.0f32 }
+    }
+
+    // `travelRidden` where the server moves it for the player `p` who steers it, alive, as
+    // `canSimulateMovement` has it on their client: turned and jumped, `tickRidden`, a camel
+    // that sits standing up as they go ahead; then its step, `ai_rest`, travelling as they'd have it walk at
+    // its ridden speed, a block up at least at a step, `maxUpStep`, and heard swimming as they
+    // move, `waterSwimSound`. What it'd walk by itself is as it was after.
+    fn ride_travel<B: CollisionBlocks>(mut self, p: Follower, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
+        let (side, up, ahead) = self.ridden_input(p, lf)
+        self.tick_ridden(p)
+        if self.equine() and ahead <= 0.0f32 {
+            self.living.gallop = 0
+        }
+        if self.equine() or nautilus_kind(self.species) {
+            self.make_ridden_jump(p, ahead, lf, f, m, t, blocks)
+        }
+        if camel_kind(self.species) {
+            let (_, walks) = rider_walk(p)
+            if walks > 0.0f32 and self.camel_sitting() and not self.camel_in_transition() {
+                self.stand_up(blocks, mut sounds)
+            }
+            self.living.camel_still = self.refuse_to_move()
+        }
+        let thinks = (self.living.xxa, self.living.yya, self.living.zza)
+        let step = self.living.body.step
+        self.living.xxa = side
+        self.living.yya = up
+        self.living.zza = ahead
+        self.living.speed = self.ridden_speed(p, lf)
+        self.living.body.step = if step < 1.0f32 { 1.0f32 } else { step }
+        self.living.ridden_travel = true
+        self.living.rider_motion = some((p.vx, p.vy, p.vz))
+        self.living.ai_rest(lf, f, m, t, blocks, fast_lava, true, mut sounds)
+        self.living.rider_motion = none
+        self.living.ridden_travel = false
+        self.living.body.step = step
+        self.living.xxa = thinks.0
+        self.living.yya = thinks.1
+        self.living.zza = thinks.2
     }
 
     /// A donkey's chest's columns, `getInventoryColumns`: 5 with a chest on, else none (CAL-179).
@@ -11719,8 +11951,15 @@ impl Mob {
         self.settle_growth(f, m, blocks)
         if entered and not self.squid.push_due {
             let steered = self.player_controller(players)
+            // The player steering it whose client can't move it, for whom the server does.
+            var carries: Follower? = none
+            if let p = steered {
+                if p.server_steers and self.living.alive() {
+                    carries = some(p.copy())
+                }
+            }
             // A mannequin moves where it isn't immovable, `Mannequin.isEffectiveAi` (CAL-485).
-            let moves = not self.no_ai() and steered == none and not self.immovable()
+            let moves = not self.no_ai() and not client_moves(steered) and carries == none and not self.immovable()
             self.swim_wish(players)
             if self.guardian_kind() {
                 // `Guardian.travelInWater` sinks it where it isn't moving and has no target
@@ -11751,14 +11990,18 @@ impl Mob {
                 self.update_fall_flying(items, sounds.len())
             }
             self.living.gliding = self.fall_flying()
-            if moves and blocks.claims_travel(self.living.kind) {
+            if let p = carries {
+                self.ride_travel(p, lf, f, m, t, blocks, fast_lava, mut sounds)
+            } else if moves and blocks.claims_travel(self.living.kind) {
                 self.living.ai_rest_with<B, 2>(lf, f, m, t, blocks, fast_lava, true, mut sounds)
             } else {
                 self.living.ai_rest(lf, f, m, t, blocks, fast_lava, moves, mut sounds)
             }
-            if let p = steered {
-                if self.living.alive() {
-                    self.tick_ridden(p)
+            if carries == none {
+                if let p = steered {
+                    if self.living.alive() {
+                        self.tick_ridden(p)
+                    }
                 }
             }
             self.glided(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
@@ -11766,7 +12009,7 @@ impl Mob {
             if self.dodge_due or self.teleport_due or self.split_due {
                 self.hurt_teleport(lf, f, m, blocks, mut sounds)
             }
-            self.inside_walk(lf, f, m, t, mut blocks, items, steered == none, mut sounds, mut rows, mut wake_ctx)
+            self.inside_walk(lf, f, m, t, mut blocks, items, not client_moves(steered), mut sounds, mut rows, mut wake_ctx)
             if self.dodge_due or self.teleport_due or self.split_due {
                 self.hurt_teleport(lf, f, m, blocks, mut sounds)
             }
@@ -12137,6 +12380,7 @@ impl Mob {
                 let up = a + ((1.0f32 - a) * 0.4f32 + 0.05f32)
                 self.stand_anim = if up > 1.0f32 { 1.0f32 } else { up }
             } else {
+                self.stand_sliding = false
                 let down = a + ((0.8f32 * a * a * a - a) * 0.6f32 - 0.05f32)
                 self.stand_anim = if down < 0.0f32 { 0.0f32 } else { down }
             }
@@ -23439,6 +23683,9 @@ impl Mob {
     /// whom it's angry at, `ANGRY_AT`, by UUID, and the nearest visible player it may attack,
     /// `NEAREST_VISIBLE_ATTACKABLE_PLAYER`, by ID.
     pub fn piglin_told_reads(self) -> ((i64, i64)?, i32?) {
+        if let fb = self.frozen_ai {
+            return fb.value.piglin_told_reads
+        }
         self.require_live_ai("piglin_told_reads")
         let brain = self.live_ai[0].brain else return (none, none)
         return (brain.uuid(MEMORY_ANGRY_AT), brain.entity(MEMORY_NEAREST_VISIBLE_TARGETABLE_PLAYER))
@@ -23612,8 +23859,13 @@ impl Mob {
         hoglin_avoid(mut brain, nearest, mut random)
     }
 
-    /// What its brain avoids, `AVOID_TARGET`, by ID (CAL-200).
+    /// What its brain avoids, `AVOID_TARGET`, by ID (CAL-200), a hoglin's at the cut too.
     pub fn brain_avoided(self) -> i32? {
+        if let fb = self.frozen_ai {
+            if self.species == HOGLIN {
+                return fb.value.avoided
+            }
+        }
         self.require_live_ai("brain_avoided")
         let brain = self.live_ai[0].brain else return none
         return brain.entity(MEMORY_AVOID_TARGET)
@@ -23624,6 +23876,13 @@ impl Mob {
         self.require_live_ai("adult_hoglins_seen")
         let brain = self.live_ai[0].brain else return List<i32>()
         return brain.entities(MEMORY_NEAREST_VISIBLE_ADULT_HOGLINS)
+    }
+
+    /// The grown piglins its brain has near it, `NEARBY_ADULT_PIGLINS`, by ID (CAL-2634).
+    pub fn adult_piglins_near(self) -> List<i32> {
+        self.require_live_ai("adult_piglins_near")
+        let brain = self.live_ai[0].brain else return List<i32>()
+        return brain.entities(MEMORY_NEARBY_ADULT_PIGLINS)
     }
 
     /// Its brain's attack target, by ID, `getTargetFromBrain` (CAL-200).
@@ -41076,7 +41335,7 @@ impl Mob {
             let steered = self.player_controller(players)
             self.stepped_on(lf, f, m, t, mut blocks, items, steered, mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
-            self.inside_walk_along(lf, f, m, t, mut blocks, items, moves, steered == none, mut sounds, mut rows, mut wake_ctx)
+            self.inside_walk_along(lf, f, m, t, mut blocks, items, moves, not client_moves(steered), mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
         }
         self.living.body.forget_move()

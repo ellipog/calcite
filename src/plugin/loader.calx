@@ -42,8 +42,8 @@ import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
-import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
-import plugin.services.{Delivery, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, Scheduler, Target}
+import plugin.service_host.{Broadcast, Departures, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
+import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.text.{component_bytes}
@@ -69,8 +69,11 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, MineRequest, MineUpdate, WorldChange}
+import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange}
 import plugin.restore.{RestoreRequest}
+import plugin.host.{MAX_CALL_EDITS}
+import world.edits.{EditJob, JOB_BYTES}
+import world.guards.{GuardSet, Guards}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.brain.{BrainEdit, BrainTable}
@@ -3277,6 +3280,37 @@ fn messages_waiting_for_time_are_bounded() {
     assert(host.late.is_empty() and host.late_bytes == 0, "an unload drops them")
 }
 
+// Entities and chunks aren't loaded as a restarted server begins, so what it carried for them
+// waits for them, and goes if they don't come (CAL-2714).
+@test
+fn carried_owners_have_time_to_load() {
+    let mob = Uuid.new(3, 4)
+    let chunk = (String("minecraft:overworld"), 4, -5)
+    var tasks = List<(u64, Scheduled)>()
+    for follows in [Follows.Entity(mob), Follows.Chunk(chunk.0.copy(), chunk.1, chunk.2), Follows.Global] {
+        let id = u64(tasks.len()) + 1
+        tasks.push((id, Scheduled { order: id, plugin: String("mail"), follows: follows.copy(), due: 5000, period: 0, callback: 1, captures: [] }))
+    }
+    var sessions = List<SessionRecord>()
+    for owner in [Owner.Entity(mob), Owner.Chunk(chunk.0.copy(), chunk.1, chunk.2), Owner.Global] {
+        sessions.push(SessionRecord { plugin: String("mail"), owner: owner.copy(), name: String("seen"), nbt: [10, 0] })
+    }
+    var host = PluginHost.empty()
+    host.settings.carried = some(Carried { elapsed: 0, sessions: sessions, tasks: some(SchedulerSnapshot { limit: 64, next_id: 4, order: 3, serials: [], tasks: tasks }), retained: PostSnapshot { kept: [], dropped: 0 }, queued: [], routed: [] })
+    var tape = LiveInputs {}
+    host.open_services(mut tape)
+    assert(host.keeps_owners())
+    for (tick, left) in [(1i64, 3usize), (600, 3), (601, 1)] {
+        if let s = mut host.services { s.value.start_tick(tick, tick, 0) }
+        host.barrier_services(Snapshot {})
+        let s = host.services else panic("no services")
+        let records = s.value.store.session_records().len()
+        let waiting = s.value.scheduler.count(String("mail"))
+        assert(records == left and waiting == left, "tick {tick}: {records} records and {waiting} tasks, not {left}")
+    }
+    assert(not host.keeps_owners())
+}
+
 @test
 fn a_task_skipped_for_time_runs_the_next_tick() {
     var rx = Receiver<u64>()
@@ -3608,6 +3642,61 @@ fn mining_capacity_counts_all_tickets_for_the_same_player() {
     assert(queue.pop().2.player == 2 and queue.pop().2.player == 1)
 }
 
+// Where messages, tasks and records find what they're for: the players as `Snapshot` has them, and
+// the chunks and entities where the server lent its levels, read as they are while it does
+// (CAL-2712).
+struct LiveFinder {
+    world: Snapshot
+    levels: dyn LentWorlds?
+    entities: dyn LentRegionEntities?
+}
+
+impl LiveFinder {
+    // The index of the world `name`, none for one that isn't open.
+    fn dimension(self, name: String) -> usize? {
+        for d in 0..self.world.worlds.len() {
+            let (handle, open) = self.world.worlds[d]
+            if handle != 0 and open == name { return some(d) }
+        }
+        return none
+    }
+
+    // The chunk `target` is or is in, where it's a chunk or an entity that's here.
+    fn chunk_of(self, target: Target) -> (usize, i32, i32)? {
+        return match target {
+            Target.Chunk(w, x, z) => if let d = self.dimension(w) { some((d, x, z)) } else { none },
+            Target.Entity(id) => if let entities = self.entities { entities.find(id) } else { none },
+            _ => none,
+        }
+    }
+}
+
+impl Finder for LiveFinder {
+    fn place_of(self, target: Target) -> Place {
+        return match target {
+            Target.Chunk(w, x, z) => {
+                let levels = self.levels else return Place.Unloaded
+                let d = self.dimension(w) else return Place.Gone
+                if levels.full(d, x, z) { Place.Region(self.world.region) } else { Place.Unloaded }
+            },
+            Target.Entity(id) => {
+                let entities = self.entities else return Place.Gone
+                if entities.find(id) == none { Place.Gone } else { Place.Region(self.world.region) }
+            },
+            _ => self.world.place_of(target),
+        }
+    }
+}
+
+// What a task that follows `follows` runs for, where that's a chunk or an entity.
+fn target_of_task(follows: Follows) -> Target? {
+    return match follows {
+        Follows.Chunk(w, x, z) => some(Target.Chunk(w.copy(), x, z)),
+        Follows.Entity(id) => some(Target.Entity(id)),
+        _ => none,
+    }
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -3696,6 +3785,8 @@ pub struct PluginHost {
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<TerrainTicket> = []
     terrain_held_cache: Shared<Set<TerrainRequest>>? = none
+    // How many of `terrain_tickets` only plugin messages hold, as of the cache above.
+    mail_tickets: usize = 0
     mines: List<(usize, u64, MineRequest)> = []
     batch_mines: MiningQueue = MiningQueue {}
     batch_serial: i64 = 0
@@ -3709,6 +3800,21 @@ pub struct PluginHost {
     pub ready_restores: List<(usize, u64, RestoreRequest)> = []
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
+    // Each world's guards and who watches its changes, by plugin and world: what of it, and the
+    // first change not read yet. `protection` counts how often either changed.
+    pub guards: Map<u64, Shared<Guards>> = Map<u64, Shared<Guards>>()
+    pub watches: Map<(String, u64), (u32, i64)> = Map<(String, u64), (u32, i64)>()
+    pub protection: u64 = 0
+    /// The worlds whose guards changed since they were saved, and which plugin has set its own.
+    pub guards_changed: Set<u64> = Set<u64>()
+    guards_given: Set<(String, u64)> = Set<(String, u64)>()
+    /// The guards of plugins that aren't here, which guard nothing but are saved for their return.
+    guards_left: List<(u64, String, GuardSet)> = []
+    pub changes_read: bool = false
+    /// The edits queued since the last tick, and those to end.
+    pub edits: List<(u64, EditJob)> = []
+    pub edits_ended: List<(u64, String, i64)> = []
+    pub edit_serial: i64 = 1
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -5579,7 +5685,12 @@ impl PluginHost {
         }
         var held = Set<TerrainRequest>()
         for request in self.terrain_requests { held.insert(request) }
-        for ticket in self.terrain_tickets { held.insert(ticket.request) }
+        self.mail_tickets = 0
+        // A plugin that asks for a chunk a message holds takes the ticket over, so the message's
+        // delivery doesn't let it go.
+        for ticket in self.terrain_tickets {
+            if ticket.mail { self.mail_tickets += 1 } else { held.insert(ticket.request) }
+        }
         let shared = Shared(held)
         self.terrain_held_cache = some(shared.copy())
         return shared
@@ -5594,6 +5705,7 @@ impl PluginHost {
         self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
         if self.bindings.terrain_requests_open and (not self.terrain_requests.is_empty() or not self.terrain_tickets.is_empty()) {
             self.bindings.terrain_held = some(self.held_terrain_requests())
+            self.bindings.terrain_ticket_limit = self.settings.terrain_ticket_limit.saturating_sub(self.mail_tickets)
         }
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND)
@@ -5628,6 +5740,19 @@ impl PluginHost {
             let waiting = self.restores.len() + self.ready_restores.len() + self.restore_results.len() + self.restores_in_hand
             let room = if waiting < 256 { 256usize - waiting } else { 0usize }
             self.bindings.restoring = some((id.copy(), room))
+        }
+        self.bindings.edit_serial = 0
+        if self.plugins[i].granted & (1u64 << CAP_WORLD_WRITE) != 0 and (scope == SCOPE_REGION or scope == SCOPE_GLOBAL) and kind != CALL_KIND_PROVIDER {
+            self.bindings.edit_serial = self.edit_serial
+            self.edit_serial += i64.wrap(MAX_CALL_EDITS)
+        }
+        self.bindings.edits_waiting = []
+        for (world, job) in self.edits {
+            if job.plugin == id { self.bindings.edits_waiting.push((world, JOB_BYTES + job.rows.len())) }
+        }
+        self.bindings.watching = []
+        if not self.watches.is_empty() {
+            for (key, _) in self.watches { if key.0 == id { self.bindings.watching.push(key.1) } }
         }
         // A service or permission provider called by the owner cannot act on its views.
         if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
@@ -5688,6 +5813,7 @@ impl PluginHost {
                 if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
                 self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
+            self.keep_protection(id, out.effects)
             for request in out.effects.restores {
                 self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
@@ -5730,7 +5856,11 @@ impl PluginHost {
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
-        if not out.effects.blocks.is_empty() { self.block_writes.extend(out.effects.blocks) }
+        for placed in out.effects.blocks {
+            var owned = placed.copy()
+            owned.plugin = id.copy()
+            self.block_writes.push(owned)
+        }
         if out.fault == none and out.status != none and out.code() >= 0 and not out.effects.terrain_requests.is_empty() {
             self.terrain_requests.extend(out.effects.terrain_requests)
             self.terrain_held_cache = none
@@ -5926,6 +6056,8 @@ impl PluginHost {
         self.plugins[i].enabled = false
         let epoch = self.plugins[i].reload_epoch
         self.discard_mining(i, epoch)
+        let gone = self.plugins[i].manifest.id.copy()
+        self.stop_watching(gone)
         _ = self.update_batch(i, 0, MineUpdate.Clear)
         self.brew_policy_epoch += 1
         // Its lanes' heaps and stores go with it (CAL-1801).
@@ -6396,6 +6528,108 @@ impl PluginHost {
         if out.fault != none or out.status == none { return none }
         let data = self.output(usize(owner))
         return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
+    }
+
+    // What a call that succeeded changed of its plugin's guards, watches and edits.
+    fn keep_protection(mut self, id: String, effects: Effects) {
+        for (world, kinds) in effects.watches {
+            if kinds == 0 {
+                _ = self.watches.remove((id.copy(), world))
+            } else {
+                let read = if let kept = self.watches.find((id.copy(), world)) { kept.1 } else { 0i64 }
+                self.watches.insert((id.copy(), world), (kinds, read))
+            }
+            self.protection += 1
+        }
+        for (world, from) in effects.changes_read {
+            if let kept = mut self.watches.find((id.copy(), world)) {
+                if from > kept.1 {
+                    kept.1 = from
+                    self.changes_read = true
+                }
+            }
+        }
+        for (world, boxes) in effects.guards {
+            self.guards_given.insert((id.copy(), world))
+            self.guards_changed.insert(world)
+            self.guard(id, world, boxes)
+        }
+        for (world, job) in effects.edits { self.edits.push((world, job.copy())) }
+        for (world, edit) in effects.edits_ended { self.edits_ended.push((world, id.copy(), edit)) }
+    }
+
+    fn guard(mut self, id: String, world: u64, boxes: GuardSet) {
+        var all = if let held = self.guards.find(world) { held.value.copy() } else { Guards() }
+        all.set(id.copy(), boxes.copy())
+        if all.is_empty() { _ = self.guards.remove(world) } else { self.guards.insert(world, Shared(all)) }
+        self.protection += 1
+    }
+
+    /// Puts back the guards `kept` was saved with in the world `world`, of each plugin here that
+    /// hasn't set them itself. Those of one that isn't here wait for it.
+    pub fn seed_guards(mut self, world: u64, kept: List<(String, GuardSet)>) {
+        for (id, boxes) in kept {
+            if self.guards_given.contains((id.copy(), world)) { continue }
+            if self.plugins.any(|p| p.manifest.id == id) { self.guard(id, world, boxes) } else { self.guards_left.push((world, id.copy(), boxes.copy())) }
+        }
+    }
+
+    /// What's to be saved of the guards of the world `world`.
+    pub fn saved_guards(self, world: u64) -> Tag {
+        var all = if let held = self.guards.find(world) { held.value.copy() } else { Guards() }
+        for (at, id, boxes) in self.guards_left {
+            if at == world { all.set(id.copy(), boxes.copy()) }
+        }
+        return all.pack()
+    }
+
+    // Stops keeping changes for the plugin `id`, disabled by a fault or its budget. It still
+    // guards, or a crash would open every region it kept. A reload lets go of neither.
+    fn stop_watching(mut self, id: String) {
+        var watched = List<u64>()
+        for (key, _) in self.watches { if key.0 == id { watched.push(key.1) } }
+        for world in watched { _ = self.watches.remove((id.copy(), world)) }
+        if not watched.is_empty() { self.protection += 1 }
+    }
+
+    /// Forgets what plugins guard, watch and edit in `world`, which is unloaded for good.
+    pub fn forget_world(mut self, world: u64) {
+        _ = self.guards.remove(world)
+        var watched = List<String>()
+        for (key, _) in self.watches { if key.1 == world { watched.push(key.0.copy()) } }
+        for id in watched { _ = self.watches.remove((id.copy(), world)) }
+        self.edits.retain(|e| e.0 != world)
+        self.edits_ended.retain(|e| e.0 != world)
+    }
+
+    /// Takes over what `old`'s plugins that are loaded here too guard and watch.
+    pub fn adopt_protection(mut self, old: PluginHost) {
+        self.protection = old.protection + 1
+        self.edit_serial = old.edit_serial
+        for world in old.guards_changed { self.guards_changed.insert(world) }
+        for key in old.guards_given { self.guards_given.insert(key.copy()) }
+        for p in self.plugins {
+            let id = p.manifest.id.copy()
+            if not p.enabled { continue }
+            for (key, watch) in old.watches {
+                if key.0 == id and not self.watches.contains(key) { self.watches.insert(key.copy(), watch) }
+            }
+        }
+        var kept = List<(String, u64, GuardSet)>()
+        for p in self.plugins {
+            let id = p.manifest.id.copy()
+            for (world, held) in old.guards {
+                let ours = if let own_boxes = self.guards.find(world) { own_boxes.value.owned(id) } else { false }
+                if held.value.owned(id) and not ours { kept.push((id.copy(), world, held.value.set_of(id))) }
+            }
+        }
+        for (id, world, boxes) in kept { self.guard(id, world, boxes) }
+        for (world, id, boxes) in old.guards_left { self.seed_guards(world, [(id.copy(), boxes.copy())]) }
+        for (world, held) in old.guards {
+            for id in held.value.plugins() {
+                if not self.plugins.any(|p| p.manifest.id == id) { self.guards_left.push((world, id.copy(), held.value.set_of(id))) }
+            }
+        }
     }
 
     // Remove only the retiring instance. Failed reloads leave its queue untouched.
@@ -6899,6 +7133,7 @@ impl PluginHost {
         }
         var players = List<Uuid>()
         for r in carried.sessions {
+            services.attach(r.owner)
             if let Owner.Player(id) = r.owner {
                 if not players.contains(id) { players.push(id) }
             }
@@ -6917,8 +7152,11 @@ impl PluginHost {
                     services.scheduler = s
                     for (id, t) in saved.tasks {
                         self.carried_tasks.insert(id)
-                        if let Follows.Player(p) = t.follows {
-                            if not players.contains(p) { players.push(p) }
+                        match t.follows {
+                            Follows.Player(p) => if not players.contains(p) { players.push(p) },
+                            Follows.Entity(who) => services.attach(Owner.Entity(who)),
+                            Follows.Chunk(w, x, z) => services.attach(Owner.Chunk(w.copy(), x, z)),
+                            Follows.Global => {},
                         }
                     }
                 },
@@ -7354,6 +7592,93 @@ impl PluginHost {
         return false
     }
 
+    fn bind_entity(mut self, id: Uuid) -> bool {
+        let worlds = self.bindings.worlds.copy() else return false
+        let owners = self.bindings.owners.copy() else return false
+        let entities = self.bindings.region_entities.copy() else return false
+        let (d, x, z) = entities.find(id) else return false
+        if d >= worlds.value.len() { return false }
+        let region = owners.value.of(d, x, z)
+        if region == 0 { return false }
+        self.bindings.region = region
+        self.bindings.region_world = worlds.value[d].0
+        self.bindings.region_player = 0
+        return true
+    }
+
+    // `world` with the chunks and entities the server lent the phase under way.
+    fn finder(self, world: Snapshot) -> LiveFinder {
+        return LiveFinder { world: world.copy(), levels: self.bindings.levels.copy(), entities: self.bindings.region_entities.copy() }
+    }
+
+    /// The chunks that the messages and tasks of the phase to come are for, or their entities are
+    /// in, `world_phase` the world phase and otherwise the packet phase, as `world`, `levels` and
+    /// `entities` have them. The server lends each that no region has one of its own to run in
+    /// (CAL-2712).
+    pub fn called_chunks(self, world: Snapshot, levels: own dyn LentWorlds, entities: own dyn LentRegionEntities, world_phase: bool) -> List<(usize, i32, i32)> {
+        var targets = List<Target>()
+        for d in self.mail {
+            if d.to != Place.Global and (not world_phase or d.from == none) { targets.push(d.message.target.copy()) }
+        }
+        if world_phase {
+            if let s = self.services {
+                targets.extend(s.value.post.global_targets())
+                for id in self.due {
+                    if let follows = s.value.scheduler.follows(id) {
+                        if let target = target_of_task(follows) { targets.push(target) }
+                    }
+                }
+            }
+            for f in self.carried_due {
+                if let target = target_of_task(f.follows) { targets.push(target) }
+            }
+        }
+        var out = List<(usize, i32, i32)>()
+        if targets.is_empty() { return out }
+        let finder = LiveFinder { world: world.copy(), levels: some(levels), entities: some(entities) }
+        var seen = Set<(usize, i32, i32)>()
+        for target in targets {
+            let at = finder.chunk_of(target) else continue
+            if seen.contains(at) { continue }
+            seen.insert(at)
+            out.push(at)
+        }
+        return out
+    }
+
+    /// The chunks that messages sent with the load flag wait for, or are being handed over in, by
+    /// their world's name, each once (CAL-2712).
+    pub fn mail_chunks(self) -> Set<(String, i32, i32)> {
+        var out = Set<(String, i32, i32)>()
+        let s = self.services else return out
+        for at in s.value.post.chunks_to_load() { out.insert(at.copy()) }
+        for d in self.mail {
+            if let at = loading_chunk(d.message) { out.insert(at) }
+        }
+        for d in self.late {
+            if let at = loading_chunk(d.message) { out.insert(at) }
+        }
+        return out
+    }
+
+    /// Whether there are any such chunks.
+    pub fn has_loading_mail(self) -> bool {
+        let s = self.services else return false
+        for d in self.mail {
+            if loading_chunk(d.message) != none { return true }
+        }
+        for d in self.late {
+            if loading_chunk(d.message) != none { return true }
+        }
+        return s.value.post.waits_for_chunks()
+    }
+
+    /// Whether any plugin keeps something on an entity or a chunk, so the barrier has to be told
+    /// what went (CAL-2714).
+    pub fn keeps_owners(self) -> bool {
+        return if let s = self.services { s.value.keeps_owners() } else { false }
+    }
+
     fn bind_session(mut self, raw: u64) -> bool {
         let directory = self.bindings.online.copy() else return true
         for p in directory.value {
@@ -7591,17 +7916,17 @@ impl PluginHost {
     fn deliver(mut self, d: own Delivery) {
         let i = self.find(d.message.plugin) else return
         if not self.plugins[i].enabled { return }
-        let scope = match d.message.target {
-            Target.Global => SCOPE_GLOBAL,
-            Target.Player(id) => {
-                if not self.bind_target(id) {
-                    if let s = mut self.services { s.value.post.offline(d) }
-                    return
-                }
-                SCOPE_REGION
-            },
-            _ => return,
+        let bound = match d.message.target {
+            Target.Global => true,
+            Target.Player(id) => self.bind_target(id),
+            Target.Chunk(w, x, z) => self.bind_chunk(w, x, z),
+            Target.Entity(id) => self.bind_entity(id),
         }
+        if not bound {
+            if let s = mut self.services { s.value.post.missed(d) }
+            return
+        }
+        let scope = if d.message.target == Target.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
         let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
         self.clear_region()
         if self.out_of_time(i, out) { self.hold(d) }
@@ -7641,26 +7966,23 @@ impl PluginHost {
     // False where this tick had no time left for the task.
     fn fire_taken(mut self, f: Firing) -> bool {
         let i = self.find(f.plugin) else return true
-        let scope = match f.follows {
-            Follows.Global => SCOPE_GLOBAL,
-            Follows.Player(id) => {
-                if not self.bind_target(id) { return true }
-                SCOPE_REGION
-            },
-            Follows.Chunk(w, x, z) => {
-                if not self.bind_chunk(w, x, z) { return true }
-                SCOPE_REGION
-            },
-            _ => return true,
+        let bound = match f.follows {
+            Follows.Global => true,
+            Follows.Player(id) => self.bind_target(id),
+            Follows.Chunk(w, x, z) => self.bind_chunk(w, x, z),
+            Follows.Entity(id) => self.bind_entity(id),
         }
+        if not bound { return true }
+        let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
         let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
         self.clear_region()
         return not self.out_of_time(i, out)
     }
 
     fn route_mail(mut self, world: Snapshot) {
+        let finder = self.finder(world)
         if let s = mut self.services {
-            for d in s.value.post.deliver(world) { self.mail.push_last(d.copy()) }
+            for d in s.value.post.deliver(finder) { self.mail.push_last(d.copy()) }
         }
     }
 
@@ -7727,17 +8049,35 @@ impl PluginHost {
         self.world_services(world)
     }
 
-    /// The barrier that ends a tick (D50): each region's data writes applied, reloaded configs
-    /// made current, and the plugins' messages routed to where `world` finds their targets, to be
-    /// delivered as the next tick starts.
+    /// `barrier_services_after` where nothing went.
     pub fn barrier_services(mut self, world: Snapshot) {
+        self.barrier_services_after(world, Departures())
+    }
+
+    /// The barrier that ends a tick (D50): each region's data writes applied, what plugins keep on
+    /// the chunks and entities that went, `gone`, let go, reloaded configs made current, and the
+    /// plugins' messages routed to where `world` and the lent levels and entities find their
+    /// targets, to be delivered as the next tick starts.
+    pub fn barrier_services_after(mut self, world: Snapshot, gone: Departures) {
         var got = List<Delivery>()
+        let finder = self.finder(world)
         if let s = mut self.services {
             s.value.set_world(world.copy())
-            got = s.value.barrier(world)
+            got = s.value.barrier_after(finder, gone)
         }
         for d in got { self.mail.push_last(d.copy()) }
         self.drain_service_logs()
+    }
+
+    /// As the barrier, only for the data writes and what's kept on what went, where a save comes
+    /// between two barriers, so an entity killed since the last isn't saved as if it still had its
+    /// records.
+    pub fn settle_departures(mut self, world: Snapshot, gone: Departures) {
+        let finder = self.finder(world)
+        if let s = mut self.services {
+            s.value.commit_writes()
+            s.value.settle_owners(finder, gone)
+        }
     }
 
     pub fn take_broadcasts(mut self) -> List<Broadcast> {

@@ -1,0 +1,210 @@
+module test.cal_2629
+
+// CAL-2629: a comparator's read in the West owner's turn that unpacks the loot of a chest minecart
+// the East owner holds fills the minecart as the East owner's next turn begins or, with none left,
+// once the turns are over, where it dropped the loot and left the table. A pig crossing onto a
+// pressure plate has the comparator beside it read a powered detector rail the minecart is on, and a
+// minecart crossing onto a detector rail another is on has it read by that one too, where it left
+// out the East owner's. Each split run gives the same with 1 and 4 workers, freezing all or skipping
+// cut copies, of which there are none to skip here, as a single-owner run. On the store alone, a
+// second read in the tick finds the loot made, and a rail two owners' minecarts are on is read in
+// the order a single owner has them.
+
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, split_players, tagged}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.block_use.{item_stack}
+import world.chunk.{BlockStates}
+import world.entities.{Entities}
+import world.event_source.{EventSource}
+import world.living.{Shown}
+import world.minecart.{Minecart}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// What a `data get` answers, after its "data: ", or "none" where it found nothing.
+fn data(rig: mut Rig, command: String) -> String {
+    let said = answer(mut rig, command)
+    let at = said.find("data: ") else return String("none")
+    return said[at + 6..]
+}
+
+// The loot table of the minecart tagged `tag` and what it holds.
+fn loot(rig: mut Rig, tag: str) -> String {
+    let table = data(mut rig, "data get entity @e[tag={tag},limit=1] LootTable")
+    let items = data(mut rig, "data get entity @e[tag={tag},limit=1] Items")
+    return "table {table}, items {items}"
+}
+
+// One string per lane, the plate and the rail.
+fn unpacked(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) -> List<String> {
+    set_workers(threads)
+    var rig = if split { split_players(v, rsa, "cal2629-{threads}-{split}-{mode}").0 } else { one_player(v, rsa, "cal2629-{threads}-{split}-{mode}", "West", true).0 }
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    // The lanes are where the East player is, at `b`, and what crosses starts where the West player
+    // is, at `s`. Made first, it ticks first in a single-owner run.
+    let b = if split { 1024 } else { 0 }
+    let s = if split { 6 } else { 30 }
+    rig.console("summon minecart {s}.5 -60 16.5 \{Tags:[\"rider\"]\}")
+    rig.console("summon pig {s}.5 -60 22.5 \{NoAI:1b,Tags:[\"presser\"]\}")
+    // The plate's rail is kept powered by a minecart no comparator reads.
+    for x in [8, 16] {
+        rig.console("setblock {b + x} -60 22 detector_rail")
+        rig.console("setblock {b + x} -60 23 comparator[facing=north]")
+    }
+    rig.console("setblock {b + 8} -60 24 stone_pressure_plate")
+    rig.console("summon minecart {b + 8}.5 -59.9375 22.5 \{Tags:[\"holder\"]\}")
+    for (tag, z) in [("by_plate", 30), ("by_rail", 34)] {
+        rig.console("summon chest_minecart {b + 12}.5 -60 {z}.5 \{Tags:[\"{tag}\"],LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:42L\}")
+    }
+    // Between two of the powered rail's checks, 20 ticks apart.
+    rig.tick_n(30)
+    check(answer(mut rig, "execute if block {b + 8} -60 22 detector_rail[powered=true] if block {b + 16} -60 22 detector_rail[powered=false]").contains("Test passed"), "{threads} {mode} split={split}: the rails aren't ready")
+    rig.console("tp @e[tag=by_plate] {b + 8}.5 -59.9375 22.5")
+    rig.console("tp @e[tag=by_rail] {b + 16}.5 -59.9375 22.5")
+    rig.console("tp @e[tag=rider] {b + 16}.5 -59.9375 22.5")
+    rig.console("tp @e[tag=presser] {b + 8}.5 -60 24.5")
+    for (by, of) in [("presser", "by_plate"), ("rider", "by_rail")] {
+        check((rig.server.entity_region(0, tagged(rig, by).id) != rig.server.entity_region(0, tagged(rig, of).id)) == split, "split={split}: wrong owners for {by} and {of}")
+        check(loot(mut rig, of) == "table \"minecraft:chests/simple_dungeon\", items none", "{threads} {mode} split={split}: {of} was unpacked early: {loot(mut rig, of)}")
+    }
+    // Its tick counts what's on the plate as it presses it.
+    let presser = tagged(rig, "presser").id
+    rig.server.stage_mob_callback(0, presser, Shown.Plate(((b + 8, -60, 24), (0, 0), EventSource {})))
+    before_delivery(mut rig)
+    rig.server.barrier()
+    // Before a tick outside the turns reads them again.
+    let by_plate = loot(mut rig, "by_plate")
+    let by_rail = loot(mut rig, "by_rail")
+    // The comparators' delay.
+    rig.tick_n(3)
+    let plate_signal = data(mut rig, "data get block {b + 8} -60 23 OutputSignal")
+    let rail_signal = data(mut rig, "data get block {b + 16} -60 23 OutputSignal")
+    stopped(mut rig)
+    return ["plate: {by_plate}, read {plate_signal}", "rail: {by_rail}, read {rail_signal}"]
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+// Minecarts 1 to `homes.len()`, each homed as `homes` has it, at x `places`, their loot to come.
+fn looted(places: List<f64>, homes: List<usize>) -> Entities {
+    var store = Entities.new()
+    var home = Map<i32, usize>()
+    for i in 0..places.len() {
+        let id = i32.wrap(i) + 1
+        var c = Minecart.placed(id, i64(id), places[i], 64.0, 0.5, String("minecraft:chest_minecart"))
+        c.loot_table = some(String("minecraft:chests/simple_dungeon"))
+        store.add_cart(c)
+        home.insert(id, homes[i])
+    }
+    store.migrate(home, 2)
+    store.begin_tick()
+    return store
+}
+
+// Whether `store`, as an owner's callback reads it, has the minecart `id` read 1 with no loot to
+// come.
+fn reads_made(store: mut Entities, id: i32, f: Facts) -> bool {
+    let view = store.callback_view()
+    let read = store.cart_output_of(id, f)!
+    store.restore_view(view)
+    return read.loot == none and read.n == 1
+}
+
+fn holds_loot(store: mut Entities, id: i32) -> bool {
+    let c = store.lend_cart(id)!
+    let holds = c.loot_table == none and c.items.len() == 1
+    store.give_back_cart(c)
+    return holds
+}
+
+// Owner 0's turn unpacks owner 1's minecart and reads it again with the loot made, before and after
+// owner 1's turn, which has it and gives it another table. With no turn of owner 1's to come, the
+// barrier fills it.
+fn read_again(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let slots: List<Tag?> = [some(item_stack(String("minecraft:stone")))]
+    for turn in [true, false] {
+        var store = looted([4.0, 8.0], [0, 1])
+        store.begin_owner(0)
+        check(not reads_made(mut store, 2, f), String("owner 1's minecart has no loot to come"))
+        store.cart_unpacked(2, slots)
+        check(reads_made(mut store, 2, f), String("read again in the turn, owner 1's minecart has loot to come"))
+        store.end_owner()
+        if turn {
+            store.begin_owner(1)
+            check(holds_loot(mut store, 2), String("owner 1's turn began without its minecart's loot"))
+            var emptied = store.lend_cart(2)!
+            emptied.items.clear()
+            emptied.loot_table = some(String("minecraft:chests/igloo_chest"))
+            store.give_back_cart(emptied)
+            check(not reads_made(mut store, 2, f), String("given another table, owner 1's minecart reads as the old one filled it"))
+            store.end_owner()
+            store.begin_owner(0)
+            check(reads_made(mut store, 2, f), String("read again in a later turn, owner 1's minecart has loot to come"))
+            store.end_owner()
+        }
+        store.end_tick()
+        check(holds_loot(mut store, 2) != turn, "with a turn of owner 1's {turn}, the barrier filled its minecart twice or not at all")
+    }
+}
+
+// The minecarts a rail's comparator reads, one from each side of a section's edge, the later made
+// first in order.
+fn rail_order(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let owners: List<List<usize>> = [[0, 0], [1, 0], [0, 1]]
+    for homes in owners {
+        var store = looted([16.1, 15.5], homes)
+        store.begin_owner(0)
+        let view = store.callback_view()
+        var ids = List<i32>()
+        for read in store.cart_output(f, (15, 64, 0)) {
+            ids.push(read.id)
+        }
+        store.restore_view(view)
+        store.end_owner()
+        store.end_tick()
+        check(ids == [2, 1], "homed at {homes}, the rail reads {ids}, not [2, 1]")
+    }
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let whole = unpacked(v, rsa, 1usize, false, "skip")
+    var wrong = String()
+    for lane in whole {
+        if lane.contains("simple_dungeon") or lane.contains("items none") or lane.contains("read 0") or lane.contains("read none") {
+            wrong = "{wrong}\nsingle owner: {lane}"
+        }
+    }
+    for threads in [1usize, 4usize] {
+        for mode in ["skip", "freeze_all"] {
+            let split = unpacked(v, rsa, threads, true, mode)
+            for i in 0..whole.len() {
+                if split[i] != whole[i] {
+                    wrong = "{wrong}\n{threads} {mode} split {split[i]} vs single owner {whole[i]}"
+                }
+            }
+        }
+    }
+    set_workers(original)
+    check(wrong.is_empty(), "wrong loot:{wrong}")
+    read_again(v)
+    rail_order(v)
+    println("ok")
+}

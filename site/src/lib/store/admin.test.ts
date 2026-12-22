@@ -36,7 +36,7 @@ test('directory requests use the selected page language for error messages', asy
 });
 
 test('pending media pages and review decisions use the admin API', async () => {
-	const media = { id: 'example', sha256: 'a'.repeat(64), kind: 'trailer' as const, alt: '', url: '/preview' };
+	const media = { id: 'example', sha256: 'a'.repeat(64), kind: 'trailer' as const, alt: '', width: 1280, height: 720, url: '/preview' };
 	const requests: [string, RequestInit][] = [];
 	globalThis.fetch = (async (url: string, init: RequestInit) => {
 		requests.push([url, init]);
@@ -241,6 +241,10 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 	assert.ok(!gone.includes('GitHub'), gone);
 	assert.ok(gone.includes('<dt>Reason</dt><dd>&lt;b&gt;Malware&lt;/b&gt;</dd>'), gone);
 	assert.ok(!gone.includes('>Take down<') && !gone.includes('>Revoke<'), gone);
+	assert.ok(!gone.includes('class="verified"'), gone);
+	const verified = render({ publisher: { ...r.publisher, verified: true } });
+	assert.match(verified, /<span>@tea-maker <svg class="verified" role="img"[^>]*><title>Verified<\/title>/);
+	assert.equal(verified.match(/class="verified"/g)?.length, 1, 'beside the publisher and no one else');
 	const revoked = render({ taken_down: false, revoked_reason: null });
 	assert.ok(revoked.includes('<dt>Revoked</dt>') && !revoked.includes('<dt>Reason</dt>'), revoked);
 	assert.ok(revoked.includes('>Take down<') && !revoked.includes('>Revoke<'), revoked);
