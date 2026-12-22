@@ -90,7 +90,7 @@ Só uma ponte local autenticada sem sessão de chat do Java pode enviar texto li
 
 Um provedor `"permissions"` responde a todo `permission_check`, vindo de plugins ou dos comandos do vanilla. A op 0, `check`, recebe o handle do jogador como um `u64` little-endian e depois o nó em UTF-8. Ela retorna um byte: 1 concedido, 0 negado, 2 sem opinião, e então vale o padrão do nó.
 
-Durante uma verificação, o provedor só pode ler o jogador verificado: `player_location` e `player_game_mode` respondem para esse jogador, e os handles de outros jogadores são `stale_handle`. O resultado de uma verificação fica em cache na região até o fim do tick. Se o provedor já usou 90% do seu orçamento do tick, ou se a verificação falha, o nó é negado em vez de seguir o padrão.
+Durante uma verificação, o provedor só pode ler o jogador verificado: `player_location` e `player_game_mode` respondem para esse jogador, e os handles de outros jogadores são `stale_handle`. O resultado de uma verificação fica em cache na região até o fim do tick. Se o provedor já usou 90% do seu orçamento do tick, ou se a verificação falha, o nó é negado em vez de seguir o padrão. Quando um provedor é desativado por suas falhas, os nós não voltam aos padrões: só operadores de nível 4 os têm, até que outro plugin assuma as permissões ou o servidor reinicie. Ninguém ganha um nó cujo padrão é `nobody`. Com `plugin-permission-fallback=true` em `calcite.properties`, valem os padrões.
 
 ## IA de mobs {#mob-ai}
 

@@ -90,7 +90,7 @@ Only an authenticated local bridge without a Java chat session can send nonblank
 
 A `"permissions"` provider answers every `permission_check`, from plugins and from vanilla's commands. Op 0, `check`, gets the player's handle as a little-endian `u64` and then the node in UTF-8. It returns one byte: 1 granted, 0 denied, 2 no opinion, so the node's default applies.
 
-During a check the provider may read only the player being checked: `player_location` and `player_game_mode` answer for that player, and other players' handles are `stale_handle`. A check result is cached in the region for the rest of the tick. A provider that has used 90% of its tick budget, or whose check fails, refuses the node instead of leaving it to its default.
+During a check the provider may read only the player being checked: `player_location` and `player_game_mode` answer for that player, and other players' handles are `stale_handle`. A check result is cached in the region for the rest of the tick. A provider that has used 90% of its tick budget, or whose check fails, refuses the node instead of leaving it to its default. Once a provider is disabled for its faults, nodes don't go back to their defaults: only operators of level 4 have them, until another plugin claims permissions or the server restarts. No one gets a node whose default is `nobody`. With `plugin-permission-fallback=true` in `calcite.properties` the defaults apply instead.
 
 ## Mob AI
 
