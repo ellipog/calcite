@@ -1,0 +1,2399 @@
+module jrt.yaml_read
+
+import std.bigint.{BigInt}
+import std.text.utf8.{decode_lossy}
+
+// YAML as SnakeYAML 2.2 reads it, which is what Paper has: text to a tree of nodes, and the text of
+// a plain scalar to the number, truth value or date it means. It follows SnakeYAML's scanner,
+// parser, composer and resolver step for step (Apache License 2.0, Copyright (c) 2008, SnakeYAML),
+// so the same text gives the same tree, comments and error messages. `jrt.config` makes objects of
+// the nodes.
+
+/// Which of SnakeYAML's exceptions an error is.
+pub enum Fault { Scanner, Parser, Composer, Constructor, Reader, Plain }
+
+pub struct YamlError {
+    pub fault: Fault
+    /// What the exception's `getMessage` gives, and its `toString`.
+    pub message: String
+    pub shown: String
+}
+
+pub enum CommentKind { Blank, Block, Inline }
+
+pub struct Comment {
+    pub kind: CommentKind
+    /// The text after the `#`.
+    pub text: String
+}
+
+/// A place in the text, in runes, and the part of it the reader held then, which is all an error
+/// can show around it.
+pub struct Mark {
+    at: usize = 0
+    line: i32 = 0
+    column: i32 = 0
+    from: usize = 0
+    to: usize = 0
+}
+
+pub enum Content {
+    Scalar(String)
+    Sequence(List<usize>)
+    Mapping(List<(usize, usize)>)
+}
+
+pub struct Node {
+    /// The whole tag, such as `tag:yaml.org,2002:str`.
+    pub tag: String
+    pub content: Content
+    /// Whether text is to be written as a block after `|`.
+    pub literal: bool = false
+    pub mark: Mark = Mark()
+    /// The comments above it, or `none` for a block collection, whose first key has them.
+    pub above: List<Comment>? = none
+    /// The ones after it on its line, and the ones that end the document.
+    pub beside: List<Comment>
+    pub below: List<Comment>
+    /// Whether it has a `<<` key.
+    pub merged: bool = false
+    /// Whether something inside it is an alias for it.
+    pub recursive: bool = false
+}
+
+/// A document. Nodes name each other by their places, so an alias is the same node again.
+pub struct Tree {
+    pub nodes: List<Node>
+    /// `none` for no document at all.
+    pub root: usize?
+    /// The text, for the messages of errors found later.
+    runes: List<rune>
+}
+
+pub const TAG: str = "tag:yaml.org,2002:"
+pub const NULL_TAG: str = "tag:yaml.org,2002:null"
+pub const BOOL_TAG: str = "tag:yaml.org,2002:bool"
+pub const INT_TAG: str = "tag:yaml.org,2002:int"
+pub const FLOAT_TAG: str = "tag:yaml.org,2002:float"
+pub const BINARY_TAG: str = "tag:yaml.org,2002:binary"
+pub const TIMESTAMP_TAG: str = "tag:yaml.org,2002:timestamp"
+pub const STR_TAG: str = "tag:yaml.org,2002:str"
+pub const SEQ_TAG: str = "tag:yaml.org,2002:seq"
+pub const MAP_TAG: str = "tag:yaml.org,2002:map"
+pub const SET_TAG: str = "tag:yaml.org,2002:set"
+pub const OMAP_TAG: str = "tag:yaml.org,2002:omap"
+pub const PAIRS_TAG: str = "tag:yaml.org,2002:pairs"
+pub const MERGE_TAG: str = "tag:yaml.org,2002:merge"
+const YAML_TAG: str = "tag:yaml.org,2002:yaml"
+const COMMENT_TAG: str = "tag:yaml.org,2002:comment"
+
+/// How deep Paper lets lists and maps nest.
+const DEEPEST: i32 = 100
+
+impl Tree {
+    pub fn new() -> Tree {
+        return Tree { nodes: [], root: none, runes: [] }
+    }
+
+    pub fn add(mut self, tag: str, content: own Content) -> usize {
+        self.nodes.push(Node { tag: String(tag), content: content, beside: [], below: [] })
+        return self.nodes.len() - 1
+    }
+
+    /// The error a constructor throws about the node `at`, found while making the node `of`.
+    pub fn error(self, context: str, of: usize?, problem: String, at: usize) -> YamlError {
+        var context_mark: Mark? = none
+        if let o = of {
+            context_mark = some(self.nodes[o].mark)
+        }
+        return marked(self.runes, Fault.Constructor, context, context_mark, problem, self.nodes[at].mark)
+    }
+}
+
+/// The document in `text`, or an error if there are two. Without `comments` it leaves them out.
+pub fn parse(text: String, comments: bool) -> Tree ! YamlError {
+    var runes: List<rune> = []
+    // Java's reader takes one byte order mark off the front.
+    for r in text.trim_prefix("\u{FEFF}").runes() {
+        runes.push(r)
+    }
+    var c = Composer {
+        parser: Parser {
+            scanner: Scanner { reader: Reader { runes: runes }, tokens: [], indents: [], keys: [], comments: comments },
+            state: State.StreamStart,
+            states: [],
+            marks: [],
+            handles: default_handles(),
+            waiting: [],
+        },
+        tree: Tree.new(),
+        block: [],
+        inline: [],
+        anchors: Map(),
+        open: [],
+    }
+    let start = c.parser.scanner.reader.mark()
+    c.parser.scanner.add(Token.new(Kind.StreamStart, start, start))
+    try c.document()
+    c.tree.runes = c.parser.scanner.reader.runes.copy()
+    return c.tree
+}
+
+// Classes of characters.
+
+/// Whether `c` breaks a line on output. A `\r` alone doesn't.
+pub fn is_break(c: rune) -> bool {
+    return c == '\n' or c == '\u{85}' or c == '\u{2028}' or c == '\u{2029}'
+}
+
+fn ends_line(c: rune) -> bool {
+    return c == '\0' or c == '\r' or is_break(c)
+}
+
+fn ends_word(c: rune) -> bool {
+    return c == ' ' or ends_line(c)
+}
+
+fn is_blank(c: rune) -> bool {
+    return c == '\t' or ends_word(c)
+}
+
+fn is_in(c: rune, s: str) -> bool {
+    for r in s.runes() {
+        if r == c {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_digit(c: rune) -> bool {
+    return c >= '0' and c <= '9'
+}
+
+fn is_name(c: rune) -> bool {
+    return is_digit(c) or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '-' or c == '_'
+}
+
+/// Whether YAML text can hold `c` as it is.
+pub fn is_printable(c: rune) -> bool {
+    return (c >= ' ' and c <= '~') or c == '\t' or c == '\n' or c == '\r' or c == '\u{85}' or (c >= '\u{A0}' and c != '\u{FFFE}' and c != '\u{FFFF}')
+}
+
+// Errors.
+
+fn shown_mark(runes: List<rune>, m: Mark) -> String {
+    var start = m.at
+    var head = ""
+    while start > m.from and not ends_line(runes[start - 1]) {
+        start -= 1
+        if m.at - start > 36 {
+            head = " ... "
+            start += 5
+            break
+        }
+    }
+    var tail = ""
+    var end = m.at
+    while end < m.to and not ends_line(runes[end]) {
+        end += 1
+        if end - m.at > 36 {
+            tail = " ... "
+            end -= 5
+            break
+        }
+    }
+    var text = String()
+    for i in start..end {
+        text.push(runes[i])
+    }
+    let gap = " ".repeat(4 + m.at - start + head.len())
+    return " in 'reader', line {m.line + 1}, column {m.column + 1}:\n    {head}{text}{tail}\n{gap}^"
+}
+
+fn marked(runes: List<rune>, fault: Fault, context: str, context_mark: Mark?, problem: String, at: Mark) -> YamlError {
+    var out = String()
+    if not context.is_empty() {
+        out.push_str("{context}\n")
+    }
+    if let m = context_mark {
+        out.push_str("{shown_mark(runes, m)}\n")
+    }
+    out.push_str("{problem}\n{shown_mark(runes, at)}\n")
+    return YamlError { fault: fault, message: out.copy(), shown: out }
+}
+
+pub fn plain_error(message: String) -> YamlError {
+    return YamlError { fault: Fault.Plain, message: message.copy(), shown: "org.yaml.snakeyaml.error.YAMLException: {message}" }
+}
+
+// The text, a rune at a time.
+
+struct Reader {
+    runes: List<rune>
+    at: usize = 0
+    line: i32 = 0
+    column: i32 = 0
+    /// What SnakeYAML would hold in memory: it reads 1024 UTF-16 units when it runs out.
+    from: usize = 0
+    to: usize = 0
+    ended: bool = false
+    /// The first character YAML can't have, once it's been read, and its place from `from`.
+    bad: rune = ' '
+    bad_at: usize = 0
+}
+
+impl Reader {
+    fn fill(mut self) {
+        if self.to >= self.runes.len() {
+            self.ended = true
+            return
+        }
+        self.from = self.at
+        var units = 0
+        while units < 1024 and self.to < self.runes.len() {
+            let r = self.runes[self.to]
+            if not is_printable(r) {
+                self.bad = r
+                self.bad_at = self.to - self.from
+                self.runes.truncate(self.to)
+                self.ended = true
+                return
+            }
+            units += if r > '\u{FFFF}' { 2 } else { 1 }
+            self.to += 1
+        }
+    }
+
+    // Whether there's a rune `ahead` of this one.
+    fn has(mut self, ahead: usize) -> bool {
+        if not self.ended and self.at + ahead >= self.to {
+            self.fill()
+        }
+        return self.at + ahead < self.to
+    }
+
+    fn peek(mut self) -> rune {
+        return self.look(0)
+    }
+
+    // The rune `ahead` of this one, or `\0` past the end.
+    fn look(mut self, ahead: usize) -> rune {
+        return if self.has(ahead) { self.runes[self.at + ahead] } else { '\0' }
+    }
+
+    fn mark(self) -> Mark {
+        return Mark { at: self.at, line: self.line, column: self.column, from: self.from, to: self.to }
+    }
+
+    fn forward(mut self, n: usize) {
+        for _ in 0..n {
+            if not self.has(0) {
+                return
+            }
+            let c = self.runes[self.at]
+            self.at += 1
+            if is_break(c) or (c == '\r' and self.has(0) and self.runes[self.at] != '\n') {
+                self.line += 1
+                self.column = 0
+            } else if c != '\u{FEFF}' {
+                self.column += 1
+            }
+        }
+    }
+
+    // The next `n` runes, or as many as there are.
+    fn prefix(mut self, n: usize) -> String {
+        var out = String()
+        _ = self.has(n)
+        for i in self.at..(self.at + n).min(self.to) {
+            out.push(self.runes[i])
+        }
+        return out
+    }
+
+    // Takes `n` runes with no line break in them.
+    fn take(mut self, n: usize) -> String {
+        let out = self.prefix(n)
+        self.at += n
+        self.column += i32.wrap(n)
+        return out
+    }
+
+    fn at_separator(mut self, marker: str) -> bool {
+        return self.prefix(3) == marker and is_blank(self.look(3))
+    }
+}
+
+// Tokens.
+
+enum Kind {
+    Alias, Anchor, BlockEnd, BlockEntry, BlockMappingStart, BlockSequenceStart, Comment, Directive
+    DocumentEnd, DocumentStart, FlowEntry, FlowMappingEnd, FlowMappingStart, FlowSequenceEnd
+    FlowSequenceStart, Key, Scalar, StreamEnd, StreamStart, Tag, Value
+}
+
+impl Kind {
+    // As an error names it.
+    fn shown(self) -> str {
+        return match self {
+            Alias => "<alias>",
+            Anchor => "<anchor>",
+            BlockEnd => "<block end>",
+            BlockEntry => "-",
+            BlockMappingStart => "<block mapping start>",
+            BlockSequenceStart => "<block sequence start>",
+            Comment => "#",
+            Directive => "<directive>",
+            DocumentEnd => "<document end>",
+            DocumentStart => "<document start>",
+            FlowEntry => ",",
+            FlowMappingEnd => "\}",
+            FlowMappingStart => "\{",
+            FlowSequenceEnd => "]",
+            FlowSequenceStart => "[",
+            Key => "?",
+            Scalar => "<scalar>",
+            StreamEnd => "<stream end>",
+            StreamStart => "<stream start>",
+            Tag => "<tag>",
+            Value => ":",
+        }
+    }
+}
+
+struct Token {
+    kind: Kind
+    start: Mark
+    end: Mark
+    /// The text of a scalar or a comment, a name, or a tag's handle.
+    text: String = ""
+    /// What comes after a tag's handle.
+    rest: String = ""
+    /// A directive's handle and prefix, or its version.
+    values: List<String>
+    has_handle: bool = false
+    plain: bool = false
+    comment: CommentKind = CommentKind.Block
+}
+
+impl Token {
+    fn new(kind: Kind, start: Mark, end: Mark) -> Token {
+        return Token { kind: kind, start: start, end: end, values: [] }
+    }
+
+    fn with(kind: Kind, start: Mark, end: Mark, text: own String) -> Token {
+        return Token { kind: kind, start: start, end: end, text: text, values: [] }
+    }
+}
+
+// What might turn out to be a key, once a `:` comes after it.
+struct SimpleKey {
+    level: i32
+    token: usize
+    required: bool
+    mark: Mark
+}
+
+struct Scanner {
+    reader: Reader
+    comments: bool
+    tokens: List<Token>
+    taken: usize = 0
+    last: Kind = Kind.StreamStart
+    done: bool = false
+    flow: i32 = 0
+    indent: i32 = -1
+    indents: List<i32>
+    may_be_key: bool = true
+    keys: List<SimpleKey>
+}
+
+impl Scanner {
+    fn error(self, context: str, context_mark: Mark?, problem: String, at: Mark) -> YamlError {
+        return self.in_order(marked(self.reader.runes, Fault.Scanner, context, context_mark, problem, at))
+    }
+
+    fn error_here(self, context: str, context_mark: Mark?, problem: String) -> YamlError {
+        return self.error(context, context_mark, problem, self.reader.mark())
+    }
+
+    // The error for a character that can't be where it is.
+    fn unexpected(self, context: str, start: Mark, wanted: str, c: rune) -> YamlError {
+        return self.error_here(context, some(start), "{wanted}, but found {c}({u32(c)})")
+    }
+
+    // A bad character stops SnakeYAML as it's read, so its error comes before any other.
+    fn in_order(self, e: own YamlError) -> YamlError {
+        if self.reader.bad == ' ' {
+            return e
+        }
+        let message = String("special characters are not allowed")
+        let bad = self.reader.bad
+        let shown = "unacceptable code point '{bad}' (0x{u32(bad):X}) {message}\nin \"'reader'\", position {self.reader.bad_at}"
+        return YamlError { fault: Fault.Reader, message: message, shown: shown }
+    }
+
+    fn check(mut self, kinds: List<Kind>) -> bool ! YamlError {
+        let next = try self.peek_kind()
+        return kinds.any(|k| k == next)
+    }
+
+    fn is_next(mut self, kind: Kind) -> bool ! YamlError {
+        return (try self.peek_kind()) == kind
+    }
+
+    fn prepare(mut self) ! YamlError {
+        while try self.needs_more() {
+            try self.fetch()
+        }
+    }
+
+    fn peek_kind(mut self) -> Kind ! YamlError {
+        try self.prepare()
+        return self.tokens[0].kind
+    }
+
+    fn peek_start(mut self) -> Mark ! YamlError {
+        try self.prepare()
+        return self.tokens[0].start
+    }
+
+    fn get(mut self) -> Token {
+        self.taken += 1
+        return self.tokens.remove(0)
+    }
+
+    fn add(mut self, t: own Token) {
+        self.last = t.kind
+        self.tokens.push(t)
+    }
+
+    fn insert(mut self, at: usize, t: own Token) {
+        if at == self.tokens.len() {
+            self.last = t.kind
+        }
+        self.tokens.insert(at, t)
+    }
+
+    fn needs_more(mut self) -> bool ! YamlError {
+        if self.done {
+            return false
+        }
+        if self.tokens.is_empty() {
+            return true
+        }
+        try self.drop_old_keys()
+        return not self.keys.is_empty() and self.keys[0].token == self.taken
+    }
+
+    fn fetch(mut self) ! YamlError {
+        try self.to_next_token()
+        try self.drop_old_keys()
+        let column = self.reader.column
+        self.unwind(column)
+        let c = self.reader.peek()
+        match c {
+            '\0' => try self.fetch_end(),
+            '%' if column == 0 => try self.fetch_directive(),
+            '-' if self.is_marker("---") => try self.fetch_marker(Kind.DocumentStart),
+            '-' if is_blank(self.reader.look(1)) => try self.fetch_block_entry(),
+            '.' if self.is_marker("...") => try self.fetch_marker(Kind.DocumentEnd),
+            '[' => try self.fetch_flow_start(Kind.FlowSequenceStart),
+            '\{' => try self.fetch_flow_start(Kind.FlowMappingStart),
+            ']' => try self.fetch_flow_end(Kind.FlowSequenceEnd),
+            '\}' => try self.fetch_flow_end(Kind.FlowMappingEnd),
+            ',' => try self.fetch_flow_entry(),
+            '?' if self.flow != 0 or is_blank(self.reader.look(1)) => try self.fetch_key(),
+            ':' if self.flow != 0 or is_blank(self.reader.look(1)) => try self.fetch_value(),
+            '*' => try self.fetch_name(Kind.Alias),
+            '&' => try self.fetch_name(Kind.Anchor),
+            '!' => try self.fetch_tag(),
+            '|' if self.flow == 0 => try self.fetch_block_scalar(false),
+            '>' if self.flow == 0 => try self.fetch_block_scalar(true),
+            '\'' | '"' => {
+                try self.save_key()
+                self.may_be_key = false
+                let t = try self.scan_quoted(c)
+                self.add(t)
+            },
+            _ => try self.fetch_plain(c),
+        }
+    }
+
+    fn fetch_plain(mut self, c: rune) ! YamlError {
+        if self.is_plain(c) {
+            try self.save_key()
+            self.may_be_key = false
+            let t = self.scan_plain()
+            self.add(t)
+            return
+        }
+        let shown = if c == '\t' { String("\\t(TAB)") } else { "{c}" }
+        fail self.error_here("while scanning for the next token", none, "found character '{shown}' that cannot start any token. (Do not use {shown} for indentation)")
+    }
+
+    fn is_marker(mut self, marker: str) -> bool {
+        return self.reader.column == 0 and self.reader.at_separator(marker)
+    }
+
+    fn is_plain(mut self, c: rune) -> bool {
+        if not is_blank(c) and not is_in(c, "-?:,[]\{\}#&*!|>'\"%@`") {
+            return true
+        }
+        return not is_blank(self.reader.look(1)) and (c == '-' or (self.flow == 0 and (c == '?' or c == ':')))
+    }
+
+    // Keys. One must be on a single line and at most 1024 runes long.
+
+    fn drop_old_keys(mut self) ! YamlError {
+        var i: usize = 0
+        while i < self.keys.len() {
+            let k = self.keys[i]
+            if k.mark.line == self.reader.line and self.reader.at - k.mark.at <= 1024 {
+                i += 1
+                continue
+            }
+            if k.required {
+                fail self.error_here("while scanning a simple key", some(k.mark), "could not find expected ':'")
+            }
+            _ = self.keys.remove(i)
+        }
+    }
+
+    fn save_key(mut self) ! YamlError {
+        let required = self.flow == 0 and self.indent == self.reader.column
+        if self.may_be_key {
+            try self.drop_key()
+            let mark = self.reader.mark()
+            self.keys.push(SimpleKey { level: self.flow, token: self.taken + self.tokens.len(), required: required, mark: mark })
+        } else if required {
+            fail self.in_order(plain_error("A simple key is required only if it is the first token in the current line"))
+        }
+    }
+
+    fn take_key(mut self) -> SimpleKey? {
+        let flow = self.flow
+        let i = self.keys.position(|k| k.level == flow) else return none
+        return some(self.keys.remove(i))
+    }
+
+    fn drop_key(mut self) ! YamlError {
+        if let k = self.take_key() {
+            if k.required {
+                fail self.error_here("while scanning a simple key", some(k.mark), "could not find expected ':'")
+            }
+        }
+    }
+
+    // Indentation.
+
+    fn unwind(mut self, column: i32) {
+        if self.flow != 0 {
+            return
+        }
+        while self.indent > column {
+            let mark = self.reader.mark()
+            self.indent = self.indents.pop() ?? -1
+            self.add(Token.new(Kind.BlockEnd, mark, mark))
+        }
+    }
+
+    fn indent_to(mut self, column: i32) -> bool {
+        if self.indent >= column {
+            return false
+        }
+        self.indents.push(self.indent)
+        self.indent = column
+        return true
+    }
+
+    // One function for each kind of token.
+
+    fn fetch_end(mut self) ! YamlError {
+        if self.reader.bad != ' ' {
+            fail self.in_order(plain_error(""))
+        }
+        self.unwind(-1)
+        try self.drop_key()
+        self.may_be_key = false
+        self.keys.clear()
+        let mark = self.reader.mark()
+        self.add(Token.new(Kind.StreamEnd, mark, mark))
+        self.done = true
+    }
+
+    fn step(mut self, kind: Kind, n: usize) {
+        let start = self.reader.mark()
+        self.reader.forward(n)
+        let end = self.reader.mark()
+        self.add(Token.new(kind, start, end))
+    }
+
+    fn fetch_marker(mut self, kind: Kind) ! YamlError {
+        self.unwind(-1)
+        try self.drop_key()
+        self.may_be_key = false
+        self.step(kind, 3)
+    }
+
+    fn fetch_flow_start(mut self, kind: Kind) ! YamlError {
+        try self.save_key()
+        self.flow += 1
+        self.may_be_key = true
+        self.step(kind, 1)
+    }
+
+    fn fetch_flow_end(mut self, kind: Kind) ! YamlError {
+        try self.drop_key()
+        self.flow -= 1
+        self.may_be_key = false
+        self.step(kind, 1)
+    }
+
+    fn fetch_flow_entry(mut self) ! YamlError {
+        self.may_be_key = true
+        try self.drop_key()
+        self.step(Kind.FlowEntry, 1)
+    }
+
+    // Starts a block collection here if this is further in than the one around it.
+    fn open_block(mut self, kind: Kind, what: str) ! YamlError {
+        if self.flow != 0 {
+            return
+        }
+        if not self.may_be_key {
+            fail self.error_here("", none, "{what} are not allowed here")
+        }
+        let mark = self.reader.mark()
+        if self.indent_to(mark.column) {
+            self.add(Token.new(kind, mark, mark))
+        }
+    }
+
+    fn fetch_block_entry(mut self) ! YamlError {
+        try self.open_block(Kind.BlockSequenceStart, "sequence entries")
+        self.may_be_key = true
+        try self.drop_key()
+        self.step(Kind.BlockEntry, 1)
+    }
+
+    fn fetch_key(mut self) ! YamlError {
+        try self.open_block(Kind.BlockMappingStart, "mapping keys")
+        self.may_be_key = self.flow == 0
+        try self.drop_key()
+        self.step(Kind.Key, 1)
+    }
+
+    fn fetch_value(mut self) ! YamlError {
+        if let k = self.take_key() {
+            let at = k.token - self.taken
+            self.insert(at, Token.new(Kind.Key, k.mark, k.mark))
+            if self.flow == 0 and self.indent_to(k.mark.column) {
+                self.insert(at, Token.new(Kind.BlockMappingStart, k.mark, k.mark))
+            }
+            self.may_be_key = false
+        } else {
+            try self.open_block(Kind.BlockMappingStart, "mapping values")
+            self.may_be_key = self.flow == 0
+            try self.drop_key()
+        }
+        self.step(Kind.Value, 1)
+    }
+
+    fn fetch_name(mut self, kind: Kind) ! YamlError {
+        try self.save_key()
+        self.may_be_key = false
+        let start = self.reader.mark()
+        let what = if kind == Kind.Alias { "while scanning an alias" } else { "while scanning an anchor" }
+        self.reader.forward(1)
+        var n: usize = 0
+        while not is_blank(self.reader.look(n)) and not is_in(self.reader.look(n), ":,[]\{\}/.*&") {
+            n += 1
+        }
+        let first = self.reader.look(n)
+        if n == 0 {
+            fail self.error_here(what, some(start), "unexpected character found {first}({u32(first)})")
+        }
+        let name = self.reader.take(n)
+        let c = self.reader.peek()
+        if not is_blank(c) and not is_in(c, "?:,]\}%@`") {
+            fail self.error_here(what, some(start), "unexpected character found {c}({u32(c)})")
+        }
+        let end = self.reader.mark()
+        self.add(Token.with(kind, start, end, name))
+    }
+
+    // Goes past spaces, comments and line breaks. A comment or an empty line is a token of its own.
+    fn to_next_token(mut self) ! YamlError {
+        if self.reader.at == 0 and self.reader.peek() == '\u{FEFF}' {
+            self.reader.forward(1)
+        }
+        // Where the comment beside something starts. One right under it goes on with it.
+        var beside = -1
+        loop {
+            let start = self.reader.mark()
+            self.skip_spaces()
+            var seen = false
+            if self.reader.peek() == '#' {
+                seen = true
+                var kind = CommentKind.Block
+                if start.column != 0 and self.last != Kind.BlockEntry {
+                    kind = CommentKind.Inline
+                    beside = self.reader.column
+                } else if beside == self.reader.column {
+                    kind = CommentKind.Inline
+                } else {
+                    beside = -1
+                }
+                let t = self.scan_comment(kind)
+                if self.comments {
+                    self.add(t)
+                }
+            }
+            let broke = self.scan_break()
+            if broke.is_empty() {
+                return
+            }
+            if self.comments and not seen and start.column == 0 {
+                var t = Token.new(Kind.Comment, start, self.reader.mark())
+                t.comment = CommentKind.Blank
+                self.add(t)
+            }
+            if self.flow == 0 {
+                self.may_be_key = true
+            }
+        }
+    }
+
+    fn skip_spaces(mut self) {
+        while self.reader.peek() == ' ' {
+            self.reader.forward(1)
+        }
+    }
+
+    // How many runes there are to the end of the line.
+    fn rest_of_line(mut self) -> usize {
+        var n: usize = 0
+        while not ends_line(self.reader.look(n)) {
+            n += 1
+        }
+        return n
+    }
+
+    fn scan_comment(mut self, kind: CommentKind) -> Token {
+        let start = self.reader.mark()
+        self.reader.forward(1)
+        let n = self.rest_of_line()
+        let text = self.reader.take(n)
+        var t = Token.with(Kind.Comment, start, self.reader.mark(), text)
+        t.comment = kind
+        return t
+    }
+
+    // The line break here as it counts in a scalar, or nothing.
+    fn scan_break(mut self) -> str {
+        match self.reader.peek() {
+            '\r' => {
+                let n: usize = if self.reader.look(1) == '\n' { 2 } else { 1 }
+                self.reader.forward(n)
+                return "\n"
+            },
+            '\n' | '\u{85}' => {
+                self.reader.forward(1)
+                return "\n"
+            },
+            '\u{2028}' => {
+                self.reader.forward(1)
+                return "\u{2028}"
+            },
+            '\u{2029}' => {
+                self.reader.forward(1)
+                return "\u{2029}"
+            },
+            _ => return "",
+        }
+    }
+
+    // What can follow a directive or a block scalar's header: a comment and a line break.
+    fn scan_ignored(mut self, context: str, start: Mark) -> Token? ! YamlError {
+        self.skip_spaces()
+        var comment: Token? = none
+        if self.reader.peek() == '#' {
+            let t = self.scan_comment(CommentKind.Inline)
+            if self.comments {
+                comment = some(t)
+            }
+        }
+        let c = self.reader.peek()
+        if self.scan_break().is_empty() and c != '\0' {
+            fail self.unexpected(context, start, "expected a comment or a line break", c)
+        }
+        return comment
+    }
+
+    fn fetch_directive(mut self) ! YamlError {
+        let context = "while scanning a directive"
+        self.unwind(-1)
+        try self.drop_key()
+        self.may_be_key = false
+        let start = self.reader.mark()
+        self.reader.forward(1)
+        var n: usize = 0
+        while is_name(self.reader.look(n)) {
+            n += 1
+        }
+        let first = self.reader.look(n)
+        if n == 0 {
+            fail self.unexpected(context, start, "expected alphabetic or numeric character", first)
+        }
+        let name = self.reader.take(n)
+        let c = self.reader.peek()
+        if not ends_word(c) {
+            fail self.unexpected(context, start, "expected alphabetic or numeric character", c)
+        }
+        var values: List<String> = []
+        if name == "YAML" {
+            self.skip_spaces()
+            values.push(try self.scan_version_number(start))
+            let dot = self.reader.peek()
+            if dot != '.' {
+                fail self.unexpected(context, start, "expected a digit or '.'", dot)
+            }
+            self.reader.forward(1)
+            values.push(try self.scan_version_number(start))
+            let after = self.reader.peek()
+            if not ends_word(after) {
+                fail self.unexpected(context, start, "expected a digit or ' '", after)
+            }
+        } else if name == "TAG" {
+            self.skip_spaces()
+            values.push(try self.scan_handle(context, start))
+            let after = self.reader.peek()
+            if after != ' ' {
+                fail self.unexpected(context, start, "expected ' '", after)
+            }
+            self.skip_spaces()
+            values.push(try self.scan_uri(context, start))
+            let end = self.reader.peek()
+            if not ends_word(end) {
+                fail self.unexpected(context, start, "expected ' '", end)
+            }
+        }
+        var t = Token.with(Kind.Directive, start, self.reader.mark(), name)
+        if values.is_empty() {
+            let rest = self.rest_of_line()
+            self.reader.forward(rest)
+        }
+        t.values = values
+        let comment = try self.scan_ignored(context, start)
+        self.add(t)
+        if let found = comment {
+            self.add(found.copy())
+        }
+    }
+
+    fn scan_version_number(mut self, start: Mark) -> String ! YamlError {
+        let c = self.reader.peek()
+        if not is_digit(c) {
+            fail self.unexpected("while scanning a directive", start, "expected a digit", c)
+        }
+        var n: usize = 0
+        while is_digit(self.reader.look(n)) {
+            n += 1
+        }
+        let number = self.reader.take(n)
+        if n > 3 {
+            fail self.error_here("while scanning a YAML directive", some(start), "found a number which cannot represent a valid version: {number}")
+        }
+        return number
+    }
+
+    fn fetch_tag(mut self) ! YamlError {
+        let context = "while scanning a tag"
+        try self.save_key()
+        self.may_be_key = false
+        let start = self.reader.mark()
+        var c = self.reader.look(1)
+        var handle = String()
+        var has_handle = false
+        var suffix = String()
+        if c == '<' {
+            self.reader.forward(2)
+            suffix = try self.scan_uri(context, start)
+            c = self.reader.peek()
+            if c != '>' {
+                fail self.error_here(context, some(start), "expected '>', but found '{c}' ({u32(c)})")
+            }
+            self.reader.forward(1)
+        } else if is_blank(c) {
+            suffix = "!"
+            self.reader.forward(1)
+        } else {
+            var n: usize = 1
+            while not ends_word(c) and c != '!' {
+                n += 1
+                c = self.reader.look(n)
+            }
+            has_handle = true
+            if c == '!' {
+                handle = try self.scan_handle(context, start)
+            } else {
+                handle = "!"
+                self.reader.forward(1)
+            }
+            suffix = try self.scan_uri(context, start)
+        }
+        c = self.reader.peek()
+        if not ends_word(c) {
+            fail self.error_here(context, some(start), "expected ' ', but found '{c}' ({u32(c)})")
+        }
+        var t = Token.with(Kind.Tag, start, self.reader.mark(), handle)
+        t.has_handle = has_handle
+        t.rest = suffix
+        self.add(t)
+    }
+
+    fn scan_handle(mut self, context: str, start: Mark) -> String ! YamlError {
+        let first = self.reader.peek()
+        if first != '!' {
+            fail self.unexpected(context, start, "expected '!'", first)
+        }
+        var n: usize = 1
+        if self.reader.look(1) != ' ' {
+            while is_name(self.reader.look(n)) {
+                n += 1
+            }
+            let c = self.reader.look(n)
+            if c != '!' {
+                self.reader.forward(n)
+                fail self.unexpected(context, start, "expected '!'", c)
+            }
+            n += 1
+        }
+        return self.reader.take(n)
+    }
+
+    fn scan_uri(mut self, context: str, start: Mark) -> String ! YamlError {
+        var out = String()
+        loop {
+            var n: usize = 0
+            while is_name(self.reader.look(n)) or is_in(self.reader.look(n), ";/?:@&=+$,.!~*'()[]") {
+                n += 1
+            }
+            out.push_str(self.reader.take(n))
+            if self.reader.peek() != '%' {
+                break
+            }
+            out.push_str(try self.scan_uri_escapes(context, start))
+        }
+        if out.is_empty() {
+            let c = self.reader.peek()
+            fail self.unexpected(context, start, "expected URI", c)
+        }
+        return out
+    }
+
+    fn scan_uri_escapes(mut self, context: str, start: Mark) -> String ! YamlError {
+        let from = self.reader.mark()
+        var bytes: List<u8> = []
+        while self.reader.peek() == '%' {
+            self.reader.forward(1)
+            let b = i32.parse_radix(self.reader.prefix(2), 16) else {
+                let c = self.reader.peek()
+                let d = self.reader.look(1)
+                fail self.error_here(context, some(start), "expected URI escape sequence of 2 hexadecimal numbers, but found {c}({u32(c)}) and {d}({u32(d)})")
+            }
+            bytes.push(u8.wrap(b))
+            self.reader.forward(2)
+        }
+        let text = String.from_utf8(bytes) else fail self.error(context, some(start), "expected URI in UTF-8: Input length = 1", from)
+        return text
+    }
+
+    fn fetch_block_scalar(mut self, folded: bool) ! YamlError {
+        let context = "while scanning a block scalar"
+        self.may_be_key = true
+        try self.drop_key()
+        let start = self.reader.mark()
+        self.reader.forward(1)
+        // `-` drops the last line break and `+` keeps every one at the end.
+        var keep: bool? = none
+        var by = -1
+        for _ in 0..2 {
+            let c = self.reader.peek()
+            if (c == '-' or c == '+') and keep == none {
+                keep = some(c == '+')
+                self.reader.forward(1)
+            } else if is_digit(c) and by == -1 {
+                by = i32.wrap(u32(c)) - 48
+                if by == 0 {
+                    fail self.error_here(context, some(start), "expected indentation indicator in the range 1-9, but found 0")
+                }
+                self.reader.forward(1)
+            }
+        }
+        let after = self.reader.peek()
+        if not ends_word(after) {
+            fail self.unexpected(context, start, "expected chomping or indentation indicators", after)
+        }
+        if let comment = try self.scan_ignored(context, start) {
+            self.add(comment)
+        }
+        let least = (self.indent + 1).max(1)
+        var indent = least + by - 1
+        var breaks = String()
+        var end = self.reader.mark()
+        if by == -1 {
+            // The first line with something on it says how far in it all is.
+            var most = 0
+            loop {
+                if self.reader.peek() == ' ' {
+                    self.reader.forward(1)
+                    most = most.max(self.reader.column)
+                    continue
+                }
+                let broke = self.scan_break()
+                if broke.is_empty() {
+                    break
+                }
+                breaks.push_str(broke)
+                end = self.reader.mark()
+            }
+            indent = least.max(most)
+        } else {
+            breaks = self.scan_block_breaks(indent, mut end)
+        }
+        var text = String()
+        var broke = ""
+        while self.reader.column == indent and self.reader.peek() != '\0' {
+            text.push_str(breaks)
+            let first = self.reader.peek()
+            let n = self.rest_of_line()
+            text.push_str(self.reader.take(n))
+            broke = self.scan_break()
+            breaks = self.scan_block_breaks(indent, mut end)
+            let next = self.reader.peek()
+            if self.reader.column != indent or next == '\0' {
+                break
+            }
+            if folded and broke == "\n" and first != ' ' and first != '\t' and next != ' ' and next != '\t' {
+                if breaks.is_empty() {
+                    text.push(' ')
+                }
+            } else {
+                text.push_str(broke)
+            }
+        }
+        if keep ?? true {
+            text.push_str(broke)
+        }
+        if keep ?? false {
+            text.push_str(breaks)
+        }
+        self.add(Token.with(Kind.Scalar, start, end, text))
+    }
+
+    // The line breaks before the next line that has something `indent` in.
+    fn scan_block_breaks(mut self, indent: i32, end: mut Mark) -> String {
+        var out = String()
+        end = self.reader.mark()
+        loop {
+            while self.reader.column < indent and self.reader.peek() == ' ' {
+                self.reader.forward(1)
+            }
+            let broke = self.scan_break()
+            if broke.is_empty() {
+                return out
+            }
+            out.push_str(broke)
+            end = self.reader.mark()
+        }
+    }
+
+    fn scan_quoted(mut self, quote: rune) -> Token ! YamlError {
+        let start = self.reader.mark()
+        var text = String()
+        self.reader.forward(1)
+        try self.scan_quoted_text(quote, start, mut text)
+        while self.reader.peek() != quote {
+            try self.scan_quoted_gap(start, mut text)
+            try self.scan_quoted_text(quote, start, mut text)
+        }
+        self.reader.forward(1)
+        return Token.with(Kind.Scalar, start, self.reader.mark(), text)
+    }
+
+    fn scan_quoted_text(mut self, quote: rune, start: Mark, text: mut String) ! YamlError {
+        loop {
+            var n: usize = 0
+            while not is_blank(self.reader.look(n)) and not is_in(self.reader.look(n), "'\"\\") {
+                n += 1
+            }
+            text.push_str(self.reader.take(n))
+            let c = self.reader.peek()
+            if quote == '\'' and c == '\'' and self.reader.look(1) == '\'' {
+                text.push('\'')
+                self.reader.forward(2)
+            } else if (quote == '"' and c == '\'') or (quote == '\'' and (c == '"' or c == '\\')) {
+                text.push(c)
+                self.reader.forward(1)
+            } else if quote == '"' and c == '\\' {
+                self.reader.forward(1)
+                try self.scan_escape(start, mut text)
+            } else {
+                return
+            }
+        }
+    }
+
+    fn scan_escape(mut self, start: Mark, text: mut String) ! YamlError {
+        let context = "while scanning a double-quoted scalar"
+        let c = self.reader.peek()
+        let single: rune? = match c {
+            '0' => some('\0'),
+            'a' => some('\u{7}'),
+            'b' => some('\u{8}'),
+            't' => some('\t'),
+            'n' => some('\n'),
+            'v' => some('\u{B}'),
+            'f' => some('\u{C}'),
+            'r' => some('\r'),
+            'e' => some('\u{1B}'),
+            ' ' => some(' '),
+            '"' => some('"'),
+            '\\' => some('\\'),
+            'N' => some('\u{85}'),
+            '_' => some('\u{A0}'),
+            'L' => some('\u{2028}'),
+            'P' => some('\u{2029}'),
+            _ => none,
+        }
+        if let r = single {
+            text.push(r)
+            self.reader.forward(1)
+            return
+        }
+        let digits: usize = match c {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => 0,
+        }
+        if digits == 0 {
+            if self.scan_break().is_empty() {
+                fail self.error_here(context, some(start), "found unknown escape character {c}({u32(c)})")
+            }
+            try self.scan_quoted_breaks(start, mut text)
+            return
+        }
+        self.reader.forward(1)
+        let hex = self.reader.prefix(digits)
+        for r in hex.runes() {
+            if not is_digit(r) and not (r >= 'a' and r <= 'f') and not (r >= 'A' and r <= 'F') {
+                fail self.error_here(context, some(start), "expected escape sequence of {digits} hexadecimal numbers, but found: {hex}")
+            }
+        }
+        var code = u32.parse_radix(hex, 16) ?? 0xFFFFFFFF
+        self.reader.forward(digits)
+        // Two escapes can be the halves of one character, as JSON writes it.
+        if code >= 0xD800 and code < 0xDC00 and self.reader.prefix(2) == "\\u" {
+            let low = u32.parse_radix(self.reader.prefix(6)[2..].copy(), 16) ?? 0
+            if low >= 0xDC00 and low < 0xE000 {
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                self.reader.forward(6)
+            }
+        }
+        if code > 0x10FFFF {
+            fail self.error_here(context, some(start), "found unknown escape character {hex}")
+        }
+        // Text here can't hold half a character on its own.
+        text.push(rune.try_from(code) ?? '\u{FFFD}')
+    }
+
+    fn scan_quoted_gap(mut self, start: Mark, text: mut String) ! YamlError {
+        let gap = self.scan_spaces_and_tabs()
+        if self.reader.peek() == '\0' {
+            fail self.error_here("while scanning a quoted scalar", some(start), "found unexpected end of stream")
+        }
+        let broke = self.scan_break()
+        if broke.is_empty() {
+            text.push_str(gap)
+            return
+        }
+        var breaks = String()
+        try self.scan_quoted_breaks(start, mut breaks)
+        if broke != "\n" {
+            text.push_str(broke)
+        } else if breaks.is_empty() {
+            text.push(' ')
+        }
+        text.push_str(breaks)
+    }
+
+    fn scan_quoted_breaks(mut self, start: Mark, text: mut String) ! YamlError {
+        loop {
+            if self.reader.at_separator("---") or self.reader.at_separator("...") {
+                fail self.error_here("while scanning a quoted scalar", some(start), "found unexpected document separator")
+            }
+            while self.reader.peek() == ' ' or self.reader.peek() == '\t' {
+                self.reader.forward(1)
+            }
+            let broke = self.scan_break()
+            if broke.is_empty() {
+                return
+            }
+            text.push_str(broke)
+        }
+    }
+
+    fn scan_spaces_and_tabs(mut self) -> String {
+        var n: usize = 0
+        while self.reader.look(n) == ' ' or self.reader.look(n) == '\t' {
+            n += 1
+        }
+        return self.reader.take(n)
+    }
+
+    fn scan_plain(mut self) -> Token {
+        let start = self.reader.mark()
+        var end = start
+        var text = String()
+        var gap = String()
+        let indent = self.indent + 1
+        while self.reader.peek() != '#' {
+            var n: usize = 0
+            loop {
+                let c = self.reader.look(n)
+                if is_blank(c) or (self.flow != 0 and is_in(c, ",?[]\{\}")) {
+                    break
+                }
+                if c == ':' {
+                    let after = self.reader.look(n + 1)
+                    if is_blank(after) or (self.flow != 0 and is_in(after, ",[]\{\}")) {
+                        break
+                    }
+                }
+                n += 1
+            }
+            if n == 0 {
+                break
+            }
+            self.may_be_key = false
+            text.push_str(gap)
+            text.push_str(self.reader.take(n))
+            end = self.reader.mark()
+            gap = self.scan_plain_gap()
+            if gap.is_empty() or (self.flow == 0 and self.reader.column < indent) {
+                break
+            }
+        }
+        var t = Token.with(Kind.Scalar, start, end, text)
+        t.plain = true
+        return t
+    }
+
+    // What's between two parts of a plain scalar as it counts, or nothing if it ends here.
+    fn scan_plain_gap(mut self) -> String {
+        let gap = self.scan_spaces_and_tabs()
+        let broke = self.scan_break()
+        if broke.is_empty() {
+            return gap
+        }
+        self.may_be_key = true
+        if self.plain_stops() or (self.comments and self.plain_ends()) {
+            return ""
+        }
+        var breaks = String()
+        loop {
+            if self.reader.peek() == ' ' {
+                self.reader.forward(1)
+                continue
+            }
+            let more = self.scan_break()
+            if more.is_empty() {
+                break
+            }
+            breaks.push_str(more)
+            if self.plain_stops() {
+                return ""
+            }
+        }
+        if broke != "\n" {
+            return "{broke}{breaks}"
+        }
+        return if breaks.is_empty() { " " } else { breaks }
+    }
+
+    fn plain_stops(mut self) -> bool {
+        return self.reader.prefix(3) == "---" or self.reader.at_separator("...")
+    }
+
+    // Looks past blank lines, so the comments and empty lines after a scalar aren't lost in it.
+    fn plain_ends(mut self) -> bool {
+        var n: usize = 0
+        var column = self.reader.column
+        loop {
+            let c = self.reader.look(n)
+            if c == '\0' or not is_blank(c) {
+                break
+            }
+            n += 1
+            if not is_break(c) and (c != '\r' or self.reader.look(n + 1) != '\n') {
+                column += 1
+            } else {
+                column = 0
+            }
+        }
+        if self.reader.look(n) == '#' or self.reader.look(n + 1) == '\0' or (self.flow == 0 and column < self.indent) {
+            return true
+        }
+        if self.flow == 0 {
+            n += 1
+            while not is_blank(self.reader.look(n)) {
+                if self.reader.look(n) == ':' and is_blank(self.reader.look(n + 1)) {
+                    return true
+                }
+                n += 1
+            }
+        }
+        return false
+    }
+}
+
+// Events: what a document is made of, in order.
+
+enum What { Alias, Scalar, SequenceStart, SequenceEnd, MappingStart, MappingEnd, Comment, DocumentStart, DocumentEnd, StreamStart, StreamEnd }
+
+struct Event {
+    what: What
+    start: Mark
+    anchor: String? = none
+    tag: String? = none
+    /// Whether a plain scalar here can be a number or whatever else its text means.
+    plain: bool = false
+    flow: bool = false
+    text: String = ""
+    comment: CommentKind = CommentKind.Block
+}
+
+enum State {
+    StreamStart, ImplicitDocumentStart, DocumentStart, DocumentEnd, DocumentContent, BlockNode
+    SequenceKey, SequenceValue(Mark), IndentlessKey, IndentlessValue(Mark)
+    MappingKey, MappingValue, MappingValueComment, MappingComments
+    FlowSequenceEntry(bool), FlowPairKey, FlowPairValue, FlowPairEnd, FlowEndComment
+    FlowMappingKey(bool), FlowMappingValue, FlowMappingEmptyValue, Done
+}
+
+struct Parser {
+    scanner: Scanner
+    current: Event? = none
+    state: State
+    states: List<State>
+    marks: List<Mark>
+    /// The tag handles, `!` and `!!` and what `%TAG` adds.
+    handles: SortedMap<String, String>
+    /// Comments between a key's `:` and its value.
+    waiting: List<Token>
+}
+
+fn default_handles() -> SortedMap<String, String> {
+    var m = SortedMap<String, String>()
+    m.insert("!", "!")
+    m.insert("!!", String(TAG))
+    return m
+}
+
+fn simple(what: What, start: Mark) -> Event {
+    return Event { what: what, start: start }
+}
+
+fn empty_scalar(at: Mark) -> Event {
+    return Event { what: What.Scalar, start: at, plain: true }
+}
+
+fn comment_event(t: Token) -> Event {
+    return Event { what: What.Comment, start: t.start, text: t.text.copy(), comment: t.comment }
+}
+
+impl Parser {
+    fn peek(mut self) -> What ! YamlError {
+        if self.current == none {
+            let e = try self.produce()
+            self.current = some(e)
+        }
+        return self.current?.what ?? What.StreamEnd
+    }
+
+    fn get(mut self) -> Event ! YamlError {
+        _ = try self.peek()
+        return self.current.take() ?? simple(What.StreamEnd, self.scanner.reader.mark())
+    }
+
+    fn error(self, context: str, context_mark: Mark?, problem: String, at: Mark) -> YamlError {
+        return self.scanner.in_order(marked(self.scanner.reader.runes, Fault.Parser, context, context_mark, problem, at))
+    }
+
+    fn back(mut self) {
+        self.state = self.states.pop() ?? State.Done
+    }
+
+    fn produce(mut self) -> Event ! YamlError {
+        // A comment first, for the states that pass one on and stay as they are.
+        let passes = match self.state {
+            ImplicitDocumentStart | DocumentContent | SequenceKey | SequenceValue(_) | IndentlessKey | IndentlessValue(_) | MappingKey | FlowSequenceEntry(_) | FlowMappingKey(_) => true,
+            _ => false,
+        }
+        if passes and (try self.scanner.is_next(Kind.Comment)) {
+            return comment_event(self.scanner.get())
+        }
+        match self.state {
+            StreamStart => {
+                self.state = State.ImplicitDocumentStart
+                return simple(What.StreamStart, self.scanner.get().start)
+            },
+            ImplicitDocumentStart => {
+                if try self.scanner.check([Kind.Directive, Kind.DocumentStart, Kind.StreamEnd]) {
+                    return try self.document_start()
+                }
+                self.states.push(State.DocumentEnd)
+                self.state = State.BlockNode
+                return simple(What.DocumentStart, try self.scanner.peek_start())
+            },
+            DocumentStart => return try self.document_start(),
+            DocumentEnd => {
+                let start = try self.scanner.peek_start()
+                if try self.scanner.is_next(Kind.DocumentEnd) {
+                    _ = self.scanner.get()
+                }
+                self.state = State.DocumentStart
+                return simple(What.DocumentEnd, start)
+            },
+            DocumentContent => {
+                if try self.scanner.check([Kind.Directive, Kind.DocumentStart, Kind.DocumentEnd, Kind.StreamEnd]) {
+                    self.back()
+                    return empty_scalar(try self.scanner.peek_start())
+                }
+                return try self.node(true, false)
+            },
+            BlockNode => return try self.node(true, false),
+            SequenceKey => return try self.sequence_key(),
+            SequenceValue(at) => return try self.sequence_value(at),
+            IndentlessKey => {
+                if try self.scanner.is_next(Kind.BlockEntry) {
+                    let at = self.scanner.get().end
+                    return try self.indentless_value(at)
+                }
+                let start = try self.scanner.peek_start()
+                self.back()
+                return simple(What.SequenceEnd, start)
+            },
+            IndentlessValue(at) => return try self.indentless_value(at),
+            MappingKey => return try self.mapping_key(),
+            MappingValue => {
+                if try self.scanner.is_next(Kind.Value) {
+                    let at = self.scanner.get().end
+                    if try self.scanner.is_next(Kind.Comment) {
+                        self.state = State.MappingValueComment
+                        return try self.produce()
+                    }
+                    if not (try self.scanner.check([Kind.Key, Kind.Value, Kind.BlockEnd])) {
+                        self.states.push(State.MappingKey)
+                        return try self.node(true, true)
+                    }
+                    self.state = State.MappingKey
+                    return empty_scalar(at)
+                }
+                if try self.scanner.is_next(Kind.Scalar) {
+                    self.states.push(State.MappingKey)
+                    return try self.node(true, true)
+                }
+                self.state = State.MappingKey
+                return empty_scalar(try self.scanner.peek_start())
+            },
+            MappingValueComment => {
+                while try self.scanner.is_next(Kind.Comment) {
+                    self.waiting.push(self.scanner.get())
+                }
+                if try self.scanner.check([Kind.Key, Kind.Value, Kind.BlockEnd]) {
+                    self.state = State.MappingComments
+                    return empty_scalar(try self.scanner.peek_start())
+                }
+                if not self.waiting.is_empty() {
+                    return comment_event(self.waiting.remove(0))
+                }
+                self.states.push(State.MappingKey)
+                return try self.node(true, true)
+            },
+            MappingComments => {
+                if not self.waiting.is_empty() {
+                    return comment_event(self.waiting.remove(0))
+                }
+                self.state = State.MappingKey
+                return try self.produce()
+            },
+            FlowSequenceEntry(first) => return try self.flow_sequence_entry(first),
+            FlowPairKey => {
+                let at = self.scanner.get().end
+                if not (try self.scanner.check([Kind.Value, Kind.FlowEntry, Kind.FlowSequenceEnd])) {
+                    self.states.push(State.FlowPairValue)
+                    return try self.node(false, false)
+                }
+                self.state = State.FlowPairValue
+                return empty_scalar(at)
+            },
+            FlowPairValue => return try self.flow_value(State.FlowPairEnd, Kind.FlowSequenceEnd),
+            FlowPairEnd => {
+                self.state = State.FlowSequenceEntry(false)
+                return simple(What.MappingEnd, try self.scanner.peek_start())
+            },
+            FlowEndComment => {
+                let e = comment_event(self.scanner.get())
+                if not (try self.scanner.is_next(Kind.Comment)) {
+                    self.back()
+                }
+                return e
+            },
+            FlowMappingKey(first) => return try self.flow_mapping_key(first),
+            FlowMappingValue => return try self.flow_value(State.FlowMappingKey(false), Kind.FlowMappingEnd),
+            FlowMappingEmptyValue => {
+                self.state = State.FlowMappingKey(false)
+                return empty_scalar(try self.scanner.peek_start())
+            },
+            Done => return simple(What.StreamEnd, self.scanner.reader.mark()),
+        }
+    }
+
+    fn document_start(mut self) -> Event ! YamlError {
+        while try self.scanner.is_next(Kind.DocumentEnd) {
+            _ = self.scanner.get()
+        }
+        let start = try self.scanner.peek_start()
+        if not (try self.scanner.is_next(Kind.StreamEnd)) {
+            try self.directives()
+            while try self.scanner.is_next(Kind.Comment) {
+                _ = self.scanner.get()
+            }
+            if not (try self.scanner.is_next(Kind.StreamEnd)) {
+                let next = try self.scanner.peek_kind()
+                if next != Kind.DocumentStart {
+                    fail self.error("", none, "expected '<document start>', but found '{next.shown()}'", try self.scanner.peek_start())
+                }
+                _ = self.scanner.get()
+                self.states.push(State.DocumentEnd)
+                self.state = State.DocumentContent
+                return simple(What.DocumentStart, start)
+            }
+        }
+        self.state = State.Done
+        return simple(What.StreamEnd, self.scanner.get().start)
+    }
+
+    fn directives(mut self) ! YamlError {
+        _ = self.handles.remove("!")
+        _ = self.handles.remove("!!")
+        var versioned = false
+        while try self.scanner.is_next(Kind.Directive) {
+            let t = self.scanner.get()
+            if t.text == "YAML" {
+                if versioned {
+                    fail self.error("", none, "found duplicate YAML directive", t.start)
+                }
+                if i32.parse(t.values[0]) != some(1) {
+                    fail self.error("", none, "found incompatible YAML document (version 1.* is required)", t.start)
+                }
+                versioned = true
+            } else if t.text == "TAG" {
+                if self.handles.contains(t.values[0]) {
+                    fail self.error("", none, "duplicate tag handle {t.values[0]}", t.start)
+                }
+                self.handles.insert(t.values[0].copy(), t.values[1].copy())
+            }
+        }
+        for (handle, prefix) in default_handles() {
+            if not self.handles.contains(handle) {
+                self.handles.insert(handle.copy(), prefix.copy())
+            }
+        }
+    }
+
+    // A value, with its anchor and tag. A list can be as far in as the key it belongs to.
+    fn node(mut self, block: bool, indentless: bool) -> Event ! YamlError {
+        if try self.scanner.is_next(Kind.Alias) {
+            let t = self.scanner.get()
+            self.back()
+            return Event { what: What.Alias, start: t.start, anchor: some(t.text.copy()) }
+        }
+        var start: Mark? = none
+        var tag_mark = Mark()
+        var anchor: String? = none
+        var tag: Token? = none
+        for _ in 0..2 {
+            let next = try self.scanner.peek_kind()
+            if next == Kind.Anchor and anchor == none {
+                let t = self.scanner.get()
+                start = some(start ?? t.start)
+                anchor = some(t.text.copy())
+            } else if next == Kind.Tag and tag == none {
+                let t = self.scanner.get()
+                start = some(start ?? t.start)
+                tag_mark = t.start
+                tag = some(t)
+            }
+        }
+        var whole: String? = none
+        if let t = tag {
+            if t.has_handle {
+                let prefix = self.handles.find(t.text) else {
+                    fail self.error("while parsing a node", start, "found undefined tag handle {t.text}", tag_mark)
+                }
+                whole = some("{prefix}{t.rest}")
+            } else {
+                whole = some(t.rest.copy())
+            }
+        }
+        let begin = if let s = start { s } else { try self.scanner.peek_start() }
+        let implicit = whole == none or whole == some(String("!"))
+        let next = try self.scanner.peek_kind()
+        var e = Event { what: What.Scalar, start: begin, anchor: anchor.copy(), tag: whole.copy(), plain: implicit }
+        if indentless and next == Kind.BlockEntry {
+            e.what = What.SequenceStart
+            self.state = State.IndentlessKey
+        } else if next == Kind.Scalar {
+            let t = self.scanner.get()
+            e.plain = (t.plain and whole == none) or whole == some(String("!"))
+            e.text = t.text.copy()
+            self.back()
+        } else if next == Kind.FlowSequenceStart {
+            e.what = What.SequenceStart
+            e.flow = true
+            self.marks.push(self.scanner.get().start)
+            self.state = State.FlowSequenceEntry(true)
+        } else if next == Kind.FlowMappingStart {
+            e.what = What.MappingStart
+            e.flow = true
+            self.marks.push(self.scanner.get().start)
+            self.state = State.FlowMappingKey(true)
+        } else if block and next == Kind.BlockSequenceStart {
+            e.what = What.SequenceStart
+            self.marks.push(self.scanner.get().start)
+            self.state = State.SequenceKey
+        } else if block and next == Kind.BlockMappingStart {
+            e.what = What.MappingStart
+            self.marks.push(self.scanner.get().start)
+            self.state = State.MappingKey
+        } else if anchor != none or whole != none {
+            self.back()
+        } else {
+            let context = if block { "while parsing a block node" } else { "while parsing a flow node" }
+            fail self.error(context, some(begin), "expected the node content, but found '{next.shown()}'", try self.scanner.peek_start())
+        }
+        return e
+    }
+
+    // The end of a collection, or the error that something else is there.
+    fn block_end(mut self, what: What, context: str) -> Event ! YamlError {
+        let next = try self.scanner.peek_kind()
+        let mark = self.marks.pop()
+        if next != Kind.BlockEnd {
+            fail self.error(context, mark, "expected <block end>, but found '{next.shown()}'", try self.scanner.peek_start())
+        }
+        let start = self.scanner.get().start
+        self.back()
+        return simple(what, start)
+    }
+
+    fn sequence_key(mut self) -> Event ! YamlError {
+        if try self.scanner.is_next(Kind.BlockEntry) {
+            let at = self.scanner.get().end
+            return try self.sequence_value(at)
+        }
+        return try self.block_end(What.SequenceEnd, "while parsing a block collection")
+    }
+
+    fn sequence_value(mut self, at: Mark) -> Event ! YamlError {
+        if try self.scanner.is_next(Kind.Comment) {
+            self.state = State.SequenceValue(at)
+            return comment_event(self.scanner.get())
+        }
+        if not (try self.scanner.check([Kind.BlockEntry, Kind.BlockEnd])) {
+            self.states.push(State.SequenceKey)
+            return try self.node(true, false)
+        }
+        self.state = State.SequenceKey
+        return empty_scalar(at)
+    }
+
+    fn indentless_value(mut self, at: Mark) -> Event ! YamlError {
+        if try self.scanner.is_next(Kind.Comment) {
+            self.state = State.IndentlessValue(at)
+            return comment_event(self.scanner.get())
+        }
+        if not (try self.scanner.check([Kind.BlockEntry, Kind.Key, Kind.Value, Kind.BlockEnd])) {
+            self.states.push(State.IndentlessKey)
+            return try self.node(true, false)
+        }
+        self.state = State.IndentlessKey
+        return empty_scalar(at)
+    }
+
+    fn mapping_key(mut self) -> Event ! YamlError {
+        if try self.scanner.is_next(Kind.Key) {
+            let at = self.scanner.get().end
+            if not (try self.scanner.check([Kind.Key, Kind.Value, Kind.BlockEnd])) {
+                self.states.push(State.MappingValue)
+                return try self.node(true, true)
+            }
+            self.state = State.MappingValue
+            return empty_scalar(at)
+        }
+        return try self.block_end(What.MappingEnd, "while parsing a block mapping")
+    }
+
+    // Goes past the `,` before an entry. True if a comment comes after it, which is given first.
+    fn flow_comma(mut self, context: str, close: str) -> bool ! YamlError {
+        let next = try self.scanner.peek_kind()
+        if next != Kind.FlowEntry {
+            let mark = self.marks.pop()
+            fail self.error(context, mark, "expected ',' or '{close}', but got {next.shown()}", try self.scanner.peek_start())
+        }
+        _ = self.scanner.get()
+        return try self.scanner.is_next(Kind.Comment)
+    }
+
+    fn flow_end(mut self, what: What) -> Event ! YamlError {
+        let start = self.scanner.get().start
+        _ = self.marks.pop()
+        if try self.scanner.is_next(Kind.Comment) {
+            self.state = State.FlowEndComment
+        } else {
+            self.back()
+        }
+        return simple(what, start)
+    }
+
+    fn flow_sequence_entry(mut self, first: bool) -> Event ! YamlError {
+        if not (try self.scanner.is_next(Kind.FlowSequenceEnd)) {
+            if not first and (try self.flow_comma("while parsing a flow sequence", "]")) {
+                self.state = State.FlowSequenceEntry(true)
+                return comment_event(self.scanner.get())
+            }
+            if try self.scanner.is_next(Kind.Key) {
+                self.state = State.FlowPairKey
+                return Event { what: What.MappingStart, start: try self.scanner.peek_start(), plain: true, flow: true }
+            }
+            if not (try self.scanner.is_next(Kind.FlowSequenceEnd)) {
+                self.states.push(State.FlowSequenceEntry(false))
+                return try self.node(false, false)
+            }
+        }
+        return try self.flow_end(What.SequenceEnd)
+    }
+
+    fn flow_mapping_key(mut self, first: bool) -> Event ! YamlError {
+        if not (try self.scanner.is_next(Kind.FlowMappingEnd)) {
+            if not first and (try self.flow_comma("while parsing a flow mapping", "\}")) {
+                self.state = State.FlowMappingKey(true)
+                return comment_event(self.scanner.get())
+            }
+            if try self.scanner.is_next(Kind.Key) {
+                let at = self.scanner.get().end
+                if not (try self.scanner.check([Kind.Value, Kind.FlowEntry, Kind.FlowMappingEnd])) {
+                    self.states.push(State.FlowMappingValue)
+                    return try self.node(false, false)
+                }
+                self.state = State.FlowMappingValue
+                return empty_scalar(at)
+            }
+            if not (try self.scanner.is_next(Kind.FlowMappingEnd)) {
+                self.states.push(State.FlowMappingEmptyValue)
+                return try self.node(false, false)
+            }
+        }
+        return try self.flow_end(What.MappingEnd)
+    }
+
+    fn flow_value(mut self, after: State, close: Kind) -> Event ! YamlError {
+        if not (try self.scanner.is_next(Kind.Value)) {
+            self.state = after
+            return empty_scalar(try self.scanner.peek_start())
+        }
+        let at = self.scanner.get().end
+        if not (try self.scanner.check([Kind.FlowEntry, close])) {
+            self.states.push(after)
+            return try self.node(false, false)
+        }
+        self.state = after
+        return empty_scalar(at)
+    }
+}
+
+// Nodes.
+
+struct Composer {
+    parser: Parser
+    tree: Tree
+    /// Comments that wait for the node they belong to.
+    block: List<Comment>
+    inline: List<Comment>
+    anchors: Map<String, usize>
+    /// The collections that aren't finished yet.
+    open: List<usize>
+}
+
+impl Composer {
+    fn error(self, context: str, context_mark: Mark?, problem: String, at: Mark) -> YamlError {
+        return self.parser.scanner.in_order(marked(self.parser.scanner.reader.runes, Fault.Composer, context, context_mark, problem, at))
+    }
+
+    fn collect(mut self, inline: bool) ! YamlError {
+        while (try self.parser.peek()) == What.Comment and (self.parser.current?.comment == some(CommentKind.Inline)) == inline {
+            let e = try self.parser.get()
+            let c = Comment { kind: e.comment, text: e.text.copy() }
+            if inline {
+                self.inline.push(c)
+            } else {
+                self.block.push(c)
+            }
+        }
+    }
+
+    fn take_block(mut self) -> List<Comment> {
+        let out = self.block.copy()
+        self.block.clear()
+        return out
+    }
+
+    fn take_inline(mut self) -> List<Comment> ! YamlError {
+        try self.collect(true)
+        let out = self.inline.copy()
+        self.inline.clear()
+        return out
+    }
+
+    fn document(mut self) ! YamlError {
+        _ = try self.parser.get()
+        if (try self.parser.peek()) == What.StreamEnd {
+            return
+        }
+        try self.collect(false)
+        if (try self.parser.peek()) == What.StreamEnd {
+            // Only comments.
+            let only = self.tree.add(COMMENT_TAG, Content.Mapping([]))
+            let comments = self.take_block()
+            self.tree.nodes[only].above = some(comments)
+            self.tree.root = some(only)
+            return
+        }
+        _ = try self.parser.get()
+        let root = try self.node()
+        try self.collect(false)
+        let below = self.take_block()
+        self.tree.nodes[root].below = below
+        self.tree.root = some(root)
+        _ = try self.parser.get()
+        if (try self.parser.peek()) != What.StreamEnd {
+            let e = try self.parser.get()
+            fail self.error("expected a single document in the stream", some(self.tree.nodes[root].mark), "but found another document", e.start)
+        }
+    }
+
+    fn node(mut self) -> usize ! YamlError {
+        try self.collect(false)
+        if (try self.parser.peek()) == What.Alias {
+            let e = try self.parser.get()
+            let name = e.anchor ?? ""
+            let at = self.anchors.get(name) else fail self.error("", none, "found undefined alias {name}", e.start)
+            if self.open.contains(at) {
+                self.tree.nodes[at].recursive = true
+            }
+            // Comments on an alias are dropped.
+            self.block.clear()
+            _ = try self.take_inline()
+            return at
+        }
+        if i32.wrap(self.open.len()) > DEEPEST {
+            fail self.parser.scanner.in_order(plain_error("Nesting Depth exceeded max {DEEPEST}"))
+        }
+        let e = try self.parser.get()
+        let at = self.tree.add("", Content.Scalar(e.text.copy()))
+        self.tree.nodes[at].mark = e.start
+        let given = e.tag ?? "!"
+        if given == "!" {
+            self.tree.nodes[at].tag = match e.what {
+                SequenceStart => String(SEQ_TAG),
+                MappingStart => String(MAP_TAG),
+                _ => String(if e.plain { resolve(e.text) } else { STR_TAG }),
+            }
+        } else {
+            let tag = encoded(given)
+            if tag.starts_with(TAG) and not is_standard(tag) {
+                fail self.error("", none, "Global tag is not allowed: {given}", e.start)
+            }
+            self.tree.nodes[at].tag = tag
+        }
+        if let name = e.anchor {
+            self.anchors.insert(name.copy(), at)
+        }
+        if e.what == What.Scalar {
+            let above = self.take_block()
+            self.tree.nodes[at].above = some(above)
+            let beside = try self.take_inline()
+            self.tree.nodes[at].beside = beside
+            return at
+        }
+        if e.flow {
+            let above = self.take_block()
+            self.tree.nodes[at].above = some(above)
+        }
+        self.open.push(at)
+        if e.what == What.SequenceStart {
+            var items: List<usize> = []
+            loop {
+                try self.collect(false)
+                if (try self.parser.peek()) == What.SequenceEnd {
+                    break
+                }
+                items.push(try self.node())
+            }
+            self.tree.nodes[at].content = Content.Sequence(items)
+        } else {
+            var pairs: List<(usize, usize)> = []
+            loop {
+                try self.collect(false)
+                if (try self.parser.peek()) == What.MappingEnd {
+                    break
+                }
+                let key = try self.node()
+                if self.tree.nodes[key].tag == MERGE_TAG {
+                    self.tree.nodes[at].merged = true
+                }
+                pairs.push((key, try self.node()))
+            }
+            self.tree.nodes[at].content = Content.Mapping(pairs)
+        }
+        _ = self.open.pop()
+        _ = try self.parser.get()
+        let beside = try self.take_inline()
+        self.tree.nodes[at].beside = beside
+        return at
+    }
+}
+
+fn is_standard(tag: String) -> bool {
+    return match tag {
+        NULL_TAG | BOOL_TAG | INT_TAG | FLOAT_TAG | BINARY_TAG | TIMESTAMP_TAG | STR_TAG | SEQ_TAG | MAP_TAG | SET_TAG | OMAP_TAG | PAIRS_TAG | MERGE_TAG | YAML_TAG => true,
+        _ => false,
+    }
+}
+
+// A tag with what a URI can't have escaped.
+fn encoded(tag: String) -> String {
+    var out = String()
+    for b in tag.to_bytes() {
+        let r = rune(b)
+        if b < 128 and (is_name(r) or is_in(r, ".!~*'()@:$&,;=[]/")) {
+            out.push(r)
+        } else {
+            out.push_str("%{b:02X}")
+        }
+    }
+    return out
+}
+
+// What a plain scalar means.
+
+// Goes over one text from the front, for the patterns below.
+struct Cursor {
+    bytes: List<u8>
+    at: usize = 0
+}
+
+impl Cursor {
+    fn next(self) -> u8 {
+        return if self.at < self.bytes.len() { self.bytes[self.at] } else { 0u8 }
+    }
+
+    fn is_done(self) -> bool {
+        return self.at == self.bytes.len()
+    }
+
+    fn eat(mut self, options: str) -> bool {
+        let b = self.next()
+        if b == 0 or b > 127 or not is_in(rune(b), options) {
+            return false
+        }
+        self.at += 1
+        return true
+    }
+
+    fn eat_all(mut self, options: str) -> i32 {
+        var n = 0
+        while self.eat(options) {
+            n += 1
+        }
+        return n
+    }
+
+    // `[eE][-+]?[0-9]+`, if it's there. False if it's there and broken.
+    fn exponent(mut self) -> bool {
+        if not self.eat("eE") {
+            return true
+        }
+        _ = self.eat("-+")
+        return self.eat_all(DIGITS) > 0
+    }
+
+    // `(:[0-5]?[0-9])+`
+    fn sixties(mut self) -> bool {
+        var n = 0
+        while self.eat(":") {
+            let small = self.next() < b'6'
+            let digits = self.eat_all(DIGITS)
+            if digits == 0 or digits > 2 or (digits == 2 and not small) {
+                return false
+            }
+            n += 1
+        }
+        return n > 0
+    }
+}
+
+const DIGITS: str = "0123456789"
+const NUMBER: str = "0123456789_"
+
+fn cursor(text: String) -> Cursor {
+    return Cursor { bytes: text.to_bytes() }
+}
+
+fn is_int(text: String) -> bool {
+    var c = cursor(text)
+    _ = c.eat("-+")
+    let start = c.at
+    if c.eat("0") {
+        if c.is_done() {
+            return true
+        }
+        if c.eat("b") {
+            _ = c.eat_all("_")
+            return c.eat("01") and c.eat_all("01_") >= 0 and c.is_done()
+        }
+        if c.eat("x") {
+            _ = c.eat_all("_")
+            return c.eat("0123456789abcdefABCDEF") and c.eat_all("0123456789abcdefABCDEF_") >= 0 and c.is_done()
+        }
+        _ = c.eat_all("_")
+        return c.eat("01234567") and c.eat_all("01234567_") >= 0 and c.is_done()
+    }
+    c.at = start
+    if not c.eat("123456789") {
+        return false
+    }
+    _ = c.eat_all(NUMBER)
+    return c.is_done() or (c.sixties() and c.is_done())
+}
+
+fn is_float(text: String) -> bool {
+    var c = cursor(text)
+    let signed = c.eat("-+")
+    let start = c.at
+    if c.eat(".") {
+        if c.eat_all(NUMBER) > 0 {
+            return c.exponent() and c.is_done()
+        }
+        let word = text[start + 1..].copy()
+        return ["inf", "Inf", "INF"].any(|w| w == word) or (not signed and ["nan", "NaN", "NAN"].any(|w| w == word))
+    }
+    if not c.eat(DIGITS) {
+        return false
+    }
+    _ = c.eat_all(NUMBER)
+    let sixty = c.next() == b':'
+    if sixty and not c.sixties() {
+        return false
+    }
+    if c.eat(".") {
+        _ = c.eat_all(NUMBER)
+        return (sixty or c.exponent()) and c.is_done()
+    }
+    return not sixty and (c.next() == b'e' or c.next() == b'E') and c.exponent() and c.is_done()
+}
+
+// The parts of a date: year, month, day, and for one with a time the hour, minute, seconds with
+// their fraction, and the offset from UTC in minutes.
+struct Moment {
+    date: (i32, i32, i32)
+    hour: i32 = 0
+    minute: i32 = 0
+    seconds: String = "0"
+    offset: i32 = 0
+    is_timed: bool = false
+    /// Whether the month and day have two digits, which a date without a time needs to be one.
+    is_full: bool = false
+}
+
+fn number_between(c: mut Cursor, least: usize, most: usize) -> i32? {
+    var n: usize = 0
+    var value = 0
+    while n < most and c.next() >= b'0' and c.next() <= b'9' {
+        value = value * 10 + i32(c.next()) - 48
+        c.at += 1
+        n += 1
+    }
+    return if n < least { none } else { some(value) }
+}
+
+fn read_moment(text: String) -> Moment? {
+    var c = cursor(text)
+    let year = number_between(mut c, 4, 4) else return none
+    if not c.eat("-") {
+        return none
+    }
+    let month = number_between(mut c, 1, 2) else return none
+    if not c.eat("-") {
+        return none
+    }
+    let day = number_between(mut c, 1, 2) else return none
+    var m = Moment { date: (year, month, day), is_full: text.len() == 10 }
+    if c.is_done() {
+        return some(m)
+    }
+    m.is_timed = true
+    if not c.eat("Tt") and c.eat_all(" \t") == 0 {
+        return none
+    }
+    m.hour = number_between(mut c, 1, 2) ?? -1
+    if m.hour < 0 or not c.eat(":") {
+        return none
+    }
+    m.minute = number_between(mut c, 2, 2) ?? -1
+    if m.minute < 0 or not c.eat(":") {
+        return none
+    }
+    let from = c.at
+    if number_between(mut c, 2, 2) == none {
+        return none
+    }
+    if c.eat(".") {
+        _ = c.eat_all(DIGITS)
+    }
+    m.seconds = text[from..c.at].copy()
+    _ = c.eat_all(" \t")
+    let sign = c.next()
+    if c.eat("Z") {
+        return if c.is_done() { some(m) } else { none }
+    }
+    if c.eat("-+") {
+        let hours = number_between(mut c, 1, 2) else return none
+        var minutes = 0
+        if c.eat(":") {
+            minutes = number_between(mut c, 2, 2) ?? -1
+            if minutes < 0 {
+                return none
+            }
+        }
+        // Java takes an offset that can't be for UTC.
+        if hours < 24 and minutes < 60 {
+            m.offset = (hours * 60 + minutes) * (if sign == b'-' { -1 } else { 1 })
+        }
+    } else if text.ends_with(" ") or text.ends_with("\t") {
+        // Only an offset can come after a space.
+        return none
+    }
+    return if c.is_done() { some(m) } else { none }
+}
+
+/// The tag of a plain scalar.
+pub fn resolve(text: String) -> str {
+    if text.is_empty() {
+        return NULL_TAG
+    }
+    let first = rune(text.byte_at(0))
+    let units = text.utf16_len()
+    if is_in(first, "yYnNtTfFoO") {
+        if is_true(text) or is_false(text) {
+            return BOOL_TAG
+        }
+    } else if (is_digit(first) or is_in(first, "-+.")) and units <= 1024 {
+        if is_int(text) {
+            return INT_TAG
+        }
+        if is_float(text) {
+            return FLOAT_TAG
+        }
+        if units <= 50 {
+            if let m = read_moment(text) {
+                if m.is_timed or m.is_full {
+                    return TIMESTAMP_TAG
+                }
+            }
+        }
+    }
+    return match text {
+        "<<" => MERGE_TAG,
+        "~" | "null" | "Null" | "NULL" | " " => NULL_TAG,
+        "!" | "&" | "*" => YAML_TAG,
+        _ => STR_TAG,
+    }
+}
+
+fn is_true(text: String) -> bool {
+    return ["yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON"].any(|w| w == text)
+}
+
+fn is_false(text: String) -> bool {
+    return ["no", "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF"].any(|w| w == text)
+}
+
+/// What a scalar tagged a truth value is. Text that isn't one is null.
+pub fn bool_of(text: String) -> bool? {
+    return match text.to_lower_root() {
+        "yes" | "true" | "on" => some(true),
+        "no" | "false" | "off" => some(false),
+        _ => none,
+    }
+}
+
+/// A number, with Java's type for it.
+pub enum Number {
+    Int(i32)
+    Long(i64)
+    /// One that needs a `BigInteger`, in decimal.
+    Big(String)
+    Double(f64)
+    /// Nothing but signs and `_`.
+    Empty
+    /// What Java's `NumberFormatException` says.
+    Bad(String)
+}
+
+/// What a scalar tagged an integer is.
+pub fn int_of(text: String) -> Number {
+    var digits = text.replace("_", "")
+    if digits.is_empty() {
+        return Number.Empty
+    }
+    let negative = digits.starts_with("-")
+    if negative or digits.starts_with("+") {
+        digits = digits[1..].copy()
+    }
+    if digits == "0" {
+        return Number.Int(0)
+    }
+    if digits.starts_with("0b") {
+        return sized(negative, digits[2..].copy(), 2)
+    }
+    if digits.starts_with("0x") {
+        return sized(negative, digits[2..].copy(), 16)
+    }
+    if digits.starts_with("0") {
+        return sized(negative, digits[1..].copy(), 8)
+    }
+    if not digits.contains(":") {
+        return sized(negative, digits, 10)
+    }
+    var value = 0
+    var each = 1
+    let parts = digits.split(":")
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i].copy()
+        let n = i64.parse(part) else return Number.Bad(not_a_number(part, 10))
+        value = i32.wrap(i64(value) + n * i64(each))
+        each *= 60
+    }
+    return sized(negative, "{value}", 10)
+}
+
+fn not_a_number(text: String, radix: u32) -> String {
+    let under = if radix == 10 { String() } else { " under radix {radix}" }
+    return "For input string: \"{text}\"{under}"
+}
+
+// The smallest of Java's types that holds it, by the count of its digits first.
+fn sized(negative: bool, digits: String, radix: u32) -> Number {
+    let (most_int, most_long): (usize, usize) = match radix {
+        2 => (31, 63),
+        8 => (11, 21),
+        10 => (10, 19),
+        _ => (8, 16),
+    }
+    let text = if negative { "-{digits}" } else { digits.copy() }
+    if digits.len() <= most_int {
+        if let n = i32.parse_radix(text, radix) {
+            return Number.Int(n)
+        }
+    }
+    if digits.len() <= most_long {
+        if let n = i64.parse_radix(text, radix) {
+            return Number.Long(n)
+        }
+    }
+    let n = BigInt.parse_radix(text, radix) else return Number.Bad(not_a_number(text, radix))
+    return Number.Big("{n}")
+}
+
+/// What a scalar tagged a float is.
+pub fn float_of(text: String) -> Number {
+    var digits = text.replace("_", "")
+    if digits.is_empty() {
+        return Number.Empty
+    }
+    let sign = if digits.starts_with("-") { -1.0 } else { 1.0 }
+    if digits.starts_with("-") or digits.starts_with("+") {
+        digits = digits[1..].copy()
+    }
+    match digits.to_lower_root() {
+        ".inf" => return Number.Double(sign * f64.INFINITY),
+        ".nan" => return Number.Double(f64.NAN),
+        _ => {},
+    }
+    if not digits.contains(":") {
+        let d = f64.parse(digits) else return Number.Bad(not_a_number(digits, 10))
+        return Number.Double(d * sign)
+    }
+    var value = 0.0
+    var each = 1
+    let parts = digits.split(":")
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i].copy()
+        let d = f64.parse(part) else return Number.Bad(not_a_number(part, 10))
+        value += d * f64(each)
+        each *= 60
+    }
+    return Number.Double(sign * value)
+}
+
+/// What a scalar tagged a date is, in milliseconds since 1970, or `none` if it isn't one.
+pub fn millis_of(text: String) -> i64? {
+    let m = read_moment(text) else return none
+    let (year, month, day) = m.date
+    let seconds = f64.parse(m.seconds) ?? 0.0
+    let whole = i64.saturate(seconds.floor())
+    let part = i64.round((seconds - seconds.floor()) * 1000.0)
+    let minutes = days_from(year, month, day) * 1440 + i64(m.hour) * 60 + i64(m.minute) - i64(m.offset)
+    return some((minutes * 60 + whole) * 1000 + part)
+}
+
+// Days since 1970. A month or a day past the last one goes on into the next, as Java's calendar
+// has it.
+fn days_from(year: i32, month: i32, day: i32) -> i64 {
+    let months = i64(year) * 12 + i64(month) - 1 - 2
+    let y = months.floor_div(12)
+    let m = months.floor_mod(12)
+    let era = y.floor_div(400)
+    let of_era = y.floor_mod(400)
+    let of_year = (153 * m + 2) / 5 + i64(day) - 1
+    return era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+/// The bytes of a file as Java's reader gives them to Bukkit: a U+FFFD for what isn't UTF-8, and
+/// every line ended by `\n`.
+pub fn text_of_file(bytes: List<u8>) -> String {
+    var out = String()
+    let text = decode_lossy(bytes, 0, bytes.len())
+    for line in text.lines() {
+        out.push_str(line)
+        out.push('\n')
+    }
+    return out
+}

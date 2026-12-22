@@ -1,0 +1,2362 @@
+module jrt.config
+
+import std.bigint.{BigInt}
+import std.bytes
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BIG_INTEGER, BOOLEAN, BYTE, BYTE_ARRAY, CHARACTER, CLASS_CAST_EXCEPTION, COMPOSER_EXCEPTION, CONFIGURATION_SERIALIZABLE, CONSTRUCTOR_EXCEPTION, CRAFT_SERVER, DOUBLE, FILE_CONFIGURATION, FILE_CONFIGURATION_OPTIONS, FILE_NOT_FOUND_EXCEPTION, FLOAT, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, INVALID_CONFIGURATION_EXCEPTION, IOEXCEPTION, ITERATOR, LINKED_HASH_MAP, LINKED_HASH_SET, LIST, LOCATION, LONG, MAP, MEMORY_CONFIGURATION, MEMORY_CONFIGURATION_OPTIONS, MEMORY_SECTION, NO_SUCH_METHOD_ERROR, NUMBER, NUMBER_FORMAT_EXCEPTION, OBJECT_ARRAY, PARSER_EXCEPTION, READER_EXCEPTION, SCANNER_EXCEPTION, SECTION_PATH_DATA, SET, SHORT, STRING, UUID, YAML_CONFIGURATION, YAML_CONFIGURATION_OPTIONS, YAML_EXCEPTION}
+import jrt.data.{Data}
+
+import jrt.game.{log_thrown}
+import jrt.host.{FileError}
+import jrt.locations.{X, YAW, get_world, new_location}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long, hash_of, new_table, same, table_entries, text_of}
+import jrt.streams_io.{read_text}
+import jrt.table.{Table}
+import jrt.vm.{CAUSE, MESSAGE, Vm, absent, char_text}
+import jrt.yaml_read.{BINARY_TAG, BOOL_TAG, Comment, CommentKind, Content, FLOAT_TAG, Fault, INT_TAG, MAP_TAG, MERGE_TAG, NULL_TAG, Number, OMAP_TAG, PAIRS_TAG, SEQ_TAG, SET_TAG, STR_TAG, TIMESTAMP_TAG, Tree, YamlError, bool_of, float_of, int_of, millis_of, parse, plain_error, text_of_file}
+import jrt.yaml_write.{Layout, date_text, string_scalar, write}
+
+// Bukkit's configurations: a tree of sections, each a map from a key to a value, that a path such
+// as `homes.alex.x` goes through, over the defaults, which are a configuration of their own. Reading
+// and writing the YAML is in `jrt.yaml_read` and `jrt.yaml_write`. Here its nodes become objects,
+// and objects its nodes.
+
+// Where a section keeps its references. A configuration has the last two as well.
+const ROOT: usize = 0
+const PARENT: usize = 1
+const NAME: usize = 2
+const PATH: usize = 3
+const DEFAULTS: usize = 4
+const OPTIONS: usize = 5
+
+// Where what's under a key is.
+const VALUE: usize = 0
+const ABOVE: usize = 1
+const BESIDE: usize = 2
+
+// Where the options are, references and then numbers.
+const OWNER: usize = 0
+const HEADER: usize = 1
+const FOOTER: usize = 2
+const SEPARATOR: usize = 0
+const COPIES_DEFAULTS: usize = 1
+const KEEPS_COMMENTS: usize = 2
+const INDENT: usize = 3
+const WIDTH: usize = 4
+const LIMIT: usize = 5
+
+const UUID_TAG: str = "tag:yaml.org,2002:java.util.UUID"
+
+/// How deep sections can go before it's one that holds itself, where Java's stack would run out.
+const DEEPEST: i32 = 500
+
+// Constructors.
+
+fn set_up(vm: mut Vm, this: Ref, root: Ref, parent: Ref, name: String, path: String) {
+    vm.put_r(this, ROOT, root)
+    vm.put_r(this, PARENT, parent)
+    let own_name = vm.new_text(name.copy())
+    vm.put_r(this, NAME, own_name)
+    let own_path = vm.new_text(path.copy())
+    vm.put_r(this, PATH, own_path)
+    vm.objects[usize(this.id)].data = Data.Table(Table.new(true, -1))
+}
+
+//@ org/bukkit/configuration/MemorySection.<init>()V
+//@ org/bukkit/configuration/MemoryConfiguration.<init>()V
+//@ org/bukkit/configuration/file/FileConfiguration.<init>()V
+//@ org/bukkit/configuration/file/YamlConfiguration.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    set_up(mut vm, this, this, NULL, "", "")
+    if not vm.is_a(this, MEMORY_CONFIGURATION) {
+        return
+    }
+    var class = MEMORY_CONFIGURATION_OPTIONS
+    if vm.is_a(this, YAML_CONFIGURATION) {
+        class = YAML_CONFIGURATION_OPTIONS
+    } else if vm.is_a(this, FILE_CONFIGURATION) {
+        class = FILE_CONFIGURATION_OPTIONS
+    }
+    let settings = vm.new_object(class)
+    vm.put_r(settings, OWNER, this)
+    vm.put_i(settings, SEPARATOR, 46)
+    if class != MEMORY_CONFIGURATION_OPTIONS {
+        vm.put_i(settings, KEEPS_COMMENTS, 1)
+    }
+    if class == YAML_CONFIGURATION_OPTIONS {
+        vm.put_i(settings, INDENT, 2)
+        vm.put_i(settings, WIDTH, 80)
+        vm.put_i(settings, LIMIT, i32.MAX)
+    }
+    vm.put_r(this, OPTIONS, settings)
+}
+
+//@ org/bukkit/configuration/MemoryConfiguration.<init>(Lorg/bukkit/configuration/Configuration;)V
+//@ org/bukkit/configuration/file/FileConfiguration.<init>(Lorg/bukkit/configuration/Configuration;)V
+pub fn init_with(vm: mut Vm, this: Ref, defaults: Ref) ! Thrown {
+    init(mut vm, this)
+    let checked = try vm.cast(defaults, MEMORY_SECTION)
+    vm.put_r(this, DEFAULTS, checked)
+}
+
+//@ org/bukkit/configuration/MemorySection.<init>(Lorg/bukkit/configuration/ConfigurationSection;Ljava/lang/String;)V
+pub fn init_inside(vm: mut Vm, this: Ref, parent: Ref, path: Ref) ! Thrown {
+    if parent == NULL {
+        fail refused(mut vm, "Parent cannot be null")
+    }
+    let name = try path_text(mut vm, path)
+    let root = vm.peek_r(parent, ROOT)
+    let place = child_path(vm, parent, name, root)
+    set_up(mut vm, this, root, parent, name, place)
+}
+
+fn new_config(vm: mut Vm, class: i32) -> Ref {
+    let o = vm.new_object(class)
+    init(mut vm, o)
+    return o
+}
+
+// Small helpers.
+
+fn refused(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+fn path_text(vm: mut Vm, path: Ref) -> String ! Thrown {
+    if path == NULL {
+        fail refused(mut vm, "Path cannot be null")
+    }
+    return try vm.text(path)
+}
+
+fn is_section(vm: Vm, o: Ref) -> bool {
+    return vm.is_a(o, MEMORY_SECTION)
+}
+
+fn options_of(vm: Vm, section: Ref) -> Ref {
+    return vm.peek_r(vm.peek_r(section, ROOT), OPTIONS)
+}
+
+fn separator(vm: Vm, section: Ref) -> String {
+    return char_text(vm.peek_i(options_of(vm, section), SEPARATOR))
+}
+
+fn copies_defaults(vm: Vm, section: Ref) -> bool {
+    return vm.peek_i(options_of(vm, section), COPIES_DEFAULTS) != 0
+}
+
+// The text of a string the library made.
+fn own_text(vm: Vm, o: Ref) -> String {
+    if let Text(s) = vm.objects[usize(o.id)].data {
+        return s.text.copy()
+    }
+    return ""
+}
+
+/// An object as `toString` shows it, and null as `null`.
+fn shown(vm: mut Vm, o: Ref) -> String ! Thrown {
+    if o == NULL {
+        return "null"
+    }
+    let text = match try vm.class_of(o) {
+        STRING => try vm.text(o),
+        INTEGER | SHORT | BYTE => "{vm.peek_i(o, 0)}",
+        LONG => "{vm.peek_l(o, 0)}",
+        DOUBLE => "{vm.peek_d(o, 0)}",
+        FLOAT => "{vm.peek_f(o, 0)}",
+        BOOLEAN => "{vm.peek_i(o, 0) != 0}",
+        CHARACTER => char_text(vm.peek_i(o, 0)),
+        _ => try text_of(mut vm, o),
+    }
+    return text
+}
+
+// Tables whose keys are text, which need no `hashCode` or `equals` of another class.
+
+fn find_node(vm: Vm, table: Ref, key: String) -> i32 {
+    if let Table(t) = vm.objects[usize(table.id)].data {
+        var node = t.first(key.java_hash())
+        while node >= 0 {
+            let k = t.key(node)
+            if k != NULL {
+                if let Text(s) = vm.objects[usize(k.id)].data {
+                    if s.text == key {
+                        return node
+                    }
+                }
+            }
+            node = t.next_same(node)
+        }
+    }
+    return -1
+}
+
+fn find_named(vm: Vm, table: Ref, key: String) -> Ref {
+    let node = find_node(vm, table, key)
+    if node >= 0 {
+        if let Table(t) = vm.objects[usize(table.id)].data {
+            return t.value(node)
+        }
+    }
+    return NULL
+}
+
+/// Puts a value under a text key in a map the library made.
+pub fn put_named(vm: mut Vm, table: Ref, key: String, value: Ref) {
+    let node = find_node(vm, table, key)
+    let name = if node < 0 { vm.new_text(key.copy()) } else { NULL }
+    if let Table(t) = mut vm.objects[usize(table.id)].data {
+        if node >= 0 {
+            t.set_value(node, value)
+        } else {
+            _ = t.insert(key.java_hash(), name, value, false)
+        }
+    }
+}
+
+// Whether it's an array of objects, of any class. The library's own kinds don't extend each other.
+fn is_object_array(vm: Vm, o: Ref) -> bool {
+    let name = vm.classes[usize.wrap(vm.objects[usize(o.id)].class)].name.copy()
+    return name.starts_with("[L") or name.starts_with("[[")
+}
+
+// What a list, an array or a set has in it, whatever its class.
+fn elements(vm: mut Vm, o: Ref) -> List<Ref> ! Thrown {
+    match vm.objects[usize(o.id)].data {
+        Items(xs) => return xs.list.copy(),
+        Refs(xs) => {
+            // Some collections keep their own order in one of these, so only an array is read as it is.
+            if is_object_array(vm, o) {
+                return xs.copy()
+            }
+        },
+        Table(_) => {
+            var keys: List<Ref> = []
+            for (k, _) in try table_entries(vm, o) {
+                keys.push(k)
+            }
+            return keys
+        },
+        _ => {},
+    }
+    let each = if vm.is_a(o, ITERATOR) { o } else { try (vm.hooks.iterator)(mut vm, o) }
+    var out: List<Ref> = []
+    while (try (vm.hooks.has_next)(mut vm, each)) != 0 {
+        out.push(try (vm.hooks.next)(mut vm, each))
+    }
+    return out
+}
+
+fn pairs_of(vm: mut Vm, map: Ref) -> List<(Ref, Ref)> ! Thrown {
+    if let Table(_) = vm.objects[usize(map.id)].data {
+        return try table_entries(vm, map)
+    }
+    let entries = try (vm.hooks.entry_set)(mut vm, map)
+    var out: List<(Ref, Ref)> = []
+    for e in try elements(mut vm, entries) {
+        let k = try (vm.hooks.get_key)(mut vm, e)
+        let v = try (vm.hooks.get_value)(mut vm, e)
+        out.push((k, v))
+    }
+    return out
+}
+
+// Paths.
+
+// The path of `name` in `section`, from `above` down.
+fn child_path(vm: Vm, section: Ref, name: String, above: Ref) -> String {
+    let dot = separator(vm, section)
+    var out = name.copy()
+    var at = section
+    while at != NULL and at != above {
+        let own_name = own_text(vm, vm.peek_r(at, NAME))
+        out = if out.is_empty() { own_name } else { "{own_name}{dot}{out}" }
+        at = vm.peek_r(at, PARENT)
+    }
+    return out
+}
+
+enum Place {
+    Nothing
+    Whole(Ref)
+    Entry(Ref)
+}
+
+// Where a path leads without the defaults. An empty part of it stays in the same section.
+fn follow(vm: Vm, section: Ref, path: String) -> Place {
+    if path.is_empty() {
+        return Place.Whole(section)
+    }
+    let parts = path.split(separator(vm, section))
+    var at = section
+    for i in 0..parts.len() - 1 {
+        if parts[i].is_empty() {
+            continue
+        }
+        let entry = find_named(vm, at, parts[i])
+        if entry == NULL or not is_section(vm, vm.peek_r(entry, VALUE)) {
+            return Place.Nothing
+        }
+        at = vm.peek_r(entry, VALUE)
+    }
+    let last = parts[parts.len() - 1].copy()
+    if last.is_empty() and at != section {
+        return Place.Whole(at)
+    }
+    let entry = find_named(vm, at, last)
+    return if entry == NULL { Place.Nothing } else { Place.Entry(entry) }
+}
+
+// `get(path, other)`: the value itself, without the defaults.
+fn value_or(vm: Vm, section: Ref, path: String, other: Ref) -> Ref {
+    return match follow(vm, section, path) {
+        Nothing => other,
+        Whole(s) => s,
+        Entry(e) => vm.peek_r(e, VALUE),
+    }
+}
+
+fn default_of(vm: Vm, section: Ref, path: String) -> Ref {
+    let root = vm.peek_r(section, ROOT)
+    let defaults = vm.peek_r(root, DEFAULTS)
+    // One that's its own default would never end.
+    if defaults == NULL or defaults == root {
+        return NULL
+    }
+    return value_of(vm, defaults, child_path(vm, section, path, root))
+}
+
+// `get(path)`: the value, or the default.
+fn value_of(vm: Vm, section: Ref, path: String) -> Ref {
+    let found = value_or(vm, section, path, NULL)
+    return if found == NULL { default_of(vm, section, path) } else { found }
+}
+
+// `getConfigurationSection(path)`. One that's only in the defaults is made here, and empty.
+fn section_at(vm: mut Vm, section: Ref, path: String) -> Ref ! Thrown {
+    let found = value_or(vm, section, path, NULL)
+    if found != NULL {
+        return if is_section(vm, found) { found } else { NULL }
+    }
+    return if is_section(vm, default_of(vm, section, path)) { try make_section(mut vm, section, path) } else { NULL }
+}
+
+fn new_entry(vm: mut Vm, value: Ref) -> Ref {
+    let e = vm.new_object(SECTION_PATH_DATA)
+    vm.put_r(e, VALUE, value)
+    return e
+}
+
+// The section that the last part of `path` is a key of, made if it isn't there and `makes`, and
+// that key. Null if the way there is blocked or missing.
+fn holder(vm: mut Vm, section: Ref, path: String, makes: bool) -> (Ref, String) ! Thrown {
+    let parts = path.split(separator(vm, section))
+    var at = section
+    for i in 0..parts.len() - 1 {
+        if parts[i].is_empty() {
+            continue
+        }
+        var next = try section_at(mut vm, at, parts[i])
+        if next == NULL {
+            if not makes {
+                return (NULL, String())
+            }
+            next = try make_section(mut vm, at, parts[i])
+        }
+        at = next
+    }
+    return (at, parts[parts.len() - 1].copy())
+}
+
+fn make_section(vm: mut Vm, section: Ref, path: String) -> Ref ! Thrown {
+    let (at, key) = try holder(mut vm, section, path, true)
+    if path.is_empty() or (key.is_empty() and at != section) {
+        fail refused(mut vm, "Cannot create section at empty path")
+    }
+    let made = vm.new_object(MEMORY_SECTION)
+    let root = vm.peek_r(at, ROOT)
+    let place = child_path(vm, at, key, root)
+    set_up(mut vm, made, root, at, key, place)
+    let entry = new_entry(mut vm, made)
+    put_named(mut vm, at, key, entry)
+    return made
+}
+
+fn put_value(vm: mut Vm, section: Ref, path: String, value: Ref) ! Thrown {
+    if path.is_empty() {
+        fail refused(mut vm, "Cannot set to an empty path")
+    }
+    let (at, key) = try holder(mut vm, section, path, value != NULL)
+    if at == NULL {
+        return
+    }
+    if key.is_empty() and at != section {
+        fail refused(mut vm, "Cannot set to an empty path")
+    }
+    if value == NULL {
+        let node = find_node(vm, at, key)
+        if node >= 0 {
+            if let Table(t) = mut vm.objects[usize(at.id)].data {
+                t.remove(node)
+            }
+        }
+        return
+    }
+    let had = find_named(vm, at, key)
+    if had != NULL {
+        vm.put_r(had, VALUE, value)
+        return
+    }
+    let entry = new_entry(mut vm, value)
+    put_named(mut vm, at, key, entry)
+}
+
+// What's under a path for its comments, or null. It makes the sections on the way that only the
+// defaults have, as Bukkit's does.
+fn entry_at(vm: mut Vm, section: Ref, path: Ref) -> Ref ! Thrown {
+    let text = try path_text(mut vm, path)
+    let (at, key) = try holder(mut vm, section, text, false)
+    return if at == NULL { NULL } else { find_named(vm, at, key) }
+}
+
+// Reading a section.
+
+//@ org/bukkit/configuration/ConfigurationSection.get(Ljava/lang/String;)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return value_of(vm, this, try path_text(mut vm, path))
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.get(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get_or(vm: mut Vm, this: Ref, path: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return value_or(vm, this, try path_text(mut vm, path), other)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.contains(Ljava/lang/String;)Z
+pub fn contains(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return (try get(mut vm, this, path)) != NULL
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.contains(Ljava/lang/String;Z)Z
+pub fn contains_own(vm: mut Vm, this: Ref, path: Ref, ignores_default: bool) -> bool ! Thrown {
+    return (if ignores_default { try get_or(mut vm, this, path, NULL) } else { try get(mut vm, this, path) }) != NULL
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isSet(Ljava/lang/String;)Z
+pub fn is_set(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let only_own = not copies_defaults(vm, this)
+    return try contains_own(mut vm, this, path, only_own)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getString(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_string(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    let o = try get(mut vm, this, path)
+    return try as_string(mut vm, o)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getString(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn get_string_or(vm: mut Vm, this: Ref, path: Ref, other: Ref) -> Ref ! Thrown {
+    let o = try get_or(mut vm, this, path, other)
+    return try as_string(mut vm, o)
+}
+
+fn as_string(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    if o == NULL or vm.is_a(o, STRING) {
+        return o
+    }
+    let text = try shown(mut vm, o)
+    return vm.new_text(text)
+}
+
+// Numbers. Java's `Number` gives any of its kinds as any other, cut to fit.
+
+enum Amount {
+    Whole(i64)
+    Real(f64)
+}
+
+fn amount(vm: mut Vm, o: Ref) -> Amount? ! Thrown {
+    if not vm.is_a(o, NUMBER) {
+        return none
+    }
+    return match try vm.class_of(o) {
+        INTEGER | LONG | SHORT | BYTE => some(Amount.Whole(vm.peek_l(o, 0))),
+        DOUBLE => some(Amount.Real(vm.peek_d(o, 0))),
+        FLOAT => some(Amount.Real(f64(vm.peek_f(o, 0)))),
+        BIG_INTEGER => some(Amount.Whole(i64.wrap(low_bits(vm, o)))),
+        _ => {
+            // Another kind, such as an `AtomicInteger`, is what it shows.
+            let text = try text_of(mut vm, o)
+            if let n = i64.parse(text) { some(Amount.Whole(n)) } else { some(Amount.Real(f64.parse(text) ?? 0.0)) }
+        },
+    }
+}
+
+fn as_long(a: Amount) -> i64 {
+    return match a {
+        Whole(n) => n,
+        Real(d) => i64.saturate(d),
+    }
+}
+
+// As an `int`, which a double is cut to straight away.
+fn as_int(a: Amount) -> i32 {
+    return match a {
+        Whole(n) => i32.wrap(n),
+        Real(d) => i32.saturate(d),
+    }
+}
+
+fn as_double(vm: Vm, o: Ref, a: Amount) -> f64 {
+    if vm.is_a(o, BIG_INTEGER) {
+        return big_double(vm, o)
+    }
+    return match a {
+        Whole(n) => f64.nearest(n),
+        Real(d) => d,
+    }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getInt(Ljava/lang/String;)I
+pub fn get_int(vm: mut Vm, this: Ref, path: Ref) -> i32 ! Thrown {
+    let other = try default_number(mut vm, this, path)
+    return try get_int_or(mut vm, this, path, as_int(other))
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getInt(Ljava/lang/String;I)I
+pub fn get_int_or(vm: mut Vm, this: Ref, path: Ref, other: i32) -> i32 ! Thrown {
+    let o = try get_or(mut vm, this, path, NULL)
+    return if let a = try amount(mut vm, o) { as_int(a) } else { other }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getLong(Ljava/lang/String;)J
+pub fn get_long(vm: mut Vm, this: Ref, path: Ref) -> i64 ! Thrown {
+    let other = try default_number(mut vm, this, path)
+    return try get_long_or(mut vm, this, path, as_long(other))
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getLong(Ljava/lang/String;J)J
+pub fn get_long_or(vm: mut Vm, this: Ref, path: Ref, other: i64) -> i64 ! Thrown {
+    let o = try get_or(mut vm, this, path, NULL)
+    return if let a = try amount(mut vm, o) { as_long(a) } else { other }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getDouble(Ljava/lang/String;)D
+pub fn get_double(vm: mut Vm, this: Ref, path: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    let text = try path_text(mut vm, path)
+    let default = default_of(vm, this, text)
+    let other = if let a = try amount(mut vm, default) { as_double(vm, default, a) } else { 0.0 }
+    return try get_double_or(mut vm, this, path, other)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getDouble(Ljava/lang/String;D)D
+pub fn get_double_or(vm: mut Vm, this: Ref, path: Ref, other: f64) -> f64 ! Thrown {
+    let o = try get_or(mut vm, this, path, NULL)
+    return if let a = try amount(mut vm, o) { as_double(vm, o, a) } else { other }
+}
+
+// The default for a number, or 0 if it isn't one.
+fn default_number(vm: mut Vm, this: Ref, path: Ref) -> Amount ! Thrown {
+    try vm.not_null(this)
+    let text = try path_text(mut vm, path)
+    let o = default_of(vm, this, text)
+    return (try amount(mut vm, o)) ?? Amount.Whole(0)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getBoolean(Ljava/lang/String;)Z
+pub fn get_boolean(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let text = try path_text(mut vm, path)
+    let default = default_of(vm, this, text)
+    let other = vm.is_a(default, BOOLEAN) and vm.peek_i(default, 0) != 0
+    return try get_boolean_or(mut vm, this, path, other)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getBoolean(Ljava/lang/String;Z)Z
+pub fn get_boolean_or(vm: mut Vm, this: Ref, path: Ref, other: bool) -> bool ! Thrown {
+    let o = try get_or(mut vm, this, path, NULL)
+    return if vm.is_a(o, BOOLEAN) { vm.peek_i(o, 0) != 0 } else { other }
+}
+
+// What kind a value is, the default's if there's none.
+
+fn is_kind(vm: mut Vm, this: Ref, path: Ref, class: i32) -> bool ! Thrown {
+    let o = try get(mut vm, this, path)
+    return vm.is_a(o, class)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isString(Ljava/lang/String;)Z
+pub fn is_string(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, STRING)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isInt(Ljava/lang/String;)Z
+pub fn is_int(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, INTEGER)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isBoolean(Ljava/lang/String;)Z
+pub fn is_boolean(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, BOOLEAN)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isDouble(Ljava/lang/String;)Z
+pub fn is_double(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, DOUBLE)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isLong(Ljava/lang/String;)Z
+pub fn is_long(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, LONG)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isList(Ljava/lang/String;)Z
+pub fn is_list(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, LIST)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isConfigurationSection(Ljava/lang/String;)Z
+pub fn is_section_at(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, MEMORY_SECTION)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.isLocation(Ljava/lang/String;)Z
+pub fn is_location(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try is_kind(mut vm, this, path, LOCATION)
+}
+
+// `getObject` and its like: a value only if it's a `class`.
+fn get_kind(vm: mut Vm, this: Ref, path: Ref, class: i32) -> Ref ! Thrown {
+    let o = try get(mut vm, this, path)
+    if vm.is_a(o, class) {
+        return o
+    }
+    let default = default_of(vm, this, try path_text(mut vm, path))
+    return if vm.is_a(default, class) { default } else { NULL }
+}
+
+fn get_kind_or(vm: mut Vm, this: Ref, path: Ref, class: i32, other: Ref) -> Ref ! Thrown {
+    let o = try get_or(mut vm, this, path, NULL)
+    return if vm.is_a(o, class) { o } else { other }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getLocation(Ljava/lang/String;)Lorg/bukkit/Location;
+pub fn get_location(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    return try get_kind(mut vm, this, path, LOCATION)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getLocation(Ljava/lang/String;Lorg/bukkit/Location;)Lorg/bukkit/Location;
+pub fn get_location_or(vm: mut Vm, this: Ref, path: Ref, other: Ref) -> Ref ! Thrown {
+    return try get_kind_or(mut vm, this, path, LOCATION, other)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getObject(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;
+//@ org/bukkit/configuration/ConfigurationSection.getSerializable(Ljava/lang/String;Ljava/lang/Class;)Lorg/bukkit/configuration/serialization/ConfigurationSerializable;
+pub fn get_object(vm: mut Vm, this: Ref, path: Ref, class: Ref) -> Ref ! Thrown {
+    if class == NULL {
+        fail refused(mut vm, "Class cannot be null")
+    }
+    let wanted = vm.peek_i(class, 0)
+    return try get_kind(mut vm, this, path, wanted)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getObject(Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;
+//@ org/bukkit/configuration/ConfigurationSection.getSerializable(Ljava/lang/String;Ljava/lang/Class;Lorg/bukkit/configuration/serialization/ConfigurationSerializable;)Lorg/bukkit/configuration/serialization/ConfigurationSerializable;
+pub fn get_object_or(vm: mut Vm, this: Ref, path: Ref, class: Ref, other: Ref) -> Ref ! Thrown {
+    if class == NULL {
+        fail refused(mut vm, "Class cannot be null")
+    }
+    let wanted = vm.peek_i(class, 0)
+    return try get_kind_or(mut vm, this, path, wanted, other)
+}
+
+// Lists.
+
+//@ org/bukkit/configuration/ConfigurationSection.getList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    return try get_kind(mut vm, this, path, LIST)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getList(Ljava/lang/String;Ljava/util/List;)Ljava/util/List;
+pub fn get_list_or(vm: mut Vm, this: Ref, path: Ref, other: Ref) -> Ref ! Thrown {
+    return try get_kind_or(mut vm, this, path, LIST, other)
+}
+
+fn list_at(vm: mut Vm, this: Ref, path: Ref) -> List<Ref> ! Thrown {
+    let list = try get_list(mut vm, this, path)
+    return if list == NULL { [] } else { try elements(mut vm, list) }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getStringList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_string_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for o in try list_at(mut vm, this, path) {
+        if o == NULL {
+            continue
+        }
+        let class = try vm.class_of(o)
+        if [STRING, INTEGER, BOOLEAN, CHARACTER, BYTE, SHORT, DOUBLE, LONG, FLOAT].any(|c| c == class) {
+            out.push(try as_string(mut vm, o))
+        }
+    }
+    return vm.new_list(out)
+}
+
+// The numbers in a list, and the text and characters that are ones. Text that isn't is left out.
+fn numbers_at(vm: mut Vm, this: Ref, path: Ref) -> List<(Ref, Amount)> ! Thrown {
+    var out: List<(Ref, Amount)> = []
+    for o in try list_at(mut vm, this, path) {
+        if vm.is_a(o, STRING) {
+            // The caller reads it, since each kind of number takes other text.
+            out.push((o, Amount.Whole(0)))
+        } else if vm.is_a(o, CHARACTER) {
+            out.push((o, Amount.Whole(vm.peek_l(o, 0))))
+        } else if let a = try amount(mut vm, o) {
+            out.push((o, a))
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getIntegerList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_integer_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for (o, a) in try numbers_at(mut vm, this, path) {
+        let n = if vm.is_a(o, STRING) { i32.parse(own_text(vm, o)) } else { some(as_int(a)) }
+        if let v = n {
+            out.push(box_int(mut vm, v))
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getLongList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_long_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for (o, a) in try numbers_at(mut vm, this, path) {
+        let n = if vm.is_a(o, STRING) { i64.parse(own_text(vm, o)) } else { some(as_long(a)) }
+        if let v = n {
+            out.push(box_long(mut vm, v))
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getDoubleList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_double_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for (o, a) in try numbers_at(mut vm, this, path) {
+        let n = if vm.is_a(o, STRING) { f64.parse(own_text(vm, o)) } else { some(as_double(vm, o, a)) }
+        if let v = n {
+            out.push(box_double(mut vm, v))
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getFloatList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_float_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for (o, a) in try numbers_at(mut vm, this, path) {
+        let n = if vm.is_a(o, STRING) { f32.parse(own_text(vm, o)) } else { some(as_float(a)) }
+        if let v = n {
+            out.push(box_float(mut vm, v))
+        }
+    }
+    return vm.new_list(out)
+}
+
+fn as_float(a: Amount) -> f32 {
+    return match a {
+        Whole(n) => f32.nearest(n),
+        Real(d) => f32.nearest(d),
+    }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getShortList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_short_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for (o, a) in try numbers_at(mut vm, this, path) {
+        let n = if vm.is_a(o, STRING) { i16.parse(own_text(vm, o)) } else { some(i16.wrap(as_int(a))) }
+        if let v = n {
+            out.push(box_small(mut vm, SHORT, i32(v)))
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getByteList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_byte_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for (o, a) in try numbers_at(mut vm, this, path) {
+        let n = if vm.is_a(o, STRING) { i8.parse(own_text(vm, o)) } else { some(i8.wrap(as_int(a))) }
+        if let v = n {
+            out.push(box_small(mut vm, BYTE, i32(v)))
+        }
+    }
+    return vm.new_list(out)
+}
+
+fn box_small(vm: mut Vm, class: i32, v: i32) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_i(o, 0, v)
+    return o
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getCharacterList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_character_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for (o, a) in try numbers_at(mut vm, this, path) {
+        var c = as_int(a) & 0xFFFF
+        if vm.is_a(o, STRING) {
+            let text = own_text(vm, o)
+            if text.utf16_len() != 1 {
+                continue
+            }
+            for r in text.runes() {
+                c = i32.wrap(u32(r))
+            }
+        }
+        out.push(box_small(mut vm, CHARACTER, c))
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getBooleanList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_boolean_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for o in try list_at(mut vm, this, path) {
+        if vm.is_a(o, BOOLEAN) {
+            out.push(o)
+        } else if vm.is_a(o, STRING) {
+            let text = own_text(vm, o)
+            if text == "true" or text == "false" {
+                out.push(box_bool(mut vm, text == "true"))
+            }
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getMapList(Ljava/lang/String;)Ljava/util/List;
+pub fn get_map_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for o in try list_at(mut vm, this, path) {
+        if vm.is_a(o, MAP) {
+            out.push(o)
+        }
+    }
+    return vm.new_list(out)
+}
+
+// Changing a section.
+
+//@ org/bukkit/configuration/ConfigurationSection.set(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn set_value(vm: mut Vm, this: Ref, path: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let text = if path == NULL { String() } else { try vm.text(path) }
+    try put_value(mut vm, this, text, value)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.createSection(Ljava/lang/String;)Lorg/bukkit/configuration/ConfigurationSection;
+pub fn create_section(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = if path == NULL { String() } else { try vm.text(path) }
+    return try make_section(mut vm, this, text)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.createSection(Ljava/lang/String;Ljava/util/Map;)Lorg/bukkit/configuration/ConfigurationSection;
+pub fn create_section_of(vm: mut Vm, this: Ref, path: Ref, map: Ref) -> Ref ! Thrown {
+    let made = try create_section(mut vm, this, path)
+    try fill_section(mut vm, made, map)
+    return made
+}
+
+fn fill_section(vm: mut Vm, section: Ref, map: Ref) ! Thrown {
+    try vm.not_null(map)
+    for (k, v) in try pairs_of(mut vm, map) {
+        try vm.not_null(k)
+        let key = try shown(mut vm, k)
+        if vm.is_a(v, MAP) {
+            let inner = try make_section(mut vm, section, key)
+            try fill_section(mut vm, inner, v)
+        } else {
+            try put_value(mut vm, section, key, v)
+        }
+    }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getConfigurationSection(Ljava/lang/String;)Lorg/bukkit/configuration/ConfigurationSection;
+pub fn get_section(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try path_text(mut vm, path)
+    return try section_at(mut vm, this, text)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getDefaultSection()Lorg/bukkit/configuration/ConfigurationSection;
+pub fn get_default_section(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let defaults = vm.peek_r(vm.peek_r(this, ROOT), DEFAULTS)
+    let path = own_text(vm, vm.peek_r(this, PATH))
+    if not is_section(vm, defaults) or not is_section(vm, value_of(vm, defaults, path)) {
+        return NULL
+    }
+    return try section_at(mut vm, defaults, path)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getCurrentPath()Ljava/lang/String;
+pub fn get_current_path(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATH)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getRoot()Lorg/bukkit/configuration/Configuration;
+pub fn get_root(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ROOT)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getParent()Lorg/bukkit/configuration/ConfigurationSection;
+pub fn get_parent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PARENT)
+}
+
+//@ org/bukkit/configuration/MemorySection.createPath(Lorg/bukkit/configuration/ConfigurationSection;Ljava/lang/String;)Ljava/lang/String;
+pub fn create_path(vm: mut Vm, section: Ref, key: Ref) -> Ref ! Thrown {
+    if section == NULL {
+        fail refused(mut vm, "Cannot create path without a section")
+    }
+    let root = vm.peek_r(section, ROOT)
+    return try create_path_from(mut vm, section, key, root)
+}
+
+//@ org/bukkit/configuration/MemorySection.createPath(Lorg/bukkit/configuration/ConfigurationSection;Ljava/lang/String;Lorg/bukkit/configuration/ConfigurationSection;)Ljava/lang/String;
+pub fn create_path_from(vm: mut Vm, section: Ref, key: Ref, above: Ref) -> Ref ! Thrown {
+    if section == NULL {
+        fail refused(mut vm, "Cannot create path without a section")
+    }
+    let name = if key == NULL { String() } else { try vm.text(key) }
+    let path = child_path(vm, section, name, above)
+    return vm.new_text(path)
+}
+
+//@ org/bukkit/configuration/MemorySection.toString()Ljava/lang/String;
+pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = simple_name(vm, try vm.class_of(this))
+    let root = simple_name(vm, try vm.class_of(vm.peek_r(this, ROOT)))
+    let path = own_text(vm, vm.peek_r(this, PATH))
+    return vm.new_text("{class}[path='{path}', root='{root}']")
+}
+
+fn simple_name(vm: Vm, class: i32) -> String {
+    let name = vm.class_name(class)
+    let from = (name.find_last(".") ?? 0).max(name.find_last("$") ?? 0)
+    return name[from..].trim_prefix(".").trim_prefix("$").copy()
+}
+
+// Keys and values. With copied defaults, what's only in the defaults comes before the section's
+// own, which are in their own order.
+
+struct Item {
+    path: String
+    key: Ref
+    value: Ref
+}
+
+// A default's key that the section has too keeps its place if `stays`, as it does in a set of keys,
+// and otherwise comes again where the section has it.
+fn items_of(vm: mut Vm, section: Ref, deep: bool, stays: bool) -> List<Item> ! Thrown {
+    var out: List<Item> = []
+    if copies_defaults(vm, section) {
+        let defaults = try get_default_section(mut vm, section)
+        if defaults != NULL {
+            out = try items_of(mut vm, defaults, deep, stays)
+        }
+    }
+    var places = Map<String, usize>()
+    for (i, x) in out.enumerate() {
+        places.insert(x.path.copy(), i)
+    }
+    try add_items(mut vm, section, section, deep, stays, mut out, mut places, 0)
+    return if stays { out } else { out.filter(|x| x.key != NULL) }
+}
+
+// Adds what `section` has, by its path from `from`.
+fn add_items(vm: mut Vm, section: Ref, from: Ref, deep: bool, stays: bool, out: mut List<Item>, places: mut Map<String, usize>, depth: i32) ! Thrown {
+    if depth > DEEPEST {
+        fail vm.raise(YAML_EXCEPTION, "A section holds itself")
+    }
+    for (k, entry) in try table_entries(vm, section) {
+        let value = vm.peek_r(entry, VALUE)
+        let path = child_path(vm, section, own_text(vm, k), from)
+        let key = if section == from { k } else { vm.new_text(path.copy()) }
+        let had = places.get(path)
+        if had == none or not stays {
+            if let i = had {
+                out[i].key = NULL
+            }
+            places.insert(path.copy(), out.len())
+            out.push(Item { path: path, key: key, value: value })
+        } else if let i = had {
+            out[i].value = value
+        }
+        if deep and is_section(vm, value) {
+            try add_items(mut vm, value, from, deep, stays, mut out, mut places, depth + 1)
+        }
+    }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getKeys(Z)Ljava/util/Set;
+pub fn get_keys(vm: mut Vm, this: Ref, deep: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for x in try items_of(mut vm, this, deep, true) {
+        put_ref(mut vm, out, x, NULL)
+    }
+    return out
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getValues(Z)Ljava/util/Map;
+pub fn get_values(vm: mut Vm, this: Ref, deep: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    for x in try items_of(mut vm, this, deep, false) {
+        put_ref(mut vm, out, x, x.value)
+    }
+    return out
+}
+
+// Adds a key that isn't in the table yet.
+fn put_ref(vm: mut Vm, table: Ref, x: Item, value: Ref) {
+    if let Table(t) = mut vm.objects[usize(table.id)].data {
+        _ = t.insert(x.path.java_hash(), x.key, value, false)
+    }
+}
+
+// Defaults.
+
+//@ org/bukkit/configuration/ConfigurationSection.addDefault(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn add_default(vm: mut Vm, this: Ref, path: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let text = try path_text(mut vm, path)
+    let root = vm.peek_r(this, ROOT)
+    if vm.peek_r(root, DEFAULTS) == NULL {
+        let made = new_config(mut vm, MEMORY_CONFIGURATION)
+        vm.put_r(root, DEFAULTS, made)
+    }
+    let whole_path = child_path(vm, this, text, root)
+    let defaults = vm.peek_r(root, DEFAULTS)
+    try put_value(mut vm, defaults, whole_path, value)
+}
+
+//@ org/bukkit/configuration/Configuration.addDefaults(Ljava/util/Map;)V
+pub fn add_defaults(vm: mut Vm, this: Ref, map: Ref) ! Thrown {
+    if map == NULL {
+        fail refused(mut vm, "Defaults may not be null")
+    }
+    for (k, v) in try pairs_of(mut vm, map) {
+        try add_default(mut vm, this, k, v)
+    }
+}
+
+//@ org/bukkit/configuration/Configuration.addDefaults(Lorg/bukkit/configuration/Configuration;)V
+pub fn add_defaults_of(vm: mut Vm, this: Ref, defaults: Ref) ! Thrown {
+    if defaults == NULL {
+        fail refused(mut vm, "Defaults may not be null")
+    }
+    _ = try vm.cast(defaults, MEMORY_SECTION)
+    for x in try items_of(mut vm, defaults, true, true) {
+        let value = value_of(vm, defaults, x.path)
+        if not is_section(vm, value) {
+            let path = vm.new_text(x.path.copy())
+            try add_default(mut vm, this, path, value)
+        }
+    }
+}
+
+//@ org/bukkit/configuration/Configuration.setDefaults(Lorg/bukkit/configuration/Configuration;)V
+pub fn set_defaults(vm: mut Vm, this: Ref, defaults: Ref) ! Thrown {
+    if defaults == NULL {
+        fail refused(mut vm, "Defaults may not be null")
+    }
+    // A plugin's own kind of configuration can't be one here.
+    let checked = try vm.cast(defaults, MEMORY_SECTION)
+    try vm.set_r(this, DEFAULTS, checked)
+}
+
+//@ org/bukkit/configuration/Configuration.getDefaults()Lorg/bukkit/configuration/Configuration;
+pub fn get_defaults(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, DEFAULTS)
+}
+
+// Comments. Each is a line, null for an empty one.
+
+fn comments_at(vm: mut Vm, this: Ref, path: Ref, which: usize) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let entry = try entry_at(mut vm, this, path)
+    var lines: List<Ref> = []
+    if entry != NULL and vm.peek_r(entry, which) != NULL {
+        let kept = vm.peek_r(entry, which)
+        lines = try elements(mut vm, kept)
+    }
+    return vm.new_list(lines)
+}
+
+fn set_comments_at(vm: mut Vm, this: Ref, path: Ref, which: usize, lines: Ref) ! Thrown {
+    try vm.not_null(this)
+    let entry = try entry_at(mut vm, this, path)
+    if entry != NULL {
+        vm.put_r(entry, which, lines)
+    }
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getComments(Ljava/lang/String;)Ljava/util/List;
+pub fn get_comments(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    return try comments_at(mut vm, this, path, ABOVE)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.getInlineComments(Ljava/lang/String;)Ljava/util/List;
+pub fn get_inline_comments(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    return try comments_at(mut vm, this, path, BESIDE)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.setComments(Ljava/lang/String;Ljava/util/List;)V
+pub fn set_comments(vm: mut Vm, this: Ref, path: Ref, lines: Ref) ! Thrown {
+    try set_comments_at(mut vm, this, path, ABOVE, lines)
+}
+
+//@ org/bukkit/configuration/ConfigurationSection.setInlineComments(Ljava/lang/String;Ljava/util/List;)V
+pub fn set_inline_comments(vm: mut Vm, this: Ref, path: Ref, lines: Ref) ! Thrown {
+    try set_comments_at(mut vm, this, path, BESIDE, lines)
+}
+
+// Options.
+
+//@ org/bukkit/configuration/Configuration.options()Lorg/bukkit/configuration/ConfigurationOptions;
+//@ org/bukkit/configuration/MemoryConfiguration.options()Lorg/bukkit/configuration/MemoryConfigurationOptions;
+//@ org/bukkit/configuration/file/FileConfiguration.options()Lorg/bukkit/configuration/file/FileConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfiguration.options()Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn get_options(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OPTIONS)
+}
+
+//@ org/bukkit/configuration/ConfigurationOptions.configuration()Lorg/bukkit/configuration/Configuration;
+//@ org/bukkit/configuration/MemoryConfigurationOptions.configuration()Lorg/bukkit/configuration/MemoryConfiguration;
+//@ org/bukkit/configuration/file/FileConfigurationOptions.configuration()Lorg/bukkit/configuration/file/FileConfiguration;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.configuration()Lorg/bukkit/configuration/file/YamlConfiguration;
+pub fn configuration(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}
+
+fn set_number(vm: mut Vm, this: Ref, at: usize, v: i32) -> Ref ! Thrown {
+    try vm.set_i(this, at, v)
+    return this
+}
+
+//@ org/bukkit/configuration/ConfigurationOptions.copyDefaults()Z
+pub fn copy_defaults(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, COPIES_DEFAULTS)) != 0
+}
+
+//@ org/bukkit/configuration/ConfigurationOptions.copyDefaults(Z)Lorg/bukkit/configuration/ConfigurationOptions;
+//@ org/bukkit/configuration/MemoryConfigurationOptions.copyDefaults(Z)Lorg/bukkit/configuration/MemoryConfigurationOptions;
+//@ org/bukkit/configuration/file/FileConfigurationOptions.copyDefaults(Z)Lorg/bukkit/configuration/file/FileConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.copyDefaults(Z)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_copy_defaults(vm: mut Vm, this: Ref, value: bool) -> Ref ! Thrown {
+    return try set_number(mut vm, this, COPIES_DEFAULTS, if value { 1 } else { 0 })
+}
+
+//@ org/bukkit/configuration/ConfigurationOptions.pathSeparator()C
+pub fn path_separator(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return u16.wrap(try vm.get_i(this, SEPARATOR))
+}
+
+//@ org/bukkit/configuration/ConfigurationOptions.pathSeparator(C)Lorg/bukkit/configuration/ConfigurationOptions;
+//@ org/bukkit/configuration/MemoryConfigurationOptions.pathSeparator(C)Lorg/bukkit/configuration/MemoryConfigurationOptions;
+//@ org/bukkit/configuration/file/FileConfigurationOptions.pathSeparator(C)Lorg/bukkit/configuration/file/FileConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.pathSeparator(C)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_path_separator(vm: mut Vm, this: Ref, value: u16) -> Ref ! Thrown {
+    return try set_number(mut vm, this, SEPARATOR, i32(value))
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.parseComments()Z
+//@ org/bukkit/configuration/file/FileConfigurationOptions.copyHeader()Z
+pub fn parse_comments(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, KEEPS_COMMENTS)) != 0
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.parseComments(Z)Lorg/bukkit/configuration/MemoryConfigurationOptions;
+//@ org/bukkit/configuration/file/FileConfigurationOptions.copyHeader(Z)Lorg/bukkit/configuration/file/FileConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.parseComments(Z)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.copyHeader(Z)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_parse_comments(vm: mut Vm, this: Ref, value: bool) -> Ref ! Thrown {
+    return try set_number(mut vm, this, KEEPS_COMMENTS, if value { 1 } else { 0 })
+}
+
+fn lines_at(vm: mut Vm, settings: Ref, which: usize) -> List<Ref> ! Thrown {
+    let lines = try vm.get_r(settings, which)
+    return if lines == NULL { [] } else { try elements(mut vm, lines) }
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.getHeader()Ljava/util/List;
+pub fn get_header(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let lines = try lines_at(mut vm, this, HEADER)
+    return vm.new_list(lines)
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.getFooter()Ljava/util/List;
+pub fn get_footer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let lines = try lines_at(mut vm, this, FOOTER)
+    return vm.new_list(lines)
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.setHeader(Ljava/util/List;)Lorg/bukkit/configuration/file/FileConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.setHeader(Ljava/util/List;)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_header(vm: mut Vm, this: Ref, lines: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, HEADER, lines)
+    return this
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.setFooter(Ljava/util/List;)Lorg/bukkit/configuration/file/FileConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.setFooter(Ljava/util/List;)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_footer(vm: mut Vm, this: Ref, lines: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, FOOTER, lines)
+    return this
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.header()Ljava/lang/String;
+pub fn header(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out = String()
+    for line in try lines_at(mut vm, this, HEADER) {
+        if line != NULL {
+            out.push_str(try vm.text(line))
+        }
+        out.push('\n')
+    }
+    return vm.new_text(out)
+}
+
+//@ org/bukkit/configuration/file/FileConfigurationOptions.header(Ljava/lang/String;)Lorg/bukkit/configuration/file/FileConfigurationOptions;
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.header(Ljava/lang/String;)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_header_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        return try set_header(mut vm, this, NULL)
+    }
+    let whole_text = try vm.text(text)
+    var parts = whole_text.split("\n")
+    // Java's `split` leaves out the empty parts at the end, unless there's only the one.
+    while parts.len() > 1 and parts[parts.len() - 1].is_empty() {
+        _ = parts.pop()
+    }
+    if parts.len() == 1 and parts[0].is_empty() and not whole_text.is_empty() {
+        parts.clear()
+    }
+    var lines: List<Ref> = []
+    for p in parts {
+        lines.push(vm.new_text(p.copy()))
+    }
+    let list = vm.new_list(lines)
+    return try set_header(mut vm, this, list)
+}
+
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.indent()I
+pub fn indent(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, INDENT)
+}
+
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.indent(I)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_indent(vm: mut Vm, this: Ref, value: i32) -> Ref ! Thrown {
+    if value < 2 {
+        fail refused(mut vm, "Indent must be at least 2 characters")
+    }
+    if value > 9 {
+        fail refused(mut vm, "Indent cannot be greater than 9 characters")
+    }
+    return try set_number(mut vm, this, INDENT, value)
+}
+
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.width()I
+pub fn width(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, WIDTH)
+}
+
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.width(I)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_width(vm: mut Vm, this: Ref, value: i32) -> Ref ! Thrown {
+    return try set_number(mut vm, this, WIDTH, value)
+}
+
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.codePointLimit()I
+pub fn code_point_limit(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LIMIT)
+}
+
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.codePointLimit(I)Lorg/bukkit/configuration/file/YamlConfigurationOptions;
+pub fn set_code_point_limit(vm: mut Vm, this: Ref, value: i32) -> Ref ! Thrown {
+    return try set_number(mut vm, this, LIMIT, value)
+}
+
+// Objects from nodes. A node that an alias names becomes one object, wherever it is.
+
+struct Builder {
+    tree: Tree
+    made: Map<usize, Ref>
+}
+
+// SnakeYAML's exception for an error in the text or in what it means.
+fn exception(vm: mut Vm, e: YamlError) -> Ref {
+    let class = match e.fault {
+        Scanner => SCANNER_EXCEPTION,
+        Parser => PARSER_EXCEPTION,
+        Composer => COMPOSER_EXCEPTION,
+        Constructor => CONSTRUCTOR_EXCEPTION,
+        Reader => READER_EXCEPTION,
+        Plain => YAML_EXCEPTION,
+    }
+    return vm.new_throwable(class, if e.fault == Fault.Reader { e.shown.copy() } else { e.message.copy() })
+}
+
+//@ org/yaml/snakeyaml/error/MarkedYAMLException.toString()Ljava/lang/String;
+//@ org/yaml/snakeyaml/reader/ReaderException.toString()Ljava/lang/String;
+pub fn describe_exception(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MESSAGE)
+}
+
+// The exception for a node that isn't what its tag or its place says.
+fn bad_cast(vm: mut Vm, from: Content, to: str) -> Thrown {
+    let is = match from {
+        Scalar(_) => "Scalar",
+        Sequence(_) => "Sequence",
+        Mapping(_) => "Mapping",
+    }
+    return vm.raise(CLASS_CAST_EXCEPTION, "class org.yaml.snakeyaml.nodes.{is}Node cannot be cast to class org.yaml.snakeyaml.nodes.{to}Node")
+}
+
+// What tells two keys apart, as Java's `equals` does.
+fn key_id(vm: mut Vm, o: Ref) -> String ! Thrown {
+    if o == NULL {
+        return "null"
+    }
+    let class = try vm.class_of(o)
+    if [STRING, INTEGER, LONG, DOUBLE, BOOLEAN].any(|c| c == class) {
+        return "{class}:{try shown(mut vm, o)}"
+    }
+    if vm.is_a(o, LIST) {
+        var out = String("[")
+        for x in try elements(mut vm, o) {
+            out.push_str("{try key_id(mut vm, x)},")
+        }
+        return "{out}]"
+    }
+    return "#{o.id}"
+}
+
+impl Builder {
+    fn text(self, vm: mut Vm, at: usize) -> String ! Thrown {
+        let Scalar(text) = self.tree.nodes[at].content else fail bad_cast(mut vm, self.tree.nodes[at].content, "Scalar")
+        return text.copy()
+    }
+
+    fn items(self, vm: mut Vm, at: usize) -> List<usize> ! Thrown {
+        let Sequence(xs) = self.tree.nodes[at].content else fail bad_cast(mut vm, self.tree.nodes[at].content, "Sequence")
+        return xs.copy()
+    }
+
+    fn pairs(self, vm: mut Vm, at: usize) -> List<(usize, usize)> ! Thrown {
+        let Mapping(ps) = self.tree.nodes[at].content else fail bad_cast(mut vm, self.tree.nodes[at].content, "Mapping")
+        return ps.copy()
+    }
+
+    fn problem(self, vm: mut Vm, context: str, of: usize?, what: String, at: usize) -> Thrown {
+        return Thrown.Ex(exception(mut vm, self.tree.error(context, of, what, at)))
+    }
+
+    fn build(mut self, vm: mut Vm, at: usize) -> Ref ! Thrown {
+        if let had = self.made.get(at) {
+            return had
+        }
+        let tag = self.tree.nodes[at].tag.copy()
+        let made = match tag {
+            NULL_TAG => {
+                _ = try self.text(mut vm, at)
+                NULL
+            },
+            BOOL_TAG => {
+                let text = try self.text(mut vm, at)
+                if let b = bool_of(text) { box_bool(mut vm, b) } else { NULL }
+            },
+            INT_TAG => {
+                let text = try self.text(mut vm, at)
+                try self.number(mut vm, at, int_of(text), "while constructing an int")
+            },
+            FLOAT_TAG => {
+                let text = try self.text(mut vm, at)
+                try self.number(mut vm, at, float_of(text), "while constructing a float")
+            },
+            TIMESTAMP_TAG => {
+                let text = try self.text(mut vm, at)
+                let millis = millis_of(text) else fail vm.raise(YAML_EXCEPTION, "Unexpected timestamp: {text}")
+                try new_date(mut vm, millis)
+            },
+            BINARY_TAG => {
+                let text = try self.text(mut vm, at)
+                try new_binary(mut vm, text.split_whitespace().join(""))
+            },
+            STR_TAG => {
+                let text = try self.text(mut vm, at)
+                vm.new_text(text)
+            },
+            SEQ_TAG => {
+                let items = try self.items(mut vm, at)
+                let list = vm.new_list([])
+                // It's there before what's in it, which can be itself.
+                self.made.insert(at, list)
+                for x in items {
+                    let o = try self.build(mut vm, x)
+                    if let Items(xs) = mut vm.objects[usize(list.id)].data {
+                        xs.list.push(o)
+                    }
+                }
+                list
+            },
+            MAP_TAG => try self.map(mut vm, at),
+            SET_TAG => {
+                let keys = new_table(mut vm, LINKED_HASH_SET, true)
+                self.made.insert(at, keys)
+                try self.flatten(mut vm, at)
+                for (k, _) in try self.pairs(mut vm, at) {
+                    let key = try self.build(mut vm, k)
+                    try put_key(mut vm, keys, key, NULL)
+                }
+                keys
+            },
+            OMAP_TAG => {
+                let map = new_table(mut vm, LINKED_HASH_MAP, true)
+                for (k, v) in try self.single_pairs(mut vm, at, "while constructing an ordered map") {
+                    let key = try self.build(mut vm, k)
+                    let value = try self.build(mut vm, v)
+                    try put_key(mut vm, map, key, value)
+                }
+                map
+            },
+            PAIRS_TAG => {
+                var out: List<Ref> = []
+                for (k, v) in try self.single_pairs(mut vm, at, "while constructing pairs") {
+                    let key = try self.build(mut vm, k)
+                    let value = try self.build(mut vm, v)
+                    out.push(vm.new_array_of(OBJECT_ARRAY, [key, value]))
+                }
+                vm.new_list(out)
+            },
+            _ => fail self.problem(mut vm, "", none, "could not determine a constructor for the tag {tag}", at),
+        }
+        self.made.insert(at, made)
+        return made
+    }
+
+    fn number(self, vm: mut Vm, at: usize, n: Number, context: str) -> Ref ! Thrown {
+        return match n {
+            Int(v) => box_int(mut vm, v),
+            Long(v) => box_long(mut vm, v),
+            Double(v) => box_double(mut vm, v),
+            Big(digits) => {
+                let o = vm.new_object(BIG_INTEGER)
+                let text = vm.new_text(digits.copy())
+                vm.put_r(o, 0, text)
+                o
+            },
+            Empty => fail self.problem(mut vm, context, some(at), "found empty value", at),
+            Bad(why) => fail vm.raise(NUMBER_FORMAT_EXCEPTION, why),
+        }
+    }
+
+    // The key and value of each map in a list of maps with one key.
+    fn single_pairs(self, vm: mut Vm, at: usize, context: str) -> List<(usize, usize)> ! Thrown {
+        let Sequence(items) = self.tree.nodes[at].content else {
+            fail self.problem(mut vm, context, some(at), "expected a sequence, but found {self.kind(at)}", at)
+        }
+        var out: List<(usize, usize)> = []
+        for x in items {
+            let Mapping(ps) = self.tree.nodes[x].content else {
+                fail self.problem(mut vm, context, some(at), "expected a mapping of length 1, but found {self.kind(x)}", x)
+            }
+            if ps.len() != 1 {
+                fail self.problem(mut vm, context, some(at), "expected a single mapping item, but found {ps.len()} items", x)
+            }
+            out.push(ps[0])
+        }
+        return out
+    }
+
+    fn kind(self, at: usize) -> str {
+        return match self.tree.nodes[at].content {
+            Scalar(_) => "scalar",
+            Sequence(_) => "sequence",
+            Mapping(_) => "mapping",
+        }
+    }
+
+    // A map that isn't a section, or the object it stands for.
+    fn map(mut self, vm: mut Vm, at: usize) -> Ref ! Thrown {
+        if self.tree.nodes[at].recursive {
+            fail vm.raise(YAML_EXCEPTION, "Unexpected referential mapping structure. Node: {self.tree.nodes[at].tag}")
+        }
+        try self.flatten(mut vm, at)
+        let map = new_table(mut vm, LINKED_HASH_MAP, true)
+        for (k, v) in try self.pairs(mut vm, at) {
+            let key = try self.build(mut vm, k)
+            let value = try self.build(mut vm, v)
+            try put_key(mut vm, map, key, value)
+        }
+        return if find_node(vm, map, "==") >= 0 { try deserialize_typed(mut vm, map) } else { map }
+    }
+
+    // Leaves the last of the keys that are there twice, and puts in what `<<` names.
+    fn flatten(mut self, vm: mut Vm, at: usize) ! Thrown {
+        var pairs = try self.pairs(mut vm, at)
+        var last = Map<String, usize>()
+        var twice: List<usize> = []
+        for (i, p) in pairs.enumerate() {
+            if self.tree.nodes[p.0].tag == MERGE_TAG {
+                continue
+            }
+            let key = try self.build(mut vm, p.0)
+            let id = try key_id(mut vm, key)
+            if let before = last.get(id) {
+                twice.push(before)
+            }
+            last.insert(id, i)
+        }
+        twice.sort()
+        while let i = twice.pop() {
+            _ = pairs.remove(i)
+        }
+        self.tree.nodes[at].content = Content.Mapping(pairs)
+        if self.tree.nodes[at].merged {
+            var out: List<(usize, usize)> = []
+            var places = Map<String, usize>()
+            try self.merge(mut vm, at, true, mut out, mut places)
+            self.tree.nodes[at].content = Content.Mapping(out)
+        }
+    }
+
+    // Adds the keys of `at`, and takes its `<<` out. Its own win over those it merges.
+    fn merge(mut self, vm: mut Vm, at: usize, wins: bool, out: mut List<(usize, usize)>, places: mut Map<String, usize>) ! Thrown {
+        let pairs = try self.pairs(mut vm, at)
+        self.tree.nodes[at].content = Content.Mapping(pairs.filter(|p| self.tree.nodes[p.0].tag != MERGE_TAG))
+        for (k, v) in pairs {
+            if self.tree.nodes[k].tag != MERGE_TAG {
+                let key = try self.build(mut vm, k)
+                let id = try key_id(mut vm, key)
+                if let i = places.get(id) {
+                    if wins {
+                        out[i] = (k, v)
+                    }
+                } else {
+                    places.insert(id, out.len())
+                    out.push((k, v))
+                }
+                continue
+            }
+            let context = "while constructing a mapping"
+            match self.tree.nodes[v].content.copy() {
+                Mapping(_) => try self.merge(mut vm, v, false, mut out, mut places),
+                Sequence(items) => {
+                    for x in items {
+                        if self.kind(x) != "mapping" {
+                            fail self.problem(mut vm, context, some(at), "expected a mapping for merging, but found {self.kind(x)}", x)
+                        }
+                        try self.merge(mut vm, x, false, mut out, mut places)
+                    }
+                },
+                Scalar(_) => fail self.problem(mut vm, context, some(at), "expected a mapping or list of mappings for merging, but found scalar", v),
+            }
+        }
+    }
+
+    // Puts what a map node has into a section.
+    fn fill(mut self, vm: mut Vm, at: usize, section: Ref, depth: i32) ! Thrown {
+        // Java's stack runs out on one that holds itself.
+        if self.tree.nodes[at].recursive or depth > DEEPEST {
+            fail vm.raise(YAML_EXCEPTION, "Unexpected referential mapping structure. Node: {self.tree.nodes[at].tag}")
+        }
+        try self.flatten(mut vm, at)
+        for (k, v) in try self.pairs(mut vm, at) {
+            let name = try self.build(mut vm, k)
+            let key = try shown(mut vm, name)
+            let is_map = self.kind(v) == "mapping"
+            if is_map and not self.is_typed(v) {
+                let inner = try make_section(mut vm, section, key)
+                try self.fill(mut vm, v, inner, depth + 1)
+            } else {
+                let value = try self.build(mut vm, v)
+                try put_value(mut vm, section, key, value)
+            }
+            let path = vm.new_text(key)
+            let entry = try entry_at(mut vm, section, path)
+            if entry == NULL {
+                continue
+            }
+            let above = comment_list(mut vm, self.tree.nodes[k].above.copy() ?? [])
+            vm.put_r(entry, ABOVE, above)
+            let beside = comment_list(mut vm, self.tree.nodes[if self.kind(v) == "scalar" { v } else { k }].beside)
+            vm.put_r(entry, BESIDE, beside)
+        }
+    }
+
+    // Whether a map stands for an object, with `==` for its class.
+    fn is_typed(self, at: usize) -> bool {
+        let Mapping(ps) = self.tree.nodes[at].content else return false
+        return ps.any(|p| self.is_type_key(p.0))
+    }
+
+    fn is_type_key(self, at: usize) -> bool {
+        let Scalar(text) = self.tree.nodes[at].content else return false
+        return text == "=="
+    }
+}
+
+fn put_key(vm: mut Vm, table: Ref, key: Ref, value: Ref) ! Thrown {
+    if vm.is_a(key, STRING) {
+        let text = own_text(vm, key)
+        put_named(mut vm, table, text, value)
+        return
+    }
+    let hash = try hash_of(mut vm, key)
+    var node = -1
+    if let Table(t) = vm.objects[usize(table.id)].data {
+        node = t.first(hash)
+    }
+    while node >= 0 {
+        var there = NULL
+        if let Table(t) = vm.objects[usize(table.id)].data {
+            there = t.key(node)
+        }
+        if try same(mut vm, key, there) {
+            break
+        }
+        if let Table(t) = vm.objects[usize(table.id)].data {
+            node = t.next_same(node)
+        }
+    }
+    if let Table(t) = mut vm.objects[usize(table.id)].data {
+        if node >= 0 {
+            t.set_value(node, value)
+        } else {
+            _ = t.insert(hash, key, value, false)
+        }
+    }
+}
+
+// Lines of comments as a List, or null for none.
+fn comment_list(vm: mut Vm, lines: List<Comment>) -> Ref {
+    if lines.is_empty() {
+        return NULL
+    }
+    var out: List<Ref> = []
+    for c in lines {
+        out.push(if c.kind == CommentKind.Blank { NULL } else { vm.new_text(c.text.trim_prefix(" ").copy()) })
+    }
+    return vm.new_list(out)
+}
+
+// `java.util.Date` is another part's, whose first number is the milliseconds.
+fn date_class(vm: Vm) -> i32? {
+    let at = vm.classes.position(|c| c.name == "java/util/Date" and c.prims > 0) else return none
+    return some(i32.wrap(at))
+}
+
+fn new_date(vm: mut Vm, millis: i64) -> Ref ! Thrown {
+    let class = date_class(vm) else return try absent(mut vm, "java/util/Date.<init>(J)V")
+    let o = vm.new_object(class)
+    vm.put_l(o, 0, millis)
+    return o
+}
+
+fn new_binary(vm: mut Vm, text: String) -> Ref ! Thrown {
+    if text.len() % 4 != 0 {
+        fail refused(mut vm, "Length of Base64 encoded input string is not a multiple of 4.")
+    }
+    let found = bytes.from_base64(text) else fail refused(mut vm, "Illegal character in Base64 encoded data.")
+    let o = try vm.new_bytes(BYTE_ARRAY, i32.wrap(found.len()))
+    if let Bytes(xs) = mut vm.objects[usize(o.id)].data {
+        for i in 0..found.len() {
+            xs[i] = i8.wrap(found[i])
+        }
+    }
+    return o
+}
+
+// Objects that keep themselves as a map, with their class under `==`.
+
+fn deserialize_typed(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    let typed = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (k, v) in try table_entries(vm, map) {
+        let key = try shown(mut vm, k)
+        put_named(mut vm, typed, key, v)
+    }
+    match deserialize_object(mut vm, typed) {
+        ok(o) => return o,
+        err(Ex(e)) => {
+            if not vm.is_a(e, ILLEGAL_ARGUMENT_EXCEPTION) {
+                fail Thrown.Ex(e)
+            }
+            let outer = vm.new_throwable(YAML_EXCEPTION, "Could not deserialize object")
+            vm.put_r(outer, CAUSE, e)
+            fail Thrown.Ex(outer)
+        },
+        err(e) => fail e,
+    }
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.deserializeObject(Ljava/util/Map;)Lorg/bukkit/configuration/serialization/ConfigurationSerializable;
+pub fn deserialize_object(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    try vm.not_null(map)
+    var alias = NULL
+    var is_typed = false
+    for (k, v) in try pairs_of(mut vm, map) {
+        if vm.is_a(k, STRING) and own_text(vm, k) == "==" {
+            alias = try vm.cast(v, STRING)
+            is_typed = true
+        }
+    }
+    if not is_typed {
+        fail refused(mut vm, "Args doesn't contain type key ('==')")
+    }
+    if alias == NULL {
+        fail refused(mut vm, "Cannot have null alias")
+    }
+    let name = own_text(vm, alias)
+    match name {
+        "org.bukkit.Location" => {},
+        "org.bukkit.inventory.ItemStack" | "org.bukkit.util.Vector" | "Vector" | "org.bukkit.util.BlockVector" | "BlockVector" | "org.bukkit.Color" | "Color" | "org.bukkit.potion.PotionEffect" | "PotionEffect" | "org.bukkit.FireworkEffect" | "Firework" | "org.bukkit.block.banner.Pattern" | "Pattern" | "org.bukkit.util.BoundingBox" | "BoundingBox" | "org.bukkit.attribute.AttributeModifier" | "ItemMeta" => {
+            // Paper has these and the library doesn't yet.
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "deserialize for {name}")
+        },
+        _ => fail refused(mut vm, "Specified class does not exist ('{name}')"),
+    }
+    match deserialize_location(mut vm, map) {
+        ok(o) => return o,
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "[org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static org.bukkit.Location org.bukkit.Location.deserialize(java.util.Map)' of class org.bukkit.Location for deserialization", e)
+            return NULL
+        },
+    }
+}
+
+// Text and numbers alike as a number, and anything else as 0.
+fn loose_number(vm: mut Vm, o: Ref) -> f64 ! Thrown {
+    if o == NULL {
+        return 0.0
+    }
+    if let a = try amount(mut vm, o) {
+        return as_double(vm, o, a)
+    }
+    return f64.parse(try shown(mut vm, o)) ?? 0.0
+}
+
+//@ org/bukkit/Location.deserialize(Ljava/util/Map;)Lorg/bukkit/Location;
+pub fn deserialize_location(vm: mut Vm, map: Ref) -> Ref ! Thrown {
+    try vm.not_null(map)
+    var world = NULL
+    var numbers = [0.0; 5]
+    for (k, v) in try pairs_of(mut vm, map) {
+        let key = try shown(mut vm, k)
+        if key == "world" {
+            let server = vm.single(CRAFT_SERVER)
+            let name = try vm.cast(v, STRING)
+            world = try (vm.hooks.world_named)(mut vm, server, name)
+            if world == NULL {
+                fail refused(mut vm, "unknown world")
+            }
+        }
+        for (i, name) in ["x", "y", "z", "yaw", "pitch"].enumerate() {
+            if key == name {
+                numbers[i] = try loose_number(mut vm, v)
+            }
+        }
+    }
+    return new_location(mut vm, world, (numbers[0], numbers[1], numbers[2]), f32.nearest(numbers[3]), f32.nearest(numbers[4]))
+}
+
+//@ org/bukkit/Location.serialize()Ljava/util/Map;
+pub fn serialize_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    // A `HashMap`, whose order is the one files have: world, x, y, z, pitch, yaw.
+    let map = new_table(mut vm, HASH_MAP, false)
+    let world = try get_world(mut vm, this)
+    if world != NULL {
+        let name = try (vm.hooks.world_name)(mut vm, world)
+        put_named(mut vm, map, "world", name)
+    }
+    for (i, key) in ["x", "y", "z"].enumerate() {
+        let v = vm.peek_d(this, X + i)
+        let o = box_double(mut vm, v)
+        put_named(mut vm, map, key, o)
+    }
+    for (i, key) in ["yaw", "pitch"].enumerate() {
+        let v = vm.peek_f(this, YAW + i)
+        let o = box_float(mut vm, v)
+        put_named(mut vm, map, key, o)
+    }
+    return map
+}
+
+// Loading.
+
+// Bukkit's exception for text that isn't a configuration.
+fn invalid(vm: mut Vm, e: YamlError) -> Thrown {
+    let cause = exception(mut vm, e)
+    let o = vm.new_throwable(INVALID_CONFIGURATION_EXCEPTION, e.shown)
+    vm.put_r(o, CAUSE, cause)
+    return Thrown.Ex(o)
+}
+
+fn code_points(text: String) -> i32 {
+    var n = 0
+    for _ in text.runes() {
+        n += 1
+    }
+    return n
+}
+
+// `FileConfiguration` leaves reading and writing to the class below it, which has to be Bukkit's.
+fn must_be_yaml(vm: mut Vm, config: Ref) ! Thrown {
+    if not vm.is_a(config, YAML_CONFIGURATION) {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "a plugin's own kind of FileConfiguration")
+    }
+}
+
+/// Replaces what a configuration has with what's in `text`.
+pub fn load_text(vm: mut Vm, config: Ref, text: String) ! Thrown {
+    try must_be_yaml(mut vm, config)
+    let settings = vm.peek_r(config, OPTIONS)
+    let limit = vm.peek_i(settings, LIMIT)
+    if limit < i32.MAX and code_points(text) > limit {
+        fail invalid(mut vm, plain_error("The incoming YAML document exceeds the limit: {limit} code points."))
+    }
+    var builder = Builder { tree: Tree.new(), made: Map() }
+    match parse(text, vm.peek_i(settings, KEEPS_COMMENTS) != 0) {
+        ok(t) => builder.tree = t,
+        err(e) => fail invalid(mut vm, e),
+    }
+    if let root = builder.tree.root {
+        if builder.kind(root) != "mapping" {
+            fail vm.raise(INVALID_CONFIGURATION_EXCEPTION, "Top level is not a Map.")
+        }
+    }
+    vm.objects[usize(config.id)].data = Data.Table(Table.new(true, -1))
+    let root = builder.tree.root else return
+    split_header(mut builder.tree, root)
+    // The empty line under the header isn't part of it, nor are any above it.
+    var lines: List<Comment> = []
+    if let all = builder.tree.nodes[root].above {
+        lines = all.copy()
+    }
+    _ = lines.pop()
+    while not lines.is_empty() and lines[0].kind == CommentKind.Blank {
+        _ = lines.remove(0)
+    }
+    let above = comment_list(mut vm, lines)
+    vm.put_r(settings, HEADER, above)
+    let below = comment_list(mut vm, builder.tree.nodes[root].below)
+    vm.put_r(settings, FOOTER, below)
+    try builder.fill(mut vm, root, config, 0)
+}
+
+// The comments before the first key are the header down to the last empty line in them.
+fn split_header(tree: mut Tree, root: usize) {
+    let Mapping(pairs) = tree.nodes[root].content.copy() else return
+    if tree.nodes[root].above != none or pairs.is_empty() {
+        return
+    }
+    let first = pairs[0].0
+    let lines = tree.nodes[first].above.copy() else return
+    var cut: usize = 0
+    for (i, c) in lines.enumerate() {
+        if c.kind == CommentKind.Blank {
+            cut = i + 1
+        }
+    }
+    if cut > 0 {
+        tree.nodes[root].above = some(lines[..cut])
+        tree.nodes[first].above = some(lines[cut..])
+    }
+}
+
+//@ org/bukkit/configuration/file/FileConfiguration.loadFromString(Ljava/lang/String;)V
+pub fn load_from_string(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    if text == NULL {
+        fail refused(mut vm, "Contents cannot be null")
+    }
+    let contents = try vm.text(text)
+    try load_text(mut vm, this, contents)
+}
+
+fn file_path(vm: mut Vm, file: Ref) -> String ! Thrown {
+    if file == NULL {
+        fail refused(mut vm, "File cannot be null")
+    }
+    return try vm.text(try vm.get_r(file, 0))
+}
+
+fn load_path(vm: mut Vm, config: Ref, path: String) ! Thrown {
+    if let info = vm.host.file_info(path) {
+        if info.is_folder {
+            fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} (Is a directory)")
+        }
+    }
+    match vm.host.read_file(path) {
+        ok(found) => try load_text(mut vm, config, text_of_file(found)),
+        err(e) => fail no_file(mut vm, path, e),
+    }
+}
+
+// What Java throws for a file it can't open.
+fn no_file(vm: mut Vm, path: String, e: FileError) -> Thrown {
+    let why: String = match e {
+        Missing => "No such file or directory",
+        Denied(_) => "Permission denied",
+        Failed(reason) => reason.copy(),
+    }
+    return vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} ({why})")
+}
+
+//@ org/bukkit/configuration/file/FileConfiguration.load(Ljava/io/File;)V
+pub fn load(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
+    try vm.not_null(this)
+    let path = try file_path(mut vm, file)
+    try load_path(mut vm, this, path)
+}
+
+//@ org/bukkit/configuration/file/FileConfiguration.load(Ljava/lang/String;)V
+pub fn load_named(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
+    try vm.not_null(this)
+    if file == NULL {
+        fail refused(mut vm, "File cannot be null")
+    }
+    let path = try vm.text(file)
+    try load_path(mut vm, this, path)
+}
+
+//@ org/bukkit/configuration/file/FileConfiguration.load(Ljava/io/Reader;)V
+pub fn load_reader(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(reader)
+    // Bukkit reads it a line at a time.
+    let text = try read_text(mut vm, reader)
+    try load_text(mut vm, this, text_of_file(text.to_bytes()))
+}
+
+// Logs what stopped a file loading, unless it's an error Bukkit lets through.
+fn note_failure(vm: mut Vm, what: String, e: Thrown) ! Thrown {
+    let o = vm.caught(e)
+    if vm.is_a(o, FILE_NOT_FOUND_EXCEPTION) {
+        return
+    }
+    if not vm.is_a(o, IOEXCEPTION) and not vm.is_a(o, INVALID_CONFIGURATION_EXCEPTION) {
+        fail e
+    }
+    log_thrown(mut vm, "ERROR", what, Thrown.Ex(o))
+}
+
+/// The configuration in the file at `path`, empty if there's none or it's broken.
+pub fn load_file(vm: mut Vm, path: String) -> Ref ! Thrown {
+    let config = new_config(mut vm, YAML_CONFIGURATION)
+    if let err(e) = load_path(mut vm, config, path) {
+        try note_failure(mut vm, "Cannot load {path}", e)
+    }
+    return config
+}
+
+//@ org/bukkit/configuration/file/YamlConfiguration.loadConfiguration(Ljava/io/File;)Lorg/bukkit/configuration/file/YamlConfiguration;
+pub fn load_configuration(vm: mut Vm, file: Ref) -> Ref ! Thrown {
+    let path = try file_path(mut vm, file)
+    return try load_file(mut vm, path)
+}
+
+//@ org/bukkit/configuration/file/YamlConfiguration.loadConfiguration(Ljava/io/Reader;)Lorg/bukkit/configuration/file/YamlConfiguration;
+pub fn load_configuration_from(vm: mut Vm, reader: Ref) -> Ref ! Thrown {
+    if reader == NULL {
+        fail refused(mut vm, "Stream cannot be null")
+    }
+    let config = new_config(mut vm, YAML_CONFIGURATION)
+    if let err(e) = load_reader(mut vm, config, reader) {
+        try note_failure(mut vm, "Cannot load configuration from stream", e)
+    }
+    return config
+}
+
+/// The configuration in the bytes of a file in the jar.
+pub fn load_resource(vm: mut Vm, found: List<u8>) -> Ref ! Thrown {
+    let config = new_config(mut vm, YAML_CONFIGURATION)
+    if let err(e) = load_text(mut vm, config, text_of_file(found)) {
+        try note_failure(mut vm, "Cannot load configuration from stream", e)
+    }
+    return config
+}
+
+// Saving: nodes from objects.
+
+struct Writer {
+    tree: Tree
+    /// The lists and maps in the value being written, since one that's there twice is written once.
+    seen: Map<u32, usize>
+}
+
+fn comment_lines(vm: mut Vm, list: Ref, kind: CommentKind) -> List<Comment> ! Thrown {
+    var out: List<Comment> = []
+    if list == NULL {
+        return out
+    }
+    for line in try elements(mut vm, list) {
+        if line == NULL {
+            out.push(Comment { kind: CommentKind.Blank, text: "" })
+            continue
+        }
+        let text = try vm.text(line)
+        out.push(Comment { kind: kind, text: if text.is_empty() { text } else { " {text}" } })
+    }
+    return out
+}
+
+impl Writer {
+    fn text(mut self, text: String) -> usize {
+        let (tag, shown_text, literal) = string_scalar(text)
+        let at = self.tree.add(tag, Content.Scalar(shown_text))
+        self.tree.nodes[at].literal = literal
+        return at
+    }
+
+    fn scalar(mut self, tag: str, text: own String) -> usize {
+        return self.tree.add(tag, Content.Scalar(text))
+    }
+
+    // A section's keys with their comments.
+    fn section(mut self, vm: mut Vm, section: Ref, depth: i32) -> usize ! Thrown {
+        if depth > DEEPEST {
+            fail vm.raise(YAML_EXCEPTION, "A section holds itself")
+        }
+        var pairs: List<(usize, usize)> = []
+        for x in try items_of(mut vm, section, false, false) {
+            let key = self.text(x.path)
+            var value: usize = 0
+            if is_section(vm, x.value) {
+                value = try self.section(mut vm, x.value, depth + 1)
+            } else {
+                self.seen.clear()
+                value = try self.node(mut vm, x.value, depth + 1)
+            }
+            let entry = find_named(vm, section, x.path)
+            if entry != NULL {
+                let kept_above = vm.peek_r(entry, ABOVE)
+                let above = try comment_lines(mut vm, kept_above, CommentKind.Block)
+                self.tree.nodes[key].above = some(above)
+                let kept_beside = vm.peek_r(entry, BESIDE)
+                let beside = try comment_lines(mut vm, kept_beside, CommentKind.Inline)
+                let is_scalar = match self.tree.nodes[value].content {
+                    Scalar(_) => true,
+                    _ => false,
+                }
+                self.tree.nodes[if is_scalar { value } else { key }].beside = beside
+            }
+            pairs.push((key, value))
+        }
+        return self.tree.add(MAP_TAG, Content.Mapping(pairs))
+    }
+
+    fn sequence(mut self, vm: mut Vm, of: Ref, items: List<Ref>, depth: i32) -> usize ! Thrown {
+        let at = self.tree.add(SEQ_TAG, Content.Sequence([]))
+        self.seen.insert(of.id, at)
+        var nodes: List<usize> = []
+        for x in items {
+            nodes.push(try self.node(mut vm, x, depth + 1))
+        }
+        self.tree.nodes[at].content = Content.Sequence(nodes)
+        return at
+    }
+
+    fn mapping(mut self, vm: mut Vm, of: Ref, tag: str, entries: List<(Ref, Ref)>, depth: i32) -> usize ! Thrown {
+        let at = self.tree.add(tag, Content.Mapping([]))
+        self.seen.insert(of.id, at)
+        var pairs: List<(usize, usize)> = []
+        for (k, v) in entries {
+            let key = try self.node(mut vm, k, depth + 1)
+            pairs.push((key, try self.node(mut vm, v, depth + 1)))
+        }
+        self.tree.nodes[at].content = Content.Mapping(pairs)
+        return at
+    }
+
+    fn node(mut self, vm: mut Vm, o: Ref, depth: i32) -> usize ! Thrown {
+        if o == NULL {
+            return self.scalar(NULL_TAG, "null")
+        }
+        if let had = self.seen.get(o.id) {
+            return had
+        }
+        if depth > DEEPEST {
+            fail vm.raise(YAML_EXCEPTION, "A value goes too deep to save")
+        }
+        let class = try vm.class_of(o)
+        if class == STRING or class == CHARACTER {
+            return self.text(try shown(mut vm, o))
+        }
+        if class == BOOLEAN {
+            return self.scalar(BOOL_TAG, try shown(mut vm, o))
+        }
+        if class == UUID {
+            let text = try shown(mut vm, o)
+            return self.scalar(UUID_TAG, text)
+        }
+        if let numbers = self.array(vm, o) {
+            let at = self.tree.add(SEQ_TAG, Content.Sequence(numbers))
+            self.seen.insert(o.id, at)
+            return at
+        }
+        if let Bytes(xs) = vm.objects[usize(o.id)].data {
+            if class == BYTE_ARRAY {
+                let raw = xs.map(|b| u8.wrap(b))
+                let at = self.scalar(BINARY_TAG, bytes.base64(raw))
+                self.tree.nodes[at].literal = true
+                return at
+            }
+        }
+        if vm.is_a(o, NUMBER) {
+            return self.number(class, try shown(mut vm, o))
+        }
+        if vm.is_a(o, LIST) or is_object_array(vm, o) or vm.is_a(o, ITERATOR) {
+            let items = try elements(mut vm, o)
+            return try self.sequence(mut vm, o, items, depth)
+        }
+        if vm.is_a(o, MAP) {
+            let entries = try pairs_of(mut vm, o)
+            return try self.mapping(mut vm, o, MAP_TAG, entries, depth)
+        }
+        if vm.is_a(o, SET) {
+            var entries: List<(Ref, Ref)> = []
+            for x in try elements(mut vm, o) {
+                entries.push((x, NULL))
+            }
+            return try self.mapping(mut vm, o, SET_TAG, entries, depth)
+        }
+        if let date = date_class(vm) {
+            if vm.is_a(o, date) {
+                return self.scalar(TIMESTAMP_TAG, date_text(vm.peek_l(o, 0)))
+            }
+        }
+        if is_section(vm, o) {
+            let values = try get_values(mut vm, o, false)
+            let entries = try table_entries(vm, values)
+            return try self.mapping(mut vm, o, MAP_TAG, entries, depth)
+        }
+        if vm.is_a(o, CONFIGURATION_SERIALIZABLE) {
+            let map = new_table(mut vm, LINKED_HASH_MAP, true)
+            let name = vm.class_name(class)
+            let alias = vm.new_text(name)
+            put_named(mut vm, map, "==", alias)
+            let kept = try (vm.hooks.serialize)(mut vm, o)
+            try vm.not_null(kept)
+            for (k, v) in try pairs_of(mut vm, kept) {
+                try put_key(mut vm, map, k, v)
+            }
+            let entries = try table_entries(vm, map)
+            return try self.mapping(mut vm, o, MAP_TAG, entries, depth)
+        }
+        // SnakeYAML would go through its getters, which takes reflection.
+        let name = vm.class_name(class)
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "saving a {name} in a configuration")
+    }
+
+    fn number(mut self, class: i32, text: String) -> usize {
+        if class == INTEGER or class == LONG or class == SHORT or class == BYTE or class == BIG_INTEGER {
+            return self.scalar(INT_TAG, text.copy())
+        }
+        // Only a `Double` that isn't a number is written YAML's way.
+        let special = if class != DOUBLE { "" } else {
+            match text {
+                "NaN" => ".NaN",
+                "Infinity" => ".inf",
+                "-Infinity" => "-.inf",
+                _ => "",
+            }
+        }
+        return self.scalar(FLOAT_TAG, if special.is_empty() { text.copy() } else { String(special) })
+    }
+
+    // The elements of an array of numbers, characters or truth values.
+    fn array(mut self, vm: Vm, o: Ref) -> List<usize>? {
+        let class = vm.classes[usize.wrap(vm.objects[usize(o.id)].class)].name.copy()
+        let texts: List<String> = match vm.objects[usize(o.id)].data {
+            Bytes(xs) if class == "[Z" => xs.map(|x| "{x != 0}"),
+            Shorts(xs) if class == "[S" => xs.map(|x| "{x}"),
+            Ints(xs) if class == "[I" => xs.map(|x| "{x}"),
+            Longs(xs) if class == "[J" => xs.map(|x| "{x}"),
+            Floats(xs) if class == "[F" => xs.map(|x| "{x}"),
+            Doubles(xs) if class == "[D" => xs.map(|x| "{x}"),
+            Chars(xs) if class == "[C" => xs.map(|x| char_text(i32(x))),
+            _ => return none,
+        }
+        var out: List<usize> = []
+        for t in texts {
+            out.push(match class {
+                "[Z" => self.scalar(BOOL_TAG, t.copy()),
+                "[C" => self.text(t),
+                "[F" => self.number(FLOAT, t),
+                "[D" => self.number(DOUBLE, t),
+                _ => self.scalar(INT_TAG, t.copy()),
+            })
+        }
+        return some(out)
+    }
+}
+
+/// What a configuration's file holds.
+pub fn save_text(vm: mut Vm, config: Ref) -> String ! Thrown {
+    try must_be_yaml(mut vm, config)
+    let settings = vm.peek_r(config, OPTIONS)
+    var w = Writer { tree: Tree.new(), seen: Map() }
+    let root = try w.section(mut vm, config, 0)
+    let head = vm.peek_r(settings, HEADER)
+    var above = try comment_lines(mut vm, head, CommentKind.Block)
+    let foot = vm.peek_r(settings, FOOTER)
+    let below = try comment_lines(mut vm, foot, CommentKind.Block)
+    if not above.is_empty() {
+        above.push(Comment { kind: CommentKind.Blank, text: "" })
+    }
+    if let Mapping(pairs) = w.tree.nodes[root].content {
+        if pairs.is_empty() and above.is_empty() and below.is_empty() {
+            return ""
+        }
+    }
+    w.tree.nodes[root].above = some(above)
+    w.tree.nodes[root].below = below
+    let layout = Layout { indent: vm.peek_i(settings, INDENT), width: vm.peek_i(settings, WIDTH), comments: vm.peek_i(settings, KEEPS_COMMENTS) != 0 }
+    var names = vm.peek_i(config, 0)
+    let text = write(w.tree, root, layout, mut names)
+    vm.put_i(config, 0, names)
+    return text
+}
+
+//@ org/bukkit/configuration/file/FileConfiguration.saveToString()Ljava/lang/String;
+pub fn save_to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try save_text(mut vm, this)
+    return vm.new_text(text)
+}
+
+/// Makes the folders a file is to be in, as Java's `mkdirs` does.
+pub fn make_folders(vm: mut Vm, folder: String) -> bool {
+    if folder.is_empty() or (vm.host.file_info(folder)?.is_folder ?? false) {
+        return true
+    }
+    if let slash = folder.find_last("/") {
+        _ = make_folders(mut vm, folder[..slash].copy())
+    }
+    return vm.host.make_folder(folder)
+}
+
+/// Writes a file, with Java's exceptions.
+pub fn write_bytes(vm: mut Vm, path: String, contents: List<u8>) ! Thrown {
+    if let info = vm.host.file_info(path) {
+        if info.is_folder {
+            fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} (Is a directory)")
+        }
+    }
+    if let err(e) = vm.host.write_file(path, contents, false) {
+        fail no_file(mut vm, path, e)
+    }
+}
+
+/// Saves a configuration in the file at `path`.
+pub fn save_path(vm: mut Vm, config: Ref, path: String) ! Thrown {
+    if not make_folders(mut vm, path[..path.find_last("/") ?? 0].copy()) {
+        fail vm.raise(IOEXCEPTION, "Unable to create parent directories of {path}")
+    }
+    let text = try save_text(mut vm, config)
+    try write_bytes(mut vm, path, text.to_bytes())
+}
+
+//@ org/bukkit/configuration/file/FileConfiguration.save(Ljava/io/File;)V
+pub fn save(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
+    try vm.not_null(this)
+    let path = try file_path(mut vm, file)
+    try save_path(mut vm, this, path)
+}
+
+//@ org/bukkit/configuration/file/FileConfiguration.save(Ljava/lang/String;)V
+pub fn save_named(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
+    try vm.not_null(this)
+    if file == NULL {
+        fail refused(mut vm, "File cannot be null")
+    }
+    let path = try vm.text(file)
+    try save_path(mut vm, this, path)
+}
+
+// `BigInteger`, only as far as a number in a file needs it.
+
+fn big(vm: Vm, o: Ref) -> BigInt {
+    return BigInt.parse(own_text(vm, vm.peek_r(o, 0))) ?? BigInt.zero()
+}
+
+// The lowest 64 bits, in two's complement.
+fn low_bits(vm: Vm, o: Ref) -> u64 {
+    return big(vm, o).floor_mod(BigInt.from(2).pow(64)).to_u64() ?? 0
+}
+
+fn big_double(vm: Vm, o: Ref) -> f64 {
+    return big(vm, o).to_f64()
+}
+
+//@ java/math/BigInteger.toString()Ljava/lang/String;
+pub fn big_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/math/BigInteger.intValue()I
+pub fn big_int(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(low_bits(vm, this))
+}
+
+//@ java/math/BigInteger.longValue()J
+pub fn big_long(vm: Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return i64.wrap(low_bits(vm, this))
+}
+
+//@ java/math/BigInteger.doubleValue()D
+pub fn big_double_value(vm: Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return big_double(vm, this)
+}
+
+//@ java/math/BigInteger.equals(Ljava/lang/Object;)Z
+pub fn big_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, BIG_INTEGER) and own_text(vm, vm.peek_r(this, 0)) == own_text(vm, vm.peek_r(other, 0))
+}
+
+//@ java/math/BigInteger.hashCode()I
+pub fn big_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let n = big(vm, this)
+    let digits = n.abs().to_bytes_be()
+    var hash = 0
+    var word = 0
+    for (i, b) in digits.enumerate() {
+        word = word << 8 | i32(b)
+        if (digits.len() - 1 - i) % 4 == 0 {
+            hash = hash * 31 + word
+            word = 0
+        }
+    }
+    return hash * n.sign()
+}

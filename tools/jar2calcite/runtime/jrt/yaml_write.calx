@@ -1,0 +1,871 @@
+module jrt.yaml_write
+
+import std.bytes
+import jrt.yaml_read.{BINARY_TAG, Comment, CommentKind, MAP_TAG, SEQ_TAG, STR_TAG, TAG, Tree, is_break, is_printable, resolve}
+
+// Writes a tree of nodes as SnakeYAML 2.2 does the way Bukkit sets it up: block style, everything
+// that has nothing in it as `[]` or `{}`, and comments. It follows SnakeYAML's serializer and
+// emitter step for step (Apache License 2.0, Copyright (c) 2008, SnakeYAML), so the text is the
+// same to the byte. Lengths and columns are in UTF-16 units, as Java counts them.
+
+pub struct Layout {
+    pub indent: i32 = 2
+    /// The column a long line is broken after.
+    pub width: i32 = 80
+    pub comments: bool = true
+}
+
+/// The document whose root is `root`. `anchors` counts the names given to nodes that are there more
+/// than once, `id001` and on, and goes on from one document to the next as Bukkit's does.
+pub fn write(tree: Tree, root: usize, layout: Layout, anchors: mut i32) -> String {
+    var s = Serializer { events: [], names: Map(), done: Set() }
+    s.name(tree, root, mut anchors)
+    s.node(tree, root)
+    s.events.push(simple(What.DocumentEnd))
+    var e = Emitter { events: s.events.copy(), indent_by: layout.indent, width: if layout.width > layout.indent * 2 { layout.width } else { 80 }, comments: layout.comments, states: [], indents: [], block: [], inline: [], state: State.Root }
+    while e.next < e.events.len() {
+        e.event = e.next
+        e.next += 1
+        e.step()
+    }
+    return e.out
+}
+
+/// The tag, the text and whether to write it as a block, for a Java string. One with a character
+/// YAML can't have is written as base64.
+pub fn string_scalar(text: String) -> (str, String, bool) {
+    var literal = false
+    for r in text.runes() {
+        if not is_printable(r) {
+            return (BINARY_TAG, bytes.base64(text.to_bytes()), true)
+        }
+        literal = literal or is_break(r)
+    }
+    return (STR_TAG, text.copy(), literal)
+}
+
+/// Milliseconds since 1970 as a date in YAML.
+pub fn date_text(millis: i64) -> String {
+    let days = millis.floor_div(86400000)
+    let rest = millis.floor_mod(86400000)
+    let (year, month, day) = date_of(days)
+    let part = rest % 1000
+    let fraction = if part > 0 { ".{part:03}" } else { "" }
+    return "{year:04}-{month:02}-{day:02}T{rest / 3600000:02}:{rest / 60000 % 60:02}:{rest / 1000 % 60:02}{fraction}Z"
+}
+
+fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = z.floor_div(146097)
+    let of_era = z.floor_mod(146097)
+    let years = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * years + years / 4 - years / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    return (years + era * 400 + (if month <= 2 { 1 } else { 0 }), month, of_year - (153 * m + 2) / 5 + 1)
+}
+
+enum What { Alias, Scalar, SequenceStart, SequenceEnd, MappingStart, MappingEnd, Comment, DocumentEnd }
+
+struct Event {
+    what: What
+    /// The name of a node that's there more than once.
+    anchor: String = ""
+    tag: String = ""
+    /// Whether the tag can be left out if the text is plain, or a collection, and if it's quoted.
+    plain: bool = false
+    quoted: bool = false
+    text: String = ""
+    literal: bool = false
+    comment: CommentKind = CommentKind.Block
+}
+
+fn simple(what: What) -> Event {
+    return Event { what: what }
+}
+
+struct Serializer {
+    events: List<Event>
+    /// Each node, and its number if it's there more than once.
+    names: Map<usize, i32>
+    done: Set<usize>
+}
+
+impl Serializer {
+    fn name(mut self, tree: Tree, at: usize, last: mut i32) {
+        if let had = self.names.get(at) {
+            if had == 0 {
+                last += 1
+                self.names.insert(at, last)
+            }
+            return
+        }
+        self.names.insert(at, 0)
+        match tree.nodes[at].content {
+            Scalar(_) => {},
+            Sequence(items) => {
+                for x in items {
+                    self.name(tree, x, mut last)
+                }
+            },
+            Mapping(pairs) => {
+                for (k, v) in pairs {
+                    self.name(tree, k, mut last)
+                    self.name(tree, v, mut last)
+                }
+            },
+        }
+    }
+
+    fn comments(mut self, lines: List<Comment>) {
+        for c in lines {
+            self.events.push(Event { what: What.Comment, text: c.text.copy(), comment: c.kind })
+        }
+    }
+
+    fn node(mut self, tree: Tree, at: usize) {
+        let number = self.names.get(at) ?? 0
+        let anchor = if number > 0 { "id{number:03}" } else { String() }
+        if self.done.contains(at) {
+            self.events.push(Event { what: What.Alias, anchor: anchor })
+            return
+        }
+        self.done.insert(at)
+        if let above = tree.nodes[at].above {
+            self.comments(above)
+        }
+        let tag = tree.nodes[at].tag.copy()
+        match tree.nodes[at].content {
+            Scalar(text) => {
+                self.events.push(Event { what: What.Scalar, anchor: anchor, plain: tag == resolve(text), quoted: tag == STR_TAG, tag: tag, text: text.copy(), literal: tree.nodes[at].literal })
+            },
+            Sequence(items) => {
+                self.events.push(Event { what: What.SequenceStart, anchor: anchor, plain: tag == SEQ_TAG, tag: tag })
+                for x in items {
+                    self.node(tree, x)
+                }
+                self.events.push(simple(What.SequenceEnd))
+            },
+            Mapping(pairs) => {
+                self.events.push(Event { what: What.MappingStart, anchor: anchor, plain: tag == MAP_TAG, tag: tag })
+                for (k, v) in pairs {
+                    self.node(tree, k)
+                    self.node(tree, v)
+                }
+                self.events.push(simple(What.MappingEnd))
+            },
+        }
+        self.comments(tree.nodes[at].beside)
+        self.comments(tree.nodes[at].below)
+    }
+}
+
+// What the emitter expects next. The first item or key of a collection is `true`.
+enum State { Root, DocumentEnd, SequenceItem(bool), MappingKey(bool), SimpleValue, MappingValue }
+
+enum Style { Plain, Single, Double, Literal }
+
+// Which ways a text can be written.
+struct Analysis {
+    is_empty: bool = false
+    has_breaks: bool = false
+    plain: bool = true
+    single: bool = true
+    block: bool = true
+}
+
+struct Emitter {
+    events: List<Event>
+    next: usize = 0
+    event: usize = 0
+    indent_by: i32
+    width: i32
+    comments: bool
+    state: State
+    states: List<State>
+    /// -1 before anything has set one.
+    indent: i32 = -1
+    indents: List<i32>
+    in_mapping: bool = false
+    is_key: bool = false
+    column: i32 = 0
+    /// Whether the last character was a space or a line break.
+    after_space: bool = true
+    /// Whether the line has only spaces, `-`, `?` and `:` so far.
+    is_indent: bool = true
+    block: List<Comment>
+    inline: List<Comment>
+    out: String = ""
+}
+
+fn is_nul_or_space(c: u32) -> bool {
+    return c == 0 or c == 32 or c == 9
+}
+
+fn is_break_unit(c: u32) -> bool {
+    return c == 10 or c == 0x85 or c == 0x2028 or c == 0x2029
+}
+
+fn units_of(text: String) -> List<u16> {
+    var out: List<u16> = []
+    for c in text.chars() {
+        out.push(u16(c))
+    }
+    return out
+}
+
+// The character at `i`, both halves of a pair as one.
+fn code_at(units: List<u16>, i: usize) -> u32 {
+    let c = u32(units[i])
+    if c >= 0xD800 and c < 0xDC00 and i + 1 < units.len() {
+        return 0x10000 + ((c - 0xD800) << 10) + (u32(units[i + 1]) - 0xDC00)
+    }
+    return c
+}
+
+fn is_among(c: u32, s: str) -> bool {
+    for r in s.runes() {
+        if u32(r) == c {
+            return true
+        }
+    }
+    return false
+}
+
+fn push_units(out: mut String, units: List<u16>, from: usize, to: usize) {
+    var i = from
+    while i < to {
+        let c = code_at(units, i)
+        out.push(rune.try_from(c) ?? '\u{FFFD}')
+        i += if c > 0xFFFF { 2 } else { 1 }
+    }
+}
+
+// A number written with a zero first would be read as octal by some.
+fn has_leading_zero(text: String) -> bool {
+    if text.len() < 2 or not text.starts_with("0") {
+        return false
+    }
+    for b in text.to_bytes() {
+        if (b < b'0' or b > b'9') and b != b'_' {
+            return false
+        }
+    }
+    return true
+}
+
+fn analyze(text: String) -> Analysis {
+    if text.is_empty() {
+        return Analysis { is_empty: true, block: false }
+    }
+    let units = units_of(text)
+    let n = units.len()
+    var indicators = text.starts_with("---") or text.starts_with("...")
+    var breaks = false
+    var special = false
+    var space_first = false
+    var space_last = false
+    var break_first = false
+    var break_last = false
+    var break_space = false
+    var space_break = false
+    var after_space = true
+    var before_space = n == 1 or is_nul_or_space(code_at(units, 1)) or is_break_unit(code_at(units, 1)) or units[1] == 13
+    var was_space = false
+    var was_break = false
+    var i: usize = 0
+    while i < n {
+        let c = code_at(units, i)
+        if i == 0 {
+            if is_among(c, "#,[]\{\}&*!|>'\"%@`") or (is_among(c, "?:-") and before_space) {
+                indicators = true
+            }
+        } else if (c == 58 and before_space) or (c == 35 and after_space) {
+            // A `:` before a space, or a `#` after one.
+            indicators = true
+        }
+        let is_line_break = is_break_unit(c)
+        breaks = breaks or is_line_break
+        if c != 10 and (c < 32 or c > 126) {
+            let printable = c == 0x85 or (c >= 0xA0 and c <= 0xD7FF) or (c >= 0xE000 and c <= 0xFFFD) or c >= 0x10000
+            special = special or not printable
+        }
+        if c == 32 {
+            space_first = space_first or i == 0
+            space_last = space_last or i == n - 1
+            break_space = break_space or was_break
+            was_space = true
+            was_break = false
+        } else if is_line_break {
+            break_first = break_first or i == 0
+            break_last = break_last or i == n - 1
+            space_break = space_break or was_space
+            was_space = false
+            was_break = true
+        } else {
+            was_space = false
+            was_break = false
+        }
+        i += if c > 0xFFFF { 2 } else { 1 }
+        after_space = is_nul_or_space(c) or is_line_break
+        before_space = true
+        if i + 1 < n {
+            let after = i + (if code_at(units, i) > 0xFFFF { 2 } else { 1 })
+            if after < n {
+                before_space = is_nul_or_space(code_at(units, after)) or is_line_break
+            }
+        }
+    }
+    let ends_badly = space_first or break_first or space_last or break_last or has_leading_zero(text)
+    let only_double = space_break or special
+    return Analysis {
+        has_breaks: breaks,
+        plain: not (ends_badly or break_space or only_double or indicators),
+        single: not (break_space or only_double),
+        block: not (space_last or only_double),
+    }
+}
+
+fn short_tag(tag: String) -> String {
+    if tag.starts_with(TAG) and tag.len() > TAG.len() {
+        return "!!{tag[TAG.len()..]}"
+    }
+    return if tag.starts_with("!") { tag.copy() } else { "!<{tag}>" }
+}
+
+impl Emitter {
+    fn what(self) -> What {
+        return self.events[self.event].what
+    }
+
+    fn push_indent(mut self, is_flow: bool, is_same: bool) {
+        self.indents.push(self.indent)
+        if self.indent < 0 {
+            self.indent = if is_flow { self.indent_by } else { 0 }
+        } else if not is_same {
+            self.indent += self.indent_by
+        }
+    }
+
+    fn pop_indent(mut self) {
+        self.indent = self.indents.pop() ?? -1
+    }
+
+    fn back(mut self) {
+        self.state = self.states.pop() ?? State.DocumentEnd
+    }
+
+    // Comments wait until the emitter gets to where they go.
+
+    fn is_comment(self, at: usize, inline: bool) -> bool {
+        return at < self.events.len() and self.events[at].what == What.Comment and (self.events[at].comment == CommentKind.Inline) == inline
+    }
+
+    fn keep(mut self, at: usize, inline: bool) {
+        let c = Comment { kind: self.events[at].comment, text: self.events[at].text.copy() }
+        if inline {
+            self.inline.push(c)
+        } else {
+            self.block.push(c)
+        }
+    }
+
+    // Takes the comments that come next.
+    fn collect(mut self, inline: bool) {
+        while self.is_comment(self.next, inline) {
+            let at = self.next
+            self.keep(at, inline)
+            self.next += 1
+        }
+    }
+
+    // Takes this event and the ones after it while they're comments, and goes on to the next.
+    fn pass(mut self, inline: bool) {
+        if not self.is_comment(self.event, inline) {
+            return
+        }
+        let at = self.event
+        self.keep(at, inline)
+        self.collect(inline)
+        if self.next < self.events.len() {
+            self.event = self.next
+            self.next += 1
+        }
+    }
+
+    fn step(mut self) {
+        match self.state {
+            Root => {
+                self.pass(false)
+                self.write_block_comments()
+                self.states.push(State.DocumentEnd)
+                self.node(false, false)
+            },
+            DocumentEnd => {
+                self.pass(false)
+                self.write_block_comments()
+                self.write_indent()
+            },
+            SequenceItem(first) => self.sequence_item(first),
+            MappingKey(first) => {
+                self.pass(false)
+                self.write_block_comments()
+                if not first and self.what() == What.MappingEnd {
+                    self.pop_indent()
+                    self.back()
+                    return
+                }
+                self.write_indent()
+                if self.is_simple_key() {
+                    self.states.push(State.SimpleValue)
+                    self.node(true, true)
+                } else {
+                    self.write_indicator("?", true, false, true)
+                    self.states.push(State.MappingValue)
+                    self.node(true, false)
+                }
+            },
+            SimpleValue => {
+                self.write_indicator(":", false, false, false)
+                self.pass(true)
+                if not self.events[self.event].literal and self.write_inline_comments() {
+                    self.push_indent(true, false)
+                    self.write_indent()
+                    self.pop_indent()
+                }
+                self.pass(false)
+                if not self.block.is_empty() {
+                    self.push_indent(true, false)
+                    self.write_block_comments()
+                    self.write_indent()
+                    self.pop_indent()
+                }
+                self.states.push(State.MappingKey(false))
+                self.node(true, false)
+                self.collect(true)
+                _ = self.write_inline_comments()
+            },
+            MappingValue => {
+                self.write_indent()
+                self.write_indicator(":", true, false, true)
+                self.pass(true)
+                _ = self.write_inline_comments()
+                self.pass(false)
+                self.write_block_comments()
+                self.states.push(State.MappingKey(false))
+                self.node(true, false)
+                // SnakeYAML throws here if there's a comment.
+                self.collect(true)
+                _ = self.write_inline_comments()
+            },
+        }
+    }
+
+    fn sequence_item(mut self, first: bool) {
+        if not first and self.what() == What.SequenceEnd {
+            self.pop_indent()
+            self.back()
+            return
+        }
+        if self.what() == What.Comment {
+            let at = self.event
+            if self.is_comment(at, false) {
+                self.keep(at, false)
+                self.collect(false)
+            }
+            return
+        }
+        self.write_indent()
+        self.write_indicator("-", true, false, true)
+        if not self.block.is_empty() {
+            self.push_indent(false, false)
+            self.write_block_comments()
+            if self.what() == What.Scalar and not self.events[self.event].text.is_empty() {
+                self.write_indent()
+            }
+            self.pop_indent()
+        }
+        self.states.push(State.SequenceItem(false))
+        self.node(false, false)
+        self.collect(true)
+        _ = self.write_inline_comments()
+    }
+
+    fn node(mut self, in_mapping: bool, is_key: bool) {
+        self.in_mapping = in_mapping
+        self.is_key = is_key
+        let e = self.events[self.event].copy()
+        if e.what == What.Alias {
+            self.write_indicator("*{e.anchor}", true, false, false)
+            self.back()
+            return
+        }
+        if not e.anchor.is_empty() {
+            self.write_indicator("&{e.anchor}", true, false, false)
+        }
+        match e.what {
+            Scalar => {
+                let a = analyze(e.text)
+                let style = self.style_of(e, a)
+                if not (if style == Style.Plain { e.plain } else { e.quoted }) {
+                    self.write_indicator(short_tag(e.tag), true, false, false)
+                }
+                self.push_indent(true, false)
+                match style {
+                    Plain => self.write_plain(e.text),
+                    Single => self.write_single(e.text),
+                    Double => self.write_double(e.text),
+                    Literal => self.write_literal(e.text),
+                }
+                self.pop_indent()
+                self.back()
+            },
+            SequenceStart | MappingStart => {
+                if not e.plain {
+                    self.write_indicator(short_tag(e.tag), true, false, false)
+                }
+                let is_list = e.what == What.SequenceStart
+                let end = self.events[self.next].what
+                if end == What.SequenceEnd or end == What.MappingEnd {
+                    self.next += 1
+                    self.write_indicator(if is_list { "[" } else { "\{" }, true, true, false)
+                    self.write_indicator(if is_list { "]" } else { "\}" }, false, false, false)
+                    self.collect(true)
+                    _ = self.write_inline_comments()
+                    self.back()
+                } else if is_list {
+                    // A list right under a key isn't indented more than the key.
+                    let is_same = in_mapping and not self.is_indent
+                    self.push_indent(false, is_same)
+                    self.state = State.SequenceItem(true)
+                } else {
+                    self.push_indent(false, false)
+                    self.state = State.MappingKey(true)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Whether this key fits on a line before its `:`.
+    fn is_simple_key(self) -> bool {
+        let e = self.events[self.event].copy()
+        if e.what == What.Alias {
+            return e.anchor.len() < 128
+        }
+        var length = e.anchor.len() + short_tag(e.tag).len()
+        if e.what == What.Scalar {
+            let a = analyze(e.text)
+            length += e.text.utf16_len()
+            return length < 128 and not a.is_empty and not a.has_breaks
+        }
+        let end = self.events[self.next].what
+        return length < 128 and (end == What.SequenceEnd or end == What.MappingEnd)
+    }
+
+    fn style_of(self, e: Event, a: Analysis) -> Style {
+        if not e.literal {
+            if e.plain and a.plain and not (self.is_key and (a.is_empty or a.has_breaks)) {
+                return Style.Plain
+            }
+            return if a.single and not (self.is_key and a.has_breaks) { Style.Single } else { Style.Double }
+        }
+        return if not self.is_key and a.block { Style.Literal } else { Style.Double }
+    }
+
+    // Writing.
+
+    fn write_indicator(mut self, text: String, needs_space: bool, is_space: bool, is_indent: bool) {
+        if not self.after_space and needs_space {
+            self.column += 1
+            self.out.push(' ')
+        }
+        self.after_space = is_space
+        self.is_indent = self.is_indent and is_indent
+        self.column += i32.wrap(text.len())
+        self.out.push_str(text)
+    }
+
+    fn write_indent(mut self) {
+        let indent = self.indent.max(0)
+        if not self.is_indent or self.column > indent or (self.column == indent and not self.after_space) {
+            self.write_break(10)
+        }
+        let missing = indent - self.column
+        self.write_spaces(missing)
+    }
+
+    fn write_spaces(mut self, n: i32) {
+        if n > 0 {
+            self.after_space = true
+            self.column += n
+            self.out.push_str(" ".repeat(usize.wrap(n)))
+        }
+    }
+
+    fn write_break(mut self, unit: u16) {
+        self.after_space = true
+        self.is_indent = true
+        self.column = 0
+        self.out.push(rune.try_from(unit) ?? '\n')
+    }
+
+    fn write_part(mut self, units: List<u16>, from: usize, to: usize) {
+        self.column += i32.wrap(to) - i32.wrap(from)
+        push_units(mut self.out, units, from, to)
+    }
+
+    // The breaks from `from` to `to`. A single `\n` would read back as a space, so one more comes
+    // first where `folds`.
+    fn write_breaks(mut self, units: List<u16>, from: usize, to: usize, folds: bool) {
+        if folds and units[from] == 10 {
+            self.write_break(10)
+        }
+        for i in from..to {
+            self.write_break(units[i])
+        }
+    }
+
+    fn write_comments(mut self, lines: List<Comment>) -> bool {
+        if not self.comments {
+            return false
+        }
+        var first = true
+        var start = 0
+        for c in lines {
+            if c.kind == CommentKind.Blank {
+                self.write_break(10)
+                self.write_indent()
+                continue
+            }
+            if first {
+                first = false
+                self.write_indicator("#", c.kind == CommentKind.Inline, false, false)
+                start = (self.column - 1).max(0)
+            } else {
+                self.write_spaces(start)
+                self.write_indicator("#", false, false, false)
+            }
+            self.out.push_str(c.text)
+            self.write_break(10)
+        }
+        return not lines.is_empty()
+    }
+
+    fn write_block_comments(mut self) {
+        if self.block.is_empty() {
+            return
+        }
+        self.write_indent()
+        let lines = self.block.copy()
+        self.block.clear()
+        _ = self.write_comments(lines)
+    }
+
+    fn write_inline_comments(mut self) -> bool {
+        let lines = self.inline.copy()
+        self.inline.clear()
+        return self.write_comments(lines)
+    }
+
+    fn write_plain(mut self, text: String) {
+        if text.is_empty() {
+            return
+        }
+        if not self.after_space {
+            self.column += 1
+            self.out.push(' ')
+        }
+        self.after_space = false
+        self.is_indent = false
+        let units = units_of(text)
+        var spaces = false
+        var breaks = false
+        var start: usize = 0
+        for end in 0..=units.len() {
+            let c = if end < units.len() { u32(units[end]) } else { 0u32 }
+            if spaces {
+                if c != 32 {
+                    if start + 1 == end and self.column > self.width and not self.is_key {
+                        self.write_indent()
+                        self.after_space = false
+                        self.is_indent = false
+                    } else {
+                        self.write_part(units, start, end)
+                    }
+                    start = end
+                }
+            } else if breaks {
+                if not is_break_unit(c) {
+                    self.write_breaks(units, start, end, true)
+                    self.write_indent()
+                    self.after_space = false
+                    self.is_indent = false
+                    start = end
+                }
+            } else if c == 0 or c == 32 or is_break_unit(c) {
+                self.write_part(units, start, end)
+                start = end
+            }
+            if c != 0 {
+                spaces = c == 32
+                breaks = is_break_unit(c)
+            }
+        }
+    }
+
+    fn write_single(mut self, text: String) {
+        self.write_indicator("'", true, false, false)
+        let units = units_of(text)
+        var spaces = false
+        var breaks = false
+        var start: usize = 0
+        for end in 0..=units.len() {
+            let c = if end < units.len() { u32(units[end]) } else { 0u32 }
+            if spaces {
+                if c != 32 {
+                    if start + 1 == end and self.column > self.width and not self.is_key and start != 0 and end != units.len() {
+                        self.write_indent()
+                    } else {
+                        self.write_part(units, start, end)
+                    }
+                    start = end
+                }
+            } else if breaks {
+                if not is_break_unit(c) {
+                    self.write_breaks(units, start, end, true)
+                    self.write_indent()
+                    start = end
+                }
+            } else if (c == 0 or c == 32 or c == 39 or is_break_unit(c)) and start < end {
+                self.write_part(units, start, end)
+                start = end
+            }
+            if c == 39 {
+                self.column += 2
+                self.out.push_str("''")
+                start = end + 1
+            }
+            if c != 0 {
+                spaces = c == 32
+                breaks = is_break_unit(c)
+            }
+        }
+        self.write_indicator("'", false, false, false)
+    }
+
+    fn write_double(mut self, text: String) {
+        self.write_indicator("\"", true, false, false)
+        let units = units_of(text)
+        let n = units.len()
+        var start: usize = 0
+        var end: usize = 0
+        while end <= n {
+            let c = if end < n { code_at(units, end) } else { 0u32 }
+            if end == n or c < 32 or c > 126 or c == 34 or c == 92 {
+                if start < end {
+                    self.write_part(units, start, end)
+                    start = end
+                }
+                if end < n {
+                    let data = escaped(c)
+                    if c > 0xFFFF {
+                        end += 1
+                    }
+                    self.column += i32.wrap(data.utf16_len())
+                    self.out.push_str(data)
+                    start = end + 1
+                }
+            }
+            let waiting = i32.wrap(end) - i32.wrap(start)
+            if end > 0 and end + 1 < n and (c == 32 or start >= end) and self.column + waiting > self.width and not self.is_key {
+                if start < end {
+                    self.write_part(units, start, end)
+                    start = end
+                }
+                self.column += 1
+                self.out.push('\\')
+                self.write_indent()
+                self.after_space = false
+                self.is_indent = false
+                if units[start] == 32 {
+                    self.column += 1
+                    self.out.push('\\')
+                }
+            }
+            end += 1
+        }
+        self.write_indicator("\"", false, false, false)
+    }
+
+    fn write_literal(mut self, text: String) {
+        let units = units_of(text)
+        let n = units.len()
+        var hints = String("|")
+        if units[0] == 32 or is_break_unit(u32(units[0])) {
+            hints.push_str("{self.indent_by}")
+        }
+        if not is_break_unit(u32(units[n - 1])) {
+            hints.push('-')
+        } else if n == 1 or is_break_unit(u32(units[n - 2])) {
+            hints.push('+')
+        }
+        self.write_indicator(hints, true, false, false)
+        if not self.write_inline_comments() {
+            self.write_break(10)
+        }
+        var breaks = true
+        var start: usize = 0
+        for end in 0..=n {
+            let c = if end < n { u32(units[end]) } else { 0u32 }
+            if breaks {
+                if not is_break_unit(c) {
+                    self.write_breaks(units, start, end, false)
+                    if c != 0 {
+                        self.write_indent()
+                    }
+                    start = end
+                }
+            } else if c == 0 or is_break_unit(c) {
+                push_units(mut self.out, units, start, end)
+                if c == 0 {
+                    self.write_break(10)
+                }
+                start = end
+            }
+            if c != 0 {
+                breaks = is_break_unit(c)
+            }
+        }
+    }
+}
+
+// A character as double quotes have it, which is itself if it can be.
+fn escaped(c: u32) -> String {
+    let short = match c {
+        0 => "\\0",
+        7 => "\\a",
+        8 => "\\b",
+        9 => "\\t",
+        10 => "\\n",
+        11 => "\\v",
+        12 => "\\f",
+        13 => "\\r",
+        27 => "\\e",
+        34 => "\\\"",
+        92 => "\\\\",
+        0x85 => "\\N",
+        0xA0 => "\\_",
+        0x2028 => "\\L",
+        0x2029 => "\\P",
+        _ => "",
+    }
+    if not short.is_empty() {
+        return String(short)
+    }
+    let r = rune.try_from(c) ?? '\u{FFFD}'
+    if is_printable(r) {
+        return "{r}"
+    }
+    return if c <= 0xFF { "\\x{c:02x}" } else { "\\u{c:04x}" }
+}

@@ -1,0 +1,102 @@
+// The YAML files inside real jars, given as arguments: `calx OUT/test_config_jars.calx A.jar B.jar`.
+// It reads files, so it's the one test here that doesn't build for wasm32.
+import code.{start}
+import std.env.{args}
+import std.fs.{read}
+import std.zip.{Zip}
+import jrt.base.{Ref}
+import jrt.classes.{FILE, JAVA_PLUGIN, MAP, MEMORY_SECTION}
+import jrt.config.{contains, get, get_keys, get_string, is_set, load_resource, save_text}
+import jrt.object.{table_entries}
+import jrt.plugin_files.{get_config, save_default_config}
+import jrt.vm.{PLUGIN_FOLDER, PLUGIN_NAME, Vm}
+
+fn main() ! Error {
+    let jars = args()
+    var count = 0
+    for jar in jars {
+        var vm = start()
+        let z = try Zip.open(try read(jar))
+        for (i, e) in z.entries().enumerate() {
+            if not e.name.ends_with(".class") and not e.name.ends_with("/") {
+                vm.resources.insert(e.name.copy(), try z.read(i))
+            }
+        }
+        for (name, bytes) in vm.resources.copy() {
+            if name.ends_with(".yml") {
+                round(mut vm, "{jar}: {name}", bytes)
+                count += 1
+            }
+        }
+        own_config(mut vm)
+        assert(vm.host.done.is_empty(), "nothing went wrong: {vm.host.done.join("\n")}")
+    }
+    println(if jars.is_empty() { String("config_jars: no jars given, so nothing to test") } else { "config_jars: all passed, {count} files" })
+}
+
+// Each key and what it has, as text.
+fn listing(vm: mut Vm, config: Ref) -> String {
+    var out = String()
+    let keys = get_keys(mut vm, config, true)!
+    for (k, _) in table_entries(vm, keys)! {
+        let value = shown_value(mut vm, config, k)
+        out.push_str("{vm.text(k)!}: {value}\n")
+    }
+    return out
+}
+
+// Text, numbers and truth values as they show, and only what kind anything else is.
+fn shown_value(vm: mut Vm, config: Ref, path: Ref) -> String {
+    let o = get(mut vm, config, path)!
+    if vm.is_a(o, MEMORY_SECTION) {
+        return "a section"
+    }
+    if vm.is_a(o, MAP) {
+        return "a map"
+    }
+    if let Items(xs) = vm.objects[usize(o.id)].data {
+        return "a list of {xs.list.len()}"
+    }
+    let text = get_string(mut vm, config, path)!
+    return vm.text(text)!
+}
+
+// A file that's read and saved has the same values and comments, and stays the same from then on.
+fn round(vm: mut Vm, name: String, bytes: List<u8>) {
+    let config = load_resource(mut vm, bytes)!
+    let values = listing(mut vm, config)
+    assert(not values.is_empty(), "{name} has something in it")
+    let text = save_text(mut vm, config)!
+    let again = load_resource(mut vm, text.to_bytes())!
+    assert(listing(mut vm, again) == values, "{name} has the same values when it's saved")
+    assert(save_text(mut vm, again)! == text, "{name} is the same when it's saved twice")
+    let source = String.from_utf8(bytes.copy()) ?? ""
+    for line in source.lines() {
+        if line.trim().starts_with("# ") {
+            assert(text.contains(line.trim()), "{name} keeps the comment {line}")
+        }
+    }
+}
+
+// The plugin's `config.yml` as it finds it: all defaults at first, then a file like the jar's.
+fn own_config(vm: mut Vm) {
+    let p = vm.new_object(JAVA_PLUGIN)
+    let name = vm.new_text("Sample")
+    vm.put_r(p, PLUGIN_NAME, name)
+    let folder = vm.new_object(FILE)
+    let path = vm.new_text("plugins/Sample")
+    vm.put_r(folder, 0, path)
+    vm.put_r(p, PLUGIN_FOLDER, folder)
+    let config = get_config(mut vm, p)!
+    if not vm.resources.contains("config.yml") {
+        return
+    }
+    let bytes = vm.resources["config.yml"].copy()
+    let jar_config = load_resource(mut vm, bytes)!
+    let keys = get_keys(mut vm, jar_config, true)!
+    for (k, _) in table_entries(vm, keys)! {
+        assert(contains(mut vm, config, k)! and not is_set(mut vm, config, k)!, "{vm.text(k)!} is a default")
+    }
+    save_default_config(mut vm, p)!
+    assert(vm.host.read_file("plugins/Sample/config.yml")! == bytes, "the file is the jar's")
+}
