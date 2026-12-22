@@ -15,7 +15,7 @@ description: calcite_v1 数据文件夹组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 283 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 284 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -52,7 +52,7 @@ int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 285 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -71,7 +71,7 @@ int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 286 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -89,7 +89,7 @@ int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 287 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 288 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -125,7 +125,7 @@ int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 289 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -143,7 +143,7 @@ int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 290 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

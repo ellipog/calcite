@@ -154,7 +154,7 @@ Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es rela
 | `not_found` | No existe el archivo o una carpeta del camino. |
 | `denied` | La ruta sale de la carpeta o pasa por un enlace, el sistema la rechaza, el archivo es de solo lectura o es `plugin.toml` directamente en la carpeta. |
 | `io_error` | Cualquier otra cosa: un disco lleno, una carpeta donde se espera un archivo, una carpeta que no está vacía o un archivo de más de 16 MiB. |
-| `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o sus llamadas han retenido el tick durante 15 segundos. En `on_load` y `on_unload` son 65 536 llamadas y 1 GiB. |
+| `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o este tick ha esperado 15 segundos por los archivos y [chunks](calling-the-host.md) de los plugins, todos juntos. Es menos si `crash-hang-seconds` está por debajo de 25. En `on_load` y `on_unload` son 65 536 llamadas y 1 GiB, sin límite de tiempo mientras el servidor arranca y se detiene. |
 
 El servidor espera al disco, como hace Paper, así que un disco lento produce un tick lento. Ese tiempo no se le cobra al plugin: no cuenta para sus [presupuestos](capabilities-and-budgets.md#what-a-budget-measures) ni puede hacer fallar una llamada.
 

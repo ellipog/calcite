@@ -24,12 +24,14 @@ velocity-secret=the text of forwarding.secret
 
 その後、他のサーバーと同様に Velocity の `[servers]` にこのサーバーを追加します。Calcite のポートはプロキシ以外から接続できないように閉じておいてください。フォワーディング有効時はプロキシ経由のプレイヤーのみを受け入れます。
 
+プレイヤーは、プロキシ経由ではプラグインのリソースパックをダウンロードできません。リソースパックを持つプラグインがある場合は、プレイヤーが接続できるアドレスを `plugin-resource-pack-url` に設定してください。[プラグインのリソースパック](configuration.md#plugin-resource-packs)を参照してください。
+
 ## 動作の仕組み {#what-it-does}
 
 - プレイヤーのログイン開始後、Calcite は `velocity:player_info`（バージョン 4）でプロキシにプレイヤー情報を要求し、シークレットで署名を検証します。
 - プレイヤーにはプロキシから送られた IP アドレス、UUID、名前、スキンが割り当てられ、ログにもそのアドレスが記録されます。
 - アカウント認証はプロキシが行うため、`online-mode` は無視され、関連する警告ログも出力されません。
-- すべてのプレイヤーがプロキシのアドレスから接続するため、`login-throttle` も無視されます。
+- すべてのプレイヤーがプロキシのアドレスから接続するため、`login-throttle` と `pending-connections-per-address` も無視されます。
 
 プロキシを通さず直接サーバーに接続してきたクライアントには `This server only lets players in through its Velocity proxy` と表示して切断します。別のシークレットで署名されたデータや読み取れないデータは拒否され、理由がログに記録されます。
 

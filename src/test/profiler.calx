@@ -4,12 +4,16 @@ module test.profiler
 import chat.language.{Language}
 import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
+import server.cpu_probe.{CgroupStat, allowed_in, container_at, limit_in, model_in, sched_in, stolen_in}
 import server.i18n.{Locale}
-import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, Profiler, ServerSnapshot, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload}
+import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
 import server.profiler_ui.{format_health_lines, format_health_plugins_in, format_health_xray_in, format_mspt_xray_in, format_profile_summary_in, format_xray_lines_in, format_monitor_line, format_mspt_lines, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary, format_spikes_lines, format_tps_lines, format_tps_plugins_in, format_upload_done, parse_start_options, parse_stop_options}
+import std.env.{os}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
 import std.thread
+import std.time.{Timestamp}
 import std.zlib.{Format, decompress}
 import world.entity_classes.{entity_type_index}
 
@@ -17,6 +21,42 @@ fn check(got: String, want: String, label: String) {
     if got != want {
         panic("{label}: got `{got}`, want `{want}`")
     }
+}
+
+// Every node of the tree `node` and what's under it: its children and its own time come to no more
+// than it took, and it to no more than its parent.
+fn fits(node: Json) {
+    var sum = json_at(node, "/self_ns").as_u64()!
+    if let kids = node.get(String("children")) {
+        if let Json.Array(list) = kids {
+            for kid in list {
+                sum += json_at(kid, "/total_ns").as_u64()!
+                fits(kid)
+            }
+        }
+    }
+    check("{sum <= json_at(node, "/total_ns").as_u64()!}", "true", "what's in {json_str(node, "/name")} fits it: {node}")
+}
+
+fn child_of(node: Json, name: str) -> Json {
+    if let Json.Array(list) = json_at(node, "/children") {
+        for kid in list {
+            if json_str(kid, "/name") == name {
+                return kid.copy()
+            }
+        }
+    }
+    panic("no {name} in {node}")
+}
+
+fn node_names(node: Json) -> String {
+    var names = String()
+    if let Json.Array(list) = json_at(node, "/children") {
+        for kid in list {
+            names.push_str("{json_str(kid, "/name")} ")
+        }
+    }
+    return names
 }
 
 fn measurement(loc: Locale, value: str, norwegian: str) -> str {
@@ -404,11 +444,17 @@ pub fn main() {
     _ = xp.start(xnow, 1700000000000, 1, ProfileOptions { local_only: true })
     xp.xray_at_start(XrayCounts { chunks: 10, cells: 1000, fakes: 100, steps: 50, restates: 2 })
     for i in 0..20 {
+        xp.open_tick(xnow)
         xp.begin_tick(i + 1, xnow, 1700000000000 + i64(i) * 50)
         let total: u64 = if i == 10 { 80000000 } else { 10000000 }
         let repair: u64 = if i == 10 { 30000000 } else { 200000 }
-        // The network phase it runs in, which the tree puts its tick parts under.
-        xp.add_phase(PHASE_NETWORK, 2000000)
+        // The network phase and the step of it that sends chunks, which the tree puts the parts
+        // that run there under.
+        let sending = xp.clock_ns()
+        xp.parts()
+        unsafe { thread.sleep(200000) }
+        xp.part(STEP_SEND_CHUNKS)
+        xp.add_phase_since(PHASE_NETWORK, sending)
         xp.xray_tick([100000u64, 0u64, 0u64, 0u64, 0u64, repair, 500000u64, 0u64, 300000u64, 100000u64])
         _ = xp.end_tick_with(total, 0, 0, none)
         xnow += 50000000
@@ -452,8 +498,13 @@ pub fn main() {
     check("{json_num(xjson, "/hide_ores/counts/chunks_hidden")} {json_num(xjson, "/hide_ores/counts/blocks_hidden")} {json_num(xjson, "/hide_ores/counts/decoys")} {json_num(xjson, "/hide_ores/counts/watch_steps")} {json_num(xjson, "/hide_ores/counts/restates")} {json_num(xjson, "/hide_ores/counts/restates_capped")}", "20 3000 300 30 3 1", "anti-xray counts since the profile started")
     check("{json_num(xjson, "/hide_ores/memory/bytes")} {json_num(xjson, "/hide_ores/memory/terrain_bytes_peak")}", "3000 5000", "anti-xray memory")
     check("{json_num(xjson, "/summary/xray_ns")} {json_num(xjson, "/summary/xray_off_tick_ns")}", "35800000 18000000", "summary anti-xray time")
-    if not xres.json.contains("\"xray_part\":\"repair\"") or not xres.json.contains("\"name\":\"hide_ores\"") {
-        panic("the profile's spike or tree doesn't name anti-xray")
+    let xtree = json_at(xjson, "/tree")
+    fits(xtree)
+    let xnetwork = child_of(xtree, "network")
+    check("{node_names(xnetwork)}", "send_chunks ", "the network phase's steps")
+    check("{node_names(child_of(child_of(xnetwork, "send_chunks"), "hide_ores"))}", "rays ", "anti-xray's parts as chunks are sent")
+    if not xres.json.contains("\"xray_part\":\"repair\"") {
+        panic("the profile's spike doesn't name anti-xray")
     }
     if pres.json.contains("hide_ores") {
         panic("a profile with anti-xray off has an hide_ores section")
@@ -479,6 +530,187 @@ pub fn main() {
         }
         check("{summary.contains(measurement(loc, "1.79 ms", "1,79 ms"))} {summary.contains(measurement(loc, "13.3%", "13,3 %"))} {summary.contains(measurement(loc, "0.90 ms", "0,90 ms"))}", "true true true", "summary anti-xray line {loc.code()}: {summary}")
     }
+
+    // Steps (CAL-2866): a session times the parts of a tick no phase covers, less what phases took
+    // inside them, those before the tick's accounting starts too, and the parts of the phases. Outside
+    // a session it times nothing.
+    var stp = Profiler.new()
+    var snow: u64 = 1000000000
+    stp.open_tick(snow)
+    stp.start_tick(snow)
+    check("{stp.times_steps()}", "false", "no steps are timed without a session")
+    stp.begin_tick(1, snow, 1700000000000)
+    stp.lap(STEP_SERVICES)
+    stp.parts()
+    stp.part(STEP_SETTLE)
+    _ = stp.end_tick(1000000)
+    check("{stp.start(snow, 1700000000000, 2, ProfileOptions { local_only: true })}", "true", "a session of steps")
+    var walls = 0u64
+    for i in 0..3 {
+        // The server's loop opened a tick earlier that never came, and what it timed is gone. It
+        // opens this one, but not the last, and handles what came before the tick starts: some of
+        // that runs a phase's code, whose time is the loop's here.
+        stp.open_tick(snow - 1)
+        unsafe { thread.sleep(1000000) }
+        stp.lap(STEP_LEVEL_EVENTS)
+        let began = stp.clock_ns()
+        if i < 2 {
+            stp.open_tick(snow)
+            let handling = stp.clock_ns()
+            stp.parts()
+            unsafe { thread.sleep(2000000) }
+            stp.part(STEP_SETTLE)
+            stp.add_phase_since(PHASE_BETWEEN, handling)
+        }
+        stp.start_tick(snow)
+        check("{stp.times_steps()}", "true", "a session times its ticks' steps")
+        unsafe { thread.sleep(3000000) }
+        stp.lap(STEP_SERVICES)
+        stp.begin_tick(i + 2, snow, 1700000000050 + i64(i) * 50)
+        let between = stp.clock_ns()
+        stp.parts()
+        unsafe { thread.sleep(2000000) }
+        stp.part(STEP_SETTLE)
+        let settling = stp.clock_ns() - between
+        stp.add_phase(PHASE_BETWEEN, settling)
+        let entities = stp.clock_ns()
+        stp.parts()
+        unsafe { thread.sleep(1000000) }
+        stp.part_in(1, STEP_RAIDS)
+        let raiding = stp.clock_ns() - entities
+        stp.add_dim_phase(1, PHASE_ENTITIES, raiding)
+        let there = stp.clock_ns()
+        stp.parts()
+        unsafe { thread.sleep(1000000) }
+        stp.part_in(0, STEP_RAIDS)
+        stp.add_dim_phase_since(0, PHASE_ENTITIES, there)
+        unsafe { thread.sleep(1000000) }
+        stp.lap(STEP_LEVEL_EVENTS)
+        // The first tick is a spike by its time.
+        let wall = stp.clock_ns() - began + if i == 0 { 60000000 } else { 0 }
+        walls += wall
+        _ = stp.end_tick(wall)
+        snow += 50000000
+    }
+    let sres = stp.finish(snow, ServerSnapshot { mc_version: String("26.4") }, none, none) else panic("expected a profile with steps")
+    stp.open_tick(snow)
+    check("{stp.times_steps()}", "false", "no steps are timed after the session")
+    let sjson = match parse(sres.json.copy()) {
+        ok(j) => j,
+        err(e) => panic("steps profile JSON invalid: {e}"),
+    }
+    check("{json_num(sjson, "/version")} {json_num(sjson, "/revision")}", "1 3", "the format's version and revision")
+    // The profiler's own readings are a step too, where they take any time.
+    var listed = String()
+    var took = Map<String, u64>()
+    let Json.Array(step_rows) = json_at(sjson, "/steps") else panic("steps isn't a list")
+    for row in step_rows {
+        let id = json_str(row, "/id")
+        took.insert(id.copy(), json_at(row, "/total_ns").as_u64()!)
+        if id != "profiler" {
+            listed.push_str("{id}:{json_str(row, "/phase")}:{json_num(row, "/ticks")} ")
+        }
+    }
+    check(listed, "loop_start:other:2 services:other:3 level_events:other:3 settle:between:3 raids:entities:3 ", "the steps with their phases")
+    let handled = took[String("loop_start")]
+    let services = took[String("services")]
+    let events = took[String("level_events")]
+    let settled = took[String("settle")]
+    let raids = took[String("raids")]
+    let readings = took.get(String("profiler")) ?? 0
+    check("{handled >= 4000000} {services >= 9000000} {events >= 3000000} {settled >= 6000000} {raids >= 6000000}", "true true true true true", "each step's time: {handled} {services} {events} {settled} {raids}")
+    // No time is in two of them: with the spike's 60 ms, which nothing timed, they fit the ticks.
+    check("{handled + services + events + settled + raids + readings + 60000000 <= walls}", "true", "the steps come to no more than the ticks: {handled} {services} {events} {settled} {raids} of {walls}")
+    // A step two levels ran is the tick's, both levels' time together.
+    let Json.Array(all_steps) = json_at(sjson, "/steps") else panic("steps isn't a list")
+    for row in all_steps {
+        if json_str(row, "/id") == "raids" {
+            check("{json_at(row, "/max_ns").as_u64()! >= 2000000}", "true", "a step's most is a whole tick's: {row}")
+        }
+    }
+    fits(json_at(sjson, "/tree"))
+    let Json.Array(slowest) = json_at(sjson, "/spikes/0/steps") else panic("a spike's steps aren't a list")
+    var last = u64.MAX
+    var falls = true
+    for s in slowest {
+        let ns = json_at(s, "/ns").as_u64()!
+        falls = falls and ns <= last
+        last = ns
+    }
+    check("{falls} {slowest.len() >= 3 and slowest.len() <= 6}", "true true", "a spike's longest steps, the longest first: {json_at(sjson, "/spikes/0/steps")}")
+    if not sres.json.contains("\"name\":\"services\"") or not sres.json.contains("\"name\":\"settle\"") or not sres.json.contains("\"name\":\"raids\"") {
+        panic("the profile's tree doesn't have its steps")
+    }
+    if os() == "linux" {
+        check("{json_num(sjson, "/cpu/ticks")} {json_at(sjson, "/cpu/process_ns").as_u64()! > 0} {json_at(sjson, "/ticks/2/run_ns").as_u64()! > 0}", "3 true true", "the ticks' CPU readings")
+        check("{(sjson.pointer("/cpu/quota_cpus") != none) == (sjson.pointer("/cpu/processors") != none)}", "true", "a quota with the processors its time is added up over")
+        // The first tick slept and is a spike, so what the machine's host can have taken of it is read;
+        // the second is none, but on a machine that let it wait for longer.
+        let quick = json_at(sjson, "/ticks/1/ns").as_u64()! < 50000000
+        check("{sjson.pointer("/spikes/0/stolen_us") != none} {sjson.pointer("/ticks/0/stolen_us") != none} {not quick or sjson.pointer("/ticks/1/stolen_us") == none} {sjson.pointer("/cpu/stolen_us") != none}", "true true true true", "what the host took")
+    } else {
+        check("{sres.json.contains("\"cpu\":")} {sres.json.contains("\"run_ns\":")}", "false false", "no CPU readings where the system has none")
+    }
+
+    // A thread's times, none where the kernel doesn't count them, and the host's share of a virtual
+    // machine, counted in hundredths of a second: at most a step more than the difference, and nothing
+    // on a machine it has never taken from.
+    check("{sched_in(String("8354882 8137 60\n"))?.run_ns ?? 0} {sched_in(String("8354882 8137 60\n"))?.wait_ns ?? 0}", "8354882 8137", "a thread's times")
+    check("{sched_in(String("0 0 0\n")) == none} {sched_in(String()) == none} {sched_in(String("12")) == none}", "true true true", "a thread whose times aren't counted")
+    check("{stolen_in(String("cpu  17 6 35 54 3 45 29 81 6 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n")) ?? 0}", "810000", "the time the host took")
+    check("{stolen_in(String("cpu  17 6 35 54\n")) == none} {stolen_in(String()) == none}", "true true", "a system that doesn't say what the host took")
+    check("{stolen_since(some(810000u64), some(870000u64)) ?? 1} {stolen_since(some(0u64), some(0u64)) ?? 1} {stolen_since(none, some(0u64)) == none} {stolen_since(some(0u64), none) == none}", "70000 0 true true", "the most the host can have taken")
+
+    // The CPU limit the process is under: the lowest quota from its cgroup up, in a tree made as
+    // cgroup v2 and v1 lay theirs out, and none where there's no quota or no cgroup.
+    let cgroups = "{temp_dir()!}/calcite-cpu-limit-{unsafe { Timestamp.now() }.unix_ms}"
+    make_dir_all("{cgroups}/v2/box/server")!
+    write_text("{cgroups}/v2/box/server/cpu.max", String("max 100000\n"))!
+    write_text("{cgroups}/v2/box/server/cpu.stat", String("usage_usec 5\nnr_periods 1\nnr_throttled 1\nthrottled_usec 1\n"))!
+    write_text("{cgroups}/v2/box/cpu.max", String("150000 100000\n"))!
+    write_text("{cgroups}/v2/box/cpu.stat", String("usage_usec 900\nuser_usec 800\nnr_periods 40\nnr_throttled 7\nthrottled_usec 1234\nnr_bursts 0\n"))!
+    let boxed = limit_in(String("0::/box/server\n"), "{cgroups}/v2")
+    let counts = boxed.stat()
+    check("{boxed.quota_us} {boxed.period_us} {boxed.cores()} {counts.nr_periods} {counts.nr_throttled} {counts.throttled_us}", "150000 100000 1.5 40 7 1234", "a cgroup v2 quota set above the process's own")
+    // The throttled time is added up over the processors: those the process may run on where the
+    // quota is its own cgroup's, and the machine's where it's one's above it.
+    let near = limit_in(String("0::/box\n"), "{cgroups}/v2")
+    check("{near.quota_us} {near.processors(some(2u64), 32)} {near.processors(none, 32)} {boxed.processors(some(2u64), 32)}", "150000 2 32 32", "the processors a quota's time is added up over")
+    check("{allowed_in(String("Name:\tx\nCpus_allowed:\t3000000\nCpus_allowed_list:\t0-3,8,24-25\nThreads:\t9\n")) ?? 0} {allowed_in(String("Name:\tx\n")) == none}", "7 true", "the processors a process may run on")
+    let later = CgroupStat { nr_periods: 50, nr_throttled: 9, throttled_us: 2000 }.since(counts)
+    check("{later.nr_periods} {later.nr_throttled} {later.throttled_us}", "10 2 766", "the throttling since")
+    write_text("{cgroups}/v2/cpu.stat", String("usage_usec 5\n"))!
+    let free = limit_in(String("0::/\n"), "{cgroups}/v2")
+    check("{free.cgroup} {free.cores()}", "v2 0.0", "no quota")
+    // In a container, v1's files are at the mount's own top, not at the path the host knows.
+    make_dir_all("{cgroups}/v1/cpu")!
+    write_text("{cgroups}/v1/cpu/cpu.cfs_quota_us", String("50000\n"))!
+    write_text("{cgroups}/v1/cpu/cpu.cfs_period_us", String("100000\n"))!
+    write_text("{cgroups}/v1/cpu/cpu.stat", String("nr_periods 9\nnr_throttled 3\nthrottled_time 4500000\n"))!
+    let old = limit_in(String("5:memory:/docker/abc\n4:cpu,cpuacct:/docker/abc\n0::/\n"), "{cgroups}/v1")
+    check("{old.quota_us} {old.cores()} {old.stat().nr_throttled} {old.stat().throttled_us}", "50000 0.5 3 4500", "a cgroup v1 quota, its time in microseconds")
+    for (groups, base) in [("", "none"), ("0::/box/server\n", "none")] {
+        let unknown = limit_in(String(groups), "{cgroups}/{base}")
+        check("{unknown.cgroup.is_empty()} {unknown.cores()} {unknown.stat().nr_periods}", "true 0.0 0", "a cgroup that can't be read")
+    }
+
+    // The processor's name, and what says a file system is a container's (CAL-2869).
+    check(model_in(String("processor\t: 0\nmodel\t\t: 97\nmodel name\t: AMD EPYC 7763: 64-Core \nprocessor\t: 1\nmodel name\t: Other\n")), "AMD EPYC 7763: 64-Core", "the processor's name")
+    check(model_in(String("processor\t: 0\nCPU part\t: 0xd0c\n")), "", "a processor that isn't named")
+    make_dir_all("{cgroups}/podman/run")!
+    write_text("{cgroups}/podman/run/.containerenv", String())!
+    write_text("{cgroups}/v1/.dockerenv", String())!
+    check("{container_at("{cgroups}/podman")} {container_at("{cgroups}/v1")} {container_at("{cgroups}/v2")}", "true true false", "a container")
+    var told = String()
+    for (n, kind) in [("lxc", "lxc\n"), ("wsl", "wsl\n"), ("none", "")] {
+        make_dir_all("{cgroups}/{n}/run/systemd")!
+        make_dir_all("{cgroups}/{n}env/proc/1")!
+        write_text("{cgroups}/{n}/run/systemd/container", String(kind))!
+        write_text("{cgroups}/{n}env/proc/1/environ", "PATH=/bin\0container={kind.trim()}\0TERM=linux\0")!
+        told.push_str("{n} {container_at("{cgroups}/{n}")} {container_at("{cgroups}/{n}env")}, ")
+    }
+    check(told, "lxc true true, wsl false false, none false false, ", "what the first process was told")
+    remove_dir_all(cgroups)!
 
     // Default-constructed Profiler ignores end_tick when begin_tick never ran
     var bare = Profiler {}

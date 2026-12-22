@@ -26,7 +26,7 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 
 - **Det finns ingen stabil utgåva än**, bara nightly-versioner. Säkerhetskopiera världen innan du öppnar den med en av dem.
 - **En enda tråd kör hela världens tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Att köra flera regioner av världen parallellt är under utveckling och är avstängt som standard.
-- **Pluginer och moddar för andra servrar fungerar inte på Calcite.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge.
+- **Pluginer och moddar för andra servrar fungerar inte på Calcite som de är.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge. Ett [verktyg som gör om](../../tools/jar2calcite.calx) pluginer för Bukkit och Paper är på väg. Få pluginer fungerar med det än, och med `--inspect` säger det vad en plugin saknar.
 - **Plugin-API:t är inte färdigt.** Några av dess händelser och funktioner [fungerar inte än](https://calcitemc.com/sv/docs/host-api#status), och fler kan tillkomma före den första utgåvan.
 - **På Windows** måste alla spelare ansluta på nytt efter en omstart, och en server som kraschar ligger nere tills du startar den igen.
 

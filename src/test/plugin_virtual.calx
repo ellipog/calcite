@@ -19,7 +19,7 @@ import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Tag as WireTag}
 import protocol.common.{ClickPayload, ClientboundClearDialog, ClientboundShowDialog, ServerboundCustomClickAction}
 import resources.identifier.{Identifier}
-import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
@@ -64,10 +64,10 @@ const STONE: u32 = 1
 
 const MIRAGE: str = #"
 import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
-import calcite.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
+import calcite.{PARTICLE_FLAG_FORCE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
 import calcite.attrs.{command, on, on_dialog, plugin}
-import calcite.kit.{Dialog, DialogAnswer, Event, Source, Text, log, to_bytes}
+import calcite.kit.{Dialog, DialogAnswer, Event, Particle, Source, Text, log, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "mirage")
@@ -87,9 +87,11 @@ pub struct Mirage {
     clash: Clash
     view: View
     fx: Fx
+    burst: Burst
     hud: Hud
     clicked: Clicked
     prompt: Prompt
+    form: Form
     answered: Answered
 }
 
@@ -129,12 +131,48 @@ fn prompt_dialog(ctx: RegionCtx, src: Source) -> VirtualObject ! AbiError {
     return created
 }
 
+// A dialog with an item and every kind of input.
+@command("vform")
+pub fn form(ctx: RegionCtx, src: Source) -> Text {
+    return match form_dialog(ctx, src) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+fn form_dialog(ctx: RegionCtx, src: Source) -> VirtualObject ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+    var worn = LinkedMap<String, Tag>()
+    worn.insert("minecraft:damage", Tag.Int(5))
+    worn.insert("minecraft:custom_name", Tag.String("Edge"))
+    var d = Dialog { title: "Calcite form", message: "Win this", buttons: ["Send", "Cancel"] }
+    try d.item(try ctx.item_make(sword, 1, to_bytes(Tag.Compound(worn))), description: "A sword", decorations: false)
+    d.paragraph("Fill in every one.")
+    d.fields.insert("nick", "Nickname")
+    d.text("bio", "About you", max_length: 100, lines: 3, initial: "Hi")
+    d.checkbox("pvp", "Allow PvP", initial: true)
+    var colours = LinkedMap<String, String>()
+    colours.insert("red", "Red")
+    colours.insert("blue", "Blue")
+    d.choice("colour", "Colour", colours, initial: "blue")
+    d.number("count", "How many", 1.0, 10.0, step: 1.0)
+    let created = try ctx.virtual_create(VIRTUAL_KIND_DIALOG, d.spec())
+    try ctx.virtual_show(created, p)
+    return created
+}
+
 @on_dialog
 pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
-    let name = answer.fields.find("name") else fail AbiError { code: -1 }
     if answer.player.raw == 0 { fail AbiError { code: -1 } }
     try ctx.virtual_destroy(answer.object)
-    try ctx.log(LOG_LEVEL_INFO, "dialog-answer {answer.object.raw} {answer.button} {name}")
+    let at = "dialog-answer {answer.object.raw} {answer.button}"
+    if let name = answer.fields.find("name") {
+        try ctx.log(LOG_LEVEL_INFO, "{at} {name}")
+        return
+    }
+    if answer.fields.len() != 3 or answer.flags.len() != 1 or answer.numbers.len() != 1 { fail AbiError { code: -1 } }
+    try ctx.log(LOG_LEVEL_INFO, "{at} {answer.fields["nick"]} {answer.fields["bio"]} {answer.flags["pvp"]} {answer.fields["colour"]} {answer.numbers["count"]}")
 }
 
 fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
@@ -261,6 +299,61 @@ pub fn fx(ctx: RegionCtx, src: Source, who: String) -> Text {
         err(e) => Text.plain("error {e.code}"),
     }
 }
+
+// A particle by the SDK's name for it, or as the NBT `what` spells in hex.
+fn particle_of(ctx: RegionCtx, what: String) -> List<u8> ! AbiError {
+    let held = match what {
+        "dust" => Particle.dust(0xff8000, scale: 1.5),
+        "transition" => Particle.dust_transition(0xff0000, 0x0000ff),
+        "block" => Particle.block("minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=false]"),
+        "sand" => Particle.block("minecraft:sand", name: "minecraft:falling_dust"),
+        "item" => try Particle.item(try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword"), 1, [])),
+        "flash" => {
+            var p = Particle.of("minecraft:flash")
+            p.set("color", Tag.Int(-65536))
+            p
+        },
+        _ => return unhex(what),
+    }
+    return held.bytes()
+}
+
+fn burst_for(ctx: RegionCtx, src: Source, who: String, what: String) -> String ! AbiError {
+    let p = src.player() else return String("no player")
+    let here = try ctx.player_location(p)
+    let world = World { raw: here.world }
+    var at = Vec3 { x: here.x, y: here.y, z: here.z }
+    let spread = Vec3 { x: 0.25, y: 0.5, z: 0.75 }
+    let given = try particle_of(ctx, what)
+    match who {
+        "one" => try ctx.particle_show(world, given, at, spread, 3, 0.125f32, 0, some(p)),
+        "world" => try ctx.particle_show(world, given, at, spread, 3, 0.125f32, 0, none),
+        "forced" => try ctx.particle_show(world, given, at, spread, 3, 0.125f32, PARTICLE_FLAG_FORCE, some(p)),
+        "flags" => try ctx.particle_show(world, given, at, spread, 3, 0.125f32, 2, none),
+        "nether" => try ctx.particle_show(try ctx.world_by_name("minecraft:the_nether"), given, at, spread, 3, 0.125f32, 0, some(p)),
+        "negative" => try ctx.particle_show(world, given, at, spread, -1, 0.125f32, 0, none),
+        // 100 blocks off, past what's shown without `force` and within what's shown with it.
+        "off" | "off_forced" => {
+            at.x += 100.0
+            try ctx.particle_show(world, given, at, spread, 3, 0.125f32, if who == "off" { 0 } else { PARTICLE_FLAG_FORCE }, none)
+        },
+        "old" => try ctx.player_particles(p, try ctx.id_resolve(REGISTRY_PARTICLE_TYPE, "minecraft:dust"), at, spread, 3, 0.125f32),
+        _ => {
+            at.x += 1000000.0
+            try ctx.particle_show(world, given, at, spread, 3, 0.125f32, if who == "away_forced" { PARTICLE_FLAG_FORCE } else { 0 }, if who == "far" { some(p) } else { none })
+        },
+    }
+    return String("done")
+}
+
+@command("vburst")
+pub fn burst(ctx: RegionCtx, src: Source, who: String, what: String) -> Text {
+    return match burst_for(ctx, src, who, what) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
 // A fake entity of type `kind` at the middle of block `x`, `y`, `z`, in the overworld.
 fn entity_at(kind: String, x: i32, y: i32, z: i32) -> List<u8> {
     var m = LinkedMap<String, Tag>()
@@ -1051,6 +1144,135 @@ fn virtual_view(rig: mut Rig, steve: usize, alex: usize) {
     println("camera, border and effects isolation ok")
 }
 
+// The particle packets client `at` was sent from `since`.
+fn particles_since(rig: Rig, at: usize, since: usize) -> List<List<u8>> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy()!
+    var out = List<List<u8>>()
+    for i in since..packets.len() {
+        if names[usize.wrap(packets[i].0)] == "level_particles" { out.push(packets[i].1.copy()) }
+    }
+    return out
+}
+
+fn spelled(snbt: String) -> String {
+    var bytes = List<u8>()
+    parse_snbt(snbt)!.write_any(mut bytes)!
+    return hex_of(bytes)
+}
+
+// `particle_show` with every kind of options (CAL-2852): what a plugin sends is what `/particle`
+// sends for the same particle, to one player or to everyone near.
+fn particles(rig: mut Rig, steve: usize, alex: usize) {
+    let stairs = "block_state:\{id:\"minecraft:oak_stairs\",properties:\{facing:\"east\",half:\"top\"\}\}"
+    let rows: List<(str, str, str)> = [
+        ("block", "block_state:\"minecraft:stone\"", ""),
+        ("block_marker", "block_state:\"minecraft:barrier\"", ""),
+        ("falling_dust", stairs, ""),
+        ("dust_pillar", stairs, ""),
+        ("block_crumble", stairs, ""),
+        ("geyser", "water_blocks:3", ""),
+        ("geyser_plume", "water_blocks:3", ""),
+        ("geyser_base", "water_blocks:3,burst_impulse_base:0.5f", ""),
+        ("geyser_poof", "water_blocks:3,burst_impulse_base:0.5f", ""),
+        ("dragon_breath", "power:0.5f", ""),
+        ("dust", "color:[0.25,0.5,0.75],scale:2f", ""),
+        ("dust_color_transition", "from_color:255,to_color:65280,scale:1f", ""),
+        ("effect", "color:255,power:0.5f", ""),
+        ("instant_effect", "color:65280", ""),
+        ("entity_effect", "color:[1.0,0.0,0.0,0.5]", ""),
+        ("tinted_leaves", "color:-16711936", ""),
+        ("flash", "color:-1", ""),
+        ("item", "item:\{id:\"minecraft:diamond_sword\",components:\{\"minecraft:damage\":5\}\}", ""),
+        ("vibration", "destination:\{type:\"block\",pos:[I;1,-60,3]\},arrival_in_ticks:20", ""),
+        ("trail", "target:[1.0,-58.0,3.0],color:255,duration:20", ""),
+        ("shriek", "delay:5", ""),
+        ("sculk_charge", "roll:0.5f", ""),
+        ("current_down", "radius:0.5f", ""),
+        ("bubble_column_up", "pop_chance:0.25f", ""),
+        ("flame", "", ""),
+        // What the SDK's own names make.
+        ("dust", "color:16744448,scale:1.5f", "dust"),
+        ("dust_color_transition", "from_color:16711680,to_color:255,scale:1f", "transition"),
+        ("block", stairs, "block"),
+        ("falling_dust", "block_state:\"minecraft:sand\"", "sand"),
+        ("item", "item:\"minecraft:diamond_sword\"", "item"),
+        ("flash", "color:-65536", "flash"),
+    ]
+    let start = mark(rig, steve)
+    for (name, options, kit) in rows {
+        let before = mark(rig, steve)
+        rig.console("execute as Steve at @s run particle minecraft:{name}\{{options}\} ~ ~ ~ 0.25 0.5 0.75 0.125 3 normal Steve")
+        rig.tick()
+        rig.settle()
+        let vanilla = particles_since(rig, steve, before)
+        check(vanilla.len() == 1, "/particle {name} sent {vanilla.len()} packets")
+        let what = if kit.is_empty() { spelled("\{type:\"minecraft:{name}\"{if options.is_empty() { "" } else { "," }}{options}\}") } else { String(kit) }
+        for who in ["one", "world"] {
+            let (a, b) = (mark(rig, steve), mark(rig, alex))
+            done(mut rig, steve, "mirage:vburst {who} {what}")
+            check(particles_since(rig, steve, a) == vanilla, "{name} for {who} isn't what /particle sends")
+            let other = particles_since(rig, alex, b)
+            check(if who == "one" { other.is_empty() } else { other == vanilla }, "{name} for {who} reached Alex {other.len()} times")
+        }
+    }
+    let dust = spelled("\{type:\"minecraft:dust\",color:255,scale:1f\}")
+    let last = mark(rig, steve)
+    done(mut rig, steve, "mirage:vburst far {dust}")
+    check(particles_since(rig, steve, last).len() == 1, "a far particle for one player isn't sent")
+    // Forced, as `/particle` with `force`.
+    for (who, at, viewers) in [("forced", "~", "Steve"), ("off_forced", "~100", "@a")] {
+        let before = mark(rig, steve)
+        rig.console("execute as Steve at @s run particle minecraft:dust\{color:255,scale:1f\} {at} ~ ~ 0.25 0.5 0.75 0.125 3 force {viewers}")
+        rig.tick()
+        rig.settle()
+        let vanilla = particles_since(rig, steve, before)
+        check(vanilla.len() == 1, "/particle {who} sent {vanilla.len()} packets")
+        let (a, b) = (mark(rig, steve), mark(rig, alex))
+        done(mut rig, steve, "mirage:vburst {who} {dust}")
+        check(particles_since(rig, steve, a) == vanilla, "{who} isn't what /particle sends")
+        check(particles_since(rig, alex, b).len() == (if viewers == "@a" { 1usize } else { 0usize }), "{who} reached the wrong players")
+    }
+    // An item `/particle` can't send either: its ID is longer than a client reads.
+    let unread = "item:\{id:\"minecraft:stone\",components:\{\"minecraft:item_model\":\"{"a".repeat(32758)}\"\}\}"
+    let quiet = mark(rig, steve)
+    rig.console("execute as Steve at @s run particle minecraft:item\{{unread}\} ~ ~ ~ 0 0 0 0 1 normal Steve")
+    rig.tick()
+    rig.settle()
+    // Nobody is within 32 blocks of the first point, or within 512 of the others.
+    for who in ["off", "away", "away_forced"] { done(mut rig, steve, "mirage:vburst {who} {dust}") }
+    let colourless = spelled("\{type:\"minecraft:dust\"\}")
+    for (line, status) in [
+        ("nether {dust}", STATUS_BAD_ARGUMENT),
+        ("negative {dust}", STATUS_BAD_ARGUMENT),
+        ("flags {dust}", STATUS_BAD_ARGUMENT),
+        ("one {colourless}", STATUS_BAD_ARGUMENT),
+        ("one {dust}00", STATUS_BAD_LAYOUT),
+        ("old {dust}", STATUS_UNSUPPORTED),
+    ] {
+        let got = said(mut rig, steve, "mirage:vburst {line}")
+        check(got.contains("error {status}"), "vburst {line} says {got}, not {status}")
+    }
+    check(particles_since(rig, steve, quiet).is_empty(), "a particle that's far off or refused is sent")
+    if let path = variable("CALCITE_PARTICLE_CAPTURE") {
+        let packets = rig.clients[steve].play_bytes.copy()!
+        let names = packet_names(State.Play, Bound.Clientbound)
+        var out = Writer.new()
+        for i in start..packets.len() {
+            if names[usize.wrap(packets[i].0)] != "level_particles" { continue }
+            var wire = Writer.new()
+            wire.varint(packets[i].0)
+            wire.raw(packets[i].1.copy())
+            let bytes = wire.into_bytes()
+            out.u8(4)
+            out.i32(i32.wrap(bytes.len()))
+            out.raw(bytes)
+        }
+        write(path, out.into_bytes())!
+    }
+    println("particles with options ok")
+}
+
 fn quit_virtual_view(rig: mut Rig, steve: usize, alex: usize) {
     rig.console(String("worldborder set 120"))
     rig.tick_n(3)
@@ -1094,6 +1316,22 @@ fn quit_virtual_view(rig: mut Rig, steve: usize, alex: usize) {
 }
 
 fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
+    let dialog = shown_dialog(rig, player, since, "Calcite prompt")
+    return button_action(dialog, 0)
+}
+
+fn button_action(dialog: JavaHashMap<String, WireTag>, at: usize) -> Identifier {
+    let WireTag.List(buttons) = dialog.find("actions") else panic("no buttons")
+    check(buttons.len() == 2, "wrong button count")
+    let WireTag.Compound(button) = buttons[at] else panic("bad button")
+    let WireTag.Compound(action) = button.find("action") else panic("no action")
+    let WireTag.Str(action_kind) = action.find("type") else panic("no action type")
+    check(action_kind == "minecraft:dynamic/custom", "not a form action")
+    let WireTag.Str(key) = action.find("id") else panic("no action ID")
+    return Identifier.parse(key.copy())!
+}
+
+fn shown_dialog(rig: Rig, player: usize, since: usize, expected: str) -> JavaHashMap<String, WireTag> {
     let packets = rig.clients[player].play_bytes.copy()!
     for i in since..packets.len() {
         let (id, body) = packets[i]
@@ -1103,14 +1341,7 @@ fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
         let WireTag.Compound(dialog) = shown.dialog.inline else panic("expected inline dialog")
         let WireTag.Str(kind) = dialog.find("type") else panic("no dialog type")
         let WireTag.Str(title) = dialog.find("title") else panic("no dialog title")
-        check(kind == "minecraft:multi_action" and title == "Calcite prompt", "wrong dialog type or title")
-        let WireTag.List(buttons) = dialog.find("actions") else panic("no buttons")
-        check(buttons.len() == 2, "wrong button count")
-        let WireTag.Compound(button) = buttons[0] else panic("bad button")
-        let WireTag.Compound(action) = button.find("action") else panic("no action")
-        let WireTag.Str(action_kind) = action.find("type") else panic("no action type")
-        check(action_kind == "minecraft:dynamic/custom", "not a form action")
-        let WireTag.Str(key) = action.find("id") else panic("no action ID")
+        check(kind == "minecraft:multi_action" and title == expected, "wrong dialog type or title")
         if let path = variable("CALCITE_VIRTUAL_DIALOG_CAPTURE") {
             var wire = Writer.new()
             wire.varint(id)
@@ -1122,13 +1353,17 @@ fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
             out.raw(bytes)
             write(path, out.into_bytes())!
         }
-        return Identifier.parse(key.copy())!
+        return dialog.copy()
     }
     panic("target did not receive a dialog")
 }
 
 fn click_dialog(rig: mut Rig, player: usize, action: Identifier) {
-    let payload = parse_snbt("\{name:\"Ada\"\}")!
+    answer_dialog(mut rig, player, action, "\{name:\"Ada\"\}")
+}
+
+fn answer_dialog(rig: mut Rig, player: usize, action: Identifier, given: String) {
+    let payload = parse_snbt(given)!
     rig.send(player, packet(ServerboundCustomClickAction { action: action.copy(), payload: ClickPayload { tag: some(payload) } }, State.Play))
     rig.tick_n(3)
     rig.settle()
@@ -1159,6 +1394,37 @@ fn dialog_views(rig: mut Rig, steve: usize, alex: usize) {
     println("virtual dialog open, reply and reload ok")
 }
 
+// A dialog with every input and an item goes out as vanilla writes it, an answer it can't have
+// given is dropped and leaves it open, and the first it can have given reaches the plugin whole.
+fn dialog_form(rig: mut Rig, steve: usize) {
+    let since = mark(rig, steve)
+    let handle = made(mut rig, steve, "mirage:vform")
+    let dialog = shown_dialog(rig, steve, since, "Calcite form")
+    let body = parse_snbt(#"[{type:"minecraft:plain_message",contents:"Win this"},{type:"minecraft:item",item:{id:"minecraft:diamond_sword",components:{"minecraft:damage":5,"minecraft:custom_name":"Edge"}},description:{contents:"A sword"},show_decorations:0b},{type:"minecraft:plain_message",contents:"Fill in every one."}]"#)!
+    let inputs = parse_snbt(#"[{key:"nick",type:"minecraft:text",label:"Nickname"},{key:"bio",type:"minecraft:text",label:"About you",max_length:100,multiline:{max_lines:3},initial:"Hi"},{key:"pvp",type:"minecraft:boolean",label:"Allow PvP",initial:1b},{key:"colour",type:"minecraft:single_option",label:"Colour",options:[{id:"red",display:"Red"},{id:"blue",display:"Blue",initial:1b}]},{key:"count",type:"minecraft:number_range",label:"How many",start:1f,end:10f,initial:1f,step:1f}]"#)!
+    check(dialog["body"].java_equals(body), "the body is {dialog["body"]}")
+    check(dialog["inputs"].java_equals(inputs), "the inputs are {dialog["inputs"]}")
+    let send = button_action(dialog, 1)
+    for bad in [
+        "\{\}",
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"blue"}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"green",count:3f}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"blue",count:2.5f}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"blue",count:11f}"#,
+        #"{nick:"Ada",bio:"a\nb\nc\nd",pvp:1b,colour:"blue",count:3f}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:"true",colour:"blue",count:3f}"#,
+    ] {
+        answer_dialog(mut rig, steve, send, bad)
+        check(dialog_logs(mut rig).is_empty(), "{bad} reached the plugin")
+    }
+    let good = #"{nick:"Ada",bio:"Hello",pvp:0b,colour:"red",count:3f}"#
+    answer_dialog(mut rig, steve, send, good)
+    answer_dialog(mut rig, steve, send, good)
+    let logs = dialog_logs(mut rig)
+    check(logs == ["dialog-answer {handle} 1 Ada Hello false red 3.0"], "the form's answer is {logs}")
+    println("virtual dialog inputs and items ok")
+}
+
 fn dialogs(dir: String, runtime: String) {
     let workers = case_workers()
     set_workers(workers)
@@ -1167,6 +1433,7 @@ fn dialogs(dir: String, runtime: String) {
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     dialog_views(mut rig, steve, alex)
+    dialog_form(mut rig, steve)
     stopped(mut rig)
 }
 
@@ -1199,6 +1466,7 @@ fn exercise(dir: String, runtime: String) {
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     virtual_view(mut rig, steve, alex)
+    particles(mut rig, steve, alex)
     _ = shows(mut rig, steve, alex)
     fakes(mut rig, steve, alex, join(dir.copy(), "world-{runtime}-{workers}"))
     chunks(mut rig, steve, alex)

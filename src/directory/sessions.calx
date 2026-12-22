@@ -16,13 +16,13 @@
 module directory.sessions
 
 import directory.limits.{Usage}
+import directory.live_db.{LiveDb}
 import directory.settings.{Account}
 import directory.sign_in.{random_token}
 import std.bytes.{hex}
 import std.crypto.{compare_digest}
-import std.env.{os}
 import std.hash.{sha256}
-import std.sqlite.{Database, SqliteError, Value}
+import std.sqlite.{SqliteError, Value}
 
 /// How long a session lasts, in seconds: a week from signing in.
 pub const SESSION_SECONDS: i64 = 604800
@@ -47,7 +47,7 @@ impl Session {
 
 /// The service's database.
 pub struct ServiceDb {
-    db: Database
+    db: LiveDb
 }
 
 pub struct SweepClock {
@@ -110,12 +110,7 @@ fn account_values(account: Account) -> List<Value> {
 impl ServiceDb {
     /// The database at `path`, made if nothing is there.
     pub fn open(path: String) -> ServiceDb ! SqliteError {
-        // A symlink isn't followed to the file, but Windows' SQLite can't refuse one: there the
-        // store's folder is the operator's to keep.
-        let db = try Database.open(path, os() != "windows")
-        if let err(e) = db.execute_script(#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
+        let db = try LiveDb.open(path, "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;", #"
             CREATE TABLE IF NOT EXISTS sign_ins (
                 state TEXT PRIMARY KEY NOT NULL,
                 verifier TEXT NOT NULL,
@@ -184,10 +179,7 @@ impl ServiceDb {
                 expires INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS admin_keys_by_account ON admin_keys (provider, account);
-            "#) {
-            if let err(_) = db.close() {}
-            fail e
-        }
+            "#)
         return ServiceDb { db: db }
     }
 
@@ -196,16 +188,26 @@ impl ServiceDb {
         try self.db.close()
     }
 
+    /// See `LiveDb.mend`.
+    pub fn mend(mut self) {
+        self.db.mend()
+    }
+
+    /// Tests only: see `LiveDb.jam`.
+    pub fn jam(self) ! SqliteError {
+        try self.db.jam("DELETE FROM sessions")
+    }
+
     /// Keeps the sign-in `state` names until `SIGN_IN_SECONDS` from `now`. With `open_max` kept
     /// already, expired sign-ins go first, then the oldest by insertion order, so sign-ins no
     /// one finishes can't refuse a new one.
-    pub fn begin_sign_in(self, state: String, verifier: String, now: i64, open_max: i64) ! SqliteError {
+    pub fn begin_sign_in(mut self, state: String, verifier: String, now: i64, open_max: i64) ! SqliteError {
         try self.db.begin()
         if let err(e) = self.began(state, verifier, now, open_max) {
-            if let err(_) = self.db.rollback() {}
+            self.db.undo()
             fail e
         }
-        try self.commit()
+        try self.db.commit()
     }
 
     fn began(self, state: String, verifier: String, now: i64, open_max: i64) ! SqliteError {
@@ -217,16 +219,6 @@ impl ServiceDb {
             "#, [Value.Int(now), Value.Int(open_max)])
         _ = try self.db.execute("INSERT INTO sign_ins (state, verifier, expires) VALUES (?, ?, ?)",
             [Value.Text(hashed(state)), Value.Text(verifier.copy()), Value.Int(now + SIGN_IN_SECONDS)])
-    }
-
-    // Commits the transaction begun, or rolls it back when that fails.
-    fn commit(self) ! SqliteError {
-        if let err(e) = self.db.commit() {
-            if self.db.in_transaction() {
-                if let err(_) = self.db.rollback() {}
-            }
-            fail e
-        }
     }
 
     /// The verifier of the sign-in `state` names, which is dropped: none if there's no such
@@ -421,13 +413,13 @@ impl ServiceDb {
     }
 
     /// Ends every session and revokes every creator key for `account`, as when an admin bans it.
-    pub fn end_sessions_of(self, account: Account) ! SqliteError {
+    pub fn end_sessions_of(mut self, account: Account) ! SqliteError {
         try self.db.begin()
         if let err(e) = self.clear_credentials(account) {
-            if let err(_) = self.db.rollback() {}
+            self.db.undo()
             fail e
         }
-        try self.commit()
+        try self.db.commit()
     }
 
     fn clear_credentials(self, account: Account) ! SqliteError {
@@ -470,13 +462,13 @@ impl ServiceDb {
     /// same bytes, by this account or by one whose pending upload the ID's owner staged again,
     /// stops counting against storage. Both happen or neither, so the blob always counts against
     /// one account.
-    pub fn log_upload(self, account: Account, digest: String, bytes: u64, now: i64) ! SqliteError {
+    pub fn log_upload(mut self, account: Account, digest: String, bytes: u64, now: i64) ! SqliteError {
         try self.db.begin()
         if let err(e) = self.logged(account, digest, bytes, now) {
-            if let err(_) = self.db.rollback() {}
+            self.db.undo()
             fail e
         }
-        try self.commit()
+        try self.db.commit()
     }
 
     fn logged(self, account: Account, digest: String, bytes: u64, now: i64) ! SqliteError {

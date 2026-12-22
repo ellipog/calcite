@@ -79,7 +79,7 @@ heap-mb = 512
 
 ## 内存 {#memory}
 
-`calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。
+`calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。当 `plugin-heap-mb` 为 256 时，拥有 `hold_tick` 且没有自己的 `heap-mb` 的插件上限为 512 MiB。
 
 - **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。
 - **WebAssembly。** 上限作用于每个实例的线性内存，这块内存在调用之间保留，并且不会缩小。插件的调用共用一个实例，地形插件还为世界生成阶段另有最多 16 个实例。模块无法让内存增长到超过上限：Calx 插件会 panic，算作故障。
@@ -96,7 +96,7 @@ heap-mb = 512
 
 当协议转换插件在处理某一帧时发生故障，日志行和报告还会说明它当时在处理什么：数据包、玩家以及数据包正文的大小，例如 `in play/minecraft:container_set_content to Steve, 214312 bytes`。来自旧版客户端的数据包以其在该客户端协议中的编号表示。
 
-在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。
+在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。负责权限的插件被禁用期间，只有 4 级管理员拥有插件权限，除非设置了 `plugin-permission-fallback=true`。
 
 将 `plugin-fault-limit` 设为 `0`，插件就不会因故障而被禁用，例如所有旧版本玩家都依赖的协议转换插件。若只针对一个插件，请在 `plugins/capabilities.toml` 的 `[plugins.<id>]` 下设置 `fault-limit`（0 到 1000）。对该插件而言，它会取代服务器的上限。
 

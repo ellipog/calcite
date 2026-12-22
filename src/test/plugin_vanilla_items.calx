@@ -35,13 +35,14 @@ import server.plugin_resource_pack.{pack_id, settings as pack_settings}
 import std.bytes.{hex}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha1}
 import std.http.{Header, fetch, request}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
+import std.thread.{Task}
 import std.time.{Instant}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.entities.{EntityChunk}
@@ -1388,6 +1389,7 @@ fn death(rig: mut Rig, at: usize, runtime: String) {
 }
 
 fn remote_death(rig: mut Rig, at: usize, runtime: String) {
+    rig.server.split_entities_for_test()
     let east = rig.join("East")
     rig.console("tp East 1024.5 -60 0.5")
     rig.accept_pending(east)
@@ -5322,9 +5324,9 @@ fn reloaded(n: Notice) -> bool {
     return false
 }
 
-fn resource_pack_host(dir: String, runtime: String, registries: own Shared<Registries>) -> PluginHost {
+fn resource_pack_host(dir: String, runtime: String, registries: own Shared<Registries>, pack_url: str = "") -> PluginHost {
     let folder = join(dir.copy(), "asset-plugins")
-    var config = Settings { dir: folder, cache: join(dir.copy(), "asset-cache"), universe: dir.copy(), resource_assets: true }
+    var config = Settings { dir: folder, cache: join(dir.copy(), "asset-cache"), universe: dir.copy(), resource_assets: true, pack_url: String(pack_url) }
     config.budgets.tick_ms = 5000
     if runtime == "wasm" { config.wasm = some(WasmConfig { allow_download: true }) }
     else { config.trusted = ["pictures"] }
@@ -5424,6 +5426,145 @@ fn resource_pack_case(dir: String, runtime: String, again: bool) {
     stopped(mut rig)
     let checked = if again { "reload and restart" } else { "join" }
     println("{runtime} plugin resource pack {checked} ok")
+}
+
+struct Getter {
+    url: String
+    to: Sender<(i32, List<u8>)>
+}
+
+impl Task for Getter {
+    fn run(own self) {
+        var to = self.to
+        let got = fetch(self.url, timeout_ms: 20000)!
+        to.send((i32.wrap(got.status), got.body.copy()))
+    }
+}
+
+// What the game's port answers a download of `hash`, the server ticking meanwhile.
+fn port_download(rig: mut Rig, hash: String) -> (i32, List<u8>) {
+    let inbox = Receiver<(i32, List<u8>)>()
+    let thread = unsafe { Thread.spawn(Getter { url: "http://127.0.0.1:{rig.port}/{hash}.zip", to: inbox.sender() }) }
+    var from = inbox
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick()
+        rig.wait_step()
+        if let problem = rig.server.serve_packs(rig.now) { panic(problem) }
+        if let got = from.next() {
+            thread.join()
+            return got
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "no answer to the download")
+    }
+}
+
+fn port_serves(rig: mut Rig, hash: String, asset: str) {
+    let (status, body) = port_download(mut rig, hash)
+    assert(status == 200 and hex(sha1(body)) == hash, "{status}, {body.len()} bytes")
+    let archive = Zip.open(body)!
+    assert(archive.read_named(String(ASSET))! == asset.to_bytes() and archive.find("pack.mcmeta") != none)
+}
+
+// A player whose client says it connected to `host`.
+fn join_by(rig: mut Rig, name: str, host: str) -> usize {
+    let at = rig.configure(String(name), host)
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    return at
+}
+
+// With no address set, the game's own port serves the pack, and each player is offered it at the
+// host and port they joined by.
+fn port_pack_case(dir: String, runtime: String, records: bool) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let local = join(dir.copy(), "asset-plugins/pictures/data/gems")
+    make_dir_all(local.copy())!
+    write_text(join(local.copy(), "note.json"), "first")!
+    let vanilla = load_vanilla_data()
+    let net = Net.new()!
+    var server = open_server_on(vanilla, if records { Link.record(net) } else { Link.live(net) }, join(dir.copy(), "asset-world"), true)
+    server.install_plugins(resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy()))
+    let port = server.listen("127.0.0.1", 0)!
+    server.offer_plugin_assets()
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // An SRV record of another name led it there, which the game's client says after a `?`.
+    let at = join_by(mut rig, "Steve", "Play.Example.org.?_o=mc.example.net%3A25565")
+    let (joined, popped) = offers(rig, at, 0)
+    assert(joined.len() == 1 and popped.is_empty(), "{joined}, {popped}")
+    let first = joined[0].copy()
+    assert(first.pack == pack_id() and not first.required and first.url == "http://play.example.org:25565/{first.hash}.zip", "{first}")
+    port_serves(mut rig, first.hash, "first")
+    // No one can say where a client that names no plain host would find it.
+    let odd = join_by(mut rig, "Alex", "a b")
+    assert(offers(rig, odd, 0) == ([], []) and not rig.clients[odd].closed)
+    if records {
+        _ = rig.server.take_logs()
+        write(join(dir, "port-pack.inputs"), rig.server.take_log())!
+        stopped(mut rig)
+        return
+    }
+
+    // The plugin's own folder has changed, which a reload doesn't mind.
+    write_text(join(local, "note.json"), "second")!
+    let from = kept_count(rig, at)
+    let odd_from = kept_count(rig, odd)
+    pack_bundle(dir.copy(), runtime.copy(), "second", "original", 1)
+    let changed = reload_plugin(mut rig, "pictures")
+    assert(changed.any(reloaded), "{changed}")
+    let (new, removed) = offers(rig, at, from)
+    assert(new.len() == 1 and removed.len() == 1 and removed[0].pack == some(pack_id()) and new[0].hash != first.hash, "{new}, {removed}")
+    assert(offers(rig, odd, odd_from).0.is_empty())
+    port_serves(mut rig, new[0].hash, "second")
+    assert(port_download(mut rig, first.hash).0 == 404, "the pack before is still served")
+    let copies = join(dir.copy(), "asset-cache/packs")
+    assert(zips_in(copies.copy()) == 1, "one copy of the pack")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    assert(zips_in(copies) == 0, "the copy is still there")
+    println("{runtime} plugin resource pack on the game's port ok")
+}
+
+// Behind Velocity the player's address is the proxy's, so an owner is told to set one.
+fn velocity_pack_case(dir: String, runtime: String, url: str, warned: bool) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let vanilla = load_vanilla_data()
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir.copy(), "asset-velocity"), true, true, some(String("secret")))
+    server.install_plugins(resource_pack_host(dir, runtime.copy(), vanilla.registries.copy(), url))
+    server.offer_plugin_assets()
+    let logs = server.take_logs()
+    assert(logs.any(|e| e.message.contains("through Velocity")) == warned, "{url}: {logs}")
+    if let d = mut server.driver.value { d.host.shutdown() }
+    println("{runtime} plugin resource pack behind Velocity ok")
+}
+
+// How many zips the runs' folders in `folder` have together.
+fn zips_in(folder: String) -> usize {
+    var count: usize = 0
+    if not exists(folder.copy()) { return 0 }
+    for run in list(folder.copy())! {
+        if run.ends_with(".lock") { continue }
+        for file in list(join(folder.copy(), run))! {
+            if file.ends_with(".zip") { count += 1 }
+        }
+    }
+    return count
+}
+
+fn replay_port_pack(dir: String, runtime: String) {
+    let vanilla = load_vanilla_data()
+    let log = read(join(dir.copy(), "port-pack.inputs"))!
+    var replay = open_server_on(vanilla, Link.replay(log)!, join(dir.copy(), "asset-replay"), true, false)
+    replay.install_plugins(resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy()))
+    let copies = join(dir, "asset-cache/packs")
+    let before = zips_in(copies.copy())
+    replay.offer_plugin_assets()
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same() and replay.players_online() == 2, report.to_string())
+    assert(zips_in(copies) == before, "a replay wrote the pack")
+    println("{runtime} plugin resource pack on the game's port replay: {report.to_string()}")
 }
 
 fn hud_packets(rig: Rig, at: usize, from: usize) -> List<String> {
@@ -5538,6 +5679,11 @@ pub fn run_items(part: ItemSteps) {
         } else if let step = variable("CALCITE_VANILLA_ITEMS_PACK") {
             if step == "bind-record" { record_pack_bind_failure(dir, runtime) }
             else if step == "bind-replay" { replay_pack_bind_failure(dir, runtime) }
+            else if step == "port" { port_pack_case(dir, runtime, false) }
+            else if step == "port-record" { port_pack_case(dir, runtime, true) }
+            else if step == "port-replay" { replay_port_pack(dir, runtime) }
+            else if step == "velocity" { velocity_pack_case(dir, runtime, "", true) }
+            else if step == "velocity-url" { velocity_pack_case(dir, runtime, "https://packs.example.org/a", false) }
             else { resource_pack_case(dir, runtime, step == "again") }
         }
         else {
@@ -5589,7 +5735,7 @@ pub fn run_items(part: ItemSteps) {
             assert(hud.status.success(), "{runtime} player HUD {step}: {hud.text()}{hud.error_text()}")
             print(hud.text())
         }
-        for step in ["first", "again", "bind-record", "bind-replay"] {
+        for step in ["first", "again", "bind-record", "bind-replay", "port", "port-record", "port-replay", "velocity", "velocity-url"] {
             let pack = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_ITEMS_PACK", String(step)).output()!
             assert(pack.status.success(), "{runtime} resource pack: {pack.text()}{pack.error_text()}")
             print(pack.text())

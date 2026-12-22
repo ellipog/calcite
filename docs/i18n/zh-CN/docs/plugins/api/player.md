@@ -516,7 +516,7 @@ int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sou
 
 ## player_particles
 
-仅向调用区域内的这名玩家发送粒子，不在服务器端检查距离。需要选项的粒子类型返回 `unsupported`。
+仅向调用区域内的这名玩家发送粒子，不在服务器端检查距离。带选项的粒子类型返回 `unsupported`，请改用 `particle_show` 显示。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | server | 无 | `core` | 不绑定协议版本 |
+| 282 | 1.20 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | region, global, server | 无 | `core` | 不绑定协议版本 |
+| 296 | 1.20 | region, global, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1199,7 +1199,7 @@ int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | region, server | 无 | `core` | 不绑定协议版本 |
+| 297 | 1.20 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

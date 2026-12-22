@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.16，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.20，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -97,7 +97,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `worldgen` | 3 | `WorldgenCtx` | 区块工作线程：区块生成阶段或区块存储调用。调用无状态，按世界种子、插件、区块和阶段派生随机种子，因而可任意排序和并行执行。 |
 | `net` | 4 | `NetCtx` | 连接的网络处理：区域刻之前或之外的状态探测、登录、配置、原始数据包和自定义载荷。 |
 | `storage` | 5 | `StorageCtx` | 绑定到世界的提供者实例所用的存储工作线程。存储句柄在其他调用中无效。 |
-| `server` | 6 | `ServerCtx` | 整个服务器，在没有区域执行刻处理时于单个线程上运行：获得 `whole_world` 的插件的所有事件、命令、任务、消息和异步结果都在此作用域中运行，取代区域或全局作用域。任何区域和世界中的在线玩家、方块和实体都视为在本区域内。一次调用所做的更改会体现在它之后的读取中，并在调用成功返回时生效。加载、卸载、提供者和服务仍使用各自原有的作用域。自 1.16 起提供。 |
+| `server` | 6 | `ServerCtx` | 整个服务器，在没有区域执行刻处理时于单个线程上运行：获得 `whole_world` 的插件的所有事件、命令、任务、消息和异步结果都在此作用域中运行，取代区域或全局作用域。任何区域和世界中的在线玩家、方块和实体都视为在本区域内。一次调用所做的更改会体现在它之后的读取中，并在调用成功返回时生效。加载、卸载、提供者和服务仍使用各自原有的作用域。自 1.20 起提供。 |
 
 ## 上下文令牌 {#context-tokens}
 
@@ -144,7 +144,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `plugin_events` | 10 | 1.0 | 由一个插件定义和触发、供其他插件订阅的事件。支持原生和 WebAssembly 插件；其他运行时的插件不支持。 |
 | `management_rpc` | 11 | 1.0 | 插件添加到管理服务器 JSON-RPC API 的方法。 |
 | `resource_packs` | 12 | 1.8 | 插件在服务器运行时发布的资源包，玩家从服务器自己的端口或运营者设置的地址下载。 |
-| `data_folder` | 13 | 1.16 | `plugins/` 中的一个文件夹，插件可即时读写，例如它作为 Java 插件时使用的文件夹。 |
+| `data_folder` | 13 | 1.20 | `plugins/` 中的一个文件夹，插件可即时读写，例如它作为 Java 插件时使用的文件夹。 |
 
 ## 能力 {#capabilities}
 
@@ -192,7 +192,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `chunk_load` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
@@ -205,7 +205,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

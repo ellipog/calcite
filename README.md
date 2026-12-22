@@ -26,7 +26,7 @@ English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/RE
 
 - **There's no stable release yet**, only nightly builds. Back up a world before you open it with one.
 - **One thread ticks the whole world**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. Ticking regions of the world in parallel is being built, and is off by default.
-- **Plugins and mods for other servers don't run on Calcite.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods.
+- **Plugins and mods for other servers don't run on Calcite as they are.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods. A [converter](tools/jar2calcite.calx) for Bukkit and Paper plugins is being built. Few plugins work with it yet, and with `--inspect` it says what one still needs.
 - **The plugin API isn't finished.** A few of its events and functions [don't work yet](plugins/api/HOST_API.md#status), and more can be added before the first release.
 - **On Windows** a restart makes every player reconnect, and a server that crashes stays down until you start it again.
 

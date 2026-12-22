@@ -45,9 +45,10 @@ module directory.service
 import directory.blob_cache.{CachedBlobs, FetchedMedia, MediaFetcher}
 import directory.blob_log.{BlobLog}
 import directory.blobs.{BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType}
-import directory.ci_gate.{KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
+import directory.ci_gate.{FetchedKeys, KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
 import directory.limits.{Inspections, Over}
+import directory.logins.{Logins}
 import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, take_media}
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
 import directory.online_key.{OnlineKey}
@@ -60,7 +61,7 @@ import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECOND
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, store_return, token_of, unanswered, user_of}
-import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, SEND_TIMEOUT_MS, Saved, WebhookDb, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
+import directory.webhooks.{EventKind, LIST_MAX, Saved, WebhookDb, answer_status, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
 import plugin.directory_featured.{Event, Shelf, ShelfProblem, event_of, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
@@ -69,7 +70,7 @@ import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, valid_s
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, Download, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -274,6 +275,8 @@ enum StoreAsk {
     PendingTrailer(u64, String, String, Owner, bool)
     // A new index, the one served being halfway to its end.
     Sign(i64)
+    // Tests only: leaves the catalog as a rollback that failed does.
+    Jam
     Stop
 }
 
@@ -487,13 +490,14 @@ impl Task for StoreTask {
         var answers = self.answers
         var asks = self.asks
         var images = self.images
-        let (store, fetcher) = match open_store(self.root.copy(), self.blobs.copy(), self.notes) {
+        let (catalog, fetcher) = match open_store(self.root.copy(), self.blobs.copy(), self.notes) {
             ok(s) => s,
             err(why) => {
                 opened.send(some(why))
                 return
             },
         }
+        var store = catalog
         var fetches: ImageFetches? = none
         if self.image_waker != none {
             if let f = fetcher {
@@ -508,6 +512,7 @@ impl Task for StoreTask {
             if let StoreAsk.Stop = ask {
                 break
             }
+            store.mend()
             var out = answered(store, self.signer, self.lifetime, ask, mut resigned, mut fetches)
             while not out.is_empty() {
                 let a = out.remove(0)
@@ -572,7 +577,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(none) => [StoreAnswer.Blob(t, none)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Head(t, digest) => match store.published_blob(digest) {
+        StoreAsk.Head(t, digest) => match store.blob_head(digest) {
             ok(info) => [StoreAnswer.BlobHead(t, info)],
             err(e) => [failed(t, e)],
         },
@@ -863,6 +868,10 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok => List<StoreAnswer>(),
             err(e) => [StoreAnswer.Failed(0, "removing a public file, to be tried again: {store_problem(e)}")],
         },
+        StoreAsk.Jam => match store.jam() {
+            ok => List<StoreAnswer>(),
+            err(e) => [failed(0, e)],
+        },
         StoreAsk.Stop => List<StoreAnswer>(),
     }
 }
@@ -1067,7 +1076,8 @@ fn image_fetched(store: DirectoryStore, image: AwayImage, got: own ImageFetch) -
 }
 
 // The store under `root`, with its public blobs where the settings put them, telling `notes` of
-// what the operator should know, and what fetches its images when they're on a remote store.
+// what the operator should know, and what fetches its images when they're on a remote store. The
+// service has opened its own database there, which has the logins.
 fn open_store(root: String, blobs: Backend, notes: Sender<BlobNote>) -> (DirectoryStore, MediaFetcher<RemoteBlobs>?) ! String {
     var fetcher: MediaFetcher<RemoteBlobs>? = none
     let public = match blobs {
@@ -1100,6 +1110,10 @@ fn open_store(root: String, blobs: Backend, notes: Sender<BlobNote>) -> (Directo
         err(e) => fail "{root}: {store_problem(e)}",
     }
     store.notes = some(notes.copy())
+    store.logins = match Logins.open("{root}/service.sqlite") {
+        ok(l) => some(l),
+        err(e) => fail "{root}/service.sqlite: {e}",
+    }
     return (store, fetcher)
 }
 
@@ -1565,6 +1579,7 @@ impl Loop {
         var store_answers = Receiver<StoreAnswer>()
         var opened = Receiver<String?>()
         let blob_notes = Receiver<BlobNote>()
+        let blob_log = BlobLog.new(if let m = settings.media { some(m.public_url.copy()) } else { none })
         let media_limits = MediaLimits {}
         // The media host starts first, so the store's thread can wake it.
         let image_answers = Receiver<StoreAnswer>()
@@ -1631,7 +1646,7 @@ impl Loop {
             store_answers: store_answers,
             store_thread: store_thread,
             blob_notes: blob_notes,
-            blob_log: BlobLog.new(),
+            blob_log: blob_log,
             timer: SignTimer.new(),
             log: Locale.detect_system(),
             hooks: hooks,
@@ -1644,6 +1659,8 @@ impl Loop {
     fn run(mut self, stop: own Receiver<bool>) {
         var told = stop
         loop {
+            self.db.mend()
+            self.hooks.mend()
             if let ServerEvent.Request(req) = self.server.next_event(TICK_MS) {
                 self.take(req, unix_now())
             }
@@ -1713,6 +1730,7 @@ impl Loop {
         }
         l.server.shutdown(SHUTDOWN_MS)
         l.store_thread.join()
+        l.hooks.mend()
         let now = unix_now()
         while let note = l.blob_notes.next() {
             if let line = l.blob_log.line(l.log, note, now) { eprintln(line) }
@@ -2597,16 +2615,13 @@ impl Loop {
     }
 
     // Keeps an event the store reported, for the webhooks sent its kind.
-    fn emit(self, kind: EventKind, data: own Json, now: i64) {
+    fn emit(mut self, kind: EventKind, data: own Json, now: i64) {
         if let err(e) = self.hooks.emit(kind, data, now) {
             self.note("{e}")
         }
     }
 
-    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once. Each
-    // goes to its destination with no redirect, and the HTTP client connects only to a public
-    // address, checked on the address it connects to, whatever the name resolved to. Where it
-    // can't check (Windows, CLX-695) the attempt fails without connecting.
+    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once.
     fn send_due(mut self, now: i64) {
         if self.sends.len() >= SENDS_MAX {
             return
@@ -2619,7 +2634,7 @@ impl Loop {
             },
         }
         for a in due {
-            let call = http.post(a.url.copy(), a.headers(), a.body.to_bytes(), SEND_TIMEOUT_MS, ANSWER_MAX, http.Version.Http1, 0, CONNECT_TIMEOUT_MS, 0, true)
+            let call = a.send()
             call.wake_on(self.waker)
             self.sends.push(Outgoing { hook: a.hook, event: a.event.copy(), call: call })
         }
@@ -2633,12 +2648,8 @@ impl Loop {
                 i += 1
                 continue
             }
-            var s = self.sends.remove(i)
-            let status: u32? = match s.call.wait() {
-                ok(r) => some(r.status),
-                err(_) => none,
-            }
-            if let err(e) = self.hooks.finish(s.hook, s.event, status, now) {
+            let s = self.sends.remove(i)
+            if let err(e) = self.hooks.finish(s.hook, s.event, answer_status(s.call), now) {
                 self.note("{e}")
             }
         }
@@ -2864,7 +2875,12 @@ impl Loop {
         }
         let call = self.key_fetch.take() else return
         match fetched_keys(call) {
-            ok(keys) => self.ring.fetched(keys, self.key_fetch_at),
+            ok(got) => {
+                for why in got.skipped {
+                    eprintln(directory_log_ci_key_skipped(self.log, why))
+                }
+                self.ring.fetched(got.keys, self.key_fetch_at)
+            },
             err(why) => {
                 eprintln(directory_log_ci_keys(self.log, why))
                 self.ring.fetch_failed()
@@ -3601,7 +3617,7 @@ fn ci_source(f: CiFacts) -> CiSource {
 }
 
 // The key set a fetch gave.
-fn fetched_keys(call: own http.Request) -> CiKeys ! String {
+fn fetched_keys(call: own http.Request) -> FetchedKeys ! String {
     var c = call
     let resp = match c.wait() {
         ok(r) => r,
@@ -3641,6 +3657,7 @@ fn session_json(s: Session, admin: bool, verified: bool) -> Json {
 // The loop on a thread of its own, for tests.
 struct LoopTask {
     settings: Settings
+    jammed: bool
     ready: Sender<Ready>
     stop: Receiver<bool>
 }
@@ -3663,6 +3680,11 @@ impl Task for LoopTask {
                 return
             },
         }
+        if self.jammed {
+            l.db.jam()!
+            l.hooks.jam()!
+            l.store_asks.send(StoreAsk.Jam)
+        }
         let media_port = if let h = l.image_host { h.port } else { 0 }
         ready.send(Ready.Up(l.server.port, media_port, l.waker))
         l.run(self.stop)
@@ -3682,12 +3704,13 @@ pub struct Service {
 }
 
 impl Service {
-    /// The service the settings describe, listening, or why it can't start.
-    pub fn start(settings: own Settings) -> Service ! String {
+    /// The service the settings describe, listening, or why it can't start. `jammed` leaves each of
+    /// its databases as a rollback that failed does.
+    pub fn start(settings: own Settings, jammed: bool = false) -> Service ! String {
         var ready = Receiver<Ready>()
         let stop = Receiver<bool>()
         let stop_to = stop.sender()
-        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, ready: ready.sender(), stop: stop }) }
+        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, jammed: jammed, ready: ready.sender(), stop: stop }) }
         return match ready.wait() {
             some(Ready.Up(port, media_port, waker)) => Service { port: port, media_port: media_port, stopping: stop_to, waker: waker, thread: thread },
             some(Ready.Failed(why)) => {

@@ -184,6 +184,7 @@ Ved skriving angir du [`BlockUpdate`](../../../../../docs/plugins/api/types.md#b
 | --- | --- | --- |
 | `block_get(world, pos)` | Blokktilstanden på en posisjon slik verdenen er når kallet kjører. For `mob_ai` i `sense` er det før noen entitet har flyttet seg i denne ticken. I `act` er det ved starten av mobens tur, inkludert endringer fra tidligere turer. I et `combat`-kall er det ved treffet. Over og under verdenen er tilstanden `minecraft:void_air`. | `out_of_region` for en annen verden eller en posisjon utenfor regionen som gjør kallet. `not_found` hvis chunken ikke er helt innlastet. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall fra en tillatelsesleverandør. |
 | `block_set(world, pos, state, flags)` | Setter blokktilstanden på en posisjon når kallet har lyktes, som `setBlock` i vanilla med `flags`. Se [Når blokker endres](#when-blocks-are-set). | `bad_argument` for en posisjon over eller under verdenen, en ugyldig tilstand eller et ukjent flagg. `out_of_region` for en annen verden eller en posisjon utenfor regionen som gjør kallet. `not_found` hvis chunken ikke er helt innlastet. `budget_exceeded` ved mer enn 32 768 blokker i ett kall, medregnet tjenestekallene. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall til `mob_ai`, `combat` eller `block_rules` eller fra en tillatelsesleverandør. |
+| `block_decay_leaves(world, pos, state)` | Ber om et naturlig tikk for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som `block_set`. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tikkregler og gjenstandsslipp gjelder. Blir det bedt om mens chunkene får de tilfeldige tikkene sine, kjøres det etter dem. | Det samme som `block_set`. |
 | `blocks_read(world, box)` | Alle tilstandene i en `BlockBox`, inkludert begge hjørnene, som `u32`-verdier i little-endian-format. Rekkefølgen er Y, Z og så X, slik at X endres raskest. Høyst 4 096 blokker, for eksempel en kube på 16 × 16 × 16. Hver blokk leses som med `block_get`. | `bad_argument` ved mer enn 4 096 blokker eller en omvendt side. `out_of_region` for en annen verden eller en boks som når en chunk utenfor regionen som gjør kallet. `not_found` hvis en chunk i boksen ikke er helt innlastet. Da leses ingenting. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall fra en tillatelsesleverandør. |
 | `blocks_write(world, box, states, flags)` | Setter alle tilstandene i en boks i samme rekkefølge, hver som ved `block_set`. Høyst 4 096 blokker. | `bad_argument` ved mer enn 4 096 blokker, en omvendt side eller tilstander med annen størrelse enn 4 byte per blokk. Hvis `block_set` ville avvist én blokk, avvises hele boksen uten at noe endres. |
 | `block_entity_nbt_read(world, pos)` | NBT-dataene til en blokkentitet, som vist av `/data get block`. | `out_of_region`, `not_found`. |
@@ -396,9 +397,34 @@ pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
 | --- | --- | --- |
 | `world_play_sound(world, sound, at, volume, pitch)` | Spiller av en lydhendelse for spillerne innenfor rekkevidden den har i vanilla. Normalt volum og normal tonehøyde er 1. | `bad_argument` for et volum eller en tonehøyde som er negativ eller ikke er et endelig tall, og for en posisjon utenfor verdenen. `bad_handle` for noe som ikke er en lydhendelse. `out_of_region`. |
 | `world_particles(world, particle, at, spread, count, speed)` | Viser partikler for spillerne innenfor 32 blokker. | `bad_argument` for et negativt antall, en negativ fart eller en posisjon utenfor verdenen. `bad_handle` for noe som ikke er en partikkeltype. `out_of_region`. `unsupported` for en partikkel som krever tilleggsvalg. |
+| `particle_show(world, particle, at, spread, count, speed, flags, player)` | Viser en partikkel med tilleggsvalg for spillerne innenfor 32 blokker, eller for én `player`. Med `PARTICLE_FLAG_FORCE` i `flags` vises den opptil 512 blokker unna, også for spillere som har skrudd ned partikler, slik `/particle` med `force` gjør. Uten den viser en klient ingen som er over 32 blokker unna. | `bad_argument` for en type eller tilleggsvalg vanilla ikke kan lese, en gjenstand som ikke kan sendes, en partikkel på over 1 MiB, et ukjent flagg, et negativt antall, en negativ fart, en posisjon utenfor verdenen eller en `world` som ikke er den `player` er i. `bad_layout` for ødelagt NBT. `out_of_region`, også for en `player` i en annen region eller verden. `stale_handle` for en `player` som har logget av eller er død. `unsupported` for en partikkeltype en plugin har registrert. |
 
 `player_play_sound(player, sound, at, volume, pitch)` og `player_particles(player, particle, at, spread, count, speed)` sender til én spiller, uansett hvor langt unna punktet er, og gir de samme feilene. Posisjonen er i spillerens verden.
 
-Ingen av disse kallene kan angi tilleggsvalg for partikler. Partiklene som krever det, er `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` og de fire `geyser`-partiklene.
+Partiklene som har tilleggsvalg, er `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` og de fire `geyser`-partiklene. Bare `particle_show` kan vise dem. `particle` er en NBT-compound med `type` og tilleggsvalgene, med de samme navnene som i `/particle`. `calcite.kit.Particle` lager den:
+
+| Metode | Partikkel |
+| --- | --- |
+| `Particle.dust(color, scale: 1.0)` | Støv med fargen `0xRRGGBB`, i en skala fra 0.01 til 4. |
+| `Particle.dust_transition(from, to, scale: 1.0)` | Støv som går fra én farge til en annen. |
+| `Particle.block(state, name: "minecraft:block")` | Biter av en blokk, med tilstanden skrevet slik `block_state_name` gir den. `name` velger en annen av partiklene som er laget av en blokk. |
+| `Particle.item(stack)` | Biter av et item, slik `item_make` gir det. |
+| `Particle.of(name)` | Alle typer. `set(option, value)` gir den et tilleggsvalg. |
+
+Dette viser oransje støv rundt spilleren, for alle i nærheten:
+
+```calx
+@command("glow")
+pub fn glow(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let here = try ctx.player_location(player)
+    let at = Vec3 { x: here.x, y: here.y + 1.0, z: here.z }
+    let spread = Vec3 { x: 0.3, y: 0.5, z: 0.3 }
+    let dust = Particle.dust(0xff8000)
+    try ctx.particle_show(World { raw: here.world }, dust.bytes(), at, spread, 20, 0.0, 0, none)
+}
+```
+
+`particle_show` kom med API 1.18. En eldre server laster likevel inn pluginen, enten den er native eller WASM, men der gir kallet `unsupported` og viser ingenting. En partikkeltype en plugin har registrert, gir også `unsupported`, så sjekk først at `ctx.abi_version()` er minst `0x10012`, som er 1.18.
 
 Se [verdener](../../../../../docs/plugins/api/world.md) og [blokker](../../../../../docs/plugins/api/block.md).

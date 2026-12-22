@@ -22,6 +22,9 @@ export default function config(phase: string): NextConfig {
 		reactStrictMode: true,
 		poweredByHeader: false,
 		images: {
+			// No image of this site's own goes through the optimizer. Without this it takes any address
+			// here, and would hand out a plugin's share image past the staging password.
+			localPatterns: [],
 			remotePatterns: [{ protocol: 'https', hostname: 'calcite-media.aaen.studio', port: '', pathname: '/media/*', search: '' }],
 			maximumRedirects: 0,
 		},

@@ -165,7 +165,8 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
     if pos[2] == -4 {
         // A late event, the dry run stopped at the tool's wear, of a block whose removal spilled
         // what it held or its cooking XP before the wear, as in vanilla (CAL-1685): it shows them
-        // with the block's own drop, but refuses a change to a kind of which some spawned.
+        // with the block's own drop, but refuses a change to a kind of which some spawned, as
+        // `event_flags` said it would.
         var ids = String()
         for drop in drops {
             let Tag.Compound(item) = drop else fail AbiError { code: -1 }
@@ -176,7 +177,7 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
             }
             ids.push_str(" {count} {id}")
         }
-        try ctx.log(LOG_LEVEL_INFO, "worn {xp}{ids}")
+        try ctx.log(LOG_LEVEL_INFO, "worn {xp}{ids} flags {try ctx.event_flags()}")
         let emptied = try tried(ctx, String("drops"), Tag.List([]))
         let zeroed = try tried(ctx, String("xp"), Tag.Int(0))
         try ctx.log(LOG_LEVEL_INFO, "edits{emptied}{zeroed}")
@@ -2646,8 +2647,8 @@ fn worn_spills(rig: mut Rig, listening: bool) -> String {
     let chest = #"minecraft:chest{Items:[{Slot:0b,id:"minecraft:apple",count:2},{Slot:1b,id:"minecraft:coal",count:3}]}"#
     let furnace = #"minecraft:furnace{RecipesUsed:{"minecraft:gold_ingot_from_smelting_raw_gold":3},Items:[{Slot:2b,id:"minecraft:gold_ingot",count:3}]}"#
     let cases: List<(str, List<String>)> = [
-        (chest, [String("ping"), String("worn 0 2 minecraft:apple 3 minecraft:coal 1 minecraft:chest"), String("edits denied ok"), String("denied"), String("false 3 0")]),
-        (furnace, [String("ping"), String("worn 3 3 minecraft:gold_ingot 1 minecraft:furnace"), String("edits denied denied"), String("denied"), String("false 2 3")]),
+        (chest, [String("ping"), String("worn 0 2 minecraft:apple 3 minecraft:coal 1 minecraft:chest flags 2"), String("edits denied ok"), String("denied"), String("false 3 0")]),
+        (furnace, [String("ping"), String("worn 3 3 minecraft:gold_ingot 1 minecraft:furnace flags 0"), String("edits denied denied"), String("denied"), String("false 2 3")]),
     ]
     var errors = List<String>()
     var result = String()
@@ -3826,7 +3827,7 @@ fn quarry_fixtures() {
 }
 
 const AUDIT: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, Entity, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, Entity, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_DENIED, STATUS_WRONG_PHASE}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, from_bytes, to_bytes}
 import std.nbt.{Tag}
@@ -3850,6 +3851,7 @@ pub fn observe(ctx: RegionCtx, e: Event) ! AbiError {
     let expected = if pos[0] == 2 and pos[1] == -60 and pos[2] == 2 { 32 } else { 0 }
     assert(flags == expected)
     assert(not e.fields.contains("record") and not e.fields.contains("before_entity"))
+    assert((try ctx.event_flags()) == 0)
     try ctx.log(LOG_LEVEL_INFO, "public {op}")
 }
 
@@ -3861,6 +3863,7 @@ pub fn protect(ctx: RegionCtx, e: Event) ! AbiError {
     let who = e.player("player") else fail AbiError { code: -1 }
     let profile = try ctx.player_uuid(who)
     let uuid = Uuid.new(profile.most, profile.least)
+    assert((try ctx.event_flags()) == EVENT_FLAG_CANCELLABLE)
     assert(m["schema"] == Tag.Int(1) and op > 0 and not m.contains("sequence"))
     assert(m["origin"] == m["op"] and m["secondary"] == Tag.Byte(0))
     assert(m["actor"] == Tag.String("{uuid}") and (try ctx.player_name(who)) == "Steve")
@@ -3888,6 +3891,7 @@ pub fn protect(ctx: RegionCtx, e: Event) ! AbiError {
 @on("block_break_check", priority: Priority.Late)
 pub fn override_check(ctx: RegionCtx, _e: Event) ! AbiError {
     if not (try ctx.event_cancelled()) { return }
+    assert((try ctx.event_flags()) == EVENT_FLAG_CANCELLABLE | EVENT_FLAG_CANCELLED)
     let err(reason) = Event.cancel(ctx, false) else panic("cleared a protection veto")
     assert(reason.code == STATUS_DENIED and (try ctx.event_cancelled()))
     try ctx.log(LOG_LEVEL_INFO, "veto held")
@@ -3899,6 +3903,7 @@ pub fn committed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Long(op) = m["op"] else fail AbiError { code: -1 }
     let Tag.IntArray(pos) = m["pos"] else fail AbiError { code: -1 }
     let Tag.String(state) = m["before"] else fail AbiError { code: -1 }
+    assert((try ctx.event_flags()) == 0)
     if pos[2] < 0 {
         let Tag.String(after) = m["after"] else fail AbiError { code: -1 }
         let Tag.Long(seq) = m["sequence"] else fail AbiError { code: -1 }
@@ -3930,7 +3935,7 @@ pub fn committed(ctx: RegionCtx, e: Event) ! AbiError {
         ids.push(uuid.copy())
     }
     let err(reason) = Event.cancel(ctx, true) else panic("cancelled a receipt")
-    assert(reason.code == STATUS_WRONG_PHASE)
+    assert(reason.code == STATUS_DENIED and not (try ctx.event_cancelled()))
     let err(directory) = ctx.server_players() else panic("partial directory exposed")
     assert(directory.code == STATUS_WRONG_PHASE)
     try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Change", to_bytes(e.fields["record"].copy()))
@@ -3960,6 +3965,8 @@ pub fn picked_up(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.String(uuid) = m["uuid"] else fail AbiError { code: -1 }
     let Tag.Long(seq) = m["sequence"] else fail AbiError { code: -1 }
     assert(m["name"] == Tag.String("Alex") and stack["id"] == Tag.String("minecraft:apple"))
+    let err(reason) = Event.cancel(ctx, true) else panic("cancelled a pickup that's done")
+    assert(reason.code == STATUS_DENIED and not (try ctx.event_cancelled()))
     let Tag.Compound(change) = try from_bytes(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "Change")) else fail AbiError { code: -1 }
     let Tag.List(spills) = change["spills"] else fail AbiError { code: -1 }
     let Tag.Compound(source) = spills[0] else fail AbiError { code: -1 }

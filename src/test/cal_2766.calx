@@ -1,0 +1,199 @@
+module test.cal_2766
+
+// Each region's turns are given one list of the level's players, made again only once a turn has
+// changed a player (CAL-2766). Two regions of mobs whose turns do: they hurt, push, poison and kill
+// players, a blast throws one, a pet looks up who hurt its owner, and a command block minecart sends
+// one away and another across. An arrow hits each region's player just before their wolves' turns,
+// which ask about it the same tick. Ten more players came in between some of the mobs, so turns are
+// taken between the players' own ticks, and there are enough of them for the index of players to be
+// used. Players are sent the same bytes, and the mobs end up in the same places, as when the players
+// are read again before every round of turns, and on 1 and 4 workers.
+//
+// While nothing happens to a player, a tick makes one list for each region with mobs.
+
+import server.entity_regions.{EntityRegions}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.entities.{Entities}
+import world.experience_orb.{Follower}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+const QUIET_MOBS: i32 = 24
+
+struct Run {
+    bytes: List<List<(i32, List<u8>)>>
+    state: String
+    // The most lists made in a tick with only quiet mobs.
+    lists: usize
+    said: String
+}
+
+fn join_at(rig: mut Rig, name: String, seed: i32, at: String) -> usize {
+    let slot = rig.join(name.copy(), some(seed))
+    rig.console("tp {name} {at}")
+    rig.accept_pending(slot)
+    return slot
+}
+
+fn run(v: Vanilla, rsa: RsaKey, actors: bool, threads: usize, fresh: bool) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2766-{actors}-{threads}-{fresh}", String("West"), true, some(100))
+    var rig = made
+    if actors {
+        rig.server.enable_live_actors()
+    } else {
+        rig.server.split_entities_for_test()
+    }
+    rig.console(String("time set 18000"))
+    rig.console(String("tp West 0.5 -60 0.5"))
+    let near_at = join_at(mut rig, String("Near"), 200, String("-20.5 -60 -20.5"))
+    let gone_at = join_at(mut rig, String("Gone"), 300, String("-24.5 -60 20.5"))
+    let east_at = join_at(mut rig, String("East"), 400, String("720.5 -60 0.5"))
+    var players: List<usize> = [west_at, near_at, gone_at, east_at]
+    for name in ["West", "Near", "Gone", "East"] {
+        rig.console("gamemode creative {name}")
+    }
+    rig.tick_n(5)
+    rig.server.set_fresh_player_lists(fresh)
+    for c in players {
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+
+    // After the last player, so both regions' mobs are lent together.
+    for i in 0..QUIET_MOBS / 2 {
+        for x in [0, 720] {
+            rig.console("summon sheep {x - 24 + i * 4} -60 -30 \{NoAI:1b,Tags:[\"q\"]\}")
+        }
+    }
+    var lists: usize = 0
+    for _ in 0..10 {
+        rig.tick()
+        lists = lists.max(rig.server.player_lists_made(0))
+    }
+    check(rig.server.mob_turn_width(0) == 2, "{rig.server.mob_turn_width(0)} mobs were lent at once")
+
+    for name in ["West", "Near", "Gone", "East"] {
+        rig.console("gamemode survival {name}")
+        rig.console("effect give {name} minecraft:resistance 1000 3 true")
+    }
+    for i in 0..10 {
+        let x = i % 2 * 720
+        rig.console("summon cow {x + 8}.7 -60 {10 + i}.5 \{Tags:[\"m\"]\}")
+        rig.console("summon zombie {x - 14} -60 {i} \{Tags:[\"m\"],PersistenceRequired:1b\}")
+        let c = join_at(mut rig, "Late{i}", 500 + i * 25, "{x + 8}.5 -60 {10 + i}.5")
+        rig.console("effect give Late{i} minecraft:resistance 1000 3 true")
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+        players.push(c)
+    }
+    rig.console(String("effect clear Near"))
+    rig.console(String("damage Near 18 minecraft:generic"))
+    for (x, name) in [(0, "West"), (720, "East")] {
+        let reply = answer(mut rig, "data get entity {name} UUID")
+        let uuid = "[{reply.split("[")[1].split("]")[0].copy()}]"
+        rig.console("summon zombie {x - 20} -60 24 \{UUID:[I;0,{x + 1},0,5],NoAI:1b,Tags:[\"m\"],PersistenceRequired:1b\}")
+        rig.console("summon arrow {x}.5 -57.5 0.5 \{Motion:[0.0d,-1.0d,0.0d],Owner:[I;0,{x + 1},0,5]\}")
+        for i in 0..4 {
+            rig.console("summon zombie {x + 2 + i} -60 {i - 2} \{Tags:[\"m\"],PersistenceRequired:1b\}")
+            rig.console("summon wolf {x + 8} -60 {i * 2} \{Owner:{uuid},Tags:[\"m\"]\}")
+            rig.console("summon cow {x}.7 -60 0.{3 + i} \{Tags:[\"m\"]\}")
+        }
+        rig.console("summon witch {x + 6} -60 -6 \{Tags:[\"m\"],PersistenceRequired:1b\}")
+        rig.console("summon cave_spider {x - 3} -60 2 \{Tags:[\"m\"],PersistenceRequired:1b\}")
+        rig.console("summon skeleton {x - 8} -60 -8 \{Tags:[\"m\"],PersistenceRequired:1b,equipment:\{mainhand:\{id:\"minecraft:bow\",count:1\}\}\}")
+        rig.console("summon enderman {x - 6} -60 6 \{Tags:[\"m\"],PersistenceRequired:1b\}")
+        rig.console("summon villager {x + 4} -60 10 \{Tags:[\"m\"]\}")
+        rig.console("summon creeper {x + 1} -60 3 \{Fuse:30,ignited:1b\}")
+    }
+    // Near has 2 hearts left at most, among zombies.
+    for i in 0..3 {
+        rig.console("summon zombie {-20 + i} -60 -19 \{Tags:[\"m\"],PersistenceRequired:1b\}")
+    }
+    rig.tick_n(40)
+    for (x, z, order) in [(28, 28, "execute in minecraft:the_nether run tp Gone 0.5 100 0.5"), (28, 14, "tp West 0.5 -60 0.5")] {
+        rig.console("setblock {x} -61 {z} redstone_block")
+        rig.console("setblock {x} -60 {z} activator_rail[powered=true]")
+        rig.console("summon command_block_minecart {x}.5 -60 {z}.5 \{Command:\"{order}\",TrackOutput:0b,Tags:[\"cart\"]\}")
+        rig.console("summon zombie {x - 4}.5 -60 {z}.5 \{Tags:[\"m\"],PersistenceRequired:1b\}")
+    }
+    rig.tick_n(6)
+    rig.accept_pending(gone_at)
+    rig.accept_pending(west_at)
+    rig.tick_n(60)
+
+    var said = String()
+    for name in ["West", "Near", "Gone", "East"] {
+        said.push_str("{answer(mut rig, "data get entity {name} Health")}\n{answer(mut rig, "data get entity {name} Dimension")}\n")
+    }
+    let state = answer(mut rig, String("execute as @e[tag=m] run data get entity @s Pos"))
+    var bytes = List<List<(i32, List<u8>)>>()
+    for c in players {
+        bytes.push(rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>())
+    }
+    stopped(mut rig)
+    return Run { bytes: bytes, state: state, lists: lists, said: said }
+}
+
+fn same(a: Run, b: Run, what: str) {
+    for c in 0..a.bytes.len() {
+        let (x, y) = (a.bytes[c].len(), b.bytes[c].len())
+        check(x > 0, "{what}: player {c} was sent nothing")
+        for i in 0..x.min(y) {
+            check(a.bytes[c][i] == b.bytes[c][i], "{what}: player {c}'s packet {i} differs, IDs {a.bytes[c][i].0} and {b.bytes[c][i].0}")
+        }
+        check(x == y, "{what}: player {c} was sent {x} and {y} packets")
+    }
+    check(a.state == b.state and a.said == b.said, "{what} left them apart:\n{a.said}{a.state}\n----\n{b.said}{b.state}")
+}
+
+fn standing(id: i32, x: f64) -> Follower {
+    return Follower { id: id, x: x, y: -60.0, z: 0.0, eyes: 1.62f32, spectator: false, dead: false }
+}
+
+// Whose list has which players and where, when one leaves the level and another comes in the same
+// tick: 1, 2 and 4 are the first region's and 3 the second's, everyone has moved from 0 to 10 since
+// the cut, 2 has left and 5 has come.
+fn left_and_came() {
+    var regions = EntityRegions()
+    regions.players = [standing(1, 0.0), standing(2, 0.0), standing(3, 0.0), standing(4, 0.0)]
+    for (id, k) in [(1, 1usize), (2, 1usize), (3, 2usize), (4, 1usize)] {
+        regions.homes.insert(id, k)
+    }
+    var es = Entities.new()
+    let now: List<Follower> = [standing(1, 10.0), standing(3, 10.0), standing(4, 10.0), standing(5, 10.0)]
+    // The unclaimed chunks' has whoever came.
+    for (k, wanted) in [(0usize, "1 at 0, 2 at 0, 3 at 0, 4 at 0, 5 at 10"), (1usize, "1 at 10, 3 at 0, 4 at 10"), (2usize, "1 at 0, 2 at 0, 3 at 10, 4 at 0")] {
+        var got = List<String>()
+        for p in regions.followers(k, now, mut es) {
+            got.push("{p.id} at {i32.saturate(p.x)}")
+        }
+        check(got.join(", ") == wanted, "the players of the list {k} are {got.join(", ")}")
+    }
+    check(not regions.same_players([1, 3, 4, 5]), "one left and one came, and the players are said to be the same")
+    check(regions.same_players([1, 2, 3, 4]), "nobody left or came, and the players are said to differ")
+}
+
+pub fn main() {
+    left_and_came()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let original = unsafe { workers() }
+    let one = run(v, rsa, false, 1, false)
+    let fresh = run(v, rsa, false, 1, true)
+    let four = run(v, rsa, true, 4, false)
+    set_workers(original)
+
+    // One for each region with mobs, once a tick: none for the unclaimed chunks', nor before a player's
+    // tick, as the mobs came after the players.
+    check(one.lists == 2, "{one.lists} lists of players were made for {QUIET_MOBS} quiet mobs")
+    check(fresh.lists > usize.wrap(QUIET_MOBS), "{fresh.lists} lists were made with the players read again before each round")
+    check(one.said.contains("the_nether"), "the minecart sent nobody away:\n{one.said}")
+    same(one, fresh, "kept lists and fresh ones")
+    same(one, four, "1 worker and 4 with region actors")
+    println("ok")
+}

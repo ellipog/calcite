@@ -30,12 +30,14 @@
 ///   is `getfield`, `virtual`, `static`, `special`, `new` or `interface`, and an argument is
 ///   `int:5`, `text:word`, `class:NAME`, `type:DESCRIPTOR` or `HANDLE:OWNER.NAME:DESCRIPTOR`.
 ///
-/// Three lines stand for the calls javac sets up, since they're long:
+/// These lines stand for the calls javac sets up, since they're long:
 ///
 /// - `lambda INTERFACE.METHOD (CAPTURES) ERASED HANDLE OWNER.NAME DESCRIPTOR EXACT [bridge TYPE...]`
 /// - `concat DESCRIPTOR "recipe` with `@` for each value and `^` for each constant, which go before
 ///   the recipe as `text:word` or `int:5`.
 /// - `record METHOD CLASS NAME:TYPE...` for a record's `toString`, `hashCode` or `equals`.
+/// - `typeswitch TYPE LABEL...` and `enumswitch TYPE LABEL...` for a `switch` with patterns, where a
+///   label is an argument as above or `enum:a.B:NAME`.
 ///
 /// `raw 1 2 3` writes bytes as they are, `again N` the last instruction N more times (not a jump, which
 /// would go elsewhere from there), `stack STACK LOCALS` says how much a method needs (20 and
@@ -54,6 +56,8 @@ const METAFACTORY: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Str
 const ALT_METAFACTORY: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
 const CONCAT: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
 const RECORD: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;"
+const SWITCH: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+const INVOKE: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)Ljava/lang/Object;"
 
 /// The name of every instruction, in the order of their numbers.
 pub fn instruction_names() -> List<String> {
@@ -290,7 +294,29 @@ impl Class {
             return self.constant([kind.copy(), rest.copy()], word)
         }
         let (of, desc) = rest.split_once(":") ?? panic("{word} has no descriptor")
+        if kind == "enum" {
+            let class = self.one(8, of.copy())
+            let described = self.worked_out("java/lang/constant/ClassDesc.of", "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;", [class])
+            let name = self.one(8, desc.copy())
+            return self.worked_out("java/lang/Enum$EnumDesc.of", "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum$EnumDesc;", [described, name])
+        }
         return self.handle(handle_kind(kind.copy()), of.copy(), desc.copy())
+    }
+
+    // A constant that's what a static method gives for these.
+    fn worked_out(mut self, of: String, desc: String, given: List<u16>) -> u16 {
+        let on_interface = of.starts_with("java/lang/constant/ClassDesc.")
+        let called = self.member(if on_interface { 11 } else { 10 }, of, desc)
+        var b: List<u8> = [15, 6]
+        put_u16_be(mut b, called)
+        var all: List<u16> = [self.entry("15 6 {called}", b, 1)]
+        all.extend(given)
+        let maker = self.handle(6, "java/lang/invoke/ConstantBootstraps.invoke", INVOKE)
+        let made = self.boot(maker, all)
+        let name = self.utf8("invoke")
+        let kind = self.utf8(desc[(desc.find(")") ?? panic("{desc} gives nothing")) + 1..].copy())
+        let named = self.two(12, name, kind)
+        return self.two(17, made, named)
     }
 
     fn boot(mut self, handle: u16, given: List<u16>) -> u16 {
@@ -525,6 +551,15 @@ impl Class {
                     _ => "(L{w[2]};Ljava/lang/Object;)Z",
                 }
                 self.call_site(w[1], desc, maker, given)
+            },
+            "typeswitch" | "enumswitch" => {
+                var given: List<u16> = []
+                for a in w[2..] {
+                    given.push(self.argument(a))
+                }
+                let name = if w[0] == "typeswitch" { "typeSwitch" } else { "enumSwitch" }
+                let maker = self.handle(6, "java/lang/runtime/SwitchBootstraps.{name}", SWITCH)
+                self.call_site(name, "({w[1]}I)I", maker, given)
             },
             _ => self.instruction(line, w),
         }

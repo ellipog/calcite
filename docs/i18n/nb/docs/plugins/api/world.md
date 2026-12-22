@@ -128,7 +128,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_particles
 
-Viser partikler innenfor vanillas vanlige rekkevidde på 32 blokker. Posisjonen må være i den kallende regionen. Partikkeltyper som krever tilleggsvalg, gir `unsupported`.
+Viser partikler innenfor vanillas vanlige rekkevidde på 32 blokker. Posisjonen må være i den kallende regionen. Partikkeltyper med tilleggsvalg gir `unsupported`: vis dem med `particle_show`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -577,13 +577,38 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 
 Resultat: `i64`. Nummeret på kopien, som for en redigering.
 
+## particle_show
+
+Viser partikler av alle vanillas typer, med tilleggsvalgene `/particle` tar, for eksempel fargen til `minecraft:dust` eller blokken til `minecraft:block`. Posisjonen må være i den kallende regionen med mindre `player` er oppgitt. Gir `bad_argument` for en type eller tilleggsvalg vanilla ikke kan lese eller en gjenstand som ikke kan sendes, og `unsupported` for en partikkeltype en plugin har registrert.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
+| `count` | `i32` | Antall. Med 0 vises én partikkel som beveger seg langs `spread` med farten `speed`. |
+| `speed` | `f32` | Farten. |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | Biter fra `ParticleFlag`, eller 0. Andre biter gir `bad_argument`. |
+| `player` | [`handle:player`](README.md#handles) | Den eneste spilleren som får dem. Spilleren må være i denne regionen og i `world`. Null for alle spillere innenfor 32 blokker, eller 512 med `force`. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
 ## chunk_loaded
 
 Om en chunk i en innlastet verden er lastet inn, slik at blokkene kan leses. Laster ikke inn noe: be om en chunk med `terrain_request`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 279 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -599,11 +624,11 @@ Returnerer 1 for ja og 0 for nei.
 
 ## chunk_load
 
-Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes, slik at blokkene kan leses. Serveren venter på den, slik Paper gjør, og den tiden teller ikke mot pluginens budsjetter. Gir 0 når serveren ikke kan vente, for eksempel for en hendelse midt i ticken til en entitet. Chunken holdes ikke inne: den kan lastes ut igjen noen tick senere. Bare WebAssembly-plugins kan vente på en: en native plugin får `unsupported` for en chunk som ikke er lastet inn, og ber om den med `terrain_request`.
+Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes, slik at blokkene kan leses. Serveren venter på den, slik Paper gjør, og den tiden teller ikke mot pluginens budsjetter. Gir 0 når serveren ikke kan vente, for eksempel for en hendelse midt i ticken til en entitet, eller når en tick har ventet 15 sekunder på filene og chunkene til pluginene, mindre når `crash-hang-seconds` er under 25: chunken kan være der i en senere tick. Chunken holdes ikke inne: den kan lastes ut igjen noen tick senere. Bare WebAssembly-plugins kan vente på en: en native plugin får `unsupported` for en chunk som ikke er lastet inn, og ber om den med `terrain_request`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.16 | server | `world_write` | `core` | versjonsuavhengig |
+| 291 | 1.20 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -623,7 +648,7 @@ UUID-en til en verden, den samme etter en omstart: den Bukkit la igjen i `uid.da
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 295 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -641,7 +666,7 @@ Spiller en lyd for alle spillere som er nære nok til å høre den, med samme sl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.16 | region, server | ingen | `core` | versjonsuavhengig |
+| 298 | 1.20 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
