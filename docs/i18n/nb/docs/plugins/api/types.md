@@ -134,8 +134,8 @@ Hva et kall til en plugins kommando returnerer når det ikke feilet.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
-| `done` | 0 | Den kjørte. |
-| `unknown` | 1 | Kommandoen finnes ikke for den som ga den, og serveren svarer som for en ukjent kommando. |
+| `done` | 0 | Den kjørte, slik alle andre verdier fra null og opp også sier. |
+| `unknown` | 1313820229 | Kommandoen finnes ikke for den som ga den, og serveren svarer som for en ukjent kommando. Tallet er ett ingen returnerer ved et uhell. |
 
 ### PermissionDefault
 

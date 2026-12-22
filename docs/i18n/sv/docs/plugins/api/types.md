@@ -134,8 +134,8 @@ Vad ett anrop till en plugins kommando returnerar när det inte misslyckades.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
-| `done` | 0 | Det kördes. |
-| `unknown` | 1 | Kommandot finns inte för den som gav det, och servern svarar som för ett okänt kommando. |
+| `done` | 0 | Det kördes, vilket varje annat värde från noll och uppåt också säger. |
+| `unknown` | 1313820229 | Kommandot finns inte för den som gav det, och servern svarar som för ett okänt kommando. Det är ett tal som ingen returnerar av misstag. |
 
 ### PermissionDefault
 

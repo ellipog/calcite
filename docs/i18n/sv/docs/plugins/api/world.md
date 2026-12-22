@@ -624,7 +624,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## chunk_load
 
-Laddar en chunk innan anropet returnerar, och skapar den om den inte finns, så att blocken kan läsas. Servern väntar på den, som Paper gör, och den tiden räknas inte mot pluginets budgetar. Ger 0 när servern inte kan vänta, till exempel för en händelse mitt i en entitets tick. Chunken hålls inte kvar: den kan laddas ur igen några tick senare. Bara WebAssembly-plugins kan vänta på en: en native plugin får `unsupported` för en chunk som inte är inläst, och begär den med `terrain_request`.
+Laddar en chunk innan anropet returnerar, och skapar den om den inte finns, så att blocken kan läsas. Servern väntar på den, som Paper gör, och den tiden räknas inte mot pluginets budgetar. Ger 0 när servern inte kan vänta, till exempel för en händelse mitt i en entitets tick, eller när en tick har väntat 15 sekunder på pluginernas filer och chunkar, mindre när `crash-hang-seconds` är under 25: chunken kan finnas där i en senare tick. Chunken hålls inte kvar: den kan laddas ur igen några tick senare. Bara WebAssembly-plugins kan vänta på en: en native plugin får `unsupported` för en chunk som inte är inläst, och begär den med `terrain_request`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

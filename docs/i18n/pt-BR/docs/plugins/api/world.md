@@ -624,7 +624,7 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## chunk_load
 
-Carrega um chunk antes de retornar, e o gera se ele não existir, para que os blocos possam ser lidos. O servidor espera por ele, como o Paper faz, e esse tempo não conta nos orçamentos do plugin. Retorna 0 quando o servidor não pode esperar, como em um evento no meio do tick de uma entidade. O chunk não fica retido: pode ser descarregado alguns ticks depois. Só plugins WebAssembly podem esperar por ele: um plugin nativo recebe `unsupported` para um chunk que não está carregado, e o pede com `terrain_request`.
+Carrega um chunk antes de retornar, e o gera se ele não existir, para que os blocos possam ser lidos. O servidor espera por ele, como o Paper faz, e esse tempo não conta nos orçamentos do plugin. Retorna 0 quando o servidor não pode esperar, como em um evento no meio do tick de uma entidade, ou depois que um tick esperou 15 segundos pelos arquivos e chunks dos plugins, menos quando `crash-hang-seconds` está abaixo de 25: o chunk pode estar lá em um tick posterior. O chunk não fica retido: pode ser descarregado alguns ticks depois. Só plugins WebAssembly podem esperar por ele: um plugin nativo recebe `unsupported` para um chunk que não está carregado, e o pede com `terrain_request`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

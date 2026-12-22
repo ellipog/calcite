@@ -134,8 +134,8 @@ Lo que devuelve la llamada a un comando de un plugin cuando no falla.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `done` | 0 | Se ejecutó. |
-| `unknown` | 1 | Ese comando no existe para quien lo escribió, que recibe la respuesta del propio servidor a un comando desconocido. |
+| `done` | 0 | Se ejecutó, como indica cualquier otro valor de cero o más. |
+| `unknown` | 1313820229 | Ese comando no existe para quien lo escribió, que recibe la respuesta del propio servidor a un comando desconocido. Es un número que nadie devuelve por accidente. |
 
 ### PermissionDefault
 

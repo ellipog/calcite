@@ -134,8 +134,8 @@ What a plugin's command call returns when it didn't fail.
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `done` | 0 | It ran. |
-| `unknown` | 1 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. |
+| `done` | 0 | It ran, as any other value of zero or more says. |
+| `unknown` | 1313820229 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident. |
 
 ### PermissionDefault
 
