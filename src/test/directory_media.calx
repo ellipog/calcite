@@ -8,8 +8,8 @@ module test.directory_media
 // Trailers (CAL-2108) go the same way through the catalog, and a format 10 catalog takes them once
 // it opens. Also covered: the API's and the media host's addresses for images.
 
-import directory.blob_cache.{CachedBlobs}
-import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, media_key, media_path}
+import directory.blob_cache.{CachedBlobs, MediaFetcher}
+import directory.blobs.{BlobError, BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType, media_key, media_path}
 import directory.limits.{Limits, Over, Usage}
 import directory.media.{Intake, JPEG_HUFFMAN_SEGMENTS_MAX, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, own_width, take_image, take_trailer}
 import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, preview_headers, token_shaped}
@@ -20,7 +20,7 @@ import plugin.directory_review.{Decision}
 import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, MediaRow, MediaStaged, StoreError}
 import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.fs.{exists, list, make_dir_all, read, remove_dir, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http.{Header}
 import std.image.{Color, Filter, Image, Kind, Paint}
@@ -28,6 +28,7 @@ import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
 import std.zlib.{crc32_range}
+import test.support.cached_media.{media_copy, noted}
 import test.support.directory_catalog_v2.{SCHEMA as CATALOG_V2}
 import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
 import test.support.fake_dav.{finish, requests, start}
@@ -508,8 +509,8 @@ fn alt() {
 }
 
 // The copy `cache` serves of the image, which must be a file.
-fn cached_file(cache: CachedBlobs<DiskBlobs>, d: String) -> String {
-    return match cache.media_copy(d, MediaType.Png, LIMIT)! {
+fn cached_file(cache: CachedBlobs<DiskBlobs>, fetcher: MediaFetcher<DiskBlobs>, d: String) -> String {
+    return match media_copy(cache, fetcher, d, MediaType.Png, LIMIT)! {
         some(MediaCopy.File(path)) => path,
         _ => panic("not a cached file"),
     }
@@ -540,40 +541,64 @@ fn backends() {
     // The cache fills from the origin, checks a file's length on each serve, and refills one cut
     // short.
     let cache = CachedBlobs.open("{dir}/cache", 1 << 20, disk)!
-    let path = cached_file(cache, d.copy())
+    let fetcher = MediaFetcher.new("{dir}/cache", 1 << 20, DiskBlobs.open("{dir}/disk")!)
+    let path = cached_file(cache, fetcher, d.copy())
     check(path.starts_with("{dir}/cache/") and read(path.copy())! == image, "filled from the origin")
     write(path.copy(), image[..10].copy())!
-    check(read(cached_file(cache, d.copy()))! == image, "a file cut short is filled again")
+    check(read(cached_file(cache, fetcher, d.copy()))! == image, "a file cut short is filled again")
     // A removal evicts the cached copy and removes the origin's.
     cache.remove_media(d.copy(), MediaType.Png)!
-    check(cache.media_copy(d.copy(), MediaType.Png, LIMIT)! == none and not exists(path), "removed everywhere")
+    check(media_copy(cache, fetcher, d.copy(), MediaType.Png, LIMIT)! == none and not exists(path), "removed everywhere")
     cache.close()!
 
     // A cache too small to keep the image hands its checked bytes over instead.
     let origin = DiskBlobs.open("{dir}/disk")!
     write("{dir}/in", image.copy())!
     origin.take_media(d.copy(), MediaType.Png, "{dir}/in")!
-    let small = CachedBlobs.open("{dir}/small", 10, origin)!
-    check(match small.media_copy(d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "the bytes when nothing's kept")
+    var notes = Receiver<BlobNote>()
+    var small = CachedBlobs.open("{dir}/small", 10, origin)!
+    small.notes = some(notes.sender())
+    let for_small = MediaFetcher.new("{dir}/small", 10, DiskBlobs.open("{dir}/disk")!)
+    check(match media_copy(small, for_small, d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "the bytes when nothing's kept")
+    check(noted(mut notes) == "", "which is as the operator set it")
     small.close()!
 
-    let unchecked = CachedBlobs.open("{dir}/unchecked", 1 << 20, UncheckedMediaOrigin { bytes: other })!
-    check(match unchecked.media_copy(d.copy(), MediaType.Png, LIMIT) { err(BlobError.Mismatch) => true, _ => false }, "the cache refuses mismatched bytes itself")
+    let unchecked = CachedBlobs.open("{dir}/unchecked", 1 << 20, UncheckedMediaOrigin { bytes: other.copy() })!
+    let for_unchecked = MediaFetcher.new("{dir}/unchecked", 1 << 20, UncheckedMediaOrigin { bytes: other })
+    check(match media_copy(unchecked, for_unchecked, d.copy(), MediaType.Png, LIMIT) { err(BlobError.Mismatch) => true, _ => false }, "the cache refuses mismatched bytes itself")
     check(unchecked.usage()!.entries == 0 and not exists("{dir}/unchecked/media/{d}.png"), "the mismatched image was not cached")
     unchecked.close()!
 
-    let checked_fill = CachedBlobs.open("{dir}/checked-fill", 1 << 20, UncheckedMediaOrigin { bytes: image.copy() })!
+    var checked_fill = CachedBlobs.open("{dir}/checked-fill", 1 << 20, UncheckedMediaOrigin { bytes: image.copy() })!
+    checked_fill.notes = some(notes.sender())
+    let for_fill = MediaFetcher.new("{dir}/checked-fill", 1 << 20, UncheckedMediaOrigin { bytes: image.copy() })
     let key = "{d}.png"
     let destination = "{dir}/checked-fill/media/{key}"
     let size = u64(image.len())
-    check(match checked_fill.media_copy(d.copy(), MediaType.Png, size - 1) { err(BlobError.TooLarge) => true, _ => false }, "the cache enforces the limit even when the origin does not")
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size - 1) { err(BlobError.TooLarge) => true, _ => false }, "the cache enforces the limit even when the origin does not")
     check(not checked_fill.holds(key.copy())! and not exists(destination.copy()), "the oversized response leaves no entry or file")
 
     make_dir_all("{destination}/occupied")!
-    check(match checked_fill.media_copy(d.copy(), MediaType.Png, size)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "a failed fill returns the verified image at the exact size limit")
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "a failed fill returns the verified image at the exact size limit")
     check(not checked_fill.holds(key.copy())! and checked_fill.usage()!.entries == 0, "a failed fill leaves no indexed entry")
+    let unplaced = noted(mut notes)
+    check(unplaced.starts_with("unkept media/{key}: files: ") and list("{dir}/checked-fill/incoming")!.is_empty(), "it's noted, and leaves no file: {unplaced}")
     remove_dir_all(destination.copy())!
-    check(match checked_fill.media_copy(d.copy(), MediaType.Png, size)! { some(MediaCopy.File(filled)) => filled == destination, _ => false }, "the next read fills the cache once the destination is available")
+    // Nothing can be written for the cache while a file has its folder's name.
+    let incoming = "{dir}/checked-fill/incoming"
+    remove_dir(incoming)!
+    write(incoming, [1])!
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "served when it can't be written")
+    let unwritten = noted(mut notes)
+    check(unwritten.starts_with("unkept media/{key}: ") and not unwritten.contains(", ") and checked_fill.usage()!.entries == 0, "noted too, once: {unwritten}")
+    // One the fetcher couldn't write, as on a full disk, is written once the cache has made room.
+    let unfiled = for_fill.fetch(d.copy(), MediaType.Png, size)!!
+    remove_file(incoming)!
+    make_dir_all(incoming)!
+    check(match checked_fill.keep_media(d, MediaType.Png, unfiled) { MediaCopy.File(filled) => filled == destination, _ => false }, "kept after all")
+    check(read(destination.copy())! == image and noted(mut notes) == "" and list(incoming)!.is_empty(), "whole, with nothing to note")
+    remove_file(destination.copy())!
+    check(match media_copy(checked_fill, for_fill, d.copy(), MediaType.Png, size)! { some(MediaCopy.File(filled)) => filled == destination, _ => false }, "the next read fills the cache once the destination is available")
     check(read(destination.copy())! == image, "the retried fill writes the verified bytes")
     check(checked_fill.holds(key)! and checked_fill.usage()!.bytes == i64.wrap(size), "the retried fill indexes the verified bytes")
     checked_fill.close()!
@@ -594,7 +619,8 @@ fn backends() {
     make_dir_all("{wrong.root}/media")!
     write("{wrong.root}/media/{d}.png", image.copy())!
     let lying = CachedBlobs.open("{dir}/lying", 1 << 20, RemoteBlobs.new(wrong.base.copy(), Credentials.Anonymous)!)!
-    check(match lying.media_copy(d.copy(), MediaType.Png, LIMIT) { err(_) => true, ok(_) => false }, "other bytes from the store are refused")
+    let for_lying = MediaFetcher.new("{dir}/lying", 1 << 20, RemoteBlobs.new(wrong.base.copy(), Credentials.Anonymous)!)
+    check(match media_copy(lying, for_lying, d.copy(), MediaType.Png, LIMIT) { err(_) => true, ok(_) => false }, "other bytes from the store are refused")
     check(not exists("{dir}/lying/media/{d}.png"), "and not cached")
     lying.close()!
     _ = finish(wrong)
@@ -613,7 +639,8 @@ fn retry_remote_removal() {
     make_dir_all("{fake.root}/media")!
     write(origin.copy(), image.copy())!
     let cache = CachedBlobs.open("{dir}/cache", 1 << 20, RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!)!
-    check(match cache.media_copy(d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.File(filled)) => filled == path, _ => false }, "the image is cached before removal")
+    let fetcher = MediaFetcher.new("{dir}/cache", 1 << 20, RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!)
+    check(match media_copy(cache, fetcher, d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.File(filled)) => filled == path, _ => false }, "the image is cached before removal")
     check(read(path.copy())! == image and cache.holds(key.copy())!, "the cache holds the verified image")
     _ = requests(mut fake)
 
@@ -686,9 +713,9 @@ fn owned_media(store: DirectoryStore) -> List<String> {
 }
 
 fn public_file(store: DirectoryStore, d: String, ty: MediaType) -> String? {
-    return match store.public_media(d, ty, LIMIT)! {
-        some(MediaCopy.File(p)) => some(p),
-        some(MediaCopy.Bytes(_)) => panic("bytes from disk"),
+    return match store.public_media(d, ty)! {
+        some(MediaPlace.File(p)) => some(p),
+        some(MediaPlace.Away) => panic("away from the disk"),
         none => none,
     }
 }

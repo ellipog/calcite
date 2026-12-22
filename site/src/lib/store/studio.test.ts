@@ -50,6 +50,8 @@ import {
 	profileOf,
 	profileProblems,
 	projectsOf,
+	refusedField,
+	refusedProfileField,
 	removeDraft,
 	RESERVED_IDS,
 	runCropSave,
@@ -478,6 +480,33 @@ test('a profile takes https links and an X handle', () => {
 	for (const field of ['website', 'discord'] as const) assert.deepEqual(profileProblems({ ...p, [field]: 'https://example.org/x?y=1' }), [{ field, kind: 'link' }]);
 	for (const field of ['name', 'bio'] as const) assert.deepEqual(profileProblems({ ...p, [field]: 'Ann \u200B' }), [{ field, kind: 'hidden' }]);
 	assert.deepEqual(profileProblems({ ...p, bio: 'Tea\nand cups' }), []);
+});
+
+test('a refusal marks the field it names', async () => {
+	const refusal = (field: string) => new ApiError(400, 'bad_request', `${field} is not valid`, field, "it's blank");
+	assert.deepEqual(refusedField(refusal('repository')), { field: 'source' });
+	assert.deepEqual(refusedField(refusal('original')), { field: 'upstream' });
+	assert.deepEqual(refusedField(refusal('upstream')), { field: 'projectPage' });
+	assert.deepEqual(refusedField(refusal('translations.nb.name')), { field: 'name', locale: 'nb' });
+	for (const field of ['', 'kind', 'revision', 'toString', 'translations', 'translations.nb', 'translations.fr.name', 'translations.nb.tags']) assert.equal(refusedField(refusal(field)), null, field);
+	assert.equal(refusedField(new TypeError('offline')), null);
+	// every field a draft sends has one on the form, but its kind and revision, and translations as a whole
+	const sent = [...new Set([...Object.keys(fieldsOf(draft())), ...Object.keys(fieldsOf(draft({ revision: 1 })))])];
+	assert.deepEqual(
+		sent.filter((field) => !refusedField(refusal(field))).sort(),
+		['kind', 'revision', 'translations'],
+	);
+	for (const field of ['name', 'bio', 'website', 'discord', 'x'] as const) assert.equal(refusedProfileField(refusal(field)), field);
+	assert.equal(refusedProfileField(refusal('colour')), null);
+
+	fake([{ error: 'bad_request', message: 'tags is not valid', field: 'tags', reason: "number 2: it's over 24 bytes" }], 400);
+	await assert.rejects(saveDraft('tok', draft()), (e: unknown) => {
+		assert.ok(e instanceof ApiError);
+		assert.deepEqual([e.message, e.field, e.reason, refusedField(e)], ['tags is not valid', 'tags', "number 2: it's over 24 bytes", { field: 'tags' }]);
+		return true;
+	});
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	await assert.rejects(saveDraft('tok', draft()), (e: unknown) => e instanceof ApiError && e.field === '' && e.reason === '' && refusedField(e) === null);
 });
 
 test('performance counts by UTC day, beside the period before', () => {

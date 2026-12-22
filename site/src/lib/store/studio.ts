@@ -5,7 +5,7 @@
 // server wrote stays text.
 
 import { LOCALES, type Locale } from '@/lib/i18n/config';
-import { api, type ReviewState, type Route } from './admin';
+import { api, ApiError, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
 import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type Translations } from './listing';
 import { directoryText, hasHidden, imageSrc } from './safe';
@@ -529,6 +529,24 @@ export function fieldsOf(d: Draft): Record<string, unknown> {
 	};
 }
 
+/** The form's field for each of the API's that has another name. */
+const API_FIELDS: Record<string, DraftField> = { repository: 'source', original: 'upstream', upstream: 'projectPage' };
+const SAME_FIELDS: DraftField[] = ['id', 'name', 'category', 'summary', 'tags', 'homepage', 'issues', 'license', 'calcite', 'permission', 'description', 'commands', 'trailer', 'authors'];
+
+/** The form's field a refused draft names, and the language when it's a translation, or null when
+ *  the form has none. */
+export function refusedField(e: unknown): { field: DraftField; locale?: Locale } | null {
+	if (!(e instanceof ApiError)) return null;
+	const [head, language, part] = e.field.split('.');
+	if (head === 'translations') {
+		const locale = LOCALES.find((l) => l === language);
+		const field = (['name', 'summary', 'description'] as const).find((f) => f === part);
+		return locale && field ? { field, locale } : null;
+	}
+	const field = Object.hasOwn(API_FIELDS, head) ? API_FIELDS[head] : SAME_FIELDS.find((f) => f === head);
+	return field ? { field } : null;
+}
+
 /** The signed-in publisher's drafts, the newest first. */
 export async function drafts(): Promise<Draft[]> {
 	const r = await api<{ projects?: unknown }>('GET', '/projects');
@@ -574,6 +592,10 @@ export function profileProblems(p: Profile): ProfileProblem[] {
 	if (p.x && !X_HANDLE.test(p.x)) out.push({ field: 'x', kind: 'format' });
 	return out;
 }
+
+/** The form's field a refused profile names, or null. */
+export const refusedProfileField = (e: unknown): ProfileField | null =>
+	e instanceof ApiError ? ((['name', 'bio', 'website', 'discord', 'x'] as const).find((f) => f === e.field) ?? null) : null;
 
 /** A profile as GET /api/v1/profile gives it, each member text. */
 export function profileOf(v: unknown): Profile {
