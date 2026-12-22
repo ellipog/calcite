@@ -46,7 +46,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
-El plazo del tick del servidor es independiente del presupuesto del plugin. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
+El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
 
 El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000 y `worldgen-budget-ms` hasta 600000:
 

@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 8u
-#define CALCITE_V1_ABI_VERSION 0x10008u
+#define CALCITE_V1_ABI_MINOR 13u
+#define CALCITE_V1_ABI_VERSION 0x1000du
 #define CALCITE_V1_FN_COUNT 287u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -119,6 +119,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_SERVICES 9u
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 #define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
+#define CALCITE_V1_FEATURE_RESOURCE_PACKS 12u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -266,6 +267,10 @@ extern "C" {
 #define CALCITE_V1_FILE_OP_APPEND 2u
 #define CALCITE_V1_FILE_OP_DELETE 3u
 #define CALCITE_V1_FILE_OP_LIST 4u
+#define CALCITE_V1_PACK_SOURCE_FILE 0u
+#define CALCITE_V1_PACK_SOURCE_FOLDER 1u
+#define CALCITE_V1_PACK_SOURCE_ZIP 2u
+#define CALCITE_V1_PACK_SOURCE_ENTRIES 3u
 #define CALCITE_V1_SOCKET_KIND_TCP 0u
 #define CALCITE_V1_SOCKET_KIND_UDP 1u
 #define CALCITE_V1_SOCKET_KIND_WEBSOCKET 2u
@@ -1437,7 +1442,11 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*storage_current_handle)(void* host, uint64_t ctx, uint64_t* out);
-    void (*reserved_249[19])(void);
+    int32_t (*resource_pack_publish)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
+    int32_t (*resource_pack_withdraw)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*resource_pack_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*resource_pack_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    void (*reserved_253[15])(void);
     int32_t (*worldgen_generator)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_block_get)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -2567,6 +2576,32 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
  * can use it instead of keeping the handle between calls. (ID 248)
  */
 CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+/* Publishes a resource pack for players to download, off the tick. Calcite reads or zips it,
+ * checks that it is a zip with a `pack.mcmeta` at its root, hashes it and keeps its own copy, so
+ * later changes to the plugin's files don't change what is served. The pack is up when the
+ * callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload
+ * and a hot restart keep it; publish it again after an ordinary start. Publishing the same name
+ * again replaces the pack once the new one is ready, and leaves the old one up if it fails. No
+ * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64
+ * MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside
+ * the folder or with 256 operations in flight. (ID 249)
+ */
+CALCITE_V1_IMPORT("resource_pack_publish") int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
+/* Takes back one of this plugin's published packs, or all of them. From the region scope it takes
+ * effect at the end of the tick. A download that has started finishes; a new request gets 404.
+ * Players who have loaded the pack keep it. A name with no pack is no error. (ID 250)
+ */
+CALCITE_V1_IMPORT("resource_pack_withdraw") int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Lists this plugin's published packs by name. (ID 251) */
+CALCITE_V1_IMPORT("resource_pack_list") int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The address a player downloads one of this plugin's packs from. It is `plugin-resource-pack-url`
+ * followed by `<sha1>.zip` when the operator has set that. Otherwise it is
+ * `http://<host>:<port>/<sha1>.zip`, with the host and port that player's client connected to, and
+ * the game port answers it. Returns `not_found` for a name with no pack. Returns `denied` without
+ * the setting when the address can't be known: behind Velocity forwarding, or when the client sent
+ * a host that isn't a plain name or IP address. (ID 252)
+ */
+CALCITE_V1_IMPORT("resource_pack_url") int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* Claims the selected stages for a whole generator. Vanilla is never made for them, so
  * `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the
  * generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and

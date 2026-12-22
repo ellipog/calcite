@@ -31,6 +31,12 @@ Zombie heart lägger till ett ätbart föremål av röd färg i dropsen från zo
 
 Supply drops placerar lootkistor nära inloggade spelare och tar bort utgångna kistor som ingen öppnade. Bygg från `supplydrop/` med `calx build --plugin supplydrop.calx` eller `calx build --target wasm32 supplydrop.calx`. [Paketera bygget](../../docs/plugins/packaging.md) med [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) som `plugin.toml`. Ta med den medföljande `data/`-katalogen i ett native paket, eller kopiera den till `plugins/supplydrop/data/` för båda körmiljöerna. Med `require-trusted-plugins=true` laddas ett pakets egen `data/` bara om pluginen står i `trusted-plugins`. Sätt `every` och `lifetime` i tickar, `min_players`, `radius` i block och `loot` i `plugins/supplydrop/config.toml`. Ett drop försöker med spelarens kolumn om den valda kolumnen inte är tillgänglig. En utgången låda väntar tills en spelare är i en region som kan redigera den.
 
+## Pack links {#pack-links}
+
+Pack links publicerar resurspaket och ger spelarna länkar till dem. `/pack` listar paketen, och ett klick laddar ner paketet i webbläsaren. Kommandot använder `packlink.use`.
+
+Bygg [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) i `packlink/` med `calx build --plugin packlink.calx` eller `calx build --target wasm32 packlink.calx`. Lägg binärfilen bredvid [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Lägg färdiga zip-filer, eller mappar med en `pack.mcmeta`, i `plugins/packlink/files/`, och skriv namnen i `plugins/packlink/config.toml`, till exempel `packs = ["blocks.zip", "sounds"]`. Spelarna laddar ner från spelets egen port. Se [Resurspaket](../../docs/plugins/resource-packs.md).
+
 ## Exempel med moddad klient {#modded-client-showcase}
 
 Bygg [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) från `modded_showcase/` med `calx build --plugin modded_showcase.calx` eller `calx build --target wasm32 modded_showcase.calx`. Installera binären bredvid [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Operatören måste bevilja `registries` och `modded_clients`, under `[plugins.modded_showcase]` i `plugins/capabilities.toml`.

@@ -226,7 +226,7 @@ Declara las etapas seleccionadas para un generador completo. Vanilla nunca se ge
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 268 | 1.8 | global, solo durante la carga | `providers` | `worldgen` | independiente de la versión del protocolo |
+| 268 | 1.13 | global, solo durante la carga | `providers` | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
@@ -248,7 +248,7 @@ Los ajustes con los que funciona el generador de la declaración actual. En un m
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 269 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 269 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -262,7 +262,7 @@ Un bloque del chunk que se genera, con los cambios de secciones y bloques de la 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 270 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 270 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -280,7 +280,7 @@ Pone un bloque en el chunk que se decora o en uno de los ocho de alrededor, solo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 271 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 271 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -300,7 +300,7 @@ Una sección entera, leída igual que `worldgen_block_get` lee los bloques. En `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 272 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 272 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -320,7 +320,7 @@ Programa un tick de bloque o de fluido, que se ejecuta cuando el chunk está car
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 273 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 273 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
@@ -340,7 +340,7 @@ Coloca un elemento del terreno colocado o, si no hay ninguno con ese ID, un elem
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 274 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
@@ -360,7 +360,7 @@ Coloca una plantilla de estructura, solo en `features`, después de la llamada y
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 275 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
@@ -384,7 +384,7 @@ Ejecuta partes del trabajo de vanilla sobre el resultado de la llamada. `structu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 276 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
@@ -402,7 +402,7 @@ Pide que una estructura empiece en el chunk, solo en `structure_starts`. Vanilla
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 277 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
@@ -421,7 +421,7 @@ El bioma que el generador de vanilla de la dimensión tiene en un bloque, en cua
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 278 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -439,7 +439,7 @@ El clima que el generador de vanilla de la dimensión tiene en un bloque, en cua
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 279 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -457,7 +457,7 @@ La altura del terreno base de vanilla en una columna, en cualquier lugar del mun
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 280 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -477,7 +477,7 @@ Los bloques del terreno base de vanilla en una columna, en cualquier lugar del m
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 281 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -496,7 +496,7 @@ El nivel del mar del generador de vanilla de la dimensión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 282 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
@@ -510,7 +510,7 @@ Guarda datos del plugin con el chunk que se genera. Las etapas posteriores los l
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 283 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
@@ -529,7 +529,7 @@ Lee datos que una etapa anterior o esta llamada guardó con un chunk. En `featur
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 284 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -549,7 +549,7 @@ Bytes que cualquier hilo de generación guardó con `worldgen_cache_put` para es
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 285 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -567,7 +567,7 @@ Comparte bytes con todos los hilos que generan para esta declaración y este mun
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.8 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
+| 286 | 1.13 | worldgen | ninguna | `worldgen` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

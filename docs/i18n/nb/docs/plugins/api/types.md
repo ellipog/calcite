@@ -231,6 +231,17 @@ Hva en asynkron filoperasjon gjør i pluginens egen mappe.
 | `delete` | 3 | Fjerner filen. |
 | `list` | 4 | Lister navnene i en mappe, ett per linje. |
 
+### PackSource
+
+Hva `resource_pack_publish` lager pakken av.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `file` | 0 | En ferdig zip under `plugins/<id>/files/`, som serveres akkurat som den er. |
+| `folder` | 1 | En mappe under `plugins/<id>/files/`, som Calcite zipper. Navn som starter med punktum, tas ikke med. |
+| `zip` | 2 | Bytene til en ferdig zip, som serveres akkurat som de er. |
+| `entries` | 3 | Filer Calcite zipper: en NBT-compound uten navn fra hver sti i pakken, som `assets/minecraft/lang/en_us.json`, til innholdet som en bytetabell. |
+
 ### SocketKind
 
 Typer asynkrone sockets.
