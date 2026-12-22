@@ -793,12 +793,13 @@ pub fn churn(ctx: RegionCtx, captures: List<u8>) ! AbiError {
 /// A plugin granted `whole_world` (CAL-2839), whose timer, tasks and events reach every bot from
 /// wherever they run: it reads where each is, lights and darkens a block over the next one's
 /// head, sends it a pig every third time and takes the last one back, moves one bot now and then,
-/// hurts one, and refuses every other hit. Now and then it makes a chunk nobody has been to and
-/// spawns a pig among the animals it comes with, keeps a file in its data folder, and tells a bot what
-/// the file holds and what Bukkit called the world. What it does hangs on its random stream, so a
+/// hurts one, and refuses every other hit. Now and then it keeps a file in its data folder, tells a
+/// bot what the file holds and what Bukkit called the world, and makes chunks nobody has been to. It
+/// counts the animals they come with, then spawns pigs beside them and counts them all: those whose
+/// entity IDs went to somebody else would be gone in a replay just the same. What it does hangs on its random stream, so a
 /// replay that called it otherwise would part from the recording at once.
 const WHOLE: str = #"
-import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, ServerCtx, Uuid, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, ServerCtx, Uuid, Vec3, World}
 import calcite.attrs.{Owner, every, on, plugin, session, task}
 import calcite.kit.{Event, TaskOn, Text}
 
@@ -816,6 +817,7 @@ pub struct Round {
     pub runs: i32 = 0
     pub moves: i32 = 0
     pub hits: i32 = 0
+    pub animals: i32 = 0
     pub most: i64 = 0
     pub least: i64 = 0
 }
@@ -863,27 +865,56 @@ pub fn turn(ctx: ServerCtx) ! AbiError {
     var kept = String()
     if r.runs % 6 == 0 {
         let overworld = try ctx.world_by_name("minecraft:overworld")
-        // Grass and trees far from the bots, with entities whose IDs come before the pig's.
-        for i in 0..4 {
-            let cx = 3000 + r.runs * 4 + i
-            if not (try ctx.chunk_load(overworld, cx, 0)) { try ctx.log(LOG_LEVEL_INFO, "whole world couldn't load a chunk") }
-            let pig = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
-            _ = try ctx.entity_spawn(overworld, pig, Vec3 { x: f64(cx * 16) + 8.5, y: 200.0, z: 8.5 }, [])
-        }
+
         _ = try ctx.data_folder_make("")
         try ctx.data_folder_append("rounds.txt", "{r.runs} ".to_bytes())
         let id = try ctx.world_uuid(overworld)
         kept = " kept {String.from_utf8(try ctx.data_folder_read("rounds.txt")) ?? "?"}in {id.most} {id.least}"
         try ctx.log(LOG_LEVEL_INFO, "whole world{kept}")
     }
+    if r.runs >= 6 and r.runs % 6 < 2 {
+        let overworld = try ctx.world_by_name("minecraft:overworld")
+        let row = 124 + r.runs / 6 * 2
+        let pigs = r.runs % 6 == 1
+        for cx in FIRST..FIRST + 6 {
+            let (x, z) = (cx * 16 + 8, row * 16 + 8)
+            if pigs {
+                _ = try ctx.entity_spawn(overworld, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig"), Vec3 { x: f64(x), y: 200.0, z: f64(z) }, [])
+            } else {
+                if not (try ctx.chunk_load(overworld, cx, row)) { try ctx.log(LOG_LEVEL_INFO, "whole world couldn't load a chunk") }
+                try ctx.terrain_request(overworld, x, z)
+            }
+        }
+        _ = try Hear.after(ctx, TaskOn.Player(pick), 8, 0, (if pigs { "count {row} {r.animals + 6}" } else { "count {row}" }).to_bytes())
+    }
     _ = try Hear.after(ctx, TaskOn.Player(pick), 3, 0, "{r.runs}{kept}".to_bytes())
     if r.runs % 20 == 0 { try ctx.log(LOG_LEVEL_INFO, "whole world run {r.runs} moves {r.moves} hits {r.hits}") }
     try r.put(ctx)
 }
 
+// The chunk X the plugin makes chunks from.
+const FIRST: i32 = 257
+
+// The six of them in the row `cz`, from the ground up.
+fn made(cz: i32) -> BlockBox {
+    return BlockBox { min_x: FIRST * 16, min_y: -64, min_z: cz * 16, max_x: FIRST * 16 + 95, max_y: 319, max_z: cz * 16 + 15 }
+}
+
 @task
 pub fn hear(ctx: ServerCtx, captures: List<u8>) ! AbiError {
     let line = String.from_utf8(captures.copy()) else return
+    if line.starts_with("count ") {
+        let said = line.split(" ")
+        let there = (try ctx.entities_in_box(try ctx.world_by_name("minecraft:overworld"), made(i32.parse(said[1]) ?? 0))).len()
+        if said.len() == 2 {
+            var r = try Round.of(ctx)
+            r.animals = i32.wrap(there)
+            try r.put(ctx)
+        } else {
+            try ctx.log(LOG_LEVEL_INFO, if "{there}" == said[2] { "whole world counted {there} with its pigs" } else { "whole world lost some of {said[2]} animals: {there} in row {said[1]}" })
+        }
+        return
+    }
     for info in try ctx.server_players() {
         let p = Player { raw: info.player }
         let at = try ctx.player_location(p)
@@ -2237,7 +2268,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
     }
     // It has run, and both a hit it let through and one it refused came.
-    if args.whole_world and (not server_lines.any(|line| line.contains("whole world run ") and not line.contains(" hits 0") and not line.ends_with(" hits 1")) or server_lines.any(|line| line.contains(DISABLED) or line.contains("Plugin {WHOLE_ID} failed") or line.contains("whole world lost") or line.contains("whole world couldn't"))) {
+    if args.whole_world and (not server_lines.any(|line| line.contains("whole world run ") and not line.contains(" hits 0") and not line.ends_with(" hits 1")) or server_lines.any(|line| line.contains(DISABLED) or line.contains("Plugin {WHOLE_ID} failed") or line.contains("whole world lost") or line.contains("whole world couldn't")) or not server_lines.any(|line| line.contains("whole world counted ") and not line.contains("counted 6 "))) {
         die("lockstep: the whole-world plugin did not run successfully:\n{plugin_lines(server_lines)}\n{last(server_lines, 40)}")
     }
     if args.regroup { check_regrouped(server_lines) }
