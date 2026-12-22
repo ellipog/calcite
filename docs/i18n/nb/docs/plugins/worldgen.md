@@ -120,7 +120,7 @@ Endre `version` hver gang samme seed og innstillinger ville gitt andre chunker.
 
 Chunker genereres i vilkårlig rekkefølge på flere arbeidstråder. Alt som er større enn en chunk, for eksempel elver eller eroderte fjell, må bli likt uansett hvilken chunk som spør først. Regn det ut for et fast område fra seedet og områdets posisjon, og del det med `worldgen_cache_put`. Bufferen er bare der for farten. En verdi kan forsvinne når som helst, og to arbeidstråder kan regne ut den samme samtidig, så like nøkler må alltid gi like byte.
 
-Et trinn får 500 ms, og chunken som fyller bufferen, kan trenge mer. Øk `worldgen-budget-ms` for pluginen i [`plugins/capabilities.toml`](capabilities-and-budgets.md). Fem kall som bruker opp tiden i løpet av ett minutt, slår av pluginen, og en verden der generatoren er slått av, lager ingen nye chunker.
+Et trinn får 500 ms, og chunken som fyller bufferen, kan trenge mer. Øk `worldgen-budget-ms` for pluginen i [`plugins/capabilities.toml`](capabilities-and-budgets.md). Fem kall som bruker opp tiden i løpet av ett minutt, slår av pluginen, og en verden der generatoren er slått av, lager ingen nye chunker. Et WASM-bygg får dessuten bare 2 millioner instruksjoner per millisekund av budsjettet, og tung kode kan bruke dem opp flere ganger så fort.
 
 `features` kan også lese og endre de åtte chunkene rundt sin egen. Terrenget og hulene der er alltid ferdige, men kanskje ikke deres egne features. I de andre trinnene bruker du bufferen eller regner ut naboens del på nytt.
 
