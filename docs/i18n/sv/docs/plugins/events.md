@@ -7,6 +7,8 @@ description: Hantera serverns händelser med @on, ändra och avbryta dem, och de
 
 En hanterare är en funktion med `@on` och händelsens namn. Den körs i händelsens omfång, i regionen där händelsen inträffade, i den globala instansen eller, för en anslutnings händelser, på nätverkstråden, och får händelsen som en `Event`: `e.get` och `e.player` läser dess fält, `ctx.event_set_field` ändrar ett föränderligt fält, och `Event.cancel` avbryter en händelse som går att avbryta. Värden skickar bara ut händelser som en aktiverad plugin hanterar: en oanvänd händelse kostar ett bittest.
 
+Den första parametern är kontexten för omfånget händelsen körs i, `RegionCtx`, `GlobalCtx` eller `NetCtx`, eller `u64`, den råa kontexttoken. Med kontexten för ett omfång som händelsen inte körs i byggs inte pluginen. Tre händelser körs i två omfång. En hanterare för `"tick_end"` eller `"resource_pack_status"` med en kontext får bara anropen i sitt eget omfång, och en med `u64` får alla. En hanterare för `"command_preprocess"` måste ta `u64`, så att en plugin som blockerar kommandon inte missar några. SDK:n tillämpar de här reglerna när pluginen byggs. I en plugin som byggts med en äldre SDK får en hanterare alla anrop oavsett kontext, så en hanterare för `"tick_end"` med `GlobalCtx` körs också en gång per aktiv region. När pluginen har byggts om körs den en gång per tick.
+
 ## Exempel {#example}
 
 Spelare vars namn börjar med `A` ansluter och lämnar utan meddelande. Alla andra får pluginens eget.
@@ -190,7 +192,7 @@ Dessa körs i nätomfånget, med en `NetCtx`, utom `"resource_pack_status"` i sp
 
 I `"status_ping"` börjar `protocol` som versionen som klienten sade att den talar. Att ändra det ändrar numret i svaret, som avgör om klienten visar servern som kompatibel.
 
-`"resource_pack_status"` rapporterar vad en klient säger att den gjorde med ett resurspaket: `pack` är paketets UUID och `action` statusen. Medan spelaren konfigureras har den `connection` och körs i nätomfånget. I spelet har den `player` och körs i spelarens region. En plugin som hanterar båda tar den råa `u64`-kontexttoken och tittar på vilket fält som finns. Händelsen ändrar inte vad servern gör med ett obligatoriskt paket.
+`"resource_pack_status"` rapporterar vad en klient säger att den gjorde med ett resurspaket: `pack` är paketets UUID och `action` statusen. Medan spelaren konfigureras har den `connection` och körs i nätomfånget. I spelet har den `player` och körs i spelarens region. En hanterare med `NetCtx` får bara det första fallet, och en med `RegionCtx` bara det andra. En med `u64` får båda och tittar på vilket fält som finns. Händelsen ändrar inte vad servern gör med ett obligatoriskt paket.
 
 `"player_login"` utlöses när servern har kontrollerat spelarens bannlysning, vitlistan och om det finns plats. Där servern nekar inloggningen startar händelsen avbruten med serverns orsak, och att häva avbrottet släpper spelaren förbi kontrollen som nekade hen, fast serverns andra kontroller fortfarande gäller. Att avbryta en inloggning som servern släppte in nekar den med `reason`.
 
@@ -245,7 +247,7 @@ Den valfria `filter_mask` är ett compound med en `type` som är `pass_through`,
 
 För att dölja ett meddelande för vissa spelare sätter du `excluded_recipients` till en lista med spelarhandtag, till exempel alla som ignorerar avsändaren. Avsändaren kan också stå i den. En hanterare som sätter listan ersätter den föregående, så läs den först och lägg till i den. Handtag som är inaktuella, upprepade eller inte är en spelares gör ingenting.
 
-`"command_preprocess"` körs före en spelares kommando, i hens region. Den körs också i den globala instansen för konsolkommandon, där `player` saknas. Att avbryta hoppar över kommandot. Att ändra `command` för konsolen kräver behörigheten `console`.
+`"command_preprocess"` körs före en spelares kommando, i hens region. Den körs också i den globala instansen för konsolkommandon, där `player` saknas. Hanteraren tar `u64` och får båda. Skapa kontexten för anropen från den token: `RegionCtx { token: token }` när `player` finns och `GlobalCtx { token: token }` när den saknas. Att avbryta hoppar över kommandot. Att ändra `command` för konsolen kräver behörigheten `console`.
 
 Block-, föremåls- och entitetsinteraktioner körs på klientens budget. Att avbryta en block- eller entitetsinteraktion hoppar över dess vanliga åtgärd. I en hanterare för `"player_interact_entity"` läser `entity_snapshot` entiteten som spelaren klickade på.
 
@@ -521,7 +523,7 @@ Händelsen `"piston_move"` körs i kolvens region före en utskjutning eller ind
 | `"plugin_enabled"` | nej | `plugin` |
 | `"plugin_disabled"` | nej | `plugin`, `reason` |
 
-Dessa körs i den globala instansen. `"tick_end"` körs också i varje region. En hanterare för `"tick_start"` tar `GlobalCtx` eller `u64`. Med en annan kontext byggs inte pluginen.
+Dessa körs i den globala instansen. `"tick_end"` körs också i varje region: en hanterare med `GlobalCtx` får ett anrop per tick, en med `RegionCtx` ett per aktiv region och en med `u64` alla.
 
 Efter världsfasen och före barriären körs `"tick_end"` en gång per aktiv region i dimensionsordning och sedan efter region-id, följt av ett globalt anrop. Tickande biljetter kan hålla en region aktiv utan spelare. Utan regioner körs bara det globala anropet. En frusen tick kan upprepa samma speltid. Ingen sluthändelse körs under förberedelsen av nivån eller en paus när servern är tom. Alla anrop delar tickens återstående budget. En hanterare kan inte ändra `tick`, avbryta den här händelsen eller utlösa den rekursivt.
 

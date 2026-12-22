@@ -61,7 +61,7 @@ fn run(calx: String, args: List<String>, dir: String) -> Output {
 // The plugin, using every attribute.
 fn plugin_source() -> String {
     return String(#"
-import calcite.{AbiError, Connection, EntitySnapshot, GOAL_PHASE_CAN_USE, GOAL_PHASE_TICK, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.{AbiError, Connection, EntitySnapshot, GOAL_PHASE_CAN_USE, GOAL_PHASE_TICK, GlobalCtx, NetCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT}
 import calcite.attrs.{Access, Owner, Priority, block, command, config, entity, every, event, export_service, goal, io, item, message, migrate, nbt, on, override, permission, plugin, save, session, task}
 import calcite.kit.{Argument, Delivery, Event, IoResult, PackSource, Place, Source, Text, To, packs, publish_pack, reply, tell, to_bytes, udp_messages, udp_reply}
 import std.nbt.{Tag}
@@ -81,6 +81,11 @@ pub struct HomesPlugin {
     also_move: AlsoMove
     on_lit: OnLit
     on_unlit: OnUnlit
+    each_region: EachRegion
+    once_a_tick: OnceATick
+    every_end: EveryEnd
+    configuring: Configuring
+    playing: Playing
     tick: Tick
     warmup: Warmup
     got: Got
@@ -232,6 +237,32 @@ pub fn on_lit(ctx: RegionCtx, e: Event) ! AbiError {
 @on("beacon:unlit")
 pub fn on_unlit(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(2, "unlit {e.id}")
+}
+
+// Fired in two scopes: a context gets its own scope's calls, and `u64` both.
+@on("tick_end")
+pub fn each_region(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "each region")
+}
+
+@on("tick_end")
+pub fn once_a_tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "once a tick")
+}
+
+@on("tick_end")
+pub fn every_end(token: u64, _e: Event) ! AbiError {
+    try GlobalCtx { token: token }.log(2, "every end")
+}
+
+@on("resource_pack_status")
+pub fn configuring(ctx: NetCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "configuring")
+}
+
+@on("resource_pack_status")
+pub fn playing(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "playing")
 }
 
 @every(ticks: 20)
@@ -624,7 +655,7 @@ size_t test_host_output(uint8_t* out, size_t cap) { size_t n = output_len < cap 
 // The program that runs the plugin's generated code against the C host, printing what happens.
 fn runner_source() -> String {
     return String(#"
-import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, EVENT_RESOURCE_PACK_STATUS, EVENT_TICK_END, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
 import calcite.kit.{Configured, Nbt, Part, Request, SqlValue, bytes_of, decode_record, encode_record, from_bytes, publish_targets, signed}
 import std.nbt.{decode_any}
 
@@ -640,6 +671,7 @@ extern "C" fn test_host_output(out: *u8, cap: usize) -> usize
 const REGION: u64 = 0x0100000000000001
 const GLOBAL: u64 = 0x0200000000000001
 const WORLDGEN: u64 = 0x0300000000000001
+const NET: u64 = 0x0400000000000001
 const LOAD: u64 = 0x1200000000000001
 const STEVE: u64 = 0x0100000100000001
 const PROVIDER_HANDLE: u64 = 0x0f00000100000007
@@ -928,10 +960,13 @@ fn main() {
         let reads = unsafe { test_host_target_reads() }
         println("{label} {status} read its targets {reads} times, {grab(0).trim()}")
     }
+    for (label, token, fired) in [("global end", GLOBAL, EVENT_TICK_END), ("region end", REGION, EVENT_TICK_END), ("net pack", NET, EVENT_RESOURCE_PACK_STATUS), ("region pack", REGION, EVENT_RESOURCE_PACK_STATUS)] {
+        println("{label} {call(token, CALL_KIND_EVENT, u64(fired), [])}: {grab(0).trim().replace("\n", ", ")}")
+    }
     unsafe { test_host_persistence(0) }
     println("load_nopersist {calcite_v1_on_load(LOAD)}")
     _ = grab(0)
-    for scope in [WORLDGEN, 0x0400000000000001u64, REGION] {
+    for scope in [WORLDGEN, NET, REGION] {
         // A service call carries the caller's ID, "x", after the function index.
         let provider_in: List<u8> = [0u8, 0, 0, 0, 4, 3]
         let service_in: List<u8> = [0u8, 0, 0, 0, 1, 120, 4, 3]
@@ -1118,8 +1153,13 @@ fn refusals(calx: String, sdk: String, scratch: String) {
         ("@event(\"a..b\")\npub struct E [[\n    pub n: i32 = 0\n]]\n", "each `.` between two parts"),
         ("@event(\".start\")\npub struct E [[\n    pub n: i32 = 0\n]]\n", "each `.` between two parts"),
         ("@on(\"1owner:moved\")\npub fn h(ctx: GlobalCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "its plugin's ID, `:` and the event's name"),
-        // Fired in the global phase only, so no region's context fits it.
+        // A built-in event's handler takes the context of a scope it's fired in.
         ("@on(\"tick_start\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `tick_start` in the global phase only, so `h` takes `GlobalCtx`, not `RegionCtx`"),
+        ("@on(\"player_join\")\npub fn h(ctx: GlobalCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `player_join` in a region only, so `h` takes `RegionCtx`, not `GlobalCtx`"),
+        ("@on(\"status_ping\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `status_ping` in the net scope only, so `h` takes `NetCtx`, not `RegionCtx`"),
+        ("@on(\"tick_end\")\npub fn h(ctx: NetCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `tick_end` in a region and in the global phase, so `h` takes `RegionCtx`, `GlobalCtx` or `u64`, not `NetCtx`"),
+        ("@on(\"command_preprocess\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `command_preprocess` in a region and in the global phase, and it can be cancelled, so a handler must not miss any call: `h` takes `u64`, which gets them all, not `RegionCtx`; `player` is missing for the console's commands"),
+        ("@on(\"player_joined\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "there's no built-in event `player_joined`"),
         ("@command(\"go\")\npub fn go(ctx: RegionCtx, a: i32 = 1, b: i32) ! Text [[\n    _ = ctx\n    _ = a\n    _ = b\n]]\n", "comes after an optional one"),
         ("@command(\"go\")\npub fn go(n: i32) [[\n    _ = n\n]]\n", "a context"),
         ("@command(\"go\")\npub fn go(ctx: GlobalCtx) -> i32 [[\n    _ = ctx\n    return 1\n]]\n", "returns nothing or `Text`"),
@@ -1341,6 +1381,11 @@ fn runs(calx: String, sdk: String, scratch: String) {
         "provider 0 read its targets 1 times, ",
         "service 0 read its targets 1 times, ",
         "task 0 read its targets 0 times, ",
+        // Where an event is fired in two scopes, each handler gets the calls its context fits.
+        "global end 0: log 2 once a tick, log 2 every end\n",
+        "region end 0: log 2 each region, log 2 every end\n",
+        "net pack 0: log 2 configuring\n",
+        "region pack 0: log 2 playing\n",
         "load_nopersist 0",
         "fire 65536",
         "provider_nopersist 0\noutput 2",

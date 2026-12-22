@@ -7,6 +7,8 @@ description: Handling the server's events with @on, changing and cancelling them
 
 A handler is a function with `@on` and the event's name. It runs in the event's scope, in the region where the event happened, in the global instance or, for a connection's events, on the network thread, and gets the event as an `Event`: `e.get` and `e.player` read its fields, `ctx.event_set_field` changes a mutable one, and `Event.cancel` cancels a cancellable one. The host only dispatches events an enabled plugin handles: an unused event costs one bit test.
 
+The first parameter is the context of the scope the event runs in, `RegionCtx`, `GlobalCtx` or `NetCtx`, or `u64`, the raw context token. With the context of a scope the event doesn't run in, the plugin doesn't build. Three events run in two scopes. A `"tick_end"` or `"resource_pack_status"` handler with a context gets only the calls in its own scope, and one with `u64` gets them all. A `"command_preprocess"` handler has to take `u64`, so that a plugin that blocks commands doesn't miss any. The SDK applies these rules when the plugin is built. In a plugin built with an older SDK, a handler gets every call whatever its context, so a `"tick_end"` handler with `GlobalCtx` also runs once per active region. Once the plugin is rebuilt, it runs once a tick.
+
 ## Example
 
 Players whose names start with `A` join and leave without a message. Everyone else gets the plugin's own.
@@ -190,7 +192,7 @@ These run in the net scope, with a `NetCtx`, except `"resource_pack_status"` in 
 
 In `"status_ping"`, `protocol` starts as the version the client said it speaks. Changing it changes the number in the reply, which decides whether the client shows the server as compatible.
 
-`"resource_pack_status"` reports what a client says it did with a resource pack: `pack` is the pack's UUID and `action` the status. While the player is configuring it has `connection` and runs in the net scope. In play it has `player` and runs in the player's region. A plugin that handles both takes the raw `u64` context token and looks at which field is there. It doesn't change what the server does about a required pack.
+`"resource_pack_status"` reports what a client says it did with a resource pack: `pack` is the pack's UUID and `action` the status. While the player is configuring it has `connection` and runs in the net scope. In play it has `player` and runs in the player's region. A handler with `NetCtx` gets only the first, and one with `RegionCtx` only the second. One with `u64` gets both and looks at which field is there. It doesn't change what the server does about a required pack.
 
 `"player_login"` fires once the server has checked the player's ban, the whitelist and whether there's room. Where the server refuses the login, the event starts cancelled with the server's reason, and uncancelling it lets the player past the check that refused them, though the server's other checks still apply. Cancelling a login the server let in refuses it with `reason`.
 
@@ -245,7 +247,7 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 
 To hide a message from some players, set `excluded_recipients` to a list of player handles, such as everyone who ignores the sender. The sender can be on it too. A handler that sets the list replaces the one before, so read it first and add to it. Handles that are stale, repeated or not a player's do nothing.
 
-`"command_preprocess"` runs before a player's command, in their region. It also runs in the global instance for console commands, where `player` is missing. Cancelling skips the command. Changing `command` for the console needs the `console` capability.
+`"command_preprocess"` runs before a player's command, in their region. It also runs in the global instance for console commands, where `player` is missing. Its handler takes `u64` and gets both. Make the context for its calls from that token: `RegionCtx { token: token }` where `player` is there, and `GlobalCtx { token: token }` where it's missing. Cancelling skips the command. Changing `command` for the console needs the `console` capability.
 
 Block, item and entity interactions run on the client's budget. Cancelling a block or entity interaction skips its normal action. In a `"player_interact_entity"` handler, `entity_snapshot` reads the entity that was clicked.
 
@@ -521,7 +523,7 @@ The `"piston_move"` event runs in the piston's region before an extension or ret
 | `"plugin_enabled"` | no | `plugin` |
 | `"plugin_disabled"` | no | `plugin`, `reason` |
 
-These run in the global instance. `"tick_end"` runs in each region too. A `"tick_start"` handler takes `GlobalCtx` or `u64`; with another context, the plugin doesn't build.
+These run in the global instance. `"tick_end"` runs in each region too: a handler with `GlobalCtx` gets one call per tick, one with `RegionCtx` a call per active region, and one with `u64` all of them.
 
 After the world phase and before the barrier, `"tick_end"` runs once per active region in dimension order and then by region ID, followed by one global call. Ticking tickets can keep a region active without a player. With no regions only the global call runs. A frozen tick can repeat the same game time. No end event runs during level preparation or an empty-server pause. All calls share the tick's remaining budget. A handler cannot change `tick`, cancel this event or fire it recursively.
 
