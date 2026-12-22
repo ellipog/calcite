@@ -19,7 +19,7 @@ import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, Serv
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
-import server.proxy.{CIPHER, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, Records, Resume, ScratchBuf, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, Records, Resume, ScratchBuf, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
 import server.supervisor.{ALLOC_CLOSE_MS, ALLOC_IDLE_MS, TrimAction, TrimDispatcher, TrimSchedule}
 import std.bytes.{put_u32_be}
 import std.crypto.{random_bytes}
@@ -816,6 +816,69 @@ fn waiting_cap() {
     }
 }
 
+// A client that never reads can't keep its connection once the gate has closed it, as its server
+// asks, as the gate lets everyone go or as its supervisor parks: what's queued is dropped after
+// `close_ms` (CAL-2739).
+fn unread_end() {
+    for how in ["closed", "cold", "parked"] {
+        let gate_net = Net.new()!
+        var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
+        gate.up = true
+        gate.close_ms = 1500
+        // Never polled, so it reads nothing.
+        let idle = Net.new()!
+        _ = idle.connect(String("127.0.0.1"), gate.port)!
+        let server = Net.new()!
+        var events = List<Event>()
+        var client: Conn? = none
+        var asked = 0
+        for _ in 0..1000 {
+            gate_net.poll(5, mut events)
+            for e in events { _ = gate.handle(e) }
+            for line in gate.lines {
+                let offer = offer_of(line) else continue
+                if let Offer.Client { id, token, .. } = offer {
+                    client = some(Conn.from_id(id))
+                    let conn = server.connect_local(gate.local.copy())!
+                    server.write(conn, gate_hello(id, token))
+                    let part: List<u8> = [7; 1000000]
+                    for _ in 0..32 { server.write(conn, record(DATA, part)) }
+                    if how == "closed" { server.write(conn, record(CLOSE, [0u8])) }
+                    asked += 1
+                }
+            }
+            gate.lines.clear()
+            server.poll(5, mut events)
+            if let c = client {
+                if gate_net.queued(c) > 8000000 { break }
+            }
+        }
+        check("{asked}", "1", "{how}: servers the client was offered to")
+        let c = client!
+        // All of it read, and the server's close after it.
+        for _ in 0..200 {
+            server.poll(2, mut events)
+            gate_net.poll(2, mut events)
+            for e in events { _ = gate.handle(e) }
+        }
+        if how == "cold" { gate.server_cold() }
+        if how == "parked" {
+            gate.send_all_away_loop(String("Stopped"), 3, 10)
+            gate.stop_listening()
+            gate.forget_all()
+        }
+        assert(gate_net.queued(c) > 0, "{how}: nothing waits for the client")
+        let began = unsafe { Instant.now() }
+        while gate_net.queued(c) > 0 {
+            let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+            assert(ms < 10000, "{how}: {gate_net.queued(c)} bytes still wait for a client that never reads")
+            gate_net.poll(10, mut events)
+            for e in events { _ = gate.handle(e) }
+            if how == "parked" { gate.drop_unread() } else { gate.tick() }
+        }
+    }
+}
+
 // Deterministic pseudo-random printable ASCII so zlib does not collapse large payloads below
 // `RECORDS_KEEP_CAP` during end-to-end proxy shrink tests.
 fn incompressible_text(len: usize, seed: u32) -> String {
@@ -1248,6 +1311,7 @@ pub fn main() {
     lines()
     through()
     waiting_cap()
+    unread_end()
     bytes_across_shrink_and_handoff()
     println("ok")
 }
