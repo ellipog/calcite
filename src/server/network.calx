@@ -2937,9 +2937,10 @@ fn lent_event_entity(victim: Victim, owned: bool, d: usize, world: u64, owners: 
     return EventEntity { snapshot: victim_snapshot(victim, mob_handle(victim.id), entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw), region: region, world: world, owned: owned }
 }
 
-// A mob or armor stand out of its level's list while it hurts a player, `hurt_player_by`, so plugins
-// asked about the hurt can read what caused it (CAL-2822): what they see of it, whether someone's
-// tamed it, and where it is, `Mob.address`, 0 where its NBT isn't at hand.
+// A mob or armor stand out of its level's list while it hurts a player, `hurt_player_by`, or taken for
+// gone there, as a creeper going off is, so plugins asked about the hurt can read what caused it
+// (CAL-2822): what they see of it, whether someone's tamed it, and where it is, `Mob.address`, 0 where
+// its NBT isn't at hand.
 struct Striker {
     seen: Victim
     owned: bool = false
@@ -2947,9 +2948,9 @@ struct Striker {
 }
 
 // The entity `id` of `es`, the entities of the level `dim`, whose world's handle is `world`, as an
-// event's handler reads it; none where it isn't there.
-fn event_entity_of(es: LevelEntities, dim: usize, world: u64, id: i32, owners: Shared<Owners>?, items: Shared<ItemCodecs>?, custom_entities: Shared<PluginRegistries>?) -> EventEntity? {
-    let (body, name, health, on_fire, shared) = es.list.interaction_entity(id) else return none
+// event's handler reads it; none where it isn't there, or, unless `gone`, is as good as gone.
+fn event_entity_of(es: LevelEntities, dim: usize, world: u64, id: i32, owners: Shared<Owners>?, items: Shared<ItemCodecs>?, custom_entities: Shared<PluginRegistries>?, gone: bool = false) -> EventEntity? {
+    let (body, name, health, on_fire, shared) = es.list.interaction_entity(id, gone) else return none
     let builtin = if let codecs = items { codecs.value.builtin_id("entity_type", name.copy()) } else { none }
     let kind = resolve_entity_kind(name, builtin, custom_entities.copy()) else return none
     return some(interaction_event_entity(es, dim, world, id, owners.copy(), body, health, on_fire, shared, kind))
@@ -3155,9 +3156,11 @@ impl LentRegionEntities for LentEntities {
 /// turn (CAL-2822): that mob, `subject`, which is out of its level's list, whole at `mob`, 0 where
 /// only what's in `subject` is known of it; and the others of its level, the `d`th, as they are
 /// now, whose entities are at `at`, 0 where they aren't at hand. An entity of another world is
-/// `stale_handle`, and only the mob's own NBT can be read.
+/// `stale_handle`, and only the mob's own NBT can be read. What caused the hit it's asked about, of
+/// the handle `by`, 0 for none, is read even as it goes off, as a creeper does.
 struct TurnEntities {
     at: u64
+    by: u64
     mob: u64
     d: usize
     subject: EventEntity
@@ -3200,7 +3203,7 @@ impl LentRegionEntities for TurnEntities {
         let handle = AbiHandle { raw: raw }
         if self.at == 0 or region_world != self.subject.world or not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let es = unsafe { level_entities_at(self.at) }
-        let found = event_entity_of(es.value, self.d, region_world, i32.wrap(handle.index()), self.owners, self.items, self.custom_entities)
+        let found = event_entity_of(es.value, self.d, region_world, i32.wrap(handle.index()), self.owners, self.items, self.custom_entities, raw == self.by)
         unsafe { _ = es.into_ptr() }
         return found
     }
@@ -3422,11 +3425,12 @@ impl CombatCalls for CombatCaller {
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(victim.id))))
             fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(d.kind)).raw)))
-            let attacker = party_handle(frame, d.cause, d.player != none)
-            if attacker != 0 and (d.cause == victim.id or turn_reads(turn.value, attacker, d.cause)) { fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker))) }
+            var attacker = party_handle(frame, d.cause, d.player != none)
+            if attacker != 0 and d.cause != victim.id and not turn_reads(turn.value, attacker, d.cause) { attacker = 0 }
+            if attacker != 0 { fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker))) }
             fields.insert(String("amount"), Tag.Float(amount))
             fields.insert(String("knockback"), Tag.Double(push))
-            if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_DAMAGE, fields) { left = hurt_left(outcome, amount, push) }
+            if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_DAMAGE, fields, attacker) { left = hurt_left(outcome, amount, push) }
         }
         unsafe { _ = turn.into_ptr() }
         return left
@@ -3474,9 +3478,9 @@ fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> (f32, f64)? {
 // dispatched in the middle of the turn `turn` in the level `d`, which is at the address `here`
 // (CAL-2822): what became of it, none where no one could be asked. Its handlers read the players as
 // `frame` has them, as the tick began, but their inventories and NBT as they are now,
-// `TurnPlayers`, as they do the blocks and the level's other entities, `TurnEntities`. What they
-// ask for waits in the plugin host till the turn ends, `end_goal_turn`.
-fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome? {
+// `TurnPlayers`, as they do the blocks and the level's other entities, `TurnEntities`, with `by`, what
+// caused a hit. What they ask for waits in the plugin host till the turn ends, `end_goal_turn`.
+fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, fields: own JavaHashMap<String, Tag>, by: u64 = 0) -> EventOutcome? {
     if turn.driver.host.bindings.service_ctx != 0 { return none }
     let world = frame.worlds.value[d].0
     if world == 0 { return none }
@@ -3490,7 +3494,7 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         unsafe { _ = whole.into_ptr() }
     }
     let subject = lent_event_entity(victim, owned, d, world, owners.copy())
-    let entities = TurnEntities { at: turn.entities, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
+    let entities = TurnEntities { at: turn.entities, by: by, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
     turn.asked = true
     turn.driver.host.bindings.region = subject.region
     turn.driver.host.bindings.region_world = world
@@ -76381,9 +76385,10 @@ impl Network {
         var con = self.take_conn(slot) else return
         if damages(e) and not b.spared {
             let blame = self.blast_blame(con, source)
+            let striker = self.blast_striker(con.player.dim, source.cause)
             if let lf = self.living_facts.take() {
                 self.hit_cancelled = false
-                let hurt = self.hurt_player_by(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure), blame)
+                let hurt = self.hurt_player_by(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure), blame, striker)
                 self.living_facts = some(lf)
                 // A hit plugins cancelled never came, so it doesn't push them either (CAL-2822).
                 if self.hit_cancelled and not hurt {
@@ -148603,6 +148608,17 @@ impl Network {
     fn striker_of(self, mob: Mob) -> Striker? {
         if not self.plugins_listen(EVENT_ENTITY_DAMAGE) { return none }
         return some(Striker { seen: mob.living.victim(), owned: mob.pet_owner() != none, at: mob.address() })
+    }
+
+    // The mob `id` of the level `d` as it goes off, a creeper or a sulfur cube, for plugins to read as a
+    // `Striker`: it's still among its level's entities, but taken for gone. None for any other
+    // (CAL-2822).
+    fn blast_striker(self, d: usize, id: i32) -> Striker? {
+        if id < 0 or not self.plugins_listen(EVENT_ENTITY_DAMAGE) { return none }
+        let level = self.entities[d] else return none
+        let es = level.value else return none
+        if not es.list.is_mob(id) or not es.list.mob(id).living.body.removed { return none }
+        return self.striker_of(es.list.mob(id))
     }
 
     // The handle of what caused the damage `source` to the player `con`, as plugins asked about it
