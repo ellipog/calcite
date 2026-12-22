@@ -39,7 +39,7 @@ Only a rollback restarts the server by itself. For the others, use `/restart` wh
 
 ## Before you install
 
-- **Other plugins it needs** are installed with it, and named first. If the store has no version of one that fits your server, nothing is installed.
+- **Other plugins it needs** are installed with it, in versions that work together, and named first. If there are no versions that fit your server and each other, nothing is installed.
 - **What it asks for** is named before the file is put in. An update names only what the version you have didn't ask for.
 - **With `require-trusted-plugins=true`**, the server says if the plugin won't load until you add it to `trusted-plugins`, or which capabilities you have to grant it. See [Plugins](configuration.md#plugins).
 
