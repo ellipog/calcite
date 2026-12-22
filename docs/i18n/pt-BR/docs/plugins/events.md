@@ -7,6 +7,8 @@ description: Como tratar os eventos do servidor com @on, alterá-los e cancelá-
 
 Um handler é uma função com `@on` e o nome do evento. Ele roda no escopo do evento, na região onde o evento aconteceu, na instância global ou, para os eventos de uma conexão, na thread de rede, e recebe o evento como um `Event`: `e.get` e `e.player` leem seus campos, `ctx.event_set_field` altera um mutável e `Event.cancel` cancela um evento cancelável. O host só despacha eventos que algum plugin ativado trata: um evento sem uso custa um teste de bit.
 
+O primeiro parâmetro é o contexto do escopo em que o evento roda, `RegionCtx`, `GlobalCtx` ou `NetCtx`, ou então `u64`, o token de contexto bruto. Com o contexto de um escopo em que o evento não roda, o plugin não compila. Três eventos rodam em dois escopos. Um handler de `"tick_end"` ou `"resource_pack_status"` com um contexto recebe só as chamadas do próprio escopo, e um com `u64` recebe todas. Um handler de `"command_preprocess"` precisa receber `u64`, para que um plugin que bloqueia comandos não deixe nenhum passar. O SDK aplica essas regras quando o plugin é compilado. Em um plugin compilado com um SDK mais antigo, um handler recebe todas as chamadas, seja qual for o contexto, então um de `"tick_end"` com `GlobalCtx` também roda uma vez por região ativa. Depois que o plugin é recompilado, ele roda uma vez por tick.
+
 ## Exemplo {#example}
 
 Jogadores cujo nome começa com `A` entram e saem sem mensagem. Todos os outros recebem a mensagem do plugin.
@@ -190,7 +192,7 @@ Estes rodam no escopo net, com um `NetCtx`, exceto `"resource_pack_status"` em j
 
 Em `"status_ping"`, `protocol` começa com a versão que o cliente disse usar. Alterá-lo muda o número na resposta, que decide se o cliente mostra o servidor como compatível.
 
-`"resource_pack_status"` informa o que um cliente diz ter feito com um pacote de recursos: `pack` é o UUID do pacote e `action`, o status. Enquanto o jogador está na configuração, o evento traz `connection` e roda no escopo net. Em jogo, traz `player` e roda na região do jogador. Um plugin que trata os dois recebe o token de contexto `u64` bruto e verifica qual campo está presente. O evento não muda o que o servidor faz com um pacote obrigatório.
+`"resource_pack_status"` informa o que um cliente diz ter feito com um pacote de recursos: `pack` é o UUID do pacote e `action`, o status. Enquanto o jogador está na configuração, o evento traz `connection` e roda no escopo net. Em jogo, traz `player` e roda na região do jogador. Um handler com `NetCtx` recebe só o primeiro caso, e um com `RegionCtx`, só o segundo. Um com `u64` recebe os dois e verifica qual campo está presente. O evento não muda o que o servidor faz com um pacote obrigatório.
 
 `"player_login"` dispara depois que o servidor verificou o banimento do jogador, a whitelist e se ainda há vaga. Quando o servidor recusa o login, o evento já começa cancelado com o motivo do servidor, e desfazer o cancelamento deixa o jogador passar pela verificação que o recusou, mas as outras verificações do servidor continuam valendo. Cancelar um login que o servidor aceitou o recusa com `reason`.
 
@@ -245,7 +247,7 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 
 Para esconder uma mensagem de alguns jogadores, defina `excluded_recipients` como uma lista de handles de jogador, por exemplo todos que ignoram o remetente. O remetente também pode estar nela. Um handler que define a lista substitui a anterior, então leia-a primeiro e acrescente a ela. Handles vencidos, repetidos ou que não são de um jogador não fazem nada.
 
-`"command_preprocess"` roda antes do comando de um jogador, na região dele. Também roda na instância global para comandos do console, em que `player` falta. Cancelar pula o comando. Alterar `command` para o console exige a capacidade `console`.
+`"command_preprocess"` roda antes do comando de um jogador, na região dele. Também roda na instância global para comandos do console, em que `player` falta. O handler recebe `u64` e os dois casos. Crie o contexto para as chamadas a partir desse token: `RegionCtx { token: token }` quando `player` está presente e `GlobalCtx { token: token }` quando falta. Cancelar pula o comando. Alterar `command` para o console exige a capacidade `console`.
 
 As interações com blocos, itens e entidades rodam no orçamento do cliente. Cancelar uma interação com um bloco ou uma entidade pula a ação normal dela. Em um handler de `"player_interact_entity"`, `entity_snapshot` lê a entidade que foi clicada.
 
@@ -521,7 +523,7 @@ O evento `"piston_move"` roda na região do pistão antes de ele estender ou ret
 | `"plugin_enabled"` | não | `plugin` |
 | `"plugin_disabled"` | não | `plugin`, `reason` |
 
-Estes rodam na instância global. `"tick_end"` também roda em cada região. Um handler de `"tick_start"` recebe `GlobalCtx` ou `u64`; com outro contexto, o plugin não compila.
+Estes rodam na instância global. `"tick_end"` também roda em cada região: um handler com `GlobalCtx` recebe uma chamada por tick, um com `RegionCtx`, uma por região ativa, e um com `u64`, todas.
 
 Depois da fase dos mundos e antes da barreira, `"tick_end"` roda uma vez por região ativa, na ordem das dimensões e depois por ID de região. Por último, roda uma vez na instância global. Tickets de simulação podem manter uma região ativa sem jogadores. Sem regiões, só ocorre a chamada global. Com a simulação congelada, o mesmo horário do jogo pode se repetir. O evento não dispara durante a preparação dos mundos nem quando o servidor vazio está em pausa. As chamadas compartilham o orçamento restante do tick. Um handler não pode alterar `tick`, cancelar esse evento ou dispará-lo de forma recursiva.
 
