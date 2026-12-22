@@ -13,11 +13,12 @@
 /// verified. A call that signs takes the online key and refuses at or past its `not_after`.
 module plugin.directory_store
 
-import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, file_is, media_key, read_checked, temp_suffix, write_whole}
+import directory.blob_cache.{FetchedMedia}
+import directory.blobs.{BlobError, BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType, blob_path, file_is, media_key, read_checked, tell, temp_suffix, write_whole}
 import directory.media.{Intake, MediaKind, own_width}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
-import plugin.bundle.{BUNDLE_MAX, read_bundle_bytes}
+import plugin.bundle.{BUNDLE_MAX, open_upload, read_bundle_bytes}
 import plugin.directory_canonical.{SAFE_INTEGER, canonical, parse_strict}
 import plugin.directory_entry.{entry_problems}
 import plugin.directory_featured.{Event, Shelf, ShelfProblem, Tab, featured_text}
@@ -31,7 +32,7 @@ import plugin.escape.{clipped, escaped}
 import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_taken_down, directory_upload_version_taken}
 import std.bytes.{from_hex, hex}
 import std.fs
-import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, read, remove_file, rename_synced, try_lock}
+import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, metadata, read, remove_file, rename_synced, try_lock}
 import std.hash.{sha256}
 import std.image.{Image}
 import std.json.{Json}
@@ -768,6 +769,9 @@ pub struct DirectoryStore {
     lock: FileLock
     db: Database
     public: PublicBlobs
+    /// Hears of each blob that isn't served, staged or published because something else is stored
+    /// under its name.
+    pub notes: Sender<BlobNote>? = none
 }
 
 fn writer(root: String) -> (FileLock, Database) ! StoreError {
@@ -1003,10 +1007,19 @@ impl DirectoryStore {
         return match self.public.get(digest, BUNDLE_MAX) {
             ok(found) => found,
             err(e) => {
-                if occupied(e) { return none }
+                if self.is_occupied(e, digest) { return none }
                 fail StoreError.Blobs(e)
             },
         }
+    }
+
+    // Whether `e` says something else is stored under the blob's name, which the operator is told.
+    fn is_occupied(self, e: BlobError, digest: String) -> bool {
+        if not occupied(e) {
+            return false
+        }
+        tell(self.notes, BlobNote.Occupied(blob_path(digest) ?? digest.copy()))
+        return true
     }
 
     /// Stages `bytes`, which `inspected` is the inspection of, uploaded by `uploader`, for
@@ -1203,11 +1216,11 @@ impl DirectoryStore {
     // Moves staging/incoming, the bytes of `digest`, into staging, unless they're published.
     fn keep(self, digest: String) ! StoreError {
         let temp = self.incoming()
-        let public = match self.public.get(digest.copy(), BUNDLE_MAX) {
-            ok(found) => found != none,
+        let public = match self.public.is_stored(digest, (try metadata(temp)).size) {
+            ok(there) => there,
             err(e) => {
                 try remove_file(temp)
-                if occupied(e) { fail StoreError.Files(FsError.Exists) }
+                if self.is_occupied(e, digest) { fail StoreError.Files(FsError.Exists) }
                 fail StoreError.Blobs(e)
             },
         }
@@ -1479,22 +1492,30 @@ impl DirectoryStore {
         let version = row[1].as_text() else fail StoreError.InvalidRecord
         let size = row[2].as_int() else fail StoreError.InvalidRecord
         let staged = "{self.root}/staging/{digest}.calcite"
-        let current = match self.public.get(digest.copy(), BUNDLE_MAX) {
-            ok(found) => found,
+        let waiting = try kind(staged) == some(Kind.File)
+        let entered = row[8].as_text() != none
+        let stored = match self.public.is_stored(digest, u64.wrap(size)) {
+            ok(there) => there,
             err(e) => {
-                if occupied(e) { return false }
+                if self.is_occupied(e, digest) { return false }
                 fail StoreError.Blobs(e)
             },
         }
-        let stored = current != none
-        let bytes = if let b = current {
-            b
-        } else {
-            if try kind(staged.copy()) != some(Kind.File) { return false }
-            try read(staged.copy())
+        if not stored and not waiting { return false }
+        // A stored blob is read only to sign an entry for its bytes, or before its staged copy goes.
+        var checked: List<u8>? = none
+        if not stored or waiting or not entered {
+            let bytes = if stored {
+                let whole = try self.public_bytes(digest) else return false
+                whole
+            } else {
+                try read(staged)
+            }
+            if i64.wrap(u64(bytes.len())) != size or hex(sha256(bytes)) != digest { return false }
+            checked = some(bytes)
         }
-        if i64.wrap(u64(bytes.len())) != size or hex(sha256(bytes)) != digest { return false }
-        if row[8].as_text() == none {
+        if not entered {
+            let bytes = checked else return false
             let publisher = owner_at(row, 9) else fail StoreError.InvalidRecord
             let owner = try self.owner(id.copy()) else return false
             if owner != publisher { return false }
@@ -1535,7 +1556,7 @@ impl DirectoryStore {
         if not stored { try self.public.take(digest.copy(), staged.copy()) }
         _ = try self.db.execute("UPDATE reviews SET published=1 WHERE sha256=? AND published=0", [Value.Text(digest.copy())])
         // A publish that stopped after the blob was stored leaves its staged copy.
-        if stored and try kind(staged.copy()) == some(Kind.File) { try remove_file(staged) }
+        if stored and waiting { try remove_file(staged) }
         return true
     }
 
@@ -2213,14 +2234,15 @@ impl DirectoryStore {
         let id = row[0].as_text() else fail StoreError.InvalidRecord
         let version = row[1].as_text() else fail StoreError.InvalidRecord
         let bytes = try self.public_bytes(digest.copy()) else return none
-        let checked = match read_bundle_bytes("{digest}.calcite", bytes.copy()) {
-            ok(bundle) => submission(bundle),
-            err(_) => none,
+        // The archive holds the bytes, and gives them back, so a whole bundle isn't copied.
+        let (bundle, zip) = match open_upload("{digest}.calcite", bytes, BUNDLE_MAX, 0) {
+            ok(opened) => opened,
+            err(_) => return none,
         }
-        var key = checked else return none
+        var key = submission(bundle) else return none
         if key.sha256 != digest or key.id != id or key.version != version { return none }
         key.decision = Decision.ManuallyApproved
-        return some(Download { release: key, bytes: bytes })
+        return some(Download { release: key, bytes: zip.into_bytes() })
     }
 
     /// Counts one download of `release`, its blob served whole at `now`, on that Unix day.
@@ -2849,7 +2871,7 @@ impl DirectoryStore {
         }
         let path = self.staged_media(intake.sha256.copy(), intake.ty)
         if not try file_is(path.copy(), intake.sha256.copy()) {
-            try write_whole("{path}.{temp_suffix()}.part", path, intake.bytes.copy())
+            try write_whole("{path}.{temp_suffix()}.part", path, intake.bytes)
         }
         try self.db.begin()
         let replaced = match self.media_insert(id.copy(), what, intake, alt, uploader, token, now) {
@@ -3266,19 +3288,42 @@ impl DirectoryStore {
         }
     }
 
-    /// Where the image `digest` is served from to anyone, once an approved row of it is on a
-    /// plugin ID with a published release that isn't revoked, and it isn't blocked: none
-    /// otherwise, and when the public backend has nothing under its name.
-    pub fn public_media(self, digest: String, ty: MediaType, limit: u64) -> MediaCopy? ! StoreError {
-        let shown = try self.db.query_one(#"
+    // Whether anyone may see the image `digest`: an approved row of it is on a plugin ID with a
+    // published release that isn't revoked, and it isn't blocked.
+    fn media_shown(self, digest: String, ty: MediaType) -> bool ! StoreError {
+        return try self.db.query_one(#"
             SELECT 1 FROM listing_media m WHERE m.sha256=? AND m.type=? AND m.state='approved'
             AND EXISTS (SELECT 1 FROM reviews r WHERE r.id = m.id AND r.published = 1 AND r.revoked_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM media_blocklist b WHERE b.sha256 = m.sha256 OR b.sha256 = m.input_sha256)
-            "#, [Value.Text(digest.copy()), Value.Text(String(ty.ext()))])
-        if shown == none {
+            "#, [Value.Text(digest.copy()), Value.Text(String(ty.ext()))]) != none
+    }
+
+    /// Where the image `digest` is kept, when anyone may see it: none otherwise, and when its
+    /// file isn't on disk. One that's away is for a `MediaFetcher` to fetch, then `keep_media`.
+    pub fn public_media(self, digest: String, ty: MediaType) -> MediaPlace? ! StoreError {
+        if not try self.media_shown(digest, ty) {
             return none
         }
-        return try self.public.media_copy(digest, ty, limit)
+        return try self.public.media_place(digest, ty)
+    }
+
+    /// Where to serve the image `digest` from, which was `fetched` from the remote store, or none
+    /// when it had none. None too when no one may see it any more, as after a takedown while it
+    /// was on its way, and then no copy of it is kept.
+    pub fn keep_media(self, digest: String, ty: MediaType, fetched: own FetchedMedia?) -> MediaCopy? ! StoreError {
+        let image = fetched else return none
+        let shown = match self.media_shown(digest, ty) {
+            ok(s) => s,
+            err(e) => {
+                image.discard()
+                fail e
+            },
+        }
+        if not shown {
+            image.discard()
+            return none
+        }
+        return some(self.public.keep_media(digest, ty, image))
     }
 
     /// The staged file of the pending image `digest` whose preview token is `token`, or none. A
