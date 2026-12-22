@@ -119,6 +119,7 @@ import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE, REGIS
 import plugin.abi_v1.{LIVE_ACT_KIND_ATTACK_ENTITY, LIVE_ACT_KIND_BREAK_BLOCK, LIVE_ACT_KIND_HIT_BLOCK, LIVE_ACT_KIND_PLACE_ONLY, LIVE_ACT_KIND_USE_ENTITY, LIVE_ACT_KIND_USE_ITEM, LIVE_ACT_KIND_USE_ITEM_ON, LiveAct}
 import plugin.abi_v1.{LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_BLOCK_MINED, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, LIVE_CALL_ENTITY_HIT, LIVE_CALL_PAYLOAD}
 import plugin.abi_v1.{LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_LIVING_DROPS, LIVE_CALL_MENU_BUTTON, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD, LiveEntityCall, LiveMenuCall, REGISTRY_MENU}
+import datafix.given.{Unfixed, fix_given}
 import plugin.live_stack.{put_sized_stack, put_stack, read_live_stack, read_sized_stacks}
 import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_SLOT_ITEM, LiveEntity, LivePlayer}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_ACTION_TICKS, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
@@ -13388,6 +13389,23 @@ impl Network {
         return n
     }
 
+    // Has the generators of the dimension at `d` place the feature types plugins add (CAL-2676).
+    fn feature_types_to(mut self, d: usize) {
+        let (seed, min_y, height) = if let g = self.world.dims[d].gen {
+            (g.seed, g.min_y, g.height)
+        } else if let g = self.world.dims[d].place_gen {
+            (g.seed, g.min_y, g.height)
+        } else {
+            return
+        }
+        let worlds = self.world.dims.len()
+        let type_id = self.world.dims[d].type_id
+        let driver = mut self.driver.value else return
+        let hook = driver.host.feature_hook(d, worlds, type_id, seed, min_y, height) else return
+        if let g = mut self.world.dims[d].gen { g.features = some(hook.copy()) }
+        if let g = mut self.world.dims[d].place_gen { g.features = some(hook) }
+    }
+
     /// Reads each dimension's chunks from the region files in its folder in `regions`, in the
     /// world's order, from now on, as the world's folder is open, each on an IO thread and chunk
     /// workers of its own that start with its first chunk, and generates those that aren't
@@ -13421,6 +13439,7 @@ impl Network {
         // as the server has one `StructureTemplateManager` (CAL-706); and `level-random-seed`,
         // which a chunk's decoration seeds its mobs from (CAL-1299).
         for d in 0..self.world.dims.len() {
+            self.feature_types_to(d)
             if let g = self.world.dims[d].gen.take() {
                 var setup = g
                 setup.generated = self.generated_folder.copy()
@@ -37731,6 +37750,11 @@ impl Network {
             if not self.world.mobs.is_empty() { self.world.extend_mob_settings() }
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
+            self.feature_types_to(d)
+            dim.gen = self.world.dims[d].gen.copy()
+            if let hook = dim.gen!.features {
+                if let jobs = mut store_jobs { jobs.bind_features(hook) }
+            }
             if let driver = mut self.driver.value {
                 let gen = dim.gen.copy()!
                 if self.link.replaying() {
@@ -168584,6 +168608,20 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_block_placed(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, stack: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_block_placed(world, x, y, z, stack)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_data_fix(mut self, ctx: CtxToken, kind: String, nbt: List<u8>, version: i32, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_data_fix(kind, nbt, version, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_fluid_tick(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, delay: i32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_fluid_tick(world, x, y, z, delay)
@@ -172109,6 +172147,39 @@ impl Network {
         }
         self.living_facts = some(lf)
         return if changed { 1 } else { 0 }
+    }
+
+    // `setPlacedBy` of the block at x, y, z with nobody who placed it, from the stack `stack`.
+    fn on_live_block_placed(mut self, world: AbiHandle, x: i32, y: i32, z: i32, stack: List<u8>) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        let held = match self.live_stack(stack) {
+            ok(s) => s,
+            err(status) => return status,
+        }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        let p = self.placing.copy() else return STATUS_UNSUPPORTED
+        let state = self.levels[d].read_block(x, y, z) else return STATUS_NOT_FOUND
+        let lent = self.live_change(d)
+        if let shared = self.levels[d].shared_env() {
+            var c = Placement.new(x, y, z, UP, f64(x) + 0.5, f64(y), f64(z) + 0.5, false)
+            c.held = held
+            self.placed_by(d, shared.value, p, state, c)
+        }
+        self.live_changed(d, lent)
+        return STATUS_OK
+    }
+
+    fn on_live_data_fix(mut self, kind: String, nbt: List<u8>, version: i32, out: mut List<u8>) -> i32 {
+        let given = live_tag_of(nbt) else return STATUS_BAD_LAYOUT
+        var warned = List<String>()
+        let fixed = match fix_given(kind, given, version, mut warned) {
+            ok(t) => t,
+            err(Unfixed.Kind) => return STATUS_NOT_FOUND,
+            err(Unfixed.Value) => return STATUS_BAD_ARGUMENT,
+        }
+        for w in warned { self.logs.push(Entry.warn(w.copy())) }
+        if let err(_) = fixed.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
     }
 
     fn on_live_fluid_tick(mut self, world: AbiHandle, x: i32, y: i32, z: i32, delay: i32) -> i32 {

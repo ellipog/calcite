@@ -68,6 +68,9 @@ import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVID
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.chunk.{Chunk}
+import plugin.abi_v1.{PROVIDER_FEATURE}
+import worldgen.custom_features.{Site, site_at}
+import worldgen.features.{is_feature_type}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
@@ -244,6 +247,8 @@ pub struct Registration {
     pub storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     pub worldgen_stages: List<StageClaim> = []
+    /// The feature types it adds, by ID (CAL-2676).
+    pub features: Map<String, Claim> = Map<String, Claim>()
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
     pub mob_ai: Map<String, Claim> = Map<String, Claim>()
     /// Its `combat` claims, by the type of the ops' subject, `*` for every type (CAL-2186).
@@ -1631,6 +1636,8 @@ pub struct Bindings {
     pub generation: Shared<Generation>? = none
     pub worldgen_raw_seed: i64? = none
     pub worldgen: WorldgenCall? = none
+    /// The address of the `Site` a call that places a feature has, 0 for any other call.
+    pub feature_site: u64 = 0
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
@@ -1915,6 +1922,8 @@ impl Bindings {
 
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
+    // Whether it's a trusted library's, which can place features but not generate terrain.
+    no_terrain: bool = false
     last_mine_request: i64 = 0
     mine_batches: Map<i64, MineBatch> = Map<i64, MineBatch>()
     last_restore_request: i64 = 0
@@ -2474,6 +2483,8 @@ fn physics_claim(provider: AbiHandle) -> bool {
 
 const TRADE_CLAIMS: u32 = 0xfffffe
 const PATH_CLAIMS: u32 = 0xc00000
+// The first generation of `feature` claims' handles (CAL-2676).
+const FEATURE_CLAIMS: u32 = 0xd00000
 
 fn path_claim(provider: AbiHandle) -> bool {
     let generation = provider.generation()
@@ -2502,6 +2513,25 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    // `provider_claim` of a feature type this plugin adds (CAL-2676).
+    fn feature_claim(self, ctx: CtxToken, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
+        if self.features & (1u64 << FEATURE_WORLDGEN) == 0 { return STATUS_UNSUPPORTED }
+        if target == "*" or not valid_target(target) or mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
+        if is_feature_type(target) { return STATUS_UNSUPPORTED }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(target.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        if e.value.load!.features.contains(target) { return leave(s, e, STATUS_CONFLICT) }
+        out = AbiHandle.make(HANDLE_PROVIDER, plugin, FEATURE_CLAIMS + u32.wrap(e.value.load!.features.len()))
+        if let reg = mut e.value.load { reg.features.insert(target.copy(), Claim { handle: out, priority: priority, ops: 1 }) }
+        return leave(s, e, STATUS_OK)
+    }
+
     fn current_storage(self, ctx: CtxToken) -> StorageFiles ! i32 {
         if ctx.scope() != SCOPE_STORAGE { fail STATUS_WRONG_PHASE }
         let state = unsafe { state_at(self.state) }
@@ -2804,6 +2834,23 @@ impl CoreHost {
         let gen = if let b = s.value.bindings { b.generation.copy() } else { none }
         unsafe { _ = s.into_ptr() }
         return gen
+    }
+
+    // Whether its claims of terrain are taken.
+    fn takes_terrain(self) -> bool {
+        let s = unsafe { state_at(self.state) }
+        let takes = not s.value.no_terrain
+        unsafe { _ = s.into_ptr() }
+        return takes
+    }
+
+    // Where the call that's running places a feature, none in any other call.
+    fn feature_site(self) -> Site? {
+        let s = unsafe { state_at(self.state) }
+        let at = if let b = s.value.bindings { b.feature_site } else { 0u64 }
+        unsafe { _ = s.into_ptr() }
+        if at == 0 { return none }
+        return some(unsafe { site_at(at) })
     }
 
     fn stage_generation_tag(self, tag: own Tag, block: bool) -> i32 {
@@ -4934,6 +4981,38 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    fn worldgen_random_next(mut self, ctx: CtxToken, bits: u32, out: mut i32) -> i32 {
+        let site = self.feature_site() else return STATUS_WRONG_PHASE
+        if bits == 0 or bits > 32 { return STATUS_BAD_ARGUMENT }
+        out = site.next(bits)
+        return STATUS_OK
+    }
+
+    fn worldgen_height(mut self, ctx: CtxToken, heightmap: u32, x: i32, z: i32, out: mut i32) -> i32 {
+        let site = self.feature_site() else return STATUS_WRONG_PHASE
+        if heightmap >= 6 { return STATUS_BAD_ARGUMENT }
+        let height = site.height(heightmap, x, z) else return STATUS_OUT_OF_REGION
+        out = height
+        return STATUS_OK
+    }
+
+    fn worldgen_blocks_read(mut self, ctx: CtxToken, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, out: mut List<u8>) -> i32 {
+        let site = self.feature_site() else return STATUS_WRONG_PHASE
+        let states = site.states(x0, y0, z0, x1, y1, z1) else return STATUS_BAD_ARGUMENT
+        out = states
+        return STATUS_OK
+    }
+
+    fn worldgen_blocks_write(mut self, ctx: CtxToken, blocks: List<u8>) -> i32 {
+        let site = self.feature_site() else return STATUS_WRONG_PHASE
+        if blocks.len() % 16 != 0 { return STATUS_BAD_LAYOUT }
+        return match site.put(blocks) {
+            0 => STATUS_OK,
+            1 => STATUS_BAD_ARGUMENT,
+            _ => STATUS_OUT_OF_REGION,
+        }
+    }
+
     fn worldgen_add_entity(mut self, ctx: CtxToken, kind: AbiHandle, at: Vec3, nbt: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         if not in_world(at) { return STATUS_BAD_ARGUMENT }
@@ -4999,7 +5078,7 @@ impl HostV1 for CoreHost {
     }
 
     fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
-        let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
+        let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0 and self.takes_terrain()
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let physics = provider == PROVIDER_PHYSICS and self.features & (1u64 << FEATURE_PROVIDERS) != 0
@@ -5009,6 +5088,7 @@ impl HostV1 for CoreHost {
         let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        if provider == PROVIDER_FEATURE { return self.feature_claim(ctx, target, mode, priority, mut out) }
         if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not paths and not auth { return STATUS_UNSUPPORTED }
         if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
@@ -5142,6 +5222,7 @@ impl HostV1 for CoreHost {
     }
 
     fn worldgen_claim(mut self, ctx: CtxToken, target: String, mode: u32, priority: i32, stages: u32, out: mut AbiHandle) -> i32 {
+        if not self.takes_terrain() { return STATUS_UNSUPPORTED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         if not valid_target(key) or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or stages == 0 or stages & ~WORLDGEN_TARGETS != 0 or (mode == PROVIDER_MODE_WRAP and stages & ~WORLDGEN_CHUNK_STAGES != 0) {
             return STATUS_BAD_ARGUMENT
@@ -8213,6 +8294,11 @@ impl HostBox {
     /// The address the table's `host` pointer holds.
     pub fn addr(self) -> u64 {
         return self.at
+    }
+
+    /// Refuses its claims of terrain, as a trusted library's are.
+    pub fn without_terrain(mut self) {
+        self.state.value.no_terrain = true
     }
 
     /// The features its host provides, one bit per `FEATURE_` constant.

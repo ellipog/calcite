@@ -211,3 +211,15 @@ Scheduled spreading of water and lava. Claim `minecraft:water` or `minecraft:lav
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Runs after checking the live fluid and before any mutation or random draw. | The little-endian `u32` op ID followed by a `FluidTickCall`. | A `FluidTickAnswer`. Vanilla returns action 0 without running the tick inside the call. |
 | `spread` | 1 | Runs before a selected placement. Skipping it does not repeat the slope search. | The little-endian `u32` op ID followed by a `FluidSpreadCall`. | A little-endian `u32`: 0 place as vanilla, 1 skip this destination. |
+
+## feature
+
+A feature type of the plugin's. The claim's target is the type's ID, such as `create:layered_ore`, never one of vanilla's. The `worldgen/feature` files of data packs can have that `type` then, and `/place feature`, placed features and biomes place them. Runs on the thread that places the feature, several at once, and never in the plugin's live instance.
+
+| ID | Since | Scope | Feature | Exclusive |
+| --- | --- | --- | --- | --- |
+| 15 | 1.8 | worldgen | `worldgen` | yes |
+
+| Op | ID | Does | Input | Output |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Places one feature, `Feature.place`. It reads and writes the world with `worldgen_height`, `worldgen_blocks_read` and `worldgen_blocks_write`, and draws with `worldgen_random_next`. A call that fails places nothing more, and what it had put down stays. | The op ID, then the origin's X, Y and Z, the world's lowest Y and its height, all little-endian 4-byte numbers, then the feature's JSON in UTF-8 as its pack has it. | One byte, 1 where it placed anything. Nothing or 0 where it didn't. |
