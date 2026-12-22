@@ -31,7 +31,7 @@ Spillerne kan ikke laste ned resource packs fra plugins gjennom proxyen. Hvis no
 - Etter hello-pakken fra spilleren ber Calcite proxyen om spillerdataene på `velocity:player_info`, versjon 4, og sjekker signaturen med hemmeligheten.
 - Spilleren får adressen, UUID-en, navnet og skinnet som proxyen sender. Loggen viser den adressen.
 - Proxyen har allerede sjekket kontoen, så `online-mode` blir ignorert, og advarselen om den logges ikke.
-- `login-throttle` blir ignorert, siden alle spillere kommer fra adressen til proxyen.
+- `login-throttle` og `pending-connections-per-address` blir ignorert, siden alle spillere kommer fra adressen til proxyen.
 
 En klient som kobler rett til serveren, forbi proxyen, får beskjeden `Denne serveren slipper bare inn spillere gjennom Velocity-proxyen sin`. Data som er signert med en annen hemmelighet, eller som ikke kan leses, blir avvist med en linje i loggen som sier hvilket av de to det var.
 

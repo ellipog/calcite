@@ -87,6 +87,10 @@ A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetad
 
 Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
 
+Además, una dirección puede tener como máximo 32 conexiones abiertas cuyos jugadores aún no han entrado, incluidas las consultas de la lista de servidores. Las demás se cierran al momento, y el registro lo indica como mucho una vez por minuto para cada dirección. Una dirección IPv6 cuenta junto con el resto de su /48. Los jugadores que ya han entrado no cuentan, así que puede jugar cualquier número de ellos desde una misma dirección. `pending-connections-per-address` fija el límite, y `0` lo quita, como en vanilla.
+
+`127.0.0.1` y las direcciones de redes privadas, incluidas las `100.64.0.0/10` de Tailscale, no tienen límite, ya que un proxy o túnel propio puede dar una de ellas a todos los jugadores. Con `velocity-forwarding` activado, no lo tiene ninguna. Si un proxy o túnel externo da a todos los jugadores una sola dirección pública, sube el límite.
+
 ## Anti-xray {#anti-xray}
 
 Un cliente de x-ray dibuja el mundo sin su piedra, así que muestra cada mena y cada cofre enterrado que el servidor le envía. El anti-xray de Calcite deja de enviar lo que ningún jugador puede ver. Viene desactivado y funciona por capas, cada una activada en `calcite.properties`; las demás necesitan `hide-ores=true`.
