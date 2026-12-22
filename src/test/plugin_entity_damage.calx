@@ -1,7 +1,8 @@
 /// `entity_damage` as each kind of hit comes to a mob or a player, natively and on Wasmtime
 /// (CAL-2822): asked once before anything of the hit is done, which lands as it would where it's
 /// left alone; cancelled, it never came; changed, it deals and pushes what's left of it, while the
-/// hits after are held against it as it came. What a handler asks for is done once the hit is over.
+/// hits after are held against it as it came. What a handler asks for is done once the hit is over,
+/// and what strikes can be read meanwhile.
 /// And `entity_heal` as each way the game heals a mob comes to it, the same way.
 /// A session of it all, recorded with 1 worker and with 4, replays the same, and with split region
 /// owners it's asked in the same order on 1 worker and on 4. A plugin that hears every hit and
@@ -31,7 +32,8 @@ import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_f
 import test.support.hurt_crowd.{furnish, same_run, scene}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child_on}
 
-// It has every hit north of z = 0 come to nothing. In lane 20 a hit deals half, in lane 21 nothing;
+// It has every hit north of z = 0 come to nothing, but leaves /kill alone everywhere but in lane -31.
+// In lane 17 what can be read of what hurts a player is. In lane 20 a hit deals half, in lane 21 nothing;
 // in lane 22 it pushes by 1 and in lane 23 not at all. In lane 24 a marker and a block of gold are
 // put where it lands, in lane 25 what it hits is taken out, in lane 26 the attacker is hit back, and
 // in lane 27 what can be read of it is. In lane 28 it tries what an amount can't be. In lane 18 it
@@ -85,6 +87,22 @@ fn read_all(ctx: RegionCtx, at: EntitySnapshot) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, told)
 }
 
+// What's read of `raw`, which strikes what's at `at`, and how often it's found about there.
+fn read_striker(ctx: RegionCtx, at: EntitySnapshot, raw: u64) ! AbiError {
+    let by = Entity { raw: raw }
+    let one = try ctx.entity_snapshot(by)
+    let told = match ctx.entity_nbt_read(by) {
+        ok(bytes) => {
+            let Tag.Compound(saved) = try from_bytes(bytes) else fail AbiError { code: -1 }
+            saved["Health"].to_snbt()
+        },
+        err(refused) => "{refused.code}",
+    }
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let near = try ctx.entities_in_box(try overworld(ctx), BlockBox { min_x: x - 8, min_y: y - 4, min_z: z - 2, max_x: x + 8, max_y: y + 4, max_z: z + 2 })
+    try ctx.log(LOG_LEVEL_INFO, "{try kind_of(ctx, raw)} {one.health} {told} {near.filter(|s| s.entity == raw).len()}")
+}
+
 @on("projectile_hit")
 pub fn shot(ctx: RegionCtx, e: Event) ! AbiError {
     let raw = e.get<u64>("entity") else return
@@ -97,8 +115,12 @@ pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     let me = Entity { raw: raw }
     let at = try ctx.entity_snapshot(me)
     let lane = i32.saturate(at.z.floor())
+    if lane != -31 and (try ctx.id_name(RegistryEntry { raw: e.get<u64>("source")! })) == "minecraft:generic_kill" { return }
     if lane < 0 { try Event.cancel(ctx, true) }
     let amount = e.get<f32>("amount") else fail AbiError { code: -1 }
+    if lane == 17 and at.flags & 128 != 0 {
+        if let attacker = e.get<u64>("attacker") { try read_striker(ctx, at, attacker) }
+    }
     if lane == 18 { try speed_up(ctx, raw, 0.7) }
     if lane == 20 { try ctx.event_set_field("amount", to_bytes(Tag.Float(amount / 2.0f32))) }
     if lane == 21 { try ctx.event_set_field("amount", to_bytes(Tag.Float(0.0f32))) }
@@ -280,6 +302,7 @@ fn clear(rig: mut Rig, trace: mut List<String>) {
     rig.console("kill @e[type=!player]")
     rig.tick_n(25)
     trace.extend(heard(mut rig))
+    passes(mut rig, "unless entity @e[type=!player]")
 }
 
 fn steve_to(rig: mut Rig, steve: usize, x: f64, z: i32) {
@@ -322,6 +345,15 @@ fn dealt(rig: mut Rig, trace: mut List<String>) {
     rig.console("damage {at("pig", 28)} 3 minecraft:mob_attack at 0.5 -50 28.5")
     expect(mut rig, mut trace, "pig mob_attack no_one 1.5 40 false")
     health(mut rig, "pig", 28, "8.5")
+
+    // /kill is a hit too.
+    stands(mut rig, "pig", -31)
+    rig.console("kill {at("pig", -31)}")
+    let got = heard(mut rig)
+    check(got.len() == 1 and got[0].starts_with("pig generic_kill no_one ") and got[0].ends_with(" true"), "a pig that /kill leaves: {got}")
+    trace.extend(got)
+    health(mut rig, "pig", -31, "10.0")
+    rig.console("tp {at("pig", -31)} 6.5 -50 31.5")
     clear(mut rig, mut trace)
 }
 
@@ -400,7 +432,8 @@ fn taken(rig: mut Rig, trace: mut List<String>, steve: usize) {
         got.extend(heard(mut rig))
         if got.len() >= 3 { break }
     }
-    check(got.join(", ") == "pig arrow no_one 3.0 40 false, pig arrow no_one 3.0 40 true, pig arrow no_one 3.0 40 false", "the arrows' hits: {got}")
+    // One nobody shot is what caused its own hit.
+    check(got.join(", ") == "pig arrow arrow 3.0 40 false, pig arrow arrow 3.0 40 true, pig arrow arrow 3.0 40 false", "the arrows' hits: {got}")
     trace.extend(got)
     health(mut rig, "pig", 13, "7.0")
     health(mut rig, "pig", -13, "10.0")
@@ -592,7 +625,7 @@ fn player(rig: mut Rig, trace: mut List<String>, steve: usize) {
         steve_to(mut rig, steve, 6.5, z)
         rig.console("summon arrow 2.5 -59 {mid(z)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
         rig.tick_n(6)
-        expect(mut rig, mut trace, "player arrow no_one 3.0 40 {z < 0}")
+        expect(mut rig, mut trace, "player arrow arrow 3.0 40 {z < 0}")
         steve_health(mut rig, if z > 0 { "17.0" } else { "20.0" })
         clear(mut rig, mut trace)
         heal(mut rig)
@@ -609,6 +642,68 @@ fn player(rig: mut Rig, trace: mut List<String>, steve: usize) {
         expect(mut rig, mut trace, "player mob_attack no_one {left} 40 {z < 0}")
         steve_health(mut rig, "20.0")
         reads(mut rig, "Steve SelectedItem.components.\"minecraft:damage\"", ": {worn}")
+    }
+    rig.console("clear Steve")
+}
+
+// What hurts a player is read in the middle of it, wherever it's kept meanwhile.
+fn strikers(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for (kind, nbt, x, angered, want) in [
+        ("zombie", "IsBaby:0b", 5.3, false, "zombie 20.0 20.0f 1, player mob_attack zombie 3.0 40 false"),
+        ("bee", "Silent:1b", 4.5, true, "bee 9.0 9.0f 1, player sting bee 2.0 40 false"),
+        ("iron_golem", "attributes:[\{id:\"minecraft:attack_damage\",base:1d\}]", 3.5, true, "iron_golem 99.0 99.0f 1, player mob_attack iron_golem 0.5 40 false"),
+        ("hoglin", "IsImmuneToZombification:1b,attributes:[\{id:\"minecraft:attack_damage\",base:1d\}]", 3.5, false, "hoglin 40.0 40.0f 1, player mob_attack hoglin 0.5 40 false"),
+        ("guardian", "Silent:1b", 1.5, false, "guardian 30.0 30.0f 1, player indirect_magic guardian 1.0 40 false"),
+    ] {
+        steve_to(mut rig, steve, 6.5, 17)
+        rig.console("summon {kind} {x} -60 17.5 \{{nbt}\}")
+        if angered { rig.console("damage {at(kind, 17)} 1 minecraft:player_attack by Steve") }
+        var got = List<String>()
+        for _ in 0..200 {
+            rig.tick()
+            got.extend(heard(mut rig))
+            if got.join(", ").contains(want) { break }
+        }
+        check(got.join(", ").contains(want), "what's read of a {kind} that strikes, not {want}: {got}")
+        trace.extend(got)
+        clear(mut rig, mut trace)
+        rig.console("effect clear Steve")
+        heal(mut rig)
+    }
+
+    // One whose armor strikes back, of which only its NBT isn't there to read.
+    steve_to(mut rig, steve, 4.5, 17)
+    rig.console("summon zombie 6.5 -60 17.5 \{NoAI:1b,Silent:1b,IsBaby:0b,equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":10\}\}\}\}\}")
+    rig.tick_n(20)
+    let shown = rig.clients[steve].seen.len()
+    let zombie = rig.clients[steve].seen[shown - 1]
+    rig.send(steve, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.tick_n(2)
+    let back = heard(mut rig)
+    check(back.len() == 3 and back[0] == "zombie player_attack player 1.0 40 false" and back[1].starts_with("zombie ") and back[1].ends_with(" -4 1") and back[2].starts_with("player thorns zombie "), "what's read of a zombie whose armor strikes back: {back}")
+    trace.extend(back)
+    clear(mut rig, mut trace)
+    heal(mut rig)
+
+    // Themselves, and another player.
+    steve_to(mut rig, steve, 6.5, 3)
+    rig.console("damage Steve 1 minecraft:player_attack by Steve")
+    expect(mut rig, mut trace, "player player_attack player 1.0 40 false")
+    heal(mut rig)
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.tick_n(80)
+    for z in [15, -15] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console("tp Alex 4.5 -60 {mid(z)}")
+        rig.accept_pending(alex)
+        rig.tick_n(20)
+        let struck = rig.clients[steve].id
+        rig.send(alex, packet(ServerboundAttack { entity_id: struck }, State.Play))
+        rig.tick_n(2)
+        expect(mut rig, mut trace, "player player_attack player 1.0 40 {z < 0}")
+        steve_health(mut rig, if z > 0 { "19.0" } else { "20.0" })
+        heal(mut rig)
     }
 }
 
@@ -628,6 +723,7 @@ fn session(rig: mut Rig) -> List<String> {
     orders(mut rig, mut trace)
     healed(mut rig, mut trace, steve)
     player(mut rig, mut trace, steve)
+    strikers(mut rig, mut trace, steve)
     check(not rig.server.went_unasked(), String("the plugin wasn't asked about a hurt on the server's thread"))
     return trace
 }
@@ -748,7 +844,7 @@ fn split(dir: String) {
     rig.settle()
     let late = heard(mut rig)
     trace.push("barrier: {late.join(", ")}")
-    check(late.filter(|l| l == "pig arrow no_one 4.0 40 false").len() == 2 and late.filter(|l| l == "pig arrow no_one 4.0 40 true").len() == 2 and late.filter(|l| l == "pig arrow no_one 2.0 40 false").len() == 2 and late.len() == 6, "{threads} workers: the hurts of another owner's pigs, asked about at the barrier: {late}")
+    check(late.filter(|l| l == "pig arrow arrow 4.0 40 false").len() == 2 and late.filter(|l| l == "pig arrow arrow 4.0 40 true").len() == 2 and late.filter(|l| l == "pig arrow arrow 2.0 40 false").len() == 2 and late.len() == 6, "{threads} workers: the hurts of another owner's pigs, asked about at the barrier: {late}")
     for x in [0, APART] {
         for (z, want) in [(7, "6.0"), (-7, "10.0"), (20, "8.0")] { reads(mut rig, "@e[tag=far{x}_{z},limit=1] Health", ": {want}f") }
     }

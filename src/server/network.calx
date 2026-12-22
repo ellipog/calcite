@@ -2899,6 +2899,35 @@ fn entities_address(es: LevelEntities) -> u64 {
     return unsafe { u64(addr_of(es).addr()) }
 }
 
+// The NBT of the mob at `addr`, `Mob.address`, as `/data get entity` shows it, with no type, as
+// `saveWithoutId` writes none; nothing to read where that's 0.
+fn nbt_of_mob_at(addr: u64) -> EntityNbtRead {
+    if addr == 0 { return EntityNbtRead.Empty }
+    let mob = unsafe { mob_at(addr) }
+    let saved = mob.value.saved()
+    unsafe { _ = mob.into_ptr() }
+    let Tag.Compound(fields) = saved else return EntityNbtRead.Empty
+    var shown = fields
+    _ = shown.remove("id")
+    return EntityNbtRead.Value(Tag.Compound(shown))
+}
+
+// The mob `victim` of the level `d`, whose world's handle is `world`, as an event's handler reads it
+// while it's out of its level's list, `owned` where someone's tamed it (CAL-2822).
+fn lent_event_entity(victim: Victim, owned: bool, d: usize, world: u64, owners: Shared<Owners>?) -> EventEntity {
+    let region = if let o = owners { o.value.of(d, mth_floor(victim.x) >> 4, mth_floor(victim.z) >> 4) } else { GLOBAL }
+    return EventEntity { snapshot: victim_snapshot(victim, mob_handle(victim.id), entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw), region: region, world: world, owned: owned }
+}
+
+// A mob or armor stand out of its level's list while it hurts a player, `hurt_player_by`, so plugins
+// asked about the hurt can read what caused it (CAL-2822): what they see of it, whether someone's
+// tamed it, and where it is, `Mob.address`, 0 where its NBT isn't at hand.
+struct Striker {
+    seen: Victim
+    owned: bool = false
+    at: u64 = 0
+}
+
 // The entity `id` of `es`, the entities of the level `dim`, whose world's handle is `world`, as an
 // event's handler reads it; none where it isn't there.
 fn event_entity_of(es: LevelEntities, dim: usize, world: u64, id: i32, owners: Shared<Owners>?, items: Shared<ItemCodecs>?, custom_entities: Shared<PluginRegistries>?) -> EventEntity? {
@@ -2931,6 +2960,8 @@ struct LentEntities {
     items: Shared<ItemCodecs>? = none
     custom_entities: Shared<PluginRegistries>? = none
     world_filter: u64 = 0
+    // What's out of its level's list, the level's index and `Striker.at` with it.
+    striker: (EventEntity, usize, u64)? = none
 }
 
 impl LentEntities {
@@ -2983,6 +3014,9 @@ impl LentEntities {
 
 impl LentRegionEntities for LentEntities {
     fn uuid(self, raw: u64) -> Uuid? {
+        if let (s, _, _) = self.striker {
+            if raw == s.snapshot.entity { return some(Uuid.new(i64.wrap(s.snapshot.uuid_most), i64.wrap(s.snapshot.uuid_least))) }
+        }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
@@ -3004,6 +3038,9 @@ impl LentRegionEntities for LentEntities {
     }
 
     fn find(self, id: Uuid) -> (usize, i32, i32)? {
+        if let (s, d, _) = self.striker {
+            if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some((d, mth_floor(s.snapshot.x) >> 4, mth_floor(s.snapshot.z) >> 4)) }
+        }
         var found: (usize, i32, i32)? = none
         for dim in 0..self.entities_count.min(self.worlds.value.len()) {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
@@ -3021,6 +3058,9 @@ impl LentRegionEntities for LentEntities {
     }
 
     fn entity(self, raw: u64, region_world: u64) -> EventEntity? {
+        if let (s, _, _) = self.striker {
+            if raw == s.snapshot.entity { return some(s) }
+        }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
@@ -3043,6 +3083,9 @@ impl LentRegionEntities for LentEntities {
     }
 
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead {
+        if let (s, _, at) = self.striker {
+            if raw == s.snapshot.entity { return nbt_of_mob_at(at) }
+        }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return EntityNbtRead.Missing }
         let id = i32.wrap(handle.index())
@@ -3077,6 +3120,9 @@ impl LentRegionEntities for LentEntities {
         if dim >= self.entities_count or dim >= self.worlds.value.len() { return }
         let world = self.worlds.value[dim].0
         if world == 0 or world != region_world { return }
+        if let (s, d, _) = self.striker {
+            if d == dim and s.region == region and in_entity_box(box, s.snapshot.x, s.snapshot.y, s.snapshot.z) { out.push(s.snapshot) }
+        }
         let slot = unsafe { entities_slot_at(self.entities_at, dim) }
         if let bx = slot.value {
             if let es = bx.value {
@@ -3145,15 +3191,7 @@ impl LentRegionEntities for TurnEntities {
         if raw != self.subject.snapshot.entity {
             return if self.entity(raw, region_world) == none { EntityNbtRead.Missing } else { EntityNbtRead.Empty }
         }
-        if self.mob == 0 { return EntityNbtRead.Empty }
-        let mob = unsafe { mob_at(self.mob) }
-        let saved = mob.value.saved()
-        unsafe { _ = mob.into_ptr() }
-        let Tag.Compound(fields) = saved else return EntityNbtRead.Empty
-        // `/data get entity` shows no type, as `saveWithoutId` writes none.
-        var shown = fields
-        _ = shown.remove("id")
-        return EntityNbtRead.Value(Tag.Compound(shown))
+        return nbt_of_mob_at(self.mob)
     }
 
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {
@@ -3302,7 +3340,7 @@ impl CombatCalls for CombatCaller {
             fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(victim.id))))
             fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(d.kind)).raw)))
             let attacker = party_handle(frame, d.cause, d.player != none)
-            if attacker != 0 { fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker))) }
+            if attacker != 0 and (d.cause == victim.id or turn_reads(turn.value, attacker, d.cause)) { fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker))) }
             fields.insert(String("amount"), Tag.Float(amount))
             fields.insert(String("knockback"), Tag.Double(push))
             if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_DAMAGE, fields) { left = hurt_left(outcome, amount, push) }
@@ -3362,14 +3400,13 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     let ok(input) = frame_event(fields) else return none
     let (cx, cz) = (mth_floor(victim.x) >> 4, mth_floor(victim.z) >> 4)
     let owners = lent_chunks(frame.owners.copy(), d, [(cx, cz)])
-    let region = if let o = owners { o.value.of(d, cx, cz) } else { GLOBAL }
     var owned = false
     if mob != 0 {
         let whole = unsafe { mob_at(mob) }
         owned = whole.value.pet_owner() != none
         unsafe { _ = whole.into_ptr() }
     }
-    let subject = EventEntity { snapshot: victim_snapshot(victim, mob_handle(victim.id), entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw), region: region, world: world, owned: owned }
+    let subject = lent_event_entity(victim, owned, d, world, owners.copy())
     let entities = TurnEntities { at: turn.entities, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
     var items = frame.items.copy()
     if let fresh = turn.items {
@@ -3383,7 +3420,7 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         items = some(Shared(all))
     }
     turn.asked = true
-    turn.driver.host.bindings.region = region
+    turn.driver.host.bindings.region = subject.region
     turn.driver.host.bindings.region_world = world
     turn.driver.host.bindings.worlds = some(frame.worlds.copy())
     turn.driver.host.bindings.levels = some(LentLevels { at: here, count: 1, first: d })
@@ -3403,6 +3440,17 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     turn.draws = turn.driver.host.bindings.draws.take()
     unbind_mob_ai(mut turn.driver.host)
     return some(outcome)
+}
+
+// Whether plugins asked in `turn` can read the entity `id` of the handle `raw`, as they can any
+// player, but a mob only where its level has it: what hurt another may be gone since (CAL-2822).
+fn turn_reads(turn: GoalTurn, raw: u64, id: i32) -> bool {
+    if raw != mob_handle(id) { return true }
+    if turn.entities == 0 { return false }
+    let es = unsafe { level_entities_at(turn.entities) }
+    let has = es.value.list.place(id) != none
+    unsafe { _ = es.into_ptr() }
+    return has
 }
 
 // The combat frame lent to `turn` and the chain its op `op` calls for a hit on an entity of the
@@ -37845,8 +37893,8 @@ impl Network {
     // owns, with the directory as it is now; then what its handlers changed of the players is
     // done (D2336). Charge an explicit initiating client, or this player's client where `sent`
     // (CAL-2019).
-    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false, client: u64 = 0, owner: String? = none) -> EventOutcome {
-        return self.slot_event_with_inventory(slot, event, fields, sent, none, client, owner)
+    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false, client: u64 = 0, owner: String? = none, striker: Striker? = none) -> EventOutcome {
+        return self.slot_event_with_inventory(slot, event, fields, sent, none, client, owner, striker: striker)
     }
 
     fn client_player_event(mut self, con: mut Connection, event: u32, fields: own JavaHashMap<String, Tag>, drop_slots: u64 = 0, owner: String? = none) -> EventOutcome {
@@ -37882,7 +37930,7 @@ impl Network {
         }
     }
 
-    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none, menu_view: VirtualMenu? = none, drop_slots: u64 = 0, live_inventory: bool = false) -> EventOutcome {
+    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none, menu_view: VirtualMenu? = none, drop_slots: u64 = 0, live_inventory: bool = false, striker: Striker? = none) -> EventOutcome {
         let (raw, player_dim) = match self.connections[slot] {
             some(cx_cb_27956) => { let c = cx_cb_27956.value else panic("empty conn"); (plugin_player(c), c.player.dim) },
             none => return missed_player_event(event),
@@ -37899,7 +37947,8 @@ impl Network {
         // The pickup target is still in the world's entity view. Build it once and
         // skip other dimensions, as for region commands and player moves.
         let world = if event == EVENT_ITEM_PICKUP { self.plugin_world_handle(player_dim) } else { 0 }
-        let entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world)
+        var entities = self.lend_region_entities(worlds.copy(), snapshot.copy(), world)
+        if let s = striker { entities.striker = some((lent_event_entity(s.seen, s.owned, player_dim, self.plugin_world_handle(player_dim), snapshot.copy()), player_dim, s.at)) }
         let draws: EntityDraws? = if defers_writes(event) and event != EVENT_ENTITY_DAMAGE and self.ticking_entities { none } else { some(self.lend_draws()) }
         var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
@@ -61845,7 +61894,8 @@ impl Network {
         }
         self.lent_mob = some((id, this.copy()))
         self.striking = some(mob)
-        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(self.striking!)
+        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.armor_pending = none
         mob = self.striking.take() ?? panic("a mob striking a player went missing")
         self.lent_mob = none
@@ -62022,7 +62072,8 @@ impl Network {
         // Lent out as it's `striking`, where their shield finds it, `Hoglin.blockedByItem` (CAL-214).
         self.striking = some(hoglin)
         self.striking_throw = captured
-        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(self.striking!)
+        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.striking_throw = none
         self.armor_pending = none
         hoglin = self.striking.take() ?? panic("a hoglin striking a player went missing")
@@ -62185,7 +62236,8 @@ impl Network {
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
         self.armor_pending = mob_hand_pending(con, self.brief_of(con), this.copy(), mob, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((id, this.copy()))
-        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(mob)
+        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.lent_mob = none
         self.armor_pending = none
         self.living_facts = some(lf)
@@ -62318,7 +62370,8 @@ impl Network {
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
         self.armor_pending = mob_hand_pending(con, self.brief_of(con), this.copy(), mob, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((id, this.copy()))
-        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(mob)
+        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.lent_mob = none
         self.armor_pending = none
         if self.world.forgive_dead_players and con.player.waiting_for_respawn and not waiting {
@@ -62373,7 +62426,8 @@ impl Network {
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
         self.armor_pending = mob_hand_pending(con, self.brief_of(con), this.copy(), golem, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((golem.living.body.id, this.copy()))
-        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(golem)
+        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.lent_mob = none
         self.armor_pending = none
         self.living_facts = some(lf)
@@ -62647,7 +62701,8 @@ impl Network {
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
         self.armor_pending = mob_hand_pending(con, self.brief_of(con), this.copy(), bee, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((bee.living.body.id, this.copy()))
-        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(bee)
+        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.lent_mob = none
         self.armor_pending = none
         self.living_facts = some(lf)
@@ -63519,7 +63574,8 @@ impl Network {
                 }
             }
             self.lent_mob = some((id, this.copy()))
-            hurt = self.hurt_player_by(mut con, lf, source, damage, blame)
+            let striker = self.striker_of(mob)
+            hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
             self.armor_pending = none
             self.lent_mob = none
             if self.world.forgive_dead_players and con.player.waiting_for_respawn and not waiting {
@@ -63858,7 +63914,8 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
-        let hurt = self.hurt_player_by(mut con, lf, source, 10.0f32, blame)
+        let striker = self.striker_of(mob)
+        let hurt = self.hurt_player_by(mut con, lf, source, 10.0f32, blame, striker)
         self.lent_mob = none
         if self.world.forgive_dead_players and con.player.waiting_for_respawn and not waiting {
             if let p = con.profile {
@@ -63914,7 +63971,8 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
-        _ = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(mob)
+        _ = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.lent_mob = none
         if self.world.forgive_dead_players and con.player.waiting_for_respawn and not waiting {
             // Their death's told the guardian that killed them too, as `mob_stab` tells its mob.
@@ -64138,7 +64196,8 @@ impl Network {
         // What it holds, whose armor effectiveness their armor takes (CAL-681).
         self.armor_pending = mob_hand_pending(con, self.brief_of(con), this.copy(), mob, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((id, this))
-        _ = self.hurt_player_by(mut con, lf, source, damage, blame)
+        let striker = self.striker_of(mob)
+        _ = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.lent_mob = none
         self.armor_pending = none
         if self.world.forgive_dead_players and con.player.waiting_for_respawn and not waiting {
@@ -114233,7 +114292,7 @@ impl Network {
         if let held = living.equipment[0].copy() {
             self.armor_pending = some((held, mob_damage_context(con, self.brief_of(con), this.copy(), some(lf.damage.copy()), source.kind)))
         }
-        _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+        _ = self.hurt_player_by(mut con, lf, source, amount, blame, some(Striker { seen: living.victim() }))
         self.armor_pending = saved
         self.living_facts = some(lf)
     }
@@ -146754,7 +146813,8 @@ impl Network {
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: self.weapon_name(mob.living.equipment[0].copy()) }
         let saved = self.armor_pending.take()
         self.armor_pending = mob_hand_pending(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), mob, some(lf.damage.copy()), source.kind)
-        _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+        let striker = self.striker_of(mob)
+        _ = self.hurt_player_by(mut con, lf, source, amount, blame, striker)
         self.armor_pending = saved
         self.living_facts = some(lf)
     }
@@ -148081,9 +148141,32 @@ impl Network {
         return other.player.dim == d and self.levels[d].guarded(ACT_PVP, mth_floor(other.player.x), mth_floor(other.player.y), mth_floor(other.player.z), none)
     }
 
+    // The mob `mob`, about to hurt a player while it's lent out, for plugins to read as they're
+    // asked about that, where any are; it must stay where it is till then (CAL-2822).
+    fn striker_of(self, mob: Mob) -> Striker? {
+        if not self.plugins_listen(EVENT_ENTITY_DAMAGE) { return none }
+        return some(Striker { seen: mob.living.victim(), owned: mob.pet_owner() != none, at: mob.address() })
+    }
+
+    // The handle of what caused the damage `source` to the player `con`, as plugins asked about it
+    // read it; none where nothing did, or it's gone (CAL-2822).
+    fn attacker_handle(mut self, con: mut Connection, source: Damage, striker: Striker?) -> u64? {
+        if source.cause < 0 { return none }
+        if source.cause == con.player.entity_id { return some(player_handle(mut con.player, mut self.plugin_entities)) }
+        if let s = striker {
+            if s.seen.id == source.cause { return some(mob_handle(source.cause)) }
+        }
+        if self.slot_of_entity(source.cause) != none { return self.entity_interact_handle(source.cause) }
+        let level = self.entities[con.player.dim] else return none
+        let es = level.value else return none
+        if es.list.place(source.cause) == none { return none }
+        return some(mob_handle(source.cause))
+    }
+
     // `hurt_player`, the damage's entities named as `given` has them, as its death message would
-    // name them (D442), or, where it doesn't, as they show now, `named_blame` (CAL-675).
-    fn hurt_player_by(mut self, con: mut Connection, lf: LivingFacts, source: Damage, amount: f32, given: Blame) -> bool {
+    // name them (D442), or, where it doesn't, as they show now, `named_blame` (CAL-675). `striker` is
+    // what caused it where that's lent out of its level.
+    fn hurt_player_by(mut self, con: mut Connection, lf: LivingFacts, source: Damage, amount: f32, given: Blame, striker: Striker? = none) -> bool {
         let blame = self.named_blame(con, source, given)
         let d = con.player.dim
         let kind = source.kind
@@ -148157,7 +148240,7 @@ impl Network {
         // (CAL-2822).
         var pushed: f64? = none
         if self.dry == none and self.plugins_listen(EVENT_ENTITY_DAMAGE) {
-            let (left, push) = self.player_hurt_left(mut con, lf, source, damage) else return false
+            let (left, push) = self.player_hurt_left(mut con, lf, source, damage, striker) else return false
             damage = left
             pushed = push
         }
@@ -148340,7 +148423,7 @@ impl Network {
     // unblocked and before armor, only what's past the last hit where that one's cooldown has yet to
     // end; and not at all about a hit the cooldown would come to nothing, unless a `combat` claim
     // decides that.
-    fn player_hurt_left(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32) -> (f32, f64?)? {
+    fn player_hurt_left(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32, striker: Striker?) -> (f32, f64?)? {
         let hit = self.unblocked(con, lf, source.kind, damage)
         let (rule, _) = cooldown_rule(hit, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(source.kind, BYPASSES_COOLDOWN))
         let claimed = self.player_chain(con.player.dim, COMBAT_COOLDOWN) != none
@@ -148349,17 +148432,16 @@ impl Network {
         let amount = if full { hit } else { hit - con.player.last_hurt }
         let push = if full and not lf.damage.is(source.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
         let entity = player_handle(mut con.player, mut self.plugin_entities)
+        let attacker = self.attacker_handle(mut con, source, striker)
         if not self.lend_player(con) { return some((damage, none)) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
         fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(source.kind)).raw)))
-        if source.cause >= 0 {
-            if let attacker = self.entity_interact_handle(source.cause) { fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker))) }
-        }
+        if let a = attacker { fields.insert(String("attacker"), Tag.Long(i64.wrap(a))) }
         fields.insert(String("amount"), Tag.Float(amount))
         fields.insert(String("knockback"), Tag.Double(push))
         let queued = self.levels[con.player.dim].queue.len()
-        let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields)
+        let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields, striker: striker)
         self.take_lent(mut con, true)
         // Behind what plugins asked for of the projectile's hit it's part of, where that waits.
         self.after_hit(con.player.dim, queued)
