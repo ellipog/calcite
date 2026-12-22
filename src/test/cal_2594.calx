@@ -9,7 +9,7 @@
 /// - A search finds a start in a chunk not loaded yet by its key alone, one saved as `INVALID` and
 ///   those of a chunk that won't load among them. A map's search reads the chunk before it takes
 ///   the start: it goes on past one the read leaves out, and where the read fails takes one the
-///   chunk is made again with.
+///   chunk is made again with, if the region file told of one of that structure.
 module test.cal_2594
 
 import nbt.snbt.{parse_compound}
@@ -22,7 +22,9 @@ import storage.regions.{ChunkRead, StartsScan, encode_tag}
 import test.support.refs_saved.{OverworldEnv, load_overworld}
 import world.light.{LightStates}
 import world.pos.{ChunkPos}
-import worldgen.locate.{Nearest, Reach, Saved as Known, SavedLook, SavedSource, Wanted}
+import registry.names.{Names}
+import worldgen.locate.{LevelStarts, Nearest, Reach, Saved as Known, SavedLook, SavedSource, Wanted}
+import worldgen.references.{StartsCame}
 import worldgen.scheduler.{Generator, Saved}
 
 const SHAFT: str = "minecraft:mineshaft"
@@ -101,15 +103,13 @@ fn a_chunk_with_a_start_twice(env: OverworldEnv) {
     let rest = saved.rest else panic("a chunk read whole has no rest")
     let index = rest.structure_index()
     check(index.starts.len() == 1 and index.starts[0].structure == SHAFT and index.starts[0].pieces.len() == 1, "a chunk with a start twice, one of them empty, has {index.starts.len()} starts")
-    check(saved.starts_dropped, String("a chunk that lost a start as it was read doesn't say so"))
     check(not nothing_saved(context, pos, stored("terrain", one)), String("the generator doesn't carry on from a chunk with a start twice, one of them empty"))
 
     // Two spellings of a structure there isn't are each left out, and fail nothing.
     var unknown_lines = List<Entry>()
     let unknown = "\"minecraft:nope\":{shaft(2, 1)},nope:{shaft(2, 1)},\"minecraft:mineshaft\":{shaft(2, 1)}"
-    let Loaded.Saved(kept) = prepare(pos, ChunkRead.Stored(stored("full", unknown)), context, light, mut unknown_lines) else panic("a chunk with an unknown start twice didn't load")
+    let Loaded.Saved(_) = prepare(pos, ChunkRead.Stored(stored("full", unknown)), context, light, mut unknown_lines) else panic("a chunk with an unknown start twice didn't load")
     check(said(unknown_lines) == "Unknown structure start: minecraft:nope | Unknown structure start: minecraft:nope", "a chunk with an unknown start twice said {said(unknown_lines)}")
-    check(kept.starts_dropped, String("a chunk that lost two unknown starts doesn't say so"))
     println("a start twice: the chunk fails to load where both load, and loads with the one that does")
 }
 
@@ -129,10 +129,24 @@ impl SavedSource for Given {
     }
 }
 
-// The search for a mineshaft from the chunk `x`, `z` with `chunks` saved.
-fn search(g: mut Generator, chunks: List<(i32, i32, Tag)>, x: i32, z: i32, reach: Reach) -> Nearest {
-    var look = SavedLook.new(Map<i64, Known>(), Given { chunks: chunks.copy() })
-    return g.locate(Wanted.One(String(SHAFT)), x * 16 + 4, 64, z * 16 + 4, reach, mut look)
+// A world to search: its generator and its structures.
+struct Searched {
+    g: Generator
+    structures: Names?
+}
+
+impl Searched {
+    // The search for a mineshaft from the chunk `x`, `z` with `chunks` saved.
+    fn search(mut self, chunks: List<(i32, i32, Tag)>, x: i32, z: i32, reach: Reach) -> Nearest {
+        return self.search_for(Wanted.One(String(SHAFT)), chunks, x, z, reach)
+    }
+
+    // The search for `wanted` from there.
+    fn search_for(mut self, wanted: own Wanted, chunks: List<(i32, i32, Tag)>, x: i32, z: i32, reach: Reach) -> Nearest {
+        let level = LevelStarts { chunks: Map<i64, Known>(), came: StartsCame(), structures: self.structures.copy() }
+        var look = SavedLook.of(level, Given { chunks: chunks.copy() })
+        return self.g.locate(wanted, x * 16 + 4, 64, z * 16 + 4, reach, mut look)
+    }
 }
 
 // Where a search found one, as its chunk.
@@ -147,17 +161,18 @@ fn map_reach() -> Reach {
 }
 
 fn searches(env: OverworldEnv) {
-    var g = Generator.new(env.zip.copy(), env.setup.copy())!
+    check(env.format.structures != none, String("the world has no structures"))
+    var w = Searched { g: Generator.new(env.zip.copy(), env.setup.copy())!, structures: env.format.structures.copy() }
     // A chunk with no mineshaft made in it or beside it, and one with one made in it.
     var x = 100
     loop {
-        let (fx, fz) = at(search(mut g, [], x, 0, Reach.Sectors(100)))
+        let (fx, fz) = at(w.search([], x, 0, Reach.Sectors(100)))
         if (fx - x).abs() > 1 or fz.abs() > 1 {
             break
         }
         x += 3
     }
-    let (nx, nz) = at(search(mut g, [], x, 0, Reach.Sectors(100)))
+    let (nx, nz) = at(w.search([], x, 0, Reach.Sectors(100)))
     let beside = (x + 1, 0, structures("\"minecraft:mineshaft\":{shaft(x + 1, 0)}"))
     let invalid = String("\"minecraft:mineshaft\":\{id:\"INVALID\"\}")
     let one = "{invalid},mineshaft:{shaft(x, 0)}"
@@ -165,9 +180,9 @@ fn searches(env: OverworldEnv) {
     // Each of an eye of ender's search, `locate structure`'s and a map's.
     for (what, starts, past) in [(String("saved as INVALID"), invalid.copy(), true), (String("saved twice"), both(x, 0), true), (String("saved twice, one of them empty"), one, false)] {
         let chunks: List<(i32, i32, Tag)> = [(x, 0, structures(starts)), beside.copy()]
-        check(at(search(mut g, chunks, x, 0, Reach.Sectors(100))) == (x, 0), "an eye's search went past a start {what}")
-        check(at(search(mut g, chunks, x, 0, Reach.Anywhere)) == (x, 0), "locate went past a start {what}")
-        let map = search(mut g, chunks, x, 0, map_reach())
+        check(at(w.search(chunks, x, 0, Reach.Sectors(100))) == (x, 0), "an eye's search went past a start {what}")
+        check(at(w.search(chunks, x, 0, Reach.Anywhere)) == (x, 0), "locate went past a start {what}")
+        let map = w.search(chunks, x, 0, map_reach())
         let want = if past { (x + 1, 0) } else { (x, 0) }
         check(at(map) == want and map.chunk == some(want), "a map's search from a start {what} found {at(map)}")
         var reads: List<(i32, i32)> = [(x, 0)]
@@ -179,11 +194,31 @@ fn searches(env: OverworldEnv) {
 
     // Where the generator makes one, a chunk that fails to load is made again with it, and one
     // that loads without its start isn't.
-    let again = search(mut g, [(nx, nz, structures(both(nx, nz)))], nx, nz, map_reach())
+    let again = w.search([(nx, nz, structures(both(nx, nz)))], nx, nz, map_reach())
     check(at(again) == (nx, nz) and again.reads == [(nx, nz)], "a map's search went past a chunk made again with a mineshaft, to {at(again)}")
-    let gone = search(mut g, [(nx, nz, structures(invalid))], nx, nz, map_reach())
+    let gone = w.search([(nx, nz, structures(invalid))], nx, nz, map_reach())
     check(at(gone) != (nx, nz) and gone.reads[0] == (nx, nz), "a map's search took a start its chunk's read leaves out, at {at(gone)}")
+
+    // Two spellings of a structure there isn't fail no load, so the good start with them is taken.
+    let unknown = structures("\"minecraft:nope\":{shaft(x, 0)},nope:{shaft(x, 0)},\"minecraft:mineshaft\":{shaft(x, 0)}")
+    let good = w.search([(x, 0, unknown)], x, 0, map_reach())
+    check(at(good) == (x, 0), "a map's search went past a good start saved by an unknown one twice, to {at(good)}")
+
+    // A map to either kind of mineshaft, at a chunk the generator makes a badlands' in, saved with
+    // the other twice: the load that fails is told of only once the search is over, so what was
+    // saved goes for the kind it makes there again, which wasn't.
+    either_kind(mut w)
     println("searches: saved starts count by their keys, and a map's takes those a chunk's read leaves it")
+}
+
+// The tags' part of `searches`.
+fn either_kind(w: mut Searched) {
+    let mesa = String("minecraft:mineshaft_mesa")
+    let (mx, mz) = at(w.search_for(Wanted.One(mesa.copy()), [], 0, 0, Reach.Anywhere))
+    let either = w.search_for(Wanted.Tag(String("minecraft:mineshaft")), [], mx, mz, map_reach())
+    check(at(either) == (mx, mz) and either.structure == mesa, "a map to either mineshaft from {mx}, {mz} found {either.structure} at {at(either)}")
+    let past = w.search_for(Wanted.Tag(String("minecraft:mineshaft")), [(mx, mz, structures(both(mx, mz)))], mx, mz, map_reach())
+    check(at(past) != (mx, mz) and past.reads[0] == (mx, mz), "a map to either mineshaft took one only made as its chunk was made again, at {at(past)}")
 }
 
 pub fn main() {

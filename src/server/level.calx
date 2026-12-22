@@ -61,9 +61,10 @@ import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
 import random.taped.{TapedRandom}
+import registry.names.{Names}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_dropped, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
@@ -209,7 +210,8 @@ import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
 import worldgen.interval.{Thrown}
-import worldgen.locate.{KnownStart, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
+import worldgen.locate.{KnownStart, LevelStarts, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, after_load, scan_known}
+import worldgen.references.{ChunkBitset, StartsCame}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as region_light_value}
 import worldgen.pieces.{LateStarts, StartPatch}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
@@ -3033,80 +3035,6 @@ pub struct Primed {
     pub dispensed: bool = false
 }
 
-// Compact per-region chunk bitset (128 bytes per 32x32 region = 0.125 bytes/chunk) replacing
-// unbounded per-chunk `OpenHashSet<i64>` tables for `known_starts` / `known_starts_made` (CAL-593).
-struct ChunkBitset {
-    regions: OpenHashMap<i64, List<u64>> = OpenHashMap<i64, List<u64>>()
-}
-
-impl ChunkBitset {
-    fn is_empty(self) -> bool {
-        return self.regions.is_empty()
-    }
-
-    fn insert(mut self, k: i64) {
-        let x = i32.wrap(k)
-        let z = i32.wrap(k >> 32)
-        let rk = ChunkPos { x: x >> 5, z: z >> 5 }.pack()
-        let bit = (x & 31) + (z & 31) * 32
-        let word = usize.wrap(bit >> 6)
-        let mask = 1u64 << u64.wrap(bit & 63)
-        if self.regions.contains(rk) {
-            self.regions[rk][word] |= mask
-            return
-        }
-        var words: List<u64> = [0u64; 16]
-        words[word] = mask
-        self.regions.insert(rk, words)
-    }
-
-    fn contains(self, k: i64) -> bool {
-        let x = i32.wrap(k)
-        let z = i32.wrap(k >> 32)
-        let rk = ChunkPos { x: x >> 5, z: z >> 5 }.pack()
-        let words = self.regions.find(rk) else return false
-        let bit = (x & 31) + (z & 31) * 32
-        let word = usize.wrap(bit >> 6)
-        return (words[word] & (1u64 << u64.wrap(bit & 63))) != 0u64
-    }
-
-    fn remove(mut self, k: i64) {
-        if not self.contains(k) {
-            return
-        }
-        let x = i32.wrap(k)
-        let z = i32.wrap(k >> 32)
-        let rk = ChunkPos { x: x >> 5, z: z >> 5 }.pack()
-        let bit = (x & 31) + (z & 31) * 32
-        let word = usize.wrap(bit >> 6)
-        self.regions[rk][word] ^= 1u64 << u64.wrap(bit & 63)
-    }
-
-    fn any_in_box(self, min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> bool {
-        if self.regions.is_empty() {
-            return false
-        }
-        for rz in (min_z >> 5)..(max_z >> 5) + 1 {
-            for rx in (min_x >> 5)..(max_x >> 5) + 1 {
-                let words = self.regions.find(ChunkPos { x: rx, z: rz }.pack()) else continue
-                let lx0 = (min_x - (rx << 5)).max(0)
-                let lx1 = (max_x - (rx << 5)).min(31)
-                let lz0 = (min_z - (rz << 5)).max(0)
-                let lz1 = (max_z - (rz << 5)).min(31)
-                let row_mask = ((1u64 << u64.wrap(lx1 - lx0 + 1)) - 1u64) << u64.wrap(lx0)
-                for lz in lz0..lz1 + 1 {
-                    let word = usize.wrap(lz >> 1)
-                    let shift = u64.wrap((lz & 1) * 32)
-                    if (words[word] & (row_mask << shift)) != 0u64 {
-                        return true
-                    }
-                }
-            }
-        }
-        return false
-    }
-}
-
 /// Row-cached live chunk handle held across contiguous `x` iterations of `fill_command`.
 pub struct FillRow {
     pub valid: bool = false
@@ -3137,7 +3065,6 @@ struct ScanUndo {
     key: i64
     stored: List<KnownStart>?
     none_stored: bool
-    known: bool
     cleared: OpenHashSet<i64>?
 }
 
@@ -3755,8 +3682,7 @@ pub struct Level {
     proto_held: Map<i64, (List<Entry>, Proto, List<Entry>)> = Map<i64, (List<Entry>, Proto, List<Entry>)>()
     // The chunks come to `STRUCTURE_STARTS` this run, whose starts `StructureCheck` knows,
     // `loadedChunks` (CAL-526), stored as per-region bitsets (CAL-593).
-    known_starts: ChunkBitset = ChunkBitset()
-    known_starts_made: ChunkBitset = ChunkBitset()
+    known_starts: StartsCame = StartsCame()
     known_full: ChunkBitset = ChunkBitset()
     loaded_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     // Single-lookup mirror of `full(pos)` when `opened` (`loaded_chunks` & `full_level`).
@@ -4152,8 +4078,8 @@ pub struct Level {
     no_starts_stored: OpenHashSet<i64> = OpenHashSet<i64>()
     stored_starts: Map<i64, List<KnownStart>> = Map<i64, List<KnownStart>>()
     // The valid starts of the chunks come to `STRUCTURE_STARTS` this run from their region files
-    // with any, as they were read, `onStructureLoad` (CAL-1190); and of those come with others than
-    // their region files tell of, none among them (CAL-2594).
+    // with any, as they were read, `onStructureLoad` (CAL-1190); and those of each a look had found
+    // some for before, none among them (CAL-2594).
     loaded_starts: Map<i64, List<KnownStart>> = Map<i64, List<KnownStart>>()
     // The same of the chunks saved with points of interest, for `locate poi` (CAL-450).
     pois_answers: Deque<List<(ChunkPos, Tag)>> = Deque<List<(ChunkPos, Tag)>>()
@@ -5484,7 +5410,7 @@ impl Level {
         }
         self.mined_starts.clear()
         while let u = self.scan_undo.pop() {
-            let ScanUndo { key: key, stored: stored, none_stored: none_stored, known: known, cleared: cleared } = u
+            let ScanUndo { key: key, stored: stored, none_stored: none_stored, cleared: cleared } = u
             if let set = cleared {
                 self.no_starts_stored = set
             }
@@ -5500,9 +5426,6 @@ impl Level {
                 self.no_starts_stored.insert(key)
             } else {
                 self.no_starts_stored.remove(key)
-            }
-            if not known {
-                self.known_starts.remove(key)
             }
         }
     }
@@ -9565,13 +9488,13 @@ impl Level {
             if proto.fresh {
                 // Freshly generated proto starts do not come from disk, so only record
                 // `known_starts` without inserting them into `loaded_starts` (CAL-593).
-                self.known_starts.insert(k)
+                self.known_starts.alone.insert(k)
                 // A search that found starts in its region file finds these now (CAL-2595).
                 if self.stored_starts.contains(k) {
-                    self.starts_came(k, false, proto_index(proto), true)
+                    self.starts_came(k, false, proto_index(proto))
                 }
             } else {
-                self.starts_came(k, false, proto_index(proto), proto.starts_dropped)
+                self.starts_came(k, false, proto_index(proto))
             }
         }
         _ = self.fetched_starts.remove(k)
@@ -9608,9 +9531,7 @@ impl Level {
                     lines.extend(logged)
                 }
             }
-            let saved_starts = p.starts.take()
             p.starts = starts_of(rebuilt)
-            p.starts_dropped = starts_dropped(saved_starts, p.starts)
         }
         let starts = self.proto_asked.contains(pos.pack())
         if p.started or not starts {
@@ -9643,32 +9564,32 @@ impl Level {
     // search to find them once it's let go of (CAL-1190): a chunk saved by an older game has them
     // by the biomes of its sections, `StructuresBecomeConfiguredFix`, which a look at its saved
     // starts hasn't, and may have starts the generator wouldn't make there now. Its starts are kept
-    // too where a look would find others in its region file, or found some: where its read left out
-    // some it saves, `dropped` (CAL-2594), or failed, so it was made again (CAL-2595).
-    fn starts_came(mut self, k: i64, made: bool, index: StructureIndex?, dropped: bool) {
+    // too, none among them, where a look found some in its region file, as its read may have left
+    // some out (CAL-2594) or failed, so it was made again (CAL-2595).
+    fn starts_came(mut self, k: i64, made: bool, index: StructureIndex?) {
         let found = self.stored_starts.contains(k)
         if not made or found {
             var list = List<KnownStart>()
             if let i = index {
                 list = valid_starts(i)
             }
-            if list.is_empty() and not dropped and not found {
+            if list.is_empty() and not found {
                 _ = self.loaded_starts.remove(k)
             } else {
                 self.loaded_starts.insert(k, list)
             }
         }
         if made {
-            self.known_starts_made.insert(k)
+            self.known_starts.made.insert(k)
         } else {
-            self.known_starts.insert(k)
+            self.known_starts.alone.insert(k)
         }
     }
 
     // `starts_came` of the chunk at `k` taken in whole, `saved`.
     fn saved_starts_came(mut self, k: i64, saved: SavedChunk) {
         let index: StructureIndex? = if saved.fresh and not self.stored_starts.contains(k) { none } else { saved_index(saved) }
-        self.starts_came(k, saved.fresh, index, saved.starts_dropped)
+        self.starts_came(k, saved.fresh, index)
     }
 
     /// Whether `StructureCheck` knows the starts of the chunk at `pos` (CAL-526): it's come to
@@ -9677,13 +9598,7 @@ impl Level {
     /// dolphin's, finds its start `START_PRESENT` and doesn't read the chunk. What a search finds
     /// in region files it finds as it searches, `SavedLook` (CAL-1190).
     pub fn starts_known(self, pos: ChunkPos) -> bool {
-        if self.known_starts.contains(pos.pack()) {
-            return true
-        }
-        if self.known_starts_made.is_empty() {
-            return false
-        }
-        return self.known_starts_made.any_in_box(pos.x - 11, pos.x + 11, pos.z - 11, pos.z + 11)
+        return self.stored_starts.contains(pos.pack()) or self.known_starts.contains(pos.x, pos.z)
     }
 
     // What `StructureCheck` knows of chunks' starts other than by making them, for a search to
@@ -9691,14 +9606,17 @@ impl Level {
     // or found to save none, `chunksWithoutStartsInStorage`; over them, the valid starts of those
     // come to `STRUCTURE_STARTS` this run from their region files, as they were read,
     // `onStructureLoad`; and over those, each held chunk's that has any, with their references as
-    // they are now. The search looks at the region files of the rest as it comes to them.
-    fn starts_for_search(self) -> Map<i64, KnownStarts> {
+    // they are now. The search looks at the region files of the rest as it comes to them; and what
+    // a look told of a chunk come to `STRUCTURE_STARTS` this run, its neighbour's generation
+    // reading it for its starts, say, is what its load made of it, `after_load`.
+    fn starts_for_search(self) -> LevelStarts {
         var out = Map<i64, KnownStarts>()
         for k in self.no_starts_stored {
             out.insert(k, KnownStarts.Made)
         }
         for (k, list) in self.stored_starts {
-            out.insert(k, KnownStarts.Starts(list.copy()))
+            let told = KnownStarts.Starts(list.copy())
+            out.insert(k, if self.known_starts.contains(i32.wrap(k), i32.wrap(k >> 32)) { after_load(told) } else { told })
         }
         for (k, list) in self.loaded_starts {
             out.insert(k, KnownStarts.Starts(list.copy()))
@@ -9706,7 +9624,13 @@ impl Level {
         for (k, index) in self.columns.rests.index {
             out.insert(k, KnownStarts.Starts(valid_starts(index)))
         }
-        return out
+        return LevelStarts { chunks: out, came: self.known_starts.copy(), structures: self.world_structures() }
+    }
+
+    // The world's structures, by which a saved start's key is read; none where they aren't there.
+    fn world_structures(self) -> Names? {
+        let context = self.context else return none
+        return context.format.structures.copy()
     }
 
     // What a search looked at of chunks' saved starts, `scans`, kept as `StructureCheck` keeps it
@@ -9724,21 +9648,24 @@ impl Level {
     // A look at the chunk at `pos`'s saved starts, kept as `took_scans` keeps it.
     fn keep_scan(mut self, pos: ChunkPos, seen: StartsScan) {
         let k = pos.pack()
+        var told = scan_known(seen, self.world_structures())
+        if self.known_starts.contains(pos.x, pos.z) {
+            told = after_load(told)
+        }
         // A mining transaction's search notes what each look changes, to undo (CAL-1687).
         if self.undoing_scans {
-            let full = match scan_known(seen.copy()) {
+            let full = match told {
                 KnownStarts.Made => self.no_starts_stored.len() >= 131072,
                 _ => false,
             }
             let stored = if self.stored_starts.contains(k) { some(self.stored_starts[k].copy()) } else { none }
             let cleared = if full { some(self.no_starts_stored.copy()) } else { none }
-            self.scan_undo.push(ScanUndo { key: k, stored: stored, none_stored: self.no_starts_stored.contains(k), known: self.known_starts.contains(k), cleared: cleared })
+            self.scan_undo.push(ScanUndo { key: k, stored: stored, none_stored: self.no_starts_stored.contains(k), cleared: cleared })
         }
-        match scan_known(seen) {
+        match told {
             KnownStarts.Starts(list) => {
                 self.stored_starts.insert(k, list.copy())
                 self.no_starts_stored.remove(k)
-                self.known_starts.insert(k)
             },
             KnownStarts.Made => {
                 if self.no_starts_stored.len() >= 131072 {
@@ -23683,7 +23610,7 @@ impl Level {
                 given.push(a.copy())
             }
         }
-        var look = SavedLook.new(known, GivenSaved { scans: given })
+        var look = SavedLook.of(known, GivenSaved { scans: given })
         self.terrain_lookup(true)
         let found = g.locate(wanted, x, y, z, reach, mut look)
         self.terrain_lookup(false)
@@ -30058,56 +29985,75 @@ fn biome_lookup_when_loaded_column_is_missing() {
     assert(level.attribute_biome_at(false, 0, 0, 0) == -1)
 }
 
-// What a search is told of the chunk at `pos`'s starts, `starts_for_search`, or `nothing`.
-fn told_of_starts(level: Level, pos: ChunkPos) -> String {
-    let known = level.starts_for_search()
-    let k = pos.pack()
-    if not known.contains(k) {
-        return String("nothing")
-    }
-    let KnownStarts.Starts(list) = known[k] else return String("made")
+// A look at a chunk whose region file saves `starts`.
+fn starts_saved(starts: String) -> StartsScan {
+    return StartsScan { stored: true, structures: some(parse_compound("\{starts:{starts}\}")!) }
+}
+
+// What a search is told of the chunk at `pos`'s starts, `looked` what its region file saves.
+fn told_of_starts(level: Level, pos: ChunkPos, looked: StartsScan) -> String {
+    var look = SavedLook.of(level.starts_for_search(), GivenSaved { scans: [(pos, looked.copy())] })
+    var logged = List<Entry>()
+    let KnownStarts.Starts(list) = look.at(pos.x, pos.z, mut logged) else return String("made")
     var out = List<String>()
     for s in list {
         out.push(s.structure.copy())
     }
+    out.sort()
     return "[{out.join(",")}]"
 }
 
-// What a search knows of a chunk's saved starts once the chunk's been read for them: what a look
-// at its region file counted, until the read, then those the read kept, without the ones it left
-// out (CAL-2594), or where the read failed those the chunk was made again with (CAL-2595).
+// What a search knows of a chunk's saved starts once the chunk's come to `STRUCTURE_STARTS`: what
+// its region file tells until then, then those the read kept, without the ones it left out
+// (CAL-2594), or where the read failed those the chunk was made again with (CAL-2595), whether a
+// search had looked there before or not, and whether the read was its own or for a neighbour.
 @test
 fn a_search_knows_the_starts_a_read_left() {
-    let igloo = parse_compound(String(#"{"minecraft:igloo":{references:0,Children:[{id:"minecraft:iglu",BB:[I;0,64,0,7,70,7],O:-1,GD:0}]}}"#))!
-    let looked = StartsScan { stored: true, structures: some(parse_compound(String(#"{starts:{"minecraft:mineshaft":{id:"INVALID"}}}"#))!) }
-    var level = Level.new(10, 10)
-    level.opened = true
-    let dropped = ChunkPos { x: 20, z: 20 }
-    let again = ChunkPos { x: 40, z: 20 }
-    let bare = ChunkPos { x: 60, z: 20 }
-    let unseen = ChunkPos { x: 80, z: 20 }
-    let made = ChunkPos { x: 100, z: 20 }
-    level.took_scans([(dropped.x, dropped.z, looked.copy()), (again.x, again.z, looked.copy()), (bare.x, bare.z, looked)])
-    for pos in [dropped, again, bare] {
-        assert(told_of_starts(level, pos) == "[minecraft:mineshaft]")
-    }
-    for pos in [dropped, again, bare, unseen, made] {
-        level.load_proto(pos, 44, true)
-    }
-    assert(level.proto_read(dropped, [], Proto { started: true, starts: some(igloo.copy()), starts_dropped: true }, []))
-    assert(level.proto_read(again, [], Proto { started: true, fresh: true, starts: some(igloo.copy()) }, []))
-    assert(level.proto_read(bare, [], Proto { started: true, fresh: true }, []))
-    assert(level.proto_read(unseen, [], Proto { started: true, starts_dropped: true }, []))
-    assert(level.proto_read(made, [], Proto { started: true, fresh: true, starts: some(igloo) }, []))
-    assert(told_of_starts(level, dropped) == "[minecraft:igloo]")
-    assert(told_of_starts(level, again) == "[minecraft:igloo]")
-    assert(told_of_starts(level, bare) == "[]")
-    // Not looked at before its read, but a look now would count what the read left out.
-    assert(told_of_starts(level, unseen) == "[]")
-    // The generator makes these for a search as it did for the chunk.
-    assert(told_of_starts(level, made) == "nothing")
-    for pos in [dropped, again, bare, unseen, made] {
-        assert(level.starts_known(pos))
+    let good = String(#"{references:0,Children:[{id:"minecraft:msroom",BB:[I;2,50,2,10,56,10],O:-1,GD:0,MST:0,Entrances:[]}]}"#)
+    let kept = parse_compound("\{\"minecraft:mineshaft\":{good}\}")!
+    // A mineshaft and an igloo with no pieces; and a mineshaft under both spellings of its key.
+    let odd = starts_saved("\{\"minecraft:mineshaft\":{good},\"minecraft:igloo\":\{id:\"INVALID\"\}\}")
+    let twice = starts_saved("\{\"minecraft:mineshaft\":{good},mineshaft:{good}\}")
+    for before in [true, false] {
+        var level = Level.new(10, 10)
+        level.opened = true
+        let left = ChunkPos { x: 20, z: 20 }
+        let again = ChunkPos { x: 40, z: 20 }
+        let bare = ChunkPos { x: 60, z: 20 }
+        assert(told_of_starts(level, left, odd) == "[minecraft:igloo,minecraft:mineshaft]")
+        assert(told_of_starts(level, again, twice) == "[minecraft:mineshaft]")
+        if before {
+            level.took_scans([(left.x, left.z, odd.copy()), (again.x, again.z, twice.copy()), (bare.x, bare.z, twice.copy())])
+            assert(level.starts_known(left) and level.starts_known(again) and level.starts_known(bare))
+            assert(told_of_starts(level, left, odd) == "[minecraft:igloo,minecraft:mineshaft]")
+        }
+        for pos in [left, again, bare] {
+            level.load_proto(pos, 44, true)
+        }
+        assert(level.proto_read(left, [], Proto { started: true, starts: some(kept.copy()) }, []))
+        assert(level.proto_read(again, [], Proto { started: true, fresh: true, starts: some(kept.copy()) }, []))
+        assert(level.proto_read(bare, [], Proto { started: true, fresh: true }, []))
+        assert(told_of_starts(level, left, odd) == "[minecraft:mineshaft]")
+        // Where no search had looked, the generator makes them for it as it made the chunk's.
+        assert(told_of_starts(level, again, twice) == (if before { "[minecraft:mineshaft]" } else { "made" }))
+        assert(told_of_starts(level, bare, twice) == (if before { "[]" } else { "made" }))
+
+        // Two chunks by one the generator made, which read the nearer for its starts.
+        let near = ChunkPos { x: 91, z: 20 }
+        let far = ChunkPos { x: 92, z: 20 }
+        if before {
+            level.took_scans([(near.x, near.z, odd.copy()), (far.x, far.z, odd.copy())])
+        }
+        assert(told_of_starts(level, near, odd) == "[minecraft:igloo,minecraft:mineshaft]")
+        level.starts_came(ChunkPos { x: 80, z: 20 }.pack(), true, none)
+        assert(told_of_starts(level, near, odd) == "[minecraft:mineshaft]")
+        assert(told_of_starts(level, far, odd) == "[minecraft:igloo,minecraft:mineshaft]")
+        if not before {
+            assert(told_of_starts(level, near, twice) == "made")
+            // What a look that came back late told is kept as the load left it.
+            level.took_scans([(near.x, near.z, odd.copy())])
+            assert(level.stored_starts[near.pack()].len() == 1)
+        }
     }
 }
 

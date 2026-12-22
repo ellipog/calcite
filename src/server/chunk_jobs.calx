@@ -83,7 +83,7 @@ import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainReg
 import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
 import worldgen.worker_cache as terrain_cache
 import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
-import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
+import worldgen.locate.{LevelStarts, Nearest, Reach, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
 import worldgen.scheduler.{Carried, Evicted, Retro, Saved, Scheduler, WholeChunk}
@@ -839,9 +839,6 @@ pub struct SavedChunk {
     /// How many ticks it's been where mobs may spawn by a player, `InhabitedTime`, as it was
     /// saved, which the level goes on counting (CAL-145).
     pub inhabited: i64 = 0
-    /// Whether its read left out starts it saves, which a look at its region file still tells of
-    /// (CAL-2594).
-    pub starts_dropped: bool = false
     /// Whether its mobs are still to spawn, `ChunkStatus.SPAWN` to come, as the generator
     /// finishes a chunk whose noise settings spawn them, and whether those settings use the
     /// legacy random source, which the region's random is made from (CAL-161).
@@ -1155,8 +1152,6 @@ pub struct Proto {
     pub started: bool = false
     /// Whether its starts were freshly generated rather than read from disk (CAL-593).
     pub fresh: bool = false
-    /// Whether its read left out starts it saves, `SavedChunk.starts_dropped` (CAL-2594).
-    pub starts_dropped: bool = false
 }
 
 /// What the chunk at `pos`, read as `read`, comes to as a `Proto` (CAL-526), with what reading it
@@ -1687,14 +1682,12 @@ fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, l
         return Loaded.Generate
     }
     var checks = ElementChecks {}
-    let structures = read_structures(context.format, data.structures, pos, mut checks, mut lines)
-    let dropped = starts_dropped(starts_of(data.structures), starts_of(structures))
-    data.structures = structures
+    data.structures = read_structures(context.format, data.structures, pos, mut checks, mut lines)
     let retrogen = lit_only and not biomes_upgraded and data.retrogen != none
     let old = data.blending != none
     let upgrade_left = data.upgrade.take()
     let rest = some(PackedRest.of(data.take_rest(count)))
-    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: true, rest: rest, old: old, upgraded_biomes: biomes_upgraded, inhabited: data.inhabited_time, starts_dropped: dropped, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(eff_status), upgrade: upgrade_left, upgrading: retrogen }
+    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: true, rest: rest, old: old, upgraded_biomes: biomes_upgraded, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(eff_status), upgrade: upgrade_left, upgrading: retrogen }
     if lit_only {
         return Loaded.Lit(saved)
     }
@@ -4845,9 +4838,7 @@ impl Task for ChunkWorker {
                     var p = got
                     states = some(made)
                     // Its saved starts as vanilla's read loads them (CAL-1164, CAL-1213).
-                    let saved_starts = p.starts.take()
-                    p.starts = proto_starts(mut generate, shared.value, pos, saved_starts.copy(), mut lines)
-                    p.starts_dropped = starts_dropped(saved_starts, p.starts)
+                    p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
                     // Its starts, where it's to have them and has none saved, the generator's.
                     if starts and not p.started and not p.unavailable {
                         if let held = generate.take() {
@@ -5144,19 +5135,6 @@ pub fn checked_starts(context: ChunkContext, pos: ChunkPos, starts: own Tag?) ->
     var checks = ElementChecks {}
     var quiet = List<Entry>()
     return some(read_structures(context.format, Tag.Compound(wrapped), pos, mut checks, mut quiet))
-}
-
-/// Whether reading the starts a chunk `saved`, its `structures.starts`, left some out of those it
-/// has, `kept` (CAL-2594).
-pub fn starts_dropped(saved: Tag?, kept: Tag?) -> bool {
-    return starts_held(saved) > starts_held(kept)
-}
-
-// How many starts `starts`, a chunk's `structures.starts`, holds.
-fn starts_held(starts: Tag?) -> usize {
-    let held = starts else return 0
-    let Tag.Compound(m) = held else return 0
-    return m.len()
 }
 
 /// The `starts` compound of a chunk's `structures`, none where there's none.
@@ -5975,8 +5953,8 @@ struct LocateAsk {
     y: i32
     z: i32
     reach: Reach
-    // What the level knows of chunks' starts, by `chunk_key` (CAL-1190).
-    known: Map<i64, KnownStarts>
+    // What the level knows of chunks' starts (CAL-1190).
+    known: LevelStarts
     reply: Sender<Nearest>
 }
 
@@ -6105,7 +6083,7 @@ impl Task for GenWorker {
                     let more = reads_after(sought, reach)
                     // What's saved of the chunks' starts, read from the IO thread as the search
                     // comes to them (CAL-1190).
-                    var saved_look = SavedLook.new(known, IoSaved { to_io: io.share(), context: context! })
+                    var saved_look = SavedLook.of(known, IoSaved { to_io: io.share(), context: context! })
                     // How long it takes is only told.
                     let began = unsafe { Instant.now() }
                     var found = held[0].locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
@@ -10375,7 +10353,7 @@ impl ChunkJobs {
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
     /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own Map<i64, KnownStarts>) -> Nearest {
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
         let more = reads_after(sought, reach)
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
         var found = back.wait() ?? Nearest.nothing()
@@ -10395,7 +10373,7 @@ impl ChunkJobs {
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
     /// (D600): the generator's thread waits for the rings to be whole, then a worker searches,
     /// and what it finds comes to what's given back. None where there's no generator.
-    pub fn locate_later(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own Map<i64, KnownStarts>) -> Receiver<Nearest>? {
+    pub fn locate_later(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Receiver<Nearest>? {
         self.start()
         self.start_gen()
         self.flush_pending_gen_time()

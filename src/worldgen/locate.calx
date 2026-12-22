@@ -18,6 +18,7 @@ module worldgen.locate
 import json.tree.{Json, get, parse, as_string}
 import nbt.tag.{Tag}
 import pack.data.{Data}
+import registry.names.{Names}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.regions.{StartsScan}
@@ -25,7 +26,7 @@ import worldgen.biome_manager.{SourceBiomes}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{ElementChecks, Pools}
 import worldgen.pieces.{Start, load_start}
-import worldgen.references.{chunk_key}
+import worldgen.references.{StartsCame, chunk_key}
 import worldgen.sampler.{Program}
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{StructureWorld}
@@ -141,11 +142,24 @@ impl SavedSource for NothingSaved {
     }
 }
 
+/// What a level knows of chunks' starts as a search of it begins.
+pub struct LevelStarts {
+    /// Those it knows, by `chunk_key`.
+    pub chunks: Map<i64, Saved>
+    /// The chunks come to `STRUCTURE_STARTS` this run, of whose region files a look is told only
+    /// what their loads made of them, `after_load`.
+    pub came: StartsCame
+    /// The world's structures, none where they aren't there, as in a test.
+    pub structures: Names?
+}
+
 /// What a search knows of chunks' starts other than by making them, and the looks at those it
 /// doesn't, `StructureCheck`'s (CAL-1190): what the level knows, `known`, then each look from
 /// `source`, kept as vanilla keeps it where it didn't fail, and put in `scans` for the level.
 pub struct SavedLook {
     known: Map<i64, Saved>
+    came: StartsCame = StartsCame()
+    structures: Names? = none
     source: dyn SavedSource
     pub scans: List<(i32, i32, StartsScan)> = List<(i32, i32, StartsScan)>()
 }
@@ -154,6 +168,12 @@ impl SavedLook {
     /// A look that knows `known`, by `chunk_key`, and asks `source` of the rest.
     pub fn new(known: own Map<i64, Saved>, source: own dyn SavedSource) -> SavedLook {
         return SavedLook { known: known, source: source }
+    }
+
+    /// A look that knows what `level` does, and asks `source` of the rest.
+    pub fn of(level: own LevelStarts, source: own dyn SavedSource) -> SavedLook {
+        let LevelStarts { chunks: chunks, came: came, structures: structures } = level
+        return SavedLook { known: chunks, came: came, structures: structures, source: source }
     }
 
     /// A look where nothing's saved.
@@ -177,7 +197,10 @@ impl SavedLook {
         for e in scan.lines {
             logged.push(e.copy())
         }
-        let saved = scan_known(scan)
+        var saved = scan_known(scan, self.structures.copy())
+        if self.came.contains(x, z) {
+            saved = after_load(saved)
+        }
         if not scan.failed {
             self.known.insert(k, saved.copy())
         }
@@ -194,11 +217,12 @@ impl SavedLook {
 }
 
 /// What a look at a chunk's saved starts tells, as `loadStructures` reads its `structures`
-/// (CAL-1190): none where it has no `starts` compound; else each start whose key is an
-/// identifier, `Identifier.tryParse`, and that's a compound, whatever else it holds (CAL-2594),
-/// with its `references`, `getIntOr`, a key that comes again as another spelling of one replacing
-/// it, as `put` does, and what the chunk's load makes of it. A failed look is `Load`.
-pub fn scan_known(scan: StartsScan) -> Saved {
+/// (CAL-1190): none where it has no `starts` compound; else each start whose key is one of the
+/// world's `structures`, `Identifier.tryParse`, any identifier where they aren't given, and that's
+/// a compound, whatever else it holds (CAL-2594), with its `references`, `getIntOr`, a key that
+/// comes again as another spelling of one replacing it, as `put` does, and what the chunk's load
+/// makes of it. A failed look is `Load`.
+pub fn scan_known(scan: StartsScan, structures: Names?) -> Saved {
     if scan.unavailable {
         return Saved.Unavailable
     }
@@ -215,6 +239,12 @@ pub fn scan_known(scan: StartsScan) -> Saved {
         let id = match Identifier.parse(key.copy()) {
             ok(i) => i.to_string(),
             err(_) => continue,
+        }
+        if let names = structures {
+            match names.parse(id.copy()) {
+                ok(_) => {},
+                err(_) => continue,
+            }
         }
         let Tag.Compound(s) = start else continue
         var quiet = List<Entry>()
@@ -243,6 +273,22 @@ pub fn scan_known(scan: StartsScan) -> Saved {
         }
     }
     return Saved.Starts(out)
+}
+
+/// `told`, what a look at a chunk's region file told, once the chunk's come to `STRUCTURE_STARTS`,
+/// where what its load made of it replaces what the look told, `onStructureLoad`: without the
+/// starts the load left out (CAL-2594), and where it failed, those the generator makes (CAL-2595).
+pub fn after_load(told: Saved) -> Saved {
+    let Saved.Starts(list) = told else return told.copy()
+    var kept = List<KnownStart>()
+    for s in list {
+        match s.load {
+            StartLoad.Kept => kept.push(s.copy()),
+            StartLoad.Dropped => {},
+            StartLoad.Remade => return Saved.Made,
+        }
+    }
+    return Saved.Starts(kept)
 }
 
 // The start of the structure `id` among `starts`, none where it isn't there.
@@ -880,11 +926,11 @@ fn nearest_in_rings(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Struc
 // reads it at `STRUCTURE_STARTS` (CAL-526): where a structure not skipped starts there, as
 // `checkStart` finds it can be made there, `CHUNK_LOAD_NEEDED`, or a start `look` knows there that
 // a map search takes a reference to, once it's read: not one its load leaves out (CAL-2594), and
-// where its load fails, those the chunk's made again with (CAL-2595).
+// where its load fails, one the chunk's made again with (CAL-2595). `onStructureLoad` waits for the
+// search to end, so what `look` knew before that read goes for the chunk's other structures too.
 fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, structures: List<usize>, common: Spreading, cx: i32, cz: i32, reference: bool, skip: List<(i32, i32, String)>, reads: mut List<(i32, i32)>, look: mut SavedLook) -> ((i32, i32, i32), usize)? ! Thrown {
     var starts = List<Start>()
     var made = false
-    var remade = false
     for st in structures {
         var skipped = false
         for (sx, sz, id) in skip {
@@ -895,8 +941,7 @@ fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structur
         if skipped {
             continue
         }
-        let known = if remade { Saved.Made } else { look.at(cx, cz, mut w.logged) }
-        match known {
+        match look.at(cx, cz, mut w.logged) {
             Saved.Starts(list) => {
                 let held = start_known(list, s.structures[st].id) else continue
                 if reference and held.references != 0 {
@@ -913,7 +958,6 @@ fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structur
                 if held.load == StartLoad.Dropped {
                     continue
                 }
-                remade = true
             },
             // `CHUNK_LOAD_NEEDED` before the generator's asked, so it's read whatever starts
             // there: as its read fails, it's made as the generator makes it.
