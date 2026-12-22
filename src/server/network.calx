@@ -5255,10 +5255,14 @@ struct SpawnTurn {
     // its time on workers over every wave.
     ask_kinds: [usize; 5] = [0; 5]
     cpu: u64 = 0
+    // The terrain its view read last, let go of as the turn first runs: the last view to do so
+    // frees every chunk in it, which the tick thread needn't wait for (CAL-2768).
+    stale: Shared<MobTerrain>? = none
 }
 
 impl SpawnTurn {
     fn run(mut self, natural: Natural, place: SpawnPlace, audit: bool) {
+        self.stale = none
         while self.next < self.chunks.len() {
             let (i, pos) = self.chunks[self.next]
             if self.chunk == none {
@@ -7296,8 +7300,8 @@ struct HitUnliving {
 // each mob made since; the mobs made in the chunk, for the server to add after it; and the riders
 // made as a mob's finalized, added after it.
 struct SpawnMakingFacts {
-    living: LivingFacts?
-    mobs: MobFacts?
+    living: Shared<LivingFacts>?
+    mobs: Shared<MobFacts>?
     blocking: List<Aabb>
     hard: List<Aabb>
 }
@@ -7536,7 +7540,7 @@ impl MobMaker for MobMaking {
             parts = some(part_ids)
         }
         if let facts = self.spawn_facts {
-            return some(self.make_seeded(facts.value.living!, facts.value.mobs!, kind, type_id, id, seed, parts, x, y, z))
+            return some(self.make_seeded(facts.value.living!.value, facts.value.mobs!.value, kind, type_id, id, seed, parts, x, y, z))
         }
         return some(self.make_seeded(self.lf!, self.facts!, kind, type_id, id, seed, parts, x, y, z))
     }
@@ -7546,7 +7550,7 @@ impl MobMaker for MobMaking {
     fn spawning_at(self, mob: mut Mob, at: SpawnAt) {
         if let shared = self.spawn_facts {
             if let facts = shared.value.mobs {
-                mob.spawning_at(facts, at)
+                mob.spawning_at(facts.value, at)
             }
         } else if let facts = self.facts {
             mob.spawning_at(facts, at)
@@ -7556,7 +7560,7 @@ impl MobMaker for MobMaking {
     fn reads_structures(self, mob: Mob) -> bool {
         if let shared = self.spawn_facts {
             let facts = shared.value.mobs else return false
-            return mob.variant_reads_structures(facts)
+            return mob.variant_reads_structures(facts.value)
         }
         let facts = self.facts else return false
         return mob.variant_reads_structures(facts)
@@ -7660,7 +7664,7 @@ impl Making for MobMaking {
         if let shared = self.spawn_facts {
             if let lf = shared.value.living {
                 var unheard = List<EntitySound>()
-                _ = mob.add_effect(lf, e, mut unheard)
+                _ = mob.add_effect(lf.value, e, mut unheard)
             }
         } else if let lf = self.lf {
             var unheard = List<EntitySound>()
@@ -10437,6 +10441,9 @@ pub struct Network {
     // What making the farm animals reads of the registries, made the first time it's needed
     // (CAL-156).
     mob_facts: MobFacts? = none
+    // A copy of `mob_facts` a split tick's natural spawning reads on every worker, never lent out,
+    // made the first time that needs it (CAL-2768).
+    kept_mob_facts: Shared<MobFacts>? = none
     // Natural spawning's count of a level's mobs and its maker of mobs, while the level's chunks
     // tick (CAL-156).
     spawn_state: SpawnState? = none
@@ -28260,7 +28267,7 @@ impl Network {
         }
         self.spawn_phases.group += lap(ph, mut mark)
         maker.blocking.extend(es.list.blocking())
-        let facts = Shared(SpawnMakingFacts { living: self.living_facts.take(), mobs: self.mob_facts.take(), blocking: maker.blocking, hard: es.list.hard_boxes() })
+        let facts = Shared(SpawnMakingFacts { living: self.shared_living_facts(), mobs: self.shared_mob_facts(), blocking: maker.blocking, hard: es.list.hard_boxes() })
         maker.chickens = es.list.free_chickens()
         self.spawn_phases.facts += lap(ph, mut mark)
         while self.spawn_views.len() <= d {
@@ -28284,10 +28291,11 @@ impl Network {
             let seeds = regions.value.spawn_seeds.remove(id) ?? seed_base.fork(id)
             let local = MobMaking { kinds: maker.kinds.copy(), spawn_facts: some(facts.copy()), ids: IdBlock.stride(last, slot, groups.len()), seeds: seeds, now: maker.now, loot: maker.loot.copy(), chickens: maker.chickens.copy(), dimension: maker.dimension.copy(), moon: maker.moon, peaceful: maker.peaceful }
             var view = self.spawn_views[d].pop() ?? Box(Level.new(0, 0))
+            let stale = view.value.take_stale_terrain(terrain)
             self.levels[d].spawn_view(mut view, terrain, inputs, id)
             let random = regions.value.lend_random(slot, base)
             let turn_state = if active_slots == 1 { state_opt.take()! } else { state_opt!.copy() }
-            turns.push(SpawnTurn { slot: slot, chunks: groups[slot].copy(), categories: masks[slot].copy(), state: turn_state, mobs: mobs_shared.copy(), blocks: view, maker: Box(local), random: random })
+            turns.push(SpawnTurn { slot: slot, chunks: groups[slot].copy(), categories: masks[slot].copy(), state: turn_state, mobs: mobs_shared.copy(), blocks: view, maker: Box(local), random: random, stale: stale })
         }
         es.regions = some(regions)
         self.put_entities(d, es)
@@ -28390,8 +28398,6 @@ impl Network {
         turns = completed
         turns.sort_by(|a, b| a.slot.cmp(b.slot))
         self.world.natural = some(natural)
-        self.living_facts = facts.value.living.copy()
-        self.mob_facts = facts.value.mobs.copy()
         var finished = self.take_entities(d)
         var highest = last
         if let restored = mut finished.regions {
@@ -28886,7 +28892,29 @@ impl Network {
             self.logs.push(Entry.error("The farm animals' variants don't read: {e}"))
         }
         self.mob_facts = some(facts)
+        self.kept_mob_facts = none
         return true
+    }
+
+    // `living_facts` as every worker of a split tick's natural spawning reads them, none where they
+    // aren't made: the kept copy, which is always as they are (CAL-2768).
+    fn shared_living_facts(mut self) -> Shared<LivingFacts>? {
+        let made = self.living_facts != none
+        if made and self.kept_living_facts == none {
+            self.kept_living_facts = some(Shared(self.living_facts.copy()!))
+        }
+        return if made { self.kept_living_facts.copy() } else { none }
+    }
+
+    // `mob_facts`, made if they aren't, as every worker of a split tick's natural spawning reads
+    // them (CAL-2768).
+    fn shared_mob_facts(mut self) -> Shared<MobFacts>? {
+        _ = self.mob_facts_ready()
+        if self.kept_mob_facts == none {
+            let facts = self.mob_facts.copy() else return none
+            self.kept_mob_facts = some(Shared(facts))
+        }
+        return self.kept_mob_facts.copy()
     }
 
     // A chunk whose blocks tick, as `ServerLevel.tickChunk` ticks it (D318). `speed` times, one
@@ -31017,6 +31045,33 @@ impl Network {
         let cx_eb = self.entities[d] else return (0u64, 0usize)
         let es = cx_eb.value else panic("empty es")
         return (es.list.pool_drops, es.list.widest_drops)
+    }
+
+    /// Test-only: the level `d`'s hot rows made where they're missing (`some(true)`) or all taken
+    /// away (`some(false)`), and how many rows have one then (CAL-2768).
+    pub fn hot_rows(mut self, d: usize, made: bool? = none) -> usize {
+        let cx_eb = mut self.entities[d] else return 0
+        let es = mut cx_eb.value else panic("empty es")
+        return es.list.hot_rows(made)
+    }
+
+    /// Test-only: what the walks over the level `d`'s rows find, the mobs that count, the boxes that
+    /// block building, the ID of every entity, and each one's owner, chunk and what it rides or is
+    /// led by, as the barrier places it (CAL-2768).
+    pub fn spawn_walks(self, d: usize) -> (List<(i32, i32, f64, f64, f64, i32)>, List<Aabb>, List<i32>, List<(i32, usize, (i32, i32), i32?)>) {
+        let cx_eb = self.entities[d] else panic("no entities")
+        let es = cx_eb.value else panic("empty es")
+        var placed = List<(i32, usize, (i32, i32), i32?)>()
+        for row in es.list.owned_rows() {
+            let (at, link) = if row.linked { es.list.entity_chunk_and_link(row.id)! } else { ((row.chunk_x, row.chunk_z), none) }
+            placed.push((row.id, row.owner, at, link))
+        }
+        return (es.list.counted(), es.list.blocking(), es.list.unhomed_ids(Map<i32, usize>()), placed)
+    }
+
+    /// Test-only: whether the mob facts workers share are kept (CAL-2768).
+    pub fn shares_mob_facts(self) -> bool {
+        return self.kept_mob_facts != none
     }
 
     /// The level `d`'s mob waves' shares kept between waves, as `Level.terrain_shares` gives them.
@@ -38693,6 +38748,7 @@ impl Network {
         self.shared_moving = none
         self.item_facts = none
         self.mob_facts = none
+        self.kept_mob_facts = none
         self.placing = none
         self.ready_loot = none
         self.refresh_station_loot()
@@ -51006,6 +51062,7 @@ impl Network {
                     self.logs.push(Entry.error("The farm animals' variants don't read: {e}"))
                 }
                 self.mob_facts = some(made)
+                self.kept_mob_facts = none
             }
         }
     }
