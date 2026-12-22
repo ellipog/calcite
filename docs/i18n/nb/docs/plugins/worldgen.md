@@ -32,19 +32,19 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 }
 ```
 
-Registreringen fungerer som beskrevet i [Leverandører](providers.md). Du trenger rettigheten `providers`, `replace: true` og en dimensjons-ID som `minecraft:overworld` som mål, eller `*` for alle dimensjoner. Høyeste prioritet vinner for en dimensjon. Operatøren kan låse valget i `plugins/overrides.toml`.
+Registreringen fungerer som beskrevet i [Leverandører](providers.md). Du trenger rettigheten `providers` og en dimensjons-ID som `minecraft:overworld` som mål, eller `*` for alle dimensjoner. Du trenger også `replace: true`, med mindre registreringen legger et lag rundt trinnene. Høyeste prioritet vinner for en dimensjon. Operatøren kan låse valget i `plugins/overrides.toml`. Uten `stages:` dekker registreringen bare trinnet `terrain`, som fyller inn blokktilstandene, og den kan ikke være et lag.
+
+Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage), 128 for spawnposisjonen og 256 for strukturoppslag. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
 
 ## Når leverandøren kjører {#when-it-runs}
 
-Native leverandører må bygges fra kildekode med arbeidstrådtabellen til SDK-et og stå i `trusted-source-plugins` i stedet for `trusted-plugins`. WASM-leverandører kan kjøre når Wasmtime og direkte terrenggenerering er aktivert. Opptak lagrer terrengresultatene som ble tatt i bruk. Ved avspilling leses disse uten å kalle leverandøren.
+Serveren må bygge native leverandører fra kildekode, med `compile-source-plugins=true` og ID-en i `trusted-source-plugins`, ikke i `trusted-plugins`. Et ferdigbygd native bibliotek kan ikke generere terreng. En WASM-leverandør trenger ingen av disse innstillingene. Opptak lagrer terrengresultatene som ble tatt i bruk. Ved avspilling leses disse uten å kalle leverandøren.
 
 Hvis funksjonen mangler, gir `provider_claim` feilen `unsupported` og pluginen lastes ikke inn. `@override` registrerer leverandøren ved innlasting uansett om funksjonen finnes, så en valgfri leverandør må ha egen registrering. Du kan legge leverandøren i en egen plugin eller beholde alt i én plugin. Implementer i så fall `Part` selv, la `part_target` kalle den genererte leverandørens `part_target` bare når `has_feature(FEATURE_WORLDGEN)` er sann, og videresend `part_call` til den.
 
-En dimensjonsregistrering av den gamle typen erstatter bare `terrain`-trinnet i vanilla, som fyller inn blokktilstandene.
-
 Et lag rundt `initial_mobs` kan beholde eller undertrykke spawning i vanilla og legge til entiteter med `worldgen_add_entity`, men kan ikke undersøke eller endre mobs fra vanilla. Spawning i vanilla skjer fortsatt etter lysberegningen. Entiteter fra leverandøren får vanlige entitets-ID-er og seed-verdier. Ved avspilling brukes avgjørelsen om spawning og entitetene fra opptaket.
 
-En eksplisitt registrering med `worldgen_claim` bruker en trinnmaske. Overflateregler og carvers utgjør ett trinn i masken, `surface_and_carvers`. Vanilla fletter dem sammen, så de kan ikke registreres separat. Et lag som bare videresender til vanilla, må la chunken være som i vanilla.
+I trinnmasken utgjør overflateregler og carvers ett trinn, `surface_and_carvers`. Vanilla fletter dem sammen, så de kan ikke registreres separat. Et lag som bare videresender til vanilla, må la chunken være som i vanilla.
 
 Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppslag. En maske som legger et lag rundt en av dem, gir `bad_argument`.
 
@@ -60,9 +60,9 @@ Bygg de samme dataene fra de samme inndataene. Ikke behold tilstand i native glo
 
 ## Kall {#calls}
 
-Bare `WorldgenCtx` har disse kallene. Kaller du dem via ABI-et fra et annet virkeområde, får du `wrong_scope`. I et kall for verdensgenerering som ikke er et chunktrinn, for eksempel `spawn_position` eller en operasjon for chunklagring når hosten tar dem i bruk, gir kallene for chunktrinn `wrong_phase`.
+Bare `WorldgenCtx` har disse kallene. Kaller du dem via ABI-et fra et annet virkeområde, får du `wrong_scope`. I et kall for verdensgenerering som ikke er et chunktrinn, for eksempel operasjonen `spawn_position`, gir kallene for chunktrinn `wrong_phase`.
 
-| Kall | Resultat | Mulige feil |
+| Kall | Resultat | Regler og feil |
 | --- | --- | --- |
 | `worldgen_stage()` | En `StageInfo` med handlet til verdenen, dimensjonstypen, `chunk_x`, `chunk_z`, verdensverdiene `min_y` og `height` samt `stage`. | |
 | `worldgen_seed()` | En `u64`-seed basert på verdensseeden, pluginens ID, chunken og trinnet. Den er lik hver gang chunken genereres. | |

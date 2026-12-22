@@ -195,7 +195,7 @@ Returns 0 on success.
 
 ## player_kick
 
-Disconnects a player with a reason.
+Disconnects a player with a reason. Not in the host yet: it returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -420,7 +420,7 @@ Returns 0 on success.
 
 ## player_entity
 
-Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. Other entity calls may return `unsupported`.
+Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove` and `entity_nbt_merge`, which return `denied` for a player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -766,7 +766,7 @@ Result: `u32`. The selected hotbar slot index, 0 through 8.
 
 ## player_ban_create
 
-Creates a player ban after a successful global command or scheduled callback. An active ban or another pending change for this player returns conflict.
+Creates a player ban after a successful global command or scheduled callback, and disconnects the player if they're online. An active ban or another pending change for this player returns conflict.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

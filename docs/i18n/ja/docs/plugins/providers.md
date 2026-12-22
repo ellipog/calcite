@@ -28,9 +28,9 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。これがない場合の取得はラップとなり、システムより先に実行され、各操作を `provider_call_next` で次に渡します。[ラップ](#wraps)、[戦闘](#combat)、[ブロックのルール](#block-rules)のとおり、ラップを受け付けるのは `"mob_ai"`、`"combat"`、`"block_rules"`、`"fluid_rules"` だけです。ほかのプロバイダーのラップは失敗するため、プラグインは読み込まれません。
+`@override("name", target:, replace:, priority:, ops:, stages:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。これがない場合の取得はラップとなり、システムより先に実行され、各操作を `provider_call_next` で次に渡します。`"permissions"` と `"auth"` はラップを受け付けません。`"worldgen"` は、[ワールド生成](worldgen.md)のとおり、`stages:` で指定したチャンクのステージに対してだけラップを受け付けます。許可されていないラップは失敗するため、プラグインは読み込まれません。`ops:` は、[戦闘](#combat)のとおり、`"combat"` または `"block_rules"` の取得を一部の操作に限定します。
 
-プロバイダーの取得には `providers` 権限が必要です。この権限はサーバー管理者だけが付与できます。
+プロバイダーの取得には `providers` 権限が必要です。`require-trusted-plugins=true` では、サーバー管理者がプラグインを信頼するか、権限を付与する必要があります。
 
 ```toml
 # plugins/capabilities.toml
@@ -40,7 +40,7 @@ grant = ["providers"]
 
 ## 優先されるプラグイン {#who-wins}
 
-複数のプラグインが同じシステムと対象を取得した場合、`priority` が最も高いものが優先され、同じなら先に読み込まれたプラグインが優先されます。サーバー管理者は `plugins/overrides.toml` で優先するプラグインを指定できます。
+複数のプラグインが同じシステムと対象を取得した場合、`priority` が最も高いものが優先され、同じなら先に読み込まれたプラグインが優先されます。`"permissions"`、`"worldgen"`、`"mob_ai"`、`"combat"`、`"block_rules"` では、サーバー管理者が `plugins/overrides.toml` で優先するプラグインを指定できます。
 
 ```toml
 permissions = "ranks"
@@ -56,10 +56,11 @@ permissions = "ranks"
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`*` かゴールセレクターも Brain も持たない種類に対する `"mob_ai"` の取得、`*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得、または `*` に対する `"block_rules"` の取得は `unsupported`。`"permissions"` または `"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"` または `"block_rules"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
-| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出し（その `sense` と `act`、または `"combat"` か `"block_rules"` の操作）の外、または 1 回の中での 2 回目の呼び出しは `wrong_phase`（`"combat"` の操作では、このあとの `provider_call_vanilla` も含みます）。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"mob_ai"`、`"combat"`、`"block_rules"` の呼び出しの外での、ほかのプロバイダーの取得は `unsupported`。`"combat"` または `"block_rules"` の操作で、その操作の入力全体ではない入力は `bad_layout`。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
+| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`*` かゴールセレクターも Brain も持たない種類に対する `"mob_ai"` の取得、`*` かモブでない種類に対する `"pathfinding"` または `"physics"` の取得、`*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得、`*` に対する `"block_rules"` の取得、またはそれぞれの節に書かれていない対象に対する `"spawning"`、`"fluid_rules"`、`"trades"` の取得は `unsupported`。`auth` 権限なしの `"auth"`、またはサーバー管理者がそのために設定していないプラグインからの `local:identity` は `denied`。`"permissions"`、`"auth"`、`"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、すべてと `local:identity` 以外を対象とする `"auth"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"`、`"pathfinding"`、`"physics"`、`"block_rules"` は `bad_argument`。同じ対象への 2 回目の取得と、すでに取得しているプラグインがある `"auth"` は `conflict`。読み込み後は `wrong_phase`。 |
+| `worldgen_claim(target, mode, priority, stages)` | 取得。マスク `stages` に含まれるワールド生成のステージをラップするか、置き換えます。`@override` の `stages:` が代わりに行います。 | [ワールド生成](worldgen.md#when-it-runs)を参照してください。 |
+| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出しの外、`"mob_ai"` の `goal` の呼び出しの中、または 1 つの操作の中での 2 回目の呼び出しは `wrong_phase`。`"mob_ai"` と `"block_rules"` の操作では、`provider_call_next` と `provider_call_vanilla` をそれぞれ 1 回実行できます。ほかのプロバイダーの操作では、2 つのうちどちらか一方だけを 1 回実行できます。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"permissions"`、`"auth"`、ストレージの取得は `unsupported`。その操作の入力全体ではない入力は `bad_layout`。`"pathfinding"`、`"spawning"`、`"trades"`、`"worldgen"` は、その操作自身の入力をそのまま渡した場合だけ受け付けます。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
 | `provider_call_vanilla(provider, input)` | 連鎖の残りを飛ばした、現在の操作に対するバニラの出力。 | 次のレイヤーによるエラーを除いて `provider_call_next` と同じ。 |
-| `provider_claim_ops(provider, ops)` | なし。[戦闘](#combat)のとおり、`"combat"`、`"block_rules"` または `"fluid_rules"` の取得を `ops` が示す操作（それぞれ `1 << op`）に限定します。`"combat"` と `"block_rules"` では、`@override` の `ops:` が代わりにこの呼び出しを行います。 | ほかのプロバイダーの取得は `unsupported`。取得でないハンドルは `bad_handle`。0 またはプロバイダーにない操作のビットは `bad_argument`。ほかのプラグインの取得は `stale_handle`。読み込み後は `wrong_phase`。 |
+| `provider_claim_ops(provider, ops)` | なし。[戦闘](#combat)のとおり、`"combat"`、`"block_rules"`、`"fluid_rules"`、`"pathfinding"`、`"spawning"`、`"trades"` または `"worldgen"` の取得を `ops` が示す操作（それぞれ `1 << op`）に限定します。`"block_rules"` と、`"combat"` の操作 0 から 3 では、`@override` の `ops:` が代わりにこの呼び出しを行います。`"combat"` の `shield` と `sweep`、およびほかのプロバイダーでは、自分で呼び出してください。 | ほかのプロバイダーの取得は `unsupported`。取得でないハンドルは `bad_handle`。0 またはプロバイダーにない操作のビットは `bad_argument`。ほかのプラグインの取得は `stale_handle`。読み込み後は `wrong_phase`。 |
 | `permission_invalidate()` | なし。キャッシュされたパーミッションの応答がすべて失効し、オンラインのプレイヤーに新しいコマンドツリーが送られます。プレイヤーのランクが変わった後に呼び出してください。 | このプラグインが使用中のパーミッションプロバイダーでない場合、またはパーミッションチェック中に呼び出した場合は `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | なし。[モブのゴール](#mob-goals)のとおり、モブの種類のゴールからゴールを取り除きます。 | `providers` がなければ `missing_capability`。どのバニラのゴールにもない名前は `not_found`。村人など、ゴールで動くモブでない種類は `unsupported`。0 と 1 以外のセレクター、`*` や名前空間付き ID でない対象、-1 より小さい優先度は `bad_argument`。以前の変更が扱っているゴールは `conflict`。読み込み後は `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | なし。ゴールに優先度 `to` を与えます。 | `goal_remove` と同じで、0 より小さい `to` は `bad_argument`。 |
@@ -93,7 +94,7 @@ Java のチャットセッションを持たない認証済みローカルブリ
 
 ## モブの AI {#mob-ai}
 
-`"mob_ai"` プロバイダーは、あるモブの種類の AI ゴールを置き換えるか、[ラップ](#wraps)のとおりラップします。対象は `minecraft:zombie` などの種類の ID です。モブの移動、乗り物の操縦、センサーの実行はバニラが引き続き行います。村人、ピグリン、エンダードラゴンなど、AI がゴールでない種類はまだ取得できません。
+`"mob_ai"` プロバイダーは、あるモブの種類の AI を置き換えるか、[ラップ](#wraps)のとおりラップします。対象は `minecraft:zombie` などの種類の ID です。ゴールで動くモブでは、その AI はゴールです。村人やピグリンのように Brain で動くモブでは、Brain のティックです。このページで「モブのゴールが実行される」と書いているところでは、Brain で動くモブの場合は Brain が実行されます。モブの移動、乗り物の操縦、ゴールで動くモブのセンサーの実行は、バニラが引き続き行います。エンダードラゴンは取得できません。
 
 ```calx
 import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
@@ -193,7 +194,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 パーミッションプロバイダーもレイヤーになれます。連鎖の上流で実行中である、または自分の `act` の中から問い合わせているプラグイン自身であるために今は応答できないチェックは、ノードの既定値を受け取ります。この値はほかの応答と同じく、そのティックの間キャッシュされます。そこで自分の応答が必要なプロバイダーは、ホストに問い合わせず、自分の状態に保持してください。
 
-## Brain のスケジュール
+## Brain のスケジュール {#brain-schedules}
 
 読み込み時に `brain_sensor_edit` と `brain_behavior_edit` を使うと、村人など Brain を持つモブの既存項目を削除したり並べ替えたりできます。AI の登録は不要です。行動の位置はアクティビティ内で指定します。
 
@@ -345,9 +346,9 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 操作 1 の `attack_strength` はプレイヤーとモブの近接攻撃で、対象の被ダメージ処理が始まる前に呼ばれます。対象ではなく攻撃側の種類のチェーンを使います。`damage` は計算済みの基礎ダメージを置き換えます。別に計算されるエンチャントの追加ダメージはバニラのままです。プレイヤーでは `sweep` と `critical` がなぎ払いとクリティカルの判定を上書きし、なぎ払いは置き換え後の基礎ダメージを使います。モブにはその判定がないため、両方のフィールドが入力で 0 になり、応答の値は無視されます。各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md#combat)にあります。
 
-`sweep`（操作 5）は副対象の除外やエンチャントと攻撃強度の補正前の基本ダメージの変更ができます。対象の追加やチームと PvP の規則の回避はできません。
+`sweep`（操作 5）は、条件を満たす副対象ごとにバニラの順序で、攻撃側のチェーンで実行されます。対象を除外するか、エンチャントと攻撃強度の補正前のなぎ払いの基本ダメージを置き換えられます。対象の追加、PvP とチームの規則の回避、ノックバックの変更はできません。防具立てでは、当たるかどうかの判定だけを使います。
 
-操作 4 の `shield` は、使用条件の確認後、アイテムが消耗する前に、防御側プレイヤーのチェーンを使います。防ぐダメージと無効化の基本時間を変更できます。消耗、攻撃側の反応、押し出し、クールダウン、効果音はサーバーが処理します。
+操作 4 の `shield` は、使用条件の確認後、アイテムが消耗する前に、防御側プレイヤーのチェーンを使います。盾が防ぐダメージと、攻撃側の武器が盾を無効化する基本時間を変更できます。消耗、攻撃側の反応、押し出し、クールダウン、効果音はサーバーが処理します。
 
 各操作は、攻撃を受けた種類の連鎖を実行します。まず種類と `*` に対するラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ（その操作を含む種類そのものへの取得があればその中から、なければ `*` への取得から）、最後にバニラが続きます。`plugins/overrides.toml` の `[combat]` は、`"minecraft:zombie" = "tough"` のように、種類または `*` に置き換えを指定します。種類への指定は、その種類そのものを取得しているプラグインがなければ `*` への取得の中から選び、`*` への指定は、そのプラグインが別に取得している種類には適用されません。レイヤーは、部品の `call_next` か `call_vanilla` のどちらか一方で、変更の有無にかかわらず操作の入力全体を渡して、操作を 1 回だけ次に渡します。2 回目の呼び出しは `wrong_phase` になります。バニラの答えはその入力だけから計算されるので、ラップは次に渡す内容を変えることで攻撃を変えられます。`@override` の `ops:`、または `provider_claim_ops` は、取得を一部の操作（それぞれ `1 << op`）に限定します。それ以外の操作では、連鎖はその取得がないものとして実行されます。
 
@@ -387,15 +388,15 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 `random_tick`（操作 1）は `BlockTickCall` を受け取り、同じ `BlockRuleAnswer` を返します。もともとランダムティックの対象となる状態に対してのみ実行されます。カスタムブロックでは、`vanilla` の場合に限りテンプレートに続いて `random_tick` コールバックが実行されます。流体のランダムティックは、ヒット時点の状態に基づいて別に実行されます。
 
-`redstone_power`（操作 2）は対象ブロックの弱い信号または直接信号を読み取ります。入力は `BlockPowerCall` で、`face` は読み取り元からブロックへの方向、`direct` は弱い信号なら 0、直接信号なら 1 です。0 から 15 のリトルエンディアン `i32` を返します。無効な答えはバニラに戻り、バニラは連鎖を実行せずに信号を読み取ります。信号源や導体かどうかは変わらず、ワールド生成時には呼ばれません。この操作だけを取得するには、マスク 4 で `provider_claim_ops` を呼び出します。
+`redstone_power`（操作 2）は対象ブロックの弱い信号または直接信号を読み取ります。入力は `BlockPowerCall` で、`face` は読み取り元からブロックへの方向、`direct` は弱い信号なら 0、直接信号なら 1 です。0 から 15 のリトルエンディアン `i32` を 1 つ返します。取得しても、信号源や導体かどうかは変わらず、ワールド生成時には呼ばれません。この操作だけを取得するには、読み込み時にマスク 4 で `provider_claim_ops` を呼び出します。
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md#block_rules)にあります。
 
-各操作は、ブロックの連鎖を実行します。まずラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ、最後にバニラが続きます。`plugins/overrides.toml` の `[block_rules]` は、`"minecraft:redstone_lamp" = "steady"` のように、ブロックに置き換えを指定します。レイヤーは、部品の `call_next` と `call_vanilla` をそれぞれ最大 1 回だけ呼び出せます。隣接更新に対するバニラの答えは `vanilla` で、バニラのコードは連鎖が戻った後に実行されるので、すべての操作を次に渡す連鎖は何も変えません。ティックでは、その開始時点で有効なプラグインの取得が実行されます。
+各操作は、ブロックの連鎖を実行します。まずラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ、最後にバニラが続きます。`plugins/overrides.toml` の `[block_rules]` は、`"minecraft:redstone_lamp" = "steady"` のように、ブロックに置き換えを指定します。レイヤーは、部品の `call_next` と `call_vanilla` をそれぞれ最大 1 回だけ呼び出せます。隣接更新に対するバニラの答えは `vanilla` で、ブロックのコードは連鎖が戻った後に実行されます。信号に対するバニラの答えは、連鎖にもう一度入らずに、ブロックの現在のバニラの信号を読み取ります。すべての操作を次に渡す連鎖は何も変えません。ティックでは、その開始時点で有効なプラグインの取得が実行されます。
 
 操作は更新の途中にサーバーのスレッドで実行され、読み取りだけを行います。何かを変更する関数は `wrong_phase` を返し、`service_call` と `event_fire` は `denied` を返します。ブロックの読み取りは、更新の時点のワールドのライブの値です。`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。
 
-呼び出しがフォールトした、時間切れになった、エラーを返した、または範囲外の答えを返した場合、その更新にはバニラの答えが使われます。範囲外とは、`BlockRuleAnswer` でない、未知のアクションを持つ、またはサーバーにない状態への `set` である答えです。
+呼び出しがフォールトした、時間切れになった、エラーを返した、または範囲外の答えを返した場合、その更新または信号の読み取りにはバニラの答えが使われます。隣接更新での範囲外とは、`BlockRuleAnswer` として正しくない、未知のアクションを持つ、またはサーバーにない状態への `set` である答えです。信号では、0 から 15 の `i32` 1 つ以外のすべてです。プラグインのティックの予算が尽きると、回路はティックの途中でバニラの信号に戻ることがあります。
 
 ## 流体のルール {#fluid-rules}
 
@@ -407,11 +408,9 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 ## 経路探索 {#pathfinding}
 
-`provider_call_vanilla` または最後のクレームでの `provider_call_next` は、経路ではなくバニラを示す 1 バイトの `0` を返します。プラグインはこのマーカーをそのまま返すか置き換えられますが、バニラの経路を調べたり変更したりすることはできません。チェーンの終了後、最終応答がマーカーの場合、呼び出しが失敗した場合、または応答が無効な場合、サーバーはカスタムコストなしのバニラ探索を 1 回だけ実行します。有効な置換では探索を実行しません。`node_cost` は `find_path` が処理しない探索にのみ適用します。
+モブの種類ごとに `pathfinding` を置換またはラップできます。`provider_claim_ops` で `find_path`、`node_cost`、または両方を選びます。`find_path` は件数フィールドなしで、1 件以上の目標を連続した `BlockPos` として受け取ります。目標が 1 つの場合のレイアウトは変わりません。置換経路の最後の地点にマンハッタン距離で最も近い目標を採用し、同距離なら入力で先の目標を選びます。`node_cost` は引き続き単一目標の探索にのみ適用します。
 
-モブの種類ごとに `pathfinding` を置換またはラップできます。`provider_claim_ops` で `find_path`、`node_cost`、または両方を選びます。`find_path` は件数フィールドなしで、1 件以上の目標を連続した `BlockPos` として受け取ります。置換経路の最後の地点にマンハッタン距離で最も近い目標を採用し、同距離なら入力で先の目標を選びます。`node_cost` は引き続き単一目標の探索にのみ適用します。
-
-`find_path` は順番に並べた `BlockPos` の経由点を返し、経路がなければ空の応答を返します。`node_cost` は候補ノードのバニラのペナルティを置き換えます。負の値でノードは通行不可になります。委譲するには、元の入力で `provider_call_next` または `provider_call_vanilla` を呼びます。
+`find_path` は順番に並べた `BlockPos` の経由点を返し、経路がなければ空の応答を返します。次の取得に委譲するには、元の入力で `provider_call_next` を呼びます。`provider_call_vanilla` と、最後の取得での `provider_call_next` は、経路ではなくバニラを示すマーカーとして 1 バイトの 0 を返します。プラグインはこのマーカーをそのまま返すか置き換えられますが、バニラの経路を調べたり変更したりすることはできません。連鎖の終了後、最終応答がマーカーの場合、呼び出しがフォールトした場合、または応答が無効な場合、サーバーはカスタムコストなしのバニラ探索を 1 回だけ実行します。有効な置換では探索を実行しません。`node_cost` は `find_path` が処理しない探索のコストだけを決めます。候補ノードのバニラのマルスを置き換え、負の答えでノードは通行不可になります。
 
 ## プロバイダー {#providers}
 
@@ -419,8 +418,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 | プロバイダー | 機能 | 操作 | 対象範囲 |
 | --- | --- | --- | --- |
-| `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。ストア内のファイルには `storage_file_read_at`、`storage_file_write_at`、`storage_file_size` を使えます。`storage_current_handle` は、どのストレージ呼び出しでもストアハンドルを返します。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
+| `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure`、3 `init`、4 `shutdown` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | チャンク全体を扱う古いストレージ操作。取得はできません。プラグインがワールドのストレージを提供するには、代わりに `storage_claim` を使います。そのストア内のファイルには `storage_file_read_at`、`storage_file_write_at`、`storage_file_size` を使えます。`storage_current_handle` は、どのストレージ呼び出しでもストアハンドルを返します。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然スポーンと特殊スポーン。 |
@@ -437,7 +436,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`attack_strength`、`invulnerability`、`knockback`、`shield`、`sweep` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed`、`random_tick` と `redstone_power` だけです。
+現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。これらのプロバイダーの操作はすべて呼び出されます。`stages:` なしで行った `"worldgen"` の取得は、`terrain` ステージだけを対象にします。
 
 `natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。トロッコとチャンク生成時のスポーンは対象外です。
 

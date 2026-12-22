@@ -68,7 +68,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_teleport
 
-Solicita o teletransporte de uma entidade. Se sair da região, a transferência ocorre na barreira. Chamadas regionais normais enfileiram esta operação.
+Solicita o teletransporte de uma entidade. Se sair da região, a transferência ocorre na barreira. Chamadas regionais normais enfileiram esta operação. Retorna `denied` em um manipulador de `player_teleport`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_set_velocity
 
-Define a velocidade de uma entidade. Disponível para o mob que está agindo em `act` de `mob_ai` e em `start`, `stop` e `tick` de um objetivo. Aplica junto com as outras ordens antes do movimento. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
+Define a velocidade de uma entidade. Disponível para o mob que está agindo em `act` de `mob_ai` e em `start`, `stop` e `tick` de um objetivo. Aplica junto com as outras ordens antes do movimento. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, e `denied` em uma chamada `mob_ai` para qualquer entidade que não seja o mob dela. Chamadas regionais normais aceitam qualquer entidade da região e enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_damage
 
-Causa dano a uma entidade seguindo as regras do jogo base e os provedores de combate. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno, como em `/damage`. O dano não é atribuído a um jogador: se o atacante for um jogador ou um animal domesticado ou cavalo com dono, retorna `bad_argument`. Se um jogador feriu o mob nos últimos 100 ticks, a morte ainda conta para ele, como em `/damage` no jogo base. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
+Causa dano a uma entidade seguindo as regras do jogo base e os provedores de combate. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno, como em `/damage`. O dano não é atribuído a um jogador: se o atacante for um jogador ou um animal domesticado ou cavalo com dono, retorna `bad_argument`. Se um jogador feriu o mob nos últimos 100 ticks, a morte ainda conta para ele, como em `/damage` no jogo base. Retorna `wrong_phase` em `sense` e `goal`, e `denied` em uma chamada `mob_ai` para qualquer entidade que não seja o mob dela. Chamadas regionais normais aceitam qualquer entidade da região e enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_heal
 
-Cura uma entidade viva até sua vida máxima. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
+Cura uma entidade viva até sua vida máxima. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, e `denied` em uma chamada `mob_ai` para qualquer entidade que não seja o mob dela. Chamadas regionais normais aceitam qualquer entidade da região e enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_add_effect
 
-Aplica um efeito de status a uma entidade viva. Disponível em `act` de `mob_ai` para o mob que está agindo, com efeito no retorno, como em `/effect give`. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
+Aplica um efeito de status a uma entidade viva. Disponível em `act` de `mob_ai` para o mob que está agindo, com efeito no retorno, como em `/effect give`. Retorna `wrong_phase` em `sense` e `goal`, e `denied` em uma chamada `mob_ai` para qualquer entidade que não seja o mob dela. Chamadas regionais normais aceitam qualquer entidade da região e enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_remove_effect
 
-Retira um efeito de status de uma entidade viva. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
+Retira um efeito de status de uma entidade viva. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, e `denied` em uma chamada `mob_ai` para qualquer entidade que não seja o mob dela. Chamadas regionais normais aceitam qualquer entidade da região e enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

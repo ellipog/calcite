@@ -98,7 +98,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 
 ## Tokens de contexto {#context-tokens}
 
-O token de contexto é um `u64` emitido pelo host a cada invocação: o slot nos bits 0 a 31, seu número de série nos bits 32 a 55, o escopo (1 região, 2 global, 3 geração de mundo, 4 rede) nos bits 56 a 59 e os sinalizadores nos bits 60 a 63, sendo o bit 60 a marca da fase de carregamento. Toda função o recebe primeiro. Um token diferente daquele emitido para uma invocação ativa resulta em `stale_context`.
+O token de contexto é um `u64` emitido pelo host a cada invocação: o slot nos bits 0 a 31, seu número de série nos bits 32 a 55, o escopo (1 região, 2 global, 3 geração de mundo, 4 rede, 5 armazenamento) nos bits 56 a 59 e os sinalizadores nos bits 60 a 63, sendo o bit 60 a marca da fase de carregamento. Toda função o recebe primeiro. Um token diferente daquele emitido para uma invocação ativa resulta em `stale_context`.
 
 ## Identificadores {#handles}
 
@@ -143,7 +143,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 
 ## Capacidades {#capabilities}
 
-O plugin solicita capacidades em `plugin.toml`. As concedidas mediante solicitação não exigem mais nada. As demais precisam ser concedidas pelo operador em `plugins/capabilities.toml` (D15).
+O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, exceto as que o operador lista em `deny` em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, as concedidas mediante solicitação não exigem mais nada. As demais exigem que o operador as conceda ali ou, para todas menos seis, que confie no plugin com `trusted-plugins` (D15, D2514).
 
 | Capacidade | Bit | Concedida mediante solicitação | Permite |
 | --- | --- | --- | --- |
@@ -165,14 +165,14 @@ O plugin solicita capacidades em `plugin.toml`. As concedidas mediante solicita�
 | `raw_packets` | 15 | não | Lê, altera e cancela os pacotes brutos enviados e recebidos pelos clientes, envia pacotes brutos e altera os handshakes. |
 | `auth` | 16 | não | Decide o login como provedor de autenticação. |
 | `modded_clients` | 17 | não | Registra canais de payload personalizado e tarefas de configuração, envia payloads personalizados, remapeia IDs de registros por conexão, registra itens sem `base` que só clientes com mods exibem, registra blocos que aparecem de outra forma para clientes vanilla e registra entidades cujas dimensões diferem das do seu `template` vanilla. |
-| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Requer concessão explícita, mesmo para plugins confiáveis. |
+| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
 | `management_rpc` | 19 | não | Registra métodos na API JSON-RPC do servidor de gerenciamento. Os clientes os chamam com o segredo de gerenciamento. |
 | `moderation` | 20 | não | Lê, cria e remove condicionalmente banimentos de jogadores. |
-| `mine_as_player` | 21 | não | Solicita outras ações de mineração no modo sobrevivência depois que o jogador minera um bloco. |
-| `protect_mining` | 22 | não | Veta a mineração antes da remoção do bloco. Requer concessão explícita do operador, mesmo para plugins de confiança. |
-| `action_audit` | 23 | não | Consultar os dados das entidades de bloco e dos inventários nos registros de ações e vetar a mineração antes da simulação. Até plugins confiáveis precisam de uma concessão explícita. |
-| `udp_listen` | 24 | não | Escutar datagramas UDP ao vivo e responder a remetentes recentes. Mesmo plugins confiáveis precisam de permissão explícita. |
-| `mine_from_origin` | 25 | não | Permite que `try_break_as_player` atinja blocos fora do alcance normal a até 16 blocos da extração original. O operador deve conceder explicitamente `mine_as_player` e `mine_from_origin`, mesmo a plugins confiáveis. |
+| `mine_as_player` | 21 | não | Solicita outras ações de mineração no modo sobrevivência depois que o jogador minera um bloco. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
+| `protect_mining` | 22 | não | Veta a mineração antes da remoção do bloco. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
+| `action_audit` | 23 | não | Consultar os dados das entidades de bloco e dos inventários nos registros de ações e vetar a mineração antes da simulação. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
+| `udp_listen` | 24 | não | Escutar datagramas UDP ao vivo e responder a remetentes recentes. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
+| `mine_from_origin` | 25 | não | Permite que `try_break_as_player` atinja blocos fora do alcance normal a até 16 blocos da extração original. Também requer `mine_as_player`. Com `require-trusted-plugins=true`, as duas requerem concessões explícitas, mesmo para plugins confiáveis. |
 
 ### Importações por capacidade {#imports-by-capability}
 

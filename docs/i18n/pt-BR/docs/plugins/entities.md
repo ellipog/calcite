@@ -49,26 +49,64 @@ A chamada falha com `stale_handle` para uma entidade que não encontra e com `ou
 
 ## Chamadas {#calls}
 
+Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para uma que não existe mais e com `bad_handle` para um handle que não é de uma entidade. As chamadas que alteram algo exigem `world_write`, e uma entidade que uma chamada cria pode ser alterada mais adiante nessa mesma chamada.
+
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region`, `bad_argument`. |
-| `entity_spawn(world, kind, at, nbt)` | Enfileira a invocação na região e retorna seu handle. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove(entity)` | Remove uma entidade que não seja um jogador sem matá-la nem soltar itens. | `denied`, `stale_handle`, `out_of_region`. |
-| `entity_teleport(entity, to)` | Teletransporta uma entidade local. Se um jogador sai da região, a transferência passa pela barreira. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_set_velocity(entity, velocity)` | Define a velocidade. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_damage(entity, amount, source, attacker)` | Causa dano conforme as regras do servidor. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_heal(entity, amount)` | Cura até a vida máxima. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Aplica um efeito. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove_effect(entity, effect)` | Remove um efeito. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `stale_handle`, `out_of_region`. |
-| `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. Exige `world_write`. | `stale_handle`, `out_of_region`, `denied`. |
+| `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region` quando algum chunk da caixa está fora da região. `bad_argument` para uma caixa com os cantos invertidos ou com mais de 1024 chunks. |
+| `entity_spawn(world, kind, at, nbt)` | Enfileira a invocação na região, como `/summon` faz, e retorna seu handle. `nbt` é um composto NBT com dados extras, ou vazio. | `denied` para um tipo que não pode ser invocado, ou um que a dificuldade pacífica não permite. `bad_argument` para uma posição fora do mundo ou um `nbt` com `Passengers`. `out_of_region`. `wrong_phase` em uma chamada `mob_ai`, e em um handler de `"player_death"` quando a morte acontece durante o tick das entidades. |
+| `entity_remove(entity)` | Remove uma entidade que não seja um jogador sem matá-la nem soltar itens. | `denied` para um jogador. `out_of_region`. |
+| `entity_teleport(entity, to)` | Teletransporta uma entidade local. Se um jogador sai da região, a transferência passa pela barreira. | `bad_argument` para uma posição fora do mundo ou um ângulo que não é finito. `bad_handle` ou `stale_handle` para o mundo. `denied` em um handler de `"player_teleport"`. `out_of_region`. |
+| `entity_set_velocity(entity, velocity)` | Define a velocidade, em blocos por tick. | `bad_argument` para um eixo que não é finito ou passa de 10 em qualquer sentido. `out_of_region`. |
+| `entity_damage(entity, amount, source, attacker)` | Causa dano conforme as regras do servidor, como `/damage` faz. `source` é um tipo de dano e `attacker`, um mob desta região, ou o handle nulo para nenhum. A morte não é creditada a nenhum jogador, embora um mob que um jogador feriu nos últimos 100 ticks ainda conte como morto por ele. | `bad_argument` para uma quantidade negativa ou não finita, um `source` que não é um tipo de dano, ou um atacante que é um jogador ou um animal domesticado com dono. `out_of_region`. |
+| `entity_heal(entity, amount)` | Cura até a vida máxima. | `bad_argument` para uma quantidade negativa ou não finita. `out_of_region`. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Aplica um efeito. `duration` é em ticks, ou -1 para não ter fim. `flags`: 1 ambiente, 2 mostra partículas, 4 mostra o ícone. | `bad_argument` para uma duração igual a 0 ou abaixo de -1, um amplificador fora de 0 a 255 ou outra flag. `out_of_region`. |
+| `entity_remove_effect(entity, effect)` | Remove um efeito. | `bad_argument` para algo que não é um efeito. `out_of_region`. |
+| `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `out_of_region`. `budget_exceeded` acima de 1 MiB. |
+| `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. | `denied` para um jogador. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um composto. `out_of_region`. `budget_exceeded` acima de 1 MiB. |
+
+As alterações também retornam `wrong_phase` onde uma chamada não pode alterar entidades, como em uma verificação de permissão. Em uma chamada `"mob_ai"`, as feitas em uma entidade que já existe só funcionam com o mob que age ([IA de mobs](providers.md#mob-ai)).
 
 A leitura inclui o NBT de jogadores e as chaves mantidas por entidades personalizadas. A mesclagem preserva o UUID da entidade e, assim como o comando, não pode alterar jogadores. Seletores aceitam tipos registrados, por exemplo `@e[type=my_plugin:wisp]`. Uma chave mantida com o mesmo nome de um campo de dados personalizado fornece o valor do campo se for compatível com seu codec.
 
+Este plugin faz brilhar todo mob a até 8 blocos de um sino em que um jogador clica:
+
+```calx
+import calcite.{AbiError, BlockBox, BlockPos, Entity, REGISTRY_MOB_EFFECT, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bellglow", name: "Bell glow", version: "0.1.0")
+pub struct BellGlow {
+    ring: Ring
+}
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+
+@on("player_interact_block")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let here = try ctx.player_location(player)
+    let world = World { raw: here.world }
+    let clicked = try ctx.block_state_name(try ctx.block_get(world, at))
+    if not clicked.starts_with("minecraft:bell") { return }
+    let glowing = try ctx.id_resolve(REGISTRY_MOB_EFFECT, String("minecraft:glowing"))
+    let box = BlockBox { min_x: at.x - 8, min_y: at.y - 8, min_z: at.z - 8, max_x: at.x + 8, max_y: at.y + 8, max_z: at.z + 8 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & LIVING == 0 or near.flags & PLAYER != 0 { continue }
+        try ctx.entity_add_effect(Entity { raw: near.entity }, glowing, 200, 0, 0)
+    }
+}
+```
+
+Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
+
 ## Tipos de entidade personalizados {#custom-entity-types}
 
-Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela ainda não se move sozinha. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
+Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
 
 Um cliente que conhece o tipo personalizado pelo seu [remapeamento](raw-packets.md#registry-remapping) recebe esse tipo. Os demais recebem o `template` do vanilla em `add_entity`, ou não recebem a entidade se ele for omitido. Sem `modded_clients`, `width`, `height` e `eye_height` devem coincidir com os do modelo, ou o registro retorna `bad_argument`. Um slot de `data` dentro do modelo deve usar o mesmo serializador naquele índice; slots além do modelo não são enviados a clientes vanilla. Os salvamentos mantêm o ID do tipo personalizado.
 

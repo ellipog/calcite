@@ -60,7 +60,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 }
 ```
 
-O plugin solicita `modded_clients` em `plugin.toml`, que o operador concede em `plugins/capabilities.toml`. Um cliente com o mod recebe um byte, a versão do mod no servidor, e todo cliente segue para o jogo. O SDK ainda não tem atributo para chamadas net, então a parte implementa `Part` à mão.
+O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugins=true`, o operador também precisa concedê-la em `plugins/capabilities.toml`. Um cliente com o mod recebe um byte, a versão do mod no servidor, e todo cliente segue para o jogo. O SDK ainda não tem atributo para chamadas net, então a parte implementa `Part` à mão.
 
 ## O escopo net {#the-net-scope}
 
@@ -77,9 +77,11 @@ Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçam
 | Chamadas | Capacidade | Recurso |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
-Nenhuma das duas capacidades é concedida mediante solicitação. Uma chamada sem sua capacidade falha com `missing_capability`. O host só oferece o recurso `raw_packets` a um plugin cujo `plugin.toml` liste os protocolos para os quais ele foi feito, então, sem essa lista, as chamadas de pacotes brutos falham com `unsupported`.
+`connection_player` não precisa de capacidade. A [referência](../../../../../docs/plugins/api/net.md) (em inglês) indica a capacidade de cada chamada de conexão e de frame que um tradutor de protocolo usa.
+
+Com `require-trusted-plugins=true`, nenhuma das duas capacidades é concedida mediante solicitação. Uma chamada sem sua capacidade falha com `missing_capability`. O host só oferece o recurso `raw_packets` a um plugin cujo `plugin.toml` liste os protocolos para os quais ele foi feito, então, sem essa lista, as chamadas de pacotes brutos falham com `unsupported`.
 
 ## IDs de pacote e versões de protocolo {#packet-ids-and-protocol-versions}
 

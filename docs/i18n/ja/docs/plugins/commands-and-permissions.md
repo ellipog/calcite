@@ -101,6 +101,51 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 `arg_` で始まるヘルパーは、指定されなかった引数には `none` を返し、その型として読み取れない引数には `Text` で失敗します。
 
+### 仕様 {#the-spec}
+
+仕様を使うと、複数の語からなるパスや範囲のある数値など、`@command` ではできないこともコマンドに持たせられます。仕様は NBT コンパウンドです：
+
+| キー | 内容 |
+| --- | --- |
+| `path` | コマンドのリテラルの語のリスト。1 から 8 個。 |
+| `args` | 引数のリスト。最大 16 個。 |
+| `optional_from` | 省略できる最初の引数のインデックス。省略できる引数がなければ引数の数。 |
+| `permission` | 必要なノード、または空の文字列。 |
+| `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`。 |
+
+各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
+
+`props` はパーサーによって異なります：
+
+- `integer`、`long`、`float`、`double` は、パーサー自身の型の `min` と `max` を受け取ります。どちらも有限で、`min` は `max` 以下でなければなりません。範囲外の数値は、送信前にクライアントが拒否します。
+- `entity` は、バイトの `single`（一致は 1 つだけ）と `players`（プレイヤーのみ）を受け取ります。
+- `resource` は、ID が属していなければならないレジストリ `registry` を受け取ります。
+
+次の部品は、個数が 1 から 64 の `/kit give <player> <count>` を登録します：
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.kit.{Part, arg_spec, command_spec}
+import std.nbt.{Tag}
+
+pub struct KitCommand {}
+
+impl Part for KitCommand {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var who = LinkedMap<String, Tag>()
+        who.insert(String("single"), Tag.Byte(1))
+        who.insert(String("players"), Tag.Byte(1))
+        var limits = LinkedMap<String, Tag>()
+        limits.insert(String("min"), Tag.Int(1))
+        limits.insert(String("max"), Tag.Int(64))
+        let args: List<Tag> = [arg_spec("player", String("entity"), who, false), arg_spec("count", String("integer"), limits, false)]
+        _ = try ctx.command_register(command_spec(["kit", "give"], args, 2, String("kits.give"), "region"))
+    }
+}
+```
+
+その後、Homes サンプルと同じように、部品の `part_call` が呼び出しを処理します。
+
 ## パーミッションノード {#permission-nodes}
 
 `@permission("node")` は空の構造体に付け、読み込み時にノードを登録します。構造体には `node()` と、`permission_check` を呼び出す `check(ctx, player)` が追加されます。ノードは 1 から 128 バイトの小文字の英字、数字、`_`、`-` からなり、`homes.use` や `homes.admin.reload` のようにドットで区切った部分で構成されます。
@@ -123,12 +168,13 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 文字の小文字の英字、数字、`_`、`-`、`.` でない語、17 個以上の引数、同じ名前の 2 つの引数、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
+| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 文字の小文字の英字、数字、`_`、`-`、`.` でない語、17 個以上の引数、同じ名前の 2 つの引数、名前が 16 文字を超える `message` 引数、パーサーに合わない範囲、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
 | `command_reply(text, failure)` | 現在のコマンドを実行した相手に応答します。`failure` が true の場合は赤字です。`text` は NBT のテキストコンポーネントです。応答は呼び出しが戻ったときに順番に送られ、呼び出しが失敗した場合は破棄されます。リージョンまたはグローバルインスタンス。 | `text` がテキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
-| `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。グローバルインスタンス。サーバー管理者だけが付与する `console` が必要です。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
+| `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。グローバルインスタンス。`console` が必要です。この権限はあらゆるコマンドを実行できるため、`require-trusted-plugins=true` の場合は、サーバー管理者が[付与する](capabilities-and-budgets.md#capabilities)か、プラグインを信頼する必要があります。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
+| `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 
-読み込み時に `permission_register_namespace("homes.warp", granted_to)` を呼ぶと、後で作る `homes.warp.spawn` などのワープ用ノードに既定値を設定できます。接頭辞には自分のプラグイン ID またはその配下のドット区切りのノードを使います。接頭辞そのものは付与されません。プロバイダーの明示的な回答、完全一致の登録、最長一致の名前空間の順に優先されます。
+複数が当てはまる場合は、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
 
 リファレンス（英語）：[コマンド](../../../../../docs/plugins/api/command.md)、[パーミッション](../../../../../docs/plugins/api/permission.md)。

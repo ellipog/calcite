@@ -15,43 +15,80 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | NBT コンパウンドから `VIRTUAL_KIND_*` の種類のオブジェクトを作成します。まだ誰にも表示されません。リージョンまたはグローバルインスタンス。 | 作られていない種類なら `unsupported`、`spec` をデコードできなければ `bad_layout`、種類の規則に反すれば `bad_argument`、プラグインのオブジェクトが 4096 個を超えるか、すべてのプラグインのオブジェクトが共有する 128 MiB を超えると `denied`。 |
-| `virtual_update(object, spec)` | `spec` にあるフィールドを変更し、オブジェクトを見ているプレイヤーに再送信します。リージョンまたはグローバルインスタンス。 | `bad_layout`、`bad_argument`、プレイヤーの上限か、すべてのプラグインのオブジェクトが共有する 128 MiB を超えると `denied`。 |
-| `virtual_show(object, player)` | 呼び出し元のリージョンにいるプレイヤーにオブジェクトを表示します。もう一度表示しても何も起きません。 | プレイヤーが退出していれば `stale_handle`、その上限か、すべてのプラグインのオブジェクトが共有する 128 MiB を超えると `denied`。 |
-| `virtual_hide(object, player)` | 呼び出し元のリージョンにいるプレイヤーからオブジェクトを隠します。もう一度隠しても何も起きません。 | プレイヤーが退出していれば `stale_handle`。 |
+| `virtual_create(kind, spec)` | NBT コンパウンドから `VIRTUAL_KIND_*` の種類のオブジェクトを作成します。まだ誰にも表示されません。リージョンまたはグローバルインスタンス。 | 作られていない種類なら `unsupported`、`spec` をデコードできなければ `bad_layout`、種類の規則に反すれば `bad_argument`、プラグインのオブジェクトが 4096 個を超えるか、すべてのプラグインのオブジェクトが共有する 128 MiB を超えると `denied`、サーバーにないワールドなら `not_found`、`mob_ai` の呼び出しの中では `wrong_phase`。 |
+| `virtual_update(object, spec)` | `spec` にあるフィールドを変更し、オブジェクトを見ているプレイヤーに再送信します。リージョンまたはグローバルインスタンス。 | `bad_layout`、`bad_argument`、サーバーにないワールドなら `not_found`、プレイヤーの上限か、すべてのプラグインのオブジェクトが共有する 128 MiB を超えると `denied`。 |
+| `virtual_show(object, player)` | 呼び出し元のリージョンにいるプレイヤーにオブジェクトを表示します。もう一度表示しても何も起きません。 | プレイヤーが退出していれば `stale_handle`、別の場所にいるプレイヤーなら `out_of_region`、その上限か、すべてのプラグインのオブジェクトが共有する 128 MiB を超えるか、ほかのプレイヤーが見ているダイアログなら `denied`。 |
+| `virtual_hide(object, player)` | 呼び出し元のリージョンにいるプレイヤーからオブジェクトを隠します。もう一度隠しても何も起きません。 | プレイヤーが退出していれば `stale_handle`、別の場所にいるプレイヤーなら `out_of_region`。 |
 | `virtual_destroy(object)` | オブジェクトを見ているすべてのプレイヤーからオブジェクトを取り除きます。リージョンまたはグローバルインスタンス。 | |
 
 どの呼び出しも、そのプラグインのオブジェクトではないハンドルには `bad_handle`、すでに破棄されたものには `stale_handle` で失敗します。
 
 1 回のプラグイン呼び出し（ハンドラー、タスク、コマンド）でオブジェクトに加えられる変更は最大 16384 個で、変更が関わる偽のブロックは合計で最大 1048576 個です。spec のブロックは 1 回数え、オブジェクトの表示、非表示、変更、破棄でプレイヤーに送るたびにもう 1 回数えます。どちらかを超える変更は `denied` で失敗します。ただし、1 回の呼び出しの最初の変更は関わるブロック数にかかわらず実行されるので、多くのプレイヤーに表示されたオブジェクトもいつでも変更や破棄ができます。
 
-すべてのプラグインのオブジェクトは合計 128 MiB を共有するため、あるプラグインのオブジェクトがほかのプラグインの分を使い切ることがあります。オブジェクトはホットリスタートが引き継ぐ分で数えます。偽のブロックは 1 個 16 バイト、偽のエンティティとホログラムはそのフィールド（256 KiB の上限で数えるのと同じバイト）、表示しているプレイヤー 1 人につき 16 バイト、それにワールド名とプラグイン ID と 32 バイトです。作成、表示、オブジェクトを大きくする更新のうち、合計を超えるものは `denied` で失敗し、サーバーはそのプラグインの名前を挙げた警告を、プラグインごとに 1 分に 1 回まで記録します。破棄、非表示、オブジェクトを小さくする更新をすると、その分が空きます。
-
-チェスト（`minecraft:generic_9x1` から `minecraft:generic_9x6`）、`minecraft:anvil`、`minecraft:hopper` を開けます。返されたハンドルで、開く呼び出し中にスロットを設定できます。`inventory_click` は読み取り専用のスナップショットを渡します。クリックしてもメニューやプレイヤーのアイテムは移動せず、閉じるとカーソルが復元されます。
-
-仮想メニューでは、ウィンドウとメニューの状態が現在のものと一致する場合にのみ `inventory_click` が発生します。2 回目のクリックが 1 回目のクリック前の状態で届くと、Calcite はハンドラーを再度呼び出さず、メニューの内容とカーソル上のアイテムを再送します。
+すべてのプラグインのオブジェクトは合計 128 MiB を共有するため、あるプラグインのオブジェクトがほかのプラグインの分を使い切ることがあります。オブジェクトはホットリスタートが引き継ぐ分で数えます。偽のブロックは 1 個 16 バイト、偽のエンティティとホログラムはそのフィールド（256 KiB の上限で数えるのと同じバイト）、ボスバー、スコアボード、タブリストの項目、ダイアログもそのフィールド、ボーダーは 64 バイト、表示しているプレイヤー 1 人につき 16 バイト、それにワールド名とプラグイン ID と 32 バイトです。作成、表示、オブジェクトを大きくする更新のうち、合計を超えるものは `denied` で失敗し、サーバーはそのプラグインの名前を挙げた警告を、プラグインごとに 1 分に 1 回まで記録します。破棄、非表示、オブジェクトを小さくする更新をすると、その分が空きます。
 
 呼び出しの変更はその呼び出しが戻った時点で有効になり、プレイヤーにはその tick の終わりに送られます。同じ呼び出しの中の後続の呼び出しはすでにその変更を見るので、1 つのコマンドの中でオブジェクトを作成し、表示し、破棄できます。呼び出しがフォールトした場合、その変更はどれも残りません。
 
 ## 種類 {#kinds}
 
-| 種類 | 内容 | 動作 |
-| --- | --- | --- |
-| `VIRTUAL_KIND_FAKE_BLOCK` | 本物の代わりに表示されるブロック。 | はい |
-| `VIRTUAL_KIND_FAKE_ENTITY` | エンティティ。ディスプレイエンティティを含みます。 | はい |
-| `VIRTUAL_KIND_HOLOGRAM` | ある位置に浮かぶ数行のテキスト。 | はい |
-| `VIRTUAL_KIND_BOSS_BAR` | ボスバー。 | はい |
-| `VIRTUAL_KIND_SCOREBOARD` | サイドバーまたはチーム。 | はい |
-| `VIRTUAL_KIND_TAB_LIST` | タブリストの項目 1 つ。 | はい |
-| `VIRTUAL_KIND_DIALOG` | ダイアログ画面。 | はい |
-| `VIRTUAL_KIND_CAMERA` | プレイヤーが見るカメラの位置。 | はい |
-| `VIRTUAL_KIND_WORLD_BORDER` | そのプレイヤーだけが見るワールドボーダー。 | はい |
+| 種類 | 内容 |
+| --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | 本物の代わりに表示される[ブロック](#fake-blocks)。 |
+| `VIRTUAL_KIND_FAKE_ENTITY` | [エンティティ](#fake-entities-and-holograms)。ディスプレイエンティティを含みます。 |
+| `VIRTUAL_KIND_HOLOGRAM` | ある位置に浮かぶ[数行のテキスト](#fake-entities-and-holograms)。 |
+| `VIRTUAL_KIND_BOSS_BAR` | [ボスバー](#virtual-hud)。 |
+| `VIRTUAL_KIND_SCOREBOARD` | [サイドバー、チーム](#virtual-hud)、またはタブリストか名前の下に表示される[スコア](#virtual-hud)。 |
+| `VIRTUAL_KIND_TAB_LIST` | [タブリスト](#virtual-hud)の項目、ヘッダーとフッター、または非表示にするプレイヤー。 |
+| `VIRTUAL_KIND_DIALOG` | [ダイアログ](#dialogs)画面。 |
+| `VIRTUAL_KIND_CAMERA` | プレイヤーの視点になる[カメラ](#camera-and-border)の位置。 |
+| `VIRTUAL_KIND_WORLD_BORDER` | そのプレイヤーだけが見る[ワールドボーダー](#camera-and-border)。 |
 
 ## ダイアログ {#dialogs}
 
 `calcite.kit.Dialog.notice`、`Dialog.confirmation`、またはボタンとテキスト入力をそれぞれ最大 8 個持つ `Dialog` を使います。`dialog.spec()` を `virtual_create(VIRTUAL_KIND_DIALOG, ...)` に渡し、`virtual_show` で 1 人のプレイヤーに表示します。同じオブジェクトを別のプレイヤーに表示する前に `virtual_hide` を呼びます。更新は仕様全体を置き換えます。
 
+タイトルと各ラベルは 1 から 1024 バイトのプレーンテキストです。`kind` は `notice`（ボタン 1 個）、`confirmation`（2 個）、`multi_action` のいずれかです。`fields` は各入力欄の名前（小文字、数字、`_` で 1 から 32 文字）をそのラベルに対応づけます。1 つの入力欄の回答は最大 32 文字です。
+
 `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` を定義し、そのパートを `@plugin` に含めます。回答にはオブジェクト、プレイヤー、0 始まりのボタン番号、未信頼の入力値が含まれます。新しいダイアログは前のものを置き換え、1 回の表示につき回答は最大 1 回です。リロードは古い表示を無効にし、ホット再起動でダイアログは引き継がれません。
+
+次の `/nick` はニックネームを尋ね、プレイヤーの名前の前に表示します：
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx, VIRTUAL_KIND_DIALOG}
+import calcite.attrs.{command, on_dialog, permission, plugin}
+import calcite.kit.{Dialog, DialogAnswer, Source, Text}
+
+@plugin(id: "nick", name: "Nicknames", version: "0.1.0")
+pub struct Nicknames {
+    use_nick: UseNick
+    nick: Nick
+    answered: Answered
+}
+
+@permission("nick.use")
+pub struct UseNick {}
+
+@command("nick", requires: "nick.use")
+pub fn nick(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var ask = Dialog { title: "Nickname", buttons: ["Save", "Cancel"] }
+    ask.fields.insert("nickname", "What should people call you?")
+    try ctx.virtual_show(try ctx.virtual_create(VIRTUAL_KIND_DIALOG, ask.spec()), player)
+}
+
+@on_dialog
+pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
+    try ctx.virtual_destroy(answer.object)
+    if answer.button != 0 { return }
+    let given = if let text = answer.fields.find("nickname") { text.copy() } else { String() }
+    // The text comes from the client, so nothing but letters gets into the markup.
+    var clean = String()
+    for b in given.to_bytes() {
+        if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) { clean.push_str(String.from_utf8([b]) ?? String()) }
+    }
+    try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
+}
+```
 
 ## カメラとボーダー {#camera-and-border}
 
@@ -59,7 +96,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 ## 仮想 HUD {#virtual-hud}
 
-表示は対象プレイヤーにだけ送信されます。退出するとそのプレイヤーの表示が消え、再読み込みでプラグインのオブジェクトが削除されます。サイドバーやチームメンバーの表示が重なる場合は最大のハンドルが優先され、削除すると次の表示かワールドのスコアボードに戻ります。
+ボスバー、サイドバー、チーム、タブリストの項目は、どのディメンションにいても、表示対象のプレイヤーにだけ送信されます。退出するとそのプレイヤーの表示が消え、再読み込みでプラグインのオブジェクトが削除されます。サイドバーやチームメンバーの表示が重なる場合は最大のハンドルが優先され、削除すると次の表示かワールドのスコアボードに戻ります。
 
 テキストは文字列またはテキストコンポーネントです。更新時に変更しないフィールドは省略できますが、スコアボードのモードは変更できません。
 
@@ -67,7 +104,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 - `VIRTUAL_KIND_SCOREBOARD`: 既定の `mode: sidebar` は `title` と最大 15 行の `lines` を受け取ります。`mode: team` は `title`、省略可能な `prefix` と `suffix`、整数の `color`（色なしは -1、または 0～15）、および `members` に最大 64 個の重複しない名前（各 40 バイトまで）を受け取ります。 `mode: list` と `mode: below_name` は `title` と、最大 64 個の名前（各 40 バイトまで）を NBT 整数に対応づける複合タグ `scores` を受け取ります。表示枠ごとに最大のハンドルが優先されます。削除すると次のオーバーレイか現在のワールドの目標に戻ります。
 - `VIRTUAL_KIND_TAB_LIST`: `label` は必須です。`latency`（ミリ秒）と `order` は既定値 0 の非負整数です。 `mode: header_footer` は `header` と `footer` を受け取ります。最大のハンドルが優先され、削除すると次のオーバーレイに戻るか両方が消えます。
 
-`mode: sidebar` では `lines` の代わりに最大15個の `entries` を指定できます。各コンパウンドにはテキストの `label`、NBT int の `score`（負の値も可）、省略可能な `number_format` を指定します。`{mode:"blank"}` は数値を隠し、`{mode:"styled",style:{bold:1b}}` は数値にスタイルを適用し、`{mode:"fixed",text:"得点"}` は数値をテキストに置き換えます。書式を省略すると整数をそのまま表示します。更新で `entries` を指定すると既存の `lines` が置き換わり、逆も同様です。
+`mode: sidebar` では `lines` の代わりに最大15個の `entries` を指定できます。各コンパウンドにはテキストの `label`、NBT int の `score`（負の値も可）、省略可能な `number_format` を指定します。`{mode:"blank"}` は数値を隠し、`{mode:"styled",style:{bold:1b}}` は数値にスタイルを適用し、`{mode:"fixed",text:"Points"}` は数値をテキストに置き換えます。書式を省略すると整数をそのまま表示します。更新で `entries` を指定すると既存の `lines` が置き換わり、逆も同様です。
 
 `mode: team` には `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`）、NBT byte の真偽値 `friendly_fire` と `see_friendly_invisibles`（`0b` または `1b`）も指定できます。既定値は両ルールが `always`、両フラグが `0b` です。設定はその閲覧者だけに送られ、サーバー上の衝突や戦闘には影響しません。
 
@@ -165,7 +202,7 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 リロードでは、新しいバージョンの読み込みが終わると古いバージョンのオブジェクトがすべてのプレイヤーから取り除かれ、古いハンドルはそれ以降無効になります。リロードが失敗した場合、古いバージョンは自分のオブジェクトを持ち続けます。プラグインをアンロードするか、フォールトの後に無効にすると、そのオブジェクトは取り除かれます。
 
-ホットリスタートは、すべてのオブジェクトとそのハンドル、それを見ているプレイヤーを引き継ぎます。プレイ中のまま残ったプレイヤーは見ていたものを見続け、構成をもう一度通ったプレイヤーには偽のブロックが入ったチャンクが送られます。偽のエンティティは、プレイヤーが引き継がれるときに取り除かれてから再び送られます。新しいプロセスでプラグインが読み込まれなかった場合、そのオブジェクトは取り除かれ、本物のブロックが送り直されます。引き継ぐものが 128 MiB の合計などの上限を超える場合は、収まらないオブジェクトが作られた順に同じように取り除かれます。
+ホットリスタートは、ダイアログ以外のすべてのオブジェクトとそのハンドル、それを見ているプレイヤーを引き継ぎます。プレイ中のまま残ったプレイヤーは見ていたものを見続け、構成をもう一度通ったプレイヤーには偽のブロックが入ったチャンクが送られます。偽のエンティティは、プレイヤーが引き継がれるときに取り除かれてから再び送られます。新しいプロセスでプラグインが読み込まれなかった場合、そのオブジェクトは取り除かれ、本物のブロックが送り直されます。引き継ぐものが 128 MiB の合計などの上限を超える場合は、収まらないオブジェクトが作られた順に同じように取り除かれます。
 
 退出したプレイヤーは、再参加したときに何も見えません。オブジェクトをもう一度表示してください。
 

@@ -5,17 +5,22 @@ description: Bygg en plugin fra kildekode, og les oppstartsmeldingen uten å sta
 
 # Din første native Calx-plugin
 
-På Linux starter du i rotmappen til en utsjekket kopi av Calcite, med en nightly-versjon av Calx som støtter `--plugin`, i `PATH`. Kopier kildekoden til lasteren og SDK-en fra samme revisjon til en midlertidig mappe. Lag de fire filene nedenfor der, ikke i `plugins`-mappen til en server som er i bruk.
+På Linux starter du i rotmappen til en utsjekket kopi av Calcite, med en nightly-versjon av Calx som støtter `--plugin`, i `PATH`. Kopier kildekoden til lasteren, `calx.toml` fra rotmappen, pakken den avhenger av, og SDK-en til en midlertidig mappe. Alt må være fra samme revisjon. Lag de fire filene nedenfor der, ikke i `plugins`-mappen til en server som er i bruk.
 
 ```sh
 work=$(mktemp -d) &&
-  mkdir -p "$work/plugins/hello" &&
+  mkdir -p "$work/bench" "$work/plugins/hello" &&
+  cp calx.toml "$work/" &&
   cp -R src "$work/src" &&
+  cp -R bench/properties "$work/bench/properties" &&
   cp -R plugins/sdk "$work/plugins/sdk" &&
   cd "$work"
 ```
 
 ```text
+calx.toml
+bench/
+  properties/
 src/try_hello.calx
 plugins/
   sdk/
@@ -25,7 +30,7 @@ plugins/
     hello.calx
 ```
 
-## Skriv pluginen
+## Skriv pluginen {#write-the-plugin}
 
 `plugins/hello/plugin.toml`
 
@@ -64,7 +69,7 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 ```
 
-## Kjør lasteren
+## Kjør lasteren {#run-the-loader}
 
 Programmet nedenfor setter det som tilsvarer `compile-source-plugins=true` og `trusted-source-plugins=hello`, direkte. Det tillater et lokalt bygg med `--safe-only`, men ikke et ferdigbygd bibliotek. La `trusted-plugins` stå tom. Native kode kjører direkte på maskinen, i vertsprosessen, ikke i en sandbox. Stol bare på kildekode du har gått gjennom selv.
 

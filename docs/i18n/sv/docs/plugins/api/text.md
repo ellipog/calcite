@@ -11,7 +11,7 @@ Textkomponenter, som går över ABI:t som NBT, den kodning som protokollet anvä
 
 ## text_parse
 
-Tolkar markup i MiniMessage-stil till en textkomponent: färger, stilar, klick- och hovringsåtgärder, och översättningsbara nycklar.
+Tolkar markering i MiniMessage-stil till en textkomponent: färger, stilar, klick- och hovringsåtgärder, och översättningsbara nycklar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ int32_t calcite_v1_text_parse(uint64_t ctx, const uint8_t* markup_ptr, size_t ma
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `markup` | `str` | Markup, som `<green>Home <white>set`. |
+| `markup` | `str` | Markering, som `<green>Home <white>set`. |
 
 Resultat: `bytes`. Komponenten, som NBT.
 

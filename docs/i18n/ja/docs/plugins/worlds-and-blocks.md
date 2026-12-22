@@ -1,6 +1,6 @@
 ---
 title: ワールドとブロック
-description: ワールドの検索、ブロックとブロックエンティティの読み書き、チャンクセクション全体、サウンド、パーティクル。
+description: ワールドの検索と作成、境界とルールの変更、ブロックの読み書き、チャンクセクション全体、サウンド、パーティクル。
 ---
 
 # ワールドとブロック
@@ -39,29 +39,141 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_by_name(name)` | `minecraft:the_nether` などのディメンション ID に対応する、読み込まれたワールド。 | `not_found`。ホストにワールドの一覧がない場合は `wrong_phase`。 |
 | `world_name(world)` | ワールドのディメンション ID。ワールド生成の呼び出し内でも使えます。 | 読み込まれていないワールドは `stale_handle`。 |
 | `world_top_y(world, x, z, heightmap)` | バニラのハイトマップ（`HEIGHTMAP_WORLD_SURFACE` など）のいずれかで見た、列内で最も高いブロックの 1 つ上の Y。`block_get` と同じブロックから読み取ります。 | `HEIGHTMAP_WORLD_SURFACE_WG` と `HEIGHTMAP_OCEAN_FLOOR_WG` には `bad_argument`。この 2 つは生成中のチャンクだけが持ちます。別のワールドや呼び出し元のリージョン外の列には `out_of_region`。列のチャンクが完全に読み込まれていなければ `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
-| `world_play_sound(world, sound, at, volume, pitch)` | 範囲内のプレイヤーにサウンドイベントを再生します。音量とピッチは 1 が通常の値です。 | |
-| `world_particles(world, particle, at, spread, count, speed)` | `/particle` と同じように、範囲内のプレイヤーにパーティクルを表示します。 | |
-| `world_create(name, settings)` | プラグインの名前空間でワールドを作成または読み込みます。ワールドは次のティックから使えます。`settings` は NBT コンパウンドで、`dimension_type`、`generator`、`storage`、`seed` を持ちます。グローバルインスタンスのみ。`dynamic_worlds` の機能と権限が必要です。 返されたハンドルを `world_name` で確認すると、`pending`、準備完了したワールド名、または `io_error` が返ります。 | 同名のワールドが読み込み済みか準備中なら `conflict`。 |
-| `world_open_state(world)` | `pending`、`ready`、`failed` のいずれかを返します。ワールドはオープン成功後の最初のティック境界で公開され、それまでは名前で検索できません。準備中は、次のティックを過ぎてもハンドルが保留状態のままになることがあります。 | `stale_handle` |
-| `world_unload(world, save)` | プラグインが作成したワールドをアンロードします。ワールド内にプレイヤーがいる場合は拒否し、プレイヤーを移動させません。プレイヤーを別のワールドにテレポートしてから再試行してください。書き込みが永続化されてから成功を返します。`dynamic_worlds` が必要です。 `save` は `true` にし、`pending` の後は同じ呼び出しで結果を確認します。 | プレイヤーがいるか処理が残っている場合は `conflict`。 |
 
-信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。入力ログにはワールドのオープンとアンロードの結果が記録されます。リプレイではストレージを開いたり書き込んだりせず、記録された結果を使います。 `rescue-journal=true`（既定値）の場合、サーバーは動的 Anvil ワールドを救済ジャーナルに記録し、プラグインが再び開く前にストレージを復旧します。
+## ワールドの作成 {#creating-worlds}
 
-`storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
+プラグインは、サーバーの実行中にワールドを作成したり、テンプレートから複製したり、保存、リセット、削除したりできます。これらの呼び出しはグローバルインスタンスで実行し、`dynamic_worlds` 権限が必要です。この権限は、マニフェストで要求すれば、サーバー管理者が拒否しない限り付与されます。`require-trusted-plugins=true` では、`grant` を設定するか、プラグインを `trusted-plugins` に入れる必要があります（[権限](capabilities-and-budgets.md#capabilities)を参照）。
 
-固定されたプロバイダーのコールバックでは、`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_sync` がオープン要求で渡された不透明なハンドルを使います。有効なインスタンスのハンドルを持つストレージワーカーでのみ呼び出せます。名前はストアのディレクトリからの相対名で、プラグインのファイルサンドボックスの規則に従います。
+どの呼び出しも処理をキューに入れるだけで、処理はティックの外で行われます。`World` ハンドルを保持し、後のティックでもう一度確認してください。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `world_create(name, settings)` | プラグインの名前空間にワールドを作成します。その名前で保存済みのワールドがあれば、それを開きます。返されるハンドルは、最初は保留状態です。 | ほかのプラグインの名前空間は `denied`。255 バイトを超える名前、フォルダー名にできない名前、キーが足りないか型の違う `settings` は `bad_argument`。読み込み済みか準備中のワールドは `conflict`。ほかの `storage` と一緒に指定した `source` は `unsupported`。読み込み中とサービスの呼び出しの中では `wrong_phase`。 |
+| `world_open_state(world)` | 直近のティック境界の時点での `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY`、`WORLD_OPEN_STATE_FAILED` のいずれか。失敗の理由はサーバーログにあります。準備ができていないワールドは、名前では見つかりません。 | これらのワールドのものでないハンドルと、なくなったワールドは `stale_handle`。 |
+| `world_unload(world, save)` | プラグインが作成したワールドを保存してアンロードします。`save` は true でなければなりません。完了するまでは `pending` で失敗するので、後のティックでもう一度呼び出してください。 | プレイヤーがワールドにいる間、またはチャンクの読み込みか保存がまだ続いている間は `conflict`。サーバーはプレイヤーを移動させないので、外にテレポートしてからもう一度呼び出してください。`save` が false なら `bad_argument`。ほかのプラグインのワールドは `denied`。保存できなかったときは `io_error`。 |
+| `world_snapshot(world)` | ワールドを保存してアンロードし、そのコピーを前回のものと置き換えて保持します。 | `world_unload` と同じ。下の説明も参照してください。 |
+| `world_rollback(world)` | ワールドをアンロードし、スナップショットに戻します。 | 同上。 |
+| `world_delete(world)` | ワールドをアンロードし、ワールドとそのスナップショットを削除します。テンプレートは残ります。 | 同上。 |
+
+`settings` は NBT コンパウンドです：
+
+| キー | 内容 |
+| --- | --- |
+| `dimension_type` | ディメンションの種類の ID。`minecraft:overworld` など。 |
+| `generator` | ノイズ設定の ID。`minecraft:overworld` など。 |
+| `seed` | Long。 |
+| `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
+| `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
+
+すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
+
+次の `/duel` はテンプレート `duel` のコピーを開き、準備ができるとプラグインが小さな境界を設定します：
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_READY, World}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, session}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "arenas", name: "Arenas", version: "0.1.0")
+pub struct Arenas {
+    open_arena: OpenArena
+    opening: Opening
+    duel: Duel
+    watch: Watch
+}
+
+@permission("arenas.open", default: Access.Op, level: 2)
+pub struct OpenArena {}
+
+// The world on its way, or 0.
+@session(per: Owner.Global)
+pub struct Opening {
+    pub world: u64 = 0
+}
+
+@command("duel", requires: "arenas.open")
+pub fn duel(ctx: GlobalCtx) -> Text ! Text {
+    var settings = LinkedMap<String, Tag>()
+    settings.insert(String("dimension_type"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("generator"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("seed"), Tag.Long(0))
+    settings.insert(String("source"), Tag.String(String("duel")))
+    let world = try ctx.world_create(String("arenas:duel"), to_bytes(Tag.Compound(settings)))
+    try (Opening { world: world.raw }).put(ctx)
+    return Text.plain("Opening the arena.")
+}
+
+@every(ticks: 10)
+pub fn watch(ctx: GlobalCtx) ! AbiError {
+    let opening = try Opening.of(ctx)
+    if opening.world == 0 { return }
+    let world = World { raw: opening.world }
+    let state = try ctx.world_open_state(world)
+    if state == WORLD_OPEN_STATE_READY {
+        try ctx.world_set_border_size(world, 60.0, 0)
+        try ctx.log(LOG_LEVEL_INFO, String("The arena is ready."))
+        try Opening.clear(ctx)
+    } else if state == WORLD_OPEN_STATE_FAILED {
+        try ctx.log(LOG_LEVEL_WARN, String("The arena didn't open."))
+        try Opening.clear(ctx)
+    }
+}
+```
+
+このプラグインは `commands`、`dynamic_worlds`、`persistence`、`world_write` を要求します。
+
+### テンプレート {#templates}
 
 テンプレートを複製するには、`calcite.properties` の `world-templates` に絶対パスかサーバーのユニバースからの相対パスを指定します。その下のサブフォルダーに未使用の Anvil ワールドを置き、フォルダー名を任意の NBT 文字列 `source` として `world_create` に渡します。名前に使えるのは ASCII の小文字、数字、`_`、`-` です。Calcite は `region`、`entities`、`poi`、`data` をティックスレッドの外でコピーし、ティックの境界でワールドを公開します。保存先が存在する場合は上書きせずに開きます。`level.dat` とプレイヤーファイルはコピーせず、ディメンションとジェネレーターには作成時の設定を使います。
 
-`world_snapshot(world)` は空のワールドを保存してアンロードし、唯一のスナップショットを置き換えます。`world_rollback(world)` はアンロードしてスナップショットを復元します。`world_delete(world)` はアンロードしてインスタンスとスナップショットを削除しますが、テンプレートは残ります。動的 Anvil ワールドと `rescue-journal=false` が必要です。対象は、サーバーが新規作成したかテンプレートから複製したワールドに限ります。`pending` の後は同じ呼び出しで結果を確認します。既存のフォルダーにサーバーの所有マーカーがなければ `conflict` が返ります。プレイヤーがいる場合や処理中の場合も `conflict` が返り、プレイヤーは移動しません。閉じたワールドは `world_create` で名前から開き直して新しいハンドルを取得します。リプレイではファイル操作を実行せず、記録された結果を使います。
+### スナップショット、ロールバック、削除 {#snapshots-rollback-and-deletion}
+
+`world_snapshot`、`world_rollback`、`world_delete` は、`calcite.properties` で `rescue-journal=false` にしたときだけ動作します。既定値は `true` で、その場合は `unsupported` で失敗します。プラグインのストレージにあるワールドでも同じです。対象は、サーバーが新規に、またはテンプレートから作ったワールドでなければなりません。以前からあったフォルダーは `conflict` で失敗します。プレイヤーがいるワールド、処理中のワールド、これらの操作のうちの別のものかアンロードが待機中のワールドも `conflict` で失敗します。
+
+どれも完了するまでは `pending` で失敗するので、後のティックで同じ呼び出しをもう一度行ってください。完了後、そのハンドルは使えなくなります。新しいハンドルを得るには、`world_create` で名前を指定してワールドを開き直してください。
+
+### ストレージ {#storage}
+
+`rescue-journal=true` の場合、サーバーは動的 Anvil ワールドをジャーナルに記録し、クラッシュ後はプラグインが再び開けるようになる前にそのファイルを復旧します。プラグインのストレージにあるワールドはジャーナルを必要とし、ジャーナルがなければ開きません。入力ログには、オープン、アンロード、ファイル操作のそれぞれの結果が記録されます。リプレイではその結果を使い、ファイルには触れません。
+
+ワールドを自分で保存するプラグインは、読み込み時に名前と 0 より大きい形式のバージョンを指定して `storage_claim(target, format)` を呼び出します。`anvil` と `memory` は使用済みです。`storage` がその名前の `world_create` は、このストレージを使います。サーバーがプラグインのストレージの呼び出しを実行している間、`storage_current_handle` は開いているストアを返し、`storage_file_read`、`storage_file_read_at`、`storage_file_write_at`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_size`、`storage_file_sync` はそのフォルダー内のファイルに対してだけ動作します。仕様は[ワールドストレージプロバイダー](../../../../../docs/plugins/STORAGE.md)（英語）にあります。
 
 ## 実際のワールド境界 {#real-world-borders}
 
-グローバルコンテキストから `world_border(world)` を呼び出すと、実際の境界の中心、現在と目標の直径、移行の残りティック数を取得できます。`world_write` 権限があれば `world_set_border_center(world, x, z)` と `world_set_border_size(world, diameter, ticks)` を使えます。30 秒で直径 40 ブロックに縮めるには `40.0, 600` を渡し、即時に変更するにはティック数を 0 にします。`console` 権限は不要です。変更は検証してキューに追加され、呼び出し成功後のティックバリアで適用されます。呼び出しが失敗した場合は破棄されます。変更されるのは指定したワールドだけです。仮想境界とは異なり、実際の境界はゲームプレイに影響します。
+これらの呼び出しは、読み込まれている任意のワールドに対してグローバルインスタンスで実行し、そのワールドだけを変更します。変更には `world_write` が必要です。変更はその場で検証され、呼び出し成功後のティックバリアで適用されます。呼び出しが失敗した場合は破棄されます。
 
-`world_write` 権限があれば、グローバルプラグインは対象ワールドの PvP (`world_set_pvp`)、モブのスポーンルール (`world_set_spawning`)、難易度 (`world_set_difficulty`)、既定の時計 (`world_set_time`)、天候 (`world_set_weather`) も変更できます。これらの変更も呼び出し成功後のティックバリアで適用されます。
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `world_border(world)` | `WorldBorderState`：中心、現在の直径、変化の目標である `target`、`remaining_ticks`。同じ呼び出しの中で先にキューに入れた変更も反映されています。 | 読み込まれていないワールドは `stale_handle`。 |
+| `world_set_border_center(world, x, z)` | 中心を移動します。 | どちらの方向でも 29,999,984 を超えると `bad_argument`。 |
+| `world_set_border_size(world, diameter, ticks)` | `ticks` をかけて境界の大きさを変えます。0 ならすぐに変わります。`40.0, 600` は 30 秒で 40 ブロックに縮めます。 | 1 から 59,999,968 の範囲外の直径と、負のティック数は `bad_argument`。 |
 
-`terrain_block_get` と `terrain_top_y` は呼び出し元リージョンの外にある移動先も調べられます。チャンクが完全に読み込まれるまでは `pending` を返し、読み込みは行いません。`world_write` があれば、`terrain_request` でプレイヤーを移動せずに一時チケットを予約できます。後続のティックで再確認してください。
+[仮想境界](virtual-objects.md#camera-and-border)とは異なり、実際の境界はプレイヤーを止め、ダメージを与えます。
+
+## ルール、時刻、天候 {#rules-time-and-weather}
+
+次の呼び出しも、読み込まれている任意のワールドに対してグローバルインスタンスで実行します。`world_write` が必要で、呼び出し成功後のティックバリアで適用されます：
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `world_set_pvp(world, enabled)` | そのワールドでプレイヤー同士がダメージを与えられるかどうか。 | `stale_handle`。 |
+| `world_set_spawning(world, enabled)` | そのワールドでモブがスポーンするかどうか。 | `stale_handle`。 |
+| `world_set_difficulty(world, difficulty)` | 0 はピースフル、1 はイージー、2 はノーマル、3 はハード。 | ほかの数値は `bad_argument`。 |
+| `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
+| `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
+
+## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}
+
+`block_get` が読めるのは呼び出し元のリージョンだけです。次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを調べられます。そのため、プラグインは誰かをテレポートさせる前に安全な場所を探せます：
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `terrain_request(world, x, z)` | 呼び出しが成功した後、ブロック `x`、`z` のあるチャンクの読み込みをサーバーに要求します。誰も移動しません。同じチャンクをもう一度要求しても、追加の負担はありません。`world_write` が必要です。 | プラグイン全体で `plugin-terrain-tickets` 個（既定値 16）のチャンクを保持していると `budget_exceeded`。読み込み中とサービスの呼び出しの中では `wrong_phase`。 |
+| `terrain_top_y(world, x, z, heightmap)` | 列内で最も高いブロックの 1 つ上の Y。 | チャンクが完全に読み込まれるまでは `pending`。生成中のチャンクだけが持つ 2 つのハイトマップは `bad_argument`。 |
+| `terrain_block_get(world, pos)` | その位置のブロックステート。 | チャンクが完全に読み込まれるまでは `pending`。ワールドの上下は `bad_argument`。 |
+
+あるティックで要求し、後のティックで読み取ってください。呼び出しの中で待ってはいけません。サーバーは、チャンクの読み込みから `plugin-terrain-ready-ticks` ティック（既定値 100）後にチャンクを手放します。どちらの設定も `calcite.properties` にあります。X と Z の範囲は -30,000,000 以上 30,000,000 未満です。
 
 ## ブロック {#blocks}
 
@@ -74,7 +186,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。最大 4,096 ブロックで、たとえば 16×16×16 の立方体です。各ブロックを `block_get` と同じように読み取ります。 | 4,096 ブロックを超える場合や、辺の向きが逆の場合は `bad_argument`。別のワールドや、呼び出し元のリージョン外のチャンクにかかるボックスには `out_of_region`。ボックス内のチャンクが完全に読み込まれていなければ、何も読まずに `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 同じ順序で、ボックス内のすべてのステートを設定します。各ブロックは `block_set` と同じように設定されます。最大 4,096 ブロックです。 | 4,096 ブロックを超える場合、辺の向きが逆の場合、ステートが 1 ブロックあたり 4 バイトでない場合は `bad_argument`。いずれかのブロックに `block_set` が返すはずの拒否があれば、ボックス全体が拒否され、何も設定されません。 |
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
-| `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`、`not_found`。 |
+| `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
@@ -91,7 +203,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチェスト、そこからこぼれたアイテム、プレイヤーがその中から拾ったものなど、関連する一連の変更を元に戻します。ブロック、アイテム、スロットがプランの想定どおりのときだけ変更します。そうでなければ競合を報告し、何も変更しません。
 
-この呼び出しには、オペレーターが `plugins/capabilities.toml` で付与する `world_write` と `action_audit`、そして結果が届く唯一の場所である `"world_restore_result"` ハンドラーが必要です。コマンドやタスクなど、リージョンの呼び出しから行ってください。[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーからは呼べないので、その記録を `data_write` で保存し、あとでそこからプランを組み立ててください。
+この呼び出しには、`world_write` と `action_audit`、そして結果が届く唯一の場所である `"world_restore_result"` ハンドラーが必要です。`require-trusted-plugins=true` では、`action_audit` にサーバー管理者による[付与](events.md#events-that-need-another-capability)が必要です。コマンドやタスクなど、リージョンの呼び出しから行ってください。[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーからは呼べないので、その記録を `data_write` で保存し、あとでそこからプランを組み立ててください。
 
 プランは NBT コンパウンドです。
 
@@ -105,16 +217,16 @@ API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチ
 
 プランの項目は最大 4,096 個で、同じ項目を 2 回含めることはできません。ホストは呼び出しの時点でプランを確認します。
 
-* 空または不正な形のプラン、解析できないステート、スタックとして正しくないもの、範囲外の `take`、`set` が `expect` と同じスロット、`BLOCK_UPDATE_SUPPRESS_DROPS` と `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` を含まない `flags` には `bad_argument`。`Items` の各項目が、専用の `Slot` を持ち個数が 1 以上のスタックになっていない `entity` や、自分で中身を満たす `entity`（`LootTable` か `ejecting_loot_table` を持つもの、または `minecraft:` の有無にかかわらず `container` か `container_loot` コンポーネントを持つもの）にも `bad_argument`。
-* 見つけた量より多くのアイテムを残すことになるプランには `conflict`。アイテムの種類（ID とコンポーネント）ごとに、プランの `entity` タグが `expect_entity` を上回る分と、`set` のスタックが `expect` を上回る分の合計は、`items` が回収する分を超えてはいけません。`entity` が持つスタックは `Items`、`Book`、`RecordItem`、`item` と、`minecraft:vault` の `server_data.items_to_eject` にあるもので、`entity` のないブロックは数えません。`entity` に `server_data` がなければ、`minecraft:vault` はそれを保つので、`expect_entity` の `server_data` も数えません。ブロックそのものは数えず、飾り壺の `sherds` のようなブロックを形作るものも、シュルカーボックスの中身のようなアイテム内のアイテムも数えません。そのため、壊れたコンテナの中身だけでなく、コンテナ自体のドロップも回収してください。この確認は取り消しでアイテムが複製されるのを防ぐもので、それ以外に `world_write` で作れるものを制限するものではありません。
-* 呼び出し元のリージョン外のブロックには `out_of_region`。`block_set` が返す場面では `wrong_phase`、`stale_handle` も返します。アイテムはワールド内のどこにあってもよく、スロットはオンラインのどのプレイヤーのものでも構いません。プラグインが `"world_restore_result"` を購読していない場合や、復元を行えない呼び出しからの場合も `wrong_phase` です。
-* 4,096 項目または 1 MiB を超えるプラン、またはすでに 256 個の復元が待機している場合は `budget_exceeded`。
+- 空または不正な形のプラン、解析できないステート、スタックとして正しくないもの、範囲外の `take`、`set` が `expect` と同じスロット、`BLOCK_UPDATE_SUPPRESS_DROPS` と `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` を含まない `flags` には `bad_argument`。`Items` の各項目が、専用の `Slot` を持ち個数が 1 以上のスタックになっていない `entity` や、自分で中身を満たす `entity`（`LootTable` か `ejecting_loot_table` を持つもの、または `minecraft:` の有無にかかわらず `container` か `container_loot` コンポーネントを持つもの）にも `bad_argument`。
+- 見つけた量より多くのアイテムを残すことになるプランには `conflict`。アイテムの種類（ID とコンポーネント）ごとに、プランの `entity` タグが `expect_entity` を上回る分と、`set` のスタックが `expect` を上回る分の合計は、`items` が回収する分を超えてはいけません。`entity` が持つスタックは `Items`、`Book`、`RecordItem`、`item` と、`minecraft:vault` の `server_data.items_to_eject` にあるもので、`entity` のないブロックは数えません。`entity` に `server_data` がなければ、`minecraft:vault` はそれを保つので、`expect_entity` の `server_data` も数えません。ブロックそのものは数えず、飾り壺の `sherds` のようなブロックを形作るものも、シュルカーボックスの中身のようなアイテム内のアイテムも数えません。そのため、壊れたコンテナの中身だけでなく、コンテナ自体のドロップも回収してください。この確認は取り消しでアイテムが複製されるのを防ぐもので、それ以外に `world_write` で作れるものを制限するものではありません。
+- 呼び出し元のリージョン外のブロックには `out_of_region`。`block_set` が返す場面では `wrong_phase`、`stale_handle` も返します。アイテムはワールド内のどこにあってもよく、スロットはオンラインのどのプレイヤーのものでも構いません。プラグインが `"world_restore_result"` を購読していない場合や、復元を行えない呼び出しからの場合も `wrong_phase` です。
+- 4,096 項目または 1 MiB を超えるプラン、またはすでに 256 個の復元が待機している場合は `budget_exceeded`。
 
 プランは次のティックの開始時に実行されます。1 ティックに最大 16 個を作られた順に実行し、待機できるのは、そのティックに実行されるものとまだ届いていない結果も含めて、すべてのプラグインを合わせて最大 256 個です。そのときサーバーは各項目をワールドと比べます。
 
-* チャンクが完全に読み込まれていない（`unloaded`）、ステートやブロックエンティティがプランの想定と違う（`changed`）、または `entity` を持つのにその `state` にデータを受け取るブロックエンティティがない（`no_block_entity`）ブロックは競合します。
-* その UUID のドロップアイテムがそのワールドにない（`missing`）、またはスタックが `expect` でない（`changed`）アイテムは競合します。ほかのアイテムと結合した、ホッパーに入った、デスポーンしたアイテムは見つからない扱いです。
-* プレイヤーがオンラインでない（`offline`）、またはスロットに `expect` がない（`changed`）スロットは競合します。
+- チャンクが完全に読み込まれていない（`unloaded`）、ステートやブロックエンティティがプランの想定と違う（`changed`）、または `entity` を持つのにその `state` にデータを受け取るブロックエンティティがない（`no_block_entity`）ブロックは競合します。
+- その UUID のドロップアイテムがそのワールドにない（`missing`）、またはスタックが `expect` でない（`changed`）アイテムは競合します。ほかのアイテムと結合した、ホッパーに入った、デスポーンしたアイテムは見つからない扱いです。
+- プレイヤーがオンラインでない（`offline`）、またはスロットに `expect` がない（`changed`）スロットは競合します。
 
 競合があれば、サーバーは何も変更しません。競合がなければ、アイテムを回収し、スロットを設定し、それからブロックを順に、それぞれの `entity` とともに設定します。`flags` に `BLOCK_UPDATE_NEIGHBORS` があれば、すべてを設定し終えてから、同じ順で各ブロックの隣に知らせます。そのため、ヘッドの後のピストン本体のように、あるブロックがなくなってもプランが設定する別のブロックは壊れません。形状の更新は各ブロックを設定するたびに行われるので、ブロックとその上に立つものを両方取り除くプランでは、上のものを先に並べてください。どちらの場合も、プラグインの各 `"world_restore_result"` ハンドラーは次の内容の `record` を 1 回受け取ります（プラグインの予算に時間が残っていなかったハンドラーは 1 ティック後）。
 
@@ -131,11 +243,22 @@ API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチ
 | `trimmed` | 記録が 1 MiB のイベント上限を超えるときは Byte 1 で、各競合の `found` は省略されます。 |
 
 ```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "undo", name: "Undo", version: "0.1.0")
+pub struct Undo {
+    restored: Restored
+}
+
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
-    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
-    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
-    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+    let Tag.Compound(record) = e.fields.find("record") else return
+    let Tag.String(outcome) = record.find("outcome") else return
+    let request: i64? = e.get("request")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
 }
 ```
 
@@ -145,15 +268,58 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `out_of_region`、`not_found`。 |
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `out_of_region`、`not_found`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。NBT の取得に使います。 | `out_of_region`、`not_found`。 |
-| `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。 |
-
-`player_play_sound` と `player_particles` はサーバー側で距離を判定せず、指定したプレイヤーだけに送信します。どちらのパーティクル関数もオプションのない種類のみ受け付けます。
+| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | `out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
+| `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 
-## 選択範囲の反転と回転
+## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 
-`blocks_transform` は直方体の範囲のブロック状態を反転してから回転します。変換後のバッファーを確認してからワールドに書き込んでください。ブロックエンティティのデータは別に扱います。
+`blocks_transform(box, states, mirror, rotation)` は、`blocks_read` がボックスについて返したバイト列を受け取り、反転してから回転し、`blocks_write` に渡すバイト列を返します。階段やドアなどは、バニラの構造物と同じように、ボックスと一緒に向きが変わります。ブロックは変更しません。ブロックエンティティとエンティティはバイト列に含まれないので、チェストは空になります。
+
+- `mirror` は `BLOCK_MIRROR_NONE`、`BLOCK_MIRROR_LEFT_RIGHT`、`BLOCK_MIRROR_FRONT_BACK` のいずれか、`rotation` は `BLOCK_ROTATION_NONE`、`BLOCK_ROTATION_CLOCKWISE_90`、`BLOCK_ROTATION_CLOCKWISE_180`、`BLOCK_ROTATION_COUNTERCLOCKWISE_90` のいずれかです。
+- `box` は大きさだけが使われ、最大 4,096 ブロックです。90 度回転すると X と Z の大きさが入れ替わるので、書き込むボックスでも入れ替えてください。
+- ボックス、バイト数、ステート、反転、回転のいずれかが正しくなければ `bad_argument`、リージョンの外では `wrong_phase` で失敗します。
+
+次の `/turned` は、プレイヤーの周りの 5×5×5 ブロックを、90 度回転して 8 ブロック東にコピーします：
+
+```calx
+import calcite.{BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockBox, RegionCtx, World}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "turner", name: "Turner", version: "0.1.0")
+pub struct Turner {
+    use_turned: UseTurned
+    turned: Turned
+}
+
+@permission("turner.use", default: Access.Op, level: 2)
+pub struct UseTurned {}
+
+@command("turned", requires: "turner.use")
+pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let from = BlockBox { min_x: x - 2, min_y: y, min_z: z - 2, max_x: x + 2, max_y: y + 4, max_z: z + 2 }
+    let to = BlockBox { min_x: x + 6, min_y: y, min_z: z - 2, max_x: x + 10, max_y: y + 4, max_z: z + 2 }
+    let states = try ctx.blocks_transform(from, try ctx.blocks_read(world, from), BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90)
+    try ctx.blocks_write(world, to, states, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    return Text.plain("Copied.")
+}
+```
+
+## サウンドとパーティクル {#sounds-and-particles}
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `world_play_sound(world, sound, at, volume, pitch)` | そのサウンドのバニラでの範囲内にいるプレイヤーに、サウンドイベントを再生します。音量とピッチは 1 が通常の値です。 | 負か有限でない音量とピッチ、ワールドの外の位置は `bad_argument`。サウンドイベントでないものは `bad_handle`。`out_of_region`。 |
+| `world_particles(world, particle, at, spread, count, speed)` | 32 ブロック以内のプレイヤーにパーティクルを表示します。 | 負の数か速度、ワールドの外の位置は `bad_argument`。パーティクルの種類でないものは `bad_handle`。`out_of_region`。オプションの必要なパーティクルは `unsupported`。 |
+
+`player_play_sound(player, sound, at, volume, pitch)` と `player_particles(player, particle, at, spread, count, speed)` は、その地点がどれだけ離れていても 1 人のプレイヤーに送信し、同じように失敗します。位置はプレイヤーのいるワールドのものです。
+
+オプションが必要で、これらのどの呼び出しでも指定できないパーティクルは、`block`、`block_marker`、`falling_dust`、`dust_pillar`、`block_crumble`、`dust`、`dust_color_transition`、`effect`、`instant_effect`、`entity_effect`、`tinted_leaves`、`flash`、`item`、`vibration`、`trail`、`shriek`、`sculk_charge`、`dragon_breath`、`current_down`、`bubble_column_up`、そして 4 つの `geyser` 系です。
 
 リファレンス（英語）：[ワールド](../../../../../docs/plugins/api/world.md)、[ブロック](../../../../../docs/plugins/api/block.md)。

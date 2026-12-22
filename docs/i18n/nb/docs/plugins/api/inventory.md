@@ -48,7 +48,7 @@ Resultat: `bytes`. Itemstabelen som NBT, eller tomt for en ledig plass.
 
 ## inventory_set
 
-Legger en itemstabel på en plass.
+Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` i samme kall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ Returnerer 0 når kallet lykkes.
 
 ## inventory_open_virtual
 
-Legger åpning av en virtuell kiste, ambolt eller trakt i kø. Det trengs ingen fysisk blokk. Klikk utløser `inventory_click` uten å flytte items.
+Legger åpning av en virtuell kiste, ambolt eller trakt i kø. Det trengs ingen fysisk blokk. Klikk utløser `inventory_click` uten å flytte items. Gir `unsupported` for andre menytyper, og `denied` i en håndterer for `container_open` eller `container_close`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -140,7 +140,7 @@ int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `inventory` | [`handle:inventory`](README.md#handles) | Inventaret som `inventory_open_virtual` returnerte. |
-| `key` | `i64` | Et tall som programtillegget velger. Det kan være null eller større. |
+| `key` | `i64` | Et tall som pluginen velger. Det kan være null eller større. |
 
 Resultat: `i64`. Et positivt visningsnummer for denne spilleren, bare gyldig til serveren stopper.
 
@@ -203,7 +203,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_grant_sequence
 
-Les det siste bekreftede tildelingsnummeret for dette programtillegget og spilleren som sendte en regionkommando. Bekreft tildelingen i en senere kommando. En godtatt forespørsel er ikke en bekreftelse. Numrene gjelder bare i den aktive økten og serverprosessen.
+Les det siste bekreftede tildelingsnummeret for denne pluginen og spilleren som sendte en regionkommando. Bekreft tildelingen i en senere kommando. En godtatt forespørsel er ikke en bekreftelse. Numrene gjelder bare i den aktive økten og serverprosessen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -221,7 +221,7 @@ Resultat: `i64`. Null før første tildeling, deretter siste bekreftede nummer.
 
 ## player_grant_items
 
-Klargjør én samlet tildeling til avsenderens 36 plasser i hurtiglinjen og inventaret. For lite plass gir denied også i kreativ modus. Gjentatt eller hoppet over nummer eller en motstridende endring av en plass gir conflict. Ingenting slippes og utstyr endres ikke. Alt legges til etter en vellykket kommando og de øvrige endringene bare hvis økt, posisjon, valgt plass og innhold er uendret. Et feilsvar avbryter tildelingen. Sjekk player_grant_sequence senere.
+Klargjør én samlet tildeling til avsenderens 36 plasser i hotbaren og inventaret. For lite plass gir denied også i creative. Gjentatt eller hoppet over nummer eller en motstridende endring av en plass gir conflict. Ingenting slippes og utstyr endres ikke. Alt legges til etter en vellykket kommando og de øvrige endringene bare hvis økt, posisjon, valgt plass og innhold er uendret. Et feilsvar avbryter tildelingen. Sjekk player_grant_sequence senere.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -241,7 +241,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_item_lore
 
-Erstatter beskrivelsene fra dette tillegget i inventaret og den åpne beholderen til én spiller. Bruker calcite:lore i custom_data eller gjenstandens ID i tilleggets navnerom. Den lagrede stabelen endres ikke. Kreativ modus viser originalen. Slettes ved ny innlasting eller frakobling.
+Erstatter beskrivelsene fra denne pluginen i inventaret og den åpne beholderen til én spiller. Bruker calcite:lore i custom_data eller itemets ID i pluginens navnerom. Den lagrede stabelen endres ikke. I creative vises originalen. Slettes ved ny innlasting eller frakobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

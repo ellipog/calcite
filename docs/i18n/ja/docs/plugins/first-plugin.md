@@ -5,17 +5,22 @@ description: サーバーを起動せずに、ソースからプラグインを�
 
 # 初めての Calx ネイティブプラグイン
 
-Linux で `--plugin` に対応した Calx のナイトリー版に `PATH` を通します。Calcite リポジトリのルートで次のコマンドを実行し、同じリビジョンのローダーのソースと SDK を一時ディレクトリにコピーします。以下の 4 ファイルは稼働中のサーバーの `plugins` ではなく、この一時ディレクトリに作成してください。
+Linux で `--plugin` に対応した Calx のナイトリー版に `PATH` を通します。Calcite リポジトリのルートで次のコマンドを実行し、同じリビジョンのローダーのソース、リポジトリの `calx.toml`、それが依存するパッケージ、SDK を一時ディレクトリにコピーします。以下の 4 ファイルは稼働中のサーバーの `plugins` ではなく、この一時ディレクトリに作成してください。
 
 ```sh
 work=$(mktemp -d) &&
-  mkdir -p "$work/plugins/hello" &&
+  mkdir -p "$work/bench" "$work/plugins/hello" &&
+  cp calx.toml "$work/" &&
   cp -R src "$work/src" &&
+  cp -R bench/properties "$work/bench/properties" &&
   cp -R plugins/sdk "$work/plugins/sdk" &&
   cd "$work"
 ```
 
 ```text
+calx.toml
+bench/
+  properties/
 src/try_hello.calx
 plugins/
   sdk/
@@ -25,7 +30,7 @@ plugins/
     hello.calx
 ```
 
-## プラグインを書く
+## プラグインを書く {#write-the-plugin}
 
 `plugins/hello/plugin.toml`
 
@@ -64,7 +69,7 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 ```
 
-## ローダーを実行する
+## ローダーを実行する {#run-the-loader}
 
 次のプログラムでは `compile-source-plugins=true` と `trusted-source-plugins=hello` に相当する設定をコードで指定します。これで許可されるのはローカルでの `--safe-only` ビルドで、ビルド済みライブラリの読み込みは許可されません。`trusted-plugins` は空のままにします。ネイティブコードはサンドボックスではなくホストのプロセス内で動くため、内容を確認したソースだけを信頼してください。
 

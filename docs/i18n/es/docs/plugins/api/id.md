@@ -48,7 +48,7 @@ Resultado: `str`. El ID con espacio de nombres.
 
 ## id_in_tag
 
-Comprueba si una entrada del registro pertenece a una etiqueta según la definición actual de los paquetes de datos.
+Comprueba si una entrada del registro pertenece a una etiqueta según la definición actual de los paquetes de datos. Aún no está en el host: devuelve `unsupported`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

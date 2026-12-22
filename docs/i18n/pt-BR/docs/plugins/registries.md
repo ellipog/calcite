@@ -1,11 +1,11 @@
 ---
 title: Registros do jogo
-description: Como adicionar blocos, itens, tipos de entidade e outras entradas de registro enquanto um plugin carrega, e como os clientes as veem.
+description: Como adicionar blocos, itens, tipos de entidade, receitas e outras entradas de registro enquanto um plugin carrega, e como os clientes as veem.
 ---
 
 # Registros do jogo
 
-Um plugin adiciona entradas aos registros do jogo enquanto carrega, antes de o mundo carregar: blocos com seus estados, itens, tipos de entidade e o resto. Os registros só aceitam acréscimos. O ID numérico de uma entrada personalizada vem depois de todas as entradas do vanilla no seu registro, então nenhum ID do vanilla muda, e os salvamentos nomeiam as entradas pelo ID com namespace, então um mundo mantém seus blocos e itens personalizados quando uma atualização do plugin os numera de outro jeito. Depois que os plugins carregam, os registros ficam congelados.
+Um plugin adiciona entradas aos registros do jogo enquanto carrega, antes de o mundo carregar: blocos com seus estados, itens, tipos de entidade e o resto. Os registros só aceitam acréscimos. O ID numérico de uma entrada personalizada vem depois de todas as entradas do vanilla no seu registro, então nenhum ID do vanilla muda, e os salvamentos nomeiam as entradas pelo ID com namespace, então um mundo mantém seus blocos e itens personalizados quando uma atualização do plugin os numera de outro jeito. Depois que os plugins carregam, os registros ficam congelados, exceto que uma [recarga ao vivo](reloading.md) pode adicionar entradas que não sejam receitas se o operador definiu `plugin-reload-registry-policy=reconfigure`.
 
 ## Exemplo {#example}
 
@@ -35,7 +35,7 @@ pub struct LampItem {
 | --- | --- |
 | `@block(id, template:)` | Um bloco que se comporta como `template` (padrão `minecraft:stone`). Cada campo é uma das suas propriedades: um `bool` tem os valores `false` e `true`, um inteiro os de `@range(min, max)`, que cabem no seu tipo e, se começam dentro de um `i32`, não passam de 2.147.483.647, e uma `String` os de `@values("a", "b")`, escritos com letras minúsculas, dígitos e `_`. O valor padrão de cada campo é um literal, e esses valores formam o seu estado padrão. Um bloco tem no máximo 65.536 estados. |
 | `@item(id, base:)` | Um item cujas chaves de definição são os seus campos com os valores padrão: `max_stack` (`i32`), `components` (uma `String` com o SNBT de um compound, como `#"{'minecraft:rarity': 'rare'}"#`), `block` e `base` (`String`) e `creative` (`bool`). `base` pode ser o argumento em vez de um campo. Um campo com outro nome ou outro tipo, ou um valor que o servidor recusa, como um `max_stack` fora de 1 a 99 ou um `block` ou `base` que não é um ID, faz o build falhar. |
-| `@entity(id)` | Um tipo de entidade, do mesmo jeito, com `width`, `height` e `eye_height` (`f32`), `category` (`String`), `tracking_range` e `update_interval` (`i32`), `fire_immune` e `summonable` (`bool`), `data` (uma `String` com o SNBT de uma lista de compounds de slots) e `callbacks` (`List<String>`). O servidor verifica o `codec` de um slot de `data`, e se o seu `default` cabe nele, ao carregar o plugin. |
+| `@entity(id)` | Um tipo de entidade, do mesmo jeito, com `template` e `display` (`String`), `width`, `height` e `eye_height` (`f32`), `category` (`String`), `tracking_range` e `update_interval` (`i32`), `fire_immune` e `summonable` (`bool`), `data` (uma `String` com o SNBT de uma lista de compounds de slots) e `callbacks` (`List<String>`). O servidor verifica o `codec` de um slot de `data`, e se o seu `default` cabe nele, ao carregar o plugin. |
 
 As chaves que um campo não consegue dar, como a `resistance` de um bloco ou o sinal de redstone dele em alguns estados, são registradas com `registry_register` e `block_states_register` numa parte própria. A mesma lâmpada, tão resistente a explosões quanto a pedra e dando um sinal de redstone de 15 quando acesa:
 
@@ -66,7 +66,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 }
 ```
 
-Registrar exige a capacidade `registries`, que só o operador concede:
+Registrar exige a capacidade `registries`, que o servidor concede quando o `plugin.toml` a pede, a menos que o operador a negue. Com `require-trusted-plugins=true`, o operador precisa adicionar o plugin a `trusted-plugins` ou conceder a capacidade ([capacidades](capabilities-and-budgets.md#capabilities)):
 
 ```toml
 # plugins/capabilities.toml
@@ -76,7 +76,7 @@ grant = ["registries"]
 
 ## Chamadas {#calls}
 
-As duas chamadas só funcionam na instância global enquanto o plugin carrega.
+Estas chamadas só funcionam na instância global enquanto o plugin carrega. `recipe_register` tem uma [seção própria](#recipes).
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
@@ -119,13 +119,14 @@ O host chama o plugin que registrou um bloco ou tipo de entidade personalizado p
 | `use` de bloco | Antes do do template, quando um jogador o usa. | 1 quando o plugin tratou o uso, e então o uso do template não roda, ou nada. |
 | `break` de bloco | Depois do do template, quando um jogador o quebra fora do modo criativo com algo que o coleta, onde o `playerDestroy` do vanilla roda. | Nada. |
 | `tick` de entidade | Depois do próprio tick, quando o turno dela termina. | Nada. |
+| `physics` de entidade | Depois de `tick`, com a posição e o movimento da entidade. | Um `Vec3`, o movimento a aplicar nela, com cada eixo finito e de no máximo 10 blocos. O servidor a para nos blocos. Não retornar nada a deixa parada. |
 | `interact` de entidade | Antes do padrão, quando um jogador a usa. | 1 quando o plugin tratou o uso, e então o padrão não roda, ou nada. |
-
-`physics`: Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. `collide`: Só informa sobreposições; não empurra. `hurt`: Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora.
+| `collide` de entidade | Quando outra entidade se sobrepõe a ela. Nenhuma das duas é empurrada. | Nada. |
+| `hurt` de entidade | Quando ela é atingida, depois de qualquer provedor de combate, com o tipo de dano, o atacante e a quantidade. | 1 para receber o golpe. 0 ou nada o ignora, então um tipo sem este callback não pode ser ferido. |
 
 Um atraso é um `u32` little-endian de 1 a 72000 ticks, depois dos quais o bloco recebe outro tick, se ainda estiver no mesmo estado. Qualquer outra resposta faz a chamada falhar, e uma chamada que falha não muda nada.
 
-As chamadas rodam na thread de ticks, na região do bloco ou da entidade, com o orçamento de tick, e podem ler os blocos da região com `block_get`, `blocks_read` e `world_top_y`. `use`, `break` e `interact` rodam quando o jogador age. Os outros callbacks de um bloco entram na fila do nível dele e são chamados quando termina o passo que os causou, como um tick agendado ou um pacote de um jogador, na ordem em que vieram, e as chamadas que eles causam entram na fila atrás deles. Uma cadeia com mais de 512 chamadas para ali, e o servidor registra no log o que pulou.
+As chamadas rodam na thread de ticks, na região do bloco ou da entidade, com o orçamento de tick, e podem ler os blocos da região com `block_get`, `blocks_read` e `world_top_y`, defini-los com `block_set` e `blocks_write`, e usar as [chamadas de entidade](entities.md#calls) no que está ali. O que elas definem entra na fila atrás das chamadas que já esperam. `use`, `break` e `interact` rodam quando o jogador age. Os outros callbacks de um bloco entram na fila do nível dele e são chamados quando termina o passo que os causou, como um tick agendado ou um pacote de um jogador, na ordem em que vieram, e as chamadas que eles causam entram na fila atrás deles. Uma cadeia com mais de 512 chamadas para ali, e o servidor registra no log o que pulou.
 
 Com o SDK, `@block` e `@entity` aceitam um argumento `on_` para cada callback, com o nome da função que ele chama, e adicionam o callback a `callbacks`:
 
@@ -158,7 +159,36 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 }
 ```
 
-As funções `on_neighbor`, `on_tick`, `on_random_tick` e `on_place` de um bloco retornam um atraso, 0 para nenhum; `on_use` e o `on_interact` de uma entidade retornam se trataram o uso; `on_break` e o `on_tick` de uma entidade não retornam nada.
+As funções `on_neighbor`, `on_tick`, `on_random_tick` e `on_place` de um bloco retornam um atraso, 0 para nenhum; `on_use` e o `on_interact` de uma entidade retornam se trataram o uso; `on_break`, e o `on_tick` e o `on_collide` de uma entidade, não retornam nada. O `on_physics` de uma entidade retorna um `Vec3?`, e o `on_hurt` dela, se ela recebe o golpe.
+
+Um fogo-fátuo que sobe 0,02 bloco por tick e ignora tudo que não seja magia:
+
+```calx
+import calcite.{EntityHurtCall, EntityPhysicsCall, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "wisps", name: "Wisps", version: "0.1.0")
+pub struct Wisps {
+    wisp: Wisp
+}
+
+@entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
+pub struct Wisp {
+    pub template: String = "minecraft:interaction"
+    pub width: f32 = 1.0f32
+    pub height: f32 = 1.0f32
+    pub eye_height: f32 = 0.85f32
+    pub summonable: bool = true
+}
+
+fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
+    return some(Vec3 { x: call.vx, y: 0.02, z: call.vz })
+}
+
+fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: call.damage_type })) == "minecraft:magic"
+}
+```
 
 Um bloco personalizado indica o tipo de entidade de bloco em `block_entity`. Com `ticks: 1b` nesse tipo, o plugin que o registrou recebe uma chamada a cada tick em que a entidade pode ser atualizada, na ordem das entidades de bloco. O alvo é o identificador da entrada do tipo; a entrada é `BLOCK_CALLBACK_TICK` seguido de `BlockTickCall`, e a resposta deve estar vazia. Use `block_entity_nbt_read` e `block_entity_nbt_merge` para os dados salvos. Com `sync: 1b` (o padrão), as alterações e os dados iniciais do chunk são enviados aos clientes com um remapeamento ou uma visualização vanilla do tipo.
 
@@ -190,8 +220,59 @@ No modo criativo quem escreve `custom_data` é o cliente, como no vanilla, entã
 
 `"calcite:item"` em `custom_data` é do servidor: `registry_register` recusa uma definição de item cujos componentes o definem, e `item_make` recusa componentes que o definem.
 
-## Registrar uma receita
+## Receitas {#recipes}
 
-Chame `recipe_register` ao carregar o plugin. Uma receita de um pacote de dados com a mesma chave tem prioridade. Reinicie o servidor após alterar as receitas do plugin. Para reservar uma receita da grade de criação aos jogadores, defina `player_only` como `true`.
+`recipe_register(name, definition)` adiciona uma receita enquanto o plugin carrega. `definition` é um texto JSON na forma que uma receita de data pack tem, com um `type` completo. A chamada exige `registries`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0")
+pub struct Forge {
+    recipes: Recipes
+}
+
+pub struct Recipes {}
+
+impl Part for Recipes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // Eight sticks around a coal block make 16 torches. Only players can craft it.
+        try ctx.recipe_register(String("torches"), String(#"
+            {
+              "type": "minecraft:crafting_shaped",
+              "pattern": ["///", "/C/", "///"],
+              "key": { "/": "minecraft:stick", "C": "minecraft:coal_block" },
+              "result": { "id": "minecraft:torch", "count": 16 },
+              "player_only": true
+            }
+        "#))
+        try ctx.recipe_register(String("glass_pane"), String(#"
+            {
+              "type": "minecraft:stonecutting",
+              "ingredient": "minecraft:glass",
+              "result": { "id": "minecraft:glass_pane", "count": 2 }
+            }
+        "#))
+    }
+}
+```
+
+| Tipo | Observações |
+| --- | --- |
+| `crafting_shaped`, `crafting_shapeless` | Um ingrediente pode ser `{"item": ..., "components": {...}}`, que precisa corresponder por inteiro a cada componente listado. Essas receitas não aparecem no livro de receitas. |
+| `crafting_transmute` | Copia os componentes do item de `input` para um único `result`. `material_count` vai de 1 a 8. |
+| `smelting`, `blasting`, `smoking`, `campfire_cooking` | Um `ingredient` e um `cookingtime` de 1 a 32767 ticks. |
+| `brewing` | `input`, `reagent` e um `output` para cada garrafa. [`"brew"`](events.md#world) tem um exemplo. |
+| `stonecutting` | Um `ingredient`. |
+| `smithing_transform` | `base`, e `template` e `addition` opcionais. |
+| `smithing_trim` | Um `pattern` em vez de um `result`. É ignorada se o servidor não tiver o padrão. |
+
+Cada tipo começa com `minecraft:`. Nos tipos de crafting, `"player_only": true` deixa a receita só para os jogadores: as bancadas automáticas a ignoram. Para uma receita depender de quem a fabrica, verifique em [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredientes fora da grade de criação são itens do vanilla. Um resultado pode ser um dos itens do próprio plugin, se ele já estiver registrado e tiver uma `base`.
+
+Uma receita de data pack com o mesmo nome prevalece. Uma receita alterada ou nova exige reiniciar o servidor: uma recarga ao vivo é recusada.
+
+A chamada falha com `bad_argument` para uma definição que não pode ser lida ou passa de 8192 bytes, ou um nome com mais de 256 bytes ou em outro namespace, `conflict` para um nome já usado, `budget_exceeded` acima de 256 receitas para o plugin ou 1024 para todos os plugins, e `wrong_phase` depois do carregamento.
 
 Referência (em inglês): [registry](../../../../../docs/plugins/api/registry.md).

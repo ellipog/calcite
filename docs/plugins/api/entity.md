@@ -68,7 +68,7 @@ Returns 0 on success.
 
 ## entity_teleport
 
-Asks to teleport an entity, handed over at the barrier when it leaves the region. Normal region calls queue this operation.
+Asks to teleport an entity, handed over at the barrier when it leaves the region. Normal region calls queue this operation. Returns `denied` in a `player_teleport` handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Returns 0 on success.
 
 ## entity_set_velocity
 
-Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, `denied` for another entity. Normal region calls queue this operation.
+Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Returns 0 on success.
 
 ## entity_damage
 
-Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity. Normal region calls queue this operation.
+Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Returns 0 on success.
 
 ## entity_heal
 
-Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity. Normal region calls queue this operation.
+Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Returns 0 on success.
 
 ## entity_add_effect
 
-Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity. Normal region calls queue this operation.
+Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Returns 0 on success.
 
 ## entity_remove_effect
 
-Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity. Normal region calls queue this operation.
+Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

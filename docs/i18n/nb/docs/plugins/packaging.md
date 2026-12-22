@@ -108,15 +108,15 @@ Stopp serveren og kopier bare `package.calcite` til `plugins/hello.calcite` i se
 
 Start serveren. En pakke som ikke står på listen, kjører som standard `plugin.wasm` hvis den finnes, ellers native-biblioteket. Med `require-trusted-plugins=true` må du legge manifest-ID-en i `trusted-plugins` for å tillate native-biblioteket eller velge WASM-utgaven med `wasm-plugins`. `trusted-source-plugins` gir bare tillatelse til å bygge lokalt fra kildekode med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 
-Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. `trusted-plugins` gir alle rettigheter pluginen ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
+Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. Som standard får alle plugins rettighetene de ber om, enten de står på listen eller ikke. Med `require-trusted-plugins=true` gir `trusted-plugins` alle rettigheter pluginen ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` og `protect_mining`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
 
-## Ranger for spillere
+## Ranger for spillere {#player-ranks}
 
 Native plugins og WASM-plugins kan bruke `player_join` eller den globale `tick_start`. Endringer fra callbacks som lykkes, tas i bruk i rekkefølge før ticken kjører. Bruk handlet til spilleren fra hendelsen eller fra `server_players`. Pluginen som skrev sist, eier hver overstyring, og bare den pluginen kan fjerne den.
 
 - Be om `virtual` for `player_set_prefix(player, "[Mod] ")`. Den pynter avsendernavnet i signert chat og navnet i tab-listen, og viser en egen etikett over navnet. Den endrer verken den signerte meldingen eller lagreglene. Send `""` for å fjerne den.
 - Be om `world_write` for varige lag: `team_create("blue")`, `team_format("blue", 9, "[B] ", "!")`, `player_set_team(player, "blue")`. Dette erstatter lagmedlemskapet. Send `""` for å forlate laget. `team_remove("blue")` sletter laget. Farger er fra 0 til 15, eller -1 for å tilbakestille.
-- For en plugin som heter `ranks`, ber du om `session_op` og setter `grant = ["session_op"]` under `[plugins.ranks]` i `plugins/capabilities.toml`. `player_admin` er ikke nok. `player_set_op_level(player, 0)` tar bort operatørtilgangen. Nivå 1 til 4 gir ekte kommandomyndighet, også til kommandoer som kan gjøre varige endringer. Når du kaller `player_clear_op_level(player)`, eller når spilleren kobler fra eller pluginen lastes ut, hentes det gjeldende nivået tilbake fra `ops.json`. Selve overstyringen blir aldri lagret.
+- Be om `session_op` for `player_set_op_level`. `player_admin` er ikke nok. Med `require-trusted-plugins=true` trenger en plugin som heter `ranks`, også `grant = ["session_op"]` under `[plugins.ranks]` i `plugins/capabilities.toml`. `player_set_op_level(player, 0)` tar bort operatørtilgangen. Nivå 1 til 4 gir ekte kommandomyndighet, også til kommandoer som kan gjøre varige endringer. Når du kaller `player_clear_op_level(player)`, eller når spilleren kobler fra eller pluginen lastes ut, hentes det gjeldende nivået tilbake fra `ops.json`. Selve overstyringen blir aldri lagret.
 
 ## Publiser via MCP {#publish-through-mcp}
 

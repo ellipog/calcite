@@ -7,7 +7,7 @@ description: Funktionerna i calcite_v1 i gruppen command.
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Brigadier-kommandoträd som registreras vid inläsningen, svar till avsändare och konsolkommandon.
+Brigadier-kommandoträd som registreras vid laddningen, svar till avsändare och konsolkommandon.
 
 ## command_register
 
@@ -15,7 +15,7 @@ Registrerar ett kommandoträd. Värden skickar det till klienterna inuti vanilla
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 80 | 1.0 | global, bara inläsningsfasen | `commands` | `core` | versionstålig |
+| 80 | 1.0 | global, bara laddningsfasen | `commands` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound: den bokstavliga sökvägen, argumenten med deras Brigadier-tolkare, behörighetsnoden och om konsolen får köra det. |
+| `spec` | `bytes` | En NBT-compound: `path`, de literala orden; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare eller `global` även för konsolen. |
 
 Resultat: [`handle:command`](README.md#handles). Kommandot.
 

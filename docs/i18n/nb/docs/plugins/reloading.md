@@ -7,16 +7,16 @@ description: Bytt til en ny versjon av en plugin mens serveren kjører, med /plu
 
 `/plugin reload <id>` erstatter den kjørende versjonen av en plugin med versjonen som nå ligger i `plugins/`, mens spillerne er pålogget. `/plugin reload <id> --cascade` laster deretter inn alle plugins som er avhengige av den, på nytt. Se [tjenester](#services). `/plugin reload all` gjør det samme for alle plugins som kjører, i innlastingsrekkefølge. Servereiere (tillatelsesnivå 4) og konsollen kan kjøre kommandoen.
 
-## Slik foregår det
+## Slik foregår det {#what-happens}
 
 1. Kommandoen svarer med én gang. Hosten klargjør den nye versjonen utenfor ticken. Den finner pluginfilen ut fra ID-en, kontrollerer den og avgjør hvilke rettigheter pluginen får, som ved oppstart. Deretter pakker hosten ut, bygger eller kopierer det native biblioteket, eller kompilerer WASM-modulen.
 2. Ved slutten av en tick kjører først `on_unload` i den gamle versjonen, deretter `on_load` i den nye.
 3. Hvis dette lykkes, overtar den nye versjonen plassen i innlastingsrekkefølgen. Funksjonen `@on_reload` kjøres med versjonen den erstattet, og spillerne får det nye kommandotreet.
 4. Operatørene får vite hvilken versjon serveren byttet fra og til og hvor lang tid byttet tok, eller hvorfor det mislyktes.
 
-Hvis klargjøringen mislykkes eller `on_load` i den nye versjonen feiler eller krasjer, fortsetter den gamle versjonen som før. Kommandoene, tillatelsesnodene, oppgavene, hendelsene, mobreservasjonene og konfigurasjonen gjenopprettes. Alt den nye versjonen lagret, sendte eller tegnet, forkastes. Hvis innlastingen feilet etter at den gamle versjonen kjørte `on_unload`, fortsetter den uten å lastes inn igjen, som ved en mislykket hot restart.
+Hvis klargjøringen mislykkes eller `on_load` i den nye versjonen feiler eller krasjer, fortsetter den gamle versjonen som før. Kommandoene, tillatelsesnodene, oppgavene, hendelsene, mobreservasjonene og konfigurasjonen gjenopprettes. Alt den nye versjonen lagret, sendte eller tegnet, forkastes. Hvis innlastingen mislyktes etter at den gamle versjonen kjørte `on_unload`, fortsetter den uten å lastes inn igjen, som ved en mislykket hot restart.
 
-## Dette beholder den nye versjonen
+## Dette beholder den nye versjonen {#what-the-new-version-keeps}
 
 | Beholdes | Beholdes ikke |
 | --- | --- |
@@ -53,7 +53,7 @@ Med `--cascade` laster serveren etterpå inn alle kjørende plugins som angir pl
 
 Hvis en plugin har slått opp en tjeneste og innlastingen deretter mislykkes, gjenoppretter hosten pluginens gamle versjonskrav. Disse gjelder fortsatt neste gang leverandøren lastes inn på nytt.
 
-## Når serveren avviser byttet
+## Når serveren avviser byttet {#when-its-refused}
 
 I følgende tilfeller avviser serveren byttet og lar den gamle versjonen fortsette å kjøre.
 
@@ -61,20 +61,24 @@ I følgende tilfeller avviser serveren byttet og lar den gamle versjonen fortset
 - Serveren er i ferd med å stoppe eller starte på nytt.
 - Et annet bytte klargjøres.
 - Pluginen kjører ikke, filen mangler eller to filer har samme ID.
+- Den kjørende eller den nye versjonen har `reloadable = false` i `plugin.toml`.
+- Pluginen er den lokale identitetsleverandøren som er i bruk, eller den oversetter en aktiv tilkobling.
+- Pluginen er satt i karantene etter krasj, eller en native plugin er lastet inn på nytt 32 ganger i denne serverkjøringen.
 - Den nye versjonen består ikke oppstartskontrollene av API-versjon, protokollversjon, tillit eller bygg.
 - Pluginen genererer terreng, endrer nettverkskroker, fjerner eller erstatter egendefinerte registeroppføringer eller legger til oppføringer mens standardreglene for registre gjelder.
 - Den nye versjonen får andre rettigheter, har et annet tillitsnivå eller leveres med andre datapacks eller resource packs.
 - En avhengig plugin krever en annen versjon og skal ikke selv byttes ut etterpå med en kompatibel versjon. Det samme gjelder hvis den nye versjonen trenger en plugin som ikke kjører i den påkrevde versjonen.
 - Den nye versjonen er inkompatibel med en plugin som kaller en av tjenestene dens, og denne pluginen lastes ikke inn på nytt etterpå.
+- Den nye versjonen fjerner et felt fra en hendelse pluginen definerer, eller endrer typen til et felt eller om feltet kan endres.
 - Konfigurasjonsfilen kan ikke leses.
 
 Hvis en omstart er nødvendig, ber feilmeldingen deg bruke `/restart`. Hvis `--cascade` ville gjort byttet mulig, står det i meldingen.
 
 Den gamle versjonen kjører `on_unload` før den nye kjører `on_load`. Hvis registreringene eller tjenestene som den nye versjonen eksporterer, er inkompatible, eller arbeidstrådene ikke kan bytte til de nye registrene, fortsetter den gamle versjonen med sine egne registreringer og tjenester.
 
-Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og handler forblir uendret. Fjerning, erstatning og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
+Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og handles forblir uendret. Fjerning, erstatning og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
 
-## Native biblioteker
+## Native biblioteker {#native-libraries}
 
 Et native bibliotek kan ikke lastes ut. Hver gang en native plugin lastes inn på nytt, tilordnes derfor en egen kopi i `cache/plugins/reload/<run>/` til minnet. Kopien skrives først til en nabofil som deretter får riktig navn. Dermed etterlater ikke et krasj en halvskrevet fil som kan lastes inn. Hver kopi tilordnes minnet ved slutten av en tick når den tas i bruk. Bibliotekets konstruktører kjører dermed alltid i ticken. Gamle versjoner blir i minnet til serveren stopper. Derfor kan en native plugin lastes inn på nytt høyst 32 ganger per serverkjøring. En versjon som avvises etter at kopien er tilordnet minnet, teller også. Ved oppstart fjernes kopiene fra stoppede servere, mens kopiene til en kjørende server som deler samme hurtigbuffermappe, beholdes. Hosten stopper ikke tråder som en native plugin starter selv. Avslutt dem i `on_unload`, ellers fortsetter de å kjøre koden fra den gamle versjonen.
 

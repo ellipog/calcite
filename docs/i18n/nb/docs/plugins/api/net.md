@@ -499,7 +499,7 @@ Returnerer 0 når kallet lykkes.
 
 ## custom_payload_channel
 
-Identifiserer kanalen for den gjeldende egendefinerte nyttelasten. Det numeriske målet og bytene i nyttelasten er uendret. Gir `wrong_phase` utenfor et `message`-kall i nettverksomfanget for en kanal som dette programtillegget eier, også under en konfigurasjonsoppgave.
+Identifiserer kanalen for den gjeldende egendefinerte nyttelasten. Det numeriske målet og bytene i nyttelasten er uendret. Gir `wrong_phase` utenfor et `message`-kall i nettverksomfanget for en kanal som denne pluginen eier, også under en konfigurasjonsoppgave.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

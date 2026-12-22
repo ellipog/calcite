@@ -108,7 +108,7 @@ With the server stopped, copy only `package.calcite` to `plugins/hello.calcite` 
 
 Start the server. By default, an unlisted bundle runs `plugin.wasm` if present, or its native library otherwise. With `require-trusted-plugins=true`, add its manifest ID to `trusted-plugins` to allow the native library, or select its WASM build with `wasm-plugins`. `trusted-source-plugins` only authorizes local `--safe-only` source builds. See [calcite.properties](../guide/configuration.md#plugins).
 
-Native code runs without a sandbox and can run as soon as the library opens. `trusted-plugins` grants every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining` and trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
+Native code runs without a sandbox and can run as soon as the library opens. By default every plugin gets the capabilities it requests, listed or not. With `require-trusted-plugins=true`, `trusted-plugins` grants every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`. It trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
 
 ## Player ranks
 
@@ -116,7 +116,7 @@ Native and WASM plugins can use `player_join` or global `tick_start`. Changes fr
 
 - Request `virtual` for `player_set_prefix(player, "[Mod] ")`. It decorates the signed chat sender and tab name and shows a separate label above the name. It changes neither the signed body nor team rules. Pass `""` to clear.
 - Request `world_write` for persistent teams: `team_create("blue")`, `team_format("blue", 9, "[B] ", "!")`, `player_set_team(player, "blue")`. This replaces membership. Pass `""` to leave. `team_remove("blue")` deletes the team. Colors are 0 to 15 or -1 to reset.
-- Request `session_op` and set `grant = ["session_op"]` under `[plugins.ranks]` in `plugins/capabilities.toml` for a plugin named `ranks`. `player_admin` is not enough. `player_set_op_level(player, 0)` suppresses operator access. Levels 1 to 4 grant real command authority, including commands that can make persistent changes. `player_clear_op_level(player)`, disconnect or unload restores the current level from `ops.json`. The override itself is never saved.
+- Request `session_op` for `player_set_op_level`. `player_admin` is not enough. With `require-trusted-plugins=true`, a plugin named `ranks` also needs `grant = ["session_op"]` under `[plugins.ranks]` in `plugins/capabilities.toml`. `player_set_op_level(player, 0)` suppresses operator access. Levels 1 to 4 grant real command authority, including commands that can make persistent changes. `player_clear_op_level(player)`, disconnect or unload restores the current level from `ops.json`. The override itself is never saved.
 
 ## Publish through MCP
 
