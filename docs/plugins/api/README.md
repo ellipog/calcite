@@ -143,6 +143,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime doesn't. |
 | `management_rpc` | 11 | 1.0 | Methods a plugin adds to the management server's JSON-RPC API. |
 | `live` | 12 | 1.8 | A live instance: memory that lasts between the plugin's calls, other than those for worldgen and raw packets, and functions that read and change the world at once. Native plugins only. |
+| `feature_types` | 13 | 1.8 | Feature types of the plugin's for data packs to use in world generation. A native library in `trusted-plugins` has it too, though not `worldgen`. |
 
 ## Capabilities
 

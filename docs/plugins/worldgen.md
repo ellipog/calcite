@@ -84,7 +84,7 @@ The input is the op ID, the origin's X, Y and Z, the world's lowest Y and its he
 
 The calls are `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` and `worldgen_blocks_write`. They only work in these calls: in a chunk stage they fail with `wrong_phase`, and so do the chunk stage's calls here. The random is the one vanilla would give the feature, so what's placed after it depends on how much it draws. Draw the same for the same input. Several chunks place features at once, each on its own thread, so keep no state between calls.
 
-A prebuilt native library in `trusted-plugins` can add feature types, though it can't generate terrain. The server calls it from several threads at once, so its code has to be ready for that. If the plugin is disabled, the next plugin with the type places its features, and without one they place nothing.
+A prebuilt native library in `trusted-plugins` can add feature types, though it can't generate terrain: it has the feature `feature_types` but not `worldgen`. The server calls it from several threads at once, so its code has to be ready for that. If the plugin is disabled, the next plugin with the type places its features, and without one they place nothing.
 
 A replay of a recording calls the plugin again.
 
