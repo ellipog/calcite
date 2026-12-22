@@ -7,15 +7,16 @@ A generator for the whole Overworld: continents and seas, mountain ranges worn d
 1. Put `calx.toml` and `worldgen_generator.calx` in `plugins/worldgen_generator/`, with `worldgen_generator.toml` beside them as `plugin.toml`.
 2. Copy the SDK to `plugins/sdk` and set the `calcite` path in `calx.toml` to `../sdk`.
 3. Set `compile-source-plugins=true` and `trusted-source-plugins=worldgen_generator` in `calcite.properties`. Leave the plugin out of `trusted-plugins`: a prebuilt native library can't generate terrain.
-4. Grant its capabilities in `plugins/capabilities.toml`, with more time for the chunks that erode new land:
+4. In `plugins/capabilities.toml`, give the chunks that erode new land more time:
 
 ```toml
 [plugins.worldgen_generator]
-grant = ["events", "persistence", "providers"]
 worldgen-budget-ms = 5000
 ```
 
-For WASM, run `calx build --target wasm32 --release worldgen_generator.calx -o worldgen_generator.wasm`, install it beside the manifest, enable Wasmtime and list `worldgen_generator` in `wasm-plugins`.
+With `require-trusted-plugins=true`, add `grant = ["events", "persistence", "providers"]` there.
+
+For WASM, run `calx build --target wasm32 --release worldgen_generator.calx -o worldgen_generator.wasm`. Put the module in `plugins/` with `worldgen_generator.toml` beside it, in place of steps 1 to 3.
 
 ## Presets
 
