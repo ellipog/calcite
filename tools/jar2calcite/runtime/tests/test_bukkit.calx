@@ -4,7 +4,7 @@ import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit
 import jrt.bukkit_text.{coded, components, one_component, plain}
-import jrt.classes.{ARRAY_LIST, BUKKIT_RUNNABLE, ENTITY_DAMAGE_BY_ENTITY_EVENT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTEGER, JAVA_PLUGIN, LONG, NAMESPACED_KEY, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_TELEPORT_EVENT, RUNTIME_EXCEPTION, TITLE_IMPL, TIMES_IMPL, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{ARRAY_LIST, BUKKIT_RUNNABLE, CRAFT_TASK, ENTITY_DAMAGE_BY_ENTITY_EVENT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTEGER, JAVA_PLUGIN, LONG, NAMESPACED_KEY, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_TELEPORT_EVENT, RUNTIME_EXCEPTION, TITLE_IMPL, TIMES_IMPL, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.commands
 import jrt.enums_bukkit as enums
 import jrt.events
@@ -17,7 +17,8 @@ import jrt.players
 import jrt.plugins.{Spot}
 import jrt.plugins
 import jrt.scheduler
-import jrt.vm.{Handler, MESSAGE, Vm}
+import jrt.threads
+import jrt.vm.{Handler, MESSAGE, PLUGIN_CONFIG, Vm}
 import jrt.worlds
 
 const PLUGIN_YML: str = ##"
@@ -692,8 +693,17 @@ fn game_events() {
     same_lines(done(mut vm), ["§eAnn left the game"], "which the plugin read as text")
 }
 
-// Each task says its number, which it keeps as its only field.
+// What the generated code has for `Runnable.run`: the scheduler's own tasks, and here the plugin's,
+// which each say their number, their only field.
 fn run_one(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, CRAFT_TASK) {
+        scheduler.take_turn(mut vm, o)
+        return
+    }
+    if not bukkit.is_primary_thread(mut vm) {
+        let thread = threads.current_thread(mut vm)
+        vm.host.done.push("on {vm.text(threads.thread_name(vm, thread)!)!}")
+    }
     let n = if vm.is_a(o, BUKKIT_RUNNABLE) { 100 } else { vm.peek_i(o, 0) }
     vm.host.done.push("task {n}")
     if n == 100 and vm.host.done.len() == 3 {
@@ -702,6 +712,29 @@ fn run_one(vm: mut Vm, o: Ref) ! Thrown {
     if n == 13 {
         fail Thrown.Arithmetic
     }
+    // 20 has 21 done on the server's thread, and waits for what it gives. The plugin's config holds
+    // the future here.
+    let plugin = plugin_of(mut vm)
+    if n == 20 {
+        let future = threads.new_future(mut vm)
+        vm.put_r(plugin, PLUGIN_CONFIG, future)
+        let s = bukkit.get_scheduler(mut vm)
+        let other = job(mut vm, 21)
+        _ = try scheduler.run_task(mut vm, s, plugin, other)
+        let got = try threads.future_join(mut vm, future)
+        vm.host.done.push("got {vm.peek_i(got, 0)}")
+    }
+    if n == 21 {
+        let five = box_int(mut vm, 5)
+        let future = vm.peek_r(plugin, PLUGIN_CONFIG)
+        _ = try threads.complete(mut vm, future, five)
+    }
+}
+
+fn timer_of_seven(vm: mut Vm, plugin: Ref) -> Ref {
+    let s = bukkit.get_scheduler(mut vm)
+    let seven = job(mut vm, 7)
+    return scheduler.run_task_timer_async(mut vm, s, plugin, seven, 2, 2)!
 }
 
 fn job(vm: mut Vm, n: i32) -> Ref {
@@ -731,19 +764,28 @@ fn tasks() {
     let later = scheduler.run_task_later(mut vm, s, plugin, b, 1)!
     let now = scheduler.run_task(mut vm, s, plugin, c)!
     let timer = scheduler.run_task_timer(mut vm, s, plugin, d, 0, 2)!
+    assert(done(mut vm).is_empty(), "nothing runs until the tick")
     assert(scheduler.task_number(vm, later)! == scheduler.task_number(vm, slow)! + 1 and scheduler.is_sync(vm, now)! and not scheduler.is_sync(vm, slow)!, "each has a number")
-    same_lines(ticks(mut vm, 3), ["task 2", "task 3", "task 4", "task 1", "- 1", "- 2", "task 4", "- 3"], "0 and 1 are the next tick, and asynchronous ones go last")
+    same_lines(ticks(mut vm, 3), ["task 2", "task 3", "task 4", "on Craft Scheduler Thread - 1 - SetHome", "task 1", "- 1", "- 2", "task 4", "- 3"], "0 and 1 are the next tick, and asynchronous ones go last, on a thread of their own")
+    let echo = timer_of_seven(mut vm, plugin)
+    same_lines(ticks(mut vm, 4), ["- 1", "task 4", "on Craft Scheduler Thread - 1 - SetHome", "task 7", "- 2", "- 3", "task 4", "on Craft Scheduler Thread - 1 - SetHome", "task 7", "- 4"], "an asynchronous timer")
+    scheduler.cancel(mut vm, echo)!
     let number = scheduler.task_number(vm, timer)!
     assert(scheduler.is_queued(mut vm, s, number) and not scheduler.is_cancelled(vm, timer)!, "a timer goes on")
     scheduler.cancel(mut vm, timer)!
     assert(scheduler.is_cancelled(vm, timer)! and not scheduler.is_cancelled(vm, now)!, "until it's cancelled, and one that ran isn't")
     same_lines(ticks(mut vm, 2), ["- 1", "- 2"], "a cancelled timer")
 
+    // An asynchronous task can wait for one on the server's thread.
+    let asks = job(mut vm, 20)
+    _ = scheduler.run_task_async(mut vm, s, plugin, asks)!
+    same_lines(ticks(mut vm, 2), ["on Craft Scheduler Thread - 1 - SetHome", "task 20", "task 21", "got 5", "- 1", "- 2"], "a task that waits for another")
+
     // One that throws is logged, and a timer that throws runs again.
     let bad = job(mut vm, 13)
     _ = scheduler.run_task_timer(mut vm, s, plugin, bad, 1, 1)!
     let told = ticks(mut vm, 2)
-    assert(told[1].starts_with("log WARN [SetHome] Task #5 for SetHome v6.3 generated an exception\n") and told[3] == "task 13", "an exception in a task: {told}")
+    assert(told[1] == "log WARN [SetHome] Task #8 for SetHome v6.3 generated an exception\njava.lang.ArithmeticException: / by zero" and told[3] == "task 13", "an exception in a task: {told}")
     scheduler.cancel_tasks(mut vm, s, plugin)!
     _ = done(mut vm)
 
@@ -772,6 +814,10 @@ fn tasks() {
 fn enable_fails(vm: mut Vm, _plugin: Ref) ! Thrown {
     vm.host.done.push("onEnable")
     fail Thrown.NullPointer
+}
+
+fn load_fails(vm: mut Vm, _plugin: Ref) ! Thrown {
+    fail vm.raise(RUNTIME_EXCEPTION, "no luck")
 }
 
 fn on_disable(vm: mut Vm, plugin: Ref) ! Thrown {
@@ -807,6 +853,15 @@ fn failing_plugins() {
     plugins.disable(mut other, p)
     let off = done(mut other)
     assert(off[..2] == ["log INFO [SetHome] Disabling SetHome v6.3", "onDisable"] and off[2].starts_with("log ERROR Error occurred while disabling SetHome v6.3 (Is it up to date?)\norg.bukkit.plugin.IllegalPluginAccessException"), "no tasks once it's disabled: {off}")
+
+    // One whose onLoad throws is logged, and still enabled after.
+    var third = bare()
+    third.hooks.on_load = load_fails
+    let q = third.new_object(JAVA_PLUGIN)
+    plugins.init(mut third, q)!
+    plugins.load(mut third, q)
+    same_lines(done(mut third), ["log INFO [SetHome] Loading server plugin SetHome v6.3", "log ERROR no luck initializing SetHome v6.3 (Is it up to date?)\njava.lang.RuntimeException: no luck"], "an onLoad that throws")
+    assert(plugins.enable(mut third, q), "is enabled anyway")
 
     var none_there = start()
     let lone = none_there.new_object(JAVA_PLUGIN)
