@@ -85,6 +85,8 @@ Uma chamada falha quando:
 
 Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, a instância de um plugin WebAssembly recusa todas as chamadas seguintes, que falham, até o plugin ser recarregado, embora as etapas de geração do mundo dele recebam uma instância nova. A próxima chamada de um plugin nativo roda normalmente.
 
+Quando um tradutor de protocolo falha em um quadro, a linha no log e o relatório também dizem no que ele trabalhava: o pacote, o jogador e o tamanho do corpo do pacote, por exemplo `in play/minecraft:container_set_content to Steve, 214312 bytes`. Um pacote de um cliente mais antigo é indicado pelo número que tem no protocolo desse cliente.
+
 Depois de `plugin-fault-limit` falhas (5 por padrão) em `plugin-fault-window-seconds` (60 por padrão), o plugin é desativado: ele não é mais chamado, o heap dele é liberado, e o terminal, o log e os operadores no chat são avisados. Ele continua desativado até o servidor reiniciar, já que `/plugin reload` só aceita um plugin em execução. Um plugin com geração do mundo em andamento é desativado quando ela termina.
 
 Use `plugin-fault-limit=0` para nunca desativar um plugin por causa das falhas dele, por exemplo um tradutor do qual dependem todos os jogadores em uma versão mais antiga. Para um único plugin, defina `fault-limit` (de 0 a 1000) em `[plugins.<id>]` no arquivo `plugins/capabilities.toml`. Para esse plugin, ele substitui o limite do servidor.

@@ -29,9 +29,11 @@
 ///   report and `/quarantine` keeps it from loading again (`server.crash.culprit_of`).
 module plugin.isolation
 
-import plugin.abi_v1.{FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
+import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
 import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.state.{Bound, State}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.bytes.{hex}
@@ -785,6 +787,8 @@ pub struct Guard {
     last_clock: Clocked = Clocked()
     /// The clock its calls are timed on.
     call_clock: CallClock = CallClock()
+    /// What the call under way is for, where it's a translator's.
+    pub about: FrameAbout? = none
 }
 
 /// The clock decided nothing of a call: it ran within its budget, or wasn't run.
@@ -824,6 +828,40 @@ pub fn native_heap(bytes: usize) -> Heap? {
     return match isolate(|| Heap.new(bytes)) {
         ok(h) => some(h),
         err(_) => none,
+    }
+}
+
+/// What a translator's call is for, which the line and the report of a fault in it say. What the
+/// plugin logs in such a call goes with it, and the packet can't be told from outside.
+pub struct FrameAbout {
+    /// The call's target, as `frame_target` packs it.
+    pub target: u64
+    /// The length of the packet's body, in bytes.
+    pub len: usize
+    /// The player, or what stands for them before they've logged in.
+    pub player: String
+    /// The client's protocol, whose IDs the packets it sends have till they're translated.
+    pub protocol: i32
+}
+
+impl FrameAbout {
+    fn text(self) -> String {
+        let direction = u32.wrap(self.target >> 8) & 0xFF
+        if direction == FRAME_DIRECTION_CLOSED { return "as {self.player}'s connection closed" }
+        if direction == FRAME_DIRECTION_ACCEPTED { return "as {self.player}'s login was accepted" }
+        let (state, word) = match self.target & 0xFF {
+            0 => (State.Handshake, "handshake"),
+            1 => (State.Status, "status"),
+            2 => (State.Login, "login"),
+            3 => (State.Configuration, "configuration"),
+            _ => (State.Play, "play"),
+        }
+        let sent = direction == FRAME_DIRECTION_CLIENTBOUND
+        let id = usize.wrap(self.target >> 16)
+        let names = packet_names(state, if sent { Bound.Clientbound } else { Bound.Serverbound })
+        let packet = if (sent or self.protocol == PROTOCOL_VERSION) and id < names.len() { "{word}/minecraft:{names[id]}" } else { "{word} packet {id} of protocol {self.protocol}" }
+        let way = if sent { "to" } else { "from" }
+        return "in {packet} {way} {self.player}, {self.len} bytes"
     }
 }
 
@@ -2239,8 +2277,9 @@ impl Guard {
     }
 
     // Counts a fault in `handler`, disables the plugin past its limit, and queues its report.
-    fn fault(mut self, handler: String, kind: FaultKind, message: own String, micros: u64, p: Panic?) -> Fault {
+    fn fault(mut self, handler: String, kind: FaultKind, why: own String, micros: u64, p: Panic?) -> Fault {
         self.faults += 1
+        let message = if let about = self.about { "{why}, {about.text()}" } else { why }
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
@@ -2335,6 +2374,33 @@ fn make_test_frame_call(conn: u64, cell: u64, seen: u64, kind: u32, dir: u32, sw
         invoke: test_frame_invoke,
         swap: some(swap ?? test_swap_cell),
     }
+}
+
+@test
+fn a_translators_fault_names_its_packet() {
+    var g = Guard.new(String("translator"), Budgets {}, 0, 60)!
+    g.defer_report = true
+    let sent = packet_names(State.Play, Bound.Clientbound)
+    var content = 0usize
+    while sent[content] != "container_set_content" { content += 1 }
+    var about = FrameAbout { target: 4u64 | (1u64 << 8) | (u64(content) << 16), len: 214312, player: String("Steve"), protocol: 393 }
+    g.about = some(about.copy())
+    let slow = g.settle(String("net"), Budget.Frame, true, 20, some(0), none, 21000000).fault!
+    assert(slow.message == "21.000000 ms / 20 ms, in play/minecraft:container_set_content to Steve, 214312 bytes", slow.message)
+    // What an older client sends has its own version's IDs, which the server's names aren't for.
+    about.target = 4u64 | (14u64 << 16)
+    about.len = 12
+    assert(about.text() == "in play packet 14 of protocol 393 from Steve, 12 bytes", about.text())
+    about.protocol = PROTOCOL_VERSION
+    let named = packet_names(State.Play, Bound.Serverbound)[14].copy()
+    assert(about.text() == "in play/minecraft:{named} from Steve, 12 bytes", about.text())
+    about.target = 4u64 | (2u64 << 8)
+    assert(about.text() == "as Steve's connection closed", about.text())
+    about.target = 2u64 | (3u64 << 8)
+    assert(about.text() == "as Steve's login was accepted", about.text())
+    g.about = none
+    let other = g.settle(String("net"), Budget.Frame, true, 20, some(0), none, 21000000).fault!
+    assert(other.message == "21.000000 ms / 20 ms", other.message)
 }
 
 @test
