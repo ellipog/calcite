@@ -898,6 +898,10 @@ pub struct Proxy {
     /// How many it held through the last crash, and when the crash was.
     pub held_count: usize = 0
     pub crashed_at: Instant? = none
+    // The clients' connections the gate closed that are still sending, and when it did.
+    ending: List<(Conn, Instant)> = List<(Conn, Instant)>()
+    /// How long each has for that, in ms.
+    pub close_ms: u64 = CLOSE_MS
     // The next keep-alive challenge.
     challenge: i64 = 1
     // Shared scratch buffer for client socket reads and its shrink-hysteresis state.
@@ -940,6 +944,10 @@ const MOST_TRIES: u32 = 3
 
 /// How long a closed connection the server left to its client is waited on, in ms.
 const LINGER_MS: u64 = 5000
+
+/// How long a client the gate closed has to take what's queued for it, in ms, as a server with no
+/// gate gives one it kicks (CAL-2739).
+const CLOSE_MS: u64 = 30000
 
 /// How much of what a client sent is kept for a server that hasn't taken it yet: while it waits
 /// to be bound or resumed, and to give a new server while the one it went to hasn't answered.
@@ -994,6 +1002,7 @@ impl Proxy {
                 return false
             },
             Event.Closed(c) => {
+                self.ending.retain(|had| had.0 != c)
                 if self.is_client(c) {
                     self.client_closed(c)
                     return true
@@ -1105,7 +1114,7 @@ impl Proxy {
             g.waiting = List<u8>()
             g.stage = Stage.Closing
             g.since = unsafe { Instant.now() }
-            self.net.close(g.client)
+            self.end_client(g.client)
             self.gated[slot] = some(g)
             self.trim_read_buf()
             return
@@ -1145,7 +1154,7 @@ impl Proxy {
         var g = self.gated[slot].take() else return
         if g.stage == Stage.Answering {
             if g.inbound.legacy or g.inbound.broken {
-                self.net.close(g.client)
+                self.end_client(g.client)
                 g.stage = Stage.Closing
             } else {
                 while g.inbound.status_requests > 0 {
@@ -1153,7 +1162,7 @@ impl Proxy {
                     match self.status.copy() {
                         some(json) => self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status)),
                         none => {
-                            self.net.close(g.client)
+                            self.end_client(g.client)
                             g.stage = Stage.Closing
                         },
                     }
@@ -1161,7 +1170,7 @@ impl Proxy {
                 let pings = g.inbound.pings.copy()
                 for p in pings {
                     self.write_packet(mut g, packet_bytes(ClientboundPongResponse { time: p }, State.Status))
-                    self.net.close(g.client)
+                    self.end_client(g.client)
                     g.stage = Stage.Closing
                 }
                 g.inbound.pings.clear()
@@ -1368,14 +1377,14 @@ impl Proxy {
                 g.stage = Stage.Sending
             } else {
                 g.stage = Stage.Closing
-                self.net.close(g.client)
+                self.end_client(g.client)
             }
         } else if kind == CLOSE {
             g.linger = not body.is_empty() and body[0] == 1
             g.stage = Stage.Closing
             g.since = unsafe { Instant.now() }
             if not g.linger {
-                self.net.close(g.client)
+                self.end_client(g.client)
             }
         }
         self.gated[slot] = some(g)
@@ -1393,6 +1402,26 @@ impl Proxy {
                 }
             }
         }
+    }
+
+    // Closes a client's connection once it has taken what's queued for it, or CLOSE_MS from now.
+    fn end_client(mut self, c: Conn) {
+        self.net.close(c)
+        for (had, _) in self.ending {
+            if had == c { return }
+        }
+        self.ending.push((c, unsafe { Instant.now() }))
+    }
+
+    /// Drops the closed connections whose clients haven't taken what was queued in `close_ms`.
+    /// `tick` does it, and a parked supervisor, which doesn't call that.
+    pub fn drop_unread(mut self) {
+        let (net, most) = (self.net, self.close_ms)
+        self.ending.retain(|had| {
+            let waits = ms_since(had.1) < most
+            if not waits { net.abort(had.0) }
+            waits
+        })
     }
 
     // The client closed: so does its server's connection.
@@ -1421,7 +1450,7 @@ impl Proxy {
             g.server = none
             if g.stage == Stage.Closing {
                 if g.linger {
-                    self.net.close(g.client)
+                    self.end_client(g.client)
                 }
             } else {
                 // Closed without a word: the server's going, or it let the client go without
@@ -1449,9 +1478,8 @@ impl Proxy {
             }
         }
         for slot in 0..self.gated.len() {
-            if let g = self.gated[slot] {
-                self.net.close(g.client)
-            }
+            let client = if let g = self.gated[slot] { g.client } else { continue }
+            self.end_client(client)
         }
         self.forget_all()
     }
@@ -1486,7 +1514,7 @@ impl Proxy {
                 Stage.Answering => {},
                 Stage.Sending => {},
                 Stage.Closing => {
-                    self.net.close(g.client)
+                    self.end_client(g.client)
                 },
                 Stage.Bound => {
                     if self.lost_server(mut g) {
@@ -1518,7 +1546,7 @@ impl Proxy {
     // configuration nothing of which was sent, is held for a server to carry on, and true; one
     // that never heard from the server is kept for the next as a new connection; the rest are
     // told to join again, or closed where the gate can't say where their stream is.
-    fn lost_server(self, g: mut Gated) -> bool {
+    fn lost_server(mut self, g: mut Gated) -> bool {
         g.server = none
         g.records.clear()
         g.asked_at = none
@@ -1535,7 +1563,7 @@ impl Proxy {
         }
         g.tries += 1
         if not g.inbound.sound() or g.tries > MOST_TRIES {
-            self.net.close(g.client)
+            self.end_client(g.client)
             g.stage = Stage.Closing
             return false
         }
@@ -1581,12 +1609,12 @@ impl Proxy {
     }
 
     // Tells a client it can't be held why, in its state's disconnect, and closes it.
-    fn send_away(self, g: mut Gated) {
+    fn send_away(mut self, g: mut Gated) {
         let text = if self.rejoin_message == CRASH_MESSAGE_REJOIN { crash_rejoin(self.client_locale(g)) } else { self.rejoin_message.copy() }
         self.send_away_text(mut g, text)
     }
 
-    fn send_away_text(self, g: mut Gated, text: String) {
+    fn send_away_text(mut self, g: mut Gated, text: String) {
         let reason = Component.literal(text)
         if g.phase == State.Login {
             self.write_packet(mut g, packet_bytes(ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login))
@@ -1595,7 +1623,7 @@ impl Proxy {
         } else if g.phase == State.Play {
             self.write_packet(mut g, packet_bytes(ClientboundDisconnect { reason: reason }, State.Play))
         }
-        self.net.close(g.client)
+        self.end_client(g.client)
         g.stage = Stage.Closing
         g.since = unsafe { Instant.now() }
     }
@@ -1614,9 +1642,10 @@ impl Proxy {
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
-                self.send_away_text(mut g, self.rejoin_message.copy())
+                let text = self.rejoin_message.copy()
+                self.send_away_text(mut g, text)
             } else {
-                self.net.close(g.client)
+                self.end_client(g.client)
                 g.stage = Stage.Closing
             }
             self.gated[slot] = some(g)
@@ -1634,7 +1663,7 @@ impl Proxy {
                 let text = if is_default { crash_loop(self.client_locale(g), count, minutes) } else { fallback.copy() }
                 self.send_away_text(mut g, text)
             } else {
-                self.net.close(g.client)
+                self.end_client(g.client)
                 g.stage = Stage.Closing
             }
             self.gated[slot] = some(g)
@@ -1646,6 +1675,7 @@ impl Proxy {
     /// closed.
     pub fn tick(mut self) {
         self.send_files()
+        self.drop_unread()
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             match g.stage {
@@ -1677,7 +1707,7 @@ impl Proxy {
                 },
                 Stage.Acking => {
                     if ms_since(g.since) >= ACK_MS {
-                        self.net.close(g.client)
+                        self.end_client(g.client)
                         g.stage = Stage.Closing
                     }
                 },
@@ -1717,7 +1747,7 @@ impl Proxy {
                 },
                 Stage.Closing => {
                     if g.linger and ms_since(g.since) >= LINGER_MS {
-                        self.net.close(g.client)
+                        self.end_client(g.client)
                         g.linger = false
                     }
                 },
@@ -1830,14 +1860,13 @@ impl Proxy {
                     Fed.Sent => {
                         f.stop()
                         g.stage = Stage.Closing
-                        self.net.close(g.client)
+                        self.end_client(g.client)
                     },
                     Fed.Stuck => {
                         f.stop()
                         g.stage = Stage.Closing
                         // What waits to go would keep it open.
-                        _ = self.net.unsent(g.client)
-                        self.net.close(g.client, 0)
+                        self.net.abort(g.client)
                     },
                 }
             }
@@ -1883,7 +1912,7 @@ impl Proxy {
     }
 
     /// Forgets every client and server connection, as a parked supervisor's loop takes their
-    /// last events.
+    /// last events. Those closed and still sending stay in `ending` till they're done.
     pub fn forget_all(mut self) {
         for i in 0..self.gated.len() {
             var g = self.gated[i].take() else continue

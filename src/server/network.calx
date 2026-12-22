@@ -950,6 +950,10 @@ struct Connection {
     // is given the time the tick started, so it counts as sent by the next one's start instead:
     // else a tick over 30 seconds would close everyone at the one after it (CAL-2741).
     read_in_tick: bool = false
+    // Whether it was closed by the last sweep, everything queued handed to the network, and had been
+    // silent for 30 seconds. If its client still hasn't taken all of that by the next one, the rest
+    // is dropped, as vanilla's read timeout closes a kicked client's channel too (CAL-2739).
+    unread_close: bool = false
     // How many connections the server accepted before it, as its place in
     // `ServerConnectionListener`'s list (CAL-302).
     accepted: u64 = 0
@@ -30256,9 +30260,10 @@ impl Network {
         self.link.sweep(now)
         for i in 0..self.connections.len() {
             var stale = false
+            var stuck: Conn? = none
             if let boxed = mut self.connections[i] {
                 if let c = mut boxed.value {
-                    if waits_on_server(c) {
+                    if waits_on_server(c) and not c.closing {
                         // Its 30 seconds start once the server has answered, in the next tick at
                         // the soonest.
                         c.last_read = now
@@ -30268,13 +30273,20 @@ impl Network {
                     } else if c.read_in_tick {
                         c.last_read = now
                         c.read_in_tick = false
-                    } else {
-                        stale = not c.closing and not c.gone and now > c.last_read and now - c.last_read >= READ_TIMEOUT_NS
+                    } else if not c.gone and now > c.last_read and now - c.last_read >= READ_TIMEOUT_NS {
+                        if not c.closing {
+                            stale = true
+                        } else {
+                            // The gate drops its own clients.
+                            if c.unread_close and not c.out.is_gated() { stuck = some(c.conn) }
+                            c.unread_close = c.out.handed_close()
+                        }
                     }
                 } else {
                     panic("empty conn")
                 }
             }
+            if let c = stuck { self.link.abort(c) }
             if stale {
                 var con = self.take_conn(i) else continue
                 con.reason = some(Box(Component.translatable("disconnect.timeout", [])))
@@ -168921,6 +168933,71 @@ fn a_hang_closes_only_who_sent_nothing() {
     end_tick(mut server, 68 * A_SECOND)
     for i in 0..players.len() {
         assert(server.conn_received(players[i]) == none, "player {i}, silent since the hang, is still open")
+    }
+}
+
+// A client that stops reading can't keep its connection once the server's closed it: what's queued
+// is dropped 30 seconds after the client last sent something. One that reads gets all of it
+// (CAL-2739).
+@test
+fn a_closed_client_that_never_reads_is_dropped() {
+    for how in ["kicked", "silent", "reads"] {
+        let net = Net.new()!
+        let others = Net.new()!
+        var server = network_for_test(Link.live(net))
+        let port = server.listen("127.0.0.1", 0)!
+        let client = others.connect("127.0.0.1", port)!
+        var events = List<Event>()
+        var accepted: Conn? = none
+        for _ in 0..100 {
+            if accepted != none { break }
+            net.poll(20, mut events)
+            for e in events {
+                if let Event.Accepted(c) = e { accepted = some(c) }
+                _ = server.handle(e, 0)
+            }
+        }
+        let conn = accepted!
+        let size = 32000000usize
+        let queued: List<u8> = [7; size]
+        var con = server.take_conn(conn.slot())!
+        if how == "reads" {
+            con.out.raw(queued)
+        } else {
+            // Windows takes the first whole, however long it is, and makes the next wait.
+            for _ in 0..2 {
+                net.write(conn, queued)
+                net.flush()
+            }
+        }
+        if how != "silent" { server.close(mut con) }
+        server.put_conn(conn.slot(), con)
+
+        var got = List<u8>()
+        var ended = false
+        var last_open = 0
+        for second in 1..40 {
+            let now = u64.wrap(second) * A_SECOND
+            for _ in 0..if how == "reads" { 200 } else { 2 } {
+                if how == "reads" and not ended {
+                    others.poll(5, mut events)
+                    _ = others.read(client, mut got)
+                    for e in events { ended = ended or e == Event.Closed(client) }
+                }
+                net.poll(5, mut events)
+                for e in events { _ = server.handle(e, now) }
+                if ended { break }
+            }
+            server.tick(now)
+            server.sweep(now)
+            if server.open() > 0 { last_open = second }
+        }
+        if how == "reads" {
+            assert(got.len() == size, "a client that reads got {got.len()} bytes")
+        } else {
+            assert(last_open >= 29 and last_open <= 33, "{how}: last open after {last_open} s")
+        }
+        assert(server.open() == 0, "{how}: still open")
     }
 }
 
