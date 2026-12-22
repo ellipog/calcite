@@ -425,7 +425,7 @@ Both need `modded_clients`. It goes out once the call ends. For everyone who see
 
 ### Marks on maps
 
-`live_map_mark` puts a mark on a map, by the map's ID, the `minecraft:map_id` of its stack, and a key of the plugin's. The same key again changes that mark. It looks like a `minecraft:map_decoration_type`, vanilla's or one the plugin [registered](registries.md#what-can-be-registered). It's shown within 63 pixels of the map's middle, and the function says whether it is. The bytes in `data` are the plugin's own, such as where the block is that the mark stands for.
+`live_map_mark` puts a mark on a map, by the map's ID, the `minecraft:map_id` of its stack, and a key of the plugin's. The same key again changes that mark. It looks like a `minecraft:map_decoration_type`, vanilla's or one the plugin [registered](registries.md#what-can-be-registered). It's shown within 63 pixels of the map's middle, and the function says whether it is. The bytes in `data` are the plugin's own, such as where the block is that the mark stands for. A client with the plugin's mod is sent a mark of a type the plugin registered only once the plugin has called `registry_remap` for `REGISTRY_MAP_DECORATION_TYPE`.
 
 Marks are saved with the map. While the plugin isn't loaded they're kept and not shown. Another plugin's marks can have the same keys, and neither plugin sees or changes the other's. A locked copy of the map has the marks too.
 

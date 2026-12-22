@@ -447,7 +447,7 @@ A custom entity type's callbacks, a bit each, as its definition's `callbacks` na
 | --- | --- | --- |
 | `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
 | `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. |
-| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Reports overlaps only, without pushes. |
+| `collide` | 4 | Its collision with other entities, those that ride it too. Input `EntityCollideCall`. Reports overlaps only, without pushes. |
 | `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
 | `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. |
 
