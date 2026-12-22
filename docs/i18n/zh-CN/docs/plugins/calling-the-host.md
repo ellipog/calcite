@@ -123,7 +123,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `entity_world` | 实体所在的世界。在区域作用域中也可用。 | `stale_handle` |
 | `entity_by_uuid` | 按 UUID 查找已加载的实体或在线玩家的实体。仅限服务器作用域。 | `not_found` |
 | `player_has_played` | 玩家以前是否来过此服务器。仅限服务器作用域。 | |
-| `chunk_load` | 在返回之前加载一个区块，没有就生成。服务器会等待它，且不计入插件的预算。无法等待时返回 0，例如在实体刻的中途。需要 `world_write`。仅限服务器作用域。 | 世界未加载时返回 `stale_handle`。超出世界边缘时返回 `bad_argument`。 在原生插件中，区块未加载时返回 `unsupported`。 |
+| `chunk_load` | 在返回之前加载一个区块，没有就生成。服务器会等待它，且不计入插件的预算。无法等待时返回 0，例如在实体刻的中途，或本 tick 已为插件的[文件](data-and-config.md)和区块等待了 15 秒。该区块可能在之后的 tick 中加载好。需要 `world_write`。仅限服务器作用域。 | 世界未加载时返回 `stale_handle`。超出世界边缘时返回 `bad_argument`。 在原生插件中，区块未加载时返回 `unsupported`。 |
 | `world_uuid` | 世界自己的 UUID，重启后不变。世界文件夹中有 Bukkit 的 `uid.dat` 时取自该文件。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。`stale_handle` |
 | `player_op_level` | 按 UUID 查询管理员等级，无论是否在线，其他人为 0。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 | `player_sound`、`world_sound` | 播放声音，名称写法与 `/playsound` 相同，使用某个 `SOUND_CATEGORY_*` 滑块。在区域作用域中也可用。 | 名称不是 ID 或滑块未知时返回 `bad_argument`。 |
