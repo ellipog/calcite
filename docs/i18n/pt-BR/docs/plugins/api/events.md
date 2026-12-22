@@ -15,11 +15,11 @@ Os tipos de campo correspondem a tags NBT: inteiros, valores de ponto flutuante 
 
 ## status_ping
 
-Um cliente consultou o estado do servidor na lista. Alterar os campos muda a resposta.
+Um cliente consultou o estado do servidor na lista. Alterar os campos muda a resposta e, desde a 1.21, cancelar fecha a conexão sem resposta.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | não | `core` |
+| 0 | 1.0 | net | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -29,6 +29,9 @@ Um cliente consultou o estado do servidor na lista. Alterar os campos muda a res
 | `online` | `i32` | sim | O número de jogadores exibido. |
 | `max_players` | `i32` | sim | O limite de jogadores exibido. |
 | `version_name` | `str` | sim | O nome da versão exibido. |
+| `sample` | `list:str` | sim | Os nomes que um cliente mostra ao passar o ponteiro sobre o número de jogadores. São enviados os primeiros 100, de até 256 bytes cada. |
+| `hide_players` | `bool` | sim | Se os números e os nomes são omitidos, de modo que os clientes mostram `???`. |
+| `icon` | `str` | sim | Um ícone mostrado no lugar do ícone do servidor: um PNG de 64 por 64 em base64. É omitido até que um manipulador dê um. Um vazio não mostra nenhum, e um que não seja base64 ou passe de 64 KiB não muda nada. Opcional. |
 
 ## pre_auth
 

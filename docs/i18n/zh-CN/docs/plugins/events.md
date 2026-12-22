@@ -187,7 +187,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"status_ping"` | 否 | `connection`、`protocol`*、`motd`*、`online`*、`max_players`*、`version_name`* |
+| `"status_ping"` | 是 | `connection`、`protocol`*、`motd`*、`online`*、`max_players`*、`version_name`*、`sample`*、`hide_players`*、`icon`*? |
 | `"pre_auth"` | 是 | `connection`、`name`、`address`、`reason`* |
 | `"configuration_start"` | 否 | `connection`、`player` |
 | `"player_login"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`* |

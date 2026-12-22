@@ -15,11 +15,11 @@ Felttypene tilsvarer NBT-tagger. Heltall, flyttall og boolske verdier bruker sin
 
 ## status_ping
 
-En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret.
+En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og siden 1.21 lukker avbryting tilkoblingen uten svar.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | nei | `core` |
+| 0 | 1.0 | net | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -29,6 +29,9 @@ En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret.
 | `online` | `i32` | ja | Antall spillere som vises. |
 | `max_players` | `i32` | ja | Maksimalt antall som vises. |
 | `version_name` | `str` | ja | Versjonsnavnet som vises. |
+| `sample` | `list:str` | ja | Navnene en klient viser under pekeren på spillertallet. De første 100 sendes, på opptil 256 byte hver. |
+| `hide_players` | `bool` | ja | Om tallene og navnene skal utelates, slik at klientene viser `???`. |
+| `icon` | `str` | ja | Et ikon som vises i stedet for serverens eget: en PNG på 64 × 64 i base64. Det utelates til en behandler gir et. Et tomt viser ingen, og et som ikke er base64 eller er over 64 KiB, endrer ingenting. Valgfritt. |
 
 ## pre_auth
 

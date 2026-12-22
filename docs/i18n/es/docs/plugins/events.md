@@ -187,7 +187,7 @@ Se ejecutan en el ámbito net, con un `NetCtx`, salvo `"resource_pack_status"` e
 
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
-| `"status_ping"` | no | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`* |
+| `"status_ping"` | sí | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*? |
 | `"pre_auth"` | sí | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | no | `connection`, `player` |
 | `"player_login"` | sí | `connection`, `player`, `address`, `transferred`, `reason`* |

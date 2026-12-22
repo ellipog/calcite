@@ -15,11 +15,11 @@ Fälttyper motsvarar NBT-taggar: heltal, flyttal och bools motsvarar sina taggar
 
 ## status_ping
 
-En klient pingade serverlistan. Att ändra fälten ändrar svaret.
+En klient pingade serverlistan. Att ändra fälten ändrar svaret, och sedan 1.21 stänger avbrytning anslutningen utan svar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | nej | `core` |
+| 0 | 1.0 | net | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -29,6 +29,9 @@ En klient pingade serverlistan. Att ändra fälten ändrar svaret.
 | `online` | `i32` | ja | Antalet spelare som visas. |
 | `max_players` | `i32` | ja | Det maximala antalet som visas. |
 | `version_name` | `str` | ja | Versionsnamnet som visas. |
+| `sample` | `list:str` | ja | Namnen som en klient visar under pekaren på spelarantalet. De första 100 skickas, på upp till 256 byte var. |
+| `hide_players` | `bool` | ja | Om antalen och namnen ska utelämnas, så att klienterna visar `???`. |
+| `icon` | `str` | ja | En ikon som visas i stället för serverns egen: en PNG på 64 × 64 i base64. Den utelämnas tills en hanterare ger en. En tom visar ingen, och en som inte är base64 eller är över 64 KiB ändrar ingenting. Valfritt. |
 
 ## pre_auth
 

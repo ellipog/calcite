@@ -187,7 +187,7 @@ Disse kjører i nettverkets virkeområde med en `NetCtx`, unntatt `"resource_pac
 
 | Hendelse | Kan avbrytes | Felt |
 | --- | --- | --- |
-| `"status_ping"` | nei | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`* |
+| `"status_ping"` | ja | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*? |
 | `"pre_auth"` | ja | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | nei | `connection`, `player` |
 | `"player_login"` | ja | `connection`, `player`, `address`, `transferred`, `reason`* |

@@ -187,7 +187,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"status_ping"` | いいえ | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`* |
+| `"status_ping"` | はい | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*? |
 | `"pre_auth"` | はい | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | いいえ | `connection`, `player` |
 | `"player_login"` | はい | `connection`, `player`, `address`, `transferred`, `reason`* |

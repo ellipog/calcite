@@ -187,7 +187,7 @@ These run in the net scope, with a `NetCtx`, except `"resource_pack_status"` in 
 
 | Event | Cancellable | Fields |
 | --- | --- | --- |
-| `"status_ping"` | no | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`* |
+| `"status_ping"` | yes | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*? |
 | `"pre_auth"` | yes | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | no | `connection`, `player` |
 | `"player_login"` | yes | `connection`, `player`, `address`, `transferred`, `reason`* |

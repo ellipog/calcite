@@ -19,6 +19,7 @@ import command.item_test.{ItemTest}
 import command.reader.{Reader as CommandReader}
 import command.selector.{Advancement as Wanted, Ints, Progress as Wanting, Score, Selector, Sorting, Test, read_selector}
 import chat.language.{Language}
+import java.base64.{decode as decode_base64}
 import java.date.{to_string as date_string, zone_name}
 import java.text.{compare_to, equals_ignore_case, format_fixed, string_hash}
 import server.tick_rate.{Sprinting, TickRate}
@@ -661,6 +662,11 @@ const MOST_UNREAD_IN_PLAY: usize = 4 * MOST_UNREAD
 /// same times, starts them at the same ticks.
 /// Handshake interceptions have their own count (CAL-1988).
 pub const NET_EVENTS_PER_TICK: u32 = 16
+/// The most lines a plugin may put under the player count in the server list, the bytes of each, and the
+/// characters of an icon in base64: 64 KiB of it.
+const MOST_SAMPLED: usize = 100
+const MOST_SAMPLED_NAME: usize = 256
+const MOST_ICON_TEXT: usize = 87384
 
 /// How often a player is sent a keep-alive, in milliseconds, as vanilla's
 /// `LATENCY_CHECK_INTERVAL`. One still unanswered when the next is due ends the connection.
@@ -33345,6 +33351,9 @@ impl Network {
                 // What it's sent now is status's, which the plugins' interceptions see (CAL-2072).
                 con.outbound = State.Status
                 con.status_protocol = p.protocol_version
+                // Where it says it connected, for a plugin that asks `connection_info` (CAL-2835).
+                con.rejoin.host = ConnectionDetails.from_intent(p.host_name.copy(), i32(p.port)).host
+                con.rejoin.port = p.port
                 return true
             },
             ClientIntent.Login => {
@@ -33481,7 +33490,8 @@ impl Network {
     }
 
     // The status a ping is answered with where a plugin handles `status_ping` (D2315): the
-    // server's, with the description, counts and version name its handlers left.
+    // server's, with the description, counts and version name its handlers left. One they cancel
+    // closes the connection.
     fn pinged(mut self, con: mut Connection) -> String {
         self.net_pings += 1
         var fields = JavaHashMap<String, Tag>()
@@ -33492,7 +33502,13 @@ impl Network {
         fields.insert(String("online"), Tag.Int(self.status.status.online))
         fields.insert(String("max_players"), Tag.Int(self.status.status.max_players))
         fields.insert(String("version_name"), Tag.Str(self.status.status.version_name.copy()))
+        fields.insert(String("sample"), Tag.List(self.status.status.sample.map(|p| Tag.Str(p.name.copy()))))
+        fields.insert(String("hide_players"), Tag.Byte(0))
         let outcome = self.net_event(mut con, PROTOCOL_STATE_STATUS, EVENT_STATUS_PING, fields)
+        if outcome.cancelled {
+            self.close(mut con)
+            return String()
+        }
         if outcome.touched.is_empty() { return self.status_json.copy() }
         var shown = self.status.status.copy()
         if let tag = outcome.field("motd") {
@@ -33503,6 +33519,27 @@ impl Network {
         if let Tag.Str(s) = outcome.field("version_name") ?? Tag.End { shown.version_name = s.copy() }
         if outcome.touched.contains(String("protocol")) {
             if let Tag.Int(proto) = outcome.field("protocol") ?? Tag.End { shown.protocol = proto }
+        }
+        if outcome.touched.contains(String("sample")) {
+            var sample = List<PlayerSample>()
+            if let Tag.List(names) = outcome.field("sample") ?? Tag.End {
+                for t in names {
+                    let Tag.Str(name) = t else continue
+                    if sample.len() == MOST_SAMPLED or name.len() > MOST_SAMPLED_NAME { continue }
+                    // A player's own line stays theirs, and any other is nobody's.
+                    let id = if let at = shown.sample.position(|p| p.name == name) { shown.sample[at].id } else { Uuid { most: 0, least: 0 } }
+                    sample.push(PlayerSample { id: id, name: name.copy() })
+                }
+            }
+            shown.sample = sample
+        }
+        if let Tag.Byte(hides) = outcome.field("hide_players") ?? Tag.End { shown.hides_players = hides != 0 }
+        if let Tag.Str(icon) = outcome.field("icon") ?? Tag.End {
+            if icon.is_empty() {
+                shown.favicon = none
+            } else if icon.len() <= MOST_ICON_TEXT {
+                if let png = decode_base64(icon) { shown.favicon = some(png) }
+            }
         }
         return shown.to_json()
     }

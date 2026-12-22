@@ -187,7 +187,7 @@ Estes rodam no escopo net, com um `NetCtx`, exceto `"resource_pack_status"` em j
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"status_ping"` | não | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`* |
+| `"status_ping"` | sim | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*? |
 | `"pre_auth"` | sim | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | não | `connection`, `player` |
 | `"player_login"` | sim | `connection`, `player`, `address`, `transferred`, `reason`* |

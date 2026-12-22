@@ -15,11 +15,11 @@ Field types map to NBT tags: integers, floats and bools to their tags (a bool as
 
 ## status_ping
 
-A client pinged the server list. Changing the fields changes the reply.
+A client pinged the server list. Changing the fields changes the reply, and since 1.21 cancelling closes the connection without one.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | no | `core` |
+| 0 | 1.0 | net | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -29,6 +29,9 @@ A client pinged the server list. Changing the fields changes the reply.
 | `online` | `i32` | yes | The player count shown. |
 | `max_players` | `i32` | yes | The maximum shown. |
 | `version_name` | `str` | yes | The version name shown. |
+| `sample` | `list:str` | yes | The names a client lists under the pointer on the player count. The first 100 are sent, of up to 256 bytes each. |
+| `hide_players` | `bool` | yes | Whether to leave out the counts and the names, so clients show `???`. |
+| `icon` | `str` | yes | An icon to show in place of the server's own, a 64 by 64 PNG in base64. It's left out until a handler gives one, an empty one shows none, and one that isn't base64 or is over 64 KiB changes nothing. Optional. |
 
 ## pre_auth
 

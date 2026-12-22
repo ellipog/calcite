@@ -187,7 +187,7 @@ Dessa körs i nätomfånget, med en `NetCtx`, utom `"resource_pack_status"` i sp
 
 | Händelse | Kan avbrytas | Fält |
 | --- | --- | --- |
-| `"status_ping"` | nej | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`* |
+| `"status_ping"` | ja | `connection`, `protocol`*, `motd`*, `online`*, `max_players`*, `version_name`*, `sample`*, `hide_players`*, `icon`*? |
 | `"pre_auth"` | ja | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | nej | `connection`, `player` |
 | `"player_login"` | ja | `connection`, `player`, `address`, `transferred`, `reason`* |
