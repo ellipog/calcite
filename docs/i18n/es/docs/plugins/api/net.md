@@ -385,7 +385,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_info
 
-Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) y `peer_port` (Int).
+Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String) y `peer_port` (Int).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -568,13 +568,31 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 
 Devuelve 0 si la operación se completa correctamente.
 
+## connection_resend
+
+Vuelve a enviar a un cliente traducido los chunks y objetos que ya tiene, para uno al que se le muestran de otra forma a partir de ahora, por ejemplo cuando ha aceptado un paquete de recursos. Tras una llamada correcta salen del más cercano al más lejano, al ritmo al que el cliente acepta chunks, en el espacio que dejan los que aún le faltan. Los objetos de su inventario, y los del menú que tenga abierto, salen enseguida. Cada chunk es un `level_chunk_with_light` con lo que el chunk contiene al enviarse, y llega al plugin como un frame igual que cualquier otro. Mientras tanto el cliente conserva sus chunks, así que lo que cambia y se mueve en ellos se envía como antes. Los chunks a más de 33 del jugador en cualquiera de los dos ejes no se vuelven a enviar. Una llamada mientras aún quedan algunos empieza de nuevo. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## pack_registry_send
 
 Envía a un cliente en configuración un registro de paquetes de datos de su mod, que el cliente espera de cualquier servidor: uno que un mod añade a `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Sus entradas son los archivos `.json` de `data/<namespace>/<folder>/` de los paquetes de datos activados, y de las carpetas que contiene. El ID de un archivo es `<namespace>:<path>` sin `.json`. Cuenta el archivo del último paquete con cada ID, y el cliente los recibe ordenados por ID, con su JSON como NBT. Los campos nulos se omiten. Un archivo que no se puede enviar se anota en el registro del servidor y se omite: el que no es JSON, tiene un nulo en una lista o supera 1 MiB. Sin archivos, el cliente recibe un registro vacío. Se envía cuando la llamada ha terminado, en orden con sus payloads personalizados, y una vez por configuración, aunque se llame más veces. `bad_argument` para un nombre o una carpeta que no puede serlo, `wrong_phase` fuera de la configuración y `denied` para un registro que envía el propio servidor.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.16 | net | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
+| 395 | 1.18 | net | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

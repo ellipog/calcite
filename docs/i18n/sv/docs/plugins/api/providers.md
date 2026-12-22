@@ -128,7 +128,7 @@ Blockbeteende, för vanilla- och egna block. Ett anspråks mål är ett blocks i
 
 ## loot
 
-Slag i loot-tabeller.
+Slag i loot-tabellen som ett anspråk namnger.
 
 | ID | Sedan | Omfång | Feature | Exklusiv |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Slag i loot-tabeller.
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Slår en loot-tabell. | Åtgärdens id, sedan ett NBT-compound: `table`, `seed` och loot-kontexten. | En NBT-lista med föremålsstackar. |
+| `roll` | 0 | Anropas efter att vanilla har slagit i tabellen. Vid fel använder värden vanillas stackar. | Åtgärdens id, sedan ett namnlöst binärt NBT-compound: `table` (sträng), `seed` och `world` (longs), `luck` (float) och, när slaget har dem, `origin`, `tool`, `state`, `damage_type` och loot-kontextens entiteter med sina vanilla-namn. | En namnlös binär NBT-lista med sparade föremålsstackar. En tom lista släpper ingenting. |
 
 ## recipes
 
@@ -218,7 +218,7 @@ En feature-typ från pluginen. Anspråkets mål är typens id, till exempel `cre
 
 | ID | Sedan | Omfång | Feature | Exklusiv |
 | --- | --- | --- | --- | --- |
-| 15 | 1.16 | worldgen | `feature_types` | ja |
+| 15 | 1.18 | worldgen | `feature_types` | ja |
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |

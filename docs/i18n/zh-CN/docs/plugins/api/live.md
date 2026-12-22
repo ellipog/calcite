@@ -15,7 +15,7 @@ description: calcite_v1 中 live 组的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 276 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -29,7 +29,7 @@ int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 277 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
@@ -50,7 +50,7 @@ int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 278 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 279 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
@@ -92,7 +92,7 @@ int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 280 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
@@ -114,7 +114,7 @@ int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 281 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
@@ -138,7 +138,7 @@ int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, in
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 282 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
@@ -161,7 +161,7 @@ int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 283 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
@@ -185,7 +185,7 @@ int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int3
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 284 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
@@ -208,7 +208,7 @@ int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, i
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 285 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -229,7 +229,7 @@ int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 286 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
@@ -253,7 +253,7 @@ int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 287 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -273,7 +273,7 @@ int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 288 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 289 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -305,7 +305,7 @@ int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 290 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 291 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 292 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
@@ -372,7 +372,7 @@ int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 293 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
@@ -395,7 +395,7 @@ int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t b
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 294 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
@@ -419,7 +419,7 @@ int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 295 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
@@ -444,7 +444,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 296 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
@@ -465,7 +465,7 @@ int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 297 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
@@ -489,7 +489,7 @@ int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 298 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -513,7 +513,7 @@ int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 299 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -535,7 +535,7 @@ int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 300 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
@@ -557,7 +557,7 @@ int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 301 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -578,7 +578,7 @@ int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 300 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 302 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
@@ -600,7 +600,7 @@ int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 301 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 303 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
@@ -620,7 +620,7 @@ int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* bo
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 302 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 304 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -638,7 +638,7 @@ int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 303 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 305 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -656,7 +656,7 @@ int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 306 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -677,7 +677,7 @@ int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 307 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
@@ -699,7 +699,7 @@ int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 308 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
@@ -718,7 +718,7 @@ int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t ho
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 307 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 309 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
@@ -738,7 +738,7 @@ int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 308 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 310 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
@@ -758,7 +758,7 @@ int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t move
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 309 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 311 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
@@ -778,7 +778,7 @@ int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 310 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 312 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
@@ -798,7 +798,7 @@ int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 311 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 313 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -816,7 +816,7 @@ int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 312 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 314 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -835,7 +835,7 @@ int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 313 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 315 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -853,7 +853,7 @@ int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 314 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 316 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -872,7 +872,7 @@ int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 315 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 317 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -892,7 +892,7 @@ int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 316 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 318 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
@@ -912,7 +912,7 @@ int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 317 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 319 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
@@ -934,7 +934,7 @@ int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 318 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 320 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
@@ -954,7 +954,7 @@ int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehi
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 319 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 321 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -972,7 +972,7 @@ int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* ou
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 320 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 322 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -991,7 +991,7 @@ int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slo
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 321 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 323 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1011,7 +1011,7 @@ int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 322 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 324 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -1029,7 +1029,7 @@ int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 323 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 325 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1049,7 +1049,7 @@ int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chu
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 326 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1067,7 +1067,7 @@ int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 325 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 327 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -1086,7 +1086,7 @@ int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slo
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 326 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 328 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1106,7 +1106,7 @@ int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 327 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 329 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -1126,7 +1126,7 @@ int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 328 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 330 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
@@ -1146,7 +1146,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 329 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 331 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
@@ -1166,7 +1166,7 @@ int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 330 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 332 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
@@ -1187,7 +1187,7 @@ int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 331 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 333 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
@@ -1207,7 +1207,7 @@ int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t han
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 332 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 334 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
@@ -1227,7 +1227,7 @@ int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 333 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 335 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
@@ -1247,7 +1247,7 @@ int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 334 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 336 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1267,7 +1267,7 @@ int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, c
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 335 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 337 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
@@ -1287,7 +1287,7 @@ int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t inde
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 336 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 338 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
@@ -1305,7 +1305,7 @@ int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 337 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 339 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
@@ -1326,7 +1326,7 @@ int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 338 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 340 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1347,7 +1347,7 @@ int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 341 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1370,7 +1370,7 @@ int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, i
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 342 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1392,7 +1392,7 @@ int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 341 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 343 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
@@ -1417,7 +1417,7 @@ int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, i
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 342 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 344 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -1436,7 +1436,7 @@ int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t re
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 343 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 345 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
@@ -1454,7 +1454,7 @@ int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 344 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 346 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1472,7 +1472,7 @@ int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 345 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 347 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -1490,7 +1490,7 @@ int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 346 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 348 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
@@ -1508,7 +1508,7 @@ int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 347 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 349 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1528,7 +1528,7 @@ int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 348 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 350 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1546,7 +1546,7 @@ int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 351 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -1564,7 +1564,7 @@ int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 350 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 352 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
@@ -1582,7 +1582,7 @@ int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 351 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 353 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
@@ -1603,7 +1603,7 @@ int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int3
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 352 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 354 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
@@ -1624,7 +1624,7 @@ int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 353 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 355 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1642,7 +1642,7 @@ int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* ou
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 354 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 356 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
@@ -1665,7 +1665,7 @@ int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 355 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 357 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1686,7 +1686,7 @@ int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 356 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 358 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1708,7 +1708,7 @@ int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 357 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 359 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
@@ -1730,7 +1730,7 @@ int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 358 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 360 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
@@ -1752,7 +1752,7 @@ int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int3
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 359 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 361 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
@@ -1770,7 +1770,7 @@ int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 360 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 362 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
@@ -1790,7 +1790,7 @@ int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 361 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 363 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
@@ -1810,7 +1810,7 @@ int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 362 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 364 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
@@ -1830,7 +1830,7 @@ int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 363 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 365 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1852,7 +1852,7 @@ int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 364 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 366 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
@@ -1872,7 +1872,7 @@ int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t wor
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 365 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 367 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
@@ -1891,7 +1891,7 @@ int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 366 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 368 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
@@ -1911,7 +1911,7 @@ int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rid
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 367 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 369 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
@@ -1930,7 +1930,7 @@ int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehic
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 368 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 370 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
@@ -1951,7 +1951,7 @@ int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 369 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 371 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
@@ -1970,7 +1970,7 @@ int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 370 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 372 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
@@ -1991,7 +1991,7 @@ int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t pla
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 371 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 373 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
@@ -2010,7 +2010,7 @@ int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what)
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 372 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 374 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
@@ -2035,7 +2035,7 @@ int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 373 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 375 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
@@ -2056,7 +2056,7 @@ int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 374 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 376 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
@@ -2075,7 +2075,7 @@ int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t eve
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 375 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 377 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -2097,7 +2097,7 @@ int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 376 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 378 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
@@ -2119,7 +2119,7 @@ int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 377 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 379 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -2142,7 +2142,7 @@ int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 378 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 380 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
@@ -2161,7 +2161,7 @@ int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 379 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 381 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
@@ -2183,7 +2183,7 @@ int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 382 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
@@ -2206,7 +2206,7 @@ int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 383 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
@@ -2229,7 +2229,7 @@ int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 384 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
@@ -2249,7 +2249,7 @@ int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t han
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 385 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
@@ -2267,7 +2267,7 @@ int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 386 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
@@ -2291,7 +2291,7 @@ int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 387 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
@@ -2310,7 +2310,7 @@ int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 388 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -2329,7 +2329,7 @@ int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 391 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 393 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -2349,7 +2349,7 @@ int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t k
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 392 | 1.16 | live | `live` | `live` | 不绑定协议版本 |
+| 394 | 1.18 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);

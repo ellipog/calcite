@@ -128,7 +128,7 @@ Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de u
 
 ## loot
 
-Sorteos de tablas de botín.
+Tiradas de la tabla de botín que nombra la reclamación.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Sorteos de tablas de botín.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Sortea una tabla de botín. | ID de operación, seguido de un compuesto NBT con `table`, `seed` y el contexto del botín. | Una lista NBT de pilas de objetos. |
+| `roll` | 0 | Se llama después de que vanilla tire la tabla. Si falla, se usan las pilas de vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: `table` (cadena), `seed` y `world` (longs), `luck` (float) y, si la tirada los tiene, `origin`, `tool`, `state`, `damage_type` y las entidades del contexto del botín con sus nombres de vanilla. | Una lista NBT sin campo de nombre de pilas de objetos guardadas. Una lista vacía no suelta nada. |
 
 ## recipes
 
@@ -218,7 +218,7 @@ Un tipo de característica del plugin. El destino de la reclamación es el ID de
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
-| 15 | 1.16 | worldgen | `feature_types` | sí |
+| 15 | 1.18 | worldgen | `feature_types` | sí |
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |

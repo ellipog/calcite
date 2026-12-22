@@ -226,7 +226,7 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+| 389 | 1.18 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
@@ -244,7 +244,7 @@ int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* ou
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+| 390 | 1.18 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
@@ -264,7 +264,7 @@ int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+| 391 | 1.18 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, in
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.16 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+| 392 | 1.18 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);

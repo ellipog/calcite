@@ -226,7 +226,7 @@ Os próximos bits da aleatoriedade com que uma característica é colocada, `Bit
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.16 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
+| 389 | 1.18 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
@@ -244,7 +244,7 @@ Resultado: `i32`. Os bits, como um número a partir de 0, ou com 32 deles qualqu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.16 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
+| 390 | 1.18 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
@@ -264,7 +264,7 @@ Os estados de bloco de uma caixa onde uma característica está sendo colocada, 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.16 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
+| 391 | 1.18 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ Põe estados de bloco onde uma característica está sendo colocada, nas suas se
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.16 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
+| 392 | 1.18 | worldgen | nenhuma | `feature_types` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);

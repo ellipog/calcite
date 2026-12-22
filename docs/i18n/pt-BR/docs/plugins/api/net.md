@@ -385,7 +385,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_info
 
-Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) e `peer_port` (Int).
+Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, onde o cliente se conectou), `typed_host` (String, o que o jogador digitou, diferente de `host` quando um registro SRV o enviou a outro lugar; só clientes a partir da 26.4 informam isso e, nos demais casos, é `host`), `port` (Int), `peer_ip` (String) e `peer_port` (Int).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -568,13 +568,31 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 
 Retorna 0 se a operação for bem-sucedida.
 
+## connection_resend
+
+Envia mais uma vez a um cliente traduzido os chunks e itens que ele já tem, para um que passa a vê-los de outra forma, por exemplo quando aceitou um pacote de recursos. Depois de uma chamada bem-sucedida, eles vão do mais próximo ao mais distante, no ritmo em que o cliente aceita chunks, no espaço que os que ainda faltam deixam. Os itens do inventário dele, e os do menu que estiver aberto, vão na hora. Cada chunk é um `level_chunk_with_light` com o que o chunk contém ao ser enviado, e chega ao plugin como um frame igual a qualquer outro. Enquanto isso o cliente mantém os chunks dele, então o que muda e se move neles é enviado como antes. Chunks a mais de 33 do jogador em qualquer um dos eixos não são enviados de novo. Uma chamada enquanto ainda faltam alguns recomeça do início. Retorna `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora de play e em chamadas `closed`, `accepted` e de provedor de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## pack_registry_send
 
 Envia a um cliente em configuração um registro de pacotes de dados do mod dele, que o cliente espera de qualquer servidor: um que um mod adiciona a `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. As entradas são os arquivos `.json` em `data/<namespace>/<folder>/` dos pacotes de dados ativados, e nas pastas abaixo dela. O ID de um arquivo é `<namespace>:<path>` sem `.json`. Vale o arquivo do último pacote com cada ID, e o cliente os recebe ordenados por ID, com o JSON como NBT. Os campos nulos ficam de fora. Um arquivo que não pode ser enviado é anotado no log e fica de fora: o que não é JSON, tem um nulo em uma lista ou passa de 1 MiB. Sem arquivos, o cliente recebe um registro vazio. É enviado quando a chamada termina, na ordem com os payloads personalizados dela, e uma vez por configuração, mesmo que seja chamada mais vezes. `bad_argument` para um nome ou uma pasta que não pode ser um, `wrong_phase` fora da configuração e `denied` para um registro que o próprio servidor envia.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.16 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+| 395 | 1.18 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

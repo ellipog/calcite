@@ -240,7 +240,7 @@ O que uma operação assíncrona de arquivo faz dentro da pasta do próprio plug
 | `append` | 2 | Acrescenta dados ao fim do arquivo. |
 | `delete` | 3 | Remove o arquivo. |
 | `list` | 4 | Lista os nomes em uma pasta, um por linha. |
-| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.16. |
+| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.18. |
 
 ### PackSource
 
@@ -412,6 +412,16 @@ Opções passadas para `connection_translate` ao reivindicar uma conexão para t
 | `connection_heap` | 2 | Apenas para o SDK nativo do Calx. `calcite.abi.connection_frame` mantém o estado em um heap privado por conexão (limitado a 256 heaps de conexão ativos no servidor) com o limite de heap do plugin. O heap é liberado ao fechar, em caso de falha ou ao descarregar o plugin. Outros ambientes retornam unsupported. |
 | `notify_accepted` | 4 | Requer `own_login`. Solicita um aviso `accepted` após todas as verificações de acesso e a espera pela conexão anterior. Nenhum aviso em caso de recusa. |
 | `legacy_login` | 8 | O Calcite autentica os clientes traduzidos das versões estáveis de 1.8 a 26.3 com a troca de chaves de cada protocolo. Incompatível com `own_login`. |
+
+### EventFlag
+
+O que `event_flags` informa sobre o evento atual. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `cancellable` | 1 | O manipulador pode cancelá-lo. Sem este bit, `event_cancel` retorna `denied`. Mesmo assim, um veto em `player_break_check` ou `block_break_check` não pode ser desfeito. |
+| `writable` | 2 | O manipulador pode alterar pelo menos um dos campos. `event_set_field` ainda pode recusar outro, como `drops` de `block_break` depois que algum item já apareceu. |
+| `cancelled` | 4 | Está cancelado até o momento, como informa `event_cancelled`. |
 
 ### BlockCallback
 

@@ -128,7 +128,7 @@ Block behavior, for vanilla and custom blocks. A claim's target is one block's I
 
 ## loot
 
-Loot table rolls.
+Rolls of the loot table a claim names.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Loot table rolls.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Rolls a loot table. | The op ID, then an NBT compound: `table`, `seed` and the loot context. | An NBT list of item stacks. |
+| `roll` | 0 | Called after vanilla rolls the table. On failure the host uses vanilla's stacks. | The op ID, then a nameless binary NBT compound: `table` (string), `seed` and `world` (longs), `luck` (float) and, where the roll has them, `origin`, `tool`, `state`, `damage_type` and the entities of the loot context by their vanilla names. | A nameless binary NBT list of saved item stacks. An empty list drops nothing. |
 
 ## recipes
 
@@ -218,7 +218,7 @@ A feature type of the plugin's. The claim's target is the type's ID, such as `cr
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
-| 15 | 1.16 | worldgen | `feature_types` | yes |
+| 15 | 1.18 | worldgen | `feature_types` | yes |
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |

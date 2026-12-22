@@ -128,7 +128,7 @@ Blokkatferd for vanilla-blokker og egendefinerte blokker. En registrering gjelde
 
 ## loot
 
-Trekning fra loot tables.
+Trekninger fra tabellen en registrering navngir.
 
 | ID | Siden | Kontekst | Funksjon | Eksklusiv |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Trekning fra loot tables.
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Trekker loot fra en loot table. | Operasjons-ID-en, deretter en NBT-compound med `table`, `seed` og konteksten for loot. | En NBT-liste med itemstabler. |
+| `roll` | 0 | Kalles etter at vanilla har trukket fra tabellen. Ved feil bruker hosten stablene fra vanilla. | Operasjons-ID-en, deretter en navnløs binær NBT-compound: `table` (streng), `seed` og `world` (longs), `luck` (float) og, når trekningen har dem, `origin`, `tool`, `state`, `damage_type` og entitetene i konteksten for loot med navnene fra vanilla. | En navnløs binær NBT-liste med lagrede itemstabler. En tom liste gir ingen ting. |
 
 ## recipes
 
@@ -218,7 +218,7 @@ En feature-type fra pluginen. Målet for kravet er typens ID, for eksempel `crea
 
 | ID | Siden | Kontekst | Funksjon | Eksklusiv |
 | --- | --- | --- | --- | --- |
-| 15 | 1.16 | worldgen | `feature_types` | ja |
+| 15 | 1.18 | worldgen | `feature_types` | ja |
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |

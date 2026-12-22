@@ -240,7 +240,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `append` | 2 | 追加到文件末尾。 |
 | `delete` | 3 | 删除文件。 |
 | `list` | 4 | 列出目录中的名称，每行一个。 |
-| `entries` | 5 | 按名称列出文件夹中的内容，每行一项：以字节为单位的大小（文件夹为 -1）、自 1970 年以来以毫秒计的最后修改时间，以及名称，之间以空格分隔。不包括链接。自 1.16 起。 |
+| `entries` | 5 | 按名称列出文件夹中的内容，每行一项：以字节为单位的大小（文件夹为 -1）、自 1970 年以来以毫秒计的最后修改时间，以及名称，之间以空格分隔。不包括链接。自 1.18 起。 |
 
 ### PackSource
 
@@ -412,6 +412,16 @@ description: calcite_v1 的枚举及批量记录布局。
 | `connection_heap` | 2 | 仅限原生 Calx SDK。`calcite.abi.connection_frame` 在每个连接的独立堆中保存状态（整个服务器最多同时保留 256 个连接堆），使用插件的堆大小上限。连接关闭、调用失败或插件卸载时释放。其他运行时返回 unsupported。 |
 | `notify_accepted` | 4 | 需要 `own_login`。在所有准入检查和重复连接等待结束后接收一次 `accepted` 通知。拒绝时不通知。 |
 | `legacy_login` | 8 | 由 Calcite 使用各协议的密钥交换流程验证 1.8 至 26.3 正式版客户端。不能与 `own_login` 同时使用。 |
+
+### EventFlag
+
+`event_flags` 返回的当前事件状态。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `cancellable` | 1 | 处理程序可以取消该事件。没有此位时，`event_cancel` 返回 `denied`。即便如此，`player_break_check` 或 `block_break_check` 中的否决也不可撤销。 |
+| `writable` | 2 | 处理程序至少可以修改一个字段。`event_set_field` 仍可能拒绝其他字段，例如已经生成了部分掉落物的 `block_break` 的 `drops`。 |
+| `cancelled` | 4 | 该事件目前已被取消，与 `event_cancelled` 一致。 |
 
 ### BlockCallback
 

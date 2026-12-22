@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -568,13 +568,31 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 
 成功时返回 0。
 
+## connection_resend
+
+将转译客户端已有的区块和物品再发送一次，用于从现在起要以不同方式看到它们的客户端，例如接受资源包之后。调用成功后，区块按由近到远的顺序、以客户端接收区块的速度发送，只占用尚未收到的区块留下的空位。其物品栏以及当前打开的菜单中的物品会立即发送。每个区块都是一个 `level_chunk_with_light`，内容为发送时区块中的内容，并像其他包一样作为帧到达插件。在此期间客户端保留其区块，因此其中的变化和移动照常发送。在任一轴上距玩家超过 33 的区块不会重新发送。在尚有区块未发送时再次调用会重新开始。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+
+成功时返回 0。
+
 ## pack_registry_send
 
 向处于配置阶段的客户端发送其模组的数据包注册表，客户端期望任何服务器都会发送它：即模组添加到 `RegistryDataLoader.SYNCHRONIZED_REGISTRIES` 的注册表。其条目是已启用数据包的 `data/<namespace>/<folder>/` 及其子文件夹中的 `.json` 文件。文件的 ID 是不含 `.json` 的 `<namespace>:<path>`。每个 ID 以最后一个数据包的文件为准，客户端收到的条目按 ID 排序，内容是转成 NBT 的 JSON。值为 null 的字段被省略。无法发送的文件会记入日志并省略：不是 JSON、列表中含有 null 或超过 1 MiB 的文件。没有文件时，客户端收到空注册表。它在调用结束后发送，与该调用的自定义负载保持顺序；无论调用多少次，每次配置只发送一次。名称或文件夹无效时为 `bad_argument`，不在配置阶段时为 `wrong_phase`，服务器自己会发送的注册表为 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.16 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 395 | 1.18 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

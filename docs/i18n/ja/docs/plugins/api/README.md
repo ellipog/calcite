@@ -7,7 +7,7 @@ description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した c
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.16。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.18。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -144,8 +144,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `plugin_events` | 10 | 1.0 | あるプラグインが定義、発火し、他のプラグインが購読するイベントです。ネイティブと WebAssembly のプラグインが対応し、他のランタイムのプラグインは対応しません。 |
 | `management_rpc` | 11 | 1.0 | プラグインが管理サーバーの JSON-RPC API に追加するメソッドです。 |
 | `resource_packs` | 12 | 1.8 | サーバーの稼働中にプラグインが公開し、プレイヤーがサーバー自身のポートまたは運営者が設定したアドレスからダウンロードするリソースパック。 |
-| `live` | 13 | 1.16 | live インスタンス。ワールド生成と生パケットの呼び出しを除く、プラグインの呼び出しの間で残るメモリと、ワールドを即座に読み取り変更する関数です。ネイティブプラグインだけが使えます。 |
-| `feature_types` | 14 | 1.16 | データパックがワールド生成で使える、プラグインの地物タイプ。`trusted-plugins` のネイティブライブラリでも使えますが、`worldgen` は使えません。 |
+| `live` | 13 | 1.18 | live インスタンス。ワールド生成と生パケットの呼び出しを除く、プラグインの呼び出しの間で残るメモリと、ワールドを即座に読み取り変更する関数です。ネイティブプラグインだけが使えます。 |
+| `feature_types` | 14 | 1.18 | データパックがワールド生成で使える、プラグインの地物タイプ。`trusted-plugins` のネイティブライブラリでも使えますが、`worldgen` は使えません。 |
 
 ## 権限 {#capabilities}
 
@@ -181,7 +181,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `mine_from_origin` | 25 | いいえ | `try_break_as_player` で通常のリーチ外でも最初に採掘したブロックから 16 ブロック以内を対象にできます。`mine_as_player` も必要です。`require-trusted-plugins=true` の場合は、信頼済みのプラグインでも、両方に明示的な許可が必要です。 |
 | `mining_observer` | 26 | いいえ | 採掘と周囲に表示されたブロックの履歴を件数を制限して読み取ります。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
 | `visibility_control` | 27 | いいえ | リージョン内のプレイヤー 1 人の視界制限を一時的に強化します。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
-| `live` | 28 | いいえ | 呼び出しの間もメモリを保持し、サーバースレッド上で、ティック予算の制限なしに、すべてのワールド、エンティティ、プレイヤーを即座に変更します。この権限を与えられていてもネイティブでないプラグインや、1.16 より前の SDK でビルドしたプラグインはロードされません。 |
+| `live` | 28 | いいえ | 呼び出しの間もメモリを保持し、サーバースレッド上で、ティック予算の制限なしに、すべてのワールド、エンティティ、プレイヤーを即座に変更します。この権限を与えられていてもネイティブでないプラグインや、1.18 より前の SDK でビルドしたプラグインはロードされません。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -204,7 +204,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

@@ -240,7 +240,7 @@ What an async file operation does, inside the plugin's own folder.
 | `append` | 2 | Appends to the file. |
 | `delete` | 3 | Removes the file. |
 | `list` | 4 | Lists a folder's names, one per line. |
-| `entries` | 5 | Lists what's in a folder by name, one per line: its size in bytes, -1 for a folder, when it last changed in milliseconds since 1970, and its name, with a space between them. Links are left out. Since 1.16. |
+| `entries` | 5 | Lists what's in a folder by name, one per line: its size in bytes, -1 for a folder, when it last changed in milliseconds since 1970, and its name, with a space between them. Links are left out. Since 1.18. |
 
 ### PackSource
 
@@ -412,6 +412,16 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | `connection_heap` | 2 | Native Calx SDK only. Dispatch frame calls in a private heap per claimed connection, capped at 256 active connection heaps across the server. Use calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each connection. Close, failure or unload frees it. Other runtimes return unsupported. |
 | `notify_accepted` | 4 | Requires `own_login`. Request one `accepted` frame after all admission checks and any duplicate login wait. No notice on refusal. |
 | `legacy_login` | 8 | Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`. |
+
+### EventFlag
+
+What `event_flags` says of the current event. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `cancellable` | 1 | The handler can cancel it. Without this bit, `event_cancel` returns `denied`. A veto in `player_break_check` or `block_break_check` still can't be taken back. |
+| `writable` | 2 | The handler can change at least one of its fields. `event_set_field` can still refuse another, such as a `block_break`'s `drops` once some have spawned. |
+| `cancelled` | 4 | It's cancelled so far, as `event_cancelled` says. |
 
 ### BlockCallback
 

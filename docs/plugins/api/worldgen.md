@@ -226,7 +226,7 @@ The next bits of the random a feature is placed with, `BitRandomSource.next`. Wh
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.16 | worldgen | none | `feature_types` | version-resilient |
+| 389 | 1.18 | worldgen | none | `feature_types` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
@@ -244,7 +244,7 @@ Result: `i32`. The bits, as a number from 0, or with 32 of them any `i32`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.16 | worldgen | none | `feature_types` | version-resilient |
+| 390 | 1.18 | worldgen | none | `feature_types` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
@@ -264,7 +264,7 @@ The block states of a box where a feature is being placed, what the feature wrot
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.16 | worldgen | none | `feature_types` | version-resilient |
+| 391 | 1.18 | worldgen | none | `feature_types` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ Puts block states down where a feature is being placed, in their sections as ore
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.16 | worldgen | none | `feature_types` | version-resilient |
+| 392 | 1.18 | worldgen | none | `feature_types` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);

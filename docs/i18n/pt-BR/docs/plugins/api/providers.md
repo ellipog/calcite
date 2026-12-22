@@ -128,7 +128,7 @@ Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um �
 
 ## loot
 
-Sorteios de tabelas de saque.
+Sorteios da tabela de saque que a reivindicação nomeia.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Sorteios de tabelas de saque.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Sorteia uma tabela de saque. | ID da operação, seguido de um composto NBT com `table`, `seed` e o contexto do saque. | Uma lista NBT de pilhas de itens. |
+| `roll` | 0 | Chamada depois que a vanilla sorteia a tabela. Em caso de falha, usa as pilhas da vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `table` (texto), `seed` e `world` (longs), `luck` (float) e, quando o sorteio os tem, `origin`, `tool`, `state`, `damage_type` e as entidades do contexto do saque com seus nomes da vanilla. | Uma lista NBT sem campo de nome de pilhas de itens salvas. Uma lista vazia não solta nada. |
 
 ## recipes
 
@@ -218,7 +218,7 @@ Um tipo de característica do plugin. O alvo da reivindicação é o ID do tipo,
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
-| 15 | 1.16 | worldgen | `feature_types` | sim |
+| 15 | 1.18 | worldgen | `feature_types` | sim |
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |

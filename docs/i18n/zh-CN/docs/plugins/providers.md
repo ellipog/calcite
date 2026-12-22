@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:, ops:, stages:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。`"permissions"` 和 `"auth"` 不接受包装，`"worldgen"` 只对 `stages:` 中指定的区块阶段接受包装，见[世界生成](worldgen.md)。不允许的包装会失败，插件因此无法加载。`ops:` 把 `"combat"`、`"block_rules"`、`"fluid_rules"`、`"pathfinding"`、`"spawning"` 或 `"trades"` 声明限制在部分操作上，见[战斗](#combat)。
+`@override("name", target:, replace:, priority:, ops:, stages:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。`"permissions"` 和 `"auth"` 不接受包装，`"worldgen"` 只对 `stages:` 中指定的区块阶段接受包装，见[世界生成](worldgen.md)。不允许的包装会失败，插件因此无法加载。`ops:` 把 `"combat"`、`"block_rules"`、`"fluid_rules"`、`"loot"`、`"pathfinding"`、`"spawning"` 或 `"trades"` 声明限制在部分操作上，见[战斗](#combat)。
 
 声明提供者需要 `providers` 能力。设为 `require-trusted-plugins=true` 时，管理员必须信任该插件或授予该能力：
 
@@ -56,11 +56,11 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，没有 `feature_types` 功能时的 `"feature"`，对原版类型的 `"feature"` 声明，对 `*` 或没有 goal 选择器或 Brain 的类型的 `"mob_ai"` 声明，对 `*` 或不是生物的类型的 `"pathfinding"` 或 `"physics"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，对 `*` 的 `"block_rules"` 声明，或目标不在其所在小节列出范围内的 `"spawning"`、`"fluid_rules"` 或 `"trades"` 声明，返回 `unsupported`。没有 `auth` 能力时的 `"auth"`，或者管理员没有为其设置 `local:identity` 的插件声明 `local:identity`，返回 `denied`。`"permissions"`、`"auth"`、`"worldgen"` 或 `"feature"` 的包装，目标不是命名空间 ID 的 `"feature"`，目标不是全部的 `"permissions"`，目标既不是全部也不是 `local:identity` 的 `"auth"`，目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`、`"pathfinding"`、`"physics"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明，或已有插件声明 `"auth"` 时再次声明它，返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，没有 `feature_types` 功能时的 `"feature"`，对原版类型的 `"feature"` 声明，对 `*` 或没有 goal 选择器或 Brain 的类型的 `"mob_ai"` 声明，对 `*` 或不是生物的类型的 `"pathfinding"` 或 `"physics"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，对 `*` 的 `"block_rules"` 声明，以 `*` 或服务器从不询问的表为目标的 `"loot"` 声明，或目标不在其所在小节列出范围内的 `"spawning"`、`"fluid_rules"` 或 `"trades"` 声明，返回 `unsupported`。没有 `auth` 能力时的 `"auth"`，或者管理员没有为其设置 `local:identity` 的插件声明 `local:identity`，返回 `denied`。`"permissions"`、`"auth"`、`"worldgen"` 或 `"feature"` 的包装，目标不是命名空间 ID 的 `"feature"`，目标不是全部的 `"permissions"`，目标既不是全部也不是 `local:identity` 的 `"auth"`，目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`、`"pathfinding"`、`"physics"`、`"block_rules"` 或 `"loot"`，返回 `bad_argument`。对同一目标的第二个声明，或已有插件声明 `"auth"` 时再次声明它，返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `worldgen_claim(target, mode, priority, stages)` | 声明。包装或替换掩码 `stages` 中的世界生成阶段。`@override` 上的 `stages:` 会替你完成。 | 见[世界生成](worldgen.md#when-it-runs)。 |
-| `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用之外调用，在 `"mob_ai"` 的 `goal` 调用中调用，或在同一个操作中第二次调用，返回 `wrong_phase`。在 `"mob_ai"` 和 `"block_rules"` 操作中，`provider_call_next` 和 `provider_call_vanilla` 各可运行一次。在其他提供者的操作中，两者只能运行其中一个，且只能运行一次。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。`"permissions"`、`"auth"` 或存储声明返回 `unsupported`。输入不是该操作的完整输入时返回 `bad_layout`。`"pathfinding"`、`"spawning"`、`"trades"` 和 `"worldgen"` 只接受该操作自己的输入，且不得修改。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
+| `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用之外调用，在 `"mob_ai"` 的 `goal` 调用中调用，或在同一个操作中第二次调用，返回 `wrong_phase`。在 `"mob_ai"` 和 `"block_rules"` 操作中，`provider_call_next` 和 `provider_call_vanilla` 各可运行一次。在其他提供者的操作中，两者只能运行其中一个，且只能运行一次。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。`"permissions"`、`"auth"` 或存储声明返回 `unsupported`。输入不是该操作的完整输入时返回 `bad_layout`。`"loot"`、`"pathfinding"`、`"spawning"`、`"trades"` 和 `"worldgen"` 只接受该操作自己的输入，且不得修改。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
-| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"`、`"block_rules"`、`"fluid_rules"`、`"pathfinding"`、`"spawning"`、`"trades"` 或 `"worldgen"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。`@override` 上的 `ops:` 会替你调用它，只有 `"worldgen"` 需要自行调用。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"`、`"block_rules"`、`"fluid_rules"`、`"loot"`、`"pathfinding"`、`"spawning"`、`"trades"` 或 `"worldgen"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。`@override` 上的 `ops:` 会替你调用它，只有 `"worldgen"` 需要自行调用。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
@@ -90,7 +90,7 @@ permissions = "ranks"
 
 `"permissions"` 提供者负责答复每一次 `permission_check`，无论来自插件还是原版命令。操作 0（`check`）先收到以小端序 `u64` 表示的玩家句柄，然后是 UTF-8 编码的节点。它返回一个字节：1 表示授予，0 表示拒绝，2 表示无意见，此时使用该节点的默认值。
 
-检查期间，提供者只能读取被检查的玩家：`player_location` 和 `player_game_mode` 只对该玩家作答，其他玩家的句柄为 `stale_handle`。检查结果会在该区域中缓存到本游戏刻结束。如果提供者已用掉本游戏刻预算的 90%，或检查失败，则拒绝该节点，而不使用其默认值。
+检查期间，提供者只能读取被检查的玩家：`player_location` 和 `player_game_mode` 只对该玩家作答，其他玩家的句柄为 `stale_handle`。检查结果会在该区域中缓存到本游戏刻结束。如果提供者已用掉本游戏刻预算的 90%，或检查失败，则拒绝该节点，而不使用其默认值。提供者因故障被禁用后，节点不会恢复为默认值：在其他插件接管权限或服务器重启之前，只有 4 级管理员拥有这些节点。默认值为 `nobody` 的节点仍然没有人拥有。在 `calcite.properties` 中设置 `plugin-permission-fallback=true` 后，则改用默认值。
 
 ## 生物 AI {#mob-ai}
 
@@ -427,7 +427,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"physics"` | `providers` | 0 `move` | 由服务器控制且已被提供器声明的生物在碰撞前的移动。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水和熔岩的计划扩散。见[流体规则](#fluid-rules)。 |
-| `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
+| `"loot"` | `providers` | 0 `roll` | 战利品表抽取。见[战利品](#loot)。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
 | `"auth"` | `providers`, `auth` | 0 `login` | [离线模式直连登录和受信任的本地身份](#authentication)。 |
@@ -437,7 +437,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"feature"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。这些提供者的每个操作都会被调用。不带 `stages:` 的 `"worldgen"` 声明只覆盖 `terrain` 阶段。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"feature"`、`"fluid_rules"`、`"loot"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。这些提供者的每个操作都会被调用。不带 `stages:` 的 `"worldgen"` 声明只覆盖 `terrain` 阶段。
 
 为 `natural` 声明 `minecraft:monster` 等生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。两种操作均可返回二进制 NBT 列表（空列表阻止生成），或返回字节 `0` 交给原版。用 `provider_claim_ops` 启用 `caps`，即可覆盖类别的全局、区域或本地上限。声明 `minecraft:spawner` 或 `minecraft:trial_spawner` 后，可在周期或尝试到期时委托、跳过或替换 SpawnData。矿车及区块生成时的刷怪不在此范围内。
 
@@ -446,6 +446,42 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 替换巡逻队时，首个通过检查的掠夺者担任队长，服务器按原版方式初始化这些掠夺者。替换行商时，服务器为每个通过检查的行商设置家园、为它牵引的两只羊驼寻找生成位置，并重置行商生成概率。
 
 `"physics"` 在已声明类型的、由服务器控制的生物自行移动时，于碰撞检测前调用 `move`。请声明具体的原版生物类型。包装层按优先级和加载顺序运行，之后运行选中的替代实现。只读调用接收生物的实时快照和预期位移。返回每轴最多 10 格的有限向量，或在不改变原位移的情况下委托。无效结果回退到原版行为。碰撞、坠落伤害、方块效果以及玩家、载具和弹射物的移动不变。
+
+## 战利品 {#loot}
+
+服务器抽取完插件声明的战利品表后，会调用提供者 8 的操作 0 (`roll`)。请用完整 ID 声明一张表，例如 `minecraft:gameplay/piglin_bartering` 或 `minecraft:entities/blaze`。包装层按优先级从高到低运行，同优先级按加载顺序，最后调用选中的替换层。
+
+服务器先抽取再询问，因此声明不会改变原版的随机抽取。只能用原始输入委托一次。`provider_call_next` 调用下一层或返回原版结果，`provider_call_vanilla` 返回已经抽取的物品。
+
+输入为小端 `u32` 操作 ID，后跟不含名称字段的 NBT 复合标签。本次抽取没有的字段会省略。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `table` | 字符串 | 表的 ID。 |
+| `seed` | 长整数 | 本次抽取自己的种子。如果使用该表的随机序列或世界的随机源，则为 0。 |
+| `world` | 长整数 | 世界句柄。 |
+| `luck` | 单精度浮点数 | 本次抽取使用的幸运值。 |
+| `origin` | 三个双精度浮点数的列表 | 抽取发生的位置。 |
+| `tool` | 复合标签 | 工具，采用存档的物品堆叠格式。 |
+| `state` | 整数 | 方块状态的 ID，与 `block_get` 给出的相同。 |
+| `damage_type` | 字符串 | 杀死实体的伤害类型，例如 `minecraft:player_attack`。 |
+| `this`、`attacker`、`direct_attacker`、`attacking_player`、`interacting_entity`、`target_entity` | 复合标签 | 相关实体，名称与原版一致。 |
+
+每个实体都有字符串 `type`，已知时还有 `pos`（三个双精度浮点数）和 `entity`（长整数句柄）。玩家另有 `player`（长整数句柄）以及字符串 `uuid` 和 `name`。生物死亡时，`this` 是该生物，`attacking_player` 是获得击杀的玩家。
+
+返回不含名称字段的 NBT 列表，每项为存档格式的物品堆叠（`id`、`count`、`components`）。空列表表示什么都不掉落。如果调用失败、某个堆叠无法读取或超过该物品的堆叠上限，或列表超过 1024 个堆叠，服务器会使用原版物品。调用不能改变世界，关于本次抽取能读取的信息都在输入中。句柄可用来与事件中的实体和玩家对应，或留到以后的调用中使用。`random_u64` 从插件自己的随机流中抽取。
+
+服务器会在以下情况询问：生物、玩家和盔甲架死亡，猪灵以物易物，钓鱼，剪毛，用刷子刷取，采摘浆果，雕刻南瓜，用锄耕地，生物的赠礼和留下的物品，生物装备，试炼刷怪笼，宝库，进度奖励，以及使用具名表的 `/loot`。
+
+以下抽取不会询问：
+
+- 方块掉落，包括 `/loot mine`。请通过 `block_break` 事件的 `drops` 修改。
+- 箱子、其他容器和运输类载具。
+- 发射器对方块使用物品所得的物品，例如剪蜂巢。
+- 嵌套在另一张表中的表。请声明外层的表。
+- 内联写出的表，以及宝库展示的物品。
+
+声明 `blocks/`、`chests/`、`barrels/`、`dispensers/` 或 `pots/` 下的原版表会以 `unsupported` 失败，但宝库奖励 `minecraft:chests/trial_chambers/reward` 和 `minecraft:chests/trial_chambers/reward_ominous` 除外。服务器无法得知数据包在哪里抽取自己的表，因此即使从不询问，对这类表的声明也能加载。
 
 ## 交易 {#trades}
 

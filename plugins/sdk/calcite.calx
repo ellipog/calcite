@@ -14,13 +14,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 16
+pub const ABI_MINOR: u32 = 18
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10010
+pub const ABI_VERSION: u32 = 0x10012
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 394
+pub const FN_COUNT: u32 = 396
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 80
 /// How many providers the ABI defines.
@@ -235,7 +235,7 @@ pub const CAP_MINING_OBSERVER: u32 = 26
 pub const CAP_VISIBILITY_CONTROL: u32 = 27
 /// The `live` capability's bit. Keep memory between calls, and change every world, entity and
 /// player at once, on the server thread, with no tick budget. A plugin that's granted it and isn't
-/// native, or is built with an SDK before 1.16, isn't loaded.
+/// native, or is built with an SDK before 1.18, isn't loaded.
 pub const CAP_LIVE: u32 = 28
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
@@ -503,7 +503,7 @@ pub const FILE_OP_DELETE: u32 = 3
 pub const FILE_OP_LIST: u32 = 4
 /// `FileOp.entries`: Lists what's in a folder by name, one per line: its size in bytes, -1 for a
 /// folder, when it last changed in milliseconds since 1970, and its name, with a space between
-/// them. Links are left out. Since 1.16.
+/// them. Links are left out. Since 1.18.
 pub const FILE_OP_ENTRIES: u32 = 5
 /// `PackSource.file`: A finished zip under `plugins/<id>/files/`, served exactly as it is.
 pub const PACK_SOURCE_FILE: u32 = 0
@@ -877,6 +877,14 @@ pub const TRANSLATE_FLAG_NOTIFY_ACCEPTED: u32 = 4
 /// `TranslateFlag.legacy_login`: Have Calcite authenticate translated release clients from 1.8
 /// through 26.3 using their protocol's key exchange. Incompatible with `own_login`.
 pub const TRANSLATE_FLAG_LEGACY_LOGIN: u32 = 8
+/// `EventFlag.cancellable`: The handler can cancel it. Without this bit, `event_cancel` returns
+/// `denied`. A veto in `player_break_check` or `block_break_check` still can't be taken back.
+pub const EVENT_FLAG_CANCELLABLE: u32 = 1
+/// `EventFlag.writable`: The handler can change at least one of its fields. `event_set_field` can
+/// still refuse another, such as a `block_break`'s `drops` once some have spawned.
+pub const EVENT_FLAG_WRITABLE: u32 = 2
+/// `EventFlag.cancelled`: It's cancelled so far, as `event_cancelled` says.
+pub const EVENT_FLAG_CANCELLED: u32 = 4
 /// `BlockCallback.neighbor`: `neighborChanged`: a block beside it changed. After the template's
 /// own, while the block is still that state. Input `BlockNeighborCall`, and for a live instance the
 /// `BlockPos` of the change after it.
@@ -1905,9 +1913,10 @@ pub const PROVIDER_BLOCK_RULES_OP_RANDOM_TICK: u32 = 1
 /// face. A claim does not change whether the block is a signal source or conducts redstone, and
 /// never runs during world generation.
 pub const PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER: u32 = 2
-/// The `loot` provider. Loot table rolls.
+/// The `loot` provider. Rolls of the loot table a claim names.
 pub const PROVIDER_LOOT: u32 = 8
-/// The `loot` provider's `roll` op. Rolls a loot table.
+/// The `loot` provider's `roll` op. Called after vanilla rolls the table. On failure the host uses
+/// vanilla's stacks.
 pub const PROVIDER_LOOT_OP_ROLL: u32 = 0
 /// The `recipes` provider. Recipe matching and results for crafting, smelting, smithing,
 /// stonecutting and custom recipe types.
@@ -8370,6 +8379,22 @@ fn do_player_show_experience(token: u64, player: Player, level: i32, progress: f
     }
 }
 
+fn do_connection_resend(token: u64, connection: Connection) ! AbiError {
+    let status = abi.connection_resend(token, connection.raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_event_flags(token: u64) -> u32 ! AbiError {
+    var out: u32 = 0
+    let status = abi.event_flags(token, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 fn do_live_event(token: u64) -> List<u8> ! AbiError {
     var out: List<u8> = []
     let status = abi.live_event(token, mut out)
@@ -10308,7 +10333,9 @@ impl RegionCtx {
     /// `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte),
     /// `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold,
     /// -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host`
-    /// (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+    /// (String, where the client connected), `typed_host` (String, what the player typed, which
+    /// differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and
+    /// otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
     pub fn connection_info(self, connection: Connection) -> List<u8> ! AbiError {
         return try do_connection_info(self.token, connection)
     }
@@ -10669,6 +10696,14 @@ impl RegionCtx {
     /// respawn. Show what `player_experience` reads to put it back.
     pub fn player_show_experience(self, player: Player, level: i32, progress: f32) ! AbiError {
         try do_player_show_experience(self.token, player, level, progress)
+    }
+
+    /// What the handler can do about the current event: whether it can cancel it or change one of
+    /// its fields, and whether it's cancelled so far. Read it before an effect that needs the event
+    /// cancelled, since some events can't always be, such as a `block_break`. An `observe` handler
+    /// gets neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler.
+    pub fn event_flags(self) -> u32 ! AbiError {
+        return try do_event_flags(self.token)
     }
 }
 
@@ -11482,7 +11517,9 @@ impl GlobalCtx {
     /// `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte),
     /// `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold,
     /// -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host`
-    /// (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+    /// (String, where the client connected), `typed_host` (String, what the player typed, which
+    /// differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and
+    /// otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
     pub fn connection_info(self, connection: Connection) -> List<u8> ! AbiError {
         return try do_connection_info(self.token, connection)
     }
@@ -11751,6 +11788,14 @@ impl GlobalCtx {
     /// for a box the wrong way round or outside the world.
     pub fn world_copy(self, world: World, box: BlockBox, kinds: u32, rate: i32) -> i64 ! AbiError {
         return try do_world_copy(self.token, world, box, kinds, rate)
+    }
+
+    /// What the handler can do about the current event: whether it can cancel it or change one of
+    /// its fields, and whether it's cancelled so far. Read it before an effect that needs the event
+    /// cancelled, since some events can't always be, such as a `block_break`. An `observe` handler
+    /// gets neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler.
+    pub fn event_flags(self) -> u32 ! AbiError {
+        return try do_event_flags(self.token)
     }
 }
 
@@ -12417,7 +12462,9 @@ impl NetCtx {
     /// `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte),
     /// `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold,
     /// -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host`
-    /// (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+    /// (String, where the client connected), `typed_host` (String, what the player typed, which
+    /// differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and
+    /// otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
     pub fn connection_info(self, connection: Connection) -> List<u8> ! AbiError {
         return try do_connection_info(self.token, connection)
     }
@@ -12543,6 +12590,29 @@ impl NetCtx {
     /// connection.
     pub fn connection_use_once(self, connection: Connection, on: bool) ! AbiError {
         try do_connection_use_once(self.token, connection, on)
+    }
+
+    /// Sends a translated client the chunks and items it has once more, for one that's shown them
+    /// otherwise from now on, such as when it has taken a resource pack. After a successful call
+    /// they go nearest first, at the pace the client takes chunks, in the room the chunks it's
+    /// still to get leave. The items of its inventory, and of the menu it has open, go at once.
+    /// Each chunk is a `level_chunk_with_light` with what the chunk holds when it's sent, and
+    /// reaches the plugin as a frame like any other. The client keeps its chunks meanwhile, so what
+    /// changes and moves in them is sent as before. Chunks more than 33 from the player on either
+    /// axis aren't sent again. A call while some are still to go starts over. Returns `denied` in
+    /// `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with
+    /// `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and
+    /// auth-provider calls, and `stale_handle` for another connection.
+    pub fn connection_resend(self, connection: Connection) ! AbiError {
+        try do_connection_resend(self.token, connection)
+    }
+
+    /// What the handler can do about the current event: whether it can cancel it or change one of
+    /// its fields, and whether it's cancelled so far. Read it before an effect that needs the event
+    /// cancelled, since some events can't always be, such as a `block_break`. An `observe` handler
+    /// gets neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler.
+    pub fn event_flags(self) -> u32 ! AbiError {
+        return try do_event_flags(self.token)
     }
 
     /// Sends a client in configuration a data pack registry of its mod's, which the client expects
@@ -13814,7 +13884,9 @@ impl LiveCtx {
     /// `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte),
     /// `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold,
     /// -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host`
-    /// (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+    /// (String, where the client connected), `typed_host` (String, what the player typed, which
+    /// differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and
+    /// otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
     pub fn connection_info(self, connection: Connection) -> List<u8> ! AbiError {
         return try do_connection_info(self.token, connection)
     }
@@ -14223,6 +14295,14 @@ impl LiveCtx {
     /// respawn. Show what `player_experience` reads to put it back.
     pub fn player_show_experience(self, player: Player, level: i32, progress: f32) ! AbiError {
         try do_player_show_experience(self.token, player, level, progress)
+    }
+
+    /// What the handler can do about the current event: whether it can cancel it or change one of
+    /// its fields, and whether it's cancelled so far. Read it before an effect that needs the event
+    /// cancelled, since some events can't always be, such as a `block_break`. An `observe` handler
+    /// gets neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler.
+    pub fn event_flags(self) -> u32 ! AbiError {
+        return try do_event_flags(self.token)
     }
 
     /// Takes a callback the plugin's blocks are owed, which its own changes brought about: the

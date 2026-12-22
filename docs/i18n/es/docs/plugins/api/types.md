@@ -240,7 +240,7 @@ Lo que hace una operación asíncrona de archivo dentro de la carpeta del plugin
 | `append` | 2 | Añade datos al final del archivo. |
 | `delete` | 3 | Elimina el archivo. |
 | `list` | 4 | Enumera los nombres de una carpeta, uno por línea. |
-| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.16. |
+| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.18. |
 
 ### PackSource
 
@@ -412,6 +412,16 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | `connection_heap` | 2 | Solo para el SDK nativo de Calx. `calcite.abi.connection_frame` conserva el estado en un montón privado por conexión (con un límite de 256 montones de conexión activos en el servidor), limitado por el presupuesto de memoria del plugin. Se libera al cerrar, fallar o descargar el plugin. Los demás entornos devuelven unsupported. |
 | `notify_accepted` | 4 | Requiere `own_login`. Solicita un aviso `accepted` tras todos los controles de acceso y la espera por otra conexión. No se envía si se deniega el acceso. |
 | `legacy_login` | 8 | Calcite autentica a los clientes traducidos de las versiones estables de 1.8 a 26.3 con el intercambio de claves de cada protocolo. Incompatible con `own_login`. |
+
+### EventFlag
+
+Lo que `event_flags` indica sobre el evento actual. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `cancellable` | 1 | El manejador puede cancelarlo. Sin este bit, `event_cancel` devuelve `denied`. Aun así, un veto de `player_break_check` o `block_break_check` no se puede retirar. |
+| `writable` | 2 | El manejador puede cambiar al menos uno de sus campos. `event_set_field` aún puede rechazar otro, como `drops` de `block_break` una vez aparecido algún objeto. |
+| `cancelled` | 4 | Está cancelado hasta el momento, como indica `event_cancelled`. |
 
 ### BlockCallback
 

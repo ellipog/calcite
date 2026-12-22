@@ -15,7 +15,7 @@ Takes a callback the plugin's blocks are owed, which its own changes brought abo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.16 | live | `live` | `live` | version-resilient |
+| 276 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -29,7 +29,7 @@ The block state at a position. Gives `not_found` where its chunk isn't fully loa
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.16 | live | `live` | `live` | version-resilient |
+| 277 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
@@ -50,7 +50,7 @@ Every block state in a box of at most 4,096 blocks. Gives `not_found` where a ch
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.16 | live | `live` | `live` | version-resilient |
+| 278 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ Sets the block state at a position as vanilla's `setBlock` does with `flags`. Th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.16 | live | `live` | `live` | version-resilient |
+| 279 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
@@ -92,7 +92,7 @@ Breaks the block at a position as vanilla's `destroyBlock` does, with its partic
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | live | `live` | `live` | version-resilient |
+| 280 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
@@ -114,7 +114,7 @@ Tells the blocks around a position, or clients, that it changed.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.16 | live | `live` | `live` | version-resilient |
+| 281 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
@@ -138,7 +138,7 @@ A redstone signal at a position, 0 to 15.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.16 | live | `live` | `live` | version-resilient |
+| 282 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
@@ -161,7 +161,7 @@ Sets the redstone signals a block of the plugin's gives from now on, in place of
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.16 | live | `live` | `live` | version-resilient |
+| 283 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
@@ -185,7 +185,7 @@ Schedules a tick for the block at a position, as `scheduleTick` does. One alread
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.16 | live | `live` | `live` | version-resilient |
+| 284 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
@@ -208,7 +208,7 @@ The saved data of the block entity at a position. Gives `not_found` where there'
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.16 | live | `live` | `live` | version-resilient |
+| 285 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -229,7 +229,7 @@ Sets the data of the block entity at a position. Its type and place stay as they
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.16 | live | `live` | `live` | version-resilient |
+| 286 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
@@ -253,7 +253,7 @@ How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entiti
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.16 | live | `live` | `live` | version-resilient |
+| 287 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -273,7 +273,7 @@ Every open world, the overworld first.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.16 | live | `live` | `live` | version-resilient |
+| 288 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ A world's time, weather and height.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.16 | live | `live` | `live` | version-resilient |
+| 289 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -305,7 +305,7 @@ The first block or fluid a line meets, as `Level.clip` does. The line goes at mo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.16 | live | `live` | `live` | version-resilient |
+| 290 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ How far a box can move, as `Entity.collideBoundingBox` says: against blocks, the
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.16 | live | `live` | `live` | version-resilient |
+| 291 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Sends a level event, `levelEvent`, to the players near a position.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.16 | live | `live` | `live` | version-resilient |
+| 292 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
@@ -372,7 +372,7 @@ Shows how far a block is broken, `destroyBlockProgress`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.16 | live | `live` | `live` | version-resilient |
+| 293 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
@@ -395,7 +395,7 @@ Plays a sound at a position for the players near it, as `Level.playSound` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | live | `live` | `live` | version-resilient |
+| 294 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
@@ -419,7 +419,7 @@ Shows particles, as `ServerLevel.sendParticles` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | live | `live` | `live` | version-resilient |
+| 295 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
@@ -444,7 +444,7 @@ Tells sculk sensors and other listeners of a game event.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.16 | live | `live` | `live` | version-resilient |
+| 296 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
@@ -465,7 +465,7 @@ Sets off an explosion, as `Level.explode` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.16 | live | `live` | `live` | version-resilient |
+| 297 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
@@ -489,7 +489,7 @@ What a block drops, `Block.getDrops`, without breaking it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.16 | live | `live` | `live` | version-resilient |
+| 298 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -513,7 +513,7 @@ Rolls a loot table.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.16 | live | `live` | `live` | version-resilient |
+| 299 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -535,7 +535,7 @@ The light at a position.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.16 | live | `live` | `live` | version-resilient |
+| 300 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
@@ -557,7 +557,7 @@ The biome at a position.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.16 | live | `live` | `live` | version-resilient |
+| 301 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -578,7 +578,7 @@ Whether a block state could stand at a position, `canSurvive`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 300 | 1.16 | live | `live` | `live` | version-resilient |
+| 302 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
@@ -600,7 +600,7 @@ The entities whose boxes touch a box, as `Level.getEntities` finds them, without
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 301 | 1.16 | live | `live` | `live` | version-resilient |
+| 303 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
@@ -620,7 +620,7 @@ An entity as it is now. Gives `not_found` once it's gone.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 302 | 1.16 | live | `live` | `live` | version-resilient |
+| 304 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -638,7 +638,7 @@ The entity with a UUID, a player's too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 303 | 1.16 | live | `live` | `live` | version-resilient |
+| 305 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -656,7 +656,7 @@ Adds an entity to a world at once, as `addFreshEntity` does. An entity type of t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.16 | live | `live` | `live` | version-resilient |
+| 306 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -677,7 +677,7 @@ Drops a stack as an item entity.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.16 | live | `live` | `live` | version-resilient |
+| 307 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
@@ -699,7 +699,7 @@ Takes an entity out of the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.16 | live | `live` | `live` | version-resilient |
+| 308 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
@@ -718,7 +718,7 @@ Moves an entity to a position without looking at what's in between.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 307 | 1.16 | live | `live` | `live` | version-resilient |
+| 309 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
@@ -738,7 +738,7 @@ Moves an entity by a distance, as `Entity.move` does: stopped by what it meets, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 308 | 1.16 | live | `live` | `live` | version-resilient |
+| 310 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
@@ -758,7 +758,7 @@ Sets an entity's velocity.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 309 | 1.16 | live | `live` | `live` | version-resilient |
+| 311 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
@@ -778,7 +778,7 @@ Sets one number of an entity.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 310 | 1.16 | live | `live` | `live` | version-resilient |
+| 312 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
@@ -798,7 +798,7 @@ An entity's saved data, as `/data get entity` shows it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 311 | 1.16 | live | `live` | `live` | version-resilient |
+| 313 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -816,7 +816,7 @@ Merges data into an entity's, as `/data merge entity` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 312 | 1.16 | live | `live` | `live` | version-resilient |
+| 314 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -835,7 +835,7 @@ What the plugin keeps on an entity. For an entity of a type of its own that's wh
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 313 | 1.16 | live | `live` | `live` | version-resilient |
+| 315 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -853,7 +853,7 @@ Keeps data of the plugin's own on an entity. It's saved with the entity: at the 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 314 | 1.16 | live | `live` | `live` | version-resilient |
+| 316 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -872,7 +872,7 @@ What a client gets of an entity of the plugin's type as it starts to see it, aft
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 315 | 1.16 | live | `live` | `live` | version-resilient |
+| 317 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -892,7 +892,7 @@ Sets a synced data slot of an entity of the plugin's type.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 316 | 1.16 | live | `live` | `live` | version-resilient |
+| 318 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
@@ -912,7 +912,7 @@ Hurts an entity, as `hurtServer` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 317 | 1.16 | live | `live` | `live` | version-resilient |
+| 319 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
@@ -934,7 +934,7 @@ Has an entity ride another, as `startRiding` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 318 | 1.16 | live | `live` | `live` | version-resilient |
+| 320 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
@@ -954,7 +954,7 @@ The entities that ride one, in their order.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 319 | 1.16 | live | `live` | `live` | version-resilient |
+| 321 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -972,7 +972,7 @@ What an entity holds or wears, or the stack it is or shows.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 320 | 1.16 | live | `live` | `live` | version-resilient |
+| 322 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -991,7 +991,7 @@ Sets what an entity holds or wears, or the stack it is or shows. Those who see i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 321 | 1.16 | live | `live` | `live` | version-resilient |
+| 323 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1011,7 +1011,7 @@ The players who see an entity.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 322 | 1.16 | live | `live` | `live` | version-resilient |
+| 324 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -1029,7 +1029,7 @@ The players who see a chunk.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 323 | 1.16 | live | `live` | `live` | version-resilient |
+| 325 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1049,7 +1049,7 @@ A player as they are now.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.16 | live | `live` | `live` | version-resilient |
+| 326 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1067,7 +1067,7 @@ A stack in a player's inventory.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 325 | 1.16 | live | `live` | `live` | version-resilient |
+| 327 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -1086,7 +1086,7 @@ Sets a stack in a player's inventory.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 326 | 1.16 | live | `live` | `live` | version-resilient |
+| 328 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1106,7 +1106,7 @@ Puts a stack into a player's inventory, `Inventory.add`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 327 | 1.16 | live | `live` | `live` | version-resilient |
+| 329 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -1126,7 +1126,7 @@ Reads and sets how long a player can't use an item.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 328 | 1.16 | live | `live` | `live` | version-resilient |
+| 330 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
@@ -1146,7 +1146,7 @@ Gives a player an advancement's criterion.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 329 | 1.16 | live | `live` | `live` | version-resilient |
+| 331 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
@@ -1166,7 +1166,7 @@ Adds to a player's statistic.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 330 | 1.16 | live | `live` | `live` | version-resilient |
+| 332 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
@@ -1187,7 +1187,7 @@ Has a player start or stop using what they hold, for as long as the item is used
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 331 | 1.16 | live | `live` | `live` | version-resilient |
+| 333 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
@@ -1207,7 +1207,7 @@ Opens a menu of the plugin's for a player, closing the one they have open. `unsu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 332 | 1.16 | live | `live` | `live` | version-resilient |
+| 334 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
@@ -1227,7 +1227,7 @@ Says everything that's in the plugin's menu a player has open. The client is sen
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 333 | 1.16 | live | `live` | `live` | version-resilient |
+| 335 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
@@ -1247,7 +1247,7 @@ Sends one stack of the plugin's menu a player has open.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 334 | 1.16 | live | `live` | `live` | version-resilient |
+| 336 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1267,7 +1267,7 @@ Sends one of the numbers of the plugin's menu a player has open, `ContainerData`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 335 | 1.16 | live | `live` | `live` | version-resilient |
+| 337 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
@@ -1287,7 +1287,7 @@ Closes the plugin's menu a player has open, without the live call `menu_close`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 336 | 1.16 | live | `live` | `live` | version-resilient |
+| 338 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
@@ -1305,7 +1305,7 @@ The container of the block at a position, such as a chest, with both halves of a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 337 | 1.16 | live | `live` | `live` | version-resilient |
+| 339 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
@@ -1326,7 +1326,7 @@ What's in a container's slots.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 338 | 1.16 | live | `live` | `live` | version-resilient |
+| 340 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1347,7 +1347,7 @@ Sets a slot of a container, and tells what watches it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.16 | live | `live` | `live` | version-resilient |
+| 341 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1370,7 +1370,7 @@ The slots of a container that can be reached from a side.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.16 | live | `live` | `live` | version-resilient |
+| 342 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1392,7 +1392,7 @@ Whether a stack may be put into a slot of a container, or taken from it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 341 | 1.16 | live | `live` | `live` | version-resilient |
+| 343 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
@@ -1417,7 +1417,7 @@ What a tag holds.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 342 | 1.16 | live | `live` | `live` | version-resilient |
+| 344 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -1436,7 +1436,7 @@ The files of the data packs in a folder and those below it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 343 | 1.16 | live | `live` | `live` | version-resilient |
+| 345 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
@@ -1454,7 +1454,7 @@ A data pack file, as the highest pack that has it gives it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 344 | 1.16 | live | `live` | `live` | version-resilient |
+| 346 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1472,7 +1472,7 @@ An item's default components.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 345 | 1.16 | live | `live` | `live` | version-resilient |
+| 347 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -1490,7 +1490,7 @@ How long an item burns as a furnace's fuel, 0 where it doesn't.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 346 | 1.16 | live | `live` | `live` | version-resilient |
+| 348 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
@@ -1508,7 +1508,7 @@ Does what a player would do with a stack in hand, without a player: it uses it, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 347 | 1.16 | live | `live` | `live` | version-resilient |
+| 349 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1528,7 +1528,7 @@ A stack as the game's packets write it, `ItemStack.OPTIONAL_STREAM_CODEC`, for a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 348 | 1.16 | live | `live` | `live` | version-resilient |
+| 350 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1546,7 +1546,7 @@ Reads a stack as the game's packets write it. `bad_argument` where the bytes don
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.16 | live | `live` | `live` | version-resilient |
+| 351 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -1564,7 +1564,7 @@ Reads a stack from JSON as data packs write it, a recipe's result for one: `id`,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 350 | 1.16 | live | `live` | `live` | version-resilient |
+| 352 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
@@ -1582,7 +1582,7 @@ Whether a player may change the block at a position of the world they're in, `ma
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 351 | 1.16 | live | `live` | `live` | version-resilient |
+| 353 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
@@ -1603,7 +1603,7 @@ Finds what a crafting grid makes, the game's special recipes too: fireworks, dye
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 352 | 1.16 | live | `live` | `live` | version-resilient |
+| 354 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
@@ -1624,7 +1624,7 @@ Every stack of a player's inventory.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 353 | 1.16 | live | `live` | `live` | version-resilient |
+| 355 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1642,7 +1642,7 @@ What a block state would become at a position as the block on one of its sides c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 354 | 1.16 | live | `live` | `live` | version-resilient |
+| 356 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
@@ -1665,7 +1665,7 @@ What clients are sent of any block entity, `getUpdateTag`, with its `id`. `not_f
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 355 | 1.16 | live | `live` | `live` | version-resilient |
+| 357 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1686,7 +1686,7 @@ Where a nether portal's block leads something that goes in at it. The server loa
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 356 | 1.16 | live | `live` | `live` | version-resilient |
+| 358 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1708,7 +1708,7 @@ Gives a living entity an effect at once, a player too, `addEffect`, or takes one
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 357 | 1.16 | live | `live` | `live` | version-resilient |
+| 359 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
@@ -1730,7 +1730,7 @@ Schedules a tick of the fluid that's at a position, or takes out the fluid ticks
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 358 | 1.16 | live | `live` | `live` | version-resilient |
+| 360 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
@@ -1752,7 +1752,7 @@ The scores of a scoreboard objective. `not_found` where there's no such objectiv
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 359 | 1.16 | live | `live` | `live` | version-resilient |
+| 361 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
@@ -1770,7 +1770,7 @@ Adds a scoreboard objective: false where there's one of that name, which stays a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 360 | 1.16 | live | `live` | `live` | version-resilient |
+| 362 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
@@ -1790,7 +1790,7 @@ Sets a score. `not_found` where there's no such objective, `conflict` for one wh
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 361 | 1.16 | live | `live` | `live` | version-resilient |
+| 363 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
@@ -1810,7 +1810,7 @@ Reads a player's statistic, 0 for one that never counted. `not_found` for an unk
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 362 | 1.16 | live | `live` | `live` | version-resilient |
+| 364 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
@@ -1830,7 +1830,7 @@ Puts what scores, selectors and NBT in a text component stand for in their place
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 363 | 1.16 | live | `live` | `live` | version-resilient |
+| 365 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1852,7 +1852,7 @@ Takes an entity to a position in another world, `teleportTo`, a player too, off 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 364 | 1.16 | live | `live` | `live` | version-resilient |
+| 366 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
@@ -1872,7 +1872,7 @@ Sets the box of an entity of the plugin's type, `setBoundingBox`. It moves along
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 365 | 1.16 | live | `live` | `live` | version-resilient |
+| 367 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
@@ -1891,7 +1891,7 @@ Sets where a rider's feet are on an entity of the plugin's type, in place of its
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 366 | 1.16 | live | `live` | `live` | version-resilient |
+| 368 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
@@ -1911,7 +1911,7 @@ How far above its feet an entity is held by what it rides, `getVehicleAttachment
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 367 | 1.16 | live | `live` | `live` | version-resilient |
+| 369 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
@@ -1930,7 +1930,7 @@ What clients that know the type get in place of `add_entity` as they start to se
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 368 | 1.16 | live | `live` | `live` | version-resilient |
+| 370 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
@@ -1951,7 +1951,7 @@ The entity with a network ID in a world, a player's too, `Level.getEntity`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 369 | 1.16 | live | `live` | `live` | version-resilient |
+| 371 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
@@ -1970,7 +1970,7 @@ Gives an entity that isn't the plugin's a synced value past those its class has 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 370 | 1.16 | live | `live` | `live` | version-resilient |
+| 372 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
@@ -1991,7 +1991,7 @@ Asks for more live calls about vanilla's entities of a type: a mob's, a minecart
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 371 | 1.16 | live | `live` | `live` | version-resilient |
+| 373 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
@@ -2010,7 +2010,7 @@ Has a vanilla block do what it does of a projectile that hits it, `onProjectileH
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 372 | 1.16 | live | `live` | `live` | version-resilient |
+| 374 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
@@ -2035,7 +2035,7 @@ Does what comes after a living entity hurt another besides the damage: the attac
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 373 | 1.16 | live | `live` | `live` | version-resilient |
+| 375 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
@@ -2056,7 +2056,7 @@ Sends an entity's event to those who see it, a player it's of too, `broadcastEnt
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 374 | 1.16 | live | `live` | `live` | version-resilient |
+| 376 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
@@ -2075,7 +2075,7 @@ What a sapling would grow to there, without growing it: its tree is grown in a w
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 375 | 1.16 | live | `live` | `live` | version-resilient |
+| 377 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -2097,7 +2097,7 @@ Lets an entity through a block, which it then doesn't collide with. It's one blo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 376 | 1.16 | live | `live` | `live` | version-resilient |
+| 378 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
@@ -2119,7 +2119,7 @@ Dispenses one of a stack as a dispenser there would, by the item's `minecraft:di
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 377 | 1.16 | live | `live` | `live` | version-resilient |
+| 379 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -2142,7 +2142,7 @@ Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 378 | 1.16 | live | `live` | `live` | version-resilient |
+| 380 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
@@ -2161,7 +2161,7 @@ Result: `bytes`. What would hurt it, in order: each a damage type's runtime ID, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 379 | 1.16 | live | `live` | `live` | version-resilient |
+| 381 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
@@ -2183,7 +2183,7 @@ Gives a block of the plugin's boxes of its own where it is, in place of its stat
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.16 | live | `live` | `live` | version-resilient |
+| 382 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
@@ -2206,7 +2206,7 @@ Whether a player's game mode lets them use a stack on a block or break the block
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.16 | live | `live` | `live` | version-resilient |
+| 383 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
@@ -2229,7 +2229,7 @@ Swings a player's, a mob's or an armor stand's arm for those who see them, `swin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.16 | live | `live` | `live` | version-resilient |
+| 384 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
@@ -2249,7 +2249,7 @@ What a map has. `not_found` for one with no data.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.16 | live | `live` | `live` | version-resilient |
+| 385 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
@@ -2267,7 +2267,7 @@ Puts a mark on a map, or changes the plugin's one with that key: whether it's sh
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.16 | live | `live` | `live` | version-resilient |
+| 386 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
@@ -2291,7 +2291,7 @@ Takes one of the plugin's marks off a map: whether there was one with that key. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.16 | live | `live` | `live` | version-resilient |
+| 387 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
@@ -2310,7 +2310,7 @@ The plugin's own bytes of one of its marks. `not_found` where the map has no suc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.16 | live | `live` | `live` | version-resilient |
+| 388 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -2329,7 +2329,7 @@ Brings one value from an older version of the game up to this one's, as the serv
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 391 | 1.16 | live | `live` | `live` | version-resilient |
+| 393 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -2349,7 +2349,7 @@ Does what the block at a position does once it's been placed, `Block.setPlacedBy
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 392 | 1.16 | live | `live` | `live` | version-resilient |
+| 394 | 1.18 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);

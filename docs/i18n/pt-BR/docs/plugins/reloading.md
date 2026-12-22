@@ -67,7 +67,7 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 - crashes puseram o plugin em quarentena, ou um plugin nativo já foi recarregado 32 vezes nesta execução;
 - a nova versão não passa nas verificações de uma inicialização: a versão de API ou de protocolo, a confiança ou a compilação;
 - o plugin gera terreno, altera hooks de rede, remove ou substitui entradas de registros personalizados, ou acrescenta entradas com a política padrão;
-- a nova versão recebe outras capacidades ou não tem a mesma confiança, ou traz outros pacotes de dados ou de recursos;
+- a nova versão recebe outras capacidades ou não tem a mesma confiança, ou o pacote dela traz outro pacote de dados;
 - um plugin que depende dele precisa de uma versão que a nova não é, e não é recarregado depois com uma nova versão que a aceite, ou a nova precisa de um plugin que não está rodando na versão que ela pede;
 - a nova versão quebra um plugin que chama um dos serviços dela, e esse plugin não é recarregado depois;
 - a nova versão remove um campo de um evento que o plugin define, ou muda o tipo de um campo ou se ele é mutável;

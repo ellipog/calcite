@@ -385,7 +385,7 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -568,13 +568,31 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 
 Returns 0 on success.
 
+## connection_resend
+
+Sends a translated client the chunks and items it has once more, for one that's shown them otherwise from now on, such as when it has taken a resource pack. After a successful call they go nearest first, at the pace the client takes chunks, in the room the chunks it's still to get leave. The items of its inventory, and of the menu it has open, go at once. Each chunk is a `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin as a frame like any other. The client keeps its chunks meanwhile, so what changes and moves in them is sent as before. Chunks more than 33 from the player on either axis aren't sent again. A call while some are still to go starts over. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+
+Returns 0 on success.
+
 ## pack_registry_send
 
 Sends a client in configuration a data pack registry of its mod's, which the client expects of any server: one a mod adds to `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Its entries are the `.json` files in `data/<namespace>/<folder>/` of the enabled data packs, and in folders below it. A file's ID is `<namespace>:<path>` without `.json`. The last pack's file of each ID counts, and the client gets them sorted by ID, with their JSON as NBT. A field that's null is left out. A file that can't be sent is logged and left out: one that isn't JSON, has a null in a list, or is over 1 MiB. With no files, the client gets an empty registry. It's sent when the call has ended, in order with the call's custom payloads, and once per configuration, however often it's called. `bad_argument` for a name or folder that can't be one, `wrong_phase` outside configuration, and `denied` for a registry the server sends itself.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.16 | net | `modded_clients` | `modded_clients` | version-resilient |
+| 395 | 1.18 | net | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
