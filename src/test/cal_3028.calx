@@ -1,0 +1,287 @@
+/// Checks four rules vanilla changed in 26.4, as `ServerCommonPacketListenerImpl.onPacketError`,
+/// `JigsawBlockEntity.generate`, `AbstractFurnaceBlockEntity.getRecipesToAwardAndPopExperience` and
+/// `AreaEffectCloud.doWaterSplashEffect` have them (CAL-3028).
+///
+/// - `failed_packets`: a player whose packet fails as it's handled is told `disconnect.packetError` and
+///   disconnected, once it's logged: a click on a slot there isn't, a click and a selection on a bundle
+///   holding more of an item than fits a stack, and a block sequence below 0. Nothing they send after it
+///   is handled. A chest keeps a bundle such a click left as it was, and what the player has on
+///   their cursor is dropped once as they leave, what the click took out of the bundle too, which vanilla
+///   makes twice so.
+/// - `jigsaws`: Generate on a jigsaw block whose pool isn't one is logged, and the player stays. One
+///   whose pool is one makes its piece.
+/// - `furnaces`: a furnace that's used recipes that aren't cooking ones gives the player those too as its
+///   result's taken, with the experience of the cooking ones alone, and forgets them all. One broken
+///   gives the same experience.
+/// - `cloud`: an area effect cloud that water comes to makes no splash, where an armor stand does.
+module test.cal_3028
+
+import chat.component.{Component}
+import protocol.common.{ClientboundDisconnect}
+import protocol.play.{ServerboundJigsawGenerate, ServerboundPlayerAction, ServerboundSelectBundleItem, ServerboundUseItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, one_player, packet, stopped, use_on}
+import world.menu.{PICKUP, SWAP}
+import world.pos.{BlockPos}
+
+const CHEST: str = "2 -60 2"
+const FURNACE: str = "0 -60 2"
+const LEVER: str = "1 -60 1"
+/// Three recipes that aren't cooking ones among three that are, whose experience is 7, 3 and 17.
+const USED: str = #"{"minecraft:oak_planks":2,"minecraft:iron_ingot_from_smelting_raw_iron":10,"minecraft:stick":1,"minecraft:gold_ingot_from_smelting_raw_gold":3,"minecraft:crafting_table":4,"minecraft:gold_ingot_from_blasting_raw_gold":17}"#
+const STRICT: str = #"{Items:[{Slot:0b,id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"minecraft:stone",count:99},{id:"minecraft:dirt",count:2}]}}]}"#
+/// As `STRICT`, the dirt first, with 5 diamonds beside the bundle.
+const DIRT_FIRST: str = #"{Items:[{Slot:0b,id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"minecraft:dirt",count:2},{id:"minecraft:stone",count:99}]}},{Slot:1b,id:"minecraft:diamond",count:5}]}"#
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_3028: {what}")
+    }
+}
+
+fn placed(rig: mut Rig, client: usize) {
+    rig.console(String("gamemode survival @a"))
+    rig.console(String("kill @e[type=!player]"))
+    rig.console("setblock {CHEST} air")
+    rig.console("setblock {FURNACE} air")
+    rig.console("setblock {LEVER} lever[face=floor]")
+    rig.console(String("tp @a 0.5 -60 0.5 0 0"))
+    rig.accept_pending(client)
+    rig.tick()
+}
+
+// The menu of the block at `x`, -60, 2 opened, and its ID.
+fn opened(rig: mut Rig, client: usize, x: i32) -> i32 {
+    rig.send(client, use_on(BlockPos { x: x, y: -60, z: 2 }, 1))
+    rig.tick()
+    let menu = rig.clients[client].container
+    check(menu > 0, "no menu of the block at {x}")
+    return menu
+}
+
+// Sends `bytes`, which fail as they're handled, and a use of a lever after them that isn't to be: the
+// player's told why and gone, with `logged` in the log.
+fn fails(rig: mut Rig, client: usize, what: str, bytes: own List<u8>, logged: str) {
+    _ = rig.server.take_logs()
+    rig.clients[client].play_bytes = some([])
+    rig.send(client, bytes)
+    rig.send(client, use_on(BlockPos { x: 1, y: -60, z: 1 }, 5))
+    rig.tick_n(2)
+    check(rig.closes(client), "{what} leaves the player on the server")
+    check(answer(mut rig, "execute if block {LEVER} lever[powered=false]").contains("Test passed"), "the lever used after {what} is pulled")
+    var told = 0
+    for (id, payload) in rig.clients[client].play_bytes!.copy() {
+        if id == ClientboundDisconnect.id(State.Play) {
+            var r = Reader.new(payload.copy())
+            let why = ClientboundDisconnect.read(mut r)!.reason.to_json()
+            check(why == Component.translatable("disconnect.packetError", []).to_json(), "{what} is told {why}")
+            told += 1
+        }
+    }
+    check(told == 1, "{what} is told why {told} times")
+    var failed = 0
+    var lost = 0
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Failed to handle packet ") {
+            check(e.message.contains(logged), "{what} logs {e.message}")
+            failed += 1
+        }
+        if e.message.contains("lost connection: Network Protocol Error") { lost += 1 }
+    }
+    check(failed == 1 and lost == 1, "{what} is logged {failed} times, and the player's loss {lost}")
+}
+
+// How many item entities hold `count` of `item`, and that none holds another count of it.
+fn dropped(rig: mut Rig, item: str, count: i32) -> usize {
+    let all = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\"\}\}]")
+    let whole = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\",count:{count}\}\}]")
+    check(all == whole, "items of {item}: {all}, those of {count}: {whole}")
+    if not all.contains("Test passed") { return 0 }
+    let words = all.split_whitespace()
+    return usize.parse(words[words.len() - 1].copy()) ?? panic("no count in {all}")
+}
+
+fn failed_packets(v: Vanilla, rsa: RsaKey) {
+    let (joined, first) = one_player(v, rsa, String("cal3028-packets"), String("First"), true)
+    var rig = joined
+    rig.console(String("forceload add 0 0"))
+    placed(mut rig, first)
+    // The lever is pulled where nothing failed before it.
+    rig.send(first, use_on(BlockPos { x: 1, y: -60, z: 1 }, 1))
+    rig.tick()
+    check(answer(mut rig, "execute if block {LEVER} lever[powered=true]").contains("Test passed"), String("the lever isn't pulled"))
+    placed(mut rig, first)
+    rig.console("setblock {LEVER} lever[face=floor,powered=false]")
+    rig.console("setblock {CHEST} chest{STRICT}")
+    let slot = opened(mut rig, first, 2)
+    let state = rig.clients[first].state_id
+    fails(mut rig, first, "a swap with no slot", click_slot(slot, state, -1i16, 0i8, SWAP), "ReportedException: Container click")
+
+    let clicker = rig.join(String("Clicker"))
+    placed(mut rig, clicker)
+    rig.console("setblock {CHEST} chest{STRICT}")
+    let held = answer(mut rig, "data get block {CHEST} Items")
+    check(held.contains("count: 99"), "the chest holds {held}")
+    let menu = opened(mut rig, clicker, 2)
+    let at = rig.clients[clicker].state_id
+    fails(mut rig, clicker, "a click on the bundle", click_slot(menu, at, 0i16, 0i8, PICKUP), "ReportedException: Container click")
+    let kept = answer(mut rig, "data get block {CHEST} Items")
+    check(kept == held, "the chest holds {kept} after the click, not {held}")
+
+    // Diamonds on the cursor, which the bundle has no room for.
+    let holder = rig.join(String("Holder"))
+    placed(mut rig, holder)
+    rig.console("setblock {CHEST} chest{DIRT_FIRST}")
+    let before = answer(mut rig, "data get block {CHEST} Items[0]")
+    let chest = opened(mut rig, holder, 2)
+    let empty = rig.clients[holder].state_id
+    rig.send(holder, click_slot(chest, empty, 1i16, 0i8, PICKUP))
+    rig.tick()
+    let full = rig.clients[holder].state_id
+    fails(mut rig, holder, "a click with diamonds held", click_slot(chest, full, 0i16, 0i8, PICKUP), "ReportedException: Container click")
+    check(dropped(mut rig, "diamond", 5) == 1, String("the diamonds held aren't dropped once"))
+    let after = answer(mut rig, "data get block {CHEST} Items")
+    check(not after.contains("diamond") and after.contains("count: 99"), "the chest holds {after}")
+    let again = rig.join(String("Holder"))
+    check(answer(mut rig, String("execute unless items entity Holder container.* diamond unless items entity Holder player.cursor diamond")).contains("Test passed"), String("the diamonds dropped are the player's too"))
+    // The dirt a right click hands out of the bundle, which stays in it as the click fails.
+    placed(mut rig, again)
+    rig.console("setblock {CHEST} chest{DIRT_FIRST}")
+    let bundle = opened(mut rig, again, 2)
+    let shown = rig.clients[again].state_id
+    fails(mut rig, again, "a right click on the bundle", click_slot(bundle, shown, 0i16, 1i8, PICKUP), "ReportedException: Container click")
+    check(dropped(mut rig, "dirt", 2) == 1 and dropped(mut rig, "stone", 99) == 0, String("the dirt handed out isn't dropped once"))
+    let left = answer(mut rig, "data get block {CHEST} Items[0]")
+    check(left == before, "the bundle is {left} after the right click, not {before}")
+
+    let picker = rig.join(String("Picker"))
+    placed(mut rig, picker)
+    rig.console("setblock {CHEST} chest{STRICT}")
+    _ = opened(mut rig, picker, 2)
+    fails(mut rig, picker, "a selection in the bundle", packet(ServerboundSelectBundleItem { slot_id: 0, selected_item_index: 0 }, State.Play), "ServerboundSelectBundleItemPacket[slotId=0, selectedItemIndex=0]")
+
+    let sequence = "Expected packet sequence nr >= 0"
+    let placer = rig.join(String("Placer"))
+    placed(mut rig, placer)
+    fails(mut rig, placer, "a use on a block", use_on(BlockPos { x: 2, y: -61, z: 2 }, -1), sequence)
+
+    let user = rig.join(String("User"))
+    placed(mut rig, user)
+    fails(mut rig, user, "a use of an item", packet(ServerboundUseItem { hand: 0, sequence: -1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play), sequence)
+
+    let digger = rig.join(String("Digger"))
+    placed(mut rig, digger)
+    fails(mut rig, digger, "a block break", packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 2, y: -61, z: 2 }, direction: 1u8, sequence: -1 }, State.Play), sequence)
+    check(rig.server.players_online() == 0, "{rig.server.players_online()} are still online")
+    stopped(mut rig)
+    println("ok failed_packets")
+}
+
+fn jigsaws(v: Vanilla, rsa: RsaKey) {
+    let (joined, me) = one_player(v, rsa, String("cal3028-jigsaws"), String("Builder"), true)
+    var rig = joined
+    placed(mut rig, me)
+    rig.console(String("op Builder"))
+    rig.console(String("gamemode creative @a"))
+    let button = BlockPos { x: 6, y: -60, z: 6 }
+    for (pool, logged) in [("rig:nope", 1), ("minecraft:village/desert/camel", 0)] {
+        rig.console("setblock 6 -60 6 jigsaw[orientation=up_north]\{pool:\"{pool}\",target:\"minecraft:empty\"\}")
+        _ = rig.server.take_logs()
+        rig.send(me, packet(ServerboundJigsawGenerate { pos: button, levels: 1, keep_jigsaws: false }, State.Play))
+        rig.tick_n(2)
+        check(not rig.clients[me].closed, "Generate with the pool {pool} disconnects the player")
+        var missing = 0
+        for e in rig.server.take_logs() {
+            check(not e.message.contains("Failed to handle packet"), "Generate with the pool {pool} logs {e.message}")
+            if e.message == "Unable to generate jigsaw with missing target pool {pool}" { missing += 1 }
+        }
+        check(missing == logged, "the pool {pool} is logged missing {missing} times")
+        let camels = answer(mut rig, "execute if entity @e[type=camel]")
+        check(camels.contains("passed") == (logged == 0), "the pool {pool} made: {camels}")
+    }
+    stopped(mut rig)
+    println("ok jigsaws")
+}
+
+fn orbs(rig: mut Rig, value: i32) -> bool {
+    return answer(mut rig, "execute if entity @e[type=experience_orb,nbt=\{Value:{value}s\}]").contains("passed")
+}
+
+fn furnaces(v: Vanilla, rsa: RsaKey) {
+    let (joined, me) = one_player(v, rsa, String("cal3028-furnaces"), String("Smelter"), true)
+    var rig = joined
+    placed(mut rig, me)
+    rig.console(String("recipe take @a *"))
+    rig.console(#"setblock #{FURNACE} furnace{Items:[{Slot:2b,id:"minecraft:iron_ingot",count:8}],RecipesUsed:#{USED}}"#)
+    let menu = opened(mut rig, me, 0)
+    rig.clients[me].listening = true
+    rig.clients[me].heard.clear()
+    // The orbs are made where the player is, who takes them in once they're a tick old, so they're
+    // counted by what they gave.
+    let state = rig.clients[me].state_id
+    rig.send(me, click_slot(menu, state, 2i16, 1i8, PICKUP))
+    rig.tick()
+    check(not rig.clients[me].closed, String("the take disconnects the player"))
+    check(rig.clients[me].heard.any(|h| h == "container_set_slot"), "the take sends {rig.clients[me].heard}")
+    check(rig.clients[me].heard.any(|h| h == "recipe_book_add"), "the take gives no recipe: {rig.clients[me].heard}")
+    let used = answer(mut rig, "data get block {FURNACE} RecipesUsed")
+    check(used.contains("\{\}"), "the furnace still has {used}")
+    // Given already, those that aren't cooking ones among them, so there's nothing left to give.
+    for recipe in ["oak_planks", "stick", "crafting_table", "iron_ingot_from_smelting_raw_iron", "gold_ingot_from_blasting_raw_gold"] {
+        let given = answer(mut rig, "recipe give @a minecraft:{recipe}")
+        check(given.contains("No new recipes"), "{recipe} wasn't given: {given}")
+    }
+    rig.tick_n(60)
+    let points = answer(mut rig, String("experience query Smelter points"))
+    let levels = answer(mut rig, String("experience query Smelter levels"))
+    // 27 in all: 7, 9 and 11, a level each.
+    check(levels.contains("has 3 ") and points.contains("has 0 "), "the take gave {levels}, {points}")
+
+    // Broken, out of the player's reach.
+    rig.console(String("tp @a 40.5 -60 40.5"))
+    rig.accept_pending(me)
+    rig.console(String("forceload add 0 0"))
+    rig.console("setblock {FURNACE} air")
+    rig.console(String("kill @e[type=!player]"))
+    rig.console(#"setblock #{FURNACE} furnace{RecipesUsed:#{USED}}"#)
+    rig.console("setblock {FURNACE} air destroy")
+    for value in [7, 3, 17] {
+        check(orbs(mut rig, value), "the furnace broken gives no orb of {value}")
+    }
+    stopped(mut rig)
+    println("ok furnaces")
+}
+
+fn cloud(v: Vanilla, rsa: RsaKey) {
+    let (joined, me) = one_player(v, rsa, String("cal3028-cloud"), String("Listener"), true)
+    var rig = joined
+    placed(mut rig, me)
+    rig.clients[me].listening = true
+    rig.console(String(#"summon area_effect_cloud 3.5 -60 3.5 {Duration:200,Radius:0.5f}"#))
+    rig.tick_n(3)
+    rig.clients[me].sounds.clear()
+    rig.console(String("setblock 3 -60 3 water"))
+    rig.tick_n(2)
+    check(rig.clients[me].sounds.is_empty(), "the cloud makes {rig.clients[me].sounds.len()} sounds")
+    rig.console(String("setblock 3 -60 3 air"))
+    rig.console(String("summon armor_stand 3.5 -60 3.5"))
+    rig.tick_n(3)
+    rig.clients[me].sounds.clear()
+    rig.console(String("setblock 3 -60 3 water"))
+    rig.tick_n(2)
+    check(not rig.clients[me].sounds.is_empty(), String("the armor stand makes no splash"))
+    stopped(mut rig)
+    println("ok cloud")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    failed_packets(v, rsa)
+    jigsaws(v, rsa)
+    furnaces(v, rsa)
+    cloud(v, rsa)
+    println("ok")
+}

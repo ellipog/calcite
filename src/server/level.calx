@@ -4347,6 +4347,8 @@ pub struct Level {
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
     container_openers: Map<i64, Openers> = Map<i64, Openers>()
+    // The places of the shulker boxes among them whose lid isn't shut (CAL-3045).
+    lids_out: Set<i64> = Set<i64>()
     // The numbers of the containers opened whose block entity was removed with what it held
     // dropped, `Containers.dropContents`, which empties its stacks as it splits them, so a menu
     // still open on it sees it empty (CAL-530). Each is kept for the next tick, `emptied_before`,
@@ -4813,6 +4815,7 @@ impl Level {
         v.random_slot = self.random_slot.copy()
         v.motions = self.motions.copy()
         v.container_openers = self.container_openers.copy()
+        v.lids_out = self.lids_out.copy()
         for k in keys {
             if not self.full(unpacked(k)) { continue }
             let column = self.columns.slots.find(k) else continue
@@ -6499,6 +6502,7 @@ impl Level {
             }
             if not self.container_openers.is_empty() or not v.value.container_openers.is_empty() {
                 v.value.container_openers = self.container_openers.copy()
+                v.value.lids_out = self.lids_out.copy()
             }
             if not self.block_entity_made.is_empty() or not v.value.block_entity_made.is_empty() {
                 v.value.block_entity_made = self.block_entity_made.copy()
@@ -19424,6 +19428,7 @@ impl Level {
             }
             for p in closed {
                 _ = self.container_openers.remove(p)
+                self.lids_out.remove(p)
                 self.shapes_revision += 1
             }
             if not closed.is_empty() {
@@ -21784,6 +21789,7 @@ impl Level {
             none => 0u64,
         }
         if self.container_openers.remove(pos.pack()) != none {
+            self.lids_out.remove(pos.pack())
             self.mob_view_meta_rev += 1
         }
         self.shapes_revision += 1
@@ -22009,10 +22015,8 @@ impl Level {
     // each recipe it's used, `RecipesUsed`, that the world has, `createExperience`: its times
     // used by its experience, the fraction one more where the level's random draws under it,
     // awarded at the block's middle. Vanilla's map of them goes by its keys' identity hashes,
-    // so where it's used two or more, their order here is the one they were saved in. One the
-    // world has that isn't a cooking recipe throws `ClassCastException` as it's cast, so none
-    // after it gives any; the removal goes on, which vanilla's doesn't, `setBlockState` stopped
-    // half done (CAL-1141).
+    // so where it's used two or more, their order here is the one they were saved in. One that
+    // isn't a cooking recipe gives none (CAL-3028).
     fn furnace_experience(mut self, tags: JavaHashMap<String, Tag>, pos: BlockPos) {
         if not tags.contains("RecipesUsed") {
             return
@@ -22020,10 +22024,7 @@ impl Level {
         let Tag.Compound(used) = tags["RecipesUsed"] else return
         let book = self.recipes.copy() else return
         for (id, times) in used {
-            if book.value.find(id.copy()) == none {
-                continue
-            }
-            let value = book.value.cooking_experience(id.copy()) else break
+            let value = book.value.cooking_experience(id.copy()) else continue
             self.pop_cooking_experience(f64(pos.x) + 0.5, f64(pos.y) + 0.5, f64(pos.z) + 0.5, times.number_int() ?? 0, value)
         }
     }
@@ -22181,6 +22182,7 @@ impl Level {
             self.columns.unmark_held_hopper(k, pos)
             self.mark_terrain_dirty(k)
             if self.container_openers.remove(pos.pack()) != none {
+                self.lids_out.remove(pos.pack())
                 self.mob_view_meta_rev += 1
             }
             self.shapes_revision += 1
@@ -35773,6 +35775,11 @@ impl BlockLevel for Level {
             _ = self.openers(x, y, z)
         }
         if self.container_openers.get(pos.pack()) != none {
+            if o.status != SHULKER_CLOSED {
+                self.lids_out.insert(pos.pack())
+            } else {
+                self.lids_out.remove(pos.pack())
+            }
             self.container_openers.insert(pos.pack(), o)
             self.mob_view_meta_rev += 1
             self.shapes_revision += 1
@@ -38872,6 +38879,10 @@ pub enum Push {
     Piston(PistonPush)
 }
 
+fn within(p: BlockPos, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+    return p.x >= x0 and p.x <= x1 and p.y >= y0 and p.y <= y1 and p.z >= z0 and p.z <= z1
+}
+
 impl CollisionBlocks for Level {
     fn has_path_calls(self) -> bool {
         return self.plugin_paths != none
@@ -38893,6 +38904,24 @@ impl CollisionBlocks for Level {
 
     fn has_moving(self) -> bool {
         return not self.motions.is_empty()
+    }
+
+    fn shapes_move_near(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        // Only a few are told apart by their places, so one far off costs nothing but this.
+        if self.motions.len() + self.lids_out.len() > 8 {
+            return true
+        }
+        for (at, _) in self.motions {
+            if within(BlockPos.unpack(at), x0, y0, z0, x1, y1, z1) {
+                return true
+            }
+        }
+        for at in self.lids_out {
+            if within(BlockPos.unpack(at), x0, y0, z0, x1, y1, z1) {
+                return true
+            }
+        }
+        return false
     }
 
     // Every read `swept_state` and `swept_edge` make of the box asks the one chunk's cache
@@ -38962,6 +38991,26 @@ impl CollisionBlocks for Level {
         } else {
             _ = self.ask_across_to(box.x0, box.y0, box.z0, box.x1, box.y1, box.z1, last)
         }
+    }
+
+    fn ask_sweep(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if self.region != none {
+            return true
+        }
+        if x0 >> 4 == x1 >> 4 and z0 >> 4 == z1 >> 4 {
+            return self.look_at_chunk(pack_chunk(x0 >> 4, z0 >> 4))
+        }
+        return self.ask_across(x0, y0, z0, x1, y1, z1)
+    }
+
+    fn look_about(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if self.region != none {
+            return true
+        }
+        if x0 >> 4 == x1 >> 4 and z0 >> 4 == z1 >> 4 {
+            return self.look_at_chunk(pack_chunk(x0 >> 4, z0 >> 4))
+        }
+        return self.asks_nothing(x0, z0, x1, z1)
     }
 
     fn swept_flat(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
@@ -39393,12 +39442,19 @@ impl Level {
 
     // `ask_across` of the blocks up to `last`, x, y and z, and none past it (CAL-2897).
     fn ask_across_to(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, last: (i32, i32, i32)) -> bool {
+        var all_held = true
         for cz in (z0 >> 4)..=(z1 >> 4) {
             for cx in (x0 >> 4)..=(x1 >> 4) {
-                if self.read_cache_peek_full(pack_chunk(cx, cz)) == HELD_NONE {
+                let held = self.read_cache_peek_full(pack_chunk(cx, cz))
+                if held == HELD_NONE {
                     return false
                 }
+                all_held = all_held and held != NOT_HELD
             }
+        }
+        // One found among the 4 changes nothing.
+        if all_held {
+            return true
         }
         let (last_x, last_y, last_z) = last
         for cz in (z0 >> 4)..=(last_z >> 4) {
@@ -39457,6 +39513,20 @@ impl Level {
             panic("a move from ({box.x0}, {box.y0}, {box.z0}) to ({box.x1}, {box.y1}, {box.z1}) asked the chunk cache for other chunks than block by block")
         }
         self.put_read_slots(before)
+    }
+
+    // Asks the chunk cache for the chunk at `k` without loading it. False, with nothing asked, where
+    // it isn't full, or the cache remembers it as none (CAL-3031).
+    fn look_at_chunk(self, k: i64) -> bool {
+        let held = self.read_cache_peek_full(k)
+        if held != NOT_HELD {
+            return held != HELD_NONE
+        }
+        if not self.full_k(k) {
+            return false
+        }
+        self.read_cache_miss(k, READ_FULL, true, false)
+        return true
     }
 
     // Asks the chunk cache for the chunk at `k`, full, as a block's read does, or, where it
@@ -40261,6 +40331,24 @@ impl EntityTicking for Level {
         return (true, dirty)
     }
 
+    fn heard_about(mut self, chunk_x: i32, chunk_z: i32) -> bool {
+        if self.region != none or self.peeking or self.terrain != none or self.debug_views.on(DEBUG_GAME_EVENTS) {
+            return true
+        }
+        for x in chunk_x - 1..chunk_x + 2 {
+            for z in chunk_z - 1..chunk_z + 2 {
+                let k = pack_chunk(x, z)
+                if self.full_k(k) {
+                    self.columns.ensure_listeners(k)
+                    if self.columns.listeners.any_in(k) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     fn collision_column_fast(self, bx: i32, bz: i32, y_hi: i32, y_lo: i32) -> (i32, u32) {
         if self.terrain != none or self.post_center != none or self.region != none or not self.opened {
             return (i32.MAX, 0u32)
@@ -40279,11 +40367,6 @@ impl EntityTicking for Level {
             }
         }
         let idx = li else return (i32.MAX, 0u32)
-        if not self.peeking and self.sections != 0 and not self.read_cache_hit(k, READ_FULL, true) {
-            if y_hi >= self.min_section * 16 and y_hi < (self.min_section + self.sections) * 16 and in_valid_across(bx, bz) {
-                self.read_cache_miss(k, READ_FULL, true, true)
-            }
-        }
         return self.columns.live_chunks[idx].column_first_non_air(bx & 15, bz & 15, y_hi, y_lo)
     }
 
@@ -44239,6 +44322,13 @@ impl CollisionBlocks for RoLevel {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
         let out = lv.value.has_moving()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn shapes_move_near(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.shapes_move_near(x0, y0, z0, x1, y1, z1)
         unsafe { _ = lv.into_ptr() }
         return out
     }
