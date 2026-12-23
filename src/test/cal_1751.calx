@@ -11,7 +11,7 @@ module test.cal_1751
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, check_close_race_failure_retried_before_close, check_drain_finishes_when_parked_pending_empties_outside_written, check_failed_park_encode_retried_on_stop, check_full_save_failure_and_hold_clear_state, check_held_peek_during_failed_park_retries_newer_save, check_init_gone_gen0_ack_preserves_init_saved_during_park, check_late_dropped, check_late_kept, check_late_parks, check_late_writes, check_level_write_replacing_park_clears_pending_and_drains, check_look_and_peeked_honor_retry_backoff, check_ordinary_encode_error_sends_not_saved, check_partial_batch_park_read, check_settle_retries_failed_park_with_backoff_and_cap, check_stale_ack_does_not_clear_newer_park, check_stale_older_gen_failure_ignored}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, check_close_race_failure_retried_before_close, check_drain_finishes_when_parked_pending_empties_outside_written, check_drain_lines, check_failed_park_encode_retried_on_stop, check_full_save_failure_and_hold_clear_state, check_held_peek_during_failed_park_retries_newer_save, check_init_gone_gen0_ack_preserves_init_saved_during_park, check_late_dropped, check_late_kept, check_late_parks, check_late_writes, check_level_write_replacing_park_clears_pending_and_drains, check_look_and_peeked_honor_retry_backoff, check_ordinary_encode_error_sends_not_saved, check_partial_batch_park_read, check_settle_retries_failed_park_with_backoff_and_cap, check_stale_ack_does_not_clear_newer_park, check_stale_older_gen_failure_ignored}
 import server.log.{Entry}
 import server.play.{block_states}
 import std.fs.{is_file, make_dir_all, read_text, remove_dir, remove_dir_all, temp_dir}
@@ -78,27 +78,18 @@ fn wait_quiet(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ticks: mut
     }
 }
 
-fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, start: Instant, want_log: str = "") {
+fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, start: Instant) {
     jobs.close()
     jobs.close()
     assert(jobs.closing() == 1, "duplicate close counted another pending notification")
     var closed = false
-    var saw_log = false
     while not closed {
         assert(unsafe { Instant.now() }.nanos_since(start) < 2 * MOST + 30000000000, "the generator didn't close")
         net.poll(250, mut events)
         var pending = jobs.take_done()
         while let done = pending.pop_first() {
             match done {
-                Done.Drained => {
-                    assert(want_log == "" or saw_log, "generator drained without forwarding {want_log}")
-                    jobs.close_io()
-                },
-                Done.DrainLogs(lines) => {
-                    for line in lines {
-                        if line.message.starts_with(want_log) { saw_log = true }
-                    }
-                },
+                Done.Drained => jobs.close_io(),
                 Done.Closed(_, _) => closed = true,
                 _ => {},
             }
@@ -346,7 +337,7 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
             }
         }
     }
-    // Wait until the generator has received the real "Failed to store chunk [1, -2]:" log line
+    // Wait until the server has been handed the real "Failed to store chunk [1, -2]:" log line
     // before removing the blocking directory, so another chunk failing first or descheduling
     // inside park() cannot let (1, -2) land on its first write without a retry.
     let wait_fail = unsafe { Instant.now() }
@@ -354,11 +345,9 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
     while not saw_write_failure {
         assert(unsafe { Instant.now() }.nanos_since(wait_fail) < MOST, "no real storage write failure was observed before recovery")
         tick(mut jobs, net, mut events, mut ticks)
-        _ = jobs.take_done()
-        for e in jobs.gen_lines() {
-            if e.message.starts_with("Failed to store chunk [1, -2]:") {
-                saw_write_failure = true
-                break
+        for d in jobs.take_done() {
+            if let Done.Wrote(lines) = d {
+                if lines.any(|e| e.message.starts_with("Failed to store chunk [1, -2]:")) { saw_write_failure = true }
             }
         }
     }
@@ -387,7 +376,7 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
         _ => panic("parked biome neighbor (1, -2) missing from disk after retry"),
     }
 
-    close_jobs(mut jobs, net, mut events, start, "Failed to store chunk [1, -2]:")
+    close_jobs(mut jobs, net, mut events, start)
     remove_dir_all(root)!
 }
 
@@ -475,6 +464,7 @@ fn test_cal_1879_regressions(setup: own GenSetup, ctx: ChunkContext) {
     check_stale_ack_does_not_clear_newer_park(dir_stale, ctx.copy(), waker)
     check_ordinary_encode_error_sends_not_saved(ctx.copy(), waker)
     check_settle_retries_failed_park_with_backoff_and_cap(waker)
+    check_drain_lines(waker)
     let dir_close = join(root.copy(), "close_race")
     make_dir_all(dir_close.copy())!
     check_close_race_failure_retried_before_close(dir_close, ctx.copy(), waker)
