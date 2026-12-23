@@ -7570,6 +7570,24 @@ impl EntityRoot {
     }
 }
 
+// The passengers of one of a group that are still to be read (CAL-3012).
+struct RidersLeft {
+    // The last first, each taken off as it's read.
+    riders: List<Tag>
+    read: i32 = 0
+    // The place in the group of what they ride, and the reporter it was read under.
+    under: usize
+    at: usize
+}
+
+impl RidersLeft {
+    fn new(riders: own List<Tag>, under: usize, at: usize) -> RidersLeft {
+        var turned = riders
+        turned.reverse()
+        return RidersLeft { riders: turned, under: under, at: at }
+    }
+}
+
 fn entity_name(tag: JavaHashMap<String, Tag>) -> String {
     let Tag.Str(saved) = tag.find("id") else return String()
     let ok(id) = Identifier.read_codec(saved) else return String()
@@ -89001,6 +89019,16 @@ impl Network {
 
     fn entities_placed_in(mut self, d: usize, input: own EntityRoot, lines: mut List<Entry>) -> List<(ReadEntity, usize?)> {
         var out = List<(ReadEntity, usize?)>()
+        let (lowest, riders) = self.entity_placed(d, input, mut lines)
+        let root = lowest else return out
+        out.push((root, none))
+        self.place_riders(d, riders, mut out, mut lines)
+        return out
+    }
+
+    // The entity of `input` alone, none where it isn't added, and what's left to read of what rides it,
+    // nothing where it's kept as it was, with its passengers in it.
+    fn entity_placed(mut self, d: usize, input: own EntityRoot, lines: mut List<Entry>) -> (ReadEntity?, List<Tag>) {
         let EntityRoot { original: original, bare: bare, riders: riders, problems: problems, reporter: _ } = input
         // An item whose stack is nothing, discarded as it's read, is in a summon's tree all the
         // same, `loadPassengersRecursive`: what rides it rides it and what it rides carries it,
@@ -89016,7 +89044,7 @@ impl Network {
                 kept = some(ReadEntity.Item(it))
             }
         }
-        let root = kept else return out
+        let root = kept else return (none, [])
         // Where a joining player's saved vehicle is read, one whose UUID is loaded already, or
         // was read before it there, isn't added, `addWithUUID`, so what rides it isn't read,
         // `loadEntityRecursive` (CAL-510).
@@ -89029,7 +89057,7 @@ impl Network {
                 }
                 self.vehicle_seen = some(seen)
                 if clash {
-                    return out
+                    return (none, [])
                 }
             }
         }
@@ -89044,40 +89072,45 @@ impl Network {
                 }
             }
             self.skip_entity_ids(taken)
-            out.push((ReadEntity.Kept(Tag.Compound(original ?? bare)), none))
-            return out
+            return (some(ReadEntity.Kept(Tag.Compound(original ?? bare))), [])
         }
-        out.push((root, none))
-        self.place_riders(d, riders, mut out, mut lines)
-        return out
+        return (some(root), riders)
     }
 
     // The passengers `riders` of the first of `out`, `loadPassengersRecursive` (D708), each read
-    // with theirs after it, `entities_placed`, put after it with the place of what they ride.
+    // with theirs after it, put after it with the place of what they ride. What's left to read is
+    // kept in a list, as a call for each one on top of the other would run out of stack in a tall
+    // one, and stop the server each time its chunk is read (CAL-3012).
     fn place_riders(mut self, d: usize, riders: List<Tag>, out: mut List<(ReadEntity, usize?)>, lines: mut List<Entry>) {
         // Each read under its own reporter, `childrenListOrEmpty`'s `.Passengers[i]` (CAL-853).
         let began = self.begin_reading()
         let parent = self.reading_at
-        for i in 0..riders.len() {
-            let Tag.Compound(m) = riders[i] else continue
-            self.reading_at = self.reading_child(Step.IndexedField { name: String("Passengers"), index: i32.wrap(i) })
-            let group = self.entities_placed(d, m.copy(), mut lines)
-            self.reading_at = parent
-            let base = out.len()
-            for k in 0..group.len() {
-                let (e, under) = group[k].copy()
-                if k == 0 {
-                    if read_id(e) == none {
-                        out.push((e, none))
-                    } else {
-                        out.push((e, some(0usize)))
-                    }
-                } else {
-                    let at: usize? = if let u = under { some(u + base) } else { none }
-                    out.push((e, at))
-                }
+        var left = List<RidersLeft>()
+        left.push(RidersLeft.new(riders.copy(), 0, parent))
+        while not left.is_empty() {
+            let last = left.len() - 1
+            let tag = left[last].riders.pop() else {
+                _ = left.pop()
+                continue
+            }
+            let i = left[last].read
+            left[last].read += 1
+            let Tag.Compound(m) = tag else continue
+            self.reading_at = left[last].at
+            let at = self.reading_child(Step.IndexedField { name: String("Passengers"), index: i })
+            self.reading_at = at
+            var root = EntityRoot { bare: m, reporter: at }
+            root.split()
+            let (rider, theirs) = self.entity_placed(d, root, mut lines)
+            let e = rider else continue
+            let under: usize? = if read_id(e) == none { none } else { some(left[last].under) }
+            let place = out.len()
+            out.push((e, under))
+            if not theirs.is_empty() {
+                left.push(RidersLeft.new(theirs, place, at))
             }
         }
+        self.reading_at = parent
         self.end_reading(began, mut lines)
     }
 
