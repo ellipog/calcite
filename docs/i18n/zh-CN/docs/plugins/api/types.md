@@ -316,6 +316,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `connection_heap` | 2 | 仅限原生 Calx SDK。`calcite.abi.connection_frame` 在每个连接的独立堆中保存状态（整个服务器最多同时保留 256 个连接堆），使用插件的堆大小上限。连接关闭、调用失败或插件卸载时释放。其他运行时返回 unsupported。 |
 | `notify_accepted` | 4 | 需要 `own_login`。在所有准入检查和重复连接等待结束后接收一次 `accepted` 通知。拒绝时不通知。 |
 | `legacy_login` | 8 | 由 Calcite 使用各协议的密钥交换流程验证 1.8 至 26.3 正式版客户端。不能与 `own_login` 同时使用。 |
+| `resume` | 16 | 热重启后，插件可以在 play 状态下重新接管连接，玩家因此保持在线。新进程会把客户端的握手再次交给插件。使用此选项认领连接的插件收到的第一个帧是 `play` 状态下发往客户端的 `start_configuration`，随后像新玩家一样收到配置阶段和 `login`。没有此选项时，玩家需要重新加入。 |
 
 ### EventFlag
 

@@ -22,7 +22,7 @@ Sätt att starta en:
 
 SIGTERM, SIGINT och SIGHUP stoppar fortfarande servern.
 
-Hot restart kräver Linux eller macOS och testas på Linux. På Windows, och när servern spelar in sina indata (`record-inputs`), startar `restart` om genom överföring i stället (nedan). Spelare som är anslutna genom en plugin som översätter deras protokollversion ombeds ansluta igen, och alla andra förblir anslutna.
+Hot restart kräver Linux eller macOS och testas på Linux. På Windows, och när servern spelar in sina indata (`record-inputs`), startar `restart` om genom överföring i stället (nedan). Spelare som är anslutna genom en plugin som översätter deras protokollversion förblir också anslutna om pluginen kan ta över anslutningen igen. Annars ombeds de ansluta igen.
 
 ### Vad som händer {#what-happens}
 
@@ -186,7 +186,8 @@ Kontrollkanalen är ett socketpar, inte en fil eller en namngiven socket, så in
 - Saker som vanilla inte sparar nollställs som vid ett stopp och en start: ett föremål som används, som en båge som spänns eller mat som äts, `/tick freeze`. Klienterna får veta den nya processens tickhastighet och att den inte är fryst.
 - Andra entiteter än spelarna får nya id:n, eftersom världen läses in på nytt, så klienterna får dem skickade igen. De kan hoppa tillbaka till sin exakta position.
 - Anslutningar som fortfarande loggar in eller konfigureras ombeds ansluta igen.
-- Det gör också spelare som är anslutna genom en plugin som översätter deras protokollversion, eftersom det pluginen vet om anslutningen finns i den gamla processen. De lämnar när servern fryser, sparade som vid varje frånkoppling, och om omstarten sedan misslyckas måste de ändå ansluta igen.
+- En spelare som är ansluten genom en plugin som översätter protokollversionen ser världen laddas igen ett ögonblick. Det pluginen visste om anslutningen finns i den gamla processen, så den nya skickar klienten genom konfigurationen igen och släpper in spelaren där hen var.
+- Det kräver en plugin som kan börja mitt i en anslutning. Med en som inte kan det ombeds spelarna ansluta igen. De lämnar när servern fryser, sparade som vid varje frånkoppling, och om omstarten sedan misslyckas måste de ändå ansluta igen.
 
 ## Omstart genom överföring {#restarting-by-transfer}
 
@@ -207,7 +208,8 @@ Vad det kräver:
 Vem som får meddelandet i stället för en överföring:
 
 - spelare som fortfarande loggar in, eftersom inloggningsprotokollet inte har något överföringspaket
-- spelare som är anslutna genom en plugin som översätter deras protokollversion, när en ny process tar över, eftersom den pluginen stannar när servern fryser, innan någon överföring skickas
+- spelare med en äldre version än 1.20.5, anslutna genom en plugin som översätter den, eftersom de versionerna inte har något överföringspaket
+- spelare som är anslutna genom en plugin som översätter deras protokollversion och inte kan ta över anslutningen igen, när en ny process tar över, eftersom de lämnar när servern fryser, innan någon överföring skickas
 - alla, när `accepts-transfers` är av
 - alla, bakom en Velocity-proxy (`velocity-forwarding=true`), eftersom en överföring skulle ta dem förbi proxyn.
 

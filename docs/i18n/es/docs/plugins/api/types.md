@@ -316,6 +316,7 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | `connection_heap` | 2 | Solo para el SDK nativo de Calx. `calcite.abi.connection_frame` conserva el estado en un montón privado por conexión (con un límite de 256 montones de conexión activos en el servidor), limitado por el presupuesto de memoria del plugin. Se libera al cerrar, fallar o descargar el plugin. Los demás entornos devuelven unsupported. |
 | `notify_accepted` | 4 | Requiere `own_login`. Solicita un aviso `accepted` tras todos los controles de acceso y la espera por otra conexión. No se envía si se deniega el acceso. |
 | `legacy_login` | 8 | Calcite autentica a los clientes traducidos de las versiones estables de 1.8 a 26.3 con el intercambio de claves de cada protocolo. Incompatible con `own_login`. |
+| `resume` | 16 | El plugin puede volver a hacerse cargo de la conexión en play tras un reinicio en caliente, así que el jugador sigue conectado. El proceso nuevo vuelve a mostrar a los plugins el handshake del cliente. El que la reclama con esta opción recibe como primera trama un `start_configuration` hacia el cliente en `play`, y luego la configuración y `login` como con un jugador nuevo. Sin esta opción el jugador tiene que volver a entrar. |
 
 ### EventFlag
 
