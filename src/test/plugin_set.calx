@@ -17,6 +17,7 @@ import std.env.{os}
 import std.fs.{Kind, copy_dir_all, exists, is_file, kind, list, make_dir_all, make_link, metadata, read, read_text, remove_dir_all, remove_file, rename, set_mode, set_modified, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.path.{join}
+import std.sqlite.{Value}
 import std.time.{Timestamp}
 import std.zip.{Writer}
 
@@ -278,6 +279,30 @@ fn snapshots_an_open_database() {
     let kept = Database.open(copy)!
     let rows = kept.query(String("SELECT n FROM t"), [], Receiver<bool>(), 4096)!
     check(rows.len() == 1, "what was committed: {rows.len()} rows")
+    kept.close()
+    remove_dir_all(f.root)!
+}
+
+// One without the log. Part of a large transaction is in the database already, and what was there
+// before it in the journal, so the copy needs both.
+fn snapshots_an_open_transaction() {
+    let f = fixture()
+    let folder = join(f.paths.plugins.copy(), "homes")
+    make_dir_all(folder.copy())!
+    let file = join(folder, "plugin.sqlite")
+    let db = Database.open(file.copy())!
+    let fill = "INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4000) SELECT i, zeroblob(1000) FROM s"
+    for sql in ["CREATE TABLE t(n, pad)", fill] { _ = db.query(String(sql), [], Receiver<bool>(), 4096)! }
+    let before = read(file.copy())!
+    for sql in ["BEGIN", "UPDATE t SET n = 0"] { _ = db.query(String(sql), [], Receiver<bool>(), 4096)! }
+    check(read(file)! != before, "the transaction isn't large enough to be in the database already")
+    let snap = snapshot(f.paths.copy(), join(f.backups.copy(), "open"))!
+    _ = db.query(String("COMMIT"), [], Receiver<bool>(), 4096)!
+    db.close()
+    check_snapshot(snap.dir.copy())!
+    let kept = Database.open(join(snap.dir, "plugins/homes/plugin.sqlite"))!
+    let rows = kept.query(String("SELECT count(*), min(n), max(n) FROM t"), [], Receiver<bool>(), 4096)!
+    check(rows[0] == [Value.Int(4000), Value.Int(1), Value.Int(4000)], "the copy isn't as before the transaction")
     kept.close()
     remove_dir_all(f.root)!
 }
@@ -938,6 +963,7 @@ pub fn main() {
     no_plugins()
     snapshots()
     snapshots_an_open_database()
+    snapshots_an_open_transaction()
     install_refusals()
     install_does_not_grant_owner_capabilities()
     installs_and_rolls_back()

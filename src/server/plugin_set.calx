@@ -4,7 +4,8 @@
 /// **Snapshot.** `snapshot` copies both folders into a new backup folder, reads each copy back
 /// and checks its SHA-256, then writes `plugin-set.txt`, the list of what it holds with each
 /// file's SHA-256 and size, and only then gives the folder its name. A folder without that list
-/// is never used. The folders it copies are only read, so a failure leaves them as they were.
+/// is never used. The folders it copies are only read, so a failure leaves them as they were. The
+/// files of a plugin's database are read together, while the plugin's statements wait (D2617).
 ///
 /// **Install.** `install` takes releases the way a verified selection hands them over, each an ID,
 /// a literal version, the expected SHA-256 and the bytes, and refuses any whose bytes aren't that
@@ -33,6 +34,7 @@ import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, MANIFEST, ReadError, dis
 import plugin.directory_index.{VerifiedFile}
 import plugin.directory_review.{submission}
 import plugin.loader.{made_manifest}
+import plugin.local_sql.{DATABASE, database_files}
 import plugin.manifest.{Manifest, id_problem}
 import server.i18n.{
     updater_plugin_already_installed,
@@ -269,8 +271,9 @@ fn write_verified(to: String, bytes: own List<u8>, run: mut Run) ! SetProblem {
     }
 }
 
-// Lists what's under `base` into `items`, as `root`, never following a link.
-fn gather(base: String, root: str, rel: String, items: mut List<Item>) ! SetProblem {
+// Lists what's under `base` into `items`, as `root`, never following a link. The folders of plugins
+// with a database go into `databases` instead of its files, which come and go as the plugin writes.
+fn gather(base: String, root: str, rel: String, items: mut List<Item>, databases: mut List<String>) ! SetProblem {
     let here = under(base.copy(), rel.copy())
     let names = match list(here.copy()) {
         ok(n) => n,
@@ -279,9 +282,6 @@ fn gather(base: String, root: str, rel: String, items: mut List<Item>) ! SetProb
     for name in names {
         // The backup of the removal that left it has it.
         if rel.is_empty() and is_leftover(name.copy()) { continue }
-        // SQLite's index of the write-ahead log of `plugins/<id>/plugin.sqlite`. SQLite makes it anew
-        // from the log, and on Windows nothing else can read it while the plugin writes.
-        if root == PLUGINS and name == "plugin.sqlite-shm" and not rel.is_empty() and not rel.contains("/") { continue }
         if name.contains("\t") or name.contains("\n") or name.contains("\r") {
             fail SetProblem.BadName(path.join(here.copy(), name.copy()))
         }
@@ -295,9 +295,13 @@ fn gather(base: String, root: str, rel: String, items: mut List<Item>) ! SetProb
         match k {
             Kind.Dir => {
                 items.push(Item { root: String(root), rel: child_rel.copy(), kind: Kind.Dir })
-                try gather(base.copy(), root, child_rel, mut items)
+                try gather(base.copy(), root, child_rel, mut items, mut databases)
             },
-            Kind.File => items.push(Item { root: String(root), rel: child_rel, kind: Kind.File }),
+            Kind.File => if root == PLUGINS and not rel.is_empty() and not rel.contains("/") and database_file(name) {
+                if not databases.contains(rel) { databases.push(rel.copy()) }
+            } else {
+                items.push(Item { root: String(root), rel: child_rel, kind: Kind.File })
+            },
             Kind.Link => {
                 let target = match read_link(full.copy()) {
                     ok(some(l)) => l.target,
@@ -311,6 +315,25 @@ fn gather(base: String, root: str, rel: String, items: mut List<Item>) ! SetProb
             },
             Kind.Other => {},
         }
+    }
+}
+
+// Whether `name`, in a plugin's folder, is one of the files SQLite keeps the plugin's database in.
+fn database_file(name: String) -> bool {
+    return name == DATABASE or name == "{DATABASE}-journal" or name == "{DATABASE}-wal" or name == "{DATABASE}-shm"
+}
+
+// Copies the database in the plugin's folder `rel` from `src` to `base`. The plugin's statements
+// wait while its files are read, and not while they're written.
+fn copy_database(src: String, base: String, rel: String, items: mut List<Item>, run: mut Run) ! SetProblem {
+    var files = match database_files(under(src, rel.copy())) {
+        ok(files) => files,
+        err((p, e)) => fail SetProblem.Copy(p, fs_words(e)),
+    }
+    while let (name, bytes) = files.pop() {
+        let file = "{rel}/{name}"
+        items.push(Item { root: String(PLUGINS), rel: file.copy(), kind: Kind.File, sha256: hex(sha256(bytes)), size: u64(bytes.len()) })
+        try write_verified(under(base.copy(), file), bytes, mut run)
     }
 }
 
@@ -523,8 +546,11 @@ fn fill_snapshot(paths: PluginPaths, part: String, run: mut Run) -> Record ! Set
             continue
         }
         r.roots.push(String(root))
-        try gather(from.copy(), root, String(), mut r.items)
-        try build_tree(from, path.join(part.copy(), String(root)), root, mut r.items, false, mut run)
+        let to = path.join(part.copy(), String(root))
+        var databases = List<String>()
+        try gather(from.copy(), root, String(), mut r.items, mut databases)
+        try build_tree(from.copy(), to.copy(), root, mut r.items, false, mut run)
+        for rel in databases { try copy_database(from.copy(), to.copy(), rel, mut r.items, mut run) }
     }
     try run.hit("commit")
     let text = record_text(r.copy())

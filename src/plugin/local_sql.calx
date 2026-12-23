@@ -1,15 +1,83 @@
 /// Worker-owned SQLite connections. Only the cancellation token crosses threads.
+///
+/// The files of a database are in use from the start of a statement to its end, and a copy made
+/// meanwhile is of two moments, and may be broken. So the worker takes a `Turn` for each statement,
+/// and `database_files` takes one to read a database's files for a backup.
 module plugin.local_sql
 
 import std.env.{os}
-import std.fs.{Kind, kind, make_dir_all}
+import std.fs.{FsError, Kind, kind, make_dir_all, read}
+import std.memory.{Global}
 import std.path
 import std.sqlite.{Cancellation, Database as Connection, Limit, SqliteError, Statement, Value}
 import std.text.mutf8
 import std.thread.{Task, set_name as thread_name}
 
+/// A plugin's database, in its folder `plugins/<id>/`.
+pub const DATABASE: str = "plugin.sqlite"
 pub const MAX_STATEMENT: usize = 1048576
 pub const MAX_PARAMS: usize = 1024
+
+// Who has `Using` uses the databases' files, and who has `Next` is the next to.
+struct Using {
+    turn: bool = true
+}
+struct Next {
+    turn: bool = true
+}
+
+/// The databases' files are this thread's until this is dropped. Only threads that may wait take
+/// one, never a tick's, and none takes a second one meanwhile.
+@handle
+pub struct Turn {
+    held: bool
+}
+
+impl Turn {
+    /// Makes the one turn the process has. Until then no statement runs, and `take` waits for nobody.
+    pub fn open() {
+        unsafe {
+            Global<Next>.put(Global<Next>.take() ?? Next {})
+            Global<Using>.put(Global<Using>.take() ?? Using {})
+        }
+    }
+
+    /// Waits until nobody else has a turn. Whoever waits is next, so a worker with many statements
+    /// to run lets a copy in after the one it's at.
+    pub fn take() -> Turn {
+        unsafe {
+            let next = Global<Next>.take()
+            let using = Global<Using>.take()
+            if let n = next { Global<Next>.put(n) }
+            return Turn { held: using != none }
+        }
+    }
+
+    fn drop(mut self) {
+        if self.held { unsafe { Global<Using>.put(Using {}) } }
+    }
+}
+
+/// The files the database in the plugin's folder `folder` has now, each by name with its bytes, as
+/// they are between two statements. SQLite makes the write-ahead log's index, `-shm`, anew from the
+/// log, so that isn't one of them.
+pub fn database_files(folder: String) -> List<(String, List<u8>)> ! (String, FsError) {
+    let _turn = Turn.take()
+    var files = List<(String, List<u8>)>()
+    for name in [String(DATABASE), "{DATABASE}-journal", "{DATABASE}-wal"] {
+        let file = path.join(folder.copy(), name.copy())
+        match kind(file.copy()) {
+            ok(some(Kind.File)) => {},
+            ok(_) => continue,
+            err(e) => fail (file, e),
+        }
+        match read(file.copy()) {
+            ok(bytes) => files.push((name.copy(), bytes)),
+            err(e) => fail (file, e),
+        }
+    }
+    return files
+}
 
 struct Watch {
     token: Cancellation

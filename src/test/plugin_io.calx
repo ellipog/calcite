@@ -15,10 +15,13 @@ import plugin.abi_v1.{
     CtxToken, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MAX_PEERS, MAX_PLUGIN_LISTENERS, MemoryTape, PEER_BATCH_MESSAGES, UdpInbox, host_port, http_result, read_request, sandboxed}
+import plugin.local_sql.{Turn}
 import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
+import server.i18n.{Locale}
 import server.link.{Link}
+import server.plugin_set.{PluginPaths, snapshot}
 import std.crypto.{P256Key, X509Builder, X509Name}
 import std.env.{os, variable}
 import std.fs.{Kind, exists, kind, list, make_dir_all, make_link, read, remove_dir_all, temp_dir, write, write_parts}
@@ -31,7 +34,7 @@ import std.net.{Address, Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
 import std.process.{Command, current_exe, which}
 import std.sqlite.{Database as Sqlite}
-import std.thread.{sleep}
+import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
 
 fn check(good: bool, what: String) {
@@ -749,6 +752,166 @@ fn write_ahead(dir: String) {
         }
         remove_dir_all(links.copy())!
     }
+}
+
+// Copies the plugins folder on a thread of its own, as the updater does, and says where the copy is.
+struct Copier {
+    paths: PluginPaths
+    to: String
+    done: Sender<String>
+}
+
+impl Task for Copier {
+    fn run(own self) {
+        var me = self
+        me.done.send(match snapshot(me.paths, me.to) {
+            ok(s) => s.dir,
+            err(e) => "failed: {e.describe(Locale.En)}",
+        })
+    }
+}
+
+// A plugin writes without a pause while its folder is copied. It gives rows all over a table the same
+// new number, then adds a row, over and over, so a copy of two different moments has two numbers, or
+// can't be read at all.
+fn copied_while_written(dir: String) {
+    let spread = "(1, 1501, 3001, 4501, 6001, 7501, 9001)"
+    for log in [false, true] {
+        let paths = PluginPaths.beside("{dir}/copied-{log}/world", "{dir}/copied-{log}/plugins")
+        var r = Runner { io: AsyncIo.new(paths.plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+        if log { r.live(Act.Sql(String("PRAGMA journal_mode = WAL"), [])) }
+        r.live(Act.Sql(String("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB)"), []))
+        r.live(Act.Sql(String("INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10000) SELECT i, 0, zeroblob(1000) FROM s"), []))
+        r.until(if log { 3 } else { 2 }, "the table")
+        var seen = r.seen.len()
+        var asked: usize = 0
+        var wrote: usize = 0
+        for i in 0..4 {
+            var back = Receiver<String>()
+            let before = wrote
+            let copier = unsafe { Thread.spawn(Copier { paths: paths.copy(), to: "{dir}/copied-{log}/backups/{i}", done: back.sender() }) }
+            var copy: String? = none
+            while copy == none or wrote < before + 4 {
+                while asked < wrote + 8 {
+                    asked += 1
+                    r.act(Act.Sql(if asked % 2 == 1 { "UPDATE t SET n = {asked / 2 + 1} WHERE id IN {spread}" } else { "INSERT INTO t(pad) VALUES (zeroblob(1000))" }, []))
+                }
+                r.act(Act.Cut)
+                while seen < r.seen.len() {
+                    check(r.seen[seen].contains("ok:1b"), "a write during a copy: {r.seen[seen]}")
+                    seen += 1
+                    wrote += 1
+                }
+                if copy == none { copy = back.next() }
+                unsafe { sleep(1000000) }
+            }
+            copier.join()
+            let at = copy ?? String()
+            check(not at.starts_with("failed"), "copy {i} with log {log}: {at}")
+            let db = Sqlite.open("{at}/plugins/homes/plugin.sqlite")!
+            let whole = db.query("PRAGMA integrity_check")!
+            check(whole.len() == 1 and whole[0][0].as_text() == some(String("ok")), "copy {i} with log {log} is broken: {whole[0][0].as_text() ?? String()}")
+            let row = db.query("SELECT min(n), max(n), (SELECT count(*) FROM t), (SELECT max(id) FROM t) FROM t WHERE id IN {spread}")![0].copy()
+            db.close()!
+            let n = usize.wrap(row[1].as_int()!)
+            let rows = usize.wrap(row[2].as_int()!) - 10000
+            check(row[0] == row[1] and row[2] == row[3], "copy {i} with log {log} is of two moments: {row[0].as_int()!} to {n}, {rows} rows")
+            check((rows == n or rows + 1 == n) and rows + n >= before, "copy {i} with log {log} lacks writes from before it: {rows} rows at {n}, {before} writes")
+        }
+        r.io.stop()
+    }
+}
+
+// Gives a turn back a while later, as a copy that's done reading does, and says whether `file` was
+// left alone till then.
+struct Reading {
+    turn: Turn
+    file: String
+    left: Sender<bool>
+}
+
+impl Task for Reading {
+    fn run(own self) {
+        var me = self
+        let before = read(me.file.copy())!
+        unsafe { sleep(200000000) }
+        me.left.send(if let ok(now) = read(me.file.copy()) { now == before } else { false })
+    }
+}
+
+// While a copy reads a database's files, this thread here, statements wait and then run, and
+// nothing the server's own thread does waits for them. If it did, this would never end.
+fn waits_for_a_copy(dir: String) {
+    let paths = PluginPaths.beside("{dir}/waits/world", "{dir}/waits/plugins")
+    let plugins = paths.plugins.copy()
+    var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    let count = Act.Sql(String("SELECT count(*) FROM t"), [])
+    // The copy comes first: the worker starts while the files are being read.
+    var _reading = some(Turn.take())
+    r.live(Act.Sql(String("CREATE TABLE t(x)"), []))
+    r.live(Act.File(FILE_OP_WRITE, String("after"), [1u8]))
+    for _ in 0..50 {
+        r.live(Act.Cut)
+        unsafe { sleep(1000000) }
+    }
+    check(r.seen.is_empty() and not exists("{plugins}/homes/plugin.sqlite"), "a statement during a copy: {r.seen}")
+    _reading = none
+    r.until(2, "what waited")
+    check(r.seen[0].contains("ok:1b") and r.seen[1].contains("ok:1b"), "what waited: {r.seen}")
+
+    // The copy waits for a statement in turn.
+    _reading = some(Turn.take())
+    var back = Receiver<String>()
+    let copier = unsafe { Thread.spawn(Copier { paths: paths, to: "{dir}/waits/backup", done: back.sender() }) }
+    unsafe { sleep(200000000) }
+    check(back.next() == none, String("a copy during a statement"))
+    _reading = none
+    copier.join()
+    check(exists("{dir}/waits/backup/plugins/homes/plugin.sqlite"), "the copy that waited: {back.next() ?? String()}")
+
+    // Unloaded meanwhile, as a reload does with the old version: what waited never runs.
+    _reading = some(Turn.take())
+    for _ in 0..5 { r.live(Act.Sql(String("INSERT INTO t VALUES (1)"), [])) }
+    r.io.drop_plugin(String("homes"))
+    _reading = none
+    r.live(count.copy())
+    r.until(1, "after the unload")
+    check(r.seen[2].contains("int:0L"), "unloaded during a copy: {r.seen[2]}")
+
+    // Whoever copies is next after the statement that's running, however many wait.
+    let slow = "INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10000) SELECT max(i) FROM s"
+    for _ in 0..100 { r.live(Act.Sql(String(slow), [])) }
+    r.until(1, "the first of many")
+    let before = r.seen.len()
+    for _ in 0..10 {
+        _reading = none
+        _reading = some(Turn.take())
+    }
+    r.live(Act.Cut)
+    let ran = r.seen.len() - before
+    _reading = none
+    check(ran < 20, "ten copies waited for {ran} statements")
+    r.until(99 - ran, "the other statements")
+    r.live(count)
+    r.until(1, "all of them")
+    check(r.seen[103].contains("int:100L"), "after the copies: {r.seen[103]}")
+
+    // As a database is closed, its write-ahead log goes into it. So that waits for a copy too, for a
+    // plugin that's unloaded and as the server stops.
+    r.live(Act.Sql(String("PRAGMA journal_mode = WAL"), []))
+    r.until(1, "the log")
+    for stops in [false, true] {
+        r.live(Act.Sql(String("INSERT INTO t VALUES (1)"), []))
+        r.until(1, "a write to the log")
+        var left = Receiver<bool>()
+        let copy = unsafe { Thread.spawn(Reading { turn: Turn.take(), file: "{plugins}/homes/plugin.sqlite-wal", left: left.sender() }) }
+        if stops { r.io.stop() } else { r.io.drop_plugin(String("homes")) }
+        copy.join()
+        check(left.next() == some(true), "the database was closed during a copy, by a stop: {stops}")
+    }
+    let db = Sqlite.open("{plugins}/homes/plugin.sqlite")!
+    check(db.query("PRAGMA integrity_check")![0][0].as_text() == some(String("ok")), String("the database after the stop"))
+    db.close()!
 }
 
 // `async_socket` needs the `sockets` capability. A plugin with `net_http`, which `async_http`
@@ -2060,6 +2223,8 @@ pub fn main() {
     guarded_requests(dir)
     confined_sql(dir)
     write_ahead(dir)
+    copied_while_written(dir)
+    waits_for_a_copy(dir)
     sockets_gate(dir)
     canceled_results(dir)
     cut_off(dir)
