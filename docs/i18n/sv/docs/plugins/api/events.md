@@ -1556,6 +1556,14 @@ En spelares steg är på väg att trycka ner en tryckplatta, trampa ner åkermar
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Blocket. |
 
+## restart_handoff
+
+En hot restart är på väg att spara världen och lämna över spelarna till den nya processen. `on_unload` kommer efter att den sista pluginens hanterare är klar. Det en hanterare ändrar sparas och följer med. Hanterarna körs från den senast laddade pluginen till den första. Om omstarten misslyckas fortsätter den här processen, och en plugin som har fått `whole_world` får `on_reload` med sin egen version.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | nej | `core` |
+
 ## menu_drag
 
 En spelare släppte efter att ha dragit en stapel över platserna i en meny, innan den läggs i dem. En enda plats räknas också.

@@ -1556,6 +1556,14 @@ En spillers skritt er i ferd med å trykke ned en trykkplate, tråkke ned dyrket
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `pos` | `block_pos` | nei | Blokken. |
 
+## restart_handoff
+
+En hot restart er i ferd med å lagre verdenen og overlate spillerne til den nye prosessen. `on_unload` kommer etter at den siste pluginens handler er ferdig. Det en handler endrer, blir lagret og tatt med over. Handlerne kjøres fra den sist lastede pluginen til den første. Mislykkes omstarten, fortsetter denne prosessen, og en plugin som har fått `whole_world`, får `on_reload` med sin egen versjon.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | nei | `core` |
+
 ## menu_drag
 
 En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den legges i dem. Én plass teller også.

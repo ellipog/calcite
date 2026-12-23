@@ -1556,6 +1556,14 @@ O passo de um jogador está prestes a afundar uma placa de pressão, pisotear te
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | O bloco. |
 
+## restart_handoff
+
+Um hot restart está prestes a salvar o mundo e entregar os jogadores ao novo processo. `on_unload` vem depois do handler do último plugin. O que um handler altera é salvo e levado para o novo processo. Os handlers rodam do último plugin carregado ao primeiro. Se o restart falhar, este processo continua, e um plugin que tem `whole_world` recebe `on_reload` com a própria versão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | não | `core` |
+
 ## menu_drag
 
 Um jogador soltou depois de arrastar uma pilha pelos espaços de um menu, antes de ela ser posta neles. Um só espaço também conta.

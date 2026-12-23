@@ -1556,6 +1556,14 @@ A player's step is about to press a pressure plate down, to trample farmland or 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The block. |
 
+## restart_handoff
+
+A hot restart is about to save the world and hand its players to the new process. `on_unload` comes after the last plugin's handler. What a handler changes is saved and carried over. Handlers run from the last plugin loaded to the first. If the restart fails, this process goes on, and a plugin granted `whole_world` gets `on_reload` with its own version.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | no | `core` |
+
 ## menu_drag
 
 A player let go after dragging a stack over the slots of a menu, before it's put in them. One slot counts too.
