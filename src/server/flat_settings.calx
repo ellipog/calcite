@@ -6,15 +6,16 @@
 /// adds lava lakes and its biome's features.
 module server.flat_settings
 
-import json.tree.{Json, as_string}
+import json.tree.{Json, Member, as_string}
 import nbt.tag.{Tag}
+import registry.codec.{json_text}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import world.anti_xray.{is_ground}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{BlockStates}
-import worldgen.codec.{bool_of, field, int_of, map_of}
+import worldgen.codec.{bool_of, field, int_of}
 import worldgen.predicates.{list_of}
 
 /// `DimensionType.Y_SIZE`: the most a layer, and all of them, may be tall.
@@ -57,38 +58,53 @@ impl FlatSettings {
     /// list codec keeps them; a sum of layers' heights over `Y_SIZE` is an error, the settings
     /// kept all the same; a biome the registry doesn't have, or one that isn't a string, is
     /// plains, which `getBiome` logs; and the structure sets aren't checked, as the field is
-    /// lenient and the generator reads them. Without `layers` there are no settings.
+    /// lenient and the generator reads them. Without `layers` there are no settings. The errors are
+    /// worded as they are of JSON, `generator-settings`.
     pub fn read(value: Json, blocks: Registry, biomes: Registry) -> FlatRead {
+        return FlatSettings.read_as(Ops { saved: none }, value, blocks, biomes)
+    }
+
+    fn read_as(ops: Ops, value: Json, blocks: Registry, biomes: Registry) -> FlatRead {
         var errors = List<String>()
-        let m = match map_of(value) {
+        let m = match ops.map(value) {
             ok(m) => m,
             err(e) => return FlatRead { settings: none, errors: [e] },
         }
-        let lv = field(m, "layers") else return FlatRead { settings: none, errors: ["No key layers in MapLike[{value}]"] }
-        let items = match list_of(lv) {
-            ok(items) => items,
-            err(e) => return FlatRead { settings: none, errors: [e] },
-        }
         var layers = List<(String, i32)>()
-        for item in items {
-            match read_layer(item, blocks) {
-                ok(layer) => layers.push(layer),
+        var listed = false
+        if let lv = field(m, "layers") {
+            let layer_ops = ops.at("layers")
+            match layer_ops.list(lv) {
+                ok(items) => {
+                    listed = true
+                    for i in 0..items.len() {
+                        match read_layer(layer_ops.item(i), items[i], blocks) {
+                            ok(layer) => layers.push(layer),
+                            err(e) => errors.push(e),
+                        }
+                    }
+                },
                 err(e) => errors.push(e),
             }
+        } else {
+            errors.push(ops.no_key("layers", value))
         }
         var lakes = false
         if let v = field(m, "lakes") {
-            match bool_of(v) {
+            match ops.flag(v) {
                 ok(b) => lakes = b,
                 err(e) => errors.push(e),
             }
         }
         var features = false
         if let v = field(m, "features") {
-            match bool_of(v) {
+            match ops.flag(v) {
                 ok(b) => features = b,
                 err(e) => errors.push(e),
             }
+        }
+        if not listed {
+            return FlatRead { settings: none, errors: errors }
         }
         var biome: String? = none
         if let v = field(m, "biome") {
@@ -113,6 +129,15 @@ impl FlatSettings {
 
     /// `read` with the blocks and biomes `registries` has.
     pub fn read_in(value: Json, registries: Registries) -> FlatRead {
+        return FlatSettings.read_in_as(Ops { saved: none }, value, registries)
+    }
+
+    /// The same of a saved world's settings, with the errors worded as they are of those.
+    pub fn read_saved(saved: Tag, registries: Registries) -> FlatRead {
+        return FlatSettings.read_in_as(Ops { saved: some(saved.copy()) }, saved.to_json(), registries)
+    }
+
+    fn read_in_as(ops: Ops, value: Json, registries: Registries) -> FlatRead {
         var blocks: Registry? = none
         for r in registries.builtin {
             if r.name.path == "block" {
@@ -121,7 +146,7 @@ impl FlatSettings {
         }
         let b = blocks else return FlatRead { settings: none, errors: [String("there's no block registry")] }
         let biomes = registries.find(String("worldgen/biome")) else return FlatRead { settings: none, errors: [String("there's no biome registry")] }
-        return FlatSettings.read(value, b, registries.synced[biomes])
+        return FlatSettings.read_as(ops, value, b, registries.synced[biomes])
     }
 
     /// The settings as the codec decoded them, to be written back: the structure sets resolved
@@ -259,19 +284,133 @@ fn resolved(value: Json, sets: Registry) -> Json? {
     return some(Json.Array(out))
 }
 
-// A layer, `FlatLayerInfo.CODEC`: its height, 0 to `Y_SIZE`, and its block, by its name.
-fn read_layer(value: Json, blocks: Registry) -> (String, i32) ! String {
-    let m = try map_of(value)
-    let hv = field(m, "height") else fail "No key height in MapLike[{value}]"
-    let height = try int_of(hv)
+// How the settings' codec reads a value and words what's wrong with it, as `JsonOps` does, or as
+// `NbtOps` does where the value is of a saved world's tag, `saved` (CAL-3108).
+struct Ops {
+    saved: Tag?
+}
+
+impl Ops {
+    // The same for the value at `key`.
+    fn at(self, key: str) -> Ops {
+        if let Tag.Compound(fields) = self.saved {
+            if fields.contains(key) {
+                return Ops { saved: some(fields[key].copy()) }
+            }
+        }
+        return self.copy()
+    }
+
+    // The same for the element at `i`.
+    fn item(self, i: usize) -> Ops {
+        let tag = self.saved else return self.copy()
+        return match tag {
+            Tag.List(items) => Ops { saved: some(items[i].copy()) },
+            Tag.ByteArray(items) => Ops { saved: some(Tag.Byte(items[i])) },
+            Tag.IntArray(items) => Ops { saved: some(Tag.Int(items[i])) },
+            Tag.LongArray(items) => Ops { saved: some(Tag.Long(items[i])) },
+            _ => self.copy(),
+        }
+    }
+
+    fn shown(self, value: Json) -> String {
+        let tag = self.saved else return json_text(value)
+        return tag.to_snbt()
+    }
+
+    fn no_key(self, key: str, value: Json) -> String {
+        return "No key {key} in MapLike[{self.shown(value)}]"
+    }
+
+    fn map(self, value: Json) -> List<Member> ! String {
+        if let Json.Object(members) = value {
+            return members.copy()
+        }
+        let kind = if self.saved != none { "map" } else { "JSON object" }
+        fail "Not a {kind}: {self.shown(value)}"
+    }
+
+    fn list(self, value: Json) -> List<Json> ! String {
+        if let Json.Array(items) = value {
+            return items.copy()
+        }
+        let kind = if self.saved != none { "list" } else { "json array" }
+        fail "Not a {kind}: {self.shown(value)}"
+    }
+
+    // What's wrong with a value that isn't a `kind`, which `NbtOps` doesn't name.
+    fn not_a(self, kind: str, value: Json) -> String {
+        return if self.saved != none { "Not a {kind}" } else { "Not a {kind}: {json_text(value)}" }
+    }
+
+    fn number(self, value: Json) -> i32 ! String {
+        if let Json.Bool(_) = value { fail self.not_a("number", value) }
+        return match int_of(value) {
+            ok(n) => n,
+            err(_) => fail self.not_a("number", value),
+        }
+    }
+
+    // NBT keeps a boolean as a number.
+    fn flag(self, value: Json) -> bool ! String {
+        let kind = if self.saved != none { "number" } else { "boolean" }
+        if let Json.Number(_) = value {
+            if self.saved == none { fail self.not_a(kind, value) }
+        }
+        return match bool_of(value) {
+            ok(b) => b,
+            err(_) => fail self.not_a(kind, value),
+        }
+    }
+
+    fn text(self, value: Json) -> String ! String {
+        let text = as_string(value) else fail self.not_a("string", value)
+        return text
+    }
+}
+
+// A layer, `FlatLayerInfo.CODEC`: its height, 0 to `Y_SIZE`, and its block, by its name; what's
+// wrong with either, or both.
+fn read_layer(ops: Ops, value: Json, blocks: Registry) -> (String, i32) ! String {
+    let m = try ops.map(value)
+    var errors = List<String>()
+    var height = 0
+    if let v = field(m, "height") {
+        match layer_height(ops, v) {
+            ok(n) => height = n,
+            err(e) => errors.push(e),
+        }
+    } else {
+        errors.push(ops.no_key("height", value))
+    }
+    var block = String()
+    if let v = field(m, "block") {
+        match layer_block(ops, v, blocks) {
+            ok(id) => block = id,
+            err(e) => errors.push(e),
+        }
+    } else {
+        errors.push(ops.no_key("block", value))
+    }
+    if not errors.is_empty() {
+        fail errors.join("; ")
+    }
+    return (block, height)
+}
+
+fn layer_height(ops: Ops, value: Json) -> i32 ! String {
+    let height = try ops.number(value)
     if height < 0 or height > Y_SIZE {
         fail "Value {height} outside of range [0:{Y_SIZE}]"
     }
-    let bv = field(m, "block") else fail "No key block in MapLike[{value}]"
-    let text = as_string(bv) else fail "Not a string: {bv}"
+    return height
+}
+
+fn layer_block(ops: Ops, value: Json, blocks: Registry) -> String ! String {
+    let text = try ops.text(value)
     let id = (try Identifier.read_codec(text)).to_string()
     if blocks.id_named(id) == none {
         fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: {id}"
     }
-    return (id, height)
+    return id
 }
