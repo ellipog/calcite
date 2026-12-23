@@ -1,0 +1,1129 @@
+module jrt.members
+
+import jrt.annotations.{all_in, array_of, by_type, class_annotation, default_of, on_parameters, one_in}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ACCESSIBLE_OBJECT, ANNOTATED_TYPE_ARRAY, CLASS, CONSTRUCTOR, FIELD, FIRST_PLUGIN_CLASS, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INACCESSIBLE_OBJECT_EXCEPTION, INSTANTIATION_EXCEPTION, INVOCATION_TARGET_EXCEPTION, METHOD, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, PARAMETER, PARAMETER_ARRAY, RECORD, RECORD_COMPONENT, TYPE_ARRAY}
+import jrt.generics.{annotated, method_types, type_in, type_text}
+import jrt.meta.{ComponentInfo, FieldInfo, MethodInfo, types_of}
+import jrt.mirrors.{ABSTRACT, BRIDGE, ENUM_FLAG, FINAL, IS_ACCESSIBLE, MEMBER_AT, MEMBER_CLASS, MEMBER_NAME, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS, box_value, check_use, class_flags, class_object_of, class_of_type, classes_of_types, elements, flag_words, is_primitive_name, is_reference, may_use, member_class, member_name, member_type, new_member, notes_of, number_of, shown_type, slashed, unbox, widen}
+import jrt.object.{hash_of}
+import jrt.throwable.{init_wrapping}
+import jrt.vm.{Vm}
+
+// `Field`, `Method`, `Constructor`, `Parameter`, `RecordComponent` and `Modifier`.
+//
+// A field is a place in its object, so its value needs no code. A method or a constructor runs by
+// its number in the generated code, which has the ones something can call. The library's own static
+// fields are functions there too.
+
+/// What `Method.toString` shows of the flags, and what a constructor and a field do.
+const METHOD_FLAGS: i32 = 0xD3F
+const CONSTRUCTOR_FLAGS: i32 = 0x7
+const FIELD_FLAGS: i32 = 0xDF
+const ACCESS_FLAGS: i32 = 0x7
+
+/// Throws for something of a class that the converter left out, though it's in the jar.
+pub fn left_out<T>(vm: mut Vm, what: String) -> T ! Thrown {
+    fail vm.raise(NO_SUCH_METHOD_ERROR, "{what}, which the converter left out")
+}
+
+/// Whether the class is one of the plugin's, whose members the converter knows.
+fn is_plugins(vm: Vm, class: i32) -> bool {
+    let name = slashed(vm, class)
+    let c = usize.wrap(class)
+    return class >= FIRST_PLUGIN_CLASS and vm.classes[c].is_known and not vm.classes[c].is_elsewhere and not vm.classes[c].is_dynamic and not name.starts_with("[") and not is_primitive_name(name) and not name.contains("$$Lambda$")
+}
+
+// Fails if the members of `class` that `bit` stands for aren't there though the class has them.
+fn need(vm: mut Vm, class: i32, bit: i32, what: str) ! Thrown {
+    if notes_of(mut vm, class).value.kept & bit == 0 and is_plugins(vm, class) {
+        let message = "the {what} of {vm.class_name(class)}"
+        try left_out<()>(mut vm, message)
+    }
+}
+
+/// The converter's mark for a constant that the plugin looks for by a name the library may not have,
+/// such as `Particle.TOTEM`, which is called something else by now.
+const PERHAPS: i32 = 0x100000
+
+fn is_there(vm: mut Vm, f: FieldInfo) -> bool ! Thrown {
+    match read_field(mut vm, f, NULL) {
+        ok(_) => return true,
+        err(e) => {
+            let thrown = try vm.landed(e)
+            if vm.is_a(thrown, NO_SUCH_METHOD_ERROR) {
+                return false
+            }
+            fail Thrown.Ex(thrown)
+        },
+    }
+}
+
+/// The fields a class has itself, in the order it says them.
+pub fn own_fields(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
+    try need(mut vm, class, 1, "fields")
+    let notes = notes_of(mut vm, class)
+    var out: List<Ref> = []
+    for (i, f) in notes.value.fields.enumerate() {
+        if f.flags & PERHAPS != 0 and not (try is_there(mut vm, f)) {
+            continue
+        }
+        out.push(new_member(mut vm, FIELD, class, i32.wrap(i), f.name, f.desc))
+    }
+    return out
+}
+
+/// The methods a class has itself.
+pub fn own_methods(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
+    try need(mut vm, class, 2, "methods")
+    let notes = notes_of(mut vm, class)
+    var out: List<Ref> = []
+    for (i, m) in notes.value.methods.enumerate() {
+        if not m.name.starts_with("<") {
+            out.push(new_member(mut vm, METHOD, class, i32.wrap(i), m.name, m.desc))
+        }
+    }
+    return out
+}
+
+pub fn own_constructors(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
+    try need(mut vm, class, 4, "constructors")
+    let notes = notes_of(mut vm, class)
+    var out: List<Ref> = []
+    for (i, m) in notes.value.methods.enumerate() {
+        if m.name == "<init>" {
+            out.push(new_member(mut vm, CONSTRUCTOR, class, i32.wrap(i), m.name, m.desc))
+        }
+    }
+    return out
+}
+
+/// What's known of a method or a constructor. One of an interface the converter wrote nothing about
+/// is an ordinary abstract one, and one of a class, such as `Object`'s that a proxy answers, isn't.
+pub fn method_info(vm: mut Vm, m: Ref) -> MethodInfo ! Thrown {
+    let class = try member_class(vm, m)
+    let at = vm.peek_i(m, MEMBER_AT)
+    if at < 0 {
+        let flags = if vm.classes[usize.wrap(class)].is_interface { PUBLIC | ABSTRACT } else { PUBLIC }
+        return MethodInfo { flags: flags, code: -1, name: try member_name(vm, m), desc: try member_type(vm, m), signature: "", annotations: "", throws: [], param_annotations: [], default_value: "", param_names: [] }
+    }
+    return notes_of(mut vm, class).value.methods[usize.wrap(at)].copy()
+}
+
+pub fn field_info(vm: mut Vm, f: Ref) -> FieldInfo ! Thrown {
+    let class = try member_class(vm, f)
+    var info = notes_of(mut vm, class).value.fields[usize.wrap(vm.peek_i(f, MEMBER_AT))].copy()
+    info.flags &= ~PERHAPS
+    return info
+}
+
+// What each kind of member says of itself.
+
+//@ java/lang/reflect/Member.getDeclaringClass()Ljava/lang/Class;
+pub fn declaring_class(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MEMBER_CLASS)
+}
+
+//@ java/lang/reflect/Member.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MEMBER_NAME)
+}
+
+//@ java/lang/reflect/Constructor.getName()Ljava/lang/String;
+pub fn constructor_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = vm.class_name(try member_class(vm, this))
+    return vm.new_text(name)
+}
+
+fn flags_of(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return if vm.class_at(this) == FIELD { (try field_info(mut vm, this)).flags } else { (try method_info(mut vm, this)).flags }
+}
+
+//@ java/lang/reflect/Member.getModifiers()I
+pub fn get_modifiers(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return try flags_of(mut vm, this)
+}
+
+//@ java/lang/reflect/Member.isSynthetic()Z
+pub fn is_synthetic(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try flags_of(mut vm, this)) & SYNTHETIC != 0
+}
+
+//@ java/lang/reflect/Method.isBridge()Z
+pub fn is_bridge(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try flags_of(mut vm, this)) & BRIDGE != 0
+}
+
+//@ java/lang/reflect/Executable.isVarArgs()Z
+pub fn is_var_args(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try flags_of(mut vm, this)) & VARARGS != 0
+}
+
+//@ java/lang/reflect/Field.isEnumConstant()Z
+pub fn is_enum_constant(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try flags_of(mut vm, this)) & ENUM_FLAG != 0
+}
+
+//@ java/lang/reflect/Method.isDefault()Z
+pub fn is_default(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let class = try member_class(vm, this)
+    return (try flags_of(mut vm, this)) & (ABSTRACT | PUBLIC | STATIC) == PUBLIC and vm.classes[usize.wrap(class)].is_interface
+}
+
+// Whether two members are the same one: what they are, their class, their name and their type.
+//@ java/lang/reflect/Field.equals(Ljava/lang/Object;)Z
+//@ java/lang/reflect/Executable.equals(Ljava/lang/Object;)Z
+pub fn member_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or vm.class_at(other) != vm.class_at(this) {
+        return false
+    }
+    return vm.peek_r(this, MEMBER_CLASS) == vm.peek_r(other, MEMBER_CLASS) and (try member_name(vm, this)) == (try member_name(vm, other)) and (try member_type(vm, this)) == (try member_type(vm, other))
+}
+
+//@ java/lang/reflect/Field.hashCode()I
+//@ java/lang/reflect/Executable.hashCode()I
+pub fn member_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let its_name = vm.class_name(try member_class(vm, this))
+    let class_name = vm.new_text(its_name)
+    let hash = try hash_of(mut vm, class_name)
+    if vm.class_at(this) == CONSTRUCTOR {
+        return hash
+    }
+    let name = vm.peek_r(this, MEMBER_NAME)
+    return hash ^ try hash_of(mut vm, name)
+}
+
+// Who may use one.
+
+/// Whether Java keeps `setAccessible` from working on it: what isn't public of Java's own classes.
+fn is_closed(vm: mut Vm, class: i32, flags: i32) -> bool {
+    let name = slashed(vm, class)
+    if not ["java/", "javax/", "jdk/", "sun/"].any(|p| name.starts_with(p)) or name.starts_with("sun/misc/") or name.starts_with("sun/reflect/") {
+        return false
+    }
+    return flags & PUBLIC == 0 or class_flags(mut vm, class) & PUBLIC == 0
+}
+
+fn open(vm: mut Vm, this: Ref, to: bool) -> bool ! Thrown {
+    try vm.not_null(this)
+    let class = try member_class(vm, this)
+    let flags = try flags_of(mut vm, this)
+    if to and is_closed(mut vm, class, flags) {
+        return false
+    }
+    vm.put_i(this, IS_ACCESSIBLE, if to { 1 } else { 0 })
+    return true
+}
+
+//@ java/lang/reflect/AccessibleObject.setAccessible(Z)V
+pub fn set_accessible(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    if try open(mut vm, this, to) {
+        return
+    }
+    let kind = match vm.class_at(this) {
+        FIELD => "field ",
+        _ => "",
+    }
+    let shown = try member_text(mut vm, this)
+    let package = vm.class_name(try member_class(vm, this))
+    let message = "Unable to make {kind}{shown} accessible: module java.base does not \"opens {package[..package.find_last(".") ?? 0]}\" to unnamed module @1b"
+    fail vm.raise(INACCESSIBLE_OBJECT_EXCEPTION, message)
+}
+
+//@ java/lang/reflect/AccessibleObject.trySetAccessible()Z
+pub fn try_set_accessible(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try open(mut vm, this, true)
+}
+
+//@ java/lang/reflect/AccessibleObject.setAccessible([Ljava/lang/reflect/AccessibleObject;Z)V
+pub fn set_all_accessible(vm: mut Vm, all: Ref, to: bool) ! Thrown {
+    try vm.not_null(all)
+    for m in try elements(vm, all) {
+        try set_accessible(mut vm, m, to)
+    }
+}
+
+//@ java/lang/reflect/AccessibleObject.isAccessible()Z
+pub fn is_accessible(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_ACCESSIBLE)) != 0
+}
+
+//@ java/lang/reflect/AccessibleObject.canAccess(Ljava/lang/Object;)Z
+pub fn can_access(vm: mut Vm, this: Ref, on: Ref) -> bool ! Thrown {
+    let class = try member_class(vm, this)
+    let flags = try flags_of(mut vm, this)
+    let has_none = flags & STATIC != 0 or vm.class_at(this) == CONSTRUCTOR
+    if has_none and on != NULL {
+        let message = "non-null object for {try member_text(mut vm, this)}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    if not has_none and not vm.is_a(on, class) {
+        let given = if on == NULL { String("null object") } else { "object is not an instance of {vm.class_name(class)}" }
+        let its_given = if on == NULL { "{given} for {try member_text(mut vm, this)}" } else { given }
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, its_given)
+    }
+    return vm.peek_i(this, IS_ACCESSIBLE) != 0 or may_use(mut vm, class, flags)
+}
+
+// Text.
+
+fn words_before(words: String) -> String {
+    return if words.is_empty() { String() } else { "{words} " }
+}
+
+/// A member as `toString` shows it.
+pub fn member_text(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let class = vm.class_name(try member_class(vm, this))
+    let name = try member_name(vm, this)
+    let desc = try member_type(vm, this)
+    let flags = try flags_of(mut vm, this)
+    if vm.class_at(this) == FIELD {
+        return "{words_before(flag_words(flags & FIELD_FLAGS))}{shown_type(desc)} {class}.{name}"
+    }
+    let info = try method_info(mut vm, this)
+    let (takes, gives) = types_of(desc)
+    let shown = takes.map(|t| shown_type(t)).join(",")
+    let throws = if info.throws.is_empty() { String() } else { " throws {info.throws.map(|t| t.replace("/", ".")).join(",")}" }
+    if vm.class_at(this) == CONSTRUCTOR {
+        return "{words_before(flag_words(flags & CONSTRUCTOR_FLAGS))}{class}({shown}){throws}"
+    }
+    return "{words_before(try method_words(mut vm, this, flags))}{shown_type(gives)} {class}.{name}({shown}){throws}"
+}
+
+// `default` goes after `public`, and before the rest.
+fn method_words(vm: mut Vm, this: Ref, flags: i32) -> String ! Thrown {
+    if not (try is_default(mut vm, this)) {
+        return flag_words(flags & METHOD_FLAGS)
+    }
+    let rest = flag_words(flags & METHOD_FLAGS & ~ACCESS_FLAGS)
+    return "{words_before(flag_words(flags & ACCESS_FLAGS))}default{if rest.is_empty() { String() } else { " {rest}" }}"
+}
+
+//@ java/lang/reflect/Field.toString()Ljava/lang/String;
+//@ java/lang/reflect/Executable.toString()Ljava/lang/String;
+pub fn describe_member(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try member_text(mut vm, this)
+    return vm.new_text(text)
+}
+
+fn texts_of(vm: mut Vm, types: List<Ref>) -> String ! Thrown {
+    var out: List<String> = []
+    for t in types {
+        out.push(try type_text(mut vm, t))
+    }
+    return out.join(",")
+}
+
+//@ java/lang/reflect/Field.toGenericString()Ljava/lang/String;
+//@ java/lang/reflect/Executable.toGenericString()Ljava/lang/String;
+pub fn describe_generic(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = vm.class_name(try member_class(vm, this))
+    let name = try member_name(vm, this)
+    let flags = try flags_of(mut vm, this)
+    if vm.class_at(this) == FIELD {
+        let its_field_generic_type = try field_generic_type(mut vm, this)
+        let shown = try type_text(mut vm, its_field_generic_type)
+        return vm.new_text("{words_before(flag_words(flags & FIELD_FLAGS))}{shown} {class}.{name}")
+    }
+    let (takes, gives, throws) = try generic_types(mut vm, this)
+    let shown = try texts_of(mut vm, takes)
+    let after = if throws.is_empty() { String() } else { " throws {try texts_of(mut vm, throws)}" }
+    if vm.class_at(this) == CONSTRUCTOR {
+        return vm.new_text("{words_before(flag_words(flags & CONSTRUCTOR_FLAGS))}{class}({shown}){after}")
+    }
+    let result = try type_text(mut vm, gives)
+    let message = "{words_before(try method_words(mut vm, this, flags))}{result} {class}.{name}({shown}){after}"
+    return vm.new_text(message)
+}
+
+// Fields.
+
+//@ java/lang/reflect/Field.getType()Ljava/lang/Class;
+pub fn field_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let desc = try member_type(vm, this)
+    return class_object_of(mut vm, desc)
+}
+
+//@ java/lang/reflect/Field.getGenericType()Ljava/lang/reflect/Type;
+pub fn field_generic_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let info = try field_info(mut vm, this)
+    let class = vm.peek_r(this, MEMBER_CLASS)
+    return try type_in(mut vm, info.signature, info.desc, class)
+}
+
+//@ java/lang/reflect/Field.getAnnotatedType()Ljava/lang/reflect/AnnotatedType;
+pub fn field_annotated_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try field_generic_type(mut vm, this)
+    return annotated(mut vm, of)
+}
+
+// `static final int field a.B.c`, as Java's messages name one.
+fn field_words(vm: Vm, this: Ref, info: FieldInfo) -> String ! Thrown {
+    let words = "{if info.flags & STATIC != 0 { "static " } else { "" }}{if info.flags & FINAL != 0 { "final " } else { "" }}"
+    return "{words}{shown_type(info.desc)} field {vm.class_name(try member_class(vm, this))}.{info.name}"
+}
+
+// Fails unless `on` has the field, which the class whose code asks may use.
+fn check_field(vm: mut Vm, this: Ref, info: FieldInfo, on: Ref, how: str) ! Thrown {
+    let class = try member_class(vm, this)
+    try check_use(mut vm, this, class, info.flags)
+    if info.flags & STATIC != 0 {
+        let set_up = vm.set_up
+        _ = try set_up(mut vm, class)
+        return
+    }
+    if on == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"Object.getClass()\" because \"obj\" is null")
+    }
+    if not vm.is_a(on, class) {
+        let message = "Can not {how} {try field_words(vm, this, info)} {if how == "get" { "on" } else { "to" }} {vm.class_name(vm.class_at(on))}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+}
+
+// The value of a field that's a number, as `Vm` keeps it.
+fn number_in(vm: Vm, info: FieldInfo, on: Ref) -> i64 {
+    let at = usize.wrap(info.at)
+    return if info.flags & STATIC != 0 { vm.static_l(at) } else { vm.peek_l(on, at) }
+}
+
+/// The value of a field that may be used, in its box if it's a number.
+pub fn read_field(vm: mut Vm, info: FieldInfo, on: Ref) -> Ref ! Thrown {
+    if info.at < 0 {
+        let call = vm.call_member
+        return try call(mut vm, -1 - info.at, on, [], [])
+    }
+    if is_reference(info.desc) {
+        let at = usize.wrap(info.at)
+        return if info.flags & STATIC != 0 { vm.static_r(at) } else { vm.peek_r(on, at) }
+    }
+    let its_number_in = number_in(vm, info, on)
+    return box_value(mut vm, info.desc.byte_at(0), its_number_in)
+}
+
+//@ java/lang/reflect/Field.get(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn field_get(vm: mut Vm, this: Ref, on: Ref) -> Ref ! Thrown {
+    let info = try field_info(mut vm, this)
+    try check_field(mut vm, this, info, on, "get")
+    return try read_field(mut vm, info, on)
+}
+
+fn get_number(vm: mut Vm, this: Ref, on: Ref, to: u8) -> i64 ! Thrown {
+    let info = try field_info(mut vm, this)
+    try check_field(mut vm, this, info, on, "get")
+    if not is_reference(info.desc) {
+        if info.at < 0 {
+            let boxed = try read_field(mut vm, info, on)
+            if let v = unbox(vm, boxed, to) {
+                return v
+            }
+        } else if let v = widen(info.desc.byte_at(0), to, number_in(vm, info, on)) {
+            return v
+        }
+    }
+    let message = "Attempt to get {shown_type(info.desc)} field \"{vm.class_name(try member_class(vm, this))}.{info.name}\" with illegal data type conversion to {shown_type("{char(to)}")}"
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+//@ java/lang/reflect/Field.getBoolean(Ljava/lang/Object;)Z
+pub fn field_get_boolean(vm: mut Vm, this: Ref, on: Ref) -> bool ! Thrown {
+    return (try get_number(mut vm, this, on, b'Z')) != 0
+}
+
+//@ java/lang/reflect/Field.getByte(Ljava/lang/Object;)B
+pub fn field_get_byte(vm: mut Vm, this: Ref, on: Ref) -> i8 ! Thrown {
+    return i8.wrap(try get_number(mut vm, this, on, b'B'))
+}
+
+//@ java/lang/reflect/Field.getShort(Ljava/lang/Object;)S
+pub fn field_get_short(vm: mut Vm, this: Ref, on: Ref) -> i16 ! Thrown {
+    return i16.wrap(try get_number(mut vm, this, on, b'S'))
+}
+
+//@ java/lang/reflect/Field.getChar(Ljava/lang/Object;)C
+pub fn field_get_char(vm: mut Vm, this: Ref, on: Ref) -> u16 ! Thrown {
+    return u16.wrap(try get_number(mut vm, this, on, b'C'))
+}
+
+//@ java/lang/reflect/Field.getInt(Ljava/lang/Object;)I
+pub fn field_get_int(vm: mut Vm, this: Ref, on: Ref) -> i32 ! Thrown {
+    return i32.wrap(try get_number(mut vm, this, on, b'I'))
+}
+
+//@ java/lang/reflect/Field.getLong(Ljava/lang/Object;)J
+pub fn field_get_long(vm: mut Vm, this: Ref, on: Ref) -> i64 ! Thrown {
+    return try get_number(mut vm, this, on, b'J')
+}
+
+//@ java/lang/reflect/Field.getFloat(Ljava/lang/Object;)F
+pub fn field_get_float(vm: mut Vm, this: Ref, on: Ref) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try get_number(mut vm, this, on, b'F')))
+}
+
+//@ java/lang/reflect/Field.getDouble(Ljava/lang/Object;)D
+pub fn field_get_double(vm: mut Vm, this: Ref, on: Ref) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try get_number(mut vm, this, on, b'D')))
+}
+
+/// Puts a value in a field that may be used, if it fits there.
+pub fn write_field(vm: mut Vm, info: FieldInfo, on: Ref, value: Ref) -> bool ! Thrown {
+    if info.at < 0 {
+        return try left_out<bool>(mut vm, "setting {info.name}")
+    }
+    let at = usize.wrap(info.at)
+    if is_reference(info.desc) {
+        if value != NULL and not vm.is_a(value, class_of_type(mut vm, info.desc)) {
+            return false
+        }
+        if info.flags & STATIC != 0 {
+            vm.set_static_r(at, value)
+        } else {
+            vm.put_r(on, at, value)
+        }
+        return true
+    }
+    let v = unbox(vm, value, info.desc.byte_at(0)) else return false
+    if info.flags & STATIC != 0 {
+        vm.set_static_l(at, v)
+    } else {
+        vm.put_l(on, at, v)
+    }
+    return true
+}
+
+// `shown` is the value as Java's messages have it.
+fn set_value(vm: mut Vm, this: Ref, on: Ref, value: Ref, shown: String) ! Thrown {
+    let info = try field_info(mut vm, this)
+    try check_field(mut vm, this, info, on, "set")
+    let owner = try member_class(vm, this)
+    if info.flags & FINAL != 0 and (info.flags & STATIC != 0 or vm.peek_i(this, IS_ACCESSIBLE) == 0 or vm.classes[usize.wrap(owner)].parent == RECORD) {
+        let its_message = "Can not set {try field_words(vm, this, info)} to {shown}"
+        fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, its_message)
+    }
+    if not (try write_field(mut vm, info, on, value)) {
+        let message = "Can not set {try field_words(vm, this, info)} to {shown}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+}
+
+//@ java/lang/reflect/Field.set(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn field_set(vm: mut Vm, this: Ref, on: Ref, value: Ref) ! Thrown {
+    let shown = if value == NULL { String("null value") } else { vm.class_name(vm.class_at(value)) }
+    try set_value(mut vm, this, on, value, shown)
+}
+
+fn set_number(vm: mut Vm, this: Ref, on: Ref, kind: u8, v: i64) ! Thrown {
+    let value = box_value(mut vm, kind, v)
+    let as_text = match kind {
+        b'F' => "{f32.from_bits(u32.wrap(v))}",
+        b'D' => "{f64.from_bits(u64.wrap(v))}",
+        b'Z' => "{v != 0}",
+        _ => "{v}",
+    }
+    try set_value(mut vm, this, on, value, "({shown_type("{char(kind)}")}){as_text}")
+}
+
+//@ java/lang/reflect/Field.setBoolean(Ljava/lang/Object;Z)V
+pub fn field_set_boolean(vm: mut Vm, this: Ref, on: Ref, v: bool) ! Thrown {
+    try set_number(mut vm, this, on, b'Z', if v { 1 } else { 0 })
+}
+
+//@ java/lang/reflect/Field.setByte(Ljava/lang/Object;B)V
+pub fn field_set_byte(vm: mut Vm, this: Ref, on: Ref, v: i8) ! Thrown {
+    try set_number(mut vm, this, on, b'B', i64(v))
+}
+
+//@ java/lang/reflect/Field.setShort(Ljava/lang/Object;S)V
+pub fn field_set_short(vm: mut Vm, this: Ref, on: Ref, v: i16) ! Thrown {
+    try set_number(mut vm, this, on, b'S', i64(v))
+}
+
+//@ java/lang/reflect/Field.setChar(Ljava/lang/Object;C)V
+pub fn field_set_char(vm: mut Vm, this: Ref, on: Ref, v: u16) ! Thrown {
+    try set_number(mut vm, this, on, b'C', i64(v))
+}
+
+//@ java/lang/reflect/Field.setInt(Ljava/lang/Object;I)V
+pub fn field_set_int(vm: mut Vm, this: Ref, on: Ref, v: i32) ! Thrown {
+    try set_number(mut vm, this, on, b'I', i64(v))
+}
+
+//@ java/lang/reflect/Field.setLong(Ljava/lang/Object;J)V
+pub fn field_set_long(vm: mut Vm, this: Ref, on: Ref, v: i64) ! Thrown {
+    try set_number(mut vm, this, on, b'J', v)
+}
+
+//@ java/lang/reflect/Field.setFloat(Ljava/lang/Object;F)V
+pub fn field_set_float(vm: mut Vm, this: Ref, on: Ref, v: f32) ! Thrown {
+    try set_number(mut vm, this, on, b'F', i64(v.to_bits()))
+}
+
+//@ java/lang/reflect/Field.setDouble(Ljava/lang/Object;D)V
+pub fn field_set_double(vm: mut Vm, this: Ref, on: Ref, v: f64) ! Thrown {
+    try set_number(mut vm, this, on, b'D', i64.wrap(v.to_bits()))
+}
+
+// Methods and constructors.
+
+//@ java/lang/reflect/Method.getReturnType()Ljava/lang/Class;
+pub fn return_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (_, gives) = types_of(try member_type(vm, this))
+    return class_object_of(mut vm, gives)
+}
+
+//@ java/lang/reflect/Executable.getParameterTypes()[Ljava/lang/Class;
+pub fn parameter_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (takes, _) = types_of(try member_type(vm, this))
+    return classes_of_types(mut vm, takes)
+}
+
+//@ java/lang/reflect/Executable.getParameterCount()I
+pub fn parameter_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let (takes, _) = types_of(try member_type(vm, this))
+    return i32.wrap(takes.len())
+}
+
+//@ java/lang/reflect/Executable.getExceptionTypes()[Ljava/lang/Class;
+pub fn exception_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let throws = (try method_info(mut vm, this)).throws
+    return classes_of_types(mut vm, throws.map(|t| "L{t};"))
+}
+
+// What a method takes, gives and throws, as generic types where its signature says so.
+fn generic_types(vm: mut Vm, this: Ref) -> (List<Ref>, Ref, List<Ref>) ! Thrown {
+    let info = try method_info(mut vm, this)
+    let (takes, gives) = types_of(info.desc)
+    var plain: List<Ref> = []
+    for t in takes {
+        plain.push(class_object_of(mut vm, t))
+    }
+    var throws: List<Ref> = []
+    for t in info.throws {
+        throws.push(class_object_of(mut vm, "L{t};"))
+    }
+    if info.signature.is_empty() {
+        return (plain, class_object_of(mut vm, gives), throws)
+    }
+    let (given, result, thrown) = (try method_types(mut vm, this)) ?? (plain.copy(), NULL, throws.copy())
+    // The compiler puts more in front of what an inner class's or an enum's constructor takes.
+    return (if given.len() == plain.len() { given } else { plain }, result, if thrown.is_empty() { throws } else { thrown })
+}
+
+//@ java/lang/reflect/Method.getGenericReturnType()Ljava/lang/reflect/Type;
+pub fn generic_return_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (_, gives, _) = try generic_types(mut vm, this)
+    return gives
+}
+
+//@ java/lang/reflect/Executable.getGenericParameterTypes()[Ljava/lang/reflect/Type;
+pub fn generic_parameter_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (takes, _, _) = try generic_types(mut vm, this)
+    return vm.new_array_of(TYPE_ARRAY, takes)
+}
+
+//@ java/lang/reflect/Executable.getGenericExceptionTypes()[Ljava/lang/reflect/Type;
+pub fn generic_exception_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (_, _, throws) = try generic_types(mut vm, this)
+    return vm.new_array_of(TYPE_ARRAY, throws)
+}
+
+//@ java/lang/reflect/Executable.getAnnotatedReturnType()Ljava/lang/reflect/AnnotatedType;
+pub fn annotated_return_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let is_constructor = vm.is_a(this, CONSTRUCTOR)
+    let of = if is_constructor { try vm.get_r(this, MEMBER_CLASS) } else { try generic_return_type(mut vm, this) }
+    return annotated(mut vm, of)
+}
+
+//@ java/lang/reflect/Executable.getAnnotatedParameterTypes()[Ljava/lang/reflect/AnnotatedType;
+pub fn annotated_parameter_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (takes, _, _) = try generic_types(mut vm, this)
+    var out: List<Ref> = []
+    for t in takes {
+        out.push(annotated(mut vm, t))
+    }
+    return vm.new_array_of(ANNOTATED_TYPE_ARRAY, out)
+}
+
+//@ java/lang/reflect/Method.getDefaultValue()Ljava/lang/Object;
+pub fn default_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let info = try method_info(mut vm, this)
+    return try default_of(mut vm, info.default_value, info.desc)
+}
+
+/// The arguments as the generated code takes them, each a reference or a number at its place.
+fn unpack(vm: mut Vm, takes: List<String>, args: Ref) -> (List<Ref>, List<i64>) ! Thrown {
+    let given = try elements(vm, args)
+    if given.len() != takes.len() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "wrong number of arguments: {given.len()} expected: {takes.len()}")
+    }
+    var refs: List<Ref> = []
+    var numbers: List<i64> = []
+    for (i, t) in takes.enumerate() {
+        if is_reference(t) {
+            if given[i] != NULL and not vm.is_a(given[i], class_of_type(mut vm, t)) {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "argument type mismatch")
+            }
+            refs.push(given[i])
+            numbers.push(0)
+        } else {
+            let v = unbox(vm, given[i], t.byte_at(0)) else {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, if given[i] == NULL { "java.lang.NullPointerException" } else { "argument type mismatch" })
+            }
+            refs.push(NULL)
+            numbers.push(v)
+        }
+    }
+    return (refs, numbers)
+}
+
+/// Runs a method or a constructor on `on` with an `Object[]`, and gives what it gives in a box.
+pub fn run_member(vm: mut Vm, this: Ref, info: MethodInfo, on: Ref, args: Ref) -> Ref ! Thrown {
+    let (takes, _) = types_of(info.desc)
+    let (refs, numbers) = try unpack(mut vm, takes, args)
+    if info.code < 0 {
+        let message = "the code of {try member_text(mut vm, this)}"
+        return try left_out<Ref>(mut vm, message)
+    }
+    let call = vm.call_member
+    return try call(mut vm, info.code, on, refs, numbers)
+}
+
+// `InvocationTargetException` with what the method threw.
+fn wrapped(vm: mut Vm, e: Thrown) -> Thrown ! Thrown {
+    let target = try vm.landed(e)
+    let made = vm.new_object(INVOCATION_TARGET_EXCEPTION)
+    init_wrapping(mut vm, made, target)
+    return Thrown.Ex(made)
+}
+
+/// `run_member` for a method, after Java's checks of its class and its object.
+pub fn call_method(vm: mut Vm, this: Ref, info: MethodInfo, on: Ref, args: Ref) -> Ref ! Thrown {
+    let class = try member_class(vm, this)
+    if info.flags & STATIC != 0 {
+        let set_up = vm.set_up
+        _ = try set_up(mut vm, class)
+    } else {
+        if on == NULL {
+            fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"Object.getClass()\" because \"obj\" is null")
+        }
+        if not vm.is_a(on, class) {
+            let its_message = "object of type {vm.class_name(vm.class_at(on))} is not an instance of {vm.class_name(class)}"
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, its_message)
+        }
+    }
+    let (takes, _) = types_of(info.desc)
+    // What's wrong with the call itself isn't the method's, so it isn't wrapped.
+    let (refs, numbers) = try unpack(mut vm, takes, args)
+    if info.code < 0 {
+        let message = "the code of {try member_text(mut vm, this)}"
+        return try left_out<Ref>(mut vm, message)
+    }
+    let call = vm.call_member
+    match call(mut vm, info.code, on, refs, numbers) {
+        ok(v) => return v,
+        err(e) => fail try wrapped(mut vm, e),
+    }
+}
+
+//@ java/lang/reflect/Method.invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+pub fn invoke(vm: mut Vm, this: Ref, on: Ref, args: Ref) -> Ref ! Thrown {
+    let info = try method_info(mut vm, this)
+    let class = try member_class(vm, this)
+    try check_use(mut vm, this, class, info.flags)
+    return try call_method(mut vm, this, info, on, args)
+}
+
+/// A new object of a constructor's class, with whatever it throws as it is.
+pub fn construct(vm: mut Vm, this: Ref, info: MethodInfo, args: Ref) -> Ref ! Thrown {
+    let class = try member_class(vm, this)
+    let set_up = vm.set_up
+    _ = try set_up(mut vm, class)
+    let made = try vm.create(class)
+    _ = try run_member(mut vm, this, info, made, args)
+    return made
+}
+
+//@ java/lang/reflect/Constructor.newInstance([Ljava/lang/Object;)Ljava/lang/Object;
+pub fn new_instance(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
+    let info = try method_info(mut vm, this)
+    let class = try member_class(vm, this)
+    try check_use(mut vm, this, class, info.flags)
+    let flags = class_flags(mut vm, class)
+    if flags & ENUM_FLAG != 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot reflectively create enum objects")
+    }
+    let (takes, _) = types_of(info.desc)
+    let (refs, numbers) = try unpack(mut vm, takes, args)
+    if flags & ABSTRACT != 0 {
+        fail Thrown.Ex(vm.new_object(INSTANTIATION_EXCEPTION))
+    }
+    let set_up = vm.set_up
+    _ = try set_up(mut vm, class)
+    if info.code < 0 {
+        let message = "the code of {try member_text(mut vm, this)}"
+        return try left_out<Ref>(mut vm, message)
+    }
+    let made = try vm.create(class)
+    let call = vm.call_member
+    if let err(e) = call(mut vm, info.code, made, refs, numbers) {
+        fail try wrapped(mut vm, e)
+    }
+    return made
+}
+
+// Annotations on a member.
+
+fn annotations_text(vm: mut Vm, this: Ref) -> String ! Thrown {
+    try vm.not_null(this)
+    return if vm.class_at(this) == FIELD { (try field_info(mut vm, this)).annotations } else { (try method_info(mut vm, this)).annotations }
+}
+
+//@ java/lang/reflect/AccessibleObject.getAnnotations()[Ljava/lang/annotation/Annotation;
+//@ java/lang/reflect/AccessibleObject.getDeclaredAnnotations()[Ljava/lang/annotation/Annotation;
+pub fn member_annotations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let its_annotations_text = try annotations_text(mut vm, this)
+    let all = try all_in(mut vm, its_annotations_text)
+    return array_of(mut vm, all)
+}
+
+//@ java/lang/reflect/AccessibleObject.getAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+//@ java/lang/reflect/AccessibleObject.getDeclaredAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+pub fn member_annotation(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let its_annotations_text = try annotations_text(mut vm, this)
+    return try one_in(mut vm, its_annotations_text, of)
+}
+
+//@ java/lang/reflect/AccessibleObject.getAnnotationsByType(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;
+//@ java/lang/reflect/AccessibleObject.getDeclaredAnnotationsByType(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;
+pub fn member_annotations_by_type(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let its_annotations_text = try annotations_text(mut vm, this)
+    let all = try all_in(mut vm, its_annotations_text)
+    return try by_type(mut vm, all, of)
+}
+
+//@ java/lang/reflect/Executable.getParameterAnnotations()[[Ljava/lang/annotation/Annotation;
+pub fn parameter_annotations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let info = try method_info(mut vm, this)
+    let (takes, _) = types_of(info.desc)
+    return try on_parameters(mut vm, info.param_annotations, takes.len())
+}
+
+// `Parameter`: the method or constructor it's in, and its place there.
+
+//@ java/lang/reflect/Executable.getParameters()[Ljava/lang/reflect/Parameter;
+pub fn parameters(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for i in 0..try parameter_count(vm, this) {
+        let made = vm.new_object(PARAMETER)
+        vm.put_r(made, 0, this)
+        vm.put_i(made, 0, i)
+        out.push(made)
+    }
+    return vm.new_array_of(PARAMETER_ARRAY, out)
+}
+
+//@ java/lang/reflect/Parameter.getDeclaringExecutable()Ljava/lang/reflect/Executable;
+pub fn parameter_owner(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// The parameter's place, and what's known of the method.
+fn parameter_info(vm: mut Vm, this: Ref) -> (usize, MethodInfo) ! Thrown {
+    let owner = try vm.get_r(this, 0)
+    return (usize.wrap(vm.peek_i(this, 0)), try method_info(mut vm, owner))
+}
+
+fn parameter_name_text(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let (at, info) = try parameter_info(mut vm, this)
+    return if at < info.param_names.len() and not info.param_names[at].1.is_empty() { info.param_names[at].1.copy() } else { "arg{at}" }
+}
+
+//@ java/lang/reflect/Parameter.getName()Ljava/lang/String;
+pub fn parameter_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try parameter_name_text(mut vm, this)
+    return vm.new_text(name)
+}
+
+//@ java/lang/reflect/Parameter.isNamePresent()Z
+pub fn parameter_has_name(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let (at, info) = try parameter_info(mut vm, this)
+    return at < info.param_names.len() and not info.param_names[at].1.is_empty()
+}
+
+//@ java/lang/reflect/Parameter.getType()Ljava/lang/Class;
+pub fn parameter_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (at, info) = try parameter_info(mut vm, this)
+    let (takes, _) = types_of(info.desc)
+    return class_object_of(mut vm, takes[at])
+}
+
+//@ java/lang/reflect/Parameter.getParameterizedType()Ljava/lang/reflect/Type;
+pub fn parameter_generic_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let owner = try vm.get_r(this, 0)
+    let (takes, _, _) = try generic_types(mut vm, owner)
+    return takes[usize.wrap(vm.peek_i(this, 0))]
+}
+
+//@ java/lang/reflect/Parameter.getAnnotatedType()Ljava/lang/reflect/AnnotatedType;
+pub fn parameter_annotated_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try parameter_generic_type(mut vm, this)
+    return annotated(mut vm, of)
+}
+
+/// The flags it was compiled with, which only `-parameters` keeps.
+//@ java/lang/reflect/Parameter.getModifiers()I
+pub fn parameter_modifiers(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let (at, info) = try parameter_info(mut vm, this)
+    return if at < info.param_names.len() { info.param_names[at].0 } else { 0 }
+}
+
+//@ java/lang/reflect/Parameter.isImplicit()Z
+pub fn parameter_is_implicit(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try parameter_modifiers(mut vm, this)) & 0x8000 != 0
+}
+
+//@ java/lang/reflect/Parameter.isSynthetic()Z
+pub fn parameter_is_added(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try parameter_modifiers(mut vm, this)) & SYNTHETIC != 0
+}
+
+//@ java/lang/reflect/Parameter.isVarArgs()Z
+pub fn parameter_is_var_args(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let (at, info) = try parameter_info(mut vm, this)
+    let (takes, _) = types_of(info.desc)
+    return info.flags & VARARGS != 0 and at + 1 == takes.len()
+}
+
+fn parameter_text(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let (at, info) = try parameter_info(mut vm, this)
+    let (takes, _) = types_of(info.desc)
+    if at < takes.len() - info.param_annotations.len().min(takes.len()) {
+        return ""
+    }
+    return info.param_annotations[at - (takes.len() - info.param_annotations.len())].copy()
+}
+
+//@ java/lang/reflect/Parameter.getAnnotations()[Ljava/lang/annotation/Annotation;
+//@ java/lang/reflect/Parameter.getDeclaredAnnotations()[Ljava/lang/annotation/Annotation;
+pub fn annotations_of_parameter(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let its_parameter_text = try parameter_text(mut vm, this)
+    let all = try all_in(mut vm, its_parameter_text)
+    return array_of(mut vm, all)
+}
+
+//@ java/lang/reflect/Parameter.getAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+//@ java/lang/reflect/Parameter.getDeclaredAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+pub fn annotation_of_parameter(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let its_parameter_text = try parameter_text(mut vm, this)
+    return try one_in(mut vm, its_parameter_text, of)
+}
+
+//@ java/lang/reflect/Parameter.toString()Ljava/lang/String;
+pub fn describe_parameter(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let its_parameter_generic_type = try parameter_generic_type(mut vm, this)
+    let type_shown = try type_text(mut vm, its_parameter_generic_type)
+    let name = try parameter_name_text(mut vm, this)
+    let shown = if try parameter_is_var_args(mut vm, this) { "{type_shown.trim_suffix("[]")}..." } else { type_shown }
+    return vm.new_text("{shown} {name}")
+}
+
+//@ java/lang/reflect/Parameter.equals(Ljava/lang/Object;)Z
+pub fn parameter_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let mine = try vm.get_r(this, 0)
+    return vm.is_a(other, PARAMETER) and vm.peek_i(this, 0) == vm.peek_i(other, 0) and try member_equals(vm, mine, vm.peek_r(other, 0))
+}
+
+//@ java/lang/reflect/Parameter.hashCode()I
+pub fn parameter_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let owner = try vm.get_r(this, 0)
+    return (try member_hash(mut vm, owner)) ^ vm.peek_i(this, 0)
+}
+
+// `RecordComponent`: its record's class, and its place there.
+
+fn component(vm: mut Vm, this: Ref) -> ComponentInfo ! Thrown {
+    let class = try number_of(vm, try vm.get_r(this, 0))
+    return notes_of(mut vm, class).value.components[usize.wrap(vm.peek_i(this, 0))].copy()
+}
+
+//@ java/lang/reflect/RecordComponent.getName()Ljava/lang/String;
+pub fn component_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    return vm.new_text(c.name)
+}
+
+//@ java/lang/reflect/RecordComponent.getType()Ljava/lang/Class;
+pub fn component_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    return class_object_of(mut vm, c.desc)
+}
+
+//@ java/lang/reflect/RecordComponent.getGenericType()Ljava/lang/reflect/Type;
+pub fn component_generic_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    let inner = vm.peek_r(this, 0)
+    return try type_in(mut vm, c.signature, c.desc, inner)
+}
+
+//@ java/lang/reflect/RecordComponent.getAnnotatedType()Ljava/lang/reflect/AnnotatedType;
+pub fn component_annotated_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try component_generic_type(mut vm, this)
+    return annotated(mut vm, of)
+}
+
+//@ java/lang/reflect/RecordComponent.getGenericSignature()Ljava/lang/String;
+pub fn component_signature(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    return if c.signature.is_empty() { NULL } else { vm.new_text(c.signature) }
+}
+
+//@ java/lang/reflect/RecordComponent.getDeclaringRecord()Ljava/lang/Class;
+pub fn component_record(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/lang/reflect/RecordComponent.getAccessor()Ljava/lang/reflect/Method;
+pub fn component_accessor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    let class = try number_of(vm, vm.peek_r(this, 0))
+    for m in try own_methods(mut vm, class) {
+        if (try member_name(vm, m)) == c.name and (try member_type(vm, m)) == "(){c.desc}" {
+            return m
+        }
+    }
+    return NULL
+}
+
+//@ java/lang/reflect/RecordComponent.getAnnotations()[Ljava/lang/annotation/Annotation;
+//@ java/lang/reflect/RecordComponent.getDeclaredAnnotations()[Ljava/lang/annotation/Annotation;
+pub fn component_annotations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    let all = try all_in(mut vm, c.annotations)
+    return array_of(mut vm, all)
+}
+
+//@ java/lang/reflect/RecordComponent.getAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+//@ java/lang/reflect/RecordComponent.getDeclaredAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+pub fn component_annotation(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    return try one_in(mut vm, c.annotations, of)
+}
+
+//@ java/lang/reflect/RecordComponent.toString()Ljava/lang/String;
+pub fn describe_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try component(mut vm, this)
+    return vm.new_text("{shown_type(c.desc)} {c.name}")
+}
+
+/// Whether there's an annotation of a type on something, whatever it is.
+//@ java/lang/reflect/AnnotatedElement.isAnnotationPresent(Ljava/lang/Class;)Z
+pub fn is_annotation_present(vm: mut Vm, this: Ref, of: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(of)
+    let found = match vm.class_at(this) {
+        CLASS => try class_annotation(mut vm, this, of),
+        PARAMETER => try annotation_of_parameter(mut vm, this, of),
+        RECORD_COMPONENT => try component_annotation(mut vm, this, of),
+        _ => if vm.is_a(this, ACCESSIBLE_OBJECT) { try member_annotation(mut vm, this, of) } else { NULL },
+    }
+    return found != NULL
+}
+
+// `Modifier`.
+
+//@ java/lang/reflect/Modifier.isPublic(I)Z
+pub fn is_public(flags: i32) -> bool {
+    return flags & PUBLIC != 0
+}
+
+//@ java/lang/reflect/Modifier.isPrivate(I)Z
+pub fn is_private(flags: i32) -> bool {
+    return flags & PRIVATE != 0
+}
+
+//@ java/lang/reflect/Modifier.isProtected(I)Z
+pub fn is_protected(flags: i32) -> bool {
+    return flags & PROTECTED != 0
+}
+
+//@ java/lang/reflect/Modifier.isStatic(I)Z
+pub fn is_static(flags: i32) -> bool {
+    return flags & STATIC != 0
+}
+
+//@ java/lang/reflect/Modifier.isFinal(I)Z
+pub fn is_final(flags: i32) -> bool {
+    return flags & FINAL != 0
+}
+
+//@ java/lang/reflect/Modifier.isSynchronized(I)Z
+pub fn is_synchronized(flags: i32) -> bool {
+    return flags & 0x20 != 0
+}
+
+//@ java/lang/reflect/Modifier.isVolatile(I)Z
+pub fn is_volatile(flags: i32) -> bool {
+    return flags & 0x40 != 0
+}
+
+//@ java/lang/reflect/Modifier.isTransient(I)Z
+pub fn is_transient(flags: i32) -> bool {
+    return flags & 0x80 != 0
+}
+
+//@ java/lang/reflect/Modifier.isNative(I)Z
+pub fn is_native(flags: i32) -> bool {
+    return flags & 0x100 != 0
+}
+
+//@ java/lang/reflect/Modifier.isInterface(I)Z
+pub fn is_interface(flags: i32) -> bool {
+    return flags & 0x200 != 0
+}
+
+//@ java/lang/reflect/Modifier.isAbstract(I)Z
+pub fn is_abstract(flags: i32) -> bool {
+    return flags & ABSTRACT != 0
+}
+
+//@ java/lang/reflect/Modifier.isStrict(I)Z
+pub fn is_strict(flags: i32) -> bool {
+    return flags & 0x800 != 0
+}
+
+//@ java/lang/reflect/Modifier.toString(I)Ljava/lang/String;
+pub fn describe_flags(vm: mut Vm, flags: i32) -> Ref {
+    return vm.new_text(flag_words(flags))
+}
+
+//@ java/lang/reflect/Modifier.classModifiers()I
+pub fn class_modifiers() -> i32 {
+    return 0xC1F
+}
+
+//@ java/lang/reflect/Modifier.interfaceModifiers()I
+pub fn interface_modifiers() -> i32 {
+    return 0xC0F
+}
+
+//@ java/lang/reflect/Modifier.constructorModifiers()I
+pub fn constructor_modifiers() -> i32 {
+    return 0x7
+}
+
+//@ java/lang/reflect/Modifier.methodModifiers()I
+pub fn method_modifiers() -> i32 {
+    return 0xD3F
+}
+
+//@ java/lang/reflect/Modifier.fieldModifiers()I
+pub fn field_modifiers() -> i32 {
+    return 0xDF
+}
+
+//@ java/lang/reflect/Modifier.parameterModifiers()I
+pub fn parameter_flags() -> i32 {
+    return 0x10
+}

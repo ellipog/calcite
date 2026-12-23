@@ -5,6 +5,7 @@ import std.fs.{read_text}
 import std.path
 import std.zip.{Zip}
 import tools.jar2calcite.classfile.{ClassFile, read_class}
+import tools.jar2calcite.jar.{service_in}
 import tools.jar2calcite.licences.{notices}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact}
 import tools.repo.{root}
@@ -23,6 +24,10 @@ import tools.repo.{root}
 // fastutil has 13,000.
 
 const LIST: str = "tools/jar2calcite/libraries.txt"
+const SERVICES: str = "META-INF/services/"
+/// The most a file that says who provides a service may have, and how many of them a library may.
+const MOST_SERVICE: usize = 1048576
+const MOST_SERVICES: usize = 1000
 // Any plugin can name any library somebody put on Maven Central, so a library's jar is no more to be
 // trusted than a plugin's, and has limits too. The most in Paper's is 13,000 files, fastutil's.
 const MOST_FILES: usize = 100000
@@ -53,9 +58,13 @@ pub struct LibraryJar {
     pub source: String
     archive: Zip
     places: Map<String, usize>
-    /// Whether the program has a class of it, and whether one of those asks for the files in its jar.
+    /// What its `META-INF/services` says: each service, and the classes that provide it.
+    services: List<(String, List<String>)> = []
+    /// Whether the program has a class of it, whether one of those asks for the files in its jar, and
+    /// whether something looks for a service that it provides.
     pub is_used: bool = false
     pub reads_files: bool = false
+    pub gives_services: bool = false
 }
 
 /// The library `a` in a jar's bytes.
@@ -68,13 +77,19 @@ pub fn open_library(a: Artifact, bytes: own List<u8>, licence: String, about: St
         fail "{a.shown()}: its jar has {z.len()} files, and the most is {MOST_FILES}"
     }
     var places = Map<String, usize>()
+    var services: List<(String, List<String>)> = []
     for (i, e) in z.entries().enumerate() {
+        if e.name.starts_with(SERVICES) and not e.is_dir() and e.size <= MOST_SERVICE and services.len() < MOST_SERVICES {
+            if let ok(said) = z.read(i) {
+                services.push(service_in(e.name, said))
+            }
+        }
         // Nothing unpacks to more than its size in this list, so one that's too large is never read.
         if e.name.ends_with(".class") and e.size <= MOST_CLASS and not e.name.starts_with("META-INF/") and not e.name.ends_with("-info.class") {
             places.insert(e.name.trim_suffix(".class").copy(), i)
         }
     }
-    return LibraryJar { name: a.jar_name().trim_suffix(".jar").copy(), licence: licence.copy(), about: about.copy(), source: source.copy(), archive: z, places: places }
+    return LibraryJar { name: a.jar_name().trim_suffix(".jar").copy(), licence: licence.copy(), about: about.copy(), source: source.copy(), archive: z, places: places, services: services }
 }
 
 impl LibraryJar {
@@ -90,13 +105,14 @@ impl LibraryJar {
         }
     }
 
-    /// The files in its jar that its own code can ask for.
+    /// The files in its jar that a program needs: all but its classes if its own code can ask for them,
+    /// or only those that say what it provides.
     pub fn files(self) -> List<(String, List<u8>)> ! String {
         var out: List<(String, List<u8>)> = []
         var whole: usize = 0
         for (i, e) in self.archive.entries().enumerate() {
-            let is_service = e.name.starts_with("META-INF/services/")
-            if e.is_dir() or e.name.ends_with(".class") or (e.name.starts_with("META-INF/") and not is_service) {
+            let is_service = e.name.starts_with(SERVICES)
+            if e.is_dir() or e.name.ends_with(".class") or (e.name.starts_with("META-INF/") and not is_service) or not (is_service or self.reads_files) {
                 continue
             }
             whole += e.size
@@ -124,6 +140,8 @@ pub struct Loader {
     libraries: List<usize> = []
     /// The loaders it looks in after the server's, in order, itself among them.
     sees: List<usize> = []
+    /// What the plugin's own `META-INF/services` says.
+    services: List<(String, List<String>)> = []
 }
 
 /// Where a class came from.
@@ -143,6 +161,7 @@ pub struct Found {
 pub struct Member {
     pub classes: List<ClassFile>
     pub libraries: List<LibraryJar>
+    pub services: List<(String, List<String>)>
     /// The plugins it finds classes in, by their numbers, in order.
     pub sees: List<usize>
 }
@@ -161,6 +180,8 @@ pub struct World {
     own_places: Map<String, usize> = Map()
     /// The names more than one loader has.
     pub shared: Set<String> = Set()
+    /// The classes `runtime/` has in Calx, which come before anybody's.
+    pub in_calx: Set<String> = Set()
     /// What a program was short of and why: the reasons in `without` it came upon, and the libraries
     /// marked `whole` it would have had to mix.
     pub refused: SortedMap<String, bool> = SortedMap()
@@ -236,7 +257,7 @@ impl World {
                     sees.push(p * 2 + 1)
                 }
             }
-            self.loaders.push(Loader { plugin: i32.wrap(n), classes: m.classes.copy(), sees: sees })
+            self.loaders.push(Loader { plugin: i32.wrap(n), classes: m.classes.copy(), sees: sees, services: m.services.copy() })
             self.loaders.push(Loader { plugin: -1, libraries: libraries, sees: [n * 2 + 1] })
         }
         for l in 0..self.loaders.len() {
@@ -314,9 +335,81 @@ impl World {
         return at
     }
 
+    /// The name here for what code in `loader` finds by the name `name` as it runs, or by a loader it
+    /// has from somebody else, or none if nobody has such a class. The machine knows who really does.
+    pub fn seen(mut self, loader: i32, name: String) -> String? ! Error {
+        if (try self.papers(name)) != none {
+            return some(name.copy())
+        }
+        if not self.homes.contains(name) {
+            return none
+        }
+        return some(try self.called(loader, name))
+    }
+
+    /// Whether a plugin or one of its own libraries has a class called `name`.
+    pub fn is_somebodys(self, name: String) -> bool {
+        return self.homes.contains(name)
+    }
+
+    /// Each library, in the order of their numbers, with the plugin that has it, or -1 for Paper's.
+    pub fn jars(self) -> List<(String, i32)> {
+        var out = self.libraries.map(|l| (l.name.copy(), -1))
+        for (n, l) in self.loaders.enumerate() {
+            for b in l.libraries {
+                out[b].1 = i32.wrap(n / 2)
+            }
+        }
+        return out
+    }
+
+    /// Whether code from the loader `loader` finds a class that's from the loader `from`.
+    pub fn sees(self, loader: i32, from: i32) -> bool {
+        return from < 0 or from == loader or (loader >= 0 and self.loaders[usize.wrap(loader)].sees.contains(usize.wrap(from)))
+    }
+
+    /// The names of plugins' and their libraries' classes that start and end like this, as Java has them,
+    /// up to `most`.
+    pub fn names_like(self, start: String, end: String, most: usize) -> List<String> {
+        var out: List<String> = []
+        for (name, _) in self.homes {
+            if out.len() < most and name.len() > start.len() + end.len() and name.starts_with(start) and name.ends_with(end) {
+                out.push(name.copy())
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// The plugins whose classes the plugin `n` finds, in order.
+    pub fn seen_by(self, n: usize) -> List<usize> {
+        return self.loaders[n * 2].sees.filter(|l| l % 2 == 0).map(|l| l / 2)
+    }
+
+    /// The classes that provide `service`, by the jars there are, each with the loader that finds it, and
+    /// the number of the library that says so or -1. Of Paper's libraries it's those something names.
+    pub fn providers(self, service: String) -> List<(i32, i32, String)> {
+        var out: List<(i32, i32, String)> = []
+        for (n, l) in self.loaders.enumerate() {
+            for (name, all) in l.services {
+                if name == service {
+                    out.extend(all.map(|p| (i32.wrap(n), -1, p.copy())))
+                }
+            }
+        }
+        for (i, plugin) in self.jars().map(|j| j.1).enumerate() {
+            for (name, all) in self.libraries[i].services {
+                if name == service {
+                    out.extend(all.map(|p| (if plugin < 0 { -1 } else { plugin * 2 + 1 }, i32.wrap(i), p.copy())))
+                }
+            }
+        }
+        return out
+    }
+
     /// The name here for what code in `loader` calls `name`.
     pub fn called(mut self, loader: i32, name: String) -> String ! Error {
-        if loader < 0 or not self.shared.contains(name) or (try self.papers(name)) != none {
+        if loader < 0 or not self.shared.contains(name) or self.in_calx.contains(name) or (try self.papers(name)) != none {
             return name.copy()
         }
         for l in self.loaders[usize.wrap(loader)].sees {
@@ -458,7 +551,9 @@ impl World {
         for i in 0..w.libraries.len() {
             w.libraries[i].is_used = false
             w.libraries[i].reads_files = false
+            w.libraries[i].gives_services = false
         }
+        w.in_calx = Set<String>()
         w.refused = SortedMap<String, bool>()
         w.short_of = SortedMap<String, bool>()
         return w

@@ -2,9 +2,10 @@ module jrt.vm
 
 import jrt.bags.{Keeper}
 import jrt.base.{NULL, Ref, Thrown, taken}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, CRAFT_SOUND, ENTITY_TYPE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, FIRST_PLUGIN_CLASS, ILLEGAL_STATE_EXCEPTION, MATERIAL, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OUT_OF_MEMORY_ERROR, SERIALIZABLE, STACK_OVERFLOW_ERROR, STRING}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, CRAFT_SOUND, ENTITY_TYPE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, FIRST_PLUGIN_CLASS, ILLEGAL_STATE_EXCEPTION, MATERIAL, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, OUT_OF_MEMORY_ERROR, SERIALIZABLE, STACK_OVERFLOW_ERROR, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{Host}
+import jrt.meta.{Meta}
 import jrt.memory.{end_of_last, end_of_text, zeros}
 import jrt.waits.{Waits}
 import std.nbt.{Tag}
@@ -39,7 +40,14 @@ pub struct ClassInfo {
     pub prims: usize
     /// False for a class the plugin only names, which `Class.forName` mustn't find.
     pub is_known: bool
+    /// True for one that only Paper has, so looking for it finds it and nothing more.
+    pub is_elsewhere: bool = false
     pub is_interface: bool
+    /// The class it extends, or -1.
+    pub parent: i32 = -1
+    /// Whether it was made as the plugin runs, for a proxy or an annotation, so its objects' methods
+    /// are in `jrt.proxies`.
+    pub is_dynamic: bool = false
     /// A bit for each class it is.
     above: List<u64>
 }
@@ -282,6 +290,20 @@ pub struct Hooks {
     pub to_primitive: fn(mut Vm, Ref, Ref, Ref) -> Ref ! Thrown
     //@ org/bukkit/persistence/PersistentDataType.fromPrimitive(Ljava/lang/Object;Lorg/bukkit/persistence/PersistentDataAdapterContext;)Ljava/lang/Object;
     pub from_primitive: fn(mut Vm, Ref, Ref, Ref) -> Ref ! Thrown
+    //@ java/lang/reflect/InvocationHandler.invoke(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;
+    pub invoke_handler: fn(mut Vm, Ref, Ref, Ref, Ref) -> Ref ! Thrown
+    //@ java/lang/ClassLoader.loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    pub load_class: fn(mut Vm, Ref, Ref) -> Ref ! Thrown
+    //@ com/google/gson/JsonSerializer.serialize(Ljava/lang/Object;Ljava/lang/reflect/Type;Lcom/google/gson/JsonSerializationContext;)Lcom/google/gson/JsonElement;
+    pub serialize_json: fn(mut Vm, Ref, Ref, Ref, Ref) -> Ref ! Thrown
+    //@ com/google/gson/JsonDeserializer.deserialize(Lcom/google/gson/JsonElement;Ljava/lang/reflect/Type;Lcom/google/gson/JsonDeserializationContext;)Ljava/lang/Object;
+    pub deserialize_json: fn(mut Vm, Ref, Ref, Ref, Ref) -> Ref ! Thrown
+    //@ com/google/gson/InstanceCreator.createInstance(Ljava/lang/reflect/Type;)Ljava/lang/Object;
+    pub create_instance: fn(mut Vm, Ref, Ref) -> Ref ! Thrown
+    //@ java/security/PrivilegedAction.run()Ljava/lang/Object;
+    pub run_action: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ java/security/PrivilegedExceptionAction.run()Ljava/lang/Object;
+    pub run_exception_action: fn(mut Vm, Ref) -> Ref ! Thrown
 }
 
 /// One of the plugin's `@EventHandler` methods. The generated code lists them in `Vm.handlers`, and
@@ -377,18 +399,31 @@ pub struct Vm {
     /// saved data: `jrt.persistence` sets these then.
     pub read_kept: fn(Vm, Keeper) -> LinkedMap<String, Tag>
     pub write_kept: fn(mut Vm, Keeper, LinkedMap<String, Tag>)
-    /// Sets up one of the plugin's enums, so it has its constants, and says whether it's one it can.
+    /// Sets up one of the plugin's classes, so an enum has its constants, and says whether it's one it
+    /// can. Those are the enums the plugin names and what it can reflect on.
     pub set_up: fn(mut Vm, i32) -> bool ! Thrown
+    /// What reflection knows of the classes, and what runs a method or a constructor by its number
+    /// there: with its object, then its arguments, each a reference or a number, and gives what it
+    /// gives in a box.
+    pub meta: Meta = Meta()
+    pub call_member: fn(mut Vm, i32, Ref, List<Ref>, List<i64>) -> Ref ! Thrown
+    /// The classes' numbers, by their names in bytecode, once something has looked one up.
+    class_ids: Map<String, i32> = Map()
     pub handlers: List<Handler> = []
     pub host: Host
     pub waits: Waits = Waits()
     /// Whether the plugin uses the network at all, so its tasks may have to wait for it.
     pub uses_network: bool = true
-    /// Whose jar each class is from, where there's more than one plugin or a library with files: from
-    /// which class number on it's which jar. `source_of` reads it.
+    /// Whose jar each class is from, where there's more than one plugin or a library: from which class
+    /// number on it's which jar. `source_of` reads it.
     pub owners: List<(i32, i32)> = []
-    /// The class whose code makes the call, where there are several plugins, for what Java looks at the
-    /// caller for: `Class.forName`, and Paper's lines for `System.out`.
+    /// The libraries, whose numbers come after the plugins': each one's name, and the plugin that has it,
+    /// or -1 for one of Paper's.
+    pub libraries: List<(str, i32)> = []
+    /// For each plugin, those whose classes it finds, in order. `jrt.sources` reads both.
+    pub sees: List<List<i32>> = []
+    /// The class whose code called the library, or -1, for what Java looks at the caller for:
+    /// `Class.forName`, who may use a private member, a logger's name, and Paper's lines for `System.out`.
     pub caller: i32 = -1
 }
 
@@ -461,9 +496,10 @@ pub struct Saved {
 
 impl Vm {
     /// An empty machine. Each line of `classes` has a class's name, how many references and numbers
-    /// its objects have, the numbers of the classes it is, and `interface` or `unknown` if it's that.
+    /// its objects have, the numbers of the classes it is, the number of the one it extends or -1, and
+    /// `interface`, `unknown` or `elsewhere` if it's that.
     pub fn new(classes: str, static_refs: usize, static_prims: usize, hooks: own Hooks) -> Vm {
-        var vm = Vm { classes: [], hooks: hooks, read_kept: nothing_kept, write_kept: nowhere_kept, set_up: has_no_enums, host: Host.new() }
+        var vm = Vm { classes: [], hooks: hooks, read_kept: nothing_kept, write_kept: nowhere_kept, set_up: has_no_enums, call_member: has_no_members, host: Host.new() }
         // The place for null.
         _ = vm.add(Obj { class: 0, fields: NO_FIELDS, data: Data.Nothing })
         for line in classes.lines() {
@@ -479,8 +515,9 @@ impl Vm {
                 }
                 above[bit / 64] |= 1u64 << u32.wrap(bit % 64)
             }
-            let mark = if parts.len() > 4 { parts[4].copy() } else { String() }
-            vm.classes.push(ClassInfo { name: parts[0].copy(), refs: usize.parse(parts[1]) ?? 0, prims: usize.parse(parts[2]) ?? 0, is_known: mark != "unknown", is_interface: mark == "interface", above: above })
+            let parent = if parts.len() > 4 { i32.parse(parts[4]) ?? -1 } else { -1 }
+            let mark = if parts.len() > 5 { parts[5].copy() } else { String() }
+            vm.classes.push(ClassInfo { name: parts[0].copy(), refs: usize.parse(parts[1]) ?? 0, prims: usize.parse(parts[2]) ?? 0, is_known: mark != "unknown", is_elsewhere: mark == "elsewhere", is_interface: mark == "interface", parent: parent, above: above })
             vm.started.push(Setup.Unused)
         }
         for _ in 0..static_refs {
@@ -1001,23 +1038,6 @@ impl Vm {
         return self.owners[low].1
     }
 
-    /// The class the code that's calling means by `name`, as bytecode has it: its own plugin's where more
-    /// than one has a class of that name.
-    pub fn class_seen(self, name: String) -> usize? {
-        let first = self.classes.position(|c| c.is_known and c.name == name) else return none
-        if self.owners.is_empty() or self.caller < 0 {
-            return some(first)
-        }
-        let mine = self.source_of(self.caller)
-        let start = "{name}."
-        for (i, c) in self.classes.enumerate() {
-            if c.name.starts_with(start) and java_name(c.name) == name and self.source_of(i32.wrap(i)) == mine {
-                return some(i)
-            }
-        }
-        return some(first)
-    }
-
     /// The file called `name` in the jar numbered `source`.
     pub fn file_in(self, source: i32, name: String) -> List<u8>? {
         let key = if source <= 0 { name.copy() } else { "\u{1}{source}/{name}" }
@@ -1403,13 +1423,16 @@ impl Vm {
 
     /// The number of the class called `name` in bytecode, added if the program doesn't have it.
     pub fn class_named(mut self, name: String) -> i32 {
-        if let at = self.classes.position(|c| c.name == name) {
-            return i32.wrap(at)
+        if let had = self.find_class(name) {
+            return had
         }
         let id = self.classes.len()
-        self.classes.push(ClassInfo { name: name.copy(), refs: 0, prims: 0, is_known: true, is_interface: false, above: [] })
+        // Only an array comes to be as the plugin runs. Any other class nothing else has is one a type
+        // names that isn't here.
+        self.classes.push(ClassInfo { name: name.copy(), refs: 0, prims: 0, is_known: name.starts_with("["), is_interface: false, parent: OBJECT, above: [] })
         self.started.push(Setup.Used)
-        self.put_above(id, 0)
+        self.class_ids.insert(name.copy(), i32.wrap(id))
+        self.put_above(id, usize.wrap(OBJECT))
         self.put_above(id, id)
         if name.starts_with("[") {
             self.put_above(id, usize.wrap(CLONEABLE))
@@ -1427,6 +1450,37 @@ impl Vm {
             }
         }
         return i32.wrap(id)
+    }
+
+    /// The number of the class called `name` in bytecode, if there's one.
+    pub fn find_class(mut self, name: String) -> i32? {
+        if self.class_ids.is_empty() {
+            for i in 0..self.classes.len() {
+                self.class_ids.insert(self.classes[i].name.copy(), i32.wrap(i))
+            }
+        }
+        return self.class_ids.get(name)
+    }
+
+    /// A class made as the plugin runs, which is all that `ups` are. Its objects have `refs` references.
+    pub fn new_class(mut self, name: String, ups: List<i32>, refs: usize) -> i32 {
+        let id = usize.wrap(self.class_named(name))
+        self.classes[id].refs = refs
+        self.classes[id].prims = 1
+        self.classes[id].is_dynamic = true
+        for up in ups {
+            for above in 0..self.classes.len() {
+                if self.extends(up, i32.wrap(above)) {
+                    self.put_above(id, above)
+                }
+            }
+        }
+        return i32.wrap(id)
+    }
+
+    /// Whether `o` is of a class made as the plugin runs.
+    pub fn is_dynamic(self, o: Ref) -> bool {
+        return o.id != 0 and self.classes[usize.wrap(self.class_at(o))].is_dynamic
     }
 
     fn put_above(mut self, class: usize, above: usize) {
@@ -1939,6 +1993,11 @@ fn nowhere_kept(vm: mut Vm, _by: Keeper, _values: LinkedMap<String, Tag>) {
 fn has_no_enums(vm: mut Vm, _class: i32) -> bool ! Thrown {
     vm.touch()
     return false
+}
+
+// `Vm.call_member` until the generated code has one.
+fn has_no_members(vm: mut Vm, _code: i32, _on: Ref, _refs: List<Ref>, _numbers: List<i64>) -> Ref ! Thrown {
+    return try absent<Ref>(mut vm, "a method the converter left out")
 }
 
 // A free place.
