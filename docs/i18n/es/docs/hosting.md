@@ -118,6 +118,7 @@ Un ajuste modificado antes del reinicio, o una compilación nueva, puede hacer q
 | `motd`, `server-icon.png` | Los datos del servidor |
 | `bug-report-link` | Los enlaces del servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Se retira el paquete anterior y se ofrece el nuevo. Rechazar un paquete obligatorio desconecta, igual que al entrar |
+| El paquete creado con las carpetas `assets/` de los plugins, `plugin-resource-pack-assets` | Si cambió su contenido, se retira el paquete anterior y se ofrece el nuevo. Si no, los jugadores conservan el que tienen |
 | `max-world-size`, el borde del mundo | El borde del mundo |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sus chunks otra vez, primero los más cercanos: tantos datos como al entrar. Con `hide-ores-decoys` activado pasa en cada reinicio en caliente, porque cada proceso coloca sus propias menas falsas |
 | Etiquetas, recetas y avances, de datapacks o una compilación nueva | Las etiquetas, recetas, el libro de recetas y los avances |

@@ -246,7 +246,7 @@ Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrolle
 
 Pluginer kan ge spelarna resurspaket på två sätt. Spelarna laddar ner båda från spelets egen port, så du behöver inte ställa in något.
 
-**Paketet som görs av pluginernas `assets/`-mappar** erbjuds varje spelare som ansluter, separat från serverns `resource-pack`. Spelaren kan tacka nej. Calcite slår ihop `assets/` från aktiverade pluginers paket eller källmappar. Om två pluginer har samma sökväg vinner den som lästes in sist, och Calcite loggar konflikten. När en plugin läses in på nytt ersätts paketet om innehållet har ändrats. Vanillas `/reload` bygger inte om det. Vill du inte ha paketet sätter du `plugin-resource-pack-assets` till `false`.
+**Paketet som görs av pluginernas `assets/`-mappar** erbjuds varje spelare som ansluter, separat från serverns `resource-pack`. Spelaren kan tacka nej. Calcite slår ihop `assets/` från aktiverade pluginers paket eller källmappar. Om två pluginer har samma sökväg vinner den som lästes in sist, och Calcite loggar konflikten. När en plugin har lästs in på nytt, och efter en hot restart, får de spelare som är inne ett nytt paket bara om innehållet har ändrats. Vanillas `/reload` bygger inte om det. Vill du inte ha paketet sätter du `plugin-resource-pack-assets` till `false`.
 
 **Paket som en plugin publicerar** medan servern körs går till de spelare som pluginen ger adressen till. Skriver du pluginer, se [Resurspaket](../plugins/resource-packs.md).
 
