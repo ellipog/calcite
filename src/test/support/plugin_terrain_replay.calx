@@ -3,7 +3,7 @@ module test.support.plugin_terrain_replay
 
 import json.tree.{Json}
 import nbt.snbt.{parse}
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_OK, STATUS_PENDING, StageInfo, WORLDGEN_STAGE_TERRAIN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
@@ -37,7 +37,7 @@ import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
 import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover}
-import storage.world.{WorldFolder}
+import storage.world.{WorldFolder, read_compressed}
 import test.support.hostile.{Rig}
 import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child, terrain_server, terrain_server_halt, wasm_builds, wasm_fixture}
 import test.refs_saved_staged.{decorated_text, references_text}
@@ -2486,6 +2486,11 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
         if step == 4 or step == 6 {
             if abi.log(ctx, LOG_LEVEL_INFO, if occupied { "occupied unload refused" } else { "failed flush reported" }) != STATUS_OK { return -90 - i32.wrap(step) }
         }
+    } else if step == 7 {
+        if tick < 1300 { return STATUS_OK }
+        let status = abi.world_unload(ctx, world, true)
+        if status == STATUS_PENDING or status == STATUS_CONFLICT { return STATUS_OK }
+        if abi.log(ctx, LOG_LEVEL_INFO, "unload after a failed flush: {status}") != STATUS_OK { return -100 }
     }
     if let err(_) = remember(ctx, String("step"), step + 1) { return -40 }
     return STATUS_OK
@@ -2680,6 +2685,24 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     rig.accept_pending(player)
     rig.console("execute as Moonwalker at @s if dimension ridge:moon")
     assert(rig.server.rcon_reply().contains("Test passed"), "{kind}: player could not reenter after a failed flush: {rig.server.rcon_reply()}")
+    // Once the disk is in order the world can be unloaded, with what was changed after (CAL-2968).
+    rig.console("execute in minecraft:overworld run tp Moonwalker 2.5 100 2.5")
+    rig.accept_pending(player)
+    rig.server.set_game_time_for_test(0, 1300)
+    var told: String? = none
+    for _ in 0..200 {
+        rig.tick()
+        if let driver = mut rig.server.driver.value {
+            for notice in driver.host.take_notices() {
+                if let Notice.Log(_, _, line) = notice { if line.starts_with("unload after") { told = some(line.copy()) } }
+            }
+        }
+        if told != none { break }
+    }
+    assert(told == some("unload after a failed flush: {STATUS_OK}"), "{kind}: the world doesn't unload after a failed flush: {told}")
+    var accounter = Accounter.unlimited()
+    let border = read_compressed(blocked, mut accounter)!
+    assert("{border}".contains("120"), "{kind}: the unloaded world's border isn't the last: {border}")
     terrain_server_halt(mut rig.server, net)
     if rescue { reopen_recovered_anvil(world, path, builds, wasm, kind) }
 }

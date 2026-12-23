@@ -122,7 +122,7 @@ Native- och WASM-pluginer kan använda `player_join` eller global `tick_start`. 
 
 Utfärda en skaparnyckel från ett inloggat katalogkonto. HTTP-klienter skickar den som en bearer-token till `POST /mcp`. För stdio, bygg agenten med `calx build src/directory/agent.calx -o build/directory-agent`. Ge den hela MCP-URL:en, en absolut sökväg till nyckelfilen och en absolut sökväg till en dedikerad, betrodd paketkatalog. Använd HTTPS utom på lokal loopback.
 
-Skapa ett privat utkast med `create_project`. Läs den aktuella revisionen med `get_project` innan du redigerar eller laddar upp. Använd `upload_release` med ett base64-arkiv, eller `upload_file` i stdio med ett basnamn som slutar på `.calcite`. Utkastet reserverar inte plugin-id:t och ändrar inte dess signerade post.
+Skapa ett privat utkast med `create_project`. Läs den aktuella revisionen med `get_project` innan du redigerar eller laddar upp. Använd `upload_release` med ett base64-arkiv, eller `upload_file` i stdio med ett basnamn som slutar på `.calcite`. Ett arkiv som skickas via MCP får vara högst 50 MiB (52 428 800 byte). Större arkiv laddar du upp i Creator Studio. Utkastet reserverar inte plugin-id:t och ändrar inte dess signerade post.
 
 Använd `update_project` för postens namn, sammanfattning, Markdown-beskrivning, kategori, taggar, länkar och översättningar (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`). Använd `delete_project` för att ta bort ett privat utkast, inte en publicerad utgåva. `list_releases`, `get_release` och `list_events` visar granskningsstatus och återkoppling. Bara en butiksadministratör kan godkänna eller publicera en utgåva.
 
