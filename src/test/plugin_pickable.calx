@@ -1,7 +1,7 @@
-/// Checks projectiles and spears hit a plugin's entity whose definition is `pickable` and fly past
-/// one whose isn't (CAL-2676): its `hurt` says whether an arrow is used up, goes on or bounces off,
-/// it isn't asked where an event handler or a guard refused the hit, and one of another region is
-/// hit as well.
+/// Checks projectiles and spears, a player's and a mob's, hit a plugin's entity whose definition is
+/// `pickable` and go past one whose isn't (CAL-2676): its `hurt` says whether an arrow is used up,
+/// goes on or bounces off and whether a spear sets it alight, it isn't asked where an event handler
+/// or a guard refused the hit, and one of another region is hit as well.
 module test.plugin_pickable
 
 import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction}
@@ -30,7 +30,7 @@ struct Probe {
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
-    for (name, more) in [("crate", ",pickable:1b"), ("ghost", "")] {
+    for (name, more) in [("crate", ",pickable:1b"), ("ghost", ""), ("shade", ",pickable:1b,no_physics:1b")] {
         _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, name, nbt("\{template:'minecraft:interaction',width:1f,height:1f,no_gravity:1b,callbacks:['hurt']{more}\}"))
     }
     _ = try ctx.event_subscribe(EVENT_PROJECTILE_HIT, PRIORITY_NORMAL)
@@ -77,8 +77,8 @@ impl Probe {
 }
 "#
 
-fn stands(rig: mut Rig, kind: str, x: i32, z: i32) {
-    rig.console("summon probe:{kind} {x}.5 -50 {f64(z) + 0.5}")
+fn stands(rig: mut Rig, kind: str, x: i32, z: i32, y: i32 = -50) {
+    rig.console("summon probe:{kind} {x}.5 {y} {f64(z) + 0.5}")
 }
 
 // `kind` with the values `nbt` too, shot along lane `z` from x = 2.5; what's said of it in 12 ticks,
@@ -111,6 +111,53 @@ fn jab(rig: mut Rig, steve: usize, z: i32) -> String {
     return "spear {z}: {lines(mut rig)}"
 }
 
+// A rocket with one explosion that Steve shoots from a crossbow along lane `z`, with a pig beside
+// what stands there: what's said in 6 ticks, and whether the rocket's still there and the pig hurt.
+fn rocketed(rig: mut Rig, steve: usize, z: i32, sequence: i32) -> String {
+    rig.console(String(#"item replace entity Steve weapon.mainhand with crossbow[charged_projectiles=[{id:"minecraft:firework_rocket",components:{"minecraft:fireworks":{explosions:[{shape:"small_ball"}]}}}]]"#))
+    rig.console("setblock 2 -51 {z} stone")
+    rig.console("tp Steve 2.5 -50 {f64(z) + 0.5} -90 15")
+    rig.console("summon pig 7.5 -50 {f64(z) + 2.5} \{NoAI:1b,NoGravity:1b\}")
+    rig.accept_pending(steve)
+    // It flies where his head's turned, which follows as he ticks.
+    rig.send(steve, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 15.0f32, flags: ON_GROUND }, State.Play))
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    rig.send(steve, use_item(sequence, -90.0f32, 15.0f32))
+    rig.tick_n(6)
+    let said = lines(mut rig)
+    let left = answer(mut rig, "execute if entity @e[type=firework_rocket]")
+    let whole = answer(mut rig, "execute if entity @e[type=pig,nbt=\{Health:10.0f\}]")
+    for kind in ["firework_rocket", "pig"] { rig.console("kill @e[type={kind}]") }
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    return "rocket {z}: {said} {left}, the pig {if whole.contains("passed") { "whole" } else { "hurt" }}"
+}
+
+// A spear that hits as hard as who holds it whatever their speed, and sets alight what it hurts.
+const SPEAR: str = #"{id:"minecraft:iron_spear",count:1,components:{"minecraft:enchantments":{"minecraft:fire_aspect":2},"minecraft:kinetic_weapon":{damage_multiplier:0.0f,damage_conditions:{max_duration_ticks:300}}}}"#
+
+// A zombie with a spear that runs along lane `z` at a villager behind the `kind` at `x`, till its
+// spear meets one of them: what's said, whether the `kind` burns and whether the villager's hurt.
+fn charged(rig: mut Rig, kind: str, x: i32, z: i32) -> String {
+    rig.console("fill {x - 5} -41 {z - 1} {x + 6} -41 {z + 1} stone")
+    rig.console("summon villager {x + 5}.5 -40 {z}.5 \{NoAI:1b\}")
+    rig.console("summon zombie {x - 4}.5 -40 {z}.5 \{equipment:\{mainhand:{SPEAR}\}\}")
+    var said = List<String>()
+    var hurt = false
+    for _ in 0..200 {
+        rig.tick_n(1)
+        said = lines(mut rig)
+        hurt = answer(mut rig, "execute if entity @e[type=villager,nbt=\{Health:20.0f\}]").contains("failed")
+        if hurt or not said.is_empty() { break }
+    }
+    let fire = answer(mut rig, "data get entity @e[type=probe:{kind},limit=1,x={x}.5,y=-39,z={z}.5,distance=..1] Fire")
+    for mob in ["zombie", "villager"] { rig.console("kill @e[type={mob}]") }
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    return "zombie {z}: {said} fire {fire.split(": ")[1]}, the villager {if hurt { "hurt" } else { "whole" }}"
+}
+
 // Has `wards` guard the blocks from z 40 on.
 fn guarded(rig: mut Rig, world: u64) {
     var guards = Guards()
@@ -140,27 +187,56 @@ fn scene(dir: String) {
     got.push(shot(mut rig, "wind_charge", 21))
     got.push(shot(mut rig, "llama_spit", 24))
 
+    // A shulker's bullet, no one's and a shulker's, which is gone whatever comes of its hit, and
+    // goes past what goes through blocks, which an arrow hits.
+    rig.console("summon shulker -8 -60 8 \{NoAI:1b,UUID:[I;0,0,0,7]\}")
+    for z in [33, 35, -15] { stands(mut rig, "crate", 6, z) }
+    stands(mut rig, "crate", 9, 37)
+    stands(mut rig, "shade", 6, 39)
+    rig.tick_n(3)
+    got.push(shot(mut rig, "shulker_bullet", 33))
+    got.push(shot(mut rig, "shulker_bullet", 35, ",Owner:[I;0,0,0,7]"))
+    for z in [37, -15, 13, 39] { got.push(shot(mut rig, "shulker_bullet", z)) }
+    got.push(shot(mut rig, "arrow", 39))
+
+    // A rocket, which bursts at what it hits and hurts only what's alive around it.
+    stands(mut rig, "crate", 6, 28)
+    got.push(rocketed(mut rig, steve, 28, 1))
+    got.push(rocketed(mut rig, steve, -12, 2))
+    got.push(rocketed(mut rig, steve, 6, 3))
+
+    // A mob's spear, whose doings after come only of a hit that's taken.
+    rig.console("time set midnight")
+    for (kind, x, z) in [("crate", 6, 3), ("crate", 9, 8), ("ghost", 6, 13)] {
+        stands(mut rig, kind, x, z, y: -39)
+        got.push(charged(mut rig, kind, x, z))
+    }
+
     // A hook, which stays in it and hurts nothing, and its line reeled in.
     rig.console(String("item replace entity Steve weapon.mainhand with minecraft:fishing_rod"))
     rig.console(String("setblock 2 -51 31 stone"))
     rig.console(String("tp Steve 2.5 -50 31.5 -90 15"))
     rig.accept_pending(steve)
     rig.tick_n(3)
-    rig.send(steve, use_item(1, -90.0f32, 15.0f32))
+    rig.send(steve, use_item(4, -90.0f32, 15.0f32))
     rig.tick_n(20)
     got.push("hook: {lines(mut rig)} {answer(mut rig, "execute as @e[type=fishing_bobber] at @s if entity @e[type=probe:crate,distance=..2]")}")
-    rig.send(steve, use_item(2, -90.0f32, 15.0f32))
+    rig.send(steve, use_item(5, -90.0f32, 15.0f32))
     rig.tick_n(2)
     got.push("reeled: {lines(mut rig)} {answer(mut rig, "data get entity @e[type=probe:crate,limit=1,x=6.5,y=-50,z=31.5,distance=..1] Motion[0] 10")}")
 
     // A spear, at the one within its reach.
-    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:iron_spear"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:iron_spear[enchantments=\{fire_aspect:2\}]"))
     got.push(jab(mut rig, steve, 31))
+    got.push(burning(mut rig, 31))
 
-    // One a guard keeps from both.
+    // One a guard keeps from them all.
     guarded(mut rig, world)
     got.push(shot(mut rig, "arrow", 41))
+    got.push(shot(mut rig, "shulker_bullet", 41))
     got.push(jab(mut rig, steve, 41))
+    stands(mut rig, "crate", 6, 45, y: -39)
+    got.push(charged(mut rig, "crate", 6, 45))
     stopped(mut rig)
     went(got, [
         "arrow 3: [entity let, 6 hurt 3.0 arrow by its attacker] Test failed",
@@ -176,18 +252,34 @@ fn scene(dir: String) {
         "entity.probe.crate has the following entity data: 100s",
         "wind_charge 21: [entity let, 6 hurt 1.0 wind_charge by a thing] Test failed",
         "llama_spit 24: [entity let] Test passed. Count: 1",
+        "shulker_bullet 33: [entity let, 6 hurt 4.0 mob_projectile by a thing] Test failed",
+        "shulker_bullet 35: [entity let, 6 hurt 4.0 mob_projectile by a thing of its attacker's] Test failed",
+        "shulker_bullet 37: [entity let, 9 hurt 4.0 mob_projectile by a thing] Test failed",
+        "shulker_bullet -15: [entity refused] Test passed. Count: 1",
+        "shulker_bullet 13: [] Test passed. Count: 1",
+        "shulker_bullet 39: [] Test passed. Count: 1",
+        "arrow 39: [entity let, 6 hurt 3.0 arrow by its attacker] Test failed",
+        "rocket 28: [entity let] Test failed, the pig hurt",
+        "rocket -12: [entity refused] Test passed. Count: 1, the pig whole",
+        "rocket 6: [] Test passed. Count: 1, the pig whole",
+        "zombie 3: [6 hurt 3.0 spear by its attacker] fire 160s, the villager whole",
+        "zombie 8: [9 hurt 3.0 spear by its attacker] fire 0s, the villager whole",
+        "zombie 13: [] fire 0s, the villager hurt",
         "hook: [entity let] Test passed. Count: 1",
         "reeled: [] Motion[0] on entity.probe.crate after scale factor of 10.00 is -4",
         "spear 31: [6 hurt 3.0 spear by its attacker]",
+        "entity.probe.crate has the following entity data: 160s",
         "arrow 41: [entity let] Test passed. Count: 1",
+        "shulker_bullet 41: [entity let] Test failed",
         "spear 41: []",
+        "zombie 45: [] fire 0s, the villager hurt",
     ])
 }
 
 const APART: i32 = 1024
 
-// Two players far apart, each with crates an arrow and a snowball of their own region hit, and one
-// that an arrow of the other region hits.
+// Two players far apart, each with crates an arrow, a snowball and a shulker's bullet of their own
+// region hit, and two that an arrow and a bullet of the other region hit.
 fn split(dir: String) {
     let threads = case_workers()
     set_workers(threads)
@@ -205,26 +297,29 @@ fn split(dir: String) {
     _ = lines(mut rig)
     var got = List<String>()
     for x in [0, APART] {
-        for z in [3, -3, 7, 9] { stands(mut rig, "crate", x + 6, z) }
+        for z in [3, -3, 7, 9, 11, 13] { stands(mut rig, "crate", x + 6, z) }
         stands(mut rig, "ghost", x + 6, 5)
         for z in [3, -3, 5] { rig.console("summon arrow {x + 2}.5 -49.5 {f64(z) + 0.5} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}") }
-        rig.console("summon snowball {x + 2}.5 -49.5 9.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
-        // Moved between two ticks, so it's still the other region's as it hits.
-        rig.console("summon arrow {x + 8}.5 -40 7.5 \{NoGravity:1b,Tags:[\"over{x}\"]\}")
+        for (kind, z) in [("snowball", 9), ("shulker_bullet", 11)] { rig.console("summon {kind} {x + 2}.5 -49.5 {z}.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}") }
+        // Moved between two ticks, so they're still the other region's as they hit.
+        for (kind, z) in [("arrow", 7), ("shulker_bullet", 13)] { rig.console("summon {kind} {x + 8}.5 -40 {z}.5 \{NoGravity:1b,Tags:[\"over{x}\"]\}") }
     }
     rig.tick_n(6)
     got.push("own {lines(mut rig)}")
     for x in [0, APART] {
-        rig.console("tp @e[tag=over{x}] {APART - x + 4}.5 -49.5 7.5")
-        rig.console("data merge entity @e[tag=over{x},limit=1] \{Motion:[4d,0d,0d]\}")
+        for (kind, z) in [("arrow", 7), ("shulker_bullet", 13)] {
+            rig.console("tp @e[type={kind},tag=over{x}] {APART - x + 4}.5 -49.5 {z}.5")
+            rig.console("data merge entity @e[type={kind},tag=over{x},limit=1] \{Motion:[4d,0d,0d]\}")
+        }
     }
     rig.tick_n(2)
-    got.push("across {lines(mut rig)} {answer(mut rig, "execute if entity @e[type=arrow,tag=over0]")}")
+    got.push("across {lines(mut rig)} {answer(mut rig, "execute if entity @e[tag=over0]")}")
     write_text(join(dir, "split-{threads}.txt"), got.join("\n"))!
     stopped(mut rig)
-    let near = "entity let, 6 hurt 3.0 arrow by its attacker, entity refused, entity let, 6 hurt 0.0 thrown by a thing"
-    let over = "6 hurt 8.0 arrow by its attacker"
-    let want: List<String> = ["own [{near}, {near}]", "across [entity let, entity let, {over}, {over}] Test failed"]
+    let ball = "6 hurt 4.0 mob_projectile by a thing"
+    let near = "entity let, 6 hurt 3.0 arrow by its attacker, entity refused, entity let, 6 hurt 0.0 thrown by a thing, entity let, {ball}"
+    let over = "6 hurt 8.0 arrow by its attacker, {ball}"
+    let want: List<String> = ["own [{near}, {near}]", "across [entity let, entity let, entity let, entity let, {over}, {over}] Test failed"]
     assert(got == want, "went:\n{got.join("\n")}")
 }
 
