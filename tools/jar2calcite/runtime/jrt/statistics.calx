@@ -1,0 +1,202 @@
+module jrt.statistics
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, STATISTIC_TYPE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entity_host.{act, look, saved_count}
+import jrt.enums_bukkit.{constant_name, key_text, known, new_key}
+import jrt.game.{need}
+import jrt.players.{uuid_of}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What a player has done, which the server counts. Bukkit's `Statistic` has names of its own for what
+// Minecraft has in `minecraft:custom`, and one for each of its other kinds, which are about an item, a
+// block or a type of entity.
+
+/// Those whose name isn't Minecraft's in capitals.
+const NAMES: [(str, str); 23] = [
+    ("ARMOR_CLEANED", "clean_armor"),
+    ("BANNER_CLEANED", "clean_banner"),
+    ("DROP_COUNT", "drop"),
+    ("CAKE_SLICES_EATEN", "eat_cake_slice"),
+    ("ITEM_ENCHANTED", "enchant_item"),
+    ("CAULDRON_FILLED", "fill_cauldron"),
+    ("DISPENSER_INSPECTED", "inspect_dispenser"),
+    ("DROPPER_INSPECTED", "inspect_dropper"),
+    ("HOPPER_INSPECTED", "inspect_hopper"),
+    ("BEACON_INTERACTION", "interact_with_beacon"),
+    ("BREWINGSTAND_INTERACTION", "interact_with_brewingstand"),
+    ("CRAFTING_TABLE_INTERACTION", "interact_with_crafting_table"),
+    ("FURNACE_INTERACTION", "interact_with_furnace"),
+    ("CHEST_OPENED", "open_chest"),
+    ("ENDERCHEST_OPENED", "open_enderchest"),
+    ("SHULKER_BOX_OPENED", "open_shulker_box"),
+    ("NOTEBLOCK_PLAYED", "play_noteblock"),
+    ("RECORD_PLAYED", "play_record"),
+    ("PLAY_ONE_MINUTE", "play_time"),
+    ("FLOWER_POTTED", "pot_flower"),
+    ("TRAPPED_CHEST_TRIGGERED", "trigger_trapped_chest"),
+    ("NOTEBLOCK_TUNED", "tune_noteblock"),
+    ("CAULDRON_USED", "use_cauldron"),
+]
+
+/// Minecraft's kind of one that's about an item, a block or a type of entity.
+fn kind_of(name: String) -> str? {
+    return match name {
+        "BREAK_ITEM" => some("minecraft:broken"),
+        "CRAFT_ITEM" => some("minecraft:crafted"),
+        "DROP" => some("minecraft:dropped"),
+        "PICKUP" => some("minecraft:picked_up"),
+        "USE_ITEM" => some("minecraft:used"),
+        "MINE_BLOCK" => some("minecraft:mined"),
+        "KILL_ENTITY" => some("minecraft:killed"),
+        "ENTITY_KILLED_BY" => some("minecraft:killed_by"),
+        _ => none,
+    }
+}
+
+fn type_word(name: String) -> str {
+    return match name {
+        "MINE_BLOCK" => "BLOCK",
+        "KILL_ENTITY" | "ENTITY_KILLED_BY" => "ENTITY",
+        _ => if kind_of(name) == none { "UNTYPED" } else { "ITEM" },
+    }
+}
+
+//@ org/bukkit/Statistic.getType()Lorg/bukkit/Statistic$Type;
+pub fn get_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try constant_name(vm, this)
+    return known(mut vm, STATISTIC_TYPE, type_word(name))
+}
+
+//@ org/bukkit/Statistic.isSubstatistic()Z
+pub fn is_part(vm: Vm, this: Ref) -> bool ! Thrown {
+    return kind_of(try constant_name(vm, this)) != none
+}
+
+//@ org/bukkit/Statistic.isBlock()Z
+pub fn is_block(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try constant_name(vm, this)) == "MINE_BLOCK"
+}
+
+//@ org/bukkit/Statistic.getKey()Lorg/bukkit/NamespacedKey;
+pub fn get_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try constant_name(vm, this)
+    return new_key(mut vm, "minecraft", name.to_lower_root())
+}
+
+// The counts.
+
+/// A count's kind and what it's of, as the server has them, or an exception where a plugin asks for
+/// something the statistic isn't about. `takes` is what the call has with it: `nothing`, a `material`
+/// or an `entity`'s type.
+fn place_of(vm: mut Vm, statistic: Ref, takes: str, of: Ref) -> (String, String) ! Thrown {
+    try need(mut vm, statistic, "Statistic cannot be null")
+    let name = try constant_name(vm, statistic)
+    let is_of = type_word(name)
+    if takes == "nothing" {
+        if is_of != "UNTYPED" {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Must supply additional parameter for this statistic")
+        }
+        let named = if let n = NAMES.find(|n| name == n.0) { String(n.1) } else { name.to_lower_root() }
+        return (String("minecraft:custom"), "minecraft:{named}")
+    }
+    if takes == "material" {
+        try need(mut vm, of, "Material cannot be null")
+        if is_of != "BLOCK" and is_of != "ITEM" {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "This statistic does not take a Material parameter")
+        }
+    } else {
+        try need(mut vm, of, "EntityType cannot be null")
+        if is_of != "ENTITY" {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "This statistic does not take an EntityType parameter")
+        }
+    }
+    let key = try key_text(vm, of)
+    return (String(kind_of(name) ?? "minecraft:custom"), key)
+}
+
+fn count_at(vm: Vm, this: Ref, at: (String, String)) -> i32 ! Thrown {
+    let who = try uuid_of(vm, this)
+    if not vm.host.is_online(who) {
+        return saved_count(vm.host, who, at.0, at.1)
+    }
+    let said = look(vm.host, who, "get_stat", [("kind", Tag.String(at.0.copy())), ("value", Tag.String(at.1.copy()))]) else return 0
+    return i32.wrap((said.get("count") ?? Tag.End).as_int() ?? 0)
+}
+
+fn put_count(vm: mut Vm, this: Ref, at: (String, String), to: i32) ! Thrown {
+    if to < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Value must be greater than or equal to 0")
+    }
+    let who = try uuid_of(vm, this)
+    if not vm.host.is_online(who) {
+        // Their file is the server's to write, and only while they're here.
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't change a statistic of a player who isn't on the server")
+    }
+    _ = act(mut vm.host, who, "stat", [("kind", Tag.String(at.0.copy())), ("value", Tag.String(at.1.copy())), ("count", Tag.Int(to))])
+}
+
+fn change(vm: mut Vm, this: Ref, at: (String, String), by: i32, adds: bool) ! Thrown {
+    if by <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Amount must be greater than 0")
+    }
+    let had = try count_at(vm, this, at)
+    try put_count(mut vm, this, at, i32.wrap(i64(had) + (if adds { i64(by) } else { -i64(by) })))
+}
+
+//@ org/bukkit/OfflinePlayer.getStatistic(Lorg/bukkit/Statistic;)I
+pub fn get_plain(vm: mut Vm, this: Ref, statistic: Ref) -> i32 ! Thrown {
+    let at = try place_of(mut vm, statistic, "nothing", NULL)
+    return try count_at(vm, this, at)
+}
+
+//@ org/bukkit/OfflinePlayer.getStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/Material;)I = material
+//@ org/bukkit/OfflinePlayer.getStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/entity/EntityType;)I = entity
+pub fn get_of(vm: mut Vm, takes: str, this: Ref, statistic: Ref, of: Ref) -> i32 ! Thrown {
+    let at = try place_of(mut vm, statistic, takes, of)
+    return try count_at(vm, this, at)
+}
+
+//@ org/bukkit/OfflinePlayer.setStatistic(Lorg/bukkit/Statistic;I)V
+pub fn set_plain(vm: mut Vm, this: Ref, statistic: Ref, to: i32) ! Thrown {
+    let at = try place_of(mut vm, statistic, "nothing", NULL)
+    try put_count(mut vm, this, at, to)
+}
+
+//@ org/bukkit/OfflinePlayer.setStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/Material;I)V = material
+//@ org/bukkit/OfflinePlayer.setStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/entity/EntityType;I)V = entity
+pub fn set_of(vm: mut Vm, takes: str, this: Ref, statistic: Ref, of: Ref, to: i32) ! Thrown {
+    let at = try place_of(mut vm, statistic, takes, of)
+    try put_count(mut vm, this, at, to)
+}
+
+//@ org/bukkit/OfflinePlayer.incrementStatistic(Lorg/bukkit/Statistic;)V = more
+//@ org/bukkit/OfflinePlayer.decrementStatistic(Lorg/bukkit/Statistic;)V = less
+pub fn step_plain(vm: mut Vm, way: str, this: Ref, statistic: Ref) ! Thrown {
+    try step_plain_by(mut vm, way, this, statistic, 1)
+}
+
+//@ org/bukkit/OfflinePlayer.incrementStatistic(Lorg/bukkit/Statistic;I)V = more
+//@ org/bukkit/OfflinePlayer.decrementStatistic(Lorg/bukkit/Statistic;I)V = less
+pub fn step_plain_by(vm: mut Vm, way: str, this: Ref, statistic: Ref, by: i32) ! Thrown {
+    let at = try place_of(mut vm, statistic, "nothing", NULL)
+    try change(mut vm, this, at, by, way == "more")
+}
+
+//@ org/bukkit/OfflinePlayer.incrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/Material;)V = material more
+//@ org/bukkit/OfflinePlayer.decrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/Material;)V = material less
+//@ org/bukkit/OfflinePlayer.incrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/entity/EntityType;)V = entity more
+//@ org/bukkit/OfflinePlayer.decrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/entity/EntityType;)V = entity less
+pub fn step_of(vm: mut Vm, what: str, this: Ref, statistic: Ref, of: Ref) ! Thrown {
+    try step_of_by(mut vm, what, this, statistic, of, 1)
+}
+
+//@ org/bukkit/OfflinePlayer.incrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/Material;I)V = material more
+//@ org/bukkit/OfflinePlayer.decrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/Material;I)V = material less
+//@ org/bukkit/OfflinePlayer.incrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/entity/EntityType;I)V = entity more
+//@ org/bukkit/OfflinePlayer.decrementStatistic(Lorg/bukkit/Statistic;Lorg/bukkit/entity/EntityType;I)V = entity less
+pub fn step_of_by(vm: mut Vm, what: str, this: Ref, statistic: Ref, of: Ref, by: i32) ! Thrown {
+    let at = try place_of(mut vm, statistic, if what.starts_with("material") { "material" } else { "entity" }, of)
+    try change(mut vm, this, at, by, what.ends_with("more"))
+}
