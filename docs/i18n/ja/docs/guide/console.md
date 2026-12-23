@@ -49,7 +49,7 @@ CPU は 80% 以上で黄・95% 以上で赤、RAM は使用できる量の 80% �
 - **`test`**：バニラにある 2 種類のテスト、ファンクションテストとブロックベースのテストを実行します。それ以外の種類のテストは、Calcite がまだ実行できないテストとして失敗します。
 - **`version`**：最後に Calcite のビルドの行が加わります。リリース（または開発ビルドであること）、コミット、プラットフォームを示します。
 
-Calcite 独自のコマンドはバニラのコマンドの後に並びます。`gmc` などの短縮形、`flyspeed`、`dimension`、`language`、`tps`、`mspt`、`health` には権限レベル 2、`profile` にはレベル 3、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`plugin` にはレベル 4 が必要です。
+Calcite 独自のコマンドはバニラのコマンドの後に並びます。`gmc` などの短縮形、`flyspeed`、`dimension`、`language`、`tps`、`mspt`、`health` には権限レベル 2、`profile` にはレベル 3、`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`plugin` にはレベル 4 が必要です。
 
 | コマンド | 内容 |
 | --- | --- |
@@ -58,6 +58,7 @@ Calcite 独自のコマンドはバニラのコマンドの後に並びます。
 | `mspt` | 10 秒、1 分、5 分間のティック時間（平均、p50、p95、p99、最大）と、時間のかかったティックフェーズ |
 | `health` | サーバーの状態の一覧：TPS、MSPT、CPU、RAM、ディメンションごとの数、ワーカーのキュー、ラグスパイク |
 | `profile ...` | 内蔵プロファイラー：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（[プロファイリング](profiling.md)） |
+| `diag [full]` | 問題の調査に必要な情報を 1 つのファイルに書き出します：バージョン、マシン、設定、ティック、直近のクラッシュレポート、ログの末尾、プロファイル（[調査用のファイル](profiling.md#a-file-to-hand-over)） |
 | `pregen ...` | 指定範囲のチャンクを事前に生成します（[チャンクの事前生成](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | サーバーを再起動します。可能な場合はプレイヤーの接続を維持します。`restart into` を使えるのはコンソールと、`restart-into-from-rcon=true` の場合の RCON だけです（[ホットリスタート](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 同じ Minecraft バージョンの最新ビルドをインストールする、新しいビルドがあるかどうかを表示する、または 1 つ前のビルドに戻します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |

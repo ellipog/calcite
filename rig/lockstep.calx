@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --raids | --trades | --regroup]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --raids | --trades | --whole-world | --regroup]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -50,6 +50,12 @@ module rig.lockstep
 // walks (CAL-2075). The replay runs the plugin again, and has to send each fake entity's packets
 // with the same network IDs on the same ticks.
 //
+// --whole-world runs one session with a plugin granted `whole_world` from WHOLE below over bots far
+// enough apart for a region each, recorded with the regions live on `--pool` workers and replayed on
+// one worker and on `--pool`, comparing raw packets (CAL-2839). Its timer, tasks and events read,
+// move, build by and spawn next to every bot from whichever region they run for. It's a
+// WebAssembly module, so it needs wasm-ld, and Wasmtime beside the server or in CALCITE_WASMTIME.
+//
 // --combat runs three sessions with combat providers loaded instead, each in a new world on
 // `--workers` (CAL-2186), beside a mob AI wrap that hurts its own mob in about one `act` in 32,
 // so there are hits whatever the bots meet: a `*` wrap handing each op on with
@@ -59,7 +65,7 @@ module rig.lockstep
 // block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
 // may be disabled, and each has to have logged that it was called.
 //
-// --regroup runs one session on a flat world with live region actors, recorded on `--pool` workers
+// --regroup runs one session on a flat world with `parallel-regions` on, recorded on `--pool` workers
 // and replayed on one and on `--pool`, comparing raw packets (CAL-1585). The bots stand in three
 // groups 1,024 blocks apart, each beside an observer clock driving a piston, a lamp and a dispenser of
 // arrows, and beside mobs that hunt each other. Every second and a half the console sends two of the
@@ -784,6 +790,161 @@ pub fn churn(ctx: RegionCtx, captures: List<u8>) ! AbiError {
 }
 "#
 
+/// A plugin granted `whole_world` (CAL-2839), whose timer, tasks and events reach every bot from
+/// wherever they run: it reads where each is, lights and darkens a block over the next one's
+/// head, sends it a pig every third time and takes the last one back, moves one bot now and then,
+/// hurts one, and refuses every other hit. Now and then it keeps a file in its data folder, tells a
+/// bot what the file holds and what Bukkit called the world, and makes chunks nobody has been to. It
+/// counts the animals they come with, then spawns pigs beside them and counts them all: those whose
+/// entity IDs went to somebody else would be gone in a replay just the same. What it does hangs on its random stream, so a
+/// replay that called it otherwise would part from the recording at once.
+const WHOLE: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, ServerCtx, Uuid, Vec3, World}
+import calcite.attrs.{Owner, every, on, plugin, session, task}
+import calcite.kit.{Event, TaskOn, Text}
+
+@plugin(id: "lockstep_whole")
+pub struct LockstepWhole {
+    round: Round
+    hear: Hear
+    turn: Turn
+    moved: Moved
+    hurt: Hurt
+}
+
+@session(per: Owner.Global)
+pub struct Round {
+    pub runs: i32 = 0
+    pub moves: i32 = 0
+    pub hits: i32 = 0
+    pub animals: i32 = 0
+    pub most: i64 = 0
+    pub least: i64 = 0
+}
+
+@every(10)
+pub fn turn(ctx: ServerCtx) ! AbiError {
+    var r = try Round.of(ctx)
+    r.runs += 1
+    let players = try ctx.server_players()
+    if players.is_empty() { return }
+    if r.most != 0 or r.least != 0 {
+        if let ok(old) = ctx.entity_by_uuid(Uuid { most: u64.wrap(r.most), least: u64.wrap(r.least) }) {
+            if r.runs % 3 == 2 { try ctx.entity_remove(old) }
+        }
+    }
+    let lit = try ctx.block_state_resolve(if r.runs % 2 == 0 { "minecraft:glowstone" } else { "minecraft:air" })
+    for i in 0..players.len() {
+        let next = Player { raw: players[(i + 1) % players.len()].player }
+        let at = try ctx.player_location(next)
+        let w = World { raw: at.world }
+        let over = BlockPos { x: i32.saturate(at.x.floor()), y: i32.saturate(at.y.floor()) + 6, z: i32.saturate(at.z.floor()) }
+        // Its chunk may not have come yet.
+        if let ok = ctx.block_set(w, over, lit, 3) {
+            if (try ctx.block_get(w, over)) != lit { try ctx.log(LOG_LEVEL_INFO, "whole world lost a block") }
+        }
+        if i == 0 and r.runs % 3 == 0 {
+            let pig = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
+            if let ok(e) = ctx.entity_spawn(w, pig, Vec3 { x: at.x + 1.0, y: at.y, z: at.z }, []) {
+                let s = try ctx.entity_snapshot(e)
+                r.most = i64.wrap(s.uuid_most)
+                r.least = i64.wrap(s.uuid_least)
+            }
+        }
+    }
+    let pick = Player { raw: players[usize.wrap((try ctx.random_u64()) % u64(players.len()))].player }
+    if r.runs % 4 == 0 {
+        var to = try ctx.player_location(pick)
+        to.y += 0.5
+        if let err(_) = ctx.player_teleport(pick, to) { try ctx.log(LOG_LEVEL_INFO, "whole world couldn't move a bot") }
+    }
+    if r.runs % 5 == 0 {
+        let generic = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+        if let ok(e) = ctx.player_entity(pick) { try ctx.entity_damage(e, 1.0f32, generic, none) }
+    }
+    var kept = String()
+    if r.runs % 6 == 0 {
+        let overworld = try ctx.world_by_name("minecraft:overworld")
+
+        _ = try ctx.data_folder_make("")
+        try ctx.data_folder_append("rounds.txt", "{r.runs} ".to_bytes())
+        let id = try ctx.world_uuid(overworld)
+        kept = " kept {String.from_utf8(try ctx.data_folder_read("rounds.txt")) ?? "?"}in {id.most} {id.least}"
+        try ctx.log(LOG_LEVEL_INFO, "whole world{kept}")
+    }
+    if r.runs >= 6 and r.runs % 6 < 2 {
+        let overworld = try ctx.world_by_name("minecraft:overworld")
+        let row = 124 + r.runs / 6 * 2
+        let pigs = r.runs % 6 == 1
+        for cx in FIRST..FIRST + 6 {
+            let (x, z) = (cx * 16 + 8, row * 16 + 8)
+            if pigs {
+                _ = try ctx.entity_spawn(overworld, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig"), Vec3 { x: f64(x), y: 200.0, z: f64(z) }, [])
+            } else {
+                if not (try ctx.chunk_load(overworld, cx, row)) { try ctx.log(LOG_LEVEL_INFO, "whole world couldn't load a chunk") }
+                try ctx.terrain_request(overworld, x, z)
+            }
+        }
+        _ = try Hear.after(ctx, TaskOn.Player(pick), 8, 0, (if pigs { "count {row} {r.animals + 6}" } else { "count {row}" }).to_bytes())
+    }
+    _ = try Hear.after(ctx, TaskOn.Player(pick), 3, 0, "{r.runs}{kept}".to_bytes())
+    if r.runs % 20 == 0 { try ctx.log(LOG_LEVEL_INFO, "whole world run {r.runs} moves {r.moves} hits {r.hits}") }
+    try r.put(ctx)
+}
+
+// The chunk X the plugin makes chunks from.
+const FIRST: i32 = 257
+
+// The six of them in the row `cz`, from the ground up.
+fn made(cz: i32) -> BlockBox {
+    return BlockBox { min_x: FIRST * 16, min_y: -64, min_z: cz * 16, max_x: FIRST * 16 + 95, max_y: 319, max_z: cz * 16 + 15 }
+}
+
+@task
+pub fn hear(ctx: ServerCtx, captures: List<u8>) ! AbiError {
+    let line = String.from_utf8(captures.copy()) else return
+    if line.starts_with("count ") {
+        let said = line.split(" ")
+        let there = (try ctx.entities_in_box(try ctx.world_by_name("minecraft:overworld"), made(i32.parse(said[1]) ?? 0))).len()
+        if said.len() == 2 {
+            var r = try Round.of(ctx)
+            r.animals = i32.wrap(there)
+            try r.put(ctx)
+        } else {
+            try ctx.log(LOG_LEVEL_INFO, if "{there}" == said[2] { "whole world counted {there} with its pigs" } else { "whole world lost some of {said[2]} animals: {there} in row {said[1]}" })
+        }
+        return
+    }
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        let at = try ctx.player_location(p)
+        try ctx.player_send(p, try Text.plain("{line} {at.x} {at.z}").component(ctx), true)
+    }
+}
+
+@on("player_move")
+pub fn moved(ctx: ServerCtx, _e: Event) ! AbiError {
+    var r = try Round.of(ctx)
+    r.moves += 1
+    try r.put(ctx)
+}
+
+@on("entity_damage")
+pub fn hurt(ctx: ServerCtx, _e: Event) ! AbiError {
+    var r = try Round.of(ctx)
+    r.hits += 1
+    if r.hits % 2 == 0 { try Event.cancel(ctx, true) }
+    try r.put(ctx)
+}
+"#
+
+const WHOLE_ID: str = "lockstep_whole"
+
+// What Bukkit left in the world's `uid.dat`, 16 bytes, as the recording's plugin reads it. It's gone
+// before the replays, which have to say the same. So is what the data folder held as it started.
+const WHOLE_UID: str = "Lockstep's world"
+const WHOLE_KEPT: str = "whole world kept 6 in 5507730182447064432 2842651487143881828"
+
 // What the server logs as it loads the fake entity plugin, as the plugin shows a bot its fake
 // entities, as a call of the plugin's fails, and as its host disables it.
 const VIRTUAL_LOADED: str = "Loaded plugin lockstep_virtual "
@@ -931,6 +1092,30 @@ fn virtual_world(world: String) {
     put(path.join(plugins, "capabilities.toml"), "[plugins.{VIRTUAL_ID}]\ngrant = [\"events\", \"persistence\", \"virtual\"]\n")
 }
 
+/// Puts the whole-world plugin in the world folder's plugins as a WebAssembly module, built with
+/// `calx`, granted what it asks for, and makes the bots operators, as `plugin_world` does
+/// (CAL-2839).
+fn whole_plugin_world(world: String, bots: i64, calx: String) {
+    let plugins = path.join(world, "plugins")
+    made(plugins.copy())
+    let source = path.join(build_dir(), "whole-world-plugin")
+    if exists(source.copy()) {
+        if let err(e) = remove_dir_all(source.copy()) { die("lockstep: clearing {source}: {e}") }
+    }
+    made(source.copy())
+    let sdk = path.join(root(), "plugins/sdk").replace("\\", "/")
+    put(path.join(source, "calx.toml"), "[package]\nname = \"{WHOLE_ID}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")
+    put(path.join(source, "{WHOLE_ID}.calx"), String(WHOLE))
+    let made_it = Command.new(calx).args([String("build"), String("--target"), String("wasm32"), "{WHOLE_ID}.calx", String("-o"), path.join(plugins, "{WHOLE_ID}.wasm")]).dir(source).output()!
+    if not made_it.status.success() { die("lockstep: building the whole-world plugin:\n{made_it.text()}{made_it.error_text()}") }
+    let caps = "\"events\", \"persistence\", \"world_write\", \"whole_world\", \"data_folder\""
+    put(path.join(plugins, "{WHOLE_ID}.toml"), "id = \"{WHOLE_ID}\"\nversion = \"1.0.0\"\napi_version = \"1.20\"\ndata_folder = \"Rounds\"\ncapabilities = [{caps}]\n")
+    put(path.join(plugins, "capabilities.toml"), "[plugins.{WHOLE_ID}]\ngrant = [{caps}]\n")
+    var names = List<String>()
+    for i in 0..bots { names.push("bot{i}") }
+    put(path.join(world, "ops.json"), players_json(names, true))
+}
+
 /// Makes a new world folder.
 fn prepare(world: String) {
     if exists(world) {
@@ -968,8 +1153,8 @@ fn free_port() -> i64 {
 
 /// Writes the server's settings in the world folder, for a session whose players see `view`
 /// chunks, the server on `port`, building and trusting the source of the plugins `loaded` says
-/// where there are any.
-fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, flat_world: bool) {
+/// where there are any, with `parallel-regions` on if `by_region`.
+fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, flat_world: bool, by_region: bool) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
     // as vanilla does (CAL-507).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
@@ -993,7 +1178,7 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, 
             plugin.push_str("plugin-tick-budget-ms=1000\n")
         }
     }
-    put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\n{plugin}")
+    put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\nparallel-regions={by_region}\n{plugin}")
 }
 
 /// The lines of a program's output, without the blank ones at its ends, as Python's
@@ -1050,7 +1235,7 @@ fn left_lines(lines: List<String>) -> String {
 fn plugin_lines(lines: List<String>) -> String {
     var named = List<String>()
     for line in lines {
-        if line.contains(VIRTUAL_ID) {
+        if line.contains(VIRTUAL_ID) or line.contains(WHOLE_ID) {
             named.push(line.copy())
         }
     }
@@ -1069,7 +1254,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(SHIELD) or line.contains(SWEEP) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK) or line.contains(PATH_FOUND) or line.contains(PATH_PRICED) or line.contains(RAID_WAVE_MARK) or line.contains(PATH_MULTI)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(WHOLE_ID) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(SHIELD) or line.contains(SWEEP) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK) or line.contains(PATH_FOUND) or line.contains(PATH_PRICED) or line.contains(RAID_WAVE_MARK) or line.contains(PATH_MULTI)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -1203,8 +1388,8 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     if args.raw {
         srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", if args.physics or args.trades or args.pathfinding { 1 } else { args.pool })
     }
-    if args.actors {
-        srv_cmd = srv_cmd.args(["--live-region-actors"])
+    if args.regroup {
+        srv_cmd = srv_cmd.env(String("CALCITE_REGION_REPORT"), String("1"))
     }
     if ci_role {
         srv_cmd = srv_cmd.env(String("CALCITE_CI_ROLE"), String("server"))
@@ -1220,6 +1405,8 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
         p.kill()
         die("lockstep: the server didn't say it was ready:\n{last(lines, 20)}")
     }
+    // A server that starts in a folder with only this in it would take it for somebody else's.
+    if args.whole_world { put(path.join(world, "world/uid.dat"), String(WHOLE_UID)) }
     if args.spawning {
         if let err(e) = p.write_text("tick rate 10\ngamerule random_tick_speed 0\ngamerule advance_time false\ntime set 18000\n") {
             p.kill()
@@ -1536,14 +1723,11 @@ fn mob_lines(lines: List<String>, layers: List<String>) -> List<String> {
     return out
 }
 
-fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?, packet_dump: str = "", pool: i64 = 1, actors: bool = false, mob_layers: List<String> = []) -> (bool, List<String>, bool, List<String>) {
+fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?, packet_dump: str = "", pool: i64 = 1, mob_layers: List<String> = []) -> (bool, List<String>, bool, List<String>) {
     let name = path.file_name(log) ?? log.copy()
     var cmd = Command.new(server).args(["--replay", "recordings/{name}"]).dir(world)
     if not packet_dump.is_empty() {
         cmd = with_packet_dump(cmd, packet_dump, pool)
-    }
-    if actors {
-        cmd = cmd.args(["--live-region-actors"])
     }
     if ci_role {
         cmd = cmd.env(String("CALCITE_CI_ROLE"), String("server"))
@@ -1642,7 +1826,7 @@ struct Args {
     pool: i64 = 4
     /// Teleport a bot away from spawn to exercise a split logical layout.
     split: bool = false
-    /// Enable read-only live region actors in the recording and replays.
+    /// Record with `parallel-regions` on, which the replays take from the recording.
     actors: bool = false
     /// How many sessions are recorded and replayed, each carrying on in the world the last left.
     sessions: i64 = 2
@@ -1684,6 +1868,9 @@ struct Args {
     fluid_rules: bool = false
     /// Runs a trade wrapper over a working villager's offer generation.
     trades: bool = false
+    /// Runs a plugin granted `whole_world` over bots in regions of their own, on `--pool` workers,
+    /// and compares raw packets with replays on one and on `--pool`.
+    whole_world: bool = false
     /// Sends groups of bots together and apart, so busy regions join and part, on `--pool` workers,
     /// and compares raw packets with replays on one and on `--pool`.
     regroup: bool = false
@@ -1705,6 +1892,7 @@ fn mode_world_name(args: Args) -> String {
     if args.pathfinding { return String("world-pathfinding") }
     if args.fluid_rules { return String("world-fluid-rules") }
     if args.trades { return String("world-trades") }
+    if args.whole_world { return String("world-whole-world") }
     if args.regroup { return String("world-regroup") }
     if args.portal_riders { return String("world-portal-riders") }
     return String("world")
@@ -1757,11 +1945,11 @@ pub fn main() {
     }
     let world = if let wd = args.work_dir { given(wd.copy()) } else { path.join(build_dir(), mode_world_name(args)) }
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.raids, args.trades, args.regroup, args.portal_riders] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.raids, args.trades, args.whole_world, args.regroup, args.portal_riders] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning, --raids, --trades, --regroup and --portal-riders are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning, --raids, --trades, --whole-world, --regroup and --portal-riders are separate checks; run them one at a time")
     }
     if args.portal_riders {
         portal_riders(server, world, ci_role, args.workers)
@@ -1890,6 +2078,19 @@ pub fn main() {
         check(server, swarm, world, args, 1, args.workers, 5, ci_role, some(loaded))
         return
     }
+    if args.whole_world {
+        if args.bots < 2 or args.pool < 2 { die("lockstep: --whole-world needs --bots >= 2 and --pool >= 2") }
+        var whole = args.copy()
+        whole.raw = true
+        whole.split = true
+        whole.actors = true
+        fresh(world.copy(), whole)
+        let loaded = Loaded { calx: find_calx(), ids: [String(WHOLE_ID)], terrain: false }
+        whole_plugin_world(world.copy(), args.bots, loaded.calx)
+        check(server, swarm, world, whole, 1, args.workers, 5, ci_role, some(loaded))
+        println("same: a whole-world plugin over regions of their own, recorded on {args.pool} workers and replayed on one and {args.pool}")
+        return
+    }
     if args.regroup {
         if args.bots < 3 or args.pool < 2 { die("lockstep: --regroup needs --bots >= 3 and --pool >= 2") }
         var regroup = args.copy()
@@ -1974,7 +2175,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         hooks = l.hooks
         virtual = l.virtual
         block_rules = l.block_rules
-        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning and not args.raids and not args.trades and not args.pathfinding { layers = l.ids.copy() }
+        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning and not args.raids and not args.trades and not args.pathfinding and not args.whole_world { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1983,7 +2184,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning or args.regroup)
+    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning or args.regroup, args.actors)
     var began = unsafe { Instant.now() }
     let mob_layers = if args.mob_ai { layers.copy() } else { [] }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
@@ -2062,6 +2263,10 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         if showed != started {
             die("lockstep: session {session}: the fake entity plugin showed {showed} of {started} bots their fake entities:\n{last(server_lines, 40)}")
         }
+    }
+    // It has run, and both a hit it let through and one it refused came.
+    if args.whole_world and (not server_lines.any(|line| line.contains("whole world run ") and not line.contains(" hits 0") and not line.ends_with(" hits 1")) or server_lines.any(|line| line.contains(DISABLED) or line.contains("Plugin {WHOLE_ID} failed") or line.contains("whole world lost") or line.contains("whole world couldn't")) or not server_lines.any(|line| line.contains("whole world counted ") and not line.contains("counted 6 "))) {
+        die("lockstep: the whole-world plugin did not run successfully:\n{plugin_lines(server_lines)}\n{last(server_lines, 40)}")
     }
     if args.regroup { check_regrouped(server_lines) }
     if args.spawning {
@@ -2155,8 +2360,12 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             die("lockstep: the redstone rule did not stay active:\n{last(server_lines, 40)}")
         }
     }
+    if args.whole_world {
+        if not server_lines.any(|line| line.contains(WHOLE_KEPT)) { die("lockstep: the whole-world plugin didn't read what it kept, or the world's own ID:\n{plugin_lines(server_lines)}") }
+        put(path.join(world, "world/uid.dat"), String("Another world ID"))
+    }
     began = unsafe { Instant.now() }
-    let (same, tail, replay_disabled, replay_logs) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, actors: args.actors, mob_layers: mob_layers.copy())
+    let (same, tail, replay_disabled, replay_logs) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, mob_layers: mob_layers.copy())
     let replayed = unsafe { Instant.now() }.secs_since(began)
     let size = match metadata(log.copy()) {
         ok(m) => f64.nearest(m.size) / 1048576.0,
@@ -2203,7 +2412,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         check_topology(server_lines, if args.physics or args.trades or args.pathfinding { 1 } else { args.pool }, args.split, args.actors)
         check_topology(tail, 1, args.split, args.actors)
         let many_pool = if args.spawning { 4i64 } else { args.pool }
-        let (matched, many, _, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool, args.actors)
+        let (matched, many, _, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool)
         if not matched {
             die("lockstep: replay at pool={many_pool} diverged:\n{many.join("\n")}")
         }

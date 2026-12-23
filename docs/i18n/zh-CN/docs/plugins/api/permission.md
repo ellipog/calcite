@@ -34,7 +34,7 @@ int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 84 | 1.0 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -65,3 +65,23 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | 默认获得后代节点权限的对象。 |
 
 成功时返回 0。
+
+## permission_check_default
+
+玩家是否拥有某个权限节点，回答方式与 `permission_check` 相同，但对没有任何插件注册的节点使用调用者自己的默认值。像 Bukkit 插件那样在运行时创建节点的插件，会传入它为每个节点设定的默认值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.20 | region, global, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `node` | `str` | 节点。 |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | 没有任何插件注册它时谁拥有它。 |
+
+是则返回 1，否则返回 0。

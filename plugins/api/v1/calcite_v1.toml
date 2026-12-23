@@ -12,7 +12,7 @@
 [abi]
 name = "calcite_v1"
 major = 1
-minor = 20
+minor = 21
 import_module = "calcite_v1"
 c_prefix = "calcite_v1_"
 plugin_event_base = 65536
@@ -43,7 +43,7 @@ scope_bits = 4
 flag_bits = 4
 doc = """
 The context token is a `u64` minted by the host for each invocation: the invocation slot in bits \
-0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net, 5 storage) in bits \
+0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net, 5 storage, 6 server) in bits \
 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it \
 first. A token that doesn't match the exact token the host minted for a live invocation gives \
 `stale_context`.\
@@ -189,6 +189,12 @@ name = "storage"
 bit = 4
 ctx = "StorageCtx"
 doc = "A pinned provider instance's storage worker. Its store handle is not valid in other invocations."
+
+[[scope]]
+name = "server"
+bit = 5
+ctx = "ServerCtx"
+doc = "The whole server, on one thread while no region ticks: each event, command, task, message and async result of a plugin granted `whole_world`, in place of the region or global scope. Any online player, block and entity, in any region and world, counts as in this region. A call's own changes show in its later reads, and are made as it returns, if it succeeds. Loading, unloading, providers and services keep their usual scopes. Added in 1.20."
 
 # Features. `has_feature(bit)` says whether this host provides a group of functions; a plugin checks
 # before relying on any feature other than `core`.
@@ -418,7 +424,7 @@ name = "mine_from_origin"
 bit = 25
 granted = false
 since = "1.6"
-doc = "Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins."
+doc = "Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest, or as far as the operator set for the plugin. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins."
 
 [[capability]]
 name = "mining_observer"
@@ -433,6 +439,13 @@ bit = 27
 granted = false
 since = "1.9"
 doc = "Manage temporary stricter visibility for a local player. In strict mode, even trusted plugins need an explicit grant."
+
+[[capability]]
+name = "whole_world"
+bit = 28
+granted = false
+since = "1.20"
+doc = "Reach every player, block and entity on the server from any call. The plugin's events, commands, tasks, messages and async results run in the `server` scope, on one thread while no region ticks."
 
 # Handle kinds. `storable` handles can be kept across ticks, saved in session data and sent in
 # messages (D24, D43); the others are only valid in the invocation that produced them.
@@ -652,6 +665,14 @@ values = [
 ]
 
 [[enum]]
+name = "CommandAnswer"
+doc = "What a plugin's command call returns when it didn't fail."
+values = [
+    { name = "done", value = 0, doc = "It ran, as any other value of zero or more says." },
+    { name = "unknown", value = 1313820229, doc = "There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident." },
+]
+
+[[enum]]
 name = "PermissionDefault"
 doc = "Who has a permission node when no permission provider says otherwise."
 values = [
@@ -661,6 +682,7 @@ values = [
     { name = "op_level_3", value = 3, doc = "Operators of level 3 and up." },
     { name = "op_level_4", value = 4, doc = "Operators of level 4." },
     { name = "nobody", value = 5, doc = "No one, until granted." },
+    { name = "not_op", value = 6, doc = "Every player who isn't an operator." },
 ]
 
 [[enum]]
@@ -824,7 +846,7 @@ values = [
     { name = "connection_heap", value = 2, since = "1.7", doc = "Native Calx SDK only. Dispatch frame calls in a private heap per claimed connection, capped at 256 active connection heaps across the server. Use calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each connection. Close, failure or unload frees it. Other runtimes return unsupported." },
     { name = "notify_accepted", value = 4, since = "1.7", doc = "Requires `own_login`. Request one `accepted` frame after all admission checks and any duplicate login wait. No notice on refusal." },
     { name = "legacy_login", value = 8, since = "1.7", doc = "Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`." },
-    { name = "resume", value = 16, since = "1.20", doc = "The plugin can take the connection up again in play after a hot restart, so the player stays connected. The new process shows the client's handshake to the plugins again. The one that claims it with this flag gets a clientbound `start_configuration` in `play` as its first frame, then configuration and `login` as for a new player. `connection_state_read` gives it what the plugin with the same ID last stored in the old process. Without this flag the player has to join again." },
+    { name = "resume", value = 16, since = "1.21", doc = "The plugin can take the connection up again in play after a hot restart, so the player stays connected. The new process shows the client's handshake to the plugins again. The one that claims it with this flag gets a clientbound `start_configuration` in `play` as its first frame, then configuration and `login` as for a new player. `connection_state_read` gives it what the plugin with the same ID last stored in the old process. Without this flag the player has to join again." },
 ]
 
 [[enum]]
@@ -1570,6 +1592,27 @@ fields = [
     { name = "total", type = "i32", offset = 8, doc = "The stored `XpTotal` counter, independent of the level and progress." },
 ]
 
+[[layout]]
+name = "WorldInfo"
+size = 16
+align = 8
+doc = "A loaded world and its build height."
+fields = [
+    { name = "world", type = "u64", offset = 0, doc = "The world's handle." },
+    { name = "min_y", type = "i32", offset = 8, doc = "The lowest block Y." },
+    { name = "height", type = "i32", offset = 12, doc = "How many blocks high it is: the highest block Y is `min_y + height - 1`." },
+]
+
+[[layout]]
+name = "PluginLimits"
+size = 16
+align = 8
+doc = "What a plugin's code may use on this server."
+fields = [
+    { name = "memory_bytes", type = "u64", offset = 0, doc = "The most memory it may have, in bytes. One that needs more is stopped." },
+    { name = "stack_bytes", type = "u64", offset = 8, doc = "How much of the stack a call may use, in bytes, 0 for a native plugin, whose calls run on the server's own. A call that goes deeper is stopped." },
+]
+
 # Exports are what a plugin provides. The SDK exports `plugin_abi`, and its native shim `bind`;
 # the plugin exports the rest.
 
@@ -1860,7 +1903,7 @@ result = { type = "i64", doc = "The game time." }
 id = 11
 name = "server_now_millis"
 group = "server"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "The wall clock read once at the start of this tick and recorded in the input log, so every caller in a tick sees the same time and `--replay` reproduces it (D44)."
 result = { type = "i64", doc = "Milliseconds since the Unix epoch." }
 
@@ -1868,7 +1911,7 @@ result = { type = "i64", doc = "Milliseconds since the Unix epoch." }
 id = 12
 name = "server_players"
 group = "server"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "The player directory as of the start of this tick, in a fixed order."
 result = { type = "layouts:PlayerInfo", doc = "One record per online player." }
 
@@ -1876,7 +1919,7 @@ result = { type = "layouts:PlayerInfo", doc = "One record per online player." }
 id = 13
 name = "server_broadcast"
 group = "server"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 doc = "Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick."
 params = [
     { name = "text", type = "bytes", doc = "The message, as an NBT text component." },
@@ -1903,7 +1946,7 @@ result = { type = "str", doc = "The version name." }
 id = 16
 name = "random_u64"
 group = "server"
-scopes = ["region", "global", "worldgen"]
+scopes = ["region", "global", "worldgen", "server"]
 doc = "The next value from the plugin's own random stream in this region, the global instance, or this chunk stage, seeded deterministically (D44)."
 result = { type = "u64", doc = "64 random bits." }
 
@@ -1911,7 +1954,7 @@ result = { type = "u64", doc = "64 random bits." }
 id = 17
 name = "random_bytes"
 group = "server"
-scopes = ["region", "global", "worldgen"]
+scopes = ["region", "global", "worldgen", "server"]
 doc = "Bytes from the same stream as `random_u64`."
 params = [
     { name = "len", type = "u32", doc = "How many bytes." },
@@ -2001,7 +2044,7 @@ result = { type = "str", doc = "The plain text." }
 id = 25
 name = "player_by_uuid"
 group = "player"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "A player the server has seen, online or not, by UUID."
 params = [
     { name = "uuid", type = "layout:Uuid", doc = "The UUID." },
@@ -2012,7 +2055,7 @@ result = { type = "handle:player", doc = "The player." }
 id = 26
 name = "player_by_name"
 group = "player"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "A player the server has seen, by name, ignoring case."
 params = [
     { name = "name", type = "str", doc = "The name." },
@@ -2023,7 +2066,7 @@ result = { type = "handle:player", doc = "The player." }
 id = 27
 name = "player_name"
 group = "player"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "A player's name."
 params = [
     { name = "player", type = "handle:player", doc = "The player." },
@@ -2034,7 +2077,7 @@ result = { type = "str", doc = "The name." }
 id = 28
 name = "player_uuid"
 group = "player"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "A player's UUID."
 params = [
     { name = "player", type = "handle:player", doc = "The player." },
@@ -2045,7 +2088,7 @@ result = { type = "layout:Uuid", doc = "The UUID." }
 id = 29
 name = "player_online"
 group = "player"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 ret = "bool"
 doc = "Whether a player is online, as of the start of this tick."
 params = [
@@ -2056,7 +2099,7 @@ params = [
 id = 30
 name = "player_send"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Sends a player a system message, or a line over the hotbar."
 params = [
     { name = "player", type = "handle:player", doc = "The player, in this region." },
@@ -2068,7 +2111,7 @@ params = [
 id = 31
 name = "player_location"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Where a player is and which way they face."
 params = [
     { name = "player", type = "handle:player", doc = "The player, in this region." },
@@ -2079,7 +2122,7 @@ result = { type = "layout:Location", doc = "The location." }
 id = 32
 name = "player_teleport"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Asks to teleport a player. Within the region it happens at once; otherwise the player is handed over at the barrier, after the destination chunks load."
 params = [
@@ -2091,7 +2134,7 @@ params = [
 id = 33
 name = "player_game_mode"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "A player's game mode."
 params = [
     { name = "player", type = "handle:player", doc = "The player, in this region." },
@@ -2102,7 +2145,7 @@ result = { type = "enum:GameMode", doc = "The game mode." }
 id = 34
 name = "player_set_game_mode"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "player_admin"
 doc = "Changes a player's game mode, as `/gamemode` does."
 params = [
@@ -2114,7 +2157,7 @@ params = [
 id = 35
 name = "player_kick"
 group = "player"
-scopes = ["region", "net"]
+scopes = ["region", "net", "server"]
 capability = "player_admin"
 doc = "Disconnects a player with a reason. Not in the host yet: it returns `unsupported`."
 params = [
@@ -2126,7 +2169,7 @@ params = [
 id = 36
 name = "player_locale"
 group = "player"
-scopes = ["region", "net"]
+scopes = ["region", "net", "server"]
 doc = "The language a player's client is set to."
 params = [
     { name = "player", type = "handle:player", doc = "The player." },
@@ -2137,7 +2180,7 @@ result = { type = "str", doc = "The locale, such as `en_us`." }
 id = 37
 name = "player_inventory"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "A player's own inventory, 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand. Changes are applied when the call returns."
 params = [
     { name = "player", type = "handle:player", doc = "The player, in this region." },
@@ -2148,7 +2191,7 @@ result = { type = "handle:inventory", doc = "The inventory, valid for this invoc
 id = 38
 name = "player_connection"
 group = "player"
-scopes = ["region", "net"]
+scopes = ["region", "net", "server"]
 doc = "A player's connection, for custom payloads and raw packets."
 params = [
     { name = "player", type = "handle:player", doc = "The player." },
@@ -2159,7 +2202,7 @@ result = { type = "handle:connection", doc = "The connection." }
 id = 39
 name = "player_transfer"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "player_admin"
 doc = "Sends a player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `player_transfer` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `player_transfer` handler."
 params = [
@@ -2172,7 +2215,7 @@ params = [
 id = 40
 name = "entity_snapshot"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began; and in `combat` calls, as the `combat` provider says. Normal region calls read local entities from the callback snapshot."
 params = [
     { name = "entity", type = "handle:entity", doc = "The entity, in this region." },
@@ -2183,7 +2226,7 @@ result = { type = "layout:EntitySnapshot", doc = "The snapshot." }
 id = 41
 name = "entity_spawn"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. Normal region events, tasks and commands can spawn when they can reserve IDs; otherwise this returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing. In a `player_death` handler, spawning is allowed outside entity turns. If a death occurs during an entity tick or while a cross-region entity effect is delivered, the handler still runs but `entity_spawn` returns `wrong_phase`."
 params = [
@@ -2198,7 +2241,7 @@ result = { type = "handle:entity", doc = "The new entity." }
 id = 42
 name = "entity_remove"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Removes an entity without killing it, dropping nothing. Normal region calls queue this operation. Players cannot be removed (`denied`)."
 params = [
@@ -2209,7 +2252,7 @@ params = [
 id = 43
 name = "entity_teleport"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Asks to teleport an entity, handed over at the barrier when it leaves the region. Normal region calls queue this operation. Returns `denied` in a `player_teleport` handler."
 params = [
@@ -2221,7 +2264,7 @@ params = [
 id = 44
 name = "entity_set_velocity"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation."
 params = [
@@ -2233,7 +2276,7 @@ params = [
 id = 45
 name = "entity_damage"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation."
 params = [
@@ -2247,7 +2290,7 @@ params = [
 id = 46
 name = "entity_heal"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation."
 params = [
@@ -2259,7 +2302,7 @@ params = [
 id = 47
 name = "entity_add_effect"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation."
 params = [
@@ -2274,7 +2317,7 @@ params = [
 id = 48
 name = "entity_nbt_read"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "An entity's full NBT, as `/data get entity` shows it."
 params = [
     { name = "entity", type = "handle:entity", doc = "The entity, in this region." },
@@ -2285,7 +2328,7 @@ result = { type = "bytes", doc = "The NBT compound." }
 id = 49
 name = "entity_nbt_merge"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Merges NBT into an entity, as `/data merge entity` does."
 params = [
@@ -2297,7 +2340,7 @@ params = [
 id = 50
 name = "entities_in_box"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were before any entity moved this tick, when the `sense` calls began; and in `combat` calls, as the `combat` provider says. Normal region calls list players in join order, then non-players in entity ID order."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2309,7 +2352,7 @@ result = { type = "layouts:EntitySnapshot", doc = "One snapshot per entity, in a
 id = 51
 name = "world_by_name"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 doc = "A loaded world by its dimension's ID."
 params = [
     { name = "name", type = "str", doc = "The dimension, such as `minecraft:the_nether`." },
@@ -2320,7 +2363,7 @@ result = { type = "handle:world", doc = "The world." }
 id = 52
 name = "world_name"
 group = "world"
-scopes = ["region", "global", "worldgen"]
+scopes = ["region", "global", "worldgen", "server"]
 doc = "A world's dimension ID."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2331,7 +2374,7 @@ result = { type = "str", doc = "The ID." }
 id = 53
 name = "world_create"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 feature = "dynamic_worlds"
 capability = "dynamic_worlds"
 doc = "Creates or loads a world at run time. The returned handle starts pending. Query it with `world_open_state`; the world is published at the first tick barrier after a successful open. If the open is still being prepared, the handle can remain pending beyond the next tick."
@@ -2345,7 +2388,7 @@ result = { type = "handle:world", doc = "The pending world." }
 id = 54
 name = "world_unload"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 feature = "dynamic_worlds"
 capability = "dynamic_worlds"
 doc = "Queues unload of a world the plugin created at the tick barrier and returns pending. Poll this call for the result. Conflict means the world is occupied or busy; the plugin can teleport players out and retry. No player is moved, and success requires a durable flush."
@@ -2358,7 +2401,7 @@ params = [
 id = 55
 name = "world_top_y"
 group = "world"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "The top of a column by one of vanilla's heightmaps, from the world as it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside the calling region, `not_found` where the column's chunk isn't fully loaded, and `wrong_phase` in a permission provider's call."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2372,7 +2415,7 @@ result = { type = "i32", doc = "The Y above the highest matching block." }
 id = 56
 name = "world_play_sound"
 group = "world"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Plays a sound in the calling region's world for players in vanilla sound range. The position must be in the calling region."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2386,7 +2429,7 @@ params = [
 id = 57
 name = "world_particles"
 group = "world"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Shows particles within vanilla's normal 32-block range. The position must be in the calling region. Particle types with options return `unsupported`: show those with `particle_show`."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2401,7 +2444,7 @@ params = [
 id = 58
 name = "block_get"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "The block state at a position, from the world as it is while the call runs. In `mob_ai`'s `sense` that's as it is before any entity moves this tick, in `act` as it is when the mob's turn begins, with what the turns before it changed, in `goal` as it is at that point of the mob's turn, and in `combat` as it is at the hit. What `block_set` and `blocks_write` set isn't there yet: it's set when the step that made the call ends. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position outside the calling region, `not_found` where its chunk isn't fully loaded, and `wrong_phase` in a permission provider's call."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2413,7 +2456,7 @@ result = { type = "u32", doc = "The runtime block-state ID." }
 id = 59
 name = "block_set"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Sets the block state at a position, as vanilla's `setBlock` does with `flags`, when the step that made the call ends, and only if the call succeeds: one that returns an error, faults or runs out of time sets nothing. A step's calls set their blocks in the order they made them, so neither the call nor the handlers after it in the step read them back. Returns `out_of_region` for another world or a position outside the calling region, `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is."
 params = [
@@ -2427,7 +2470,7 @@ params = [
 id = 60
 name = "blocks_read"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way round, returns `bad_argument`. Returns `out_of_region` for another world or where a chunk the box is in is outside the calling region, `not_found`, with nothing read, where one isn't fully loaded, and `wrong_phase` in a permission provider's call."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2439,7 +2482,7 @@ result = { type = "bytes", doc = "One little-endian `u32` state per block, in Y,
 id = 61
 name = "blocks_write"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Sets every block state in a box, in one call, each as `block_set` sets it, in Y, then Z, then X order. A box holds at most 4,096 blocks, as `blocks_read` reads; a bigger one, one with a side the wrong way round, or states that aren't 4 bytes a block return `bad_argument`. Any refusal `block_set` gives a block refuses the whole box, and nothing is set."
 params = [
@@ -2453,7 +2496,7 @@ params = [
 id = 62
 name = "block_entity_nbt_read"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "A block entity's NBT, as `/data get block` shows it."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2465,7 +2508,7 @@ result = { type = "bytes", doc = "The NBT compound." }
 id = 63
 name = "block_entity_nbt_merge"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Merges NBT into a block entity, as `/data merge block` does, and syncs it to clients. Without `console`, returns `denied` for command blocks, lecterns, signs, hanging signs, spawners and trial spawners, whose data vanilla lets only operators set. Returns `budget_exceeded` over 1 MiB."
 params = [
@@ -2478,7 +2521,7 @@ params = [
 id = 64
 name = "chunk_section_read"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "A whole chunk section's block states and biomes."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2492,7 +2535,7 @@ result = { type = "layout:ChunkSection", doc = "The section." }
 id = 65
 name = "chunk_section_write"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Replaces a whole chunk section's block states and biomes, relighting it and resending it to clients."
 params = [
@@ -2508,7 +2551,7 @@ params = [
 id = 66
 name = "chunk_at"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "The chunk at chunk coordinates, for chunk data and chunk tasks."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -2521,7 +2564,7 @@ result = { type = "handle:chunk", doc = "The chunk." }
 id = 67
 name = "chunk_nbt_read"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "A chunk's uncompressed Anvil NBT in file format, in a scratch buffer."
 params = [
     { name = "chunk", type = "handle:chunk", doc = "The chunk, in this region." },
@@ -2532,7 +2575,7 @@ result = { type = "handle:scratch", doc = "The buffer holding the NBT compound."
 id = 68
 name = "inventory_size"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 ret = "count"
 returns = "How many slots it has."
 doc = "How many slots an inventory has."
@@ -2544,7 +2587,7 @@ params = [
 id = 69
 name = "inventory_get"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "The item stack in a slot."
 params = [
     { name = "inventory", type = "handle:inventory", doc = "The inventory." },
@@ -2556,7 +2599,7 @@ result = { type = "bytes", doc = "The item stack as NBT, empty for an empty slot
 id = 70
 name = "inventory_set"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the same call."
 params = [
@@ -2569,7 +2612,7 @@ params = [
 id = 71
 name = "inventory_open_virtual"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 feature = "virtual"
 capability = "virtual"
 doc = "Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click` without moving items. Returns `unsupported` for another menu type, and `denied` in a `container_open` or `container_close` handler."
@@ -2623,7 +2666,7 @@ result = { type = "handle:subscription", doc = "The subscription." }
 id = 75
 name = "event_cancel"
 group = "event"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot be revoked, and trying returns `denied`."
 params = [
     { name = "cancelled", type = "bool", doc = "Whether it's cancelled." },
@@ -2633,7 +2676,7 @@ params = [
 id = 76
 name = "event_cancelled"
 group = "event"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 ret = "bool"
 doc = "Whether the current event is cancelled so far."
 
@@ -2641,7 +2684,7 @@ doc = "Whether the current event is cancelled so far."
 id = 77
 name = "event_set_field"
 group = "event"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a built-in event, returns `bad_argument` for a value of the wrong type or out of the field's range, and for an item, alone or in a list, that isn't valid or can't be saved, such as one with no `id`, an unknown one or one with data nested too deeply. A `block_break`'s `drops` can't have a tool with no durability left either. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's."
 params = [
     { name = "field", type = "str", doc = "The field's name." },
@@ -2667,7 +2710,7 @@ result = { type = "u32", doc = "The event's ID, at or above `plugin_event_base`.
 id = 79
 name = "event_fire"
 group = "event"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "plugin_events"
 capability = "messaging"
 doc = "Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its shortest form, with a raw zero byte in a string, over 1 MiB, or with a value whose NBT type isn't its field's, whether or not anyone subscribes, and `wrong_phase` in `on_load`. A field of a type the schema names itself isn't checked further."
@@ -2686,7 +2729,7 @@ load_only = true
 capability = "commands"
 doc = "Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by permission, so it completes and checks arguments as vanilla's do."
 params = [
-    { name = "spec", type = "bytes", doc = "An NBT compound: `path`, the literal words; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; and `scope`, `region` for players or `global` for the console too." },
+    { name = "spec", type = "bytes", doc = "An NBT compound: `path`, the literal words; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players or `global` for the console too; and `replace`, a bool, to take a name vanilla has, which needs `whole_world`." },
 ]
 result = { type = "handle:command", doc = "The command." }
 
@@ -2694,7 +2737,7 @@ result = { type = "handle:command", doc = "The command." }
 id = 81
 name = "command_reply"
 group = "command"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 doc = "Replies to the sender of the current command."
 params = [
     { name = "text", type = "bytes", doc = "The reply, as an NBT text component." },
@@ -2705,7 +2748,7 @@ params = [
 id = 82
 name = "command_run_console"
 group = "command"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "console"
 doc = "Runs a command as the console, at the barrier."
 params = [
@@ -2728,7 +2771,7 @@ params = [
 id = 84
 name = "permission_check"
 group = "permission"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 ret = "bool"
 doc = "Whether a player has a permission node, asking the permission provider if one is claimed."
 params = [
@@ -2740,7 +2783,7 @@ params = [
 id = 85
 name = "data_read"
 group = "data"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "persistence"
 doc = "Reads a stored record. The host owns the bytes, so they move with their owner across regions and survive reloads."
 params = [
@@ -2755,7 +2798,7 @@ result = { type = "bytes", doc = "The record as an NBT compound, empty if there'
 id = 86
 name = "data_write"
 group = "data"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "persistence"
 doc = "Writes a stored record, saved with the world's autosave and journaled in the rescue journal."
 params = [
@@ -2770,7 +2813,7 @@ params = [
 id = 87
 name = "data_remove"
 group = "data"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "persistence"
 doc = "Removes a stored record."
 params = [
@@ -2784,7 +2827,7 @@ params = [
 id = 88
 name = "config_read"
 group = "config"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "The plugin's config as of this tick. A reload takes effect at the barrier."
 result = { type = "str", doc = "The TOML text of `plugins/<id>/config.toml`." }
 
@@ -2803,7 +2846,7 @@ params = [
 id = 90
 name = "task_schedule"
 group = "task"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 doc = "Schedules a task after a delay, once or repeating. Its captures travel with it, so it survives its owner moving to another region. A regional handle is provisional until the barrier. If regions compete for the last slots, lower region IDs win, then submission order. The host logs each rejected handle, which becomes stale."
 params = [
     { name = "owner", type = "enum:TaskOwner", doc = "What it follows." },
@@ -2819,7 +2862,7 @@ result = { type = "handle:task", doc = "The task." }
 id = 91
 name = "task_cancel"
 group = "task"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 doc = "Cancels a task."
 params = [
     { name = "task", type = "handle:task", doc = "The task." },
@@ -2829,7 +2872,7 @@ params = [
 id = 92
 name = "message_send"
 group = "message"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 doc = "Sends a message to one of the plugin's own instances, delivered at the barrier. Success means the message was accepted, not that it arrived: its target can still go before then. From a net call, it goes out once the call returns successfully, so a payload handler can hand work to the region holding its player."
 params = [
     { name = "target", type = "enum:MessageTarget", doc = "Where it goes." },
@@ -2843,7 +2886,7 @@ params = [
 id = 93
 name = "message_send_plugin"
 group = "message"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "messaging"
 doc = "Sends a message to another plugin's global instance, delivered at the barrier."
 params = [
@@ -2871,7 +2914,7 @@ result = { type = "handle:service", doc = "The service." }
 id = 95
 name = "service_lookup"
 group = "service"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 feature = "services"
 capability = "messaging"
 doc = "Finds another plugin's service by a version requirement."
@@ -2886,7 +2929,7 @@ result = { type = "handle:service", doc = "The service." }
 id = 96
 name = "service_call"
 group = "service"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 feature = "services"
 capability = "messaging"
 doc = "Calls a function of another plugin's service, in the caller's scope. What the service does stands only if the caller's own call succeeds."
@@ -3069,7 +3112,7 @@ result = { type = "f64", doc = "The density." }
 id = 110
 name = "virtual_create"
 group = "virtual"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "virtual"
 capability = "virtual"
 doc = "Creates a packet-only object, shown to no one yet. Returns `not_found` for a world the server doesn't have, `wrong_phase` in a `mob_ai` call, and `denied` past the plugin's 4096 objects or the 128 MiB all plugins' objects share."
@@ -3083,7 +3126,7 @@ result = { type = "handle:virtual_object", doc = "The object." }
 id = 111
 name = "virtual_update"
 group = "virtual"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "virtual"
 capability = "virtual"
 doc = "Changes a packet-only object, resending it to the players who see it. Fields left out stay as they were, except for a dialog, whose whole spec is replaced."
@@ -3096,7 +3139,7 @@ params = [
 id = 112
 name = "virtual_show"
 group = "virtual"
-scopes = ["region"]
+scopes = ["region", "server"]
 feature = "virtual"
 capability = "virtual"
 doc = "Shows a packet-only object to a player. Showing it again does nothing. Returns `denied` past what one player may see, or for a dialog another player is looking at."
@@ -3109,7 +3152,7 @@ params = [
 id = 113
 name = "virtual_hide"
 group = "virtual"
-scopes = ["region"]
+scopes = ["region", "server"]
 feature = "virtual"
 capability = "virtual"
 doc = "Hides a packet-only object from a player."
@@ -3122,7 +3165,7 @@ params = [
 id = 114
 name = "virtual_destroy"
 group = "virtual"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "virtual"
 capability = "virtual"
 doc = "Destroys a packet-only object, removing it from every player who sees it."
@@ -3134,7 +3177,7 @@ params = [
 id = 115
 name = "async_http"
 group = "async"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 feature = "async_io"
 capability = "net_http"
 doc = "Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one."
@@ -3148,7 +3191,7 @@ result = { type = "handle:async_op", doc = "The operation." }
 id = 116
 name = "async_file"
 group = "async"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "async_io"
 capability = "files"
 doc = "Starts a file operation under `plugins/<id>/files/`, off the tick."
@@ -3164,7 +3207,7 @@ result = { type = "handle:async_op", doc = "The operation." }
 id = 117
 name = "async_sql"
 group = "async"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 feature = "async_io"
 capability = "sqlite"
 doc = "Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth provider's login callback and a translator plugin's login `frame` calls (excluding `closed` and `accepted`) may start one."
@@ -3179,7 +3222,7 @@ result = { type = "handle:async_op", doc = "The operation." }
 id = 118
 name = "async_socket"
 group = "async"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "async_io"
 capability = "sockets"
 doc = "Opens a socket off the tick. Each message it receives completes the operation again."
@@ -3194,7 +3237,7 @@ result = { type = "handle:async_op", doc = "The socket." }
 id = 119
 name = "async_send"
 group = "async"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "async_io"
 doc = "Sends bytes on an open socket."
 params = [
@@ -3206,7 +3249,7 @@ params = [
 id = 120
 name = "async_result"
 group = "async"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "async_io"
 doc = "The result of a completed operation, as recorded in the input log. Gives `pending` before it completes."
 params = [
@@ -3218,7 +3261,7 @@ result = { type = "bytes", doc = "An NBT compound: `ok`, then `status`, `headers
 id = 121
 name = "async_cancel"
 group = "async"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "async_io"
 doc = "Cancels an operation, or closes a socket."
 params = [
@@ -3281,7 +3324,7 @@ doc = "Drops the intercepted packet. Returns `denied` for the handshake, and for
 id = 126
 name = "packet_send"
 group = "net"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 api = "protocol"
 feature = "raw_packets"
 capability = "raw_packets"
@@ -3335,7 +3378,7 @@ params = [
 id = 130
 name = "custom_payload_send"
 group = "net"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 feature = "modded_clients"
 capability = "modded_clients"
 doc = "Sends a custom payload on a registered channel. In region and global calls, success means queued, not delivered. After a successful invocation the network drops the payload if the connection is stale, the protocol state changed to one the channel does not support, or the client has not announced the channel in play."
@@ -3392,7 +3435,7 @@ params = [
 id = 134
 name = "auth_complete"
 group = "net"
-scopes = ["net", "global"]
+scopes = ["net", "global", "server"]
 feature = "providers"
 capability = "auth"
 doc = "Decides a login handled by an auth provider. In the provider call, use the connection handle. In a later global callback, use the login token from the provider call. A decision only applies if the callback succeeds."
@@ -3415,7 +3458,7 @@ result = { type = "bytes", doc = "The kept result bytes." }
 id = 136
 name = "permission_invalidate"
 group = "provider"
-scopes = ["global", "region", "net"]
+scopes = ["global", "region", "net", "server"]
 feature = "providers"
 capability = "providers"
 doc = "The active permissions provider calls this outside a permission check after a player or group change. On successful return from the callback all command decisions expire, including this tick's, and online players receive fresh trees."
@@ -3424,7 +3467,7 @@ doc = "The active permissions provider calls this outside a permission check aft
 id = 137
 name = "team_create"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "world_write"
 doc = "Queue creation of a persistent scoreboard team if absent."
 params = [
@@ -3435,7 +3478,7 @@ params = [
 id = 138
 name = "team_remove"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "world_write"
 doc = "Queue removal of a real team and its memberships if present."
 params = [
@@ -3446,7 +3489,7 @@ params = [
 id = 139
 name = "team_format"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "world_write"
 doc = "Queue a real team's formatting. Missing teams are ignored. Other team options stay unchanged."
 params = [
@@ -3460,7 +3503,7 @@ params = [
 id = 140
 name = "player_set_team"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "world_write"
 doc = "Queue a real membership change, replacing any previous team. Missing teams are ignored."
 params = [
@@ -3472,7 +3515,7 @@ params = [
 id = 141
 name = "player_set_prefix"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "virtual"
 doc = "Queue a session prefix for the chat sender, tab list and a separate overhead label. Does not touch teams or signed content."
 params = [
@@ -3484,7 +3527,7 @@ params = [
 id = 142
 name = "player_set_op_level"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "session_op"
 doc = "Queue a session-only operator level until cleared, disconnected or unloaded. Does not write ops.json."
 params = [
@@ -3496,7 +3539,7 @@ params = [
 id = 143
 name = "player_clear_op_level"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "session_op"
 doc = "Queue removal of your override, restoring the current persistent operator level."
 params = [
@@ -3507,7 +3550,7 @@ params = [
 id = 144
 name = "player_entity"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.0"
 doc = "Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove` and `entity_nbt_merge`, which return `denied` for a player."
 params = [
@@ -3519,7 +3562,7 @@ result = { type = "handle:entity", doc = "The player's entity." }
 id = 145
 name = "player_abilities"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.0"
 doc = "A player's abilities: whether they may fly and are flying, whether they're invulnerable, and their flying and walking speeds."
 params = [
@@ -3531,7 +3574,7 @@ result = { type = "layout:Abilities", doc = "The abilities." }
 id = 146
 name = "player_set_abilities"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "player_admin"
 since = "1.0"
 doc = "Changes a player's abilities and sends them to their client on successful return. Reads reflect ability and game mode changes in call order. A mode change updates the flags but keeps both speeds. When entering creative, the server checks for a landing near the ground at commit."
@@ -3614,7 +3657,7 @@ params = [
 id = 152
 name = "entity_remove_effect"
 group = "entity"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.0"
 doc = "Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region and queue this operation."
@@ -3744,7 +3787,7 @@ params = [
 id = 160
 name = "packet_intercept_for"
 group = "net"
-scopes = ["global", "region", "net"]
+scopes = ["global", "region", "net", "server"]
 api = "protocol"
 feature = "raw_packets"
 capability = "raw_packets"
@@ -3795,7 +3838,7 @@ params = [
 id = 164
 name = "player_heal"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.0"
 doc = "Heals a living player in this region after a successful call, clamped to their current maximum health. The normal player tick sends any changed health to the client."
@@ -3808,7 +3851,7 @@ params = [
 id = 165
 name = "container_set_loot_table"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.0"
 doc = "Sets the unrolled loot table and seed of a loaded block container in this region. Applies as a block entity data change in block write order after a successful call, replacing its stored items. Loot is rolled normally on first access. The same call may place the container first with block_set."
@@ -3823,7 +3866,7 @@ params = [
 id = 166
 name = "player_play_sound"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Sends a sound only to this player in the calling region, without a server-side distance check."
 params = [
     { name = "player", type = "handle:player", doc = "The viewer." },
@@ -3837,7 +3880,7 @@ params = [
 id = 167
 name = "player_particles"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "Sends particles only to this player in the calling region, without a server-side distance check. Particle types with options return `unsupported`: show those with `particle_show`."
 params = [
     { name = "player", type = "handle:player", doc = "The viewer." },
@@ -3884,7 +3927,7 @@ result = { type = "handle:provider", doc = "The claim used when opening a storag
 id = 170
 name = "world_open_state"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 feature = "dynamic_worlds"
 capability = "dynamic_worlds"
 doc = "Reports whether the requested world is pending, published or failed. A pending or failed world cannot be looked up by name."
@@ -3909,7 +3952,7 @@ params = [
 id = 172
 name = "player_prefix"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 doc = "Reads the effective plugin prefix from the player snapshot, with temporary layers before the base prefix. Does not include any scoreboard team formatting or look at queued writes."
 params = [
     { name = "player", type = "handle:player", doc = "Online player." },
@@ -3920,7 +3963,7 @@ result = { type = "bytes", doc = "The prefix as an NBT text component, or an emp
 id = 173
 name = "player_set_prefix_layer"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "virtual"
 doc = "Queues a temporary layer for the calling plugin. The most recently added layer is first; updating a layer keeps its position. Layers precede the base prefix and are removed on disconnect, plugin unload or successful plugin reload."
 params = [
@@ -3943,7 +3986,7 @@ result = { type = "handle:player", doc = "The player." }
 id = 175
 name = "player_merchant"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 doc = "The merchant whose trading menu a player has open. `not_found` when they have none open."
 params = [
     { name = "player", type = "handle:player", doc = "The player, in this region." },
@@ -3954,7 +3997,7 @@ result = { type = "layout:Merchant", doc = "The merchant." }
 id = 176
 name = "player_merchant_reset"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 doc = "Draws new offers for the villager whose trading menu a player has open, as vanilla draws a villager's first offers for its profession and level, and shows them to the player. Applied when the call returns, if the menu is still open. `not_found` when they have none open, `bad_argument` for a wandering trader's."
 params = [
@@ -3965,7 +4008,7 @@ params = [
 id = 177
 name = "player_give_experience"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.0"
 doc = "Gives a living player in this region experience points after a successful call, as `/xp add <player> <points> points` does: their level, bar and total update and the client is sent them again."
@@ -3978,7 +4021,7 @@ params = [
 id = 178
 name = "player_data_read"
 group = "data"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "persistence"
 doc = "Reads the calling plugin's saved player record without requiring a live player. Does not read session data."
 params = [
@@ -3991,7 +4034,7 @@ result = { type = "bytes", doc = "The record as an NBT compound, empty if it doe
 id = 179
 name = "player_data_write"
 group = "data"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "persistence"
 doc = "Writes the calling plugin's saved player record, even for a UUID that has never joined. Does not create a player profile or session."
 params = [
@@ -4072,7 +4115,7 @@ params = [
 id = 185
 name = "player_send_title"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.1"
 doc = "Sends title timings, then the subtitle and title, to one player after a successful call."
 params = [
@@ -4088,7 +4131,7 @@ params = [
 id = 186
 name = "player_clear_title"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.1"
 doc = "Clears one player's title and subtitle after a successful call."
 params = [
@@ -4100,7 +4143,7 @@ params = [
 id = 187
 name = "player_food"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.1"
 doc = "Reads a player's food level and saturation, including changes staged by this call."
 params = [
@@ -4112,7 +4155,7 @@ result = { type = "layout:FoodStatus", doc = "The food level and saturation." }
 id = 188
 name = "player_set_food"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Sets food and saturation after a successful call and synchronizes the client. Does not change exhaustion."
@@ -4126,7 +4169,7 @@ params = [
 id = 189
 name = "player_open_book"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "virtual"
 since = "1.1"
 doc = "Opens a written book for one player after a successful call without changing their inventory. The client sends no page-turn or close event."
@@ -4139,7 +4182,7 @@ params = [
 id = 190
 name = "world_border"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 since = "1.1"
 doc = "Reads the real border of a loaded world, including accepted changes queued in this call."
 params = [
@@ -4151,7 +4194,7 @@ result = { type = "layout:WorldBorderState", doc = "The border state." }
 id = 191
 name = "world_set_border_size"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Queues a change to the real border diameter, applied at the tick barrier after a successful call."
@@ -4165,7 +4208,7 @@ params = [
 id = 192
 name = "world_set_border_center"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Queues a change to the real border center, applied at the tick barrier after a successful call."
@@ -4179,7 +4222,7 @@ params = [
 id = 193
 name = "world_set_pvp"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Queues the selected world's player-versus-player combat toggle at the tick barrier."
@@ -4192,7 +4235,7 @@ params = [
 id = 194
 name = "world_set_spawning"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Queues the selected world's spawn_mobs rule override at the tick barrier."
@@ -4205,7 +4248,7 @@ params = [
 id = 195
 name = "world_set_difficulty"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Sets the selected world's difficulty. Applied at the tick barrier."
@@ -4218,7 +4261,7 @@ params = [
 id = 196
 name = "world_set_time"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Sets the selected world's default clock. Applied at the tick barrier."
@@ -4231,7 +4274,7 @@ params = [
 id = 197
 name = "world_set_weather"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "world_write"
 since = "1.1"
 doc = "Sets the selected world's weather. Applied at the tick barrier."
@@ -4245,7 +4288,7 @@ params = [
 id = 198
 name = "player_selected_slot"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.1"
 doc = "The hotbar slot the player currently has selected (0 to 8, matching the hotbar slots of `player_inventory`)."
 params = [
@@ -4257,7 +4300,7 @@ result = { type = "u32", doc = "The selected hotbar slot index, 0 through 8." }
 id = 199
 name = "world_snapshot"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 feature = "dynamic_worlds"
 capability = "dynamic_worlds"
 since = "1.1"
@@ -4268,7 +4311,7 @@ params = [{ name = "world", type = "handle:world", doc = "The plugin's dynamic A
 id = 200
 name = "world_rollback"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 feature = "dynamic_worlds"
 capability = "dynamic_worlds"
 since = "1.1"
@@ -4279,7 +4322,7 @@ params = [{ name = "world", type = "handle:world", doc = "The plugin's dynamic A
 id = 201
 name = "world_delete"
 group = "world"
-scopes = ["global"]
+scopes = ["global", "server"]
 feature = "dynamic_worlds"
 capability = "dynamic_worlds"
 since = "1.1"
@@ -4290,7 +4333,7 @@ params = [{ name = "world", type = "handle:world", doc = "The plugin's dynamic A
 id = 202
 name = "player_ban_create"
 group = "player"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "moderation"
 since = "1.1"
 doc = "Creates a player ban after a successful global command or scheduled callback, and disconnects the player if they're online. An active ban or another pending change for this player returns conflict."
@@ -4305,7 +4348,7 @@ params = [
 id = 203
 name = "player_ban_read"
 group = "player"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "moderation"
 since = "1.1"
 doc = "Reads the current active player ban during a global command or scheduled callback, without pending changes. Returns not_found if no ban is active."
@@ -4316,7 +4359,7 @@ result = { type = "bytes", doc = "An NBT compound with entry, name and source st
 id = 204
 name = "player_ban_pardon"
 group = "player"
-scopes = ["global"]
+scopes = ["global", "server"]
 capability = "moderation"
 since = "1.1"
 doc = "Removes a player ban after a successful global command or scheduled callback only if the same entry is still active. Returns not_found for no active ban and conflict for a different entry or another pending change."
@@ -4329,10 +4372,10 @@ params = [
 id = 205
 name = "try_break_as_player"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "mine_as_player"
 since = "1.2"
-doc = "Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block. With `mine_from_origin`, a target outside normal reach is also eligible at most 16 blocks from the original harvest in three dimensions. Follow-up breaks never move the center or renew the time limit."
+doc = "Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block. With `mine_from_origin`, a target outside normal reach is also eligible at most 16 blocks from the original harvest in three dimensions, or as far as the operator set for the plugin. Follow-up breaks never move the center or renew the time limit."
 params = [
     { name = "player", type = "handle:player", doc = "The player who mined the original block." },
     { name = "world", type = "handle:world", doc = "That player's world." },
@@ -4377,7 +4420,7 @@ params = [
 id = 208
 name = "frame_emit"
 group = "net"
-scopes = ["net", "global"]
+scopes = ["net", "global", "server"]
 api = "protocol"
 feature = "raw_packets"
 capability = "raw_packets"
@@ -4394,7 +4437,7 @@ params = [
 id = 209
 name = "connection_state_read"
 group = "net"
-scopes = ["net", "region", "global"]
+scopes = ["net", "region", "global", "server"]
 since = "1.3"
 doc = "Reads this plugin's private per-connection byte buffer stored on `connection`, or returns empty bytes if none has been written. State is isolated per plugin and freed automatically when the connection closes."
 params = [
@@ -4406,7 +4449,7 @@ result = { type = "bytes", doc = "The stored bytes, or empty if unset." }
 id = 210
 name = "connection_state_write"
 group = "net"
-scopes = ["net", "region", "global"]
+scopes = ["net", "region", "global", "server"]
 since = "1.3"
 doc = "Stores this plugin's private per-connection byte buffer on `connection` (up to 256 KiB; empty clears it). Visible immediately to later reads in the same call and persists across calls on that connection until disconnected. Returns `wrong_phase` on `closed` or auth-provider calls."
 params = [
@@ -4433,7 +4476,7 @@ params = [
 id = 212
 name = "connection_info"
 group = "net"
-scopes = ["net", "region", "global"]
+scopes = ["net", "region", "global", "server"]
 since = "1.3"
 doc = "Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int)."
 params = [
@@ -4445,7 +4488,7 @@ result = { type = "bytes", doc = "An unnamed binary NBT compound of connection a
 id = 213
 name = "connection_disconnect"
 group = "net"
-scopes = ["net", "global"]
+scopes = ["net", "global", "server"]
 capability = "raw_packets"
 since = "1.3"
 doc = "Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet (`login_disconnect` in handshake login/transfer or login, `disconnect` in configuration or play, or closing cleanly in status or before a handshake arrives). Allows plugins to replace Calcite's default incompatible-version refusal. Returns `denied` in `PRIORITY_OBSERVE` and `wrong_phase` on `closed`, auth-provider calls, or while already translating a disconnect packet."
@@ -4458,7 +4501,7 @@ params = [
 id = 214
 name = "connection_set_encryption"
 group = "net"
-scopes = ["net", "global"]
+scopes = ["net", "global", "server"]
 api = "protocol"
 feature = "raw_packets"
 capability = "raw_packets"
@@ -4473,7 +4516,7 @@ params = [
 id = 215
 name = "connection_set_compression"
 group = "net"
-scopes = ["net", "global"]
+scopes = ["net", "global", "server"]
 api = "protocol"
 feature = "raw_packets"
 capability = "raw_packets"
@@ -4488,7 +4531,7 @@ params = [
 id = 216
 name = "connection_login_complete"
 group = "net"
-scopes = ["net", "global"]
+scopes = ["net", "global", "server"]
 api = "protocol"
 feature = "raw_packets"
 capability = "raw_packets"
@@ -4567,7 +4610,7 @@ result = { type = "u64", doc = "The size in bytes." }
 id = 221
 name = "inventory_track_virtual"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 feature = "virtual"
 capability = "virtual"
 since = "1.4"
@@ -4582,7 +4625,7 @@ result = { type = "i64", doc = "A positive view number for this player, valid on
 id = 222
 name = "inventory_edit_virtual"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 feature = "virtual"
 capability = "virtual"
 since = "1.4"
@@ -4597,7 +4640,7 @@ result = { type = "handle:inventory", doc = "A writable copy valid only during t
 id = 223
 name = "inventory_close_virtual"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 feature = "virtual"
 capability = "virtual"
 since = "1.4"
@@ -4610,7 +4653,7 @@ params = [
 id = 224
 name = "terrain_block_get"
 group = "block"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 since = "1.5"
 doc = "Reads one block in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. X and Z must be within world bounds; Y must be within build height."
 params = [
@@ -4623,7 +4666,7 @@ result = { type = "u32", doc = "The runtime block-state ID." }
 id = 225
 name = "terrain_top_y"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 since = "1.5"
 doc = "Reads one live heightmap column in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. Worldgen heightmaps are not accepted."
 params = [
@@ -4638,7 +4681,7 @@ result = { type = "i32", doc = "The Y above the highest matching block." }
 id = 226
 name = "terrain_request"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "world_write"
 since = "1.5"
 doc = "Queues a temporary loading ticket for one destination chunk after a successful call. Applies on a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or terrain_block_get. Returns budget_exceeded when pending and active tickets reach the server-wide plugin-terrain-tickets limit, which defaults to 16."
@@ -4696,7 +4739,7 @@ params = [
 id = 230
 name = "world_restore"
 group = "world"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.5"
 doc = "Queues a conditional restore of related blocks, dropped items and player slots. Also needs `action_audit` and a `world_restore_result` subscription. As the next tick starts, the server compares every block, item and slot the plan expects with the world, then changes all of them or none. Returns `conflict` for a plan that would leave more of some item than it finds, `bad_argument` for a malformed plan or flags that would let a container spill, `out_of_region` for a block outside the calling region, `budget_exceeded` past 4,096 entries or 1 MiB in one call or with 256 restores waiting, and `wrong_phase` where `block_set` would."
@@ -4710,7 +4753,7 @@ result = { type = "i64", doc = "A plugin-local request number. Only `world_resto
 id = 231
 name = "inventory_set_virtual_title"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 feature = "virtual"
 capability = "virtual"
 since = "1.6"
@@ -4724,7 +4767,7 @@ params = [
 id = 232
 name = "async_udp_listen"
 group = "async"
-scopes = ["global"]
+scopes = ["global", "server"]
 feature = "async_io"
 capability = "udp_listen"
 since = "1.6"
@@ -4754,7 +4797,7 @@ params = [
 id = 234
 name = "player_skin"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 since = "1.6"
 doc = "Reads the visible textures property of an online player at the last snapshot. Queued changes are not included. Use `kit.player_head` for a one-item stack with this appearance or a plain head if the property is absent."
 params = [
@@ -4766,7 +4809,7 @@ result = { type = "bytes", doc = "An unnamed NBT compound with string value and 
 id = 235
 name = "player_set_skin"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 feature = "virtual"
 capability = "virtual"
 since = "1.6"
@@ -4780,7 +4823,7 @@ params = [
 id = 236
 name = "player_reset_skin"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 feature = "virtual"
 capability = "virtual"
 since = "1.6"
@@ -4793,7 +4836,7 @@ params = [
 id = 237
 name = "player_grant_sequence"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.6"
 doc = "Read this plugin's last committed grant number for the sender of a region command. Confirm a grant in a later command, never by assuming that staging succeeded. Numbers are local to the live session and server process."
@@ -4806,7 +4849,7 @@ result = { type = "i64", doc = "Zero before the first grant, then the last numbe
 id = 238
 name = "player_grant_items"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.6"
 doc = "Stage one all-or-nothing addition to the sender's 36 hotbar and inventory slots. A full bag returns denied, including in creative mode. A repeated or skipped number or a conflicting slot edit returns conflict. No spill or equipment changes. Commit follows successful command completion and other queued changes only if the session, position, selection and bag still match. A failure reply discards the grant. Check player_grant_sequence later."
@@ -4820,7 +4863,7 @@ params = [
 id = 239
 name = "blocks_transform"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.6"
 doc = "Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. Custom states keep their IDs. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation."
 params = [
@@ -4847,7 +4890,7 @@ result = { type = "str", doc = "The full namespaced channel ID." }
 id = 241
 name = "player_experience"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.6"
 doc = "Reads the player's committed experience at the start of this callback. Pending changes are excluded."
 params = [
@@ -4859,7 +4902,7 @@ result = { type = "layout:ExperienceStatus", doc = "The level, progress and stor
 id = 242
 name = "player_advancement_done"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.6"
 doc = "Checks whether the player has completed an advancement. Returns `bad_argument` for a malformed ID and `not_found` for an unknown advancement."
 params = [
@@ -4872,7 +4915,7 @@ result = { type = "bool", doc = "True if complete, false if known but incomplete
 id = 243
 name = "player_teleport_cost"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.6"
 doc = "Queues a teleport and charges levels only when the move succeeds. Zero uses `player_teleport`. With a positive cost, a change of destination world, an unloaded destination chunk or insufficient levels at the move cancels the trip without charge. Coordinate edits within the requested world are allowed."
@@ -4886,7 +4929,7 @@ params = [
 id = 244
 name = "break_blocks_as_player"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "mine_as_player"
 since = "1.6"
 doc = "Queue 1 to 1024 distinct blocks in order after a direct survival harvest. Subscribe to `player_mined`. The server validates the entire list before queuing it, then checks each target again as it runs. A failed parent blocks its descendants. Poll `break_batch_result` instead of waiting for `player_break_result`."
@@ -4903,7 +4946,7 @@ result = { type = "i64", doc = "A ticket for this plugin instance. Queueing does
 id = 245
 name = "break_batch_result"
 group = "block"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "mine_as_player"
 since = "1.6"
 doc = "Starting next tick, read up to 64 settled results in order. Advance by the number returned until you reach the total `count`. Finished tickets last 200 ticks. Unknown, expired or foreign tickets and tickets from before reload return `not_found`."
@@ -4917,7 +4960,7 @@ result = { type = "bytes", doc = "An unnamed NBT compound with `origin:Long`, `c
 id = 246
 name = "player_item_lore"
 group = "inventory"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.7"
 doc = "Replace this plugin's display lore for one viewer's inventory and open container. Matches the stack's calcite:lore key in custom_data, or its registered item ID when no key is present. Only the calling plugin's namespace is accepted. The saved stack stays unchanged. Creative mode shows the original. Changes last until replaced, plugin reload or disconnect."
 params = [
@@ -4929,7 +4972,7 @@ params = [
 id = 247
 name = "player_equipment_effects"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.7"
 doc = "Replace this plugin's passive bonuses for the current player_equipment_changed snapshot. Ordinary effects of the same type take priority. The highest gear amplifier wins. Bonuses expire on gear change, death, disconnect, grant loss or plugin reload and are never saved. Stale queued changes are discarded."
@@ -4955,7 +4998,7 @@ result = { type = "u64", doc = "The live store handle." }
 id = 249
 name = "resource_pack_publish"
 group = "resource_pack"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "resource_packs"
 since = "1.8"
 doc = "Publishes a resource pack for players to download, off the tick. Calcite reads or zips it, checks that it is a zip with a `pack.mcmeta` at its root, hashes it and keeps its own copy, so later changes to the plugin's files don't change what is served. The pack is up when the callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload and a hot restart keep it; publish it again after an ordinary start. Publishing the same name again replaces the pack once the new one is ready, and leaves the old one up if it fails. No player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64 MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside the folder or with 256 operations in flight."
@@ -4972,7 +5015,7 @@ result = { type = "handle:async_op", doc = "The operation. `async_cancel` stops 
 id = 250
 name = "resource_pack_withdraw"
 group = "resource_pack"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 feature = "resource_packs"
 since = "1.8"
 doc = "Takes back one of this plugin's published packs, or all of them. From the region scope it takes effect at the end of the tick. A download that has started finishes; a new request gets 404. Players who have loaded the pack keep it. A name with no pack is no error."
@@ -4984,7 +5027,7 @@ params = [
 id = 251
 name = "resource_pack_list"
 group = "resource_pack"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 feature = "resource_packs"
 since = "1.8"
 doc = "Lists this plugin's published packs by name."
@@ -4995,7 +5038,7 @@ result = { type = "bytes", doc = "An unnamed NBT list of compounds: `name`, `sha
 id = 252
 name = "resource_pack_url"
 group = "resource_pack"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 feature = "resource_packs"
 since = "1.8"
 doc = "The address a player downloads one of this plugin's packs from. It is `plugin-resource-pack-url` followed by `<sha1>.zip` when the operator has set that. Otherwise it is `http://<host>:<port>/<sha1>.zip`, with the host and port that player's client connected to, and the game port answers it. Returns `not_found` for a name with no pack. Returns `denied` without the setting when the address can't be known: behind Velocity forwarding, or when the client sent a host that isn't a plain name or IP address."
@@ -5009,7 +5052,7 @@ result = { type = "str", doc = "The address." }
 id = 253
 name = "player_mining_views"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "mining_observer"
 since = "1.9"
 doc = "Read up to 32 recent mining observations for one online player in this region. Packet evidence describes a queued presentation, without confirming receipt, vision or intent. Unsupported or missing observations remain unknown."
@@ -5023,7 +5066,7 @@ result = { type = "bytes", doc = "An unnamed NBT compound with the session, worl
 id = 254
 name = "mining_visibility_settings"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "mining_observer"
 since = "1.9"
 doc = "Read the active ore visibility settings without revealing world seeds or decoy keys."
@@ -5034,7 +5077,7 @@ result = { type = "bytes", doc = "An unnamed NBT compound of settings." }
 id = 255
 name = "mining_visibility_stats"
 group = "player"
-scopes = ["global", "region"]
+scopes = ["global", "region", "server"]
 capability = "mining_observer"
 since = "1.9"
 doc = "Read aggregate ore visibility counters, without player identities or positions."
@@ -5045,7 +5088,7 @@ result = { type = "bytes", doc = "An unnamed NBT compound of counters." }
 id = 256
 name = "player_visibility_profile"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "visibility_control"
 since = "1.9"
 doc = "Read the current visibility lease and supported restrictions for one player in this region."
@@ -5058,7 +5101,7 @@ result = { type = "bytes", doc = "Unnamed NBT with world, revision, profile, rem
 id = 257
 name = "player_set_visibility_profile"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "visibility_control"
 since = "1.9"
 doc = "Queue a temporary stricter profile using the revision returned by player_visibility_profile. Only the owning plugin can renew or clear its lease. The operator's world settings remain the minimum. Read back the next frame to confirm."
@@ -5073,7 +5116,7 @@ params = [
 id = 258
 name = "world_changes_watch"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "action_audit"
 since = "1.11"
 doc = "Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps every change of a block, and where asked of what containers and other block entities hold and of what becomes of each dropped item, whatever made it, in the order it happened. It starts with the next tick, replaces what the plugin watched there before, goes on through a reload, and ends when the plugin unloads or is disabled. Read the changes with `world_changes_read`."
@@ -5086,7 +5129,7 @@ params = [
 id = 259
 name = "world_changes_read"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "action_audit"
 since = "1.11"
 doc = "Reads a page of the changes kept for a watched world, oldest first, without using them up for another plugin. Asking for changes from a number on says this plugin is done with those before it, which the server forgets once every plugin watching the world is. It keeps at most 262,144 changes or 32 MiB of data and drops the oldest past that, which the page counts as missed. Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that can't read the world."
@@ -5101,7 +5144,7 @@ result = { type = "bytes", doc = "Little-endian: the `i64` number to read from n
 id = 260
 name = "world_guards_set"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "world_write"
 since = "1.11"
 doc = "Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause."
@@ -5114,7 +5157,7 @@ params = [
 id = 261
 name = "world_edit"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "world_write"
 since = "1.11"
 doc = "Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world."
@@ -5132,7 +5175,7 @@ result = { type = "i64", doc = "The edit's number." }
 id = 262
 name = "world_edit_read"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "world_write"
 since = "1.11"
 doc = "How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit` to undo it; each expects the block the edit left, so what changed since stays. An ended edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued."
@@ -5148,7 +5191,7 @@ result = { type = "bytes", doc = "Little-endian: the `i32` state (0 waiting, 1 r
 id = 263
 name = "world_edit_end"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "world_write"
 since = "1.11"
 doc = "Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo what it did, or forgets one that has ended."
@@ -5161,7 +5204,7 @@ params = [
 id = 264
 name = "world_copy"
 group = "world"
-scopes = ["region", "global"]
+scopes = ["region", "global", "server"]
 capability = "world_write"
 since = "1.11"
 doc = "Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world."
@@ -5177,7 +5220,7 @@ result = { type = "i64", doc = "The copy's number, as an edit's." }
 id = 265
 name = "player_set_time"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.11"
 doc = "Shows one player their own time of day, on the default clock of whichever world they're in, after a successful call. Nothing changes for the server or anyone else. It lasts until it's set again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it, the last one counts."
 params = [
@@ -5190,7 +5233,7 @@ params = [
 id = 266
 name = "player_set_weather"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.11"
 doc = "Shows one player their own weather, in worlds that have weather, after a successful call. Nothing changes for the server or anyone else, and lightning still strikes where it does. It lasts as long as `player_set_time` does."
 params = [
@@ -5247,7 +5290,7 @@ params = [
 id = 270
 name = "player_teleport_cost_points"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.15"
 doc = "`player_teleport_cost` with a price in experience points, which are worth the same at every level. The player can spend the points up to their level and those in their bar, not the stored total. The points are taken only when the move succeeds. Zero uses `player_teleport`."
@@ -5261,7 +5304,7 @@ params = [
 id = 271
 name = "player_give_levels"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.15"
 doc = "Gives a living player in this region whole levels after a successful call, as `/xp add <player> <levels> levels` does. The bar keeps how full it is."
@@ -5274,7 +5317,7 @@ params = [
 id = 272
 name = "player_set_experience"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.15"
 doc = "Replaces a living player's level, bar and stored total after a successful call and sends them to the client. What `player_experience` read earlier puts that experience back exactly. Plays no level-up sound."
@@ -5287,7 +5330,7 @@ params = [
 id = 273
 name = "player_show_experience"
 group = "player"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.15"
 doc = "Shows a player another level and bar, such as a countdown, without changing their experience. It stays until their real experience is next sent, as when it changes or they respawn. Show what `player_experience` reads to put it back."
 params = [
@@ -5314,7 +5357,7 @@ params = [
 id = 275
 name = "event_flags"
 group = "event"
-scopes = ["region", "global", "net"]
+scopes = ["region", "global", "net", "server"]
 since = "1.17"
 doc = "What the handler can do about the current event: whether it can cancel it or change one of its fields, and whether it's cancelled so far. Read it before an effect that needs the event cancelled, since some events can't always be, such as a `block_break`. An `observe` handler gets neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler."
 result = { type = "enum:EventFlag", doc = "The `EventFlag` bits." }
@@ -5323,7 +5366,7 @@ result = { type = "enum:EventFlag", doc = "The `EventFlag` bits." }
 id = 276
 name = "particle_show"
 group = "world"
-scopes = ["region"]
+scopes = ["region", "server"]
 since = "1.18"
 doc = "Shows particles of any vanilla type, with the options `/particle` takes, such as the color of `minecraft:dust` or the block of `minecraft:block`. The position must be in the calling region unless `player` is given. Returns `bad_argument` for a type or options that vanilla doesn't read or an item that can't be sent, and `unsupported` for a particle type that a plugin registered."
 params = [
@@ -5341,7 +5384,7 @@ params = [
 id = 277
 name = "block_decay_leaves"
 group = "block"
-scopes = ["region"]
+scopes = ["region", "server"]
 capability = "world_write"
 since = "1.19"
 doc = "Queues a natural tick for nonpersistent leaves at distance 7. Uses the checks, write budget and ordering of `block_set`. A successful call only queues the request. At execution, a changed state, other blocks, supported or persistent leaves and guarded positions are skipped. Normal tick rules and drops apply."
@@ -5350,6 +5393,378 @@ params = [
     { name = "pos", type = "layout:BlockPos", doc = "The position, in this region." },
     { name = "state", type = "u32", doc = "The expected runtime block-state ID." },
 ]
+
+[[function]]
+id = 278
+name = "server_worlds"
+group = "server"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "Every loaded world with its build height, the Overworld first. `world_name` gives a world's name."
+result = { type = "layouts:WorldInfo", doc = "One record per world." }
+
+[[function]]
+id = 279
+name = "chunk_loaded"
+group = "world"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "Whether a chunk of any loaded world is loaded, so its blocks can be read. It loads nothing: ask for a chunk with `terrain_request`."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "chunk_x", type = "i32", doc = "The chunk's X." },
+    { name = "chunk_z", type = "i32", doc = "The chunk's Z." },
+]
+ret = "bool"
+
+[[function]]
+id = 280
+name = "entity_world"
+group = "entity"
+scopes = ["region", "server"]
+since = "1.20"
+doc = "The world an entity is in. A player's entity works too."
+params = [
+    { name = "entity", type = "handle:entity", doc = "The entity, in this region." },
+]
+result = { type = "handle:world", doc = "The world." }
+
+[[function]]
+id = 281
+name = "entity_by_uuid"
+group = "entity"
+scopes = ["server"]
+since = "1.20"
+doc = "A loaded entity of any world, by its UUID. An online player's UUID gives their entity. Returns `not_found` where none is loaded."
+params = [
+    { name = "uuid", type = "layout:Uuid", doc = "The UUID." },
+]
+result = { type = "handle:entity", doc = "The entity." }
+
+[[function]]
+id = 282
+name = "player_has_played"
+group = "player"
+scopes = ["server"]
+since = "1.20"
+doc = "Whether a player has been on this server before, online or not: they have saved data, or did when they joined. `player_by_name` and `player_uuid` give the UUID of a player who's offline."
+params = [
+    { name = "uuid", type = "layout:Uuid", doc = "The player's UUID." },
+]
+ret = "bool"
+# --- The data folder (CAL-2839) ---------------------------------------------------------------------
+# Everything the data folder adds is in this block: its feature, capability, enum, layout, group
+# and functions. To renumber it, change `since`, the two `bit`s and the function `id`s here, and
+# `minor` in `[abi]`.
+
+[[feature]]
+name = "data_folder"
+bit = 13
+since = "1.20"
+doc = "One folder in `plugins/` that a plugin reads and writes at once, such as the one it had as a Java plugin."
+
+[[capability]]
+name = "hold_tick"
+bit = 30
+granted = false
+since = "1.20"
+doc = "Take up to 5 seconds over a tick, as code written for Paper may, where another plugin would be stopped at its tick budget. The server waits for it, and the log says when it did. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin."
+
+[[capability]]
+name = "data_folder"
+bit = 29
+granted = false
+since = "1.20"
+doc = "Read and write the folder `data_folder` names in `plugin.toml`, `plugins/<data_folder>/`, with calls that answer at once. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin."
+
+[[enum]]
+name = "DataFolderKind"
+since = "1.20"
+doc = "What a path in the plugin's data folder is."
+values = [
+    { name = "file", value = 0, doc = "A file." },
+    { name = "folder", value = 1, doc = "A folder." },
+]
+
+[[layout]]
+name = "DataFolderStat"
+size = 24
+align = 8
+doc = "What `data_folder_stat` found."
+fields = [
+    { name = "size", type = "u64", offset = 0, doc = "The file's size in bytes, 0 for a folder." },
+    { name = "modified", type = "i64", offset = 8, doc = "When it was last changed, in milliseconds since 1970." },
+    { name = "kind", type = "u32", offset = 16, doc = "A `DataFolderKind`." },
+    { name = "reserved", type = "u32", offset = 20, doc = "Zero." },
+]
+
+[[group]]
+name = "data_folder"
+title = "Data folder"
+doc = "One folder in `plugins/`, read and written at once. Paths are relative to it, with `/` between names. A failed call returns `not_found` when the file or a folder on the way isn't there, `denied` for a path outside the folder or one the system refuses, `budget_exceeded` past the limits on calls and bytes, and `io_error` for anything else. `last_error` then says why in words. Time spent in these calls doesn't count toward the plugin's budgets."
+
+[[function]]
+id = 283
+name = "data_folder_read"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Reads a whole file. One over 16 MiB returns `io_error`."
+params = [
+    { name = "path", type = "str", doc = "The file." },
+]
+result = { type = "bytes", doc = "What the file holds." }
+
+[[function]]
+id = 284
+name = "data_folder_write"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Replaces a whole file, or makes it. It's written beside the file and renamed over it, so a crash leaves the old file or the new one. The folder it's in must be there."
+params = [
+    { name = "path", type = "str", doc = "The file." },
+    { name = "data", type = "bytes", doc = "What it's to hold, at most 16 MiB." },
+]
+
+[[function]]
+id = 285
+name = "data_folder_append"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Adds to the end of a file, or makes it. The folder it's in must be there."
+params = [
+    { name = "path", type = "str", doc = "The file." },
+    { name = "data", type = "bytes", doc = "What to add, at most 16 MiB." },
+]
+
+[[function]]
+id = 286
+name = "data_folder_stat"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Says whether a path is a file or a folder, its size and when it was last changed. Returns `not_found` when nothing is there."
+params = [
+    { name = "path", type = "str", doc = "The path, or empty for the data folder itself." },
+]
+result = { type = "layout:DataFolderStat", doc = "What's there." }
+
+[[function]]
+id = 287
+name = "data_folder_list"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Lists the names in a folder, sorted by their bytes."
+params = [
+    { name = "path", type = "str", doc = "The folder, or empty for the data folder itself." },
+]
+result = { type = "str", doc = "The names with a zero byte between them, empty for an empty folder." }
+
+[[function]]
+id = 288
+name = "data_folder_make"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+ret = "bool"
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Makes a folder and each missing one on the way to it. Returns 1 if it made the folder and 0 if it was already there. A file in the way returns `io_error`."
+params = [
+    { name = "path", type = "str", doc = "The folder, or empty for the data folder itself." },
+]
+
+[[function]]
+id = 289
+name = "data_folder_remove"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Removes a file or an empty folder. A folder with something in it returns `io_error`, and the data folder itself `denied`."
+params = [
+    { name = "path", type = "str", doc = "The file or folder." },
+]
+
+[[function]]
+id = 290
+name = "data_folder_rename"
+group = "data_folder"
+scopes = ["region", "global", "net", "server"]
+feature = "data_folder"
+capability = "data_folder"
+since = "1.20"
+doc = "Moves a file or folder within the data folder. A file replaces a file at the new path, and a folder takes only a free path, else `io_error`. The folder it moves to must be there."
+params = [
+    { name = "from", type = "str", doc = "What to move." },
+    { name = "to", type = "str", doc = "Its new path." },
+]
+
+# --- End of the data folder block -------------------------------------------------------------------
+
+# --- What converted Java plugins ask the server (CAL-2839) ------------------------------------------
+# Everything here goes together: one enum and nine functions. To renumber it, change `since` and the
+# function `id`s.
+
+[[enum]]
+name = "SoundCategory"
+since = "1.20"
+doc = "The volume slider a client plays a sound under."
+values = [
+    { name = "master", value = 0, doc = "Master volume alone." },
+    { name = "music", value = 1, doc = "Music." },
+    { name = "record", value = 2, doc = "Jukeboxes and note blocks." },
+    { name = "weather", value = 3, doc = "Weather." },
+    { name = "block", value = 4, doc = "Blocks." },
+    { name = "hostile", value = 5, doc = "Hostile creatures." },
+    { name = "neutral", value = 6, doc = "Friendly creatures." },
+    { name = "player", value = 7, doc = "Players." },
+    { name = "ambient", value = 8, doc = "Ambient and environment." },
+    { name = "voice", value = 9, doc = "Voice and speech." },
+    { name = "ui", value = 10, doc = "The interface." },
+]
+
+[[function]]
+id = 291
+name = "chunk_load"
+group = "world"
+scopes = ["server"]
+capability = "world_write"
+since = "1.20"
+doc = "Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server waits for it, as Paper does, and that time doesn't count toward the plugin's budgets. Returns 0 where the server can't wait, as for an event in the middle of an entity's tick or while a chunk loads or unloads, or once a tick has waited 15 seconds for plugins' files and chunks, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds: the chunk may be there in a later tick. The chunk isn't kept: it can unload again a few ticks later. Only WebAssembly plugins can wait for one: a native plugin gets `unsupported` for a chunk that isn't loaded, and asks with `terrain_request`."
+ret = "bool"
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "chunk_x", type = "i32", doc = "The chunk's X." },
+    { name = "chunk_z", type = "i32", doc = "The chunk's Z." },
+]
+
+[[function]]
+id = 292
+name = "server_online_mode"
+group = "server"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "Whether the server checks players' accounts with Mojang, `online-mode`."
+ret = "bool"
+params = []
+
+[[function]]
+id = 293
+name = "server_max_players"
+group = "server"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "How many players the server takes, `max-players`."
+ret = "count"
+returns = "The most players."
+params = []
+
+[[function]]
+id = 294
+name = "server_level_name"
+group = "server"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "The name of the world's folder, `level-name`."
+params = []
+result = { type = "str", doc = "The name, such as `world`." }
+
+[[function]]
+id = 295
+name = "world_uuid"
+group = "world"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "A world's own UUID, the same after a restart: the one Bukkit left in `uid.dat` in the world's folder, or one made from the world's seed and dimension."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+]
+result = { type = "layout:Uuid", doc = "The UUID." }
+
+[[function]]
+id = 296
+name = "player_op_level"
+group = "player"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "A player's operator level, online or not."
+ret = "count"
+returns = "1 to 4, or 0 for a player who isn't an operator."
+params = [
+    { name = "uuid", type = "layout:Uuid", doc = "The player's UUID." },
+]
+
+[[function]]
+id = 297
+name = "player_sound"
+group = "player"
+scopes = ["region", "server"]
+since = "1.20"
+doc = "Plays a sound to one player, named as `/playsound` names it, so one that only a resource pack has works too."
+params = [
+    { name = "player", type = "handle:player", doc = "The player." },
+    { name = "sound", type = "str", doc = "The sound's ID, such as `minecraft:entity.enderman.teleport`." },
+    { name = "category", type = "enum:SoundCategory", doc = "The slider it plays under." },
+    { name = "at", type = "layout:Vec3", doc = "Where in the player's world." },
+    { name = "volume", type = "f32", doc = "Volume, 1 for normal." },
+    { name = "pitch", type = "f32", doc = "Pitch, 1 for normal." },
+]
+
+[[function]]
+id = 298
+name = "world_sound"
+group = "world"
+scopes = ["region", "server"]
+since = "1.20"
+doc = "Plays a sound to every player near enough to hear it, named as `player_sound` names it."
+params = [
+    { name = "world", type = "handle:world", doc = "The world, this region's." },
+    { name = "sound", type = "str", doc = "The sound's ID." },
+    { name = "category", type = "enum:SoundCategory", doc = "The slider it plays under." },
+    { name = "at", type = "layout:Vec3", doc = "Where." },
+    { name = "volume", type = "f32", doc = "Volume, 1 for normal. Above 1 it carries further." },
+    { name = "pitch", type = "f32", doc = "Pitch, 1 for normal." },
+]
+
+[[function]]
+id = 299
+name = "permission_check_default"
+group = "permission"
+scopes = ["region", "global", "server"]
+since = "1.20"
+doc = "Whether a player has a permission node, as `permission_check` says it, but with the caller's own default for a node no plugin registered. A plugin that makes nodes as it runs, as Bukkit plugins can, passes the default it gave each."
+ret = "bool"
+params = [
+    { name = "player", type = "handle:player", doc = "The player." },
+    { name = "node", type = "str", doc = "The node." },
+    { name = "granted_to", type = "enum:PermissionDefault", doc = "Who has it where no plugin registered it." },
+]
+
+[[function]]
+id = 300
+name = "plugin_limits"
+group = "core"
+scopes = ["any"]
+since = "1.20"
+doc = "How much memory and stack this plugin may use here, which its operator can change with `heap-mb`. A plugin with a memory manager of its own, as one converted from Java has, asks as it loads and reports running out in its own way, before the server stops it."
+result = { type = "layout:PluginLimits", doc = "The limits." }
+
+# --- End of what converted Java plugins ask the server ----------------------------------------------
 
 # Events. A handler gets its fields as an NBT compound keyed by field name (read with
 # `invocation_input`) and changes `mutable` ones with `event_set_field`. Field types map to NBT as:
@@ -5667,7 +6082,7 @@ id = 25
 name = "entity_damage"
 scopes = ["region"]
 cancellable = true
-doc = "An entity is about to take damage. The server doesn't fire this event yet."
+doc = "A player is about to take damage, after invulnerability, the damage cooldown and difficulty, and before blocking and armor. Cancelling leaves them unhurt. The server doesn't fire it for mobs and other entities yet."
 fields = [
     { name = "entity", type = "handle:entity", doc = "The entity." },
     { name = "source", type = "handle:registry_entry", doc = "The damage type." },
@@ -6458,7 +6873,7 @@ ops = [
     { id = 1, name = "special", input = "The little-endian op ID, then one nameless binary NBT compound: `world` (long), `spawner` (namespaced string), and optional `origin` (XYZ double list).", output = "Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt.", doc = "Runs a special spawner." },
     { id = 2, name = "spawner_block", input = "The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), and `spawn_data` (compound).", output = "Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes).", doc = "Runs once per due cycle for a `minecraft:spawner` block, not a minecart. A replacement applies to this cycle only. The server retains delays, nearby limits and effects; a skip counts as failed tries." },
     { id = 3, name = "trial_spawner", input = "The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), `spawn_data` (compound), and `ominous` (byte).", output = "Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes).", doc = "Runs once per due attempt for a `minecraft:trial_spawner` block. A replacement applies to this attempt only. The server retains effects, delays, and UUID tracking; a skip counts as a failed attempt." },
-    { id = 4, name = "caps", input = "The little-endian op ID, then one nameless binary NBT compound: `world` (long), `category` (namespaced string), `count`, `global`, `region` and `local` (ints), and `regional` (byte).", output = "Byte `0` for vanilla, or a nameless binary NBT compound of optional `global`, `region`, and `local` int limits in 0..1024. Omitted limits stay vanilla.", doc = "Sets a claimed category's natural mob caps once per level tick before filtering chunks. Region limits apply only in a level that `--live-region-actors` splits. Select this op explicitly with `provider_claim_ops`." },
+    { id = 4, name = "caps", input = "The little-endian op ID, then one nameless binary NBT compound: `world` (long), `category` (namespaced string), `count`, `global`, `region` and `local` (ints), and `regional` (byte).", output = "Byte `0` for vanilla, or a nameless binary NBT compound of optional `global`, `region`, and `local` int limits in 0..1024. Omitted limits stay vanilla.", doc = "Sets a claimed category's natural mob caps once per level tick before filtering chunks. Region limits apply only while a level's players are far enough apart to be in several regions. Select this op explicitly with `provider_claim_ops`." },
     { id = 5, name = "raid_wave", input = "The little-endian op ID, then one nameless binary NBT compound: `world` (long), `raid`, `wave` (one-based), `difficulty` and `omen` (ints), `bonus` (byte), `pos` (XYZ int array), and `limits` (int array in vindicator, evoker, pillager, witch, ravager order, including riders).", output = "Byte `0` for vanilla, byte `1` to skip, or byte `2` followed by one or more nine-byte records: one raider type index in limits order, then little-endian f32 X and Z offsets in [0, 1) relative to the spawn block. Y stays at the vanilla spawn height.", doc = "Claim `minecraft:raid`. Called once after a wave picks its spawn block, before vanilla draws the composition. Delegation returns the vanilla marker; faults and invalid answers fall back to vanilla. A skip counts one wave and keeps the normal countdown. A replacement is validated in full against the wave's per-type limits, including the riders the server adds and mounts. The server keeps raid state, captains, and wave bookkeeping." },
 ]
 

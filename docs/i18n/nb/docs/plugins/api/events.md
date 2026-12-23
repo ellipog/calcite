@@ -377,7 +377,7 @@ En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren 
 
 ## entity_damage
 
-En entitet skal ta skade. Serveren utløser ikke denne hendelsen ennå.
+En spiller skal ta skade, etter usårbarhet, skadepause og vanskelighetsgrad og før blokkering og rustning. Avbryter du, blir spilleren uskadd. Serveren utløser ikke hendelsen for mobber og andre entiteter ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
