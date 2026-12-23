@@ -103736,13 +103736,20 @@ impl Network {
     // through, `noBlockCollision`; and no boat or living shulker but the one they ride,
     // `noEntityCollision` by `canCollideWith`, as one they've just got off holds their pose till
     // it's drifted clear (CAL-691); and not past the world border where they're close to it,
-    // `noBorderCollision` (CAL-1109). They're asked in any order, as none changes anything. A
-    // level without its block facts yet has no block to meet.
+    // `noBorderCollision` (CAL-1109). The blocks first, as their chunks are asked for either way
+    // (CAL-2897). A level without its block facts yet has no block to meet.
     fn fits(mut self, con: Connection, pose: i32) -> bool {
         let d = con.player.dim
         let b = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z).deflate(1.0e-7)
-        if border_collides(self.border_of(d), con.player.x, con.player.z, b) {
-            return false
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            let m = self.movement.take() ?? MovementStates.new(f)
+            let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+            let met = m.has_collider(f, self.levels[d], b, mover)
+            self.movement = some(m)
+            if met {
+                return false
+            }
         }
         if d < self.entities.len() {
             if let cx_eb_83004 = self.entities[d] {
@@ -103752,16 +103759,7 @@ impl Network {
                 }
             }
         }
-        let shared = self.levels[d].shared_env() else return true
-        let Env { facts: f, .. } = shared.value
-        if self.movement == none {
-            self.movement = some(MovementStates.new(f))
-        }
-        let m = self.movement.take() else return true
-        let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
-        let clear = m.colliders(f, self.levels[d], b, mover).is_empty()
-        self.movement = some(m)
-        return clear
+        return not border_collides(self.border_of(d), con.player.x, con.player.z, b)
     }
 
     fn inventory_click_cancelled(mut self, con: mut Connection, slot: i32, button: i32, action: i32, contents: own List<Tag?>) -> bool {
@@ -137352,6 +137350,7 @@ impl Network {
         }
         let m = self.movement else return false
         let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        // All of them are gathered, `collectAllColliders`, so all their chunks are asked for.
         if not m.colliders(f, self.levels[d], body, mover).is_empty() or not boats_in.is_empty() {
             return false
         }
@@ -142106,6 +142105,21 @@ impl Network {
         return out
     }
 
+    /// The entity the brain of the mob `id` of the level `d` holds in `memory`, by ID, and where it
+    /// finds it; none where it holds none or finds it nowhere (CAL-2899).
+    pub fn mob_holds_for_test(mut self, d: usize, id: i32, memory: i32) -> (i32, f64, f64, f64)? {
+        let lf = self.living_facts.take() else return none
+        var out: (i32, f64, f64, f64)? = none
+        if let shared = self.levels[d].shared_env() {
+            let players = self.followers(d, lf, shared.value.facts)
+            let es = self.take_entities(d)
+            out = es.list.holds_for_test(id, memory, players, lf)
+            self.put_entities(d, es)
+        }
+        self.living_facts = some(lf)
+        return out
+    }
+
     /// The target of the mob `id` of the level `d`, none for none (CAL-1853).
     pub fn mob_target_for_test(mut self, d: usize, id: i32) -> i32? {
         let es = self.take_entities(d)
@@ -145988,19 +146002,20 @@ impl Network {
 
     // `noCollision` for the player's box `b` (D420): whether no block's shape meets it, as their
     // collisions see them now, nor a boat's, a living shulker's or a solid happy ghast's,
-    // `noEntityCollision` (CAL-530); free where the level hasn't its facts.
+    // `noEntityCollision` (CAL-530), nor the world border where they're close to it, asked in that
+    // order (CAL-2897); free of blocks and entities where the level hasn't its facts.
     fn box_free(self, con: Connection, b: Aabb) -> bool {
         let d = con.player.dim
-        if border_collides(self.border_of(d), con.player.x, con.player.z, b) {
-            return false
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            if let m = self.movement {
+                let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+                if m.has_collider(f, self.levels[d], b, mover) or not self.entity_collisions(con, b).is_empty() {
+                    return false
+                }
+            }
         }
-        let shared = self.levels[d].shared_env() else return true
-        let Env { facts: f, .. } = shared.value
-        if let m = self.movement {
-            let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
-            return m.colliders(f, self.levels[d], b, mover).is_empty() and self.entity_collisions(con, b).is_empty()
-        }
-        return true
+        return not border_collides(self.border_of(d), con.player.x, con.player.z, b)
     }
 
     // `getEntityCollisions` for the player of `con` in `area` (CAL-530): the boxes meeting it, grown
@@ -146063,20 +146078,7 @@ impl Network {
             let shared = self.levels[d].shared_env() else return false
             let Env { facts: f, .. } = shared.value
             let mover = Mover { y: old.min_y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con), placement: true }
-            let c = m.colliders(f, self.levels[d], deflated, mover)
-            var start = 0usize
-            for end in c.ends {
-                var met = false
-                for i in start..end {
-                    if meets(c.boxes[i], was) {
-                        met = true
-                    }
-                }
-                if not met {
-                    return true
-                }
-                start = end
-            }
+            return m.collides_anew(f, self.levels[d], deflated, mover, was)
         }
         return false
     }
@@ -152271,7 +152273,7 @@ impl Network {
         self.boat_from_stack(mut boat, held.copy())
         boat.body.y_rot = con.player.y_rot
         let b = boat.body.bounding_box()
-        let blocked = not m.colliders(f, self.levels[d], b, boat.body.mover()).is_empty()
+        let blocked = m.has_collider(f, self.levels[d], b, boat.body.mover())
         self.movement = some(m)
         if blocked or self.boat_obstructed(d, b, con.player.entity_id, con) or border_collides(self.border_of(d), boat.body.x, boat.body.z, b) {
             return
