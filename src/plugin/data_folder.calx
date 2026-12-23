@@ -65,6 +65,8 @@ pub const TICK_WAIT_NS: u64 = 15000000000
 /// The longest one call to a database may take where nobody waits for a tick, as before the first one:
 /// it can rebuild a big database, but not keep the server from ever starting.
 pub const LOAD_SQL_NS: u64 = 600000000000
+/// How long databases may hold a tick up with calls that could go on off it, all plugins' together.
+pub const TICK_LATER_NS: u64 = 5000000
 /// The most bytes of changes a plugin may have waiting for it to take over.
 pub const MAX_HELD: usize = 67108864
 
@@ -1111,7 +1113,9 @@ impl DataFolders {
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
         let time = if used.untimed { LOAD_SQL_NS } else { self.wait_left_ns() }
-        let answer = match self.act(plugin, mut view, ask, room, time) {
+        // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
+        let holds: u64? = if used.untimed or used.loading or self.holding { none } else { some(TICK_LATER_NS.saturating_sub(self.waited_ns)) }
+        let answer = match self.act(plugin, mut view, ask, room, time, holds) {
             ok(a) => a,
             err(f) => Answer { status: f.status, why: of.said(f) },
         }
@@ -1124,7 +1128,7 @@ impl DataFolders {
         return answer
     }
 
-    fn act(mut self, plugin: String, view: mut View, ask: Ask, room: u64, time_ns: u64) -> Answer ! Failure {
+    fn act(mut self, plugin: String, view: mut View, ask: Ask, room: u64, time_ns: u64, holds_ns: u64?) -> Answer ! Failure {
         match ask {
             Ask.Read(path) => return Answer { data: try view.read(path, room) },
             Ask.Write(path, data) => try view.write(path, data),
@@ -1134,19 +1138,20 @@ impl DataFolders {
             Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
             Ask.Remove(path) => try view.remove(path),
             Ask.Rename(from, to) => try view.rename(from, to),
-            Ask.Sql(sql) => return try self.sql(plugin, mut view, sql, unsafe { cx_clock_ns() } + time_ns),
+            Ask.Sql(sql) => return try self.sql(plugin, mut view, sql, unsafe { cx_clock_ns() } + time_ns, holds_ns),
         }
         return Answer {}
     }
 
-    fn sql(mut self, plugin: String, view: mut View, ask: SqlAsk, deadline: u64) -> Answer ! Failure {
+    fn sql(mut self, plugin: String, view: mut View, ask: SqlAsk, deadline: u64, holds_ns: u64?) -> Answer ! Failure {
         let file = if let path = ask.path() { some(try view.database(path)) } else { none }
         if not self.databases.contains(plugin) { self.databases.insert(plugin.copy(), Engine {}) }
         let engine = mut self.databases.find(plugin) else return Answer { status: STATUS_BAD_HANDLE }
-        return match engine.answer(ask, file, os() != "windows", deadline) {
+        return match engine.answer(ask, file, os() != "windows", deadline, holds_ns) {
             ok(reply) => Answer { data: reply },
             err(Trouble.NoDatabase) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such database is open") },
             err(Trouble.NoStatement) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such statement") },
+            err(Trouble.NoCall) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such call goes on off the tick") },
             err(Trouble.TooMany(why)) => fail Failure { status: STATUS_BUDGET_EXCEEDED, path: String(), why: why.copy() },
             err(Trouble.Malformed) => fail Failure { status: STATUS_BAD_ARGUMENT, path: String(), why: String("the values of a statement don't read") },
         }

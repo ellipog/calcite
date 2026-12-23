@@ -11,7 +11,7 @@ import plugin.bundle.{native_ext, target}
 import plugin.data_folder.{Ask, DataFolders, TICK_CALLS}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
-import plugin.sql_engine.{SqlAsk}
+import plugin.sql_engine.{SqlAsk, UNDER_WAY}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import server.link.{PlayerFileTape}
@@ -32,13 +32,14 @@ fn check(good: bool, what: String) {
 // What a reply has: SQLite's code, its words, and what the call gives.
 struct Reply {
     code: i32
+    is_under_way: bool
     words: String
     body: List<u8>
 }
 
 fn reply(data: List<u8>) -> Reply {
     let words = usize(u32_le(data, 29))
-    return Reply { code: i32_le(data, 0), words: String.from_utf8(data[data.len() - words..].copy())!, body: data[33..data.len() - words].copy() }
+    return Reply { code: i32_le(data, 0), is_under_way: data[4] & UNDER_WAY != 0, words: String.from_utf8(data[data.len() - words..].copy())!, body: data[33..data.len() - words].copy() }
 }
 
 fn asks(f: mut DataFolders, ask: SqlAsk) -> Reply {
@@ -59,7 +60,7 @@ fn opened(f: mut DataFolders, path: String) -> u32 {
 }
 
 fn runs(f: mut DataFolders, db: u32, sql: str) {
-    let r = asks(mut f, SqlAsk.Run(db, sql.to_bytes()))
+    let r = asks(mut f, SqlAsk.Run(db, sql.to_bytes(), false))
     check(r.code == 0, "`{sql}`: {r.code} {r.words}")
 }
 
@@ -68,7 +69,7 @@ fn number(f: mut DataFolders, db: u32, sql: str) -> i32 {
     let made = asks(mut f, SqlAsk.Prepare(db, sql.to_bytes()))
     check(made.code == 0, "`{sql}`: {made.code} {made.words}")
     let s = u32_le(made.body, 0)
-    let row = asks(mut f, SqlAsk.Step(s, some(List<u8>()), 0))
+    let row = asks(mut f, SqlAsk.Step(s, some(List<u8>()), 0, false))
     check(row.code == 100 and row.body[8] == 1, "`{sql}`: {row.code} {row.words}")
     _ = asks(mut f, SqlAsk.Reset(s, true))
     return i32_le(row.body, 9)
@@ -127,28 +128,28 @@ fn files(dir: String) {
         outer.push("link.db")
         outer.push("linked/theirs.db")
     }
-    for path in outer { refused(mut f, SqlAsk.Run(db, "attach '{path}' as o".to_bytes()), STATUS_DENIED, "") }
+    for path in outer { refused(mut f, SqlAsk.Run(db, "attach '{path}' as o".to_bytes(), false), STATUS_DENIED, "") }
     let sneaky: List<String> = ["attach '../Other/' || 'theirs.db' as o", "attach '../Other/theirs.db' as o; select 1", "select 1; attach '../Other/theirs.db' as o", "vacuum into '{join(plugins, "Homes/new.db")}'"]
     for sql in sneaky {
-        let r = asks(mut f, SqlAsk.Run(db, sql.to_bytes()))
+        let r = asks(mut f, SqlAsk.Run(db, sql.to_bytes(), false))
         check(r.code != 0, "`{sql}` went through")
     }
 
     // A file that isn't a database is what it was.
     write_text(join(plugins, "Homes/config.yml"), "a: 1 # and enough after it for SQLite to see that it is not one of its own, as it reads a hundred bytes")!
     let odd = opened(mut f, "config.yml")
-    let r = asks(mut f, SqlAsk.Run(odd, "create table t (v)".to_bytes()))
+    let r = asks(mut f, SqlAsk.Run(odd, "create table t (v)".to_bytes(), false))
     check(r.code == 26 and r.words == "file is not a database", "{r.code} {r.words}")
     check(read_text(join(plugins, "Homes/config.yml"))!!.starts_with("a: 1"), "it was written over")
     runs(mut f, db, "insert into t values (8)")
     check(asks(mut f, SqlAsk.Copy(db, "main", "copy.db", false)).code == 0 and number_in(mut f, "copy.db", "select sum(v) from t") == 15, "a copy")
 
     f.open("other", ["Other"])
-    let theirs = f.run("other", Ask.Sql(SqlAsk.Run(db, "select 1".to_bytes())))
+    let theirs = f.run("other", Ask.Sql(SqlAsk.Run(db, "select 1".to_bytes(), false)))
     check(theirs.status == STATUS_BAD_HANDLE and theirs.why.contains("no such database"), "another plugin's number: {theirs}")
-    refused(mut f, SqlAsk.Step(999, none, 0), STATUS_BAD_HANDLE, "no such statement")
+    refused(mut f, SqlAsk.Step(999, none, 0, false), STATUS_BAD_HANDLE, "no such statement")
     let s = u32_le(asks(mut f, SqlAsk.Prepare(db, "select ?".to_bytes())).body, 0)
-    refused(mut f, SqlAsk.Step(s, some([9u8]), 0), STATUS_BAD_ARGUMENT, "don't read")
+    refused(mut f, SqlAsk.Step(s, some([9u8]), 0, false), STATUS_BAD_ARGUMENT, "don't read")
     f.drop_plugin("homes")
     f.open("homes", ["Homes"])
     refused(mut f, SqlAsk.Close(db), STATUS_BAD_HANDLE, "no such database")
@@ -170,18 +171,32 @@ fn time(dir: String) {
     f.counted_ns = 1
     let put = u32_le(asks(mut f, SqlAsk.Prepare(db, "insert into t values (1)".to_bytes())).body, 0)
     runs(mut f, db, "begin")
-    for _ in 0..TICK_CALLS + 1 { check(asks(mut f, SqlAsk.Step(put, some(List<u8>()), 0)).code == 101, "a row") }
+    for _ in 0..TICK_CALLS + 1 { check(asks(mut f, SqlAsk.Step(put, some(List<u8>()), 0, false)).code == 101, "a row") }
     runs(mut f, db, "commit")
     check(f.run("homes", Ask.Stat("homes.db")).status == STATUS_OK, "the tick's other calls")
     f.counted_ns = 0
     // One that never ends is stopped once the tick has waited so long, and the next isn't begun.
     let began = unsafe { Instant.now() }
-    let r = asks(mut f, SqlAsk.Run(db, "with recursive n (i) as (select 1 union all select i + 1 from n) select count(*) from n".to_bytes()))
+    let forever = "with recursive n (i) as (select 1 union all select i + 1 from n) select count(*) from n".to_bytes()
+    var r = asks(mut f, SqlAsk.Run(db, forever.copy(), false))
     let took = unsafe { Instant.now() }.secs_since(began)
     check(r.code == 9 and r.words == "interrupted" and took < 60.0, "{r.code} {r.words} after {took} s")
-    refused(mut f, SqlAsk.Run(db, "select 1".to_bytes()), STATUS_BUDGET_EXCEEDED, "the tick its time to wait")
+    refused(mut f, SqlAsk.Run(db, "select 1".to_bytes(), false), STATUS_BUDGET_EXCEEDED, "the tick its time to wait")
     f.begin_tick()
     check(number(mut f, db, "select count(*) from t") == i32.wrap(TICK_CALLS) + 1, "the next tick")
+    // Where it may go on off the tick, it only holds it up for a moment, and then as long as it's waited for.
+    f.begin_tick()
+    r = asks(mut f, SqlAsk.Run(db, forever.copy(), true))
+    check(r.is_under_way and r.code == 0, "it's under way: {r.code} {r.words}")
+    let call = u32_le(r.body, 0)
+    check(asks(mut f, SqlAsk.Result(call, false)).is_under_way, "it still is")
+    let other = opened(mut f, "other.db")
+    runs(mut f, other, "create table t (v)")
+    f.begin_tick()
+    r = asks(mut f, SqlAsk.Result(call, true))
+    check(r.code == 9 and r.words == "interrupted" and not r.is_under_way, "{r.code} {r.words}")
+    f.begin_tick()
+    refused(mut f, SqlAsk.Result(call, true), STATUS_BAD_HANDLE, "no such call")
     println("ok time")
 }
 
@@ -199,7 +214,7 @@ fn versions(dir: String) {
     // the disk by the time SQLite looks, though nothing else is.
     f.hold()
     f.replace_databases("homes")
-    refused(mut f, SqlAsk.Run(old, "select 1".to_bytes()), STATUS_BAD_HANDLE, "no such database")
+    refused(mut f, SqlAsk.Run(old, "select 1".to_bytes(), false), STATUS_BAD_HANDLE, "no such database")
     let steps: List<Ask> = [
         Ask.Make("data"), Ask.Write("data/new.db", List<u8>()), Ask.Remove("data/new.db"), Ask.Write("notes", "x".to_bytes()), Ask.Rename("homes.db", "homes.db.bak"),
         Ask.Write("homes.db", "not one".to_bytes()), Ask.Remove("homes.db"),
@@ -209,7 +224,9 @@ fn versions(dir: String) {
         check(got.status >= 0, "{ask}: {got.why}")
     }
     let fresh = opened(mut f, "data/new.db")
-    runs(mut f, fresh, "create table t (v); insert into t values (2)")
+    // All a version does as it loads is done by the time it takes over.
+    let all = asks(mut f, SqlAsk.Run(fresh, "create table t (v); insert into t values (2)".to_bytes(), true))
+    check(all.code == 0 and not all.is_under_way, "{all.code} {all.words}")
     let again = opened(mut f, "homes.db")
     runs(mut f, again, "create table t (v); insert into t values (3)")
     check(exists(join(home, "homes.db.bak")) and not exists(join(home, "notes")), "only the databases' files were written")
@@ -218,7 +235,7 @@ fn versions(dir: String) {
     // The version is given up: its databases close, and the old one's go on.
     f.forget()
     f.end_replacing("homes", false)
-    refused(mut f, SqlAsk.Run(again + 1, "select 1".to_bytes()), STATUS_BAD_HANDLE, "no such database")
+    refused(mut f, SqlAsk.Run(again + 1, "select 1".to_bytes(), false), STATUS_BAD_HANDLE, "no such database")
     check(number(mut f, old, "select v from t") == 1, "the old version's connection")
     check(number_in(mut f, "homes.db.bak", "select v from t") == 1 and number_in(mut f, "data/new.db", "select v from t") == 2, "what's in the files")
 
@@ -245,9 +262,10 @@ fn taped(dir: String) {
     put_u32_le(mut value, 5)
     value.extend("steve".to_bytes())
     let script = [
-        SqlAsk.Open("homes.db", 0), SqlAsk.Run(1, "create table t (v text)".to_bytes()), SqlAsk.Prepare(1, "insert into t values (?)".to_bytes()), SqlAsk.Step(1, some(value), 0),
-        SqlAsk.Reset(1, true), SqlAsk.Prepare(1, "select random(), v from t".to_bytes()), SqlAsk.Columns(2), SqlAsk.Step(2, some(List<u8>()), 100), SqlAsk.Set(1, 0, 3000),
-        SqlAsk.Open("../out.db", 0), SqlAsk.Run(1, "no sql".to_bytes()), SqlAsk.Copy(1, "main", "copy.db", false), SqlAsk.Close(1), SqlAsk.Close(1),
+        SqlAsk.Open("homes.db", 0), SqlAsk.Run(1, "create table t (v text)".to_bytes(), false), SqlAsk.Prepare(1, "insert into t values (?)".to_bytes()), SqlAsk.Step(1, some(value), 0, false),
+        SqlAsk.Reset(1, true), SqlAsk.Prepare(1, "select random(), v from t".to_bytes()), SqlAsk.Columns(2), SqlAsk.Step(2, some(List<u8>()), 100, false), SqlAsk.Set(1, 0, 3000),
+        SqlAsk.Open("../out.db", 0), SqlAsk.Run(1, "no sql".to_bytes(), false), SqlAsk.Copy(1, "main", "copy.db", false),
+        SqlAsk.Run(1, "insert into t values ('later')".to_bytes(), true), SqlAsk.Result(3, true), SqlAsk.Close(1), SqlAsk.Close(1),
     ]
     var came = List<String>()
     for ask in script { came.push("{f.run("homes", Ask.Sql(ask.copy()))}") }
@@ -261,7 +279,7 @@ fn taped(dir: String) {
     var other = DataFolders.new(nowhere, true)
     other.open("homes", ["Homes"])
     other.tape = PlayerFileTape { replay: some(kept[1..2].copy()) }
-    _ = other.run("homes", Ask.Sql(SqlAsk.Run(1, "drop table t".to_bytes())))
+    _ = other.run("homes", Ask.Sql(SqlAsk.Run(1, "drop table t".to_bytes(), false)))
     check((other.problem() ?? "").contains("other bytes"), "other SQL than the recording's: {other.problem()}")
     println("ok recording")
 }
@@ -285,7 +303,7 @@ fn numbers(ctx: u64, sql: String) -> String {
     var status = abi.database_prepare(ctx, 1, sql.to_bytes(), mut r)
     if status < 0 or i32_le(r, 0) != 0 { return said(status, r) }
     let s = u32_le(r, 33)
-    status = abi.database_step(ctx, s, true, List<u8>(), 100000, mut r)
+    status = abi.database_step(ctx, s, true, List<u8>(), 100000, false, mut r)
     if status < 0 or i32_le(r, 0) < 100 { return said(status, r) }
     let n = u32_le(r, 33) * u32_le(r, 37)
     var out = List<String>()
@@ -305,7 +323,7 @@ fn on_load(ctx: u64) -> i32 {
         return -1
     }
     let sql = "create table if not exists loads (at integer); insert into loads values (1)"
-    return if abi.database_run(ctx, 1, sql.to_bytes(), mut r) < 0 or i32_le(r, 0) != 0 { -2 } else { 0 }
+    return if abi.database_run(ctx, 1, sql.to_bytes(), false, mut r) < 0 or i32_le(r, 0) != 0 { -2 } else { 0 }
 }
 
 @export_c("calcite_v1_on_call")
@@ -318,7 +336,8 @@ fn on_call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
 @export_c("calcite_v1_on_unload")
 fn on_unload(ctx: u64) -> i32 {
     var r = List<u8>()
-    return abi.database_run(ctx, 1, "insert into loads values (10)".to_bytes(), mut r)
+    // It may still be under way as the database closes, which waits for it.
+    return abi.database_run(ctx, 1, "insert into loads values (10)".to_bytes(), true, mut r)
 }
 "#
 

@@ -164,7 +164,20 @@ data_folder = "SetHome"
 
 如果文件夹名称与插件自身的 ID 相同（不区分大小写），则不会从 `plugins/<id>/data/` 读取数据包。
 
-自 1.21 起，同一权限还允许插件在数据文件夹中使用 SQLite 数据库，例如它在 Paper 上的 `homes.db`，方法是[数据库调用](api/database.md)。这些调用供自带数据库驱动的代码使用；为 Calcite 编写的插件更适合用 [`async_sql`](async-io.md)。它们遵守数据文件夹的路径规则以及字节数和时间上限，但不计入调用次数。当前 tick 的时间用完时仍在执行的语句，会以 SQLite 的 `interrupted` 结束；服务器启动或停止时，在 `on_load` 或 `on_unload` 中每次调用有 10 分钟。文件由 SQLite 自己写入，因此新版本在加载或试运行期间的更改不会留在内存中，而是立即写入文件，即使该版本最终没有接管也会保留。新版本接管后，旧版本的数据库会关闭。
+自 1.21 起，同一权限还允许插件在数据文件夹中使用 SQLite 数据库，例如它在 Paper 上的 `homes.db`，方法是[数据库调用](api/database.md)。这些调用供自带数据库驱动的代码使用；为 Calcite 编写的插件更适合用 [`async_sql`](async-io.md)。它们遵守数据文件夹的路径规则以及字节数和时间上限，但不计入调用次数。当前 tick 的时间用完时仍在执行的语句，会以 SQLite 的 `interrupted` 结束；服务器启动或停止时，在 `on_load` 或 `on_unload` 中每次调用有 10 分钟。带 `later` 的调用最多占用 tick 5 毫秒（由所有插件共享），之后在 tick 之外继续。文件由 SQLite 自己写入，因此新版本在加载或试运行期间的更改不会留在内存中，而是立即写入文件，即使该版本最终没有接管也会保留。新版本接管后，旧版本的数据库会关闭。
+
+| 调用 | 作用 |
+| --- | --- |
+| `database_open(path, flags)` | 打开一个文件；路径为空时打开内存中的数据库。 |
+| `database_run(database, sql, later)` | 执行文本中的所有语句，不返回结果行。 |
+| `database_prepare(database, sql)` | 编译一条语句，并说明它有哪些参数和列。 |
+| `database_step(statement, start, values, most, later)` | 继续执行一条语句，并返回接下来的行。 |
+| `database_result(call, wait)` | 返回在 tick 之外继续的调用的回复。 |
+| `database_columns(statement)` | 说明每一列所属的表和类型。 |
+| `database_reset(statement, drop)` | 让语句重新开始，或丢弃它。 |
+| `database_set(database, setting, value)` | 设置等待锁的时间或 SQLite 的某个上限，或停止正在执行的内容。 |
+| `database_copy(database, name, path, restore)` | 把数据库复制到文件，或用文件覆盖数据库。 |
+| `database_close(database)` | 关闭数据库。 |
 
 插件数据与世界区块的存放位置相互独立。插件也可以存储用 `world_create` 创建的世界的区块：见[创建世界](worlds-and-blocks.md#storage)和[世界存储提供者约定](../../../../../docs/plugins/STORAGE.md)。
 

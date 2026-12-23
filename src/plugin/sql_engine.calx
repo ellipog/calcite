@@ -21,12 +21,17 @@
 ///   for a lock waits as long as its connection's busy timeout says, but not at all for a lock of the
 ///   plugin's own, which can't be given back while it waits. The reply says so (`OWN_LOCK`), and the
 ///   plugin asks again once something of its own has run.
+/// - **Off the tick.** A commit waits for the disk, which can take longer than a tick. A call whose
+///   plugin can do without its reply for now goes to a thread its connection has for that (`Desk`). What's
+///   done soon is a reply like any other. The rest has `UNDER_WAY` and a number, by which `result` gives
+///   the reply once it's there. Any other call on that connection waits for it.
 /// - It depends on nothing but `std`, so the converter's tests run it too.
 module plugin.sql_engine
 
 import std.bytes.{f64_le, find, find_byte, i64_le, put_f64_le, put_i64_le, put_u32_le, set_i32_le, set_i64_le, set_u32_le, u32_le}
 
 import std.sqlite.{version}
+import std.thread.{Task, set_name, sleep}
 
 pub const SQLITE_OK: i32 = 0
 pub const SQLITE_ERROR: i32 = 1
@@ -37,10 +42,12 @@ pub const SQLITE_MISUSE: i32 = 21
 pub const SQLITE_ROW: i32 = 100
 pub const SQLITE_DONE: i32 = 101
 
-/// A reply's flags: a transaction is open, and the call failed where SQLite would have waited for a lock,
-/// which another connection of the plugin's own may have.
+/// A reply's flags: a transaction is open, the call failed where SQLite would have waited for a lock,
+/// which another connection of the plugin's own may have, and the call goes on off the tick. The last one
+/// only has the call's number (`u32`).
 pub const IN_TRANSACTION: u8 = 1
 pub const OWN_LOCK: u8 = 2
+pub const UNDER_WAY: u8 = 4
 
 /// What a value is, in a row and among the parameters. An integer is an `i64`, a number with a point
 /// an `f64` and, in a row, SQLite's text for it, and a text or a blob its length as a `u32` and its
@@ -59,6 +66,12 @@ pub const SET_LIMIT: u32 = 16
 /// The most databases a plugin may have open, and statements in all of them.
 pub const MOST_DATABASES: usize = 64
 pub const MOST_STATEMENTS: usize = 8192
+/// The most replies of calls off the tick that a plugin may leave where they are.
+const MOST_CALLS: usize = 1024
+/// How long a statement took the last time that isn't worth another thread, in nanoseconds.
+const QUICK_NS: u64 = 200000
+/// How long a call off the tick may go on as its plugin unloads, in nanoseconds.
+const CLOSING_NS: u64 = 10000000000
 
 /// The longest text, blob, row or statement.
 const MOST_LENGTH: i32 = 67108864
@@ -155,13 +168,16 @@ extern "C" fn cx_clock_ns() -> u64
 
 // What a connection's callbacks read and note, in a list of their own that stays where it is while
 // the connection is moved about: when what's running is to stop, or 0, the busy timeout, whether the
-// database is in memory, whose size `max_page_count` keeps down, whether it asked to wait for a lock, and
-// whether what it compiles is an `ATTACH` of the server's own making.
+// database is in memory, whose size `max_page_count` keeps down, whether it asked to wait for a lock,
+// whether what it compiles is an `ATTACH` of the server's own making, whether somebody waits for what's
+// off the tick, and when that began to wait for a lock.
 const CELL_DEADLINE: usize = 0
 const CELL_BUSY: usize = 1
 const CELL_MEMORY: usize = 2
 const CELL_ASKED: usize = 3
 const CELL_ATTACHES: usize = 4
+const CELL_HURRY: usize = 5
+const CELL_SINCE: usize = 6
 
 /// Whether what's running is past its deadline: SQLite asks every so many steps.
 @export_c("calcite_sql_progress")
@@ -178,6 +194,29 @@ fn sql_busy(cells: *u64, turn: i32) -> i32 {
     _ = turn
     unsafe { cells.write_at(CELL_ASKED, 1) }
     return 0
+}
+
+/// Whether to try for a lock again off the tick, where a wait holds nobody up: until the busy timeout is
+/// over, or somebody wants the connection. It tries once more then, and notes that it gave up, as whoever
+/// has the lock may be waiting for them.
+@export_c("calcite_sql_wait")
+fn sql_wait(cells: *u64, turn: i32) -> i32 {
+    unsafe {
+        let now = cx_clock_ns()
+        if turn == 0 { cells.write_at(CELL_SINCE, now) }
+        if now.saturating_sub(cells.read_at(CELL_SINCE)) >= cells.read_at(CELL_BUSY) * 1000000 { return 0 }
+        let hurry = cells.read_at(CELL_HURRY)
+        if hurry > 1 {
+            cells.write_at(CELL_ASKED, 1)
+            return 0
+        }
+        if hurry == 1 {
+            cells.write_at(CELL_HURRY, 2)
+        } else {
+            sleep(u64.wrap(turn.min(9) + 1) * 1000000)
+        }
+        return 1
+    }
 }
 
 /// Whether SQL may do what it's about to. SQLite asks as it compiles.
@@ -249,28 +288,69 @@ struct Base {
     // Those that `ATTACH` added, by the names it gave them. One may have been let go of since.
     more: List<(String, String)> = []
     cells: List<u64>
-    // Whether another connection of the plugin's own may have a lock on the file.
-    mine: bool = false
+    // How a call of it waits for a lock.
+    waits: Waits = Waits.InPlace
+    // Its `Desk`'s address, or 0 while it hasn't needed one.
+    desk: u64 = 0
+    // The number of its call that's off the tick, or 0. Nothing else touches the connection meanwhile.
+    away: u32 = 0
 }
 
-impl Base {
-    // Tells SQLite how long to wait for a lock: not at all for one of the plugin's own, since nothing of
-    // the plugin's runs meanwhile that could give it back. SQL can change this too.
-    fn arm(mut self) {
+// How a call waits for a lock: as SQLite does by itself, or not at all where another connection of the
+// plugin's own may have it, since nothing of the plugin's runs meanwhile that could give it back, or on
+// the connection's own thread.
+enum Waits {
+    InPlace
+    NotAtAll
+    AtDesk
+}
+
+// A connection as calls use it: SQLite's address for it, and that of its `cells`.
+struct Line {
+    raw: u64
+    cells: u64
+    waits: Waits
+}
+
+impl Line {
+    // Tells SQLite how to wait for a lock. SQL can change this too.
+    fn arm(self) {
         unsafe {
-            if self.mine and self.cells[CELL_BUSY] > 0 {
-                _ = sqlite3_busy_handler(self.raw, sql_busy, self.cells.as_mut_ptr())
-            } else {
-                _ = sqlite3_busy_timeout(self.raw, i32.wrap(self.cells[CELL_BUSY]))
+            let cells = cells_at(self.cells)
+            let time = cells.read_at(CELL_BUSY)
+            match self.waits {
+                Waits.InPlace => _ = sqlite3_busy_timeout(self.raw, i32.wrap(time)),
+                Waits.NotAtAll => _ = if time > 0 { sqlite3_busy_handler(self.raw, sql_busy, cells) } else { sqlite3_busy_timeout(self.raw, 0) },
+                Waits.AtDesk => _ = sqlite3_busy_handler(self.raw, sql_wait, cells),
             }
         }
     }
 
-    // Every file it has open.
+    // Whether the call met a lock that SQLite would have waited for, and didn't.
+    fn own_lock(self) -> u8 {
+        return if unsafe { cells_at(self.cells).read_at(CELL_ASKED) } != 0 { OWN_LOCK } else { 0 }
+    }
+}
+
+unsafe fn cells_at(address: u64) -> *u64 {
+    let cell: [u64; 1] = [address]
+    unsafe { return cell.as_ptr().cast<*u64>().read() }
+}
+
+impl Base {
+    fn line(self) -> Line {
+        return Line { raw: self.raw, cells: unsafe { u64(self.cells.as_ptr().addr()) }, waits: self.waits }
+    }
+
+    // Every file it has open, or may have where it's off the tick.
     fn files(self) -> List<String> {
         var out = List<String>()
         if not self.file.is_empty() { out.push(self.file.copy()) }
         if self.more.is_empty() { return out }
+        if self.away != 0 {
+            for (_, file) in self.more { out.push(file.copy()) }
+            return out
+        }
         var names = List<String>()
         unsafe {
             var i = 0
@@ -291,6 +371,81 @@ impl Base {
 struct Prepared {
     base: u32
     raw: u64
+    // Whether it always goes to the disk, as one that ends a transaction does.
+    settles: bool = false
+    // How long it took the last time, where a call that could have gone off the tick asked for it.
+    took: u64 = u64.MAX
+}
+
+impl Prepared {
+    // Whether it's no use having another thread do this.
+    fn is_quick(self, db: u64) -> bool {
+        if self.settles or self.took > QUICK_NS { return false }
+        // A change outside a transaction is one of its own.
+        return unsafe { sqlite3_get_autocommit(db) == 0 or sqlite3_stmt_readonly(self.raw) != 0 }
+    }
+}
+
+// --- off the tick -----------------------------------------------------------------------------------
+
+// What a connection's own thread does for it.
+enum Slow {
+    Run(List<u8>)
+    // SQLite's address for the statement, its values and the most bytes of rows.
+    Step(u64, List<u8>?, usize)
+}
+
+struct Work {
+    line: Line
+    what: Slow
+}
+
+// What came of it: the reply, or none where the values didn't read, and how long it took.
+struct Came {
+    reply: List<u8>?
+    took: u64
+}
+
+// A connection's own thread, with what goes to it and what it has done. It's made the first time.
+struct Desk {
+    jobs: Sender<Work>?
+    done: Receiver<Came>
+    thread: Thread?
+}
+
+struct Clerk {
+    jobs: Receiver<Work>
+    back: Sender<Came>
+}
+
+impl Task for Clerk {
+    fn run(own self) {
+        set_name("Plugin DB")
+        var me = self
+        while let work = me.jobs.wait() {
+            let began = unsafe { cx_clock_ns() }
+            let reply = match work.what {
+                Slow.Run(sql) => some(run_all(work.line, sql)),
+                Slow.Step(raw, values, most) => match step_on(work.line, raw, values, most) {
+                    ok(r) => some(r),
+                    err(_) => none,
+                },
+            }
+            me.back.send(Came { reply: reply, took: unsafe { cx_clock_ns() }.saturating_sub(began) })
+        }
+    }
+}
+
+unsafe fn desk_at(address: u64) -> Box<Desk> {
+    let cell: [u64; 1] = [address]
+    return unsafe { cell.as_ptr().cast<*Desk>().read().to_box() }
+}
+
+// A call off the tick that the plugin hasn't got the reply of. There's none yet while it's under way.
+struct Call {
+    base: u32
+    statement: u32
+    reply: List<u8>? = none
 }
 
 /// The databases one plugin has open, and its statements. Each has a number, which the plugin gives
@@ -299,6 +454,7 @@ struct Prepared {
 pub struct Engine {
     bases: Map<u32, Base> = Map<u32, Base>()
     statements: Map<u32, Prepared> = Map<u32, Prepared>()
+    calls: Map<u32, Call> = Map<u32, Call>()
     last: u32 = 0
 }
 
@@ -306,6 +462,7 @@ pub struct Engine {
 pub enum Trouble {
     NoDatabase
     NoStatement
+    NoCall
     TooMany(String)
     Malformed
 }
@@ -315,10 +472,14 @@ pub enum SqlAsk {
     /// A path in the data folder, or empty for one in memory, and SQLite's flags.
     Open(String, i32)
     Close(u32)
-    Run(u32, List<u8>)
+    /// The SQL, and whether it may go on off the tick.
+    Run(u32, List<u8>, bool)
     Prepare(u32, List<u8>)
-    /// The values it starts again with, or none to go on, and after how many bytes of rows it stops.
-    Step(u32, List<u8>?, u32)
+    /// The values it starts again with, or none to go on, after how many bytes of rows it stops, and
+    /// whether it may go on off the tick.
+    Step(u32, List<u8>?, u32, bool)
+    /// The reply of a call off the tick, by its number, and whether to wait for it.
+    Result(u32, bool)
     /// Whether it's dropped too.
     Reset(u32, bool)
     Set(u32, u32, i64)
@@ -333,9 +494,10 @@ impl SqlAsk {
         return match self {
             SqlAsk.Open(path, flags) => "open {flags} {path}",
             SqlAsk.Close(id) => "close {id}",
-            SqlAsk.Run(id, _) => "run {id}",
+            SqlAsk.Run(id, _, later) => if later { "run {id} later" } else { "run {id}" },
             SqlAsk.Prepare(id, _) => "prepare {id}",
-            SqlAsk.Step(id, values, most) => if values == none { "step {id} {most}" } else { "start {id} {most}" },
+            SqlAsk.Step(id, values, most, later) => "{if values == none { "step" } else { "start" }} {id} {most}{if later { " later" } else { "" }}",
+            SqlAsk.Result(id, wait) => if wait { "wait {id}" } else { "result {id}" },
             SqlAsk.Reset(id, finish) => if finish { "drop {id}" } else { "reset {id}" },
             SqlAsk.Set(id, what, value) => "set {id} {what} {value}",
             SqlAsk.Columns(id) => "columns {id}",
@@ -346,9 +508,9 @@ impl SqlAsk {
     /// The SQL or the values it brings.
     pub fn brings(self) -> List<u8>? {
         return match self {
-            SqlAsk.Run(_, sql) => some(sql.copy()),
+            SqlAsk.Run(_, sql, _) => some(sql.copy()),
             SqlAsk.Prepare(_, sql) => some(sql.copy()),
-            SqlAsk.Step(_, values, _) => values.copy(),
+            SqlAsk.Step(_, values, _, _) => values.copy(),
             _ => none,
         }
     }
@@ -358,7 +520,7 @@ impl SqlAsk {
         return match self {
             SqlAsk.Open(path, _) => if path.is_empty() { none } else { some(path.copy()) },
             SqlAsk.Copy(_, _, path, _) => some(path.copy()),
-            SqlAsk.Run(_, sql) => if let (path, _) = attached(sql) { some(path) } else { none },
+            SqlAsk.Run(_, sql, _) => if let (path, _) = attached(sql) { some(path) } else { none },
             _ => none,
         }
     }
@@ -422,12 +584,20 @@ fn is_word(b: u8) -> bool {
 pub fn sqlite_version() -> String { return version() }
 
 impl Engine {
-    /// Closes every database, with what's left of their statements.
+    /// Closes every database, with what's left of their statements, once what's off the tick is done.
     pub fn close_all(mut self) {
+        let deadline = unsafe { cx_clock_ns() } + CLOSING_NS
+        var all = List<u32>()
+        for (id, _) in self.bases { all.push(id) }
+        for id in all { self.settle(id, deadline) }
         for (_, s) in self.statements { unsafe { _ = sqlite3_finalize(s.raw) } }
-        for (_, b) in self.bases { unsafe { _ = sqlite3_close(b.raw) } }
+        for (_, b) in self.bases {
+            leave(b.desk)
+            unsafe { _ = sqlite3_close(b.raw) }
+        }
         self.statements.clear()
         self.bases.clear()
+        self.calls.clear()
     }
 
     pub fn is_empty(self) -> bool { return self.bases.is_empty() }
@@ -440,24 +610,157 @@ impl Engine {
         return false
     }
 
-    /// Does what's asked, with the file it names at `file`, by `deadline`.
-    pub fn answer(mut self, ask: SqlAsk, file: String?, no_follow: bool, deadline: u64) -> List<u8> ! Trouble {
+    /// Does what's asked, with the file it names at `file`, by `deadline`. A call that may go on off the
+    /// tick does after `holds` nanoseconds, and without `holds` nothing does.
+    pub fn answer(mut self, ask: SqlAsk, file: String?, no_follow: bool, deadline: u64, holds: u64? = none) -> List<u8> ! Trouble {
+        if let id = self.used_by(ask) { self.settle(id, deadline) }
         return match ask {
             SqlAsk.Open(_, flags) => try self.open(file, flags, no_follow),
             SqlAsk.Close(id) => try self.close(id),
-            SqlAsk.Run(id, sql) => {
+            SqlAsk.Run(id, sql, later) => {
                 if let f = file {
                     if let (path, name) = attached(sql) { return try self.attach(id, sql.len(), path, name, f, deadline) }
+                }
+                if later and self.calls.len() < MOST_CALLS {
+                    if let ns = holds {
+                        if ns == 0 or not only_begins(sql) { return try self.hand_over(id, 0, Slow.Run(sql.copy()), ns) }
+                    }
                 }
                 try self.run(id, sql, deadline)
             },
             SqlAsk.Prepare(id, sql) => try self.prepare(id, sql, deadline),
-            SqlAsk.Step(id, values, most) => try self.step(id, values, usize(most), deadline),
+            SqlAsk.Step(id, values, most, later) => {
+                if later and self.calls.len() < MOST_CALLS {
+                    if let ns = holds {
+                        let s = self.statements.get(id) else fail Trouble.NoStatement
+                        if ns == 0 or not s.is_quick(try self.at(s.base)) {
+                            return try self.hand_over(s.base, id, Slow.Step(s.raw, values.copy(), usize(most)), ns)
+                        }
+                        let began = unsafe { cx_clock_ns() }
+                        let reply = try self.step(id, values, usize(most), deadline)
+                        self.note(id, unsafe { cx_clock_ns() }.saturating_sub(began))
+                        return reply
+                    }
+                }
+                try self.step(id, values, usize(most), deadline)
+            },
+            SqlAsk.Result(call, wait) => try self.result(call, wait, deadline),
             SqlAsk.Reset(id, finish) => try self.reset(id, finish),
             SqlAsk.Set(id, what, value) => try self.set(id, what, value),
             SqlAsk.Columns(id) => try self.columns(id),
             SqlAsk.Copy(id, name, _, restore) => try self.copy_file(id, name, file.copy() ?? String(), restore, no_follow, deadline),
         }
+    }
+
+    // The connection that what's asked needs for itself, or none.
+    fn used_by(self, ask: SqlAsk) -> u32? {
+        return match ask {
+            SqlAsk.Open(_, _) => none,
+            SqlAsk.Result(_, _) => none,
+            SqlAsk.Close(id) => some(id),
+            SqlAsk.Run(id, _, _) => some(id),
+            SqlAsk.Prepare(id, _) => some(id),
+            // This is for stopping what's under way.
+            SqlAsk.Set(id, what, _) => if what == SET_INTERRUPT { none } else { some(id) },
+            SqlAsk.Copy(id, _, _, _) => some(id),
+            SqlAsk.Step(id, _, _, _) => self.base_of(id),
+            SqlAsk.Reset(id, _) => self.base_of(id),
+            SqlAsk.Columns(id) => self.base_of(id),
+        }
+    }
+
+    fn base_of(self, statement: u32) -> u32? {
+        let s = self.statements.find(statement) else return none
+        return some(s.base)
+    }
+
+    fn note(mut self, statement: u32, took: u64) {
+        if let s = mut self.statements.find(statement) { s.took = took }
+    }
+
+    // Has a connection's own thread do this, and gives the reply if it's there in `ns` nanoseconds.
+    fn hand_over(mut self, id: u32, statement: u32, what: own Slow, ns: u64) -> List<u8> ! Trouble {
+        var soon: Came? = none
+        if let base = mut self.bases.find(id) {
+            if base.desk == 0 {
+                let jobs = Receiver<Work>()
+                let done = Receiver<Came>()
+                let to = jobs.sender()
+                let thread = unsafe { Thread.spawn(Clerk { jobs: jobs, back: done.sender() }) }
+                base.desk = unsafe { u64(Box(Desk { jobs: some(to), done: done, thread: some(thread) }).into_ptr().addr()) }
+            }
+            base.cells[CELL_DEADLINE] = 0
+            base.cells[CELL_ASKED] = 0
+            base.cells[CELL_HURRY] = 0
+            base.waits = Waits.AtDesk
+            var desk = unsafe { desk_at(base.desk) }
+            if let jobs = mut desk.value.jobs { jobs.send(Work { line: base.line(), what: what }) }
+            if ns > 0 { soon = unsafe { desk.value.done.wait_for(ns) } }
+            unsafe { _ = desk.into_ptr() }
+        } else {
+            fail Trouble.NoDatabase
+        }
+        if let came = soon {
+            self.note(statement, came.took)
+            if came.reply == none { fail Trouble.Malformed }
+            return came.reply ?? refused()
+        }
+        self.last += 1
+        let call = self.last
+        if let b = mut self.bases.find(id) { b.away = call }
+        self.calls.insert(call, Call { base: id, statement: statement })
+        return under_way(call)
+    }
+
+    // Takes in what a connection's thread has done, waiting for it if it's to.
+    fn take_in(mut self, id: u32, wait: bool) {
+        var came: Came? = none
+        var call: u32 = 0
+        if let base = mut self.bases.find(id) {
+            if base.away == 0 { return }
+            var desk = unsafe { desk_at(base.desk) }
+            came = if wait { desk.value.done.wait() } else { desk.value.done.next() }
+            unsafe { _ = desk.into_ptr() }
+            if came == none { return }
+            call = base.away
+            base.away = 0
+        }
+        let c = came else return
+        var statement: u32 = 0
+        if let had = mut self.calls.find(call) {
+            statement = had.statement
+            had.reply = some(c.reply ?? refused())
+        }
+        self.note(statement, c.took)
+    }
+
+    // Waits for what a connection has off the tick, which stops at `deadline`, and before that at a lock.
+    fn settle(mut self, id: u32, deadline: u64) {
+        if let base = mut self.bases.find(id) {
+            if base.away == 0 { return }
+            base.cells[CELL_DEADLINE] = deadline
+            base.cells[CELL_HURRY] = 1
+        }
+        self.take_in(id, true)
+    }
+
+    /// The reply of the call off the tick with this number, once. While it's under way it's that again,
+    /// unless the plugin is to `wait`.
+    pub fn result(mut self, call: u32, wait: bool, deadline: u64) -> List<u8> ! Trouble {
+        var under: u32 = 0
+        if let had = self.calls.find(call) {
+            if had.reply == none { under = had.base }
+        } else {
+            fail Trouble.NoCall
+        }
+        if under != 0 {
+            if wait { self.settle(under, deadline) } else { self.take_in(under, false) }
+            if let had = self.calls.find(call) {
+                if had.reply == none { return under_way(call) }
+            }
+        }
+        let taken = self.calls.remove(call) else fail Trouble.NoCall
+        return taken.reply ?? refused()
     }
 
     /// Opens the database at `file`, a path of the system's that's right for a plugin to have, or one
@@ -482,7 +785,7 @@ impl Engine {
             }
             return out
         }
-        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }, 0, 0] }
+        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }, 0, 0, 0, 0] }
         unsafe {
             _ = sqlite3_extended_result_codes(raw, 1)
             _ = sqlite3_limit(raw, LIMIT_LENGTH, MOST_LENGTH)
@@ -521,6 +824,12 @@ impl Engine {
         var out = started()
         let code = unsafe { sqlite3_close(base.raw) }
         if code == SQLITE_OK {
+            leave(base.desk)
+            var left = List<u32>()
+            for (n, c) in self.calls {
+                if c.base == id { left.push(n) }
+            }
+            for n in left { _ = self.calls.remove(n) }
             set_i32_le(mut out, 0, SQLITE_OK)
             return out
         }
@@ -533,45 +842,14 @@ impl Engine {
     /// bytes of it are done with (`u32`), which is up to the statement that failed. It stops at
     /// `deadline`, by the clock `cx_clock_ns` reads, unless that's 0.
     pub fn run(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
-        self.ready(id, deadline)
-        let db = try self.at(id)
-        var out = started()
-        if too_deep(sql) {
-            said(mut out, db, DEEP)
-            return out
-        }
-        var text = sql.copy()
-        text.push(0)
-        var at: usize = 0
-        var code = SQLITE_OK
-        while at < sql.len() {
-            var raw: u64 = 0
-            var rest: u64 = 0
-            unsafe {
-                let from = text.as_ptr().add(at)
-                code = sqlite3_prepare_v2(db, from, i32.wrap(text.len() - at), addr_of(mut raw), addr_of(mut rest))
-                if code != SQLITE_OK { break }
-                if let b = mut self.bases.find(id) { b.arm() }
-                if raw != 0 {
-                    while sqlite3_step(raw) == SQLITE_ROW {}
-                    code = sqlite3_finalize(raw)
-                    if code != SQLITE_OK { break }
-                }
-                let ran = usize.wrap(rest - u64(from.addr()))
-                if ran == 0 { break }
-                at += ran
-            }
-        }
-        put_u32_le(mut out, u32.wrap(at.min(sql.len())))
-        finished(mut out, db, code, self.own_lock(id))
-        return out
+        return run_all(try self.ready(id, deadline), sql)
     }
 
     // Has a connection open the database at `file` too, by the name `name`. The plugin asked for it as
     // `path` in `size` bytes of SQL, and gets the answer to that.
     fn attach(mut self, id: u32, size: usize, path: String, name: String, file: String, deadline: u64) -> List<u8> ! Trouble {
-        self.ready(id, deadline)
-        let db = try self.at(id)
+        let line = try self.ready(id, deadline)
+        let db = line.raw
         let text = "ATTACH DATABASE '{file.replace("'", "''")}' AS '{name.replace("'", "''")}'\0"
         var out = started()
         if let b = mut self.bases.find(id) { b.cells[CELL_ATTACHES] = 1 }
@@ -581,7 +859,7 @@ impl Engine {
             if code == SQLITE_OK { b.more.push((name.copy(), file.copy())) }
         }
         put_u32_le(mut out, if code == SQLITE_OK { u32.wrap(size) } else { 0 })
-        finished(mut out, db, code, self.own_lock(id))
+        finished(mut out, db, code, line.own_lock())
         if code != SQLITE_OK {
             // SQLite says which file, and the plugin doesn't know it by that path.
             let why = unsafe { String.from_utf8(text_at(sqlite3_errmsg(db))) ?? "" }
@@ -598,8 +876,8 @@ impl Engine {
     /// and each one's name.
     pub fn prepare(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
         if self.statements.len() >= MOST_STATEMENTS { fail Trouble.TooMany("a plugin can have {MOST_STATEMENTS} statements") }
-        self.ready(id, deadline)
-        let db = try self.at(id)
+        let line = try self.ready(id, deadline)
+        let db = line.raw
         var out = started()
         if too_deep(sql) {
             said(mut out, db, DEEP)
@@ -616,7 +894,7 @@ impl Engine {
             } else {
                 self.last += 1
                 put_u32_le(mut out, self.last)
-                self.statements.insert(self.last, Prepared { base: id, raw: raw })
+                self.statements.insert(self.last, Prepared { base: id, raw: raw, settles: settles(sql) })
                 unsafe {
                     put_u32_le(mut out, u32.wrap(sqlite3_bind_parameter_count(raw)))
                     out.push(if sqlite3_stmt_readonly(raw) != 0 { 1 } else { 0 })
@@ -626,7 +904,7 @@ impl Engine {
                 }
             }
         }
-        finished(mut out, db, code, self.own_lock(id))
+        finished(mut out, db, code, line.own_lock())
         return out
     }
 
@@ -636,42 +914,7 @@ impl Engine {
     /// `SQLITE_ROW`: there may be more. `SQLITE_DONE` is its end.
     pub fn step(mut self, id: u32, params: List<u8>?, most: usize, deadline: u64) -> List<u8> ! Trouble {
         let s = self.statements.get(id) else fail Trouble.NoStatement
-        self.ready(s.base, deadline)
-        let db = try self.at(s.base)
-        var out = started()
-        if let values = params {
-            unsafe {
-                _ = sqlite3_reset(s.raw)
-                _ = sqlite3_clear_bindings(s.raw)
-            }
-            let code = try bind(s.raw, values)
-            if code != SQLITE_OK {
-                put_u32_le(mut out, 0)
-                put_u32_le(mut out, 0)
-                finished(mut out, db, code, 0)
-                return out
-            }
-        }
-        let room = most.min(usize.wrap(MOST_LENGTH))
-        var code = SQLITE_ROW
-        var columns = 0
-        var rows: u32 = 0
-        put_u32_le(mut out, 0)
-        put_u32_le(mut out, 0)
-        unsafe {
-            loop {
-                code = sqlite3_step(s.raw)
-                if code != SQLITE_ROW { break }
-                if rows == 0 { columns = sqlite3_column_count(s.raw) }
-                for i in 0..columns { put_value(mut out, s.raw, i) }
-                rows += 1
-                if out.len() - HEAD >= room { break }
-            }
-        }
-        set_u32_le(mut out, HEAD, u32.wrap(columns))
-        set_u32_le(mut out, HEAD + 4, rows)
-        finished(mut out, db, code, self.own_lock(s.base))
-        return out
+        return try step_on(try self.ready(s.base, deadline), s.raw, params, most)
     }
 
     /// Has a statement go back to its start, giving up its locks, or drops it. The reply's code is what
@@ -736,8 +979,7 @@ impl Engine {
     /// Copies the connection's database `name` into the file at `file`, or with `restore` the file into
     /// the database, page by page, as `sqlite3_backup_step` does. Gives how many pages it has (`u32`).
     pub fn copy_file(mut self, id: u32, name: String, file: String, restore: bool, no_follow: bool, deadline: u64) -> List<u8> ! Trouble {
-        self.ready(id, deadline)
-        let db = try self.at(id)
+        let db = (try self.ready(id, deadline)).raw
         var path = file.copy()
         path.push_str("\0")
         var which = name.copy()
@@ -780,29 +1022,144 @@ impl Engine {
     }
 
     // Gets a connection ready for a call that may take time: when it's to stop, and how long it may
-    // wait for a lock.
-    fn ready(mut self, id: u32, deadline: u64) {
+    // wait for a lock. One that's off the tick gives its own back by itself.
+    fn ready(mut self, id: u32, deadline: u64) -> Line ! Trouble {
         var mine = false
         var files = List<String>()
         if let b = self.bases.find(id) { files = b.files() }
         if not files.is_empty() {
             for (other, b) in self.bases {
-                if other != id and b.files().any(|f| files.contains(f)) and holds_lock(b.raw) { mine = true }
+                if other != id and b.away == 0 and b.files().any(|f| files.contains(f)) and holds_lock(b.raw) { mine = true }
             }
         }
-        if let b = mut self.bases.find(id) {
-            b.cells[CELL_DEADLINE] = deadline
-            b.cells[CELL_ASKED] = 0
-            b.mine = mine
-            b.arm()
+        let b = mut self.bases.find(id) else fail Trouble.NoDatabase
+        b.cells[CELL_DEADLINE] = deadline
+        b.cells[CELL_ASKED] = 0
+        b.waits = if mine { Waits.NotAtAll } else { Waits.InPlace }
+        let line = b.line()
+        line.arm()
+        return line
+    }
+}
+
+// Lets a connection's own thread go, which has nothing left to do.
+fn leave(desk: u64) {
+    if desk == 0 { return }
+    var held = unsafe { desk_at(desk) }
+    if let jobs = held.value.jobs.take() { jobs.close() }
+    if let thread = held.value.thread.take() { thread.join() }
+}
+
+// Runs every statement in `sql`, as `Engine.run` says.
+fn run_all(line: Line, sql: List<u8>) -> List<u8> {
+    let db = line.raw
+    var out = started()
+    line.arm()
+    if too_deep(sql) {
+        said(mut out, db, DEEP)
+        return out
+    }
+    var text = sql.copy()
+    text.push(0)
+    var at: usize = 0
+    var code = SQLITE_OK
+    while at < sql.len() {
+        var raw: u64 = 0
+        var rest: u64 = 0
+        unsafe {
+            let from = text.as_ptr().add(at)
+            code = sqlite3_prepare_v2(db, from, i32.wrap(text.len() - at), addr_of(mut raw), addr_of(mut rest))
+            if code != SQLITE_OK { break }
+            line.arm()
+            if raw != 0 {
+                while sqlite3_step(raw) == SQLITE_ROW {}
+                code = sqlite3_finalize(raw)
+                if code != SQLITE_OK { break }
+            }
+            let ran = usize.wrap(rest - u64(from.addr()))
+            if ran == 0 { break }
+            at += ran
         }
     }
+    put_u32_le(mut out, u32.wrap(at.min(sql.len())))
+    finished(mut out, db, code, line.own_lock())
+    return out
+}
 
-    // Whether the call that `ready` was for met a lock of the plugin's own that SQLite would have waited for.
-    fn own_lock(self, id: u32) -> u8 {
-        let b = self.bases.find(id) else return 0
-        return if b.mine and b.cells[CELL_ASKED] != 0 { OWN_LOCK } else { 0 }
+// Runs a statement on, as `Engine.step` says.
+fn step_on(line: Line, raw: u64, params: List<u8>?, most: usize) -> List<u8> ! Trouble {
+    let db = line.raw
+    var out = started()
+    line.arm()
+    if let values = params {
+        unsafe {
+            _ = sqlite3_reset(raw)
+            _ = sqlite3_clear_bindings(raw)
+        }
+        let code = try bind(raw, values)
+        if code != SQLITE_OK {
+            put_u32_le(mut out, 0)
+            put_u32_le(mut out, 0)
+            finished(mut out, db, code, 0)
+            return out
+        }
     }
+    let room = most.min(usize.wrap(MOST_LENGTH))
+    var code = SQLITE_ROW
+    var columns = 0
+    var rows: u32 = 0
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, 0)
+    unsafe {
+        loop {
+            code = sqlite3_step(raw)
+            if code != SQLITE_ROW { break }
+            if rows == 0 { columns = sqlite3_column_count(raw) }
+            for i in 0..columns { put_value(mut out, raw, i) }
+            rows += 1
+            if out.len() - HEAD >= room { break }
+        }
+    }
+    set_u32_le(mut out, HEAD, u32.wrap(columns))
+    set_u32_le(mut out, HEAD + 4, rows)
+    finished(mut out, db, code, line.own_lock())
+    return out
+}
+
+// The first words of `sql` in small letters, up to three.
+fn first_words(sql: List<u8>) -> List<String> {
+    var out = List<String>()
+    var i: usize = 0
+    while i < sql.len() and out.len() < 3 {
+        let end = skipped(sql, i)
+        if end > i {
+            // A comment is nothing, and a text or a name in quotes no such word.
+            if sql[i] != b'-' and sql[i] != b'/' { return out }
+            i = end
+        } else if is_word(sql[i]) {
+            let from = i
+            while i < sql.len() and is_word(sql[i]) { i += 1 }
+            out.push((String.from_utf8(sql[from..i].copy()) ?? "").to_lower_root())
+        } else if sql[i] == b' ' or (sql[i] >= 9 and sql[i] <= 13) {
+            i += 1
+        } else {
+            return out
+        }
+    }
+    return out
+}
+
+// Whether a statement goes to the disk even in a transaction or where SQLite says it only reads.
+fn settles(sql: List<u8>) -> bool {
+    let said_first = first_words(sql)
+    return not said_first.is_empty() and ["commit", "end", "release", "pragma", "vacuum", "begin"].any(|w| w == said_first[0])
+}
+
+// Whether `sql` only begins a transaction, without a lock.
+fn only_begins(sql: List<u8>) -> bool {
+    let text = String.from_utf8(sql.copy()) else return false
+    let said_so = text.trim().trim_suffix(";").to_lower_root()
+    return ["begin", "begin transaction", "begin deferred", "begin deferred transaction"].any(|w| w == said_so)
 }
 
 fn holds_lock(db: u64) -> bool {
@@ -822,6 +1179,22 @@ fn holds_lock(db: u64) -> bool {
 fn started() -> List<u8> {
     var out = List<u8>()
     for _ in 0..HEAD { out.push(0) }
+    return out
+}
+
+// The reply of a call that goes on off the tick.
+fn under_way(call: u32) -> List<u8> {
+    var out = started()
+    out[4] = UNDER_WAY
+    put_u32_le(mut out, call)
+    return out
+}
+
+// The reply of a call off the tick whose values didn't read.
+fn refused() -> List<u8> {
+    var out = started()
+    set_i32_le(mut out, 0, SQLITE_MISUSE)
+    words(mut out, "the values of a statement don't read".to_bytes())
     return out
 }
 

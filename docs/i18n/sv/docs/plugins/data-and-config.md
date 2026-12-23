@@ -164,7 +164,20 @@ Det ett anrop skriver finns kvar även om anropet sedan misslyckas. Medan en [om
 
 Om mappen heter som pluginens eget id, oavsett stora och små bokstäver, läses inget datapaket från `plugins/<id>/data/`.
 
-Sedan 1.21 ger samma behörighet en plugin SQLite-databaser i datamappen, som den `homes.db` den hade på Paper, med [databasanropen](api/database.md). De är till för kod som har med sig en egen databasdrivrutin: en plugin skriven för Calcite har mer nytta av [`async_sql`](async-io.md). De följer mappens regler för sökvägar och dess gränser för byte och tid, men räknas inte bland anropen. En sats som fortfarande körs när tickens tid är slut avbryts med SQLites `interrupted`, och en i `on_load` eller `on_unload` medan servern startar eller stannar har 10 minuter. SQLite skriver filen själv, så det en ny version ändrar medan den läses in eller är på prov hålls inte i minnet: det står i filen direkt, även om den versionen inte tar över. Den gamla versionens databaser stängs när den nya tar över.
+Sedan 1.21 ger samma behörighet en plugin SQLite-databaser i datamappen, som den `homes.db` den hade på Paper, med [databasanropen](api/database.md). De är till för kod som har med sig en egen databasdrivrutin: en plugin skriven för Calcite har mer nytta av [`async_sql`](async-io.md). De följer mappens regler för sökvägar och dess gränser för byte och tid, men räknas inte bland anropen. En sats som fortfarande körs när tickens tid är slut avbryts med SQLites `interrupted`, och en i `on_load` eller `on_unload` medan servern startar eller stannar har 10 minuter. Ett anrop med `later` håller upp ticken i högst 5 ms, som alla plugins delar på, och fortsätter sedan utanför den. SQLite skriver filen själv, så det en ny version ändrar medan den läses in eller är på prov hålls inte i minnet: det står i filen direkt, även om den versionen inte tar över. Den gamla versionens databaser stängs när den nya tar över.
+
+| Anrop | Gör |
+| --- | --- |
+| `database_open(path, flags)` | Öppnar en fil, eller en databas i minnet när sökvägen är tom. |
+| `database_run(database, sql, later)` | Kör alla satser i texten, utan att ge deras rader. |
+| `database_prepare(database, sql)` | Kompilerar en sats och säger vilka parametrar och kolumner den har. |
+| `database_step(statement, start, values, most, later)` | Kör en sats vidare och ger dess nästa rader. |
+| `database_result(call, wait)` | Ger svaret på ett anrop som fortsatte utanför ticken. |
+| `database_columns(statement)` | Säger vilken tabell och typ varje kolumn har. |
+| `database_reset(statement, drop)` | Låter en sats börja om, eller tar bort den. |
+| `database_set(database, setting, value)` | Bestämmer hur länge den väntar på ett lås, eller en av SQLites gränser, eller stoppar det som pågår. |
+| `database_copy(database, name, path, restore)` | Kopierar en databas till en fil, eller en fil över den. |
+| `database_close(database)` | Stänger en databas. |
 
 Plugindata är skild från var världens chunkar förvaras. En plugin kan också lagra chunkarna i världar som skapats med `world_create`: se [skapa världar](worlds-and-blocks.md#storage) och [kontraktet för leverantörer av världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska).
 
