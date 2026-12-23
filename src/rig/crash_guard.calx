@@ -4,7 +4,7 @@ module rig.crash_guard
 // and every kind of state read back, each with how many seconds of play it lost.
 //
 //     calx run --release src/rig/crash_guard.calx -- [--server EXE] [--runs N] [--seed S] [--out FILE]
-//         [--shipped [--kind kill|panic|entity|stop] [--port P] [--journal-off] [--at MS]] [--summary FILE]
+//         [--shipped [--kind kill|panic|entity|spawning|random-ticks|stop] [--port P] [--journal-off] [--at MS]] [--summary FILE]
 //
 // The server is Calcite's release build, in a new flat world without structures in
 // build/crash_guard/<platform>/ for each run, in online mode, with encryption and compression on and a stand-in for Mojang's
@@ -51,7 +51,10 @@ module rig.crash_guard
 // - `kill`: SIGKILL to the server's process, the supervisor's child;
 // - `panic`: a panic on the server thread between ticks (`--crash-test files`);
 // - `entity`: a panic in a pig's tick (`--crash-test entity=crash-check`), the pig being among the
-//   players from the start, so the journal brings it back and the quarantine has to take it out.
+//   players from the start, so the journal brings it back and the quarantine has to take it out;
+// - `spawning` and `random-ticks`: with `parallel-regions` on, a panic in a region's turn at natural
+//   spawning or at random ticks, while the other region's is part-way. Carol, her platform and her
+//   wolf are 1,024 blocks east, so there are two regions (CAL-2988).
 //
 // The players aren't joined again: each has to stay connected, be configured again and logged in
 // by the new server, and its time from the crash to being back in play is taken. Then the server's
@@ -117,6 +120,8 @@ const CAROL_X: f64 = 22.5
 const CAROL_Y: f64 = -57.0
 const CAROL_Z: f64 = -4.5
 const WOLF_X: f64 = 21.5
+// How far east of there Carol's place is where the crash is in a region's turn (CAL-2988).
+const APART: i32 = 1024
 
 // The wolf's UUID, which the summon gives it, so its entity is known as it's added.
 const WOLF_UUID: [i32; 4] = [1131, 2262, 3393, 4524]
@@ -650,6 +655,8 @@ struct Check {
     next_tick: u64 = 0
     // The server's port.
     port: u16 = PORT
+    // How far east Carol's place is.
+    east: i32 = 0
 }
 
 impl Check {
@@ -853,6 +860,8 @@ const CAROL: usize = 2
 /// The workload: each kind's actions as they're sent, when each is next due, and the console's
 /// answers.
 struct Workload {
+    // How far east Carol's place is.
+    east: i32 = 0
     blocks: Series = Series()
     moves: Series = Series()
     names: Series = Series()
@@ -1031,7 +1040,7 @@ struct Args {
     /// The server as it ships, behind its supervisor, with the gate and the rescue journal on, and
     /// crashed by a panic on its tick thread and by kill -9 of its process (CAL-1043).
     shipped: bool = false
-    /// With `--shipped`, only this kind of crash: `kill`, `panic` or `entity`; or `stop`, a clean
+    /// With `--shipped`, only this kind of crash: `kill`, `panic`, `entity`, `spawning` or `random-ticks`; or `stop`, a clean
     /// stop in place of the crash, after which the world's files hold all the players were shown.
     kind: String?
     /// With `--shipped`, the server's port instead of 29745.
@@ -1115,10 +1124,10 @@ pub fn main() {
         }
     }
     if args.shipped {
-        var kinds: List<String> = [String("kill"), String("panic"), String("entity")]
+        var kinds: List<String> = [String("kill"), String("panic"), String("entity"), String("spawning"), String("random-ticks")]
         if let k = args.kind {
-            if k != "kill" and k != "panic" and k != "entity" and k != "stop" {
-                die("crash_guard: --kind is `kill`, `panic`, `entity` or `stop`, not `{k}`")
+            if k != "stop" and not kinds.contains(k.copy()) {
+                die("crash_guard: --kind is one of {kinds.join(", ")} and stop, not `{k}`")
             }
             kinds = [k.copy()]
         }
@@ -1186,18 +1195,24 @@ fn set_up(c: mut Check) {
     c.run(String("scoreboard objectives add clock dummy"), "Created new objective")
     c.join_all("as they joined")
     // Carol's platform and Bob's chest, in chunks the players have loaded.
-    c.run(String("fill 20 -58 -6 22 -58 -4 minecraft:stone"), "Successfully filled")
+    let east = c.east
+    let carol_x = CAROL_X + f64(east)
+    if east != 0 {
+        c.run("tp Carol {carol_x} {CAROL_Y} {CAROL_Z} -90 0", "Teleported Carol")
+        c.pump(3000)
+    }
+    c.run("fill {east + 20} -58 -6 {east + 22} -58 -4 minecraft:stone", "Successfully filled")
     c.run("setblock {CHEST_X} {SURFACE} {CHEST_Z} minecraft:chest", "Changed the block")
     c.run("tp Alice 0.5 {SURFACE} {ALICE_Z} -90 0", "Teleported Alice")
     c.run("tp Bob {BOB_X} {SURFACE} {BOB_Z0} 0 0", "Teleported Bob")
-    c.run("tp Carol {CAROL_X} {CAROL_Y} {CAROL_Z} -90 0", "Teleported Carol")
+    c.run("tp Carol {carol_x} {CAROL_Y} {CAROL_Z} -90 0", "Teleported Carol")
     c.run(String("item replace entity Alice weapon.mainhand with minecraft:stone"), "slot(s) on")
     for slot in 0..BOB_ITEMS {
         c.run("item replace entity Bob container.{slot} with minecraft:cobblestone", "slot(s) on")
     }
     c.run("item replace entity Carol weapon.mainhand with minecraft:paper {CAROL_PAPER}", "slot(s) on")
     let owner = id_of(String("Carol")).ints()
-    c.run("summon minecraft:wolf {WOLF_X} {CAROL_Y} {CAROL_Z} \{NoAI:1b,UUID:[I;{WOLF_UUID[0]},{WOLF_UUID[1]},{WOLF_UUID[2]},{WOLF_UUID[3]}],Owner:[I;{owner[0]},{owner[1]},{owner[2]},{owner[3]}],CustomName:\"n0\"\}", "Summoned new")
+    c.run("summon minecraft:wolf {WOLF_X + f64(east)} {CAROL_Y} {CAROL_Z} \{NoAI:1b,UUID:[I;{WOLF_UUID[0]},{WOLF_UUID[1]},{WOLF_UUID[2]},{WOLF_UUID[3]}],Owner:[I;{owner[0]},{owner[1]},{owner[2]},{owner[3]}],CustomName:\"n0\"\}", "Summoned new")
     c.pump(1000)
     if c.players[CAROL].wolf < 0 {
         c.abort(String("Carol was never sent the wolf"))
@@ -1385,7 +1400,7 @@ fn read_back(level: String, w: mut Workload, crash: u64, placed: List<i32>) -> R
 
     // The wolf's name and the dropped paper.
     var entities = RegionStorage.new(path.join(level.copy(), "dimensions/minecraft/overworld/entities"), false)
-    let (wolf_name, dropped) = entities_read(mut entities, mut lines)
+    let (wolf_name, dropped) = entities_read(mut entities, w.east >> 4, mut lines)
     entities.close()!
     match wolf_name {
         some(n) => {
@@ -1500,10 +1515,11 @@ fn check_files(program: String, world: String, level: String) -> (List<String>, 
 fn shipped_run(program: String, discovery: String, dir: String, seed: u64, kind: String, port: u16, extra: String, at: u64?) -> Run {
     let world = path.join(dir, "shipped")
     let level = path.join(world.copy(), "world")
-    prepare(world.copy(), port, false, extra)
+    let in_turn = kind == "spawning" or kind == "random-ticks"
+    prepare(world.copy(), port, false, if in_turn { "{extra}parallel-regions=true\n" } else { extra.copy() })
     let crash_at = at ?? kill_time(seed)
     let test = if kind == "entity" { "entity={CRASHING_MOB}" } else { String("files") }
-    var c = Check { net: Net.new()!, server: start_shipped(program.copy(), world.copy(), discovery.copy(), test), start: unsafe { Instant.now() }, port: port }
+    var c = Check { net: Net.new()!, server: start_shipped(program.copy(), world.copy(), discovery.copy(), test), start: unsafe { Instant.now() }, port: port, east: if in_turn { APART } else { 0 } }
     c.expect("Done (")
     if not said(c, String("Players connect through the supervisor")) {
         c.abort(String("the supervisor doesn't hold the players' connections"))
@@ -1518,14 +1534,14 @@ fn shipped_run(program: String, discovery: String, dir: String, seed: u64, kind:
     }
 
     // The workload, till the crash: SIGKILL to the server's process, not the supervisor's; a
-    // panic between ticks, as the server thread reads its directive; or the pig among the
-    // players panicking in its tick, given the name that makes it.
-    var w = Workload()
+    // panic between ticks, as the server thread reads its directive; the pig among the players
+    // panicking in its tick, given the name that makes it; or a region's turn panicking.
+    var w = Workload { east: c.east }
     begin(mut c)
     var triggered = false
     var looked: usize = 0
     var crash: u64 = 0
-    let sign = if kind == "panic" { String("The check ends this process now: panic") } else { "the entity named {CRASHING_MOB} panics in its tick" }
+    let sign = if kind == "panic" { String("The check ends this process now: panic") } else if in_turn { "The check has a region's turn panic now: {kind}" } else { "the entity named {CRASHING_MOB} panics in its tick" }
     loop {
         let now = c.now()
         if kind == "stop" and now >= crash_at {
@@ -1545,8 +1561,8 @@ fn shipped_run(program: String, discovery: String, dir: String, seed: u64, kind:
             if not triggered and now >= crash_at {
                 c.all_in("before the panic")
                 looked = c.lines.len()
-                if kind == "panic" {
-                    put(path.join(world.copy(), "crash-test-now.txt"), String("panic\n"))
+                if kind == "panic" or in_turn {
+                    put(path.join(world.copy(), "crash-test-now.txt"), "{kind}\n")
                 } else {
                     c.enter("data modify entity {pig} CustomName set value \"{CRASHING_MOB}\"")
                 }
@@ -1698,6 +1714,8 @@ fn shipped_run(program: String, discovery: String, dir: String, seed: u64, kind:
             var wanted: List<String> = [String("---- Minecraft Crash Report ----"), String("-- System Details --"), String("Player Count: 3 / 20")]
             if kind == "panic" {
                 wanted.extend([String("Description: Exception in server tick loop"), String("calx.Panic: the check's panic"), String("Thread: Server thread")])
+            } else if in_turn {
+                wanted.extend([String("Description: Exception ticking world"), String("calx.Panic: the check's panic in a region's turn"), String("Level dimension: minecraft:overworld"), String("Thread: Server thread")])
             } else if kind == "entity" {
                 wanted.extend([String("Description: Ticking entity"), "calx.Panic: crash test: the entity named {CRASHING_MOB} panics in its tick", String("-- Entity being ticked --"), String("Thread: Server thread")])
             } else {
@@ -1829,7 +1847,7 @@ fn value_of(line: String, key: String) -> String? {
 // problems counted.
 fn shipped_summary(lines: List<String>) -> List<String> {
     var out = List<String>()
-    for kind in ["kill", "panic", "entity", "stop"] {
+    for kind in ["kill", "panic", "entity", "spawning", "random-ticks", "stop"] {
         var runs = List<String>()
         var problems: usize = 0
         var mine = false
@@ -2036,14 +2054,14 @@ fn int_of(m: JavaHashMap<String, Tag>, key: str) -> i32? {
 }
 
 // The wolf's name's number, `n<j>`, and the paper on the ground, from the entity files around
-// Carol's platform.
-fn entities_read(storage: mut RegionStorage, lines: mut List<Entry>) -> (i64?, i64) {
+// Carol's platform, `east` chunks from where it is at the spawn.
+fn entities_read(storage: mut RegionStorage, east: i32, lines: mut List<Entry>) -> (i64?, i64) {
     var name: i64? = none
     var paper: i64 = 0
     let wolf = Uuid.from_ints(WOLF_UUID.to_list()).ints()
     for cx in 0..3 {
         for cz in -2..1 {
-            let chunk = chunk_of(mut storage, ChunkPos { x: cx, z: cz }, mut lines) else continue
+            let chunk = chunk_of(mut storage, ChunkPos { x: east + cx, z: cz }, mut lines) else continue
             if not chunk.contains("Entities") {
                 continue
             }

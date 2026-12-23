@@ -4809,6 +4809,15 @@ fn deferred_classes_text(tally: List<DeferredClass>) -> String {
     return text
 }
 
+// The crash rig's panic in a region's turn (CAL-2988): the last region's, while the others are held,
+// so that another thread takes it and they're part-way as it panics.
+fn crash_in_turn(last: bool) {
+    if last {
+        panic("the check's panic in a region's turn")
+    }
+    unsafe { thread.sleep(50000000) }
+}
+
 struct WeatherTurn {
     owner: u32
     chunks: List<ChunkPos> = []
@@ -9648,8 +9657,9 @@ pub struct Network {
     world: World
     levels: List<Level>
     // What crashed the server before, kept from running (CAL-1045); the crash keeper's queue, and
-    // when it's next told how things are (CAL-1044); and with `--crash-test entity=NAME`, the
-    // custom name of an entity that panics in its tick.
+    // when it's next told how things are (CAL-1044); with `--crash-test entity=NAME`, the custom
+    // name of an entity that panics in its tick; and the regions' work the crash rig has asked to
+    // panic, `WORK_SPAWNING` or `WORK_RANDOM` (CAL-2988).
     quarantine: Quarantine = Quarantine()
     keeper: Sender<Keep>? = none
     next_keep: i64 = 0
@@ -9658,6 +9668,7 @@ pub struct Network {
     keeper_functions_sent: usize = 0
     keeper_flushers_sent: Set<String> = Set<String>()
     crash_test_entity: String? = none
+    crash_test_work: usize? = none
     // The supervisor's channel, where one started the server, told the server's stopping as a
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
     // (CAL-1756).
@@ -15105,6 +15116,12 @@ impl Network {
     /// begins, for the crash rig (CAL-1045).
     pub fn set_crash_test_entity(mut self, name: own String) {
         self.crash_test_entity = some(name)
+    }
+
+    /// The next time regions do `work` at once, `WORK_SPAWNING` or `WORK_RANDOM`, the last one's turn
+    /// panics while the others are part-way, for the crash rig (CAL-2988).
+    pub fn set_crash_test_work(mut self, work: usize) {
+        self.crash_test_work = some(work)
     }
 
     /// Reads the quarantine list, `calcite-quarantine.json` (CAL-1045), and, after a crash whose
@@ -28918,7 +28935,9 @@ impl Network {
                 submitted += ready.len()
                 self.spawn_phases.publish += lap(ph, mut mark)
                 let dispatched = if audit_wave { some(unsafe { Instant.now() }) } else { none }
+                let crash = if self.crash_test_work == some(WORK_SPAWNING) and ready.len() > 1 { some(ready[ready.len() - 1].slot) } else { none }
                 parallel for turn in mut ready {
+                    if let at = crash { crash_in_turn(turn.slot == at) }
                     let start = if audit_wave { some(unsafe { Instant.now() }) } else { none }
                     let cpu = if audit_wave { some(unsafe { ThreadClock.now() }) } else { none }
                     turn.run(natural, place, audit_wave)
@@ -29632,7 +29651,19 @@ impl Network {
         plan.incremental_dirty = none
         let audit_dispatch = unsafe { Instant.now() }
         let audit = self.weather_loan_audit
+        var crash: u32? = none
+        if self.crash_test_work == some(WORK_RANDOM) {
+            var busy = 0
+            for turn in plan.turns {
+                if not turn.chunks.is_empty() {
+                    busy += 1
+                    crash = some(turn.owner)
+                }
+            }
+            if busy < 2 { crash = none }
+        }
         parallel for turn in mut plan.turns {
+            if let at = crash { crash_in_turn(turn.owner == at) }
             if audit {
                 let from = unsafe { Instant.now() }
                 let cpu = unsafe { ThreadClock.now() }
