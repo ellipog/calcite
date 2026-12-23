@@ -164,6 +164,8 @@ What a call writes stays, even if the call then fails. While a [reload](reloadin
 
 If the folder's name is the plugin's own ID, whatever the case, no data pack is read from `plugins/<id>/data/`.
 
+Since 1.21, the same capability gives a plugin SQLite databases in its data folder, such as the `homes.db` it had on Paper, by the [database calls](api/database.md). They're for code that brings a database driver: a plugin written for Calcite does better with [`async_sql`](async-io.md). They follow the folder's rules for paths and its limits in bytes and time, but aren't counted among its calls. A statement still running when the tick's time is up ends with SQLite's `interrupted`, and one in `on_load` or `on_unload` as the server starts or stops has 10 minutes. SQLite writes the file itself, so what a new version changes while it loads or is on trial isn't kept in memory: it's in the file at once, also if that version doesn't take over. The old version's databases close when the new one does.
+
 Plugin data is separate from where the world's chunks are kept. A plugin can also store the chunks of worlds made with `world_create`: see [creating worlds](worlds-and-blocks.md#storage) and the [world storage provider contract](STORAGE.md).
 
 Reference: [data](api/data.md), [config](api/config.md), [data folder](api/data_folder.md).

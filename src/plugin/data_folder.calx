@@ -22,6 +22,10 @@
 /// - **Reloads and hot restarts.** While a new version loads in a live reload, or a new process is on
 ///   probation, changes are kept in memory, where its own calls see them. They're written once it has
 ///   taken over, and dropped if it doesn't, as async I/O is held.
+/// - **Databases.** A plugin can have SQLite databases there, by calls that answer at once
+///   (`plugin.sql_engine`, D2597), under the same rules for paths. SQLite reads and writes the files
+///   itself, so their changes aren't held for a reload or a hot restart, but go to the file at once
+///   (D2598). A version's databases are closed as the next one takes over.
 /// - **Time and limits.** Time spent in here is kept off the plugin's budgets (`off_budget`), so
 ///   a slow disk holds the tick up, as on Paper, and faults nothing. What a plugin may ask for in a
 ///   tick, or in a load or unload, is limited by calls and bytes instead, and how long a tick may
@@ -31,14 +35,16 @@
 module plugin.data_folder
 
 import plugin.abi_v1.{
-    DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderStat, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND,
-    STATUS_OK, STATUS_UNSUPPORTED,
+    DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderStat, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED,
+    STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED,
 }
 import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
+import plugin.sql_engine.{Engine, SqlAsk, Trouble}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
 import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename}
+import std.env.{os}
 import std.lz4.{xxh32}
 import std.path.{join}
 import std.thread.{sleep}
@@ -56,6 +62,9 @@ pub const LOAD_BYTES: u64 = 1073741824
 /// together, where the hang restart leaves room for it (`isolation.tick_wait_ns`). Once it has, the
 /// next such call isn't waited for.
 pub const TICK_WAIT_NS: u64 = 15000000000
+/// The longest one call to a database may take where nobody waits for a tick, as before the first one:
+/// it can rebuild a big database, but not keep the server from ever starting.
+pub const LOAD_SQL_NS: u64 = 600000000000
 /// The most bytes of changes a plugin may have waiting for it to take over.
 pub const MAX_HELD: usize = 67108864
 
@@ -63,12 +72,15 @@ pub const MAX_HELD: usize = 67108864
 const TEMP: str = ".calcite-tmp"
 /// What's put after the name of a file that couldn't be written and may be nowhere else.
 const KEPT: str = ".calcite-kept"
+/// What SQLite keeps beside a database, after its name.
+const BESIDE: [str; 3] = ["-journal", "-wal", "-shm"]
 /// The mode a new file gets, as Java's has under the usual umask.
 const NEW_FILE: u32 = 0o644
 
 extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
 extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
 extern "C" fn calcite_deadline_hold(ns: u64)
+extern "C" fn cx_clock_ns() -> u64
 
 /// Keeps `wall_ns` of the clock and `cpu_ns` of the thread's CPU time, just spent in a data folder
 /// call, off the budgets of every plugin call under way, as if the clocks had stood still. `clocks`
@@ -94,6 +106,8 @@ pub enum Ask {
     Make(String)
     Remove(String)
     Rename(String, String)
+    /// Something of its databases.
+    Sql(SqlAsk)
 }
 
 impl Ask {
@@ -108,6 +122,7 @@ impl Ask {
             Ask.Make(p) => "{plugin} make {p}",
             Ask.Remove(p) => "{plugin} remove {p}",
             Ask.Rename(from, to) => "{plugin} rename {from}\n{to}",
+            Ask.Sql(ask) => "{plugin} sql {ask.key()}",
         }
     }
 
@@ -116,6 +131,7 @@ impl Ask {
         return match self {
             Ask.Write(_, data) => xxh32(data, 0),
             Ask.Append(_, data) => xxh32(data, 0),
+            Ask.Sql(ask) => if let data = ask.brings() { xxh32(data, 0) } else { 0 },
             _ => 0,
         }
     }
@@ -124,6 +140,7 @@ impl Ask {
         return match self {
             Ask.Write(_, data) => data.len(),
             Ask.Append(_, data) => data.len(),
+            Ask.Sql(ask) => if let data = ask.brings() { data.len() } else { 0 },
             _ => 0,
         }
     }
@@ -139,8 +156,13 @@ impl Ask {
             Ask.Make(p) => of.problem(p, true),
             Ask.Remove(p) => of.problem(p, false),
             Ask.Rename(from, to) => of.problem(from, false) ?? of.problem(to, false),
+            Ask.Sql(ask) => if let p = ask.path() { of.problem(p, false) ?? of.problem("{p}{BESIDE[0]}", false) } else { none },
         }
     }
+
+    // Whether it's one of the calls a tick has only so many of. A database's rows each take one, and
+    // what they cost is the time they take.
+    fn counted(self) -> bool { return if let Ask.Sql(_) = self { false } else { true } }
 }
 
 // The folders a plugin has, and whether each path says which it's in.
@@ -309,6 +331,13 @@ impl Held {
         if let Change.File(new, _) = change { self.bytes += new.len() }
         _ = self.moved.remove(path)
         self.changes.insert(path.copy(), change)
+    }
+
+    fn take(mut self, path: String) -> Change? {
+        let change = self.changes.remove(path)
+        if let Change.File(old, _) = change { self.bytes -= old.len() }
+        _ = self.moved.remove(path)
+        return change
     }
 }
 
@@ -638,6 +667,58 @@ impl View {
         held.put(path, change)
     }
 
+    // Where the database at `path` is, for SQLite to open by itself: a file or nothing, as is what it
+    // keeps beside it, in a folder that's there. What's held of those is put there first, as SQLite
+    // only sees the disk.
+    fn database(mut self, path: String) -> String ! Failure {
+        try self.needs_parent(path)
+        try self.put_through(path)
+        for end in BESIDE { try self.put_through("{path}{end}") }
+        if let Look.Folder(_) = try self.on_disk(path) { fail broken(path, String("is a directory")) }
+        for end in BESIDE {
+            if let Look.Folder(_) = try self.on_disk("{path}{end}") { fail broken("{path}{end}", String("is a directory")) }
+        }
+        // SQLite refuses a link anywhere on the way, and the way to `plugins/` may well have one.
+        let parent = parent_of(path)
+        return match real_path(self.at(parent)) {
+            ok(real) => join(real, if parent.is_empty() { path.copy() } else { path[parent.len() + 1..].copy() }),
+            err(e) => fail failed(parent, e),
+        }
+    }
+
+    // Does to the disk what's held for `path` and for the folders it's in, which stays done if the
+    // version is given up.
+    fn put_through(mut self, path: String) ! Failure {
+        var change: Change? = none
+        var moved = List<String>()
+        if let held = mut self.held {
+            change = held.take(path)
+            for (to, from) in held.moved {
+                if from == path { moved.push(to.copy()) }
+            }
+        }
+        let mine = change else return
+        if let err(e) = self.put_there(path, mine, moved) {
+            if let held = mut self.held { held.put(path, mine) }
+            fail e
+        }
+    }
+
+    fn put_there(mut self, path: String, change: Change, moved: List<String>) ! Failure {
+        // What was moved from there is on the disk in its new place first, so it's never nowhere.
+        for to in moved { try self.put_through(to) }
+        for step in way_to(path) {
+            if let held = self.held {
+                if let Change.Folder(_) = held.changes.find(step) { try self.settle_folder(step) }
+            }
+        }
+        match change {
+            Change.Folder(_) => try self.settle_folder(path),
+            Change.File(bytes, _) => try self.replace(path, bytes),
+            Change.Gone => try self.clear(path),
+        }
+    }
+
     // Writes what was held to the disk, now that its plugin has taken over: what couldn't be.
     //
     // A file that was moved is held as its new place and a removal of the old one. So nothing's
@@ -899,6 +980,9 @@ pub struct DataFolders {
     ticking: bool = false
     holding: bool = false
     held: SortedMap<String, Held> = SortedMap<String, Held>()
+    // The databases each plugin has open, and those of versions that are being replaced.
+    databases: Map<String, Engine> = Map<String, Engine>()
+    replaced: Map<String, Engine> = Map<String, Engine>()
     /// What the calls came to: kept in a recording, and taken from in a replay.
     pub tape: PlayerFileTape = PlayerFileTape {}
     /// Tests only: how long the disk takes over each call, in nanoseconds.
@@ -929,6 +1013,21 @@ impl DataFolders {
         _ = self.folders.remove(id.copy())
         _ = self.used.remove(id.copy())
         _ = self.held.remove(id.copy())
+        _ = self.databases.remove(id.copy())
+        _ = self.replaced.remove(id.copy())
+    }
+
+    /// Plugin `id`'s new version loads: it opens databases of its own, and the old version's wait.
+    pub fn replace_databases(mut self, id: String) {
+        if let old = self.databases.remove(id.copy()) { self.replaced.insert(id.copy(), old) }
+    }
+
+    /// Closes the old version's databases, as the new one `took_over`, or else the new version's.
+    pub fn end_replacing(mut self, id: String, took_over: bool) {
+        let old = self.replaced.remove(id.copy())
+        if took_over { return }
+        _ = self.databases.remove(id.copy())
+        if let engine = old { self.databases.insert(id.copy(), engine) }
     }
 
     /// Starts plugin `id`'s limits again for its load or unload, which has more calls and bytes than a
@@ -998,24 +1097,53 @@ impl DataFolders {
         let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
         let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
-        if used.calls >= calls or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
+        if (used.calls >= calls and ask.counted()) or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
             return Answer { status: STATUS_BUDGET_EXCEEDED, why: of.said(spent(String())) }
         }
         let began = unsafe { Instant.now() }
         var view = View { root: of.root(self.plugins), named: of.named }
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
-        let answer = match act(mut view, ask, room) {
+        let time = if used.untimed { LOAD_SQL_NS } else { self.wait_left_ns() }
+        let answer = match self.act(plugin, mut view, ask, room, time) {
             ok(a) => a,
             err(f) => Answer { status: f.status, why: of.said(f) },
         }
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
-        used.calls += 1
+        if ask.counted() { used.calls += 1 }
         used.bytes += u64(ask.written() + answer.data.len())
         let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }
         if not used.untimed { self.waited(took) }
         self.used.insert(plugin.copy(), used)
         return answer
+    }
+
+    fn act(mut self, plugin: String, view: mut View, ask: Ask, room: u64, time_ns: u64) -> Answer ! Failure {
+        match ask {
+            Ask.Read(path) => return Answer { data: try view.read(path, room) },
+            Ask.Write(path, data) => try view.write(path, data),
+            Ask.Append(path, data) => try view.append(path, data),
+            Ask.Stat(path) => return Answer { stat: some(try view.stat(path)) },
+            Ask.List(path) => return Answer { data: (try view.names(path)).join("\u{0}").to_bytes() },
+            Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
+            Ask.Remove(path) => try view.remove(path),
+            Ask.Rename(from, to) => try view.rename(from, to),
+            Ask.Sql(sql) => return try self.sql(plugin, mut view, sql, unsafe { cx_clock_ns() } + time_ns),
+        }
+        return Answer {}
+    }
+
+    fn sql(mut self, plugin: String, view: mut View, ask: SqlAsk, deadline: u64) -> Answer ! Failure {
+        let file = if let path = ask.path() { some(try view.database(path)) } else { none }
+        if not self.databases.contains(plugin) { self.databases.insert(plugin.copy(), Engine {}) }
+        let engine = mut self.databases.find(plugin) else return Answer { status: STATUS_BAD_HANDLE }
+        return match engine.answer(ask, file, os() != "windows", deadline) {
+            ok(reply) => Answer { data: reply },
+            err(Trouble.NoDatabase) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such database is open") },
+            err(Trouble.NoStatement) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such statement") },
+            err(Trouble.TooMany(why)) => fail Failure { status: STATUS_BUDGET_EXCEEDED, path: String(), why: why.copy() },
+            err(Trouble.Malformed) => fail Failure { status: STATUS_BAD_ARGUMENT, path: String(), why: String("the values of a statement don't read") },
+        }
     }
 
     // The next call of the recording, which is to be this one.
@@ -1045,20 +1173,6 @@ impl DataFolders {
         let replay = self.tape.replay else return none
         return if self.tape.next < replay.len() { some("the replay did not make the data folder call {replay[self.tape.next].key}") } else { none }
     }
-}
-
-fn act(view: mut View, ask: Ask, room: u64) -> Answer ! Failure {
-    match ask {
-        Ask.Read(path) => return Answer { data: try view.read(path, room) },
-        Ask.Write(path, data) => try view.write(path, data),
-        Ask.Append(path, data) => try view.append(path, data),
-        Ask.Stat(path) => return Answer { stat: some(try view.stat(path)) },
-        Ask.List(path) => return Answer { data: (try view.names(path)).join("\u{0}").to_bytes() },
-        Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
-        Ask.Remove(path) => try view.remove(path),
-        Ask.Rename(from, to) => try view.rename(from, to),
-    }
-    return Answer {}
 }
 
 // --- the recording ----------------------------------------------------------------------------------

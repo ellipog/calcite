@@ -58,6 +58,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [RPC for administrasjon](rpc.md) | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API, og som klientene kan kalle. |
 | [Ressurspakker](resource_pack.md) | Pakker en plugin publiserer mens serveren kjører, og adressen en spiller laster hver av dem ned fra. |
 | [Datamappe](data_folder.md) | Én mappe i `plugins/`, lest og skrevet med én gang. Stier er relative til den, med `/` mellom navnene. Der `data_folder` i `plugin.toml` er en liste, begynner en sti med navnet på mappen. Et kall som mislykkes, gir `not_found` når filen eller en mappe på veien ikke finnes, `denied` for en sti utenfor mappen eller en systemet nekter, `budget_exceeded` over grensene for kall og byte, og `io_error` for alt annet. `last_error` sier så hvorfor i klartekst. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter. |
+| [Databaser i datamappen](database.md) | SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen andre filer: `ATTACH` og `VACUUM INTO` tar bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der en annen av pluginens tilkoblinger har en lås), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter. |
 | [Hendelser](events.md) | Alle hendelser med kontekster og felt. |
 | [Leverandører](providers.md) | Alle utskiftbare spillsystemer og operasjonene deres. |
 | [Typer](types.md) | Enum-typer og minneoppsett for poster som overføres i bolker. |
@@ -216,7 +217,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy` |
 
 ## Eksporter {#exports}
 

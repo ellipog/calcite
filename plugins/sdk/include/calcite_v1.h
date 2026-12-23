@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 349u
+#define CALCITE_V1_FN_COUNT 409u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1608,6 +1608,16 @@ typedef struct CalciteHostV1 {
     int32_t (*recipe_book_read)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*recipe_book_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
     int32_t (*menu_set_offers)(void* host, uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+    void* reserved_349[51];
+    int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_prepare)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_step)(void* host, uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_reset)(void* host, uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_set)(void* host, uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_columns)(void* host, uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*database_copy)(void* host, uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3189,6 +3199,32 @@ CALCITE_V1_IMPORT("recipe_book_change") int32_t calcite_v1_recipe_book_change(ui
  * for any other. (ID 348)
  */
 CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+/* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
+ * they close with it. (ID 400)
+ */
+CALCITE_V1_IMPORT("database_open") int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
+/* Closes a database and drops its statements. A transaction left open is rolled back. (ID 401) */
+CALCITE_V1_IMPORT("database_close") int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
+/* Runs every statement in a text, without giving their rows. (ID 402) */
+CALCITE_V1_IMPORT("database_run") int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+/* Compiles the first statement in a text. (ID 403) */
+CALCITE_V1_IMPORT("database_prepare") int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+/* Runs a statement until it ends or has given enough rows. The reply's code is SQLite's 100 where
+ * there may be more, and 101 at the end. (ID 404)
+ */
+CALCITE_V1_IMPORT("database_step") int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+/* Has a statement go back to its start and give up its locks, or drops it. The reply's code is
+ * what its last step failed with, or 0. (ID 405)
+ */
+CALCITE_V1_IMPORT("database_reset") int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+/* Changes a setting of a database's connection. (ID 406) */
+CALCITE_V1_IMPORT("database_set") int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
+/* Says where the columns of a statement's rows come from. (ID 407) */
+CALCITE_V1_IMPORT("database_columns") int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
+/* Copies a database into a file in the data folder, or such a file over the database, as SQLite's
+ * backup does. (ID 408)
+ */
+CALCITE_V1_IMPORT("database_copy") int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

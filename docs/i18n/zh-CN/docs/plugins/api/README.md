@@ -58,6 +58,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [管理 RPC](rpc.md) | 插件为管理服务器的 JSON-RPC API 添加的方法，供管理客户端调用。 |
 | [资源包](resource_pack.md) | 插件在服务器运行时发布的资源包，以及玩家下载每个资源包的地址。 |
 | [数据文件夹](data_folder.md) | `plugins/` 中可即时读写的一个文件夹。路径相对于该文件夹，名称之间用 `/` 分隔。如果 `plugin.toml` 中的 `data_folder` 是列表，路径以文件夹名称开头。调用失败时，文件或途经的文件夹不存在返回 `not_found`；路径在文件夹之外或被系统拒绝返回 `denied`；超出调用次数或字节数上限返回 `budget_exceeded`；其他情况返回 `io_error`。随后可用 `last_error` 获取文字说明。这些调用花费的时间不计入插件的预算。 |
+| [数据文件夹中的数据库](database.md) | 插件数据文件夹中的 SQLite 数据库，与 SQLite 自身的接口一样，每次调用完成一个操作。它供自带数据库驱动的代码使用，例如从 Java 转换来的插件。`async_sql` 更简单，也不会拖慢 tick。SQL 无法访问其他文件：`ATTACH` 和 `VACUUM INTO` 只接受内存中的数据库。每次调用都返回一个回复，开头是 33 个小端字节：SQLite 的结果代码（`i32`）、标志（`u8`：1 表示有未结束的事务，2 表示插件的另一个连接持有锁）、`changes()`、`total_changes()` 和最后插入行的 ID（各为 `i64`），以及 SQLite 错误说明的长度（`u32`），说明位于回复末尾。SQLite 的错误也以这种回复返回。调用失败时，数据库或语句不存在返回 `bad_handle`；路径在文件夹之外返回 `denied`；超出数据文件夹的上限返回 `budget_exceeded`。这些调用花费的时间不计入插件的预算。 |
 | [事件](events.md) | 所有事件及其作用域和字段。 |
 | [提供器](providers.md) | 所有可替换的游戏系统及其操作。 |
 | [类型](types.md) | 枚举及批量记录的布局。 |
@@ -216,7 +217,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy` |
 
 ## 导出 {#exports}
 

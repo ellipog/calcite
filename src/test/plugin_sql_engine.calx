@@ -1,0 +1,379 @@
+/// SQLite's calls for plugins' databases (CAL-2839), `plugin.sql_engine`: values there and back, rows
+/// in parts, what a reply says, locks and timeouts, and what SQL may not do.
+module test.plugin_sql_engine
+
+import plugin.sql_engine.{
+    Engine, IN_TRANSACTION, OWN_LOCK, SET_BUSY_TIMEOUT, SET_INTERRUPT, SET_LIMIT, SQLITE_BUSY, SQLITE_DONE, SQLITE_ERROR, SQLITE_OK, SQLITE_ROW,
+    Trouble, VALUE_BLOB, VALUE_INTEGER, VALUE_NULL, VALUE_REAL, VALUE_TEXT, sqlite_version,
+}
+import std.bytes.{f64_le, i32_le, i64_le, put_f64_le, put_i64_le, put_u32_le, u32_le}
+import std.fs.{exists, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.time.{Instant}
+
+extern "C" fn cx_clock_ns() -> u64
+
+// A reply, read.
+struct Reply {
+    code: i32
+    flags: u8
+    changes: i64
+    total: i64
+    last: i64
+    words: String
+    body: List<u8>
+}
+
+fn read(b: List<u8>) -> Reply {
+    let said = usize(u32_le(b, 29))
+    return Reply {
+        code: i32_le(b, 0), flags: b[4], changes: i64_le(b, 5), total: i64_le(b, 13), last: i64_le(b, 21),
+        words: String.from_utf8(b[b.len() - said..].copy())!, body: b[33..b.len() - said].copy(),
+    }
+}
+
+// A step's rows, each value as text.
+fn rows(r: Reply) -> List<List<String>> {
+    let columns = usize(u32_le(r.body, 0))
+    let count = usize(u32_le(r.body, 4))
+    var at: usize = 8
+    var out = List<List<String>>()
+    for _ in 0..count {
+        var row = List<String>()
+        for _ in 0..columns {
+            let kind = r.body[at]
+            at += 1
+            if kind == VALUE_NULL {
+                row.push("null")
+            } else if kind == VALUE_INTEGER {
+                row.push("i {i64_le(r.body, at)}")
+                at += 8
+            } else {
+                var number = String()
+                if kind == VALUE_REAL {
+                    number = "{f64_le(r.body, at)} "
+                    at += 8
+                }
+                let n = usize(u32_le(r.body, at))
+                at += 4
+                let bytes = r.body[at..at + n].copy()
+                at += n
+                row.push(if kind == VALUE_BLOB { "b {bytes}" } else if kind == VALUE_REAL { "r {number}{String.from_utf8(bytes)!}" } else { "t {String.from_utf8(bytes)!}" })
+            }
+        }
+        out.push(row)
+    }
+    assert(at == r.body.len(), "{r.body.len() - at} bytes too many")
+    return out
+}
+
+fn since(from: Instant) -> u64 { return unsafe { Instant.now() }.nanos_since(from) / 1000000 }
+
+fn open(e: mut Engine, file: String?) -> u32 {
+    let r = read(e.open(file, 6, true)!)
+    assert(r.code == SQLITE_OK, r.words)
+    return u32_le(r.body, 0)
+}
+
+fn run(e: mut Engine, db: u32, sql: str) -> Reply { return read(e.run(db, sql.to_bytes(), 0)!) }
+
+fn prepare(e: mut Engine, db: u32, sql: str) -> u32 {
+    let r = read(e.prepare(db, sql.to_bytes(), 0)!)
+    assert(r.code == SQLITE_OK, r.words)
+    return u32_le(r.body, 0)
+}
+
+fn all(e: mut Engine, db: u32, sql: str) -> List<List<String>> {
+    let s = prepare(mut e, db, sql)
+    let r = read(e.step(s, some([]), 1 << 20, 0)!)
+    assert(r.code == SQLITE_DONE, r.words)
+    _ = read(e.reset(s, true)!)
+    return rows(r)
+}
+
+fn text(out: mut List<u8>, v: str) {
+    out.push(VALUE_TEXT)
+    put_u32_le(mut out, u32.wrap(v.len()))
+    out.extend(v.to_bytes())
+}
+
+fn test_values(folder: String) {
+    var e = Engine {}
+    let db = open(mut e, some(join(folder, "a.db")))
+    var r = run(mut e, db, "create table t (id integer primary key, v); create table u (v text)")
+    assert(r.code == SQLITE_OK and r.words.is_empty() and r.body.is_empty())
+    let s = prepare(mut e, db, "insert into t (v) values (?)")
+    var one: List<u8> = [VALUE_INTEGER]
+    put_i64_le(mut one, i64.MIN)
+    var two: List<u8> = [VALUE_REAL]
+    put_f64_le(mut two, 1e100)
+    var three: List<u8> = []
+    text(mut three, "blå 🎒")
+    var four: List<u8> = [VALUE_BLOB]
+    put_u32_le(mut four, 3)
+    four.extend([0, 255, 7])
+    let five: List<u8> = [VALUE_BLOB, 0, 0, 0, 0]
+    var six: List<u8> = []
+    text(mut six, "")
+    for (i, params) in [one, two.copy(), three, four, five, six, [VALUE_NULL]].enumerate() {
+        r = read(e.step(s, some(params.copy()), 1000, 0)!)
+        assert(r.code == SQLITE_DONE and r.changes == 1 and r.total == i64.wrap(i) + 1 and r.last == i64.wrap(i) + 1)
+    }
+    let got = all(mut e, db, "select id, v, typeof(v) from t")
+    assert(got == [
+        ["i 1", "i -9223372036854775808", "t integer"], ["i 2", "r 1.0E100 1.0e+100", "t real"], ["i 3", "t blå 🎒", "t text"], ["i 4", "b [0, 255, 7]", "t blob"],
+        ["i 5", "b []", "t blob"], ["i 6", "t ", "t text"], ["i 7", "null", "t null"],
+    ], "{got}")
+    // The statement keeps what it was given, and a value too many or a broken list is told apart.
+    assert(read(e.step(s, some([VALUE_NULL, VALUE_NULL]), 1000, 0)!).code == SQLITE_DONE)
+    var wide = two.copy()
+    wide.extend(two)
+    r = read(e.step(s, some(wide), 1000, 0)!)
+    assert(r.code == 25 and r.words == "column index out of range", "{r.code} {r.words}")
+    let wrong: List<List<u8>> = [[VALUE_INTEGER, 1], [VALUE_TEXT, 9, 0, 0, 0, 65], [9u8]]
+    for broken in wrong {
+        match e.step(s, some(broken.copy()), 1000, 0) {
+            err(Trouble.Malformed) => {},
+            _ => panic("took {broken}"),
+        }
+    }
+    // Text in double quotes is text where it's no column's name.
+    assert(run(mut e, db, "insert into u values (\"words\")").code == SQLITE_OK)
+    assert(all(mut e, db, "select v from u where v = \"words\"") == [["t words"]])
+    assert(read(e.close(db)!).code == SQLITE_OK)
+    println("values: ok")
+}
+
+fn test_rows(folder: String) {
+    var e = Engine {}
+    let db = open(mut e, some(join(folder, "b.db")))
+    assert(run(mut e, db, "create table n as with recursive c(i) as (select 1 union all select i + 1 from c where i < 1000) select i from c").code == SQLITE_OK)
+    let r = read(e.prepare(db, "select i as Number, 'x' from n where i > ?1".to_bytes(), 0)!)
+    let s = u32_le(r.body, 0)
+    assert(u32_le(r.body, 4) == 1 and r.body[8] == 1 and u32_le(r.body, 9) == 2, "{r.body}")
+    assert(r.body[13..].copy() == [6, 0, 0, 0, b'N', b'u', b'm', b'b', b'e', b'r', 3, 0, 0, 0, b'\'', b'x', b'\''])
+    var params: List<u8>? = some([VALUE_INTEGER, 10, 0, 0, 0, 0, 0, 0, 0])
+    var seen = 0
+    var calls = 0
+    loop {
+        let part = read(e.step(s, params, 1000, 0)!)
+        params = none
+        calls += 1
+        for row in rows(part) {
+            seen += 1
+            assert(row == ["i {seen + 10}", "t x"], "{row}")
+        }
+        if part.code == SQLITE_DONE { break }
+        assert(part.code == SQLITE_ROW)
+        // It's under way, so its table can't go.
+        assert(run(mut e, db, "drop table n").words == "database table is locked")
+    }
+    assert(seen == 990 and calls == 15, "{seen} {calls}")
+    // One row for each call, and back to the start.
+    let first = read(e.step(s, some([VALUE_NULL]), 1000, 0)!)
+    assert(first.code == SQLITE_DONE and rows(first).is_empty())
+    assert(rows(read(e.step(s, some([VALUE_INTEGER, 0, 0, 0, 0, 0, 0, 0, 0]), 0, 0)!)) == [["i 1", "t x"]])
+    assert(rows(read(e.step(s, none, 0, 0)!)) == [["i 2", "t x"]])
+    assert(read(e.reset(s, false)!).code == SQLITE_OK)
+    assert(rows(read(e.step(s, none, 0, 0)!)) == [["i 1", "t x"]])
+    assert(read(e.reset(s, true)!).code == SQLITE_OK)
+    match e.step(s, none, 0, 0) {
+        err(Trouble.NoStatement) => {},
+        _ => panic("stepped a statement that's gone"),
+    }
+    // No statement at all, and only the first of two.
+    assert(prepare(mut e, db, "  -- nothing") == 0)
+    assert(all(mut e, db, "select 1; select 2") == [["i 1"]])
+    println("rows: ok")
+}
+
+fn test_errors(folder: String) {
+    var e = Engine {}
+    let db = open(mut e, some(join(folder, "c.db")))
+    var r = run(mut e, db, "create table t (name text not null unique); insert into t values ('a')")
+    assert(r.code == SQLITE_OK and r.changes == 1)
+    r = read(e.prepare(db, "select absent from t".to_bytes(), 0)!)
+    assert(r.code == SQLITE_ERROR and r.words == "no such column: absent", r.words)
+    r = run(mut e, db, "selekt")
+    assert(r.code == SQLITE_ERROR and r.words == "near \"selekt\": syntax error", r.words)
+    let s = prepare(mut e, db, "insert into t values (?)")
+    var a: List<u8> = []
+    text(mut a, "a")
+    r = read(e.step(s, some(a), 1000, 0)!)
+    assert(r.code == 2067 and r.words == "UNIQUE constraint failed: t.name", "{r.code} {r.words}")
+    r = read(e.reset(s, false)!)
+    assert(r.code == 2067 and r.words == "UNIQUE constraint failed: t.name", "{r.code} {r.words}")
+    r = read(e.step(s, some([VALUE_NULL]), 1000, 0)!)
+    assert(r.code == 1299 and r.words == "NOT NULL constraint failed: t.name", "{r.code} {r.words}")
+    // A folder isn't a database, nor is a file of something else.
+    r = read(e.open(some(folder.copy()), 6, true)!)
+    assert(r.code == 14 and r.words == "unable to open database file", "{r.code} {r.words}")
+    let other = join(folder, "words.txt")
+    write_text(other, "not a database at all, and long enough for its first page to be looked at closely")!
+    let bad = open(mut e, some(other))
+    r = run(mut e, bad, "select * from sqlite_master")
+    assert(r.code == 26 and r.words == "file is not a database", "{r.code} {r.words}")
+    r = read(e.open(some(join(folder, "none.db")), 2, true)!)
+    assert(r.code == 14 and not exists(join(folder, "none.db")))
+    match e.run(99, [], 0) {
+        err(Trouble.NoDatabase) => {},
+        _ => panic("ran SQL on no database"),
+    }
+    println("errors: ok")
+}
+
+fn test_transactions(folder: String) {
+    let file = join(folder, "d.db")
+    var e = Engine {}
+    let a = open(mut e, some(file.copy()))
+    let b = open(mut e, some(file.copy()))
+    _ = read(e.set(b, SET_BUSY_TIMEOUT, 5000)!)
+    assert(run(mut e, a, "create table t (v)").flags == 0)
+    var r = run(mut e, a, "begin; insert into t values (1)")
+    assert(r.flags == IN_TRANSACTION and r.changes == 1)
+    // The plugin's own lock isn't waited for, however long the timeout.
+    let from = unsafe { Instant.now() }
+    r = run(mut e, b, "insert into t values (2)")
+    assert(r.code == SQLITE_BUSY and r.flags == OWN_LOCK and r.words == "database is locked", "{r.code} {r.flags} {r.words}")
+    assert(since(from) < 1000)
+    assert(run(mut e, a, "commit").flags == 0)
+    assert(run(mut e, b, "insert into t values (2)").code == SQLITE_OK)
+    assert(run(mut e, a, "begin; insert into t values (3)").code == SQLITE_OK)
+    // Another process's lock is waited for, as long as it says.
+    var f = Engine {}
+    let c = open(mut f, some(file))
+    assert(read(f.set(c, SET_BUSY_TIMEOUT, 300)!).body == [0, 0, 0, 0, 0, 0, 0, 0])
+    let then = unsafe { Instant.now() }
+    r = run(mut f, c, "insert into t values (4)")
+    assert(r.code == SQLITE_BUSY and r.flags == 0 and since(then) >= 300)
+    assert(run(mut f, c, "pragma busy_timeout = 0").code == SQLITE_OK)
+    assert(run(mut f, c, "insert into t values (4)").code == SQLITE_BUSY)
+    // What's left open is rolled back.
+    assert(read(e.close(a)!).code == SQLITE_OK)
+    assert(all(mut f, c, "select v from t") == [["i 1"], ["i 2"]])
+    println("transactions: ok")
+}
+
+fn test_limits(folder: String) {
+    var e = Engine {}
+    let db = open(mut e, some(join(folder, "e.db")))
+    let elsewhere = join(folder, "elsewhere.db")
+    assert(run(mut e, db, "create table t (v); insert into t values (1)").code == SQLITE_OK)
+    for sql in ["attach '{elsewhere}' as x", "vacuum into '{elsewhere}'", "attach '/etc' || '/passwd' as x", "pragma hard_heap_limit = 1000", "pragma temp_store_directory = '/'"] {
+        let r = read(e.run(db, sql.to_bytes(), 0)!)
+        // `vacuum into` says it in other words, as it attaches the file by SQL of its own.
+        assert(r.code == 23 and (r.words == "not authorized" or r.words == "authorization denied"), "{sql}: {r.code} {r.words}")
+    }
+    assert(not exists(elsewhere))
+    for sql in ["vacuum", "attach ':memory:' as m; create table m.t (v); insert into m.t values (2)", "pragma journal_mode = wal", "pragma user_version = 3"] {
+        let r = run(mut e, db, sql)
+        assert(r.code == SQLITE_OK, "{sql}: {r.code} {r.words}")
+    }
+    assert(all(mut e, db, "pragma journal_mode") == [["t wal"]])
+    // A statement that would never end does.
+    let forever = "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c"
+    let from = unsafe { Instant.now() }
+    var r = read(e.run(db, forever.to_bytes(), unsafe { cx_clock_ns() } + 50000000)!)
+    assert(r.code == 9 and r.words == "interrupted", "{r.code} {r.words}")
+    assert(since(from) < 5000)
+    // Its database goes on.
+    assert(all(mut e, db, "select v from t") == [["i 1"]])
+    let s = prepare(mut e, db, "select v from t, (select 1 union all select 2)")
+    assert(read(e.step(s, none, 0, 0)!).code == SQLITE_ROW)
+    _ = read(e.set(db, SET_INTERRUPT, 0)!)
+    assert(read(e.step(s, none, 0, 0)!).code == 9)
+    _ = read(e.reset(s, true)!)
+    // SQLite's own limits, by their numbers: how many columns there may be is 2.
+    assert(i64_le(read(e.set(db, SET_LIMIT + 2, 2)!).body, 0) == 2000)
+    assert(run(mut e, db, "create table wide (a, b, c)").words == "too many columns on wide")
+    assert(i64_le(read(e.set(db, SET_LIMIT, i64.MAX)!).body, 0) == 67108864 and i64_le(read(e.set(db, SET_LIMIT, -1)!).body, 0) == 67108864)
+    match e.set(db, 99, 0) {
+        err(Trouble.Malformed) => {},
+        _ => panic("set what isn't there"),
+    }
+    // An expression so deep it would run over the stack.
+    r = read(e.run(db, "select 1{"+1".repeat(100000)}".to_bytes(), 0)!)
+    assert(r.code == SQLITE_ERROR and r.words == "Expression tree is too large (maximum depth 1000)", "{r.code} {r.words}")
+    for sql in ["select 1{", 1+1".repeat(50000)}".replace("1, 1+1, 1+1", "1"), "insert into t values ('{"+".repeat(100000)}')", "select 1 /*{"+".repeat(100000)}*/", "insert into t values (1+1){", (1+1)".repeat(20000)}"] {
+        r = read(e.run(db, sql.to_bytes(), 0)!)
+        assert(not r.words.starts_with("Expression"), "refused {sql[..40]}: {r.words}")
+    }
+    assert(read(e.run(db, "select 1{"+1".repeat(3900)}".to_bytes(), 0)!).code == SQLITE_OK)
+    // In memory it may only be so big.
+    let m = open(mut e, none)
+    assert(run(mut e, m, "create table t (v)").code == SQLITE_OK)
+    assert(run(mut e, m, "pragma max_page_count = 1000000000").code == 23)
+    println("limits: ok")
+}
+
+// A statement's columns, each as its table, type and flags.
+fn origins(e: mut Engine, db: u32, sql: str) -> List<String> {
+    let s = prepare(mut e, db, sql)
+    let r = read(e.columns(s)!)
+    assert(r.code == SQLITE_OK)
+    var at: usize = 4
+    var out = List<String>()
+    for _ in 0..u32_le(r.body, 0) {
+        let flags = r.body[at]
+        at += 1
+        var said = List<String>()
+        for _ in 0..2 {
+            let n = usize(u32_le(r.body, at))
+            said.push(String.from_utf8(r.body[at + 4..at + 4 + n].copy())!)
+            at += 4 + n
+        }
+        out.push(if said[1].is_empty() { "-{said[0]}" } else { "{said[1]} {said[0]} {flags}" })
+    }
+    assert(at == r.body.len())
+    _ = read(e.reset(s, true)!)
+    return out
+}
+
+fn test_columns(folder: String) {
+    var e = Engine {}
+    let db = open(mut e, some(join(folder, "f.db")))
+    let made = run(mut e, db, "create table homes (id integer primary key autoincrement, owner varchar(36) not null, \"a b\" decimal(10, 2), x); create table w (k text, n int, primary key (k, n)) without rowid; create view v as select owner as o, count(*) as c from homes group by owner; attach ':memory:' as m; create table m.other (z blob)")
+    assert(made.code == SQLITE_OK, made.words)
+    var got = origins(mut e, db, "select * from homes")
+    assert(got == ["homes INTEGER 6", "homes varchar(36) 1", "homes decimal(10, 2) 0", "homes  0"], "{got}")
+    got = origins(mut e, db, "select h.owner, h.id + 1, count(*), n, 'text' from homes as h, w where h.owner = ? and n > :least and h.x = '?' group by h.owner")
+    assert(got == ["homes varchar(36) 1", "-", "-", "w INT 3", "-"], "{got}")
+    got = origins(mut e, db, "select o, c, z from v, m.other -- ?")
+    assert(got == ["homes varchar(36) 1", "-", "other blob 0"], "{got}")
+    assert(origins(mut e, db, "pragma user_version") == ["-"] and origins(mut e, db, "insert into homes (owner) values ('a')").is_empty())
+    println("columns: ok")
+}
+
+fn test_copies(folder: String) {
+    var e = Engine {}
+    let db = open(mut e, some(join(folder, "g.db")))
+    assert(run(mut e, db, "create table t (v); insert into t values (1), (2)").code == SQLITE_OK)
+    let to = join(folder, "copy.db")
+    var r = read(e.copy_file(db, "main", to, false, true, 0)!)
+    assert(r.code == SQLITE_OK and u32_le(r.body, 0) == 2, "{r.code} {r.words}")
+    assert(run(mut e, db, "delete from t").changes == 2)
+    let copied = open(mut e, some(to.copy()))
+    assert(all(mut e, copied, "select v from t") == [["i 1"], ["i 2"]])
+    assert(read(e.close(copied)!).code == SQLITE_OK)
+    assert(read(e.copy_file(db, "main", to, true, true, 0)!).code == SQLITE_OK)
+    assert(all(mut e, db, "select v from t") == [["i 1"], ["i 2"]])
+    r = read(e.copy_file(db, "main", join(folder, "none.db"), true, true, 0)!)
+    assert(r.code == 14 and r.words == "unable to open database file", "{r.code} {r.words}")
+    r = read(e.copy_file(db, "other", to, false, true, 0)!)
+    assert(r.code == SQLITE_ERROR, "{r.code} {r.words}")
+    println("copies: ok")
+}
+
+pub fn main() {
+    let folder = temp_dir()!
+    assert(sqlite_version().starts_with("3."))
+    test_values(folder)
+    test_rows(folder)
+    test_errors(folder)
+    test_transactions(folder)
+    test_limits(folder)
+    test_columns(folder)
+    test_copies(folder)
+    remove_dir_all(folder)!
+    println("ok")
+}

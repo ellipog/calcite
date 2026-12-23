@@ -1,0 +1,184 @@
+---
+title: Databaser i datamappen
+description: Funksjonene i gruppen database i calcite_v1.
+---
+
+# Databaser i datamappen
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eget grensesnitt er. Det er for kode som har med sin egen databasedriver, som en plugin konvertert fra Java. `async_sql` er enklere, og holder ikke ticken igjen. SQL når ingen andre filer: `ATTACH` og `VACUUM INTO` tar bare en database i minnet. Hvert kall gir et svar som begynner med 33 byte, little-endian: resultatkoden fra SQLite (`i32`), flagg (`u8`: 1 for en åpen transaksjon, 2 der en annen av pluginens tilkoblinger har en lås), `changes()`, `total_changes()` og ID-en til raden som sist ble satt inn (`i64` hver), og lengden på det SQLite sier om en feil (`u32`), som står på slutten av svaret. En feil i SQLite er også et slikt svar. Et kall som mislykkes, gir `bad_handle` for en database eller en setning som ikke finnes, `denied` for en sti utenfor mappen, og `budget_exceeded` over datamappens grenser. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter.
+
+## database_open
+
+Åpner en database, eller lager den. Mappen den ligger i, må finnes. En plugin kan ha 64 åpne, og de lukkes sammen med den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filen, eller tomt for en database i minnet. |
+| `flags` | `u32` | Flaggene til SQLite: 1 for bare å lese, 2 for å lese og skrive, og 4 sammen med 2 for å lage en fil som mangler. 0 er det samme som 6. |
+
+Resultat: `bytes`. Et svar med nummeret til databasen (`u32`), til de andre kallene.
+
+## database_close
+
+Lukker en database og fjerner setningene dens. En transaksjon som står åpen, rulles tilbake.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 401 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `database` | `u32` | Databasen. |
+
+Resultat: `bytes`. Et svar.
+
+## database_run
+
+Kjører alle setningene i en tekst, uten å gi radene deres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `database` | `u32` | Databasen. |
+| `sql` | `bytes` | Setningene, i UTF-8. |
+
+Resultat: `bytes`. Et svar.
+
+## database_prepare
+
+Kompilerer den første setningen i en tekst.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 403 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `database` | `u32` | Databasen. |
+| `sql` | `bytes` | Setningen, i UTF-8. |
+
+Resultat: `bytes`. Et svar med nummeret til setningen (`u32`), 0 der teksten ikke har noen, og så hvor mange parametere den har (`u32`), om den bare leser (`u8`), hvor mange kolonner radene har (`u32`), og navnet på hver av dem, med lengden (`u32`) først.
+
+## database_step
+
+Kjører en setning til den er ferdig eller har gitt nok rader. Koden i svaret er 100 fra SQLite der det kan være flere, og 101 ved slutten.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `statement` | `u32` | Setningen. |
+| `start` | `bool` | Om den begynner på nytt, med verdiene i `values`. Ellers fortsetter den der den stoppet. |
+| `values` | `bytes` | En verdi for hver parameter: en byte for hva den er, og så verdien. 0 er null, 1 et heltall (`i64`), 2 et desimaltall (`f64`), og 3 en tekst og 4 en blob, hver med lengden (`u32`) først. |
+| `most` | `u32` | Den stopper etter raden som får dem over så mange byte, så 0 er én rad. |
+
+Resultat: `bytes`. Et svar med hvor mange kolonner radene har og hvor mange rader det er (`u32` hver), og så verdiene i hver rad, som i `values`. Et desimaltall har teksten SQLite har for det, etter seg, med lengden (`u32`) først.
+
+## database_reset
+
+Lar en setning gå tilbake til starten og gi fra seg låsene sine, eller fjerner den. Koden i svaret er det det siste steget mislyktes med, eller 0.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 405 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `statement` | `u32` | Setningen. |
+| `drop` | `bool` | Om den skal fjernes. |
+
+Resultat: `bytes`. Et svar.
+
+## database_set
+
+Endrer en innstilling for tilkoblingen til en database.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 406 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `database` | `u32` | Databasen. |
+| `setting` | `u32` | 0 for hvor mange millisekunder den venter på låsen til et annet program, 1 for å stoppe setningene som er i gang, og fra 16 for grensene i SQLite, etter numrene deres i SQLite pluss 16. |
+| `value` | `i64` | Den nye verdien. En negativ lar en grense være som den er. |
+
+Resultat: `bytes`. Et svar med det den var før (`i64`).
+
+## database_columns
+
+Sier hvor kolonnene i radene til en setning kommer fra.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 407 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `statement` | `u32` | Setningen. |
+
+Resultat: `bytes`. Et svar med hvor mange det er (`u32`), og for hver flagg (`u8`: 1 der den ikke kan være null, 2 for en primærnøkkel, 4 der den teller opp av seg selv), typen den ble laget med, og tabellen, hver med lengden (`u32`) først. De er tomme for en kolonne som ikke er rett fra en tabell.
+
+## database_copy
+
+Kopierer en database til en fil i datamappen, eller en slik fil over databasen, slik sikkerhetskopieringen i SQLite gjør.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 408 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `database` | `u32` | Databasen. |
+| `name` | `str` | Hvilken av databasene i tilkoblingen, som `main`. |
+| `path` | `str` | Filen. |
+| `restore` | `bool` | Om det går fra filen til databasen. |
+
+Resultat: `bytes`. Et svar med hvor mange sider som ble kopiert (`u32`).

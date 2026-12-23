@@ -58,6 +58,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [RPC de gerenciamento](rpc.md) | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento para os clientes desse servidor chamarem. |
 | [Pacotes de recursos](resource_pack.md) | Pacotes que um plugin publica com o servidor em execução e o endereço de onde um jogador baixa cada um. |
 | [Pasta de dados](data_folder.md) | Uma pasta em `plugins/`, lida e gravada na hora. Os caminhos são relativos a ela, com `/` entre os nomes. Se `data_folder` for uma lista em `plugin.toml`, um caminho começa com o nome da pasta. Uma chamada que falha retorna `not_found` quando o arquivo ou uma pasta do caminho não existe, `denied` para um caminho fora da pasta ou recusado pelo sistema, `budget_exceeded` acima dos limites de chamadas e bytes, e `io_error` para o resto. Depois, `last_error` diz o motivo em palavras. O tempo gasto nessas chamadas não conta para os orçamentos do plugin. |
+| [Bancos de dados na pasta de dados](database.md) | Bancos de dados SQLite na pasta de dados do plugin, usados uma chamada por vez, como a própria interface do SQLite. Servem para código que traz seu próprio driver de banco de dados, como um plugin convertido de Java. `async_sql` é mais simples e não segura o tick. O SQL não alcança nenhum outro arquivo: `ATTACH` e `VACUUM INTO` só aceitam um banco na memória. Cada chamada retorna uma resposta que começa com 33 bytes em little-endian: o código de resultado do SQLite (`i32`), indicadores (`u8`: 1 para uma transação aberta, 2 quando outra conexão do plugin tem uma trava), `changes()`, `total_changes()` e o ID da última linha inserida (`i64` cada), e o tamanho do que o SQLite diz de um erro (`u32`), que fica no fim da resposta. Um erro do SQLite também é uma resposta assim. Uma chamada que falha retorna `bad_handle` para um banco ou uma instrução que não existe, `denied` para um caminho fora da pasta, e `budget_exceeded` acima dos limites da pasta de dados. O tempo gasto nessas chamadas não conta para os orçamentos do plugin. |
 | [Eventos](events.md) | Todos os eventos, seus escopos e campos. |
 | [Provedores](providers.md) | Todos os sistemas de jogo substituíveis e suas operações. |
 | [Tipos](types.md) | Enums e layouts de registros em lote. |
@@ -216,7 +217,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy` |
 
 ## Exportações {#exports}
 

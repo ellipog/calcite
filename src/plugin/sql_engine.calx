@@ -1,0 +1,951 @@
+/// SQLite as a plugin's own code drives it (CAL-2839): one call for each thing SQLite's C interface
+/// does with a connection or a statement, for a plugin's databases in its data folder. A plugin
+/// converted from Java brings its SQLite driver's own Java, and this is what that driver's native
+/// methods come to. `plugin.data_folder` says which files a plugin may open and keeps the calls'
+/// time, limits and recording.
+///
+/// - **Calls.** Each has a reply in bytes, little-endian: SQLite's result code (`i32`), its flags
+///   (`u8`), `changes()`, `total_changes()` and the last inserted row's ID (`i64` each), how long the
+///   words at the end are (`u32`), then what the call gives, and SQLite's words for an error. A
+///   failure of SQLite's is a reply like any other.
+/// - **Rows.** A step gives as many rows as fit in the size asked for, so a query of many rows isn't
+///   a call for each. The statement stays where it stopped, with its locks, until it's stepped on,
+///   reset or finished.
+/// - **What SQL may do.** All of it but reach other files: `ATTACH` and `VACUUM INTO` take only a
+///   database in memory, extensions aren't built in, and settings that hold for the whole server's
+///   SQLite are refused. The database's own schema is taken to be from anyone (`trusted_schema` off,
+///   defensive mode on). Text in double quotes is text where it's no column's name, as in the
+///   driver's own build.
+/// - **Time.** A statement past the deadline it's given stops with `SQLITE_INTERRUPT`. One that waits
+///   for a lock waits as long as its connection's busy timeout says, but not at all for a lock of the
+///   plugin's own, which can't be given back while it waits.
+/// - It depends on nothing but `std`, so the converter's tests run it too.
+module plugin.sql_engine
+
+import std.bytes.{f64_le, find, find_byte, i64_le, put_f64_le, put_i64_le, put_u32_le, set_i32_le, set_i64_le, set_u32_le, u32_le}
+import std.sqlite.{version}
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ERROR: i32 = 1
+pub const SQLITE_BUSY: i32 = 5
+pub const SQLITE_INTERRUPT: i32 = 9
+pub const SQLITE_CANTOPEN: i32 = 14
+pub const SQLITE_MISUSE: i32 = 21
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+/// A reply's flags: a transaction is open, and another connection of the plugin's own has a lock that
+/// may be in the way.
+pub const IN_TRANSACTION: u8 = 1
+pub const OWN_LOCK: u8 = 2
+
+/// What a value is, in a row and among the parameters. An integer is an `i64`, a number with a point
+/// an `f64` and, in a row, SQLite's text for it, and a text or a blob its length as a `u32` and its
+/// bytes.
+pub const VALUE_NULL: u8 = 0
+pub const VALUE_INTEGER: u8 = 1
+pub const VALUE_REAL: u8 = 2
+pub const VALUE_TEXT: u8 = 3
+pub const VALUE_BLOB: u8 = 4
+
+/// What `set` changes. A limit of SQLite's is `SET_LIMIT` and its number.
+pub const SET_BUSY_TIMEOUT: u32 = 0
+pub const SET_INTERRUPT: u32 = 1
+pub const SET_LIMIT: u32 = 16
+
+/// The most databases a plugin may have open, and statements in all of them.
+pub const MOST_DATABASES: usize = 64
+pub const MOST_STATEMENTS: usize = 8192
+
+/// The longest text, blob, row or statement.
+const MOST_LENGTH: i32 = 67108864
+/// The most pages a database in memory may have: 256 MiB of the usual ones.
+const MEMORY_PAGES: i32 = 65536
+/// How deep an expression may be. The driver's own build stops at 1000. This one has no such check,
+/// so it's done here, by what the text has at most.
+const MOST_DEPTH: usize = 4000
+// How many of SQLite's steps go between looks at the clock.
+const LOOK_EVERY: i32 = 2000
+
+const OPEN_READONLY: i32 = 1
+const OPEN_READWRITE: i32 = 2
+const OPEN_CREATE: i32 = 4
+const OPEN_FLAGS: i32 = 7
+const OPEN_MEMORY: i32 = 0x80
+const OPEN_NOFOLLOW: i32 = 0x01000000
+
+// SQLite's own limits, by their numbers.
+const LIMIT_LENGTH: i32 = 0
+const LIMIT_SQL_LENGTH: i32 = 1
+const LIMITS: u32 = 12
+
+// Settings of one connection.
+const CONFIG_DEFENSIVE: i32 = 1010
+const CONFIG_QUOTES_DML: i32 = 1013
+const CONFIG_QUOTES_DDL: i32 = 1014
+const CONFIG_TRUSTED_SCHEMA: i32 = 1017
+
+// What SQLite asks before it compiles something.
+const ASK_PRAGMA: i32 = 19
+const ASK_ATTACH: i32 = 24
+const DENY: i32 = 1
+
+// The bytes before what a reply gives.
+const HEAD: usize = 33
+
+// Has SQLite copy a text or a blob it's given, `SQLITE_TRANSIENT`.
+const COPIED: u64 = u64.MAX
+
+extern "C" {
+    fn sqlite3_open_v2(file: *const u8, db: *u64, flags: i32, vfs: u64) -> i32
+    fn sqlite3_close(db: u64) -> i32
+    fn sqlite3_extended_result_codes(db: u64, on: i32) -> i32
+    fn sqlite3_extended_errcode(db: u64) -> i32
+    fn sqlite3_errmsg(db: u64) -> *const u8
+    fn sqlite3_errstr(code: i32) -> *const u8
+    fn sqlite3_busy_timeout(db: u64, ms: i32) -> i32
+    fn sqlite3_interrupt(db: u64)
+    fn sqlite3_limit(db: u64, id: i32, value: i32) -> i32
+    fn sqlite3_db_config(db: u64, option: i32) -> i32
+    fn sqlite3_set_authorizer(db: u64, ask: extern "C" fn(*u64, i32, *const u8, *const u8, *const u8, *const u8) -> i32, with: *u64) -> i32
+    fn sqlite3_progress_handler(db: u64, every: i32, ask: extern "C" fn(*const u64) -> i32, with: *const u64)
+    fn sqlite3_get_autocommit(db: u64) -> i32
+    fn sqlite3_changes64(db: u64) -> i64
+    fn sqlite3_total_changes64(db: u64) -> i64
+    fn sqlite3_last_insert_rowid(db: u64) -> i64
+    fn sqlite3_exec(db: u64, sql: *const u8, each: u64, with: u64, message: u64) -> i32
+    fn sqlite3_prepare_v2(db: u64, sql: *const u8, size: i32, stmt: *u64, tail: u64) -> i32
+    fn sqlite3_step(stmt: u64) -> i32
+    fn sqlite3_reset(stmt: u64) -> i32
+    fn sqlite3_clear_bindings(stmt: u64) -> i32
+    fn sqlite3_finalize(stmt: u64) -> i32
+    fn sqlite3_next_stmt(db: u64, after: u64) -> u64
+    fn sqlite3_stmt_busy(stmt: u64) -> i32
+    fn sqlite3_stmt_readonly(stmt: u64) -> i32
+    fn sqlite3_bind_parameter_count(stmt: u64) -> i32
+    fn sqlite3_bind_int64(stmt: u64, i: i32, v: i64) -> i32
+    fn sqlite3_bind_double(stmt: u64, i: i32, v: f64) -> i32
+    fn sqlite3_bind_text(stmt: u64, i: i32, v: *const u8, size: i32, drop: u64) -> i32
+    fn sqlite3_bind_blob(stmt: u64, i: i32, v: *const u8, size: i32, drop: u64) -> i32
+    fn sqlite3_bind_zeroblob(stmt: u64, i: i32, size: i32) -> i32
+    fn sqlite3_column_count(stmt: u64) -> i32
+    fn sqlite3_column_name(stmt: u64, i: i32) -> *const u8
+    fn sqlite3_column_type(stmt: u64, i: i32) -> i32
+    fn sqlite3_column_int64(stmt: u64, i: i32) -> i64
+    fn sqlite3_column_double(stmt: u64, i: i32) -> f64
+    fn sqlite3_column_text(stmt: u64, i: i32) -> *const u8
+    fn sqlite3_column_blob(stmt: u64, i: i32) -> *const u8
+    fn sqlite3_column_bytes(stmt: u64, i: i32) -> i32
+    fn sqlite3_sql(stmt: u64) -> *const u8
+    fn sqlite3_backup_init(to: u64, name: *const u8, from: u64, its_name: *const u8) -> u64
+    fn sqlite3_backup_step(copying: u64, pages: i32) -> i32
+    fn sqlite3_backup_pagecount(copying: u64) -> i32
+    fn sqlite3_backup_finish(copying: u64) -> i32
+}
+
+extern "C" fn calcite_sqlite_config(config: u64, db: u64, option: i32, on: i32) -> i32
+extern "C" fn cx_clock_ns() -> u64
+
+// --- what SQLite asks back --------------------------------------------------------------------------
+
+// What a connection's callbacks read and note, in a list of their own that stays where it is while
+// the connection is moved about: when what's running is to stop, or 0, the busy timeout, and whether
+// the database is in memory, whose size `max_page_count` keeps down.
+const CELL_DEADLINE: usize = 0
+const CELL_BUSY: usize = 1
+const CELL_MEMORY: usize = 2
+
+/// Whether what's running is past its deadline: SQLite asks every so many steps.
+@export_c("calcite_sql_progress")
+fn sql_progress(cells: *const u64) -> i32 {
+    unsafe {
+        let deadline = cells.read_at(CELL_DEADLINE)
+        return if deadline != 0 and cx_clock_ns() > deadline { 1 } else { 0 }
+    }
+}
+
+/// Whether SQL may do what it's about to. SQLite asks as it compiles.
+@export_c("calcite_sql_authorize")
+fn sql_authorize(cells: *u64, what: i32, a: *const u8, b: *const u8, c: *const u8, d: *const u8) -> i32 {
+    unsafe {
+        _ = c
+        _ = d
+        if what == ASK_ATTACH {
+            // `VACUUM` attaches an empty name. A name that's worked out as it runs isn't said here.
+            if a.is_null() { return DENY }
+            let file = text_at(a)
+            return if file.is_empty() or file == ":memory:".to_bytes() { SQLITE_OK } else { DENY }
+        }
+        if what == ASK_PRAGMA and not a.is_null() {
+            let name = String.from_utf8(text_at(a)) else return DENY
+            let value: String? = if b.is_null() { none } else { String.from_utf8(text_at(b)) }
+            let sized = value != none and cells.read_at(CELL_MEMORY) != 0
+            match name.to_lower_root() {
+                // For every connection there is, the server's too.
+                "hard_heap_limit" => return DENY,
+                "soft_heap_limit" => return DENY,
+                "temp_store_directory" => return DENY,
+                "data_store_directory" => return DENY,
+                "trusted_schema" => return DENY,
+                "max_page_count" => return if sized { DENY } else { SQLITE_OK },
+                "page_size" => return if sized { DENY } else { SQLITE_OK },
+                "busy_timeout" => {
+                    if let v = value {
+                        if let ms = i32.parse(v.trim()) { cells.write_at(CELL_BUSY, u64.wrap(ms.max(0))) }
+                    }
+                },
+                _ => {},
+            }
+        }
+        return SQLITE_OK
+    }
+}
+
+unsafe fn text_at(p: *const u8) -> List<u8> {
+    var out = List<u8>()
+    unsafe {
+        if p.is_null() { return out }
+        var n: usize = 0
+        while p.read_at(n) != 0 { n += 1 }
+        take(mut out, p, n)
+    }
+    return out
+}
+
+// Adds `n` bytes at `p` to `out`.
+unsafe fn take(out: mut List<u8>, p: *const u8, n: usize) {
+    unsafe {
+        if n == 0 or p.is_null() { return }
+        let had = out.len()
+        out.reserve(n)
+        out.as_mut_ptr().add(had).copy_from(p, n)
+        out.set_len(had + n)
+    }
+}
+
+// --- a plugin's databases ---------------------------------------------------------------------------
+
+struct Base {
+    raw: u64
+    // The file, or nothing for one in memory.
+    file: String
+    cells: List<u64>
+    // How long SQLite was last told to wait for a lock.
+    waits: u64 = 0
+}
+
+struct Prepared {
+    base: u32
+    raw: u64
+}
+
+/// The databases one plugin has open, and its statements. Each has a number, which the plugin gives
+/// with its calls. What's left open is closed with it, and a transaction left open is rolled back.
+@handle
+pub struct Engine {
+    bases: Map<u32, Base> = Map<u32, Base>()
+    statements: Map<u32, Prepared> = Map<u32, Prepared>()
+    last: u32 = 0
+}
+
+/// What the call was given isn't there, or there's no room for more: no fault of SQLite's.
+pub enum Trouble {
+    NoDatabase
+    NoStatement
+    TooMany(String)
+    Malformed
+}
+
+/// What a plugin asks of its databases, by the numbers the engine gave them.
+pub enum SqlAsk {
+    /// A path in the data folder, or empty for one in memory, and SQLite's flags.
+    Open(String, i32)
+    Close(u32)
+    Run(u32, List<u8>)
+    Prepare(u32, List<u8>)
+    /// The values it starts again with, or none to go on, and after how many bytes of rows it stops.
+    Step(u32, List<u8>?, u32)
+    /// Whether it's dropped too.
+    Reset(u32, bool)
+    Set(u32, u32, i64)
+    Columns(u32)
+    /// Which of a connection's databases, the path, and whether it goes from the file to the database.
+    Copy(u32, String, String, bool)
+}
+
+impl SqlAsk {
+    /// What it's kept as in a recording, but for the SQL and values it brings.
+    pub fn key(self) -> String {
+        return match self {
+            SqlAsk.Open(path, flags) => "open {flags} {path}",
+            SqlAsk.Close(id) => "close {id}",
+            SqlAsk.Run(id, _) => "run {id}",
+            SqlAsk.Prepare(id, _) => "prepare {id}",
+            SqlAsk.Step(id, values, most) => if values == none { "step {id} {most}" } else { "start {id} {most}" },
+            SqlAsk.Reset(id, finish) => if finish { "drop {id}" } else { "reset {id}" },
+            SqlAsk.Set(id, what, value) => "set {id} {what} {value}",
+            SqlAsk.Columns(id) => "columns {id}",
+            SqlAsk.Copy(id, name, path, restore) => if restore { "restore {id} {name} {path}" } else { "backup {id} {name} {path}" },
+        }
+    }
+
+    /// The SQL or the values it brings.
+    pub fn brings(self) -> List<u8>? {
+        return match self {
+            SqlAsk.Run(_, sql) => some(sql.copy()),
+            SqlAsk.Prepare(_, sql) => some(sql.copy()),
+            SqlAsk.Step(_, values, _) => values.copy(),
+            _ => none,
+        }
+    }
+
+    /// The file in the data folder it names, or none.
+    pub fn path(self) -> String? {
+        return match self {
+            SqlAsk.Open(path, _) => if path.is_empty() { none } else { some(path.copy()) },
+            SqlAsk.Copy(_, _, path, _) => some(path.copy()),
+            _ => none,
+        }
+    }
+}
+
+/// SQLite's own version, such as `3.54.1`.
+pub fn sqlite_version() -> String { return version() }
+
+impl Engine {
+    fn drop(mut self) {
+        for (_, s) in self.statements { unsafe { _ = sqlite3_finalize(s.raw) } }
+        for (_, b) in self.bases { unsafe { _ = sqlite3_close(b.raw) } }
+    }
+
+    pub fn is_empty(self) -> bool { return self.bases.is_empty() }
+
+    /// Whether any of its databases is this file.
+    pub fn has_open(self, file: String) -> bool {
+        for (_, b) in self.bases {
+            if b.file == file { return true }
+        }
+        return false
+    }
+
+    /// Does what's asked, with the file it names at `file`, by `deadline`.
+    pub fn answer(mut self, ask: SqlAsk, file: String?, no_follow: bool, deadline: u64) -> List<u8> ! Trouble {
+        return match ask {
+            SqlAsk.Open(_, flags) => try self.open(file, flags, no_follow),
+            SqlAsk.Close(id) => try self.close(id),
+            SqlAsk.Run(id, sql) => try self.run(id, sql, deadline),
+            SqlAsk.Prepare(id, sql) => try self.prepare(id, sql, deadline),
+            SqlAsk.Step(id, values, most) => try self.step(id, values, usize(most), deadline),
+            SqlAsk.Reset(id, finish) => try self.reset(id, finish),
+            SqlAsk.Set(id, what, value) => try self.set(id, what, value),
+            SqlAsk.Columns(id) => try self.columns(id),
+            SqlAsk.Copy(id, name, _, restore) => try self.copy_file(id, name, file.copy() ?? String(), restore, no_follow, deadline),
+        }
+    }
+
+    /// Opens the database at `file`, a path of the system's that's right for a plugin to have, or one
+    /// in memory where it's `none`, by SQLite's open flags. `no_follow` has SQLite refuse a link on the
+    /// way, which it can't on Windows. Gives the database's number as a `u32`.
+    pub fn open(mut self, file: String?, flags: i32, no_follow: bool) -> List<u8> ! Trouble {
+        if self.bases.len() >= MOST_DATABASES { fail Trouble.TooMany("a plugin can have {MOST_DATABASES} databases open") }
+        let name = if let f = file { f.copy() } else { String() }
+        var path = if file == none { String(":memory:") } else { name.copy() }
+        var how = flags & OPEN_FLAGS
+        if how == 0 { how = OPEN_READWRITE | OPEN_CREATE }
+        if file == none { how |= OPEN_MEMORY }
+        if no_follow { how |= OPEN_NOFOLLOW }
+        path.push_str("\0")
+        var raw: u64 = 0
+        let code = unsafe { sqlite3_open_v2(path.as_ptr(), addr_of(mut raw), how, 0) }
+        if code != SQLITE_OK {
+            var out = started()
+            unsafe {
+                finished(mut out, raw, sqlite3_extended_errcode(raw), 0)
+                _ = sqlite3_close(raw)
+            }
+            return out
+        }
+        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }] }
+        unsafe {
+            _ = sqlite3_extended_result_codes(raw, 1)
+            _ = sqlite3_limit(raw, LIMIT_LENGTH, MOST_LENGTH)
+            _ = sqlite3_limit(raw, LIMIT_SQL_LENGTH, MOST_LENGTH)
+            let setting: extern "C" fn(u64, i32) -> i32 = sqlite3_db_config
+            for (option, on) in [(CONFIG_DEFENSIVE, 1), (CONFIG_QUOTES_DML, 1), (CONFIG_QUOTES_DDL, 1), (CONFIG_TRUSTED_SCHEMA, 0)] {
+                _ = calcite_sqlite_config(u64(setting.addr()), raw, option, on)
+            }
+            if file == none {
+                let most = "PRAGMA max_page_count = {MEMORY_PAGES}\0"
+                _ = sqlite3_exec(raw, most.as_ptr(), 0, 0, 0)
+            }
+            let cells = base.cells.as_mut_ptr()
+            _ = sqlite3_set_authorizer(raw, sql_authorize, cells)
+            sqlite3_progress_handler(raw, LOOK_EVERY, sql_progress, cells)
+        }
+        self.last += 1
+        let id = self.last
+        self.bases.insert(id, base)
+        var out = started()
+        put_u32_le(mut out, id)
+        finished(mut out, raw, SQLITE_OK, 0)
+        return out
+    }
+
+    /// Closes a database, with what's left of its statements.
+    pub fn close(mut self, id: u32) -> List<u8> ! Trouble {
+        let base = self.bases.remove(id) else fail Trouble.NoDatabase
+        var gone = List<u32>()
+        for (s, p) in self.statements {
+            if p.base == id { gone.push(s) }
+        }
+        for s in gone {
+            if let p = self.statements.remove(s) { unsafe { _ = sqlite3_finalize(p.raw) } }
+        }
+        var out = started()
+        let code = unsafe { sqlite3_close(base.raw) }
+        if code == SQLITE_OK {
+            set_i32_le(mut out, 0, SQLITE_OK)
+            return out
+        }
+        finished(mut out, base.raw, code, 0)
+        self.bases.insert(id, base)
+        return out
+    }
+
+    /// Runs every statement in `sql` to its end, without its rows, as `sqlite3_exec` does. It stops at
+    /// `deadline`, by the clock `cx_clock_ns` reads, unless that's 0.
+    pub fn run(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
+        let mine = self.ready(id, deadline)
+        let db = try self.at(id)
+        var out = started()
+        if too_deep(sql) {
+            said(mut out, db, DEEP)
+            return out
+        }
+        var text = sql.copy()
+        text.push(0)
+        let code = unsafe { sqlite3_exec(db, text.as_ptr(), 0, 0, 0) }
+        finished(mut out, db, code, if mine { OWN_LOCK } else { 0 })
+        return out
+    }
+
+    /// Compiles the first statement in `sql`. Gives its number, or 0 where there's none in it, how many
+    /// parameters it has (`u32`), whether it only reads (`u8`), how many columns its rows have (`u32`)
+    /// and each one's name.
+    pub fn prepare(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
+        if self.statements.len() >= MOST_STATEMENTS { fail Trouble.TooMany("a plugin can have {MOST_STATEMENTS} statements") }
+        let mine = self.ready(id, deadline)
+        let db = try self.at(id)
+        var out = started()
+        if too_deep(sql) {
+            said(mut out, db, DEEP)
+            return out
+        }
+        var text = sql.copy()
+        text.push(0)
+        var raw: u64 = 0
+        let code = unsafe { sqlite3_prepare_v2(db, text.as_ptr(), i32.wrap(text.len()), addr_of(mut raw), 0) }
+        if code == SQLITE_OK {
+            if raw == 0 {
+                put_u32_le(mut out, 0)
+            } else {
+                self.last += 1
+                put_u32_le(mut out, self.last)
+                self.statements.insert(self.last, Prepared { base: id, raw: raw })
+                unsafe {
+                    put_u32_le(mut out, u32.wrap(sqlite3_bind_parameter_count(raw)))
+                    out.push(if sqlite3_stmt_readonly(raw) != 0 { 1 } else { 0 })
+                    let columns = sqlite3_column_count(raw)
+                    put_u32_le(mut out, u32.wrap(columns))
+                    for i in 0..columns { put_bytes(mut out, text_at(sqlite3_column_name(raw, i))) }
+                }
+            }
+        }
+        finished(mut out, db, code, if mine { OWN_LOCK } else { 0 })
+        return out
+    }
+
+    /// Runs a statement on, from its start where `params` are given, one value for each parameter. Gives
+    /// how many columns its rows have and how many rows it came to (`u32` each), and the rows, each
+    /// column's value after the other. It stops once those are `most` bytes, and the reply's code is then
+    /// `SQLITE_ROW`: there may be more. `SQLITE_DONE` is its end.
+    pub fn step(mut self, id: u32, params: List<u8>?, most: usize, deadline: u64) -> List<u8> ! Trouble {
+        let s = self.statements.get(id) else fail Trouble.NoStatement
+        let mine = self.ready(s.base, deadline)
+        let db = try self.at(s.base)
+        var out = started()
+        if let values = params {
+            unsafe {
+                _ = sqlite3_reset(s.raw)
+                _ = sqlite3_clear_bindings(s.raw)
+            }
+            let code = try bind(s.raw, values)
+            if code != SQLITE_OK {
+                put_u32_le(mut out, 0)
+                put_u32_le(mut out, 0)
+                finished(mut out, db, code, 0)
+                return out
+            }
+        }
+        let room = most.min(usize.wrap(MOST_LENGTH))
+        var code = SQLITE_ROW
+        var columns = 0
+        var rows: u32 = 0
+        put_u32_le(mut out, 0)
+        put_u32_le(mut out, 0)
+        unsafe {
+            loop {
+                code = sqlite3_step(s.raw)
+                if code != SQLITE_ROW { break }
+                if rows == 0 { columns = sqlite3_column_count(s.raw) }
+                for i in 0..columns { put_value(mut out, s.raw, i) }
+                rows += 1
+                if out.len() - HEAD >= room { break }
+            }
+        }
+        set_u32_le(mut out, HEAD, u32.wrap(columns))
+        set_u32_le(mut out, HEAD + 4, rows)
+        finished(mut out, db, code, if mine { OWN_LOCK } else { 0 })
+        return out
+    }
+
+    /// Has a statement go back to its start, giving up its locks, or drops it. The reply's code is what
+    /// its last step came to, as SQLite's own is.
+    pub fn reset(mut self, id: u32, finish: bool) -> List<u8> ! Trouble {
+        let s = self.statements.get(id) else fail Trouble.NoStatement
+        let db = try self.at(s.base)
+        if finish { _ = self.statements.remove(id) }
+        let code = unsafe { if finish { sqlite3_finalize(s.raw) } else { sqlite3_reset(s.raw) } }
+        var out = started()
+        finished(mut out, db, code, 0)
+        return out
+    }
+
+    /// Changes a setting of a connection and gives what it was, an `i64`. A limit can't be put over the
+    /// server's own, and a negative one only asks.
+    pub fn set(mut self, id: u32, what: u32, value: i64) -> List<u8> ! Trouble {
+        let base = mut self.bases.find(id) else fail Trouble.NoDatabase
+        var was: i64 = 0
+        if what == SET_BUSY_TIMEOUT {
+            was = i64.wrap(base.cells[CELL_BUSY])
+            base.cells[CELL_BUSY] = u64.wrap(value.max(0).min(i64(i32.MAX)))
+        } else if what == SET_INTERRUPT {
+            unsafe { sqlite3_interrupt(base.raw) }
+        } else if what >= SET_LIMIT and what <= SET_LIMIT + LIMITS {
+            let limit = i32.wrap(what - SET_LIMIT)
+            var to = i32.wrap(value.max(-1).min(i64(i32.MAX)))
+            if limit == LIMIT_LENGTH or limit == LIMIT_SQL_LENGTH { to = to.min(MOST_LENGTH) }
+            was = i64(unsafe { sqlite3_limit(base.raw, limit, to) })
+        } else {
+            fail Trouble.Malformed
+        }
+        var out = started()
+        put_i64_le(mut out, was)
+        finished(mut out, base.raw, SQLITE_OK, 0)
+        return out
+    }
+
+    fn at(self, id: u32) -> u64 ! Trouble {
+        let base = self.bases.find(id) else fail Trouble.NoDatabase
+        return base.raw
+    }
+
+    /// Says where each column of a statement's rows comes from: how many there are (`u32`), and for each
+    /// `NOT_NULL`, `PRIMARY_KEY` and `COUNTS_UP` (`u8`), its type as the table was made with it, and the
+    /// table, both empty for a column that isn't straight from one.
+    pub fn columns(self, id: u32) -> List<u8> ! Trouble {
+        let s = self.statements.get(id) else fail Trouble.NoStatement
+        let db = try self.at(s.base)
+        var out = started()
+        let found = origins(db, s.raw)
+        put_u32_le(mut out, u32.wrap(found.len()))
+        for o in found {
+            out.push(o.flags)
+            put_bytes(mut out, o.kind.to_bytes())
+            put_bytes(mut out, o.table.to_bytes())
+        }
+        finished(mut out, db, SQLITE_OK, 0)
+        return out
+    }
+
+    /// Copies the connection's database `name` into the file at `file`, or with `restore` the file into
+    /// the database, page by page, as `sqlite3_backup_step` does. Gives how many pages it has (`u32`).
+    pub fn copy_file(mut self, id: u32, name: String, file: String, restore: bool, no_follow: bool, deadline: u64) -> List<u8> ! Trouble {
+        _ = self.ready(id, deadline)
+        let db = try self.at(id)
+        var path = file.copy()
+        path.push_str("\0")
+        var which = name.copy()
+        which.push_str("\0")
+        let main = "main\0"
+        var how = if restore { OPEN_READONLY } else { OPEN_READWRITE | OPEN_CREATE }
+        if no_follow { how |= OPEN_NOFOLLOW }
+        var other: u64 = 0
+        var pages: u32 = 0
+        var out = started()
+        unsafe {
+            var code = sqlite3_open_v2(path.as_ptr(), addr_of(mut other), how, 0)
+            if code == SQLITE_OK {
+                let to = if restore { db } else { other }
+                let from = if restore { other } else { db }
+                let copying = sqlite3_backup_init(to, if restore { which.as_ptr() } else { main.as_ptr() }, from, if restore { main.as_ptr() } else { which.as_ptr() })
+                if copying != 0 {
+                    loop {
+                        code = sqlite3_backup_step(copying, 1000)
+                        pages = u32.wrap(sqlite3_backup_pagecount(copying))
+                        if code != SQLITE_OK { break }
+                        if deadline != 0 and cx_clock_ns() > deadline { break }
+                    }
+                    code = sqlite3_backup_finish(copying)
+                    // One that was stopped half way isn't a copy.
+                    if code == SQLITE_OK and deadline != 0 and cx_clock_ns() > deadline { code = SQLITE_INTERRUPT }
+                } else {
+                    code = sqlite3_extended_errcode(to)
+                }
+            }
+            put_u32_le(mut out, pages)
+            finished(mut out, db, SQLITE_OK, 0)
+            if code != SQLITE_OK {
+                set_i32_le(mut out, 0, code)
+                words(mut out, text_at(sqlite3_errstr(code)))
+            }
+            _ = sqlite3_close(other)
+        }
+        return out
+    }
+
+    // Gets a connection ready for a call that may take time: when it's to stop, and how long it may
+    // wait for a lock. Gives whether another connection of the plugin's own may have it, and then it
+    // doesn't wait, since nothing of the plugin's runs meanwhile that could give it back.
+    fn ready(mut self, id: u32, deadline: u64) -> bool {
+        var mine = false
+        var file = String()
+        if let b = self.bases.find(id) { file = b.file.copy() }
+        if not file.is_empty() {
+            for (other, b) in self.bases {
+                if other != id and b.file == file and holds_lock(b.raw) { mine = true }
+            }
+        }
+        if let b = mut self.bases.find(id) {
+            b.cells[CELL_DEADLINE] = deadline
+            let waits: u64 = if mine { 0 } else { b.cells[CELL_BUSY] }
+            if waits != b.waits {
+                b.waits = waits
+                unsafe { _ = sqlite3_busy_timeout(b.raw, i32.wrap(waits)) }
+            }
+        }
+        return mine
+    }
+}
+
+fn holds_lock(db: u64) -> bool {
+    unsafe {
+        if sqlite3_get_autocommit(db) == 0 { return true }
+        var s = sqlite3_next_stmt(db, 0)
+        while s != 0 {
+            if sqlite3_stmt_busy(s) != 0 { return true }
+            s = sqlite3_next_stmt(db, s)
+        }
+    }
+    return false
+}
+
+// --- replies ----------------------------------------------------------------------------------------
+
+fn started() -> List<u8> {
+    var out = List<u8>()
+    for _ in 0..HEAD { out.push(0) }
+    return out
+}
+
+// Puts what came of a call at a reply's start, and at its end SQLite's words for a failure.
+fn finished(out: mut List<u8>, db: u64, code: i32, flags: u8) {
+    unsafe {
+        set_i32_le(mut out, 0, code)
+        if db == 0 {
+            words(mut out, text_at(sqlite3_errstr(code)))
+            return
+        }
+        out[4] = flags | (if sqlite3_get_autocommit(db) == 0 { IN_TRANSACTION } else { 0 })
+        set_i64_le(mut out, 5, sqlite3_changes64(db))
+        set_i64_le(mut out, 13, sqlite3_total_changes64(db))
+        set_i64_le(mut out, 21, sqlite3_last_insert_rowid(db))
+        if code != SQLITE_OK and code != SQLITE_ROW and code != SQLITE_DONE { words(mut out, text_at(sqlite3_errmsg(db))) }
+    }
+}
+
+// A reply for SQL that's refused before SQLite sees it.
+fn said(out: mut List<u8>, db: u64, why: str) {
+    finished(mut out, db, SQLITE_OK, 0)
+    set_i32_le(mut out, 0, SQLITE_ERROR)
+    words(mut out, why.to_bytes())
+}
+
+fn words(out: mut List<u8>, why: List<u8>) {
+    set_u32_le(mut out, 29, u32.wrap(why.len()))
+    out.extend(why)
+}
+
+fn put_bytes(out: mut List<u8>, bytes: List<u8>) {
+    put_u32_le(mut out, u32.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+// A row's value, as the statement has it.
+fn put_value(out: mut List<u8>, stmt: u64, i: i32) {
+    unsafe {
+        let kind = sqlite3_column_type(stmt, i)
+        if kind == 1 {
+            out.push(VALUE_INTEGER)
+            put_i64_le(mut out, sqlite3_column_int64(stmt, i))
+            return
+        }
+        if kind == 2 {
+            out.push(VALUE_REAL)
+            put_f64_le(mut out, sqlite3_column_double(stmt, i))
+        } else if kind == 3 {
+            out.push(VALUE_TEXT)
+        } else if kind == 4 {
+            out.push(VALUE_BLOB)
+        } else {
+            out.push(VALUE_NULL)
+            return
+        }
+        // How long it is, is only right once SQLite has made it what it's asked for.
+        let p = if kind == 4 { sqlite3_column_blob(stmt, i) } else { sqlite3_column_text(stmt, i) }
+        let n = usize.wrap(sqlite3_column_bytes(stmt, i))
+        put_u32_le(mut out, u32.wrap(n))
+        take(mut out, p, n)
+    }
+}
+
+// Gives a statement its parameters' values.
+fn bind(stmt: u64, values: List<u8>) -> i32 ! Trouble {
+    var at: usize = 0
+    var i: i32 = 0
+    while at < values.len() {
+        i += 1
+        let kind = values[at]
+        at += 1
+        var code = SQLITE_OK
+        if kind == VALUE_NULL { continue }
+        if kind == VALUE_INTEGER or kind == VALUE_REAL {
+            if values.len() - at < 8 { fail Trouble.Malformed }
+            code = unsafe { if kind == VALUE_INTEGER { sqlite3_bind_int64(stmt, i, i64_le(values, at)) } else { sqlite3_bind_double(stmt, i, f64_le(values, at)) } }
+            at += 8
+        } else if kind == VALUE_TEXT or kind == VALUE_BLOB {
+            if values.len() - at < 4 { fail Trouble.Malformed }
+            let n = usize(u32_le(values, at))
+            at += 4
+            if values.len() - at < n { fail Trouble.Malformed }
+            let size = i32.wrap(n)
+            code = unsafe {
+                // Its place is never null, which SQLite would take for no value, as there's the length
+                // before it.
+                let p = values.as_ptr().add(at)
+                if kind == VALUE_TEXT { sqlite3_bind_text(stmt, i, p, size, COPIED) } else if n == 0 { sqlite3_bind_zeroblob(stmt, i, 0) } else { sqlite3_bind_blob(stmt, i, p, size, COPIED) }
+            }
+            at += n
+        } else {
+            fail Trouble.Malformed
+        }
+        if code != SQLITE_OK { return code }
+    }
+    return SQLITE_OK
+}
+
+// --- where columns come from ------------------------------------------------------------------------
+
+/// What `columns` says of a column of a table.
+pub const NOT_NULL: u8 = 1
+pub const PRIMARY_KEY: u8 = 2
+pub const COUNTS_UP: u8 = 4
+
+struct Origin {
+    flags: u8 = 0
+    kind: String = String()
+    table: String = String()
+}
+
+// A database's rows for a question of this module's own, as text, and none where it can't be asked.
+fn rows_of(db: u64, sql: String) -> List<List<String>> { return answers(db, sql) ?? List<List<String>>() }
+
+fn answers(db: u64, sql: String) -> List<List<String>>? {
+    var out = List<List<String>>()
+    var raw: u64 = 0
+    unsafe {
+        if sqlite3_prepare_v2(db, sql.as_ptr(), i32.wrap(sql.len()), addr_of(mut raw), 0) != SQLITE_OK { return none }
+        loop {
+            let code = sqlite3_step(raw)
+            if code != SQLITE_ROW {
+                _ = sqlite3_finalize(raw)
+                return if code == SQLITE_DONE { some(out) } else { none }
+            }
+            var row = List<String>()
+            for i in 0..sqlite3_column_count(raw) { row.push(String.from_utf8(text_at(sqlite3_column_text(raw, i))) ?? String()) }
+            out.push(row)
+        }
+    }
+}
+
+fn quoted(name: String) -> String { return "\"{name.replace("\"", "\"\"")}\"" }
+
+// Where the columns of a statement's rows come from. The server's SQLite is built without what says so,
+// `sqlite3_column_decltype` and `sqlite3_column_table_name`. But it works out the type of each column of a
+// view, from the types its tables were made with. So the schema is made again in memory with a type of its
+// own for each column, and the statement as a view there: the type of each of its columns says which one
+// it is.
+fn origins(db: u64, stmt: u64) -> List<Origin> {
+    var out = List<Origin>()
+    unsafe {
+        for _ in 0..sqlite3_column_count(stmt) { out.push(Origin {}) }
+        if out.is_empty() or sqlite3_stmt_readonly(stmt) == 0 { return out }
+        let sql = String.from_utf8(without_parameters(text_at(sqlite3_sql(stmt)))) else return out
+        var mirror: u64 = 0
+        let place = ":memory:\0"
+        if sqlite3_open_v2(place.as_ptr(), addr_of(mut mirror), OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY, 0) == SQLITE_OK { fill_origins(db, mirror, sql, mut out) }
+        _ = sqlite3_close(mirror)
+    }
+    return out
+}
+
+fn fill_origins(db: u64, mirror: u64, sql: String, out: mut List<Origin>) {
+    let setting: extern "C" fn(u64, i32) -> i32 = sqlite3_db_config
+    unsafe {
+        _ = calcite_sqlite_config(u64(setting.addr()), mirror, CONFIG_QUOTES_DML, 1)
+        _ = calcite_sqlite_config(u64(setting.addr()), mirror, CONFIG_QUOTES_DDL, 1)
+    }
+    var known = List<Origin>()
+    var views = List<String>()
+    for base in rows_of(db, "select name from pragma_database_list") {
+        let name = base[0].copy()
+        if name != "main" and name != "temp" { _ = answers(mirror, "attach ':memory:' as {quoted(name)}") }
+        for made in rows_of(db, "select name, type, sql from {quoted(name)}.sqlite_schema where type in ('table', 'view')") {
+            if made[1] == "view" {
+                views.push(made[2].copy())
+                continue
+            }
+            let counts = made[2].to_upper_root().contains("AUTOINCREMENT")
+            var columns = List<String>()
+            for c in rows_of(db, "select name, type, \"notnull\", pk from pragma_table_xinfo({text_literal(made[0])}, {text_literal(name)})") {
+                let key = c[3] != "0"
+                var flags: u8 = 0
+                if c[2] != "0" { flags |= NOT_NULL }
+                if key { flags |= PRIMARY_KEY }
+                if key and counts { flags |= COUNTS_UP }
+                columns.push("{quoted(c[0])} {MARK}{known.len()}")
+                known.push(Origin { flags: flags, kind: c[1].copy(), table: made[0].copy() })
+            }
+            if not columns.is_empty() { _ = answers(mirror, "create table {quoted(name)}.{quoted(made[0])} ({columns.join(", ")})") }
+        }
+    }
+    for view in views { _ = answers(mirror, view) }
+    if answers(mirror, "create temp view calcite_columns as {sql}") == none { return }
+    for (i, row) in rows_of(mirror, "select type from pragma_table_info('calcite_columns')").enumerate() {
+        let mark = row[0].trim_prefix(MARK)
+        if i >= out.len() or mark.len() == row[0].len() { continue }
+        if let k = usize.parse(mark) {
+            if k < known.len() { out[i] = known[k].copy() }
+        }
+    }
+}
+
+// What the types are called there: nothing SQLite sees a number or a text in.
+const MARK: str = "calcite_"
+
+fn text_literal(text: String) -> String { return "'{text.replace("'", "''")}'" }
+
+// `sql` with null for each parameter, which a view can't have, and without what's after its end.
+fn without_parameters(sql: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    var i: usize = 0
+    while i < sql.len() {
+        let b = sql[i]
+        let from = i
+        i = skipped(sql, i)
+        if i == from {
+            i += 1
+            if b == b';' { return out }
+            if b == b'?' or b == b':' or b == b'@' or (b == b'$' and (from == 0 or not letter(sql[from - 1]))) {
+                while i < sql.len() and (letter(sql[i]) or sql[i] == b':') { i += 1 }
+                out.extend("null".to_bytes())
+                continue
+            }
+        }
+        out.extend(sql[from..i])
+    }
+    return out
+}
+
+// --- how deep SQL is --------------------------------------------------------------------------------
+
+// What a statement whose expression is too deep fails with.
+const DEEP: str = "Expression tree is too large (maximum depth 1000)"
+
+// Whether an expression in `sql` may be deeper than `MOST_DEPTH`, which could take SQLite past the end
+// of the thread's stack. Each operator can put what's before it one deeper, so it counts the operators
+// that aren't inside something that has ended. The parser itself stops at too many brackets.
+fn too_deep(sql: List<u8>) -> bool {
+    let n = sql.len()
+    if n <= MOST_DEPTH { return false }
+    var levels: List<usize> = [0]
+    var total: usize = 0
+    var i: usize = 0
+    while i < n {
+        let b = sql[i]
+        let end = skipped(sql, i)
+        if end > i {
+            i = end
+            continue
+        }
+        i += 1
+        if b == b'(' {
+            levels.push(0)
+        } else if b == b')' or b == b',' or b == b';' {
+            let top = levels.len() - 1
+            total -= levels[top]
+            levels[top] = 0
+            if b == b')' and top > 0 { _ = levels.pop() }
+        } else {
+            var counts = false
+            if letter(b) {
+                let from = i - 1
+                while i < n and letter(sql[i]) { i += 1 }
+                counts = i - from <= 8 and joins(sql, from, i)
+            } else {
+                counts = "+-*/%&|<>=!~".to_bytes().contains(b)
+            }
+            if counts {
+                levels[levels.len() - 1] += 1
+                total += 1
+                if total > MOST_DEPTH { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Where the text, the name in quotes or the comment that starts at `i` ends, or `i` where none does.
+fn skipped(sql: List<u8>, i: usize) -> usize {
+    let n = sql.len()
+    let b = sql[i]
+    let next = if i + 1 < n { sql[i + 1] } else { 0 }
+    if b == b'\'' or b == b'"' or b == b'`' { return past(find_byte(sql, b, from: i + 1), 1, n) }
+    if b == b'[' { return past(find_byte(sql, b']', from: i + 1), 1, n) }
+    if b == b'-' and next == b'-' { return past(find_byte(sql, b'\n', from: i), 1, n) }
+    if b == b'/' and next == b'*' { return past(find(sql, [b'*', b'/'], from: i + 2), 2, n) }
+    return i
+}
+
+// Where what was looked for ends, `size` long, or the end.
+fn past(at: usize?, size: usize, n: usize) -> usize { return if let k = at { k + size } else { n } }
+
+fn letter(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_' or b == b'$' or (b >= b'0' and b <= b'9') or b >= 128
+}
+
+// Whether the word there is an operator.
+fn joins(sql: List<u8>, from: usize, to: usize) -> bool {
+    let word = (String.from_utf8(sql[from..to].copy()) ?? String()).to_lower_root()
+    return ["and", "or", "not", "is", "in", "like", "glob", "match", "regexp", "between", "escape", "collate", "isnull", "notnull"].any(|w| w == word)
+}

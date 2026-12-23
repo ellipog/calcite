@@ -58,6 +58,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
 | [Resource packs](resource_pack.md) | Packs a plugin publishes while the server runs, and the address a player downloads each from. |
 | [Data folder](data_folder.md) | One folder in `plugins/`, read and written at once. Paths are relative to it, with `/` between names. Where `data_folder` in `plugin.toml` is a list, a path starts with its folder's name. A failed call returns `not_found` when the file or a folder on the way isn't there, `denied` for a path outside the folder or one the system refuses, `budget_exceeded` past the limits on calls and bytes, and `io_error` for anything else. `last_error` then says why in words. Time spent in these calls doesn't count toward the plugin's budgets. |
+| [Databases in the data folder](database.md) | SQLite databases in the plugin's data folder, driven a call at a time as SQLite's own interface is. It's for code that brings a database driver, such as a plugin converted from Java. `async_sql` is simpler, and doesn't hold the tick up. SQL reaches no other file: `ATTACH` and `VACUUM INTO` take only a database in memory. Each call returns a reply, which starts with 33 bytes, little-endian: SQLite's result code (`i32`), flags (`u8`: 1 for an open transaction, 2 where another of the plugin's connections has a lock), `changes()`, `total_changes()` and the last inserted row's ID (`i64` each), and the length of SQLite's words for an error (`u32`), which are at the reply's end. An error of SQLite's is such a reply too. A failed call returns `bad_handle` for a database or a statement that isn't there, `denied` for a path outside the folder, and `budget_exceeded` past the data folder's limits. Time spent in these calls doesn't count toward the plugin's budgets. |
 | [Events](events.md) | Every event, its scopes and its fields. |
 | [Providers](providers.md) | Every replaceable game system and its ops. |
 | [Types](types.md) | Enums and the layouts of bulk records. |
@@ -216,7 +217,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy` |
 
 ## Exports
 

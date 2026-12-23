@@ -164,6 +164,8 @@ Lo que escribe una llamada se conserva aunque la llamada falle después. Mientra
 
 Si la carpeta se llama igual que el ID del plugin, sin distinguir mayúsculas, no se lee ningún paquete de datos de `plugins/<id>/data/`.
 
+Desde la 1.21, la misma capacidad da a un plugin bases de datos SQLite en su carpeta de datos, como el `homes.db` que tenía en Paper, con las [llamadas de base de datos](api/database.md). Son para código que trae su propio controlador de base de datos: a un plugin escrito para Calcite le conviene más [`async_sql`](async-io.md). Siguen las reglas de la carpeta para las rutas y sus límites de bytes y de tiempo, pero no cuentan entre sus llamadas. Una sentencia que sigue en marcha cuando se agota el tiempo del tick termina con el `interrupted` de SQLite, y una en `on_load` o `on_unload` mientras el servidor arranca o se detiene tiene 10 minutos. SQLite escribe el archivo por sí mismo, así que lo que una versión nueva cambia mientras se carga o está a prueba no se guarda en memoria: está en el archivo enseguida, también si esa versión no toma el relevo. Las bases de datos de la versión antigua se cierran cuando la nueva lo toma.
+
 Los datos de los plugins son independientes de dónde se guardan los chunks del mundo. Un plugin también puede guardar los chunks de los mundos creados con `world_create`: consulta [cómo crear mundos](worlds-and-blocks.md#storage) y el [contrato del proveedor de almacenamiento del mundo](../../../../../docs/plugins/STORAGE.md) (en inglés).
 
 Referencia (en inglés): [datos](../../../../../docs/plugins/api/data.md), [configuración](../../../../../docs/plugins/api/config.md), [carpeta de datos](../../../../../docs/plugins/api/data_folder.md).
