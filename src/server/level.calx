@@ -7155,6 +7155,7 @@ impl Level {
                 if xray.ray and xray.class(st) & TRACED != 0u8 and self.sight_disguise(x, y, z) != none {
                     self.withheld.push((x, y, z))
                     self.hush(x, y, z)
+                    self.find_again(x, y, z)
                 } else {
                     self.mark_shown(pos, k, x, y, z)
                 }
@@ -7329,6 +7330,7 @@ impl Level {
         if dark and xray.class(st) & TRACED != 0u8 and self.sight_disguise(px, py, pz) != none {
             self.withheld.push((px, py, pz))
             self.hush(px, py, pz)
+            self.find_again(px, py, pz)
         } else {
             self.mark_shown(pos, k, px, py, pz)
         }
@@ -7387,6 +7389,21 @@ impl Level {
     /// sent any as another.
     pub fn reveal(mut self, sx: i32, sy: i32, sz: i32) -> List<(BlockPos, u32)> {
         var out = List<(BlockPos, u32)>()
+        let k = ChunkPos { x: sx, z: sz }.pack()
+        let (x0, y0, z0) = (sx * 16, sy * 16, sz * 16)
+        for i in self.open_cells(sx, sy, sz, false) {
+            let at = i32(i)
+            let (x, y, z) = (x0 + (at & 15), y0 + (at >> 8), z0 + ((at >> 4) & 15))
+            let st = self.own_state(k, x, y, z) else continue
+            out.push((BlockPos { x: x, y: y, z: z }, st))
+        }
+        return out
+    }
+
+    // The blocks `reveal` gives, by their index in the section; with `lit`, those daylight reaches
+    // too.
+    fn open_cells(mut self, sx: i32, sy: i32, sz: i32, lit: bool) -> List<u16> {
+        let out = List<u16>()
         let xray = self.xray.copy() else return out
         if xray.value.near <= 0 or sy < self.min_section or sy >= self.min_section + self.sections {
             return out
@@ -7400,18 +7417,113 @@ impl Level {
             around.push(self.chunk_snapshot(side))
             edges.push(if let l = self.light_data.find(side.pack()) { some(l.copy()) } else { none })
         }
-        let mine = if let l = self.light_data.find(pos.pack()) { some(l.copy()) } else { none }
-        let sky = LevelSky { mine: mine, edges: edges, around: around.copy(), has_sky: self.has_sky }
-        let found = chunk.value.exposed(usize.wrap(sy - self.min_section), xray.value, around, mut self.reveal_scratch, sky)
-        let k = pos.pack()
-        let (x0, y0, z0) = (sx * 16, sy * 16, sz * 16)
-        for i in found {
-            let at = i32(i)
-            let (x, y, z) = (x0 + (at & 15), y0 + (at >> 8), z0 + ((at >> 4) & 15))
-            let st = self.own_state(k, x, y, z) else continue
-            out.push((BlockPos { x: x, y: y, z: z }, st))
+        // Without its own light every block is dark.
+        var mine: Shared<CompactLight>? = none
+        if not lit {
+            if let l = self.light_data.find(pos.pack()) { mine = some(l.copy()) }
         }
-        return out
+        let sky = LevelSky { mine: mine, edges: edges, around: around.copy(), has_sky: self.has_sky }
+        return chunk.value.exposed(usize.wrap(sy - self.min_section), xray.value, around, mut self.reveal_scratch, sky)
+    }
+
+    // What's kept of the section the block at x, y, z is in let go, and the watches near it told to
+    // find its hidden blocks again, as what a packet sends them as changed though none of them was
+    // set: one uncovered from the section beside it, or the daylight at them (CAL-2830).
+    fn find_again(mut self, x: i32, y: i32, z: i32) {
+        self.forget_reveals(x, y, z)
+        if self.ray_terrain == none {
+            return
+        }
+        // Most often the block that uncovered it, just told of, is in the same section.
+        if not self.ray_changes.is_empty() {
+            let (lx, ly, lz, _) = self.ray_changes[self.ray_changes.len() - 1]
+            if lx >> 4 == x >> 4 and ly >> 4 == y >> 4 and lz >> 4 == z >> 4 {
+                return
+            }
+        }
+        self.ray_changes.push((x, y, z, false))
+    }
+
+    // The sections the sky's light changed in, `moved`, each its chunk and its place from the one
+    // below the world, with ray tracing: what a packet hides there and in the sections beside each,
+    // as light beside a block counts for it, may have changed with it, though no block did (CAL-2830).
+    fn daylight_moved(mut self, moved: List<(i64, i32)>) {
+        let xray = self.xray.copy() else return
+        // As while a world's made with no player in it.
+        if self.reveals.is_empty() {
+            return
+        }
+        let start = unsafe { Instant.now() }
+        var looked = OpenHashSet<i64>()
+        for (k, at) in moved {
+            let pos = unpacked(k)
+            let sy = self.min_section - 1 + at
+            for i in 0usize..=SIDES.len() {
+                let (dx, dy, dz) = if i == 0 { (0, 0, 0) } else { SIDES[i - 1] }
+                let (cx, cy, cz) = (pos.x + dx, sy + dy, pos.z + dz)
+                if cy < self.min_section or cy >= self.min_section + self.sections or cy * 16 >= xray.value.max_y {
+                    continue
+                }
+                let key = section_key(cx, cy, cz)
+                if not looked.contains(key) {
+                    looked.insert(key)
+                    self.daylight_in(xray.value, cx, cy, cz)
+                }
+            }
+        }
+        self.xray_ns += unsafe { Instant.now() }.nanos_since(start)
+    }
+
+    // As `daylight_moved`, of the section at sx, sy, sz: a hidden block daylight now reaches is sent
+    // as it is to everyone, as a packet would send it, and where any is hidden or no longer is, the
+    // section's found again.
+    fn daylight_in(mut self, xray: AntiXray, sx: i32, sy: i32, sz: i32) {
+        let pos = ChunkPos { x: sx, z: sz }
+        let k = pos.pack()
+        // Nothing's hidden in a chunk no packet was made of, nor where none of the kinds is. What's
+        // kept of a chunk the level no longer holds stays.
+        if not self.reveals.contains(k) or not self.body_ready(k) {
+            return
+        }
+        let index = usize.wrap(sy - self.min_section)
+        if let li = self.columns.live_idx.get(k) {
+            if self.columns.live_chunks[li].section_palette_has(index, xray.classes, TRACED) == some(false) {
+                return
+            }
+        }
+        // Those hidden till now, where they're known; else any that may have been.
+        let known = self.reveal_cells(sx, sy, sz)
+        let now = self.open_cells(sx, sy, sz, false)
+        if known == some(now.copy()) {
+            return
+        }
+        let (x0, y0, z0) = (sx * 16, sy * 16, sz * 16)
+        for c in known ?? self.open_cells(sx, sy, sz, true) {
+            let at = i32(c)
+            let (x, y, z) = (x0 + (at & 15), y0 + (at >> 8), z0 + ((at >> 4) & 15))
+            if self.sight_disguise(x, y, z) == none {
+                self.mark_shown(pos, k, x, y, z)
+            }
+        }
+        // Its light may have changed only in the chunk beside it, whose packet alone was let go.
+        _ = self.packets.remove(k)
+        self.find_again(x0, y0, z0)
+        // Read now, so light that changes there again isn't taken as reaching them all anew.
+        self.read_reveals(xray, sx, sy, sz)
+    }
+
+    // What's kept of the section at sx, sy, sz made as it is now.
+    fn read_reveals(mut self, xray: AntiXray, sx: i32, sy: i32, sz: i32) {
+        let k = ChunkPos { x: sx, z: sz }.pack()
+        let found = self.reveal(sx, sy, sz)
+        let index = usize.wrap(sy - self.min_section)
+        var made: SectionReveal? = none
+        if not found.is_empty() {
+            made = some(section_reveal(index, section_key(sx, sy, sz), found, xray))
+        }
+        var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
+        e.set(index, made)
+        self.reveals.insert(k, e)
     }
 
     /// What the sections of the chunk at cx, cz from y `lo` to `hi`, in sections, sent as another
@@ -7450,15 +7562,7 @@ impl Level {
                     return false
                 }
                 budget -= 1
-                let found = self.reveal(cx, sy, cz)
-                let index = usize.wrap(sy - self.min_section)
-                var made: SectionReveal? = none
-                if not found.is_empty() {
-                    made = some(section_reveal(index, section_key(cx, sy, cz), found, xray.value))
-                }
-                var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
-                e.set(index, made)
-                self.reveals.insert(k, e)
+                self.read_reveals(xray.value, cx, sy, cz)
             }
         }
         for r in self.reveals[k].found {
@@ -7677,16 +7781,17 @@ impl Level {
     /// The blocks a player's watch found to send them as they are, `show`, and as another again,
     /// `hide`, each section's as one `SectionReveal`: shown as they are now, hidden as the
     /// chunk's packet would send them now, `sight_disguise`. One no longer hidden at all is left
-    /// out of either: the block changes already sent it as it is (D2490).
+    /// out of either: the block changes already sent it as it is (D2490). But a hidden kind a packet
+    /// of its chunk hid before the light beside it came is shown (CAL-2830).
     pub fn ray_updates(self, show: List<(i32, i32, i32)>, hide: List<(i32, i32, i32)>) -> List<SectionReveal> {
         var out = List<SectionReveal>()
         let xray = self.xray.copy() else return out
         var by = SortedMap<i64, List<(BlockPos, u32)>>()
         for (x, y, z) in show {
-            if self.sight_disguise(x, y, z) == none {
+            let st = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else continue
+            if xray.value.class(st) & TRACED == 0u8 and self.sight_disguise(x, y, z) == none {
                 continue
             }
-            let st = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else continue
             let key = section_key(x >> 4, y >> 4, z >> 4)
             if not by.contains(key) {
                 by.insert(key, List<(BlockPos, u32)>())
@@ -7897,6 +8002,20 @@ impl Level {
                 self.ray_changes.push((x, y, z, lines))
             } else {
                 self.ray_changes_quiet += 1
+            }
+        }
+        // Hidden blocks this one now covers from the section beside theirs: their own section's list
+        // has them as open still (CAL-2830).
+        if xray.value.ray and xray.value.uncovers(now, old) {
+            for (dx, dy, dz) in SIDES {
+                let (px, py, pz) = (x + dx, y + dy, z + dz)
+                if (px >> 4 == x >> 4 and py >> 4 == y >> 4 and pz >> 4 == z >> 4) or not self.in_height(py) {
+                    continue
+                }
+                let st = self.own_state(ChunkPos { x: px >> 4, z: pz >> 4 }.pack(), px, py, pz) else continue
+                if xray.value.class(st) & TRACED != 0u8 {
+                    self.find_again(px, py, pz)
+                }
             }
         }
         // A hidden block's own state changed, as a redstone ore lit or a trial spawner woken.
@@ -29477,6 +29596,9 @@ impl Level {
                 _ = self.light_wanted(unpacked(k))
             }
         }
+        // With ray tracing, those the sky's light changed in, looked at once it's here.
+        let traces = if let x = self.xray { x.value.ray } else { false }
+        var sky_moved = List<(i64, i32)>()
         for (k, at, sky) in d.light_sections {
             if self.current(k, covered) and (not check_relight or not self.relighting.contains(k)) and (not check_seeding or not self.light_seeding.contains(k)) {
                 if let rs = relit {
@@ -29485,6 +29607,9 @@ impl Level {
                     }
                 }
                 self.section_light_changed(k, at, sky)
+                if traces and sky {
+                    sky_moved.push((k, at))
+                }
             }
         }
         if let ss = seeded_lit {
@@ -29510,6 +29635,9 @@ impl Level {
                     self.columns.terrain_dirty.insert(k)
                 }
             }
+        }
+        if not sky_moved.is_empty() {
+            self.daylight_moved(sky_moved)
         }
         // The chunks that came to tick before their light was here, post-processed now it is,
         // in the order they came to, each that still ticks (D329).
@@ -40245,7 +40373,7 @@ impl Level {
     /// What a chunk's packet would send the block at x, y, z as now, as `Chunk.write_sections_hidden`
     /// works it out, by `AntiXray.sent_as`: the dimension's stone where it's covered, or, where
     /// it's traced and isn't, that stone, air or water; none where it's sent as it is: not hidden,
-    /// or in the sky's light, `lit` of it, in its block or one beside it in its chunk.
+    /// or in the sky's light, `lit` of it, in its block or one beside it, in its chunk or the next.
     pub fn sight_disguise(self, x: i32, y: i32, z: i32) -> u32? {
         let made = self.xray.copy() else return none
         if y >= made.value.max_y or not self.in_height(y) {
@@ -40275,16 +40403,41 @@ impl Level {
                 return none
             }
             for (dx, dy, dz) in SIDES {
-                let (px, py, pz) = (x + dx, y + dy, z + dz)
-                if (dx != 0 and px >> 4 != x >> 4) or (dz != 0 and pz >> 4 != z >> 4) {
-                    continue
-                }
-                if self.light_at(true, px, py, pz) >= made.value.lit {
+                if self.sky_beside(k, x + dx, y + dy, z + dz) >= made.value.lit {
                     return none
                 }
             }
         }
         return some(made.value.sent_as(c, y, not covered))
+    }
+
+    // The sky's light at x, y, z, beside a block of the chunk at `k`, as that chunk's packet takes
+    // it: of a chunk beside it the level holds no light for, by its heightmap, as `side_sky`.
+    fn sky_beside(self, k: i64, x: i32, y: i32, z: i32) -> i32 {
+        let light = self.light_at(true, x, y, z)
+        let n = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        // `light_at` gives 15 where there's none.
+        if n == k or light < 15 {
+            return light
+        }
+        // Of one held that isn't full too, as one just come beside this one is.
+        var held = self.light_data.contains(n)
+        var top: i32? = none
+        if let t = self.terrain {
+            if let c = t.value.columns.chunk(n) { held = c.value.light != none }
+            top = t.value.columns.height_at(n, MOTION_BLOCKING_NO_LEAVES, x, z)
+        } else if self.columns.live_idx.contains(n) or self.columns.slots.contains(n) {
+            top = self.columns.height_at(n, MOTION_BLOCKING_NO_LEAVES, x, z)
+        } else if self.far.contains(n) {
+            if let Body.Saved(s) = self.far[n].body {
+                top = some(s.chunk.value.height(MOTION_BLOCKING_NO_LEAVES, x & 15, z & 15))
+            }
+        }
+        if held {
+            return light
+        }
+        let from = top else return light
+        return if y >= from { 15 } else { 0 }
     }
 }
 
