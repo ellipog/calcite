@@ -83,7 +83,7 @@ impl Request {
         while self.looked + 3 < self.head.len() {
             let i = self.looked
             if self.head[i] == 13 and self.head[i + 1] == 10 and self.head[i + 2] == 13 and self.head[i + 3] == 10 {
-                return asked(self.head, path)
+                return asked(self.head[..i + 4], path)
             }
             self.looked += 1
         }
@@ -108,14 +108,14 @@ fn asked(head: List<u8>, path: String) -> Asked {
 // with `If-Range`, since there's no version here to compare it with.
 fn range_in(head: own List<u8>) -> String {
     let text = String.from_utf8(head) else return String()
-    var range = String()
+    var range: String? = none
     for line in text.split("\r\n") {
         let colon = line.find(":") else continue
         let name = line[..colon].to_lower_root()
-        if name == "if-range" or (name == "range" and not range.is_empty()) { return String() }
-        if name == "range" { range = line[colon + 1..].trim() }
+        if name == "if-range" or (name == "range" and range != none) { return String() }
+        if name == "range" { range = some(line[colon + 1..].trim()) }
     }
-    return range
+    return range ?? String()
 }
 
 // The SHA-1 in `target`, where it's exactly `path`, 40 lowercase hex digits and `.zip`.
@@ -263,6 +263,8 @@ impl Downloads {
     pub fn serve(mut self, net: Net?, c: Conn, pack: Found?, whole: bool, now: u64) {
         let slot = c.slot()
         var d = self.slots[slot].take() else return
+        let range = d.range.copy()
+        d.range = String()
         let busy = whole and self.busy(d.origin)
         if let p = pack {
             if busy {
@@ -271,7 +273,7 @@ impl Downloads {
                 say(net, d, answer(p, ByteRange.All))
                 finish(net, mut d)
             } else {
-                self.start(net, mut d, p, now)
+                self.start(net, mut d, p, range, now)
             }
         } else {
             refuse(net, mut d, 404)
@@ -279,9 +281,9 @@ impl Downloads {
         self.slots[slot] = some(d)
     }
 
-    // Sends `p` on its way, or what `d` wants of it.
-    fn start(self, net: Net?, d: mut Download, p: Found, now: u64) {
-        let range = byte_range(d.range.copy(), usize.wrap(p.size))
+    // Sends `p` on its way, or what the `Range` in `asks` says of it.
+    fn start(self, net: Net?, d: mut Download, p: Found, asks: String, now: u64) {
+        let range = byte_range(asks, usize.wrap(p.size))
         let (from, end) = match range {
             ByteRange.All => (0u64, p.size),
             ByteRange.Part(first, last) => (u64(first), u64(last) + 1),
@@ -470,7 +472,9 @@ fn a_request_says_how_much_it_wants() {
     let sha = "0123456789abcdef0123456789abcdef01234567"
     for (method, headers, want) in [
         ("GET", "Range: bytes=0-99", "bytes=0-99"), ("GET", "Host: a\r\nrANGE:bytes=-22 \r\nAccept: */*", "bytes=-22"), ("GET", "Host: a", ""), ("GET", "X-Range: bytes=0-1", ""),
-        ("GET", "Range: bytes=0-1\r\nRange: bytes=5-6", ""), ("GET", "Range: bytes=0-1\r\nIf-Range: \"a\"", ""), ("HEAD", "Range: bytes=0-1", ""),
+        ("GET", "Range: bytes=0-1\r\nRange: bytes=5-6", ""), ("GET", "Range: \r\nRange: bytes=5-6", ""), ("GET", "Range: bytes=0-1\r\nIf-Range: \"a\"", ""), ("HEAD", "Range: bytes=0-1", ""),
+        // What comes after the head is another request, which is dropped.
+        ("GET", "Host: a\r\n\r\nRange: bytes=0-1", ""), ("GET", "Range: bytes=0-1\r\n\r\nGET / HTTP/1.1\r\nRange: bytes=5-6", "bytes=0-1"), ("GET", "Range: bytes=0-1\r\n\r\nIf-Range: \"a\"", "bytes=0-1"),
     ] {
         var r = Request {}
         match r.push("{method} /{sha}.zip HTTP/1.1\r\n{headers}\r\n\r\n".to_bytes(), "/") {
@@ -480,33 +484,36 @@ fn a_request_says_how_much_it_wants() {
     }
 }
 
-// What a pack's downloads come to, one after another from one address that may have `per_address`, each asking
-// for `range` through a gate.
-fn through_a_gate(per_address: usize, parts: bool, range: str) -> List<Stage> {
-    let pack = Found { file_name: "main.zip", size: 1000, body: Body.File("main.zip") }
+// What `n` requests for `range` of a pack come to, one right after another from one address that may have
+// `per_address` downloads, through a gate or not.
+fn asked_at_once(n: u32, per_address: usize, gated: bool, parts: bool, range: str) -> List<Stage> {
     let sha = "0123456789abcdef0123456789abcdef01234567"
+    let bytes = Shared("a".repeat(1000).to_bytes())
     var all = Downloads { per_address: per_address, gate_sends: true, gate_parts: parts }
     var out = List<Stage>()
-    for i in 0..3u32 {
+    for i in 0..n {
         let c = Conn.from_id(i)
-        assert(all.take(none, c, 7, true, 0))
+        assert(all.take(none, c, 7, gated, 0))
         let (hash, whole) = all.received(none, c, "GET /{sha}.zip HTTP/1.1\r\nRange: {range}\r\n\r\n".to_bytes(), "/") else panic(range)
         assert(hash == sha and whole)
-        all.serve(none, c, some(Found { file_name: pack.file_name.copy(), size: pack.size, body: pack.body.copy() }), whole, 0)
-    }
-    for i in 0..3usize {
-        if let d = all.slots[i] { out.push(d.stage) }
+        all.serve(none, c, some(Found { file_name: "main.zip", size: 1000, body: if gated { Body.File("main.zip") } else { Body.Bytes(bytes.copy()) } }), whole, 0)
+        if let d = all.slots[usize(i)] { out.push(d.stage) }
     }
     return out
 }
 
 @test
-fn a_part_through_the_gate_counts_as_a_download() {
-    for parts in [true, false] {
-        for range in ["bytes=-22", "bytes=0-", "bytes=0-1,5-6"] {
-            assert(through_a_gate(2, parts, range) == [Stage.Handed, Stage.Handed, Stage.Closing], "{range}, {parts}")
+fn a_part_counts_as_a_download() {
+    // On the game's port, behind a gate that knows parts and behind one that doesn't.
+    for (gated, parts) in [(false, false), (true, true), (true, false)] {
+        let runs = if gated { Stage.Handed } else { Stage.Sending }
+        for range in ["bytes=5-5", "bytes=-22", "bytes=0-", "bytes=0-1,5-6"] {
+            assert(asked_at_once(3, 2, gated, parts, range) == [runs, runs, Stage.Closing], "{range}, {gated}, {parts}")
         }
-        assert(through_a_gate(2, parts, "bytes=1000-") == [Stage.Closing, Stage.Closing, Stage.Closing], "past the end")
+        assert(asked_at_once(3, 2, gated, parts, "bytes=1000-") == [Stage.Closing, Stage.Closing, Stage.Closing], "past the end")
+        // The most in all, which is what `plugin-resource-pack-bind`'s listener has.
+        let most = asked_at_once(u32.wrap(MAX_SENDING) + 20, 0, gated, parts, "bytes=5-5")
+        for i in 0..most.len() { assert(most[i] == if i < MAX_SENDING { runs } else { Stage.Closing }, "{i}, {gated}, {parts}") }
     }
 }
 
