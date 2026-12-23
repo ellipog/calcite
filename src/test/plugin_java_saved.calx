@@ -1,0 +1,1331 @@
+/// What a plugin keeps in a configuration besides plain values: objects of its own classes
+/// (CAL-2835). The plugin is the one Paper 26.4.1 was asked with, about sixty classes that each say
+/// in another way how one of them is made again, and what it has to print is what it printed there.
+/// `runtime/tests/test_saved.calx` has the values of Bukkit's own classes.
+module test.plugin_java_saved
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const CS: str = "org/bukkit/configuration/serialization/ConfigurationSerializable"
+const CSN: str = "org/bukkit/configuration/serialization/ConfigurationSerialization"
+const YAML: str = "org/bukkit/configuration/file/YamlConfiguration"
+
+/// One of the plugin's classes.
+struct Case {
+    name: String
+    above: String = "own/Thing"
+    alias: String = ""
+    delegate: String = ""
+    hidden: bool = false
+    abstracted: bool = false
+    /// `deserialize`, `valueOf` and `constructor` as they usually are.
+    has: String = ""
+    /// Whole methods.
+    more: String = ""
+}
+
+fn case(name: own String, has: own String) -> Case {
+    return Case { name: name, has: has }
+}
+
+fn fails(class: str) -> String {
+    return "new {class}\ndup\nldc text \"no luck\ninvokespecial {class}.<init> (Ljava/lang/String;)V\nathrow\n"
+}
+
+/// `new NAME("HOW", map)` with the map in place 0.
+fn made(name: String, how: String) -> String {
+    return "new own/{name}\ndup\nldc text \"{how}\naload_0\ninvokespecial own/{name}.<init> (Ljava/lang/String;Ljava/util/Map;)V\n"
+}
+
+fn method(head: String, body: String) -> String {
+    return "method {head}\n{body}end\n"
+}
+
+/// Its `deserialize`, as `head` declares it, which hands on what's made.
+fn gives(name: String, takes: str, result: String, flags: str) -> String {
+    return method("deserialize ({takes}){result} {flags}", "{made(name, "by deserialize")}areturn\n")
+}
+
+/// A method that takes a map and does as `body` says.
+fn does(name: String, class: String, body: String) -> String {
+    return method("{name} (Ljava/util/Map;)Lown/{class}; public static", body)
+}
+
+fn constructor(takes: str, flags: str) -> String {
+    return method("<init> ({takes})V {flags}", "aload_0\nldc text \"by the constructor\naload_1\ninvokespecial own/Thing.<init> (Ljava/lang/String;Ljava/util/Map;)V\nreturn\n")
+}
+
+/// Its `serialize`, which leaves a map.
+fn saves(body: String) -> String {
+    return method("serialize ()Ljava/util/Map; public", "{body}areturn\n")
+}
+
+fn with(map: String, key: String, value: String) -> String {
+    return "{map}dup\n{key}\n{value}\ninvokeinterface java/util/Map.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;\npop\n"
+}
+
+const MAP: str = "Ljava/util/Map;"
+const EMPTY: str = "new java/util/LinkedHashMap\ndup\ninvokespecial java/util/LinkedHashMap.<init> ()V\n"
+const FILLED: str = "ldc text \"x\ninvokestatic own/H.map (Ljava/lang/String;)Ljava/util/Map;\n"
+const NOTHING: str = "aconst_null\nareturn\n"
+
+fn cases() -> List<Case> {
+    let mine = |name: str| "Lown/{name};"
+    let state = "java/lang/IllegalStateException"
+    return [
+        Case { name: "Home", alias: "Home", has: "deserialize" },
+        case("OnlyDeserialize", "deserialize"),
+        case("OnlyValueOf", "valueOf"),
+        case("OnlyConstructor", "constructor"),
+        case("AllThree", "deserialize valueOf constructor"),
+        case("DeserializeAndValueOf", "deserialize valueOf"),
+        case("DeserializeAndConstructor", "deserialize constructor"),
+        case("ValueOfAndConstructor", "valueOf constructor"),
+        case("NoneOfThem", ""),
+        Case { name: "OnlyNoArguments", more: method("<init> ()V public", "aload_0\nldc text \"with nothing\naconst_null\ninvokespecial own/Thing.<init> (Ljava/lang/String;Ljava/util/Map;)V\nreturn\n") },
+        // What's inherited.
+        case("AboveDeserialize", "deserialize"),
+        Case { name: "InheritsDeserialize", above: "own/AboveDeserialize" },
+        Case { name: "InheritsDeserializeHasConstructor", above: "own/AboveDeserialize", has: "constructor" },
+        case("AboveValueOf", "valueOf"),
+        Case { name: "InheritsValueOf", above: "own/AboveValueOf" },
+        case("AboveConstructor", "constructor"),
+        Case { name: "InheritsConstructor", above: "own/AboveConstructor" },
+        Case { name: "InheritsAlias", above: "own/Home", has: "deserialize" },
+        // `deserialize` in other forms.
+        Case { name: "NotStatic", more: method("deserialize ({MAP}){mine("NotStatic")} public", "aload_0\nareturn\n") },
+        Case { name: "NotStaticHasConstructor", has: "constructor", more: method("deserialize ({MAP}){mine("NotStaticHasConstructor")} public", "aload_0\nareturn\n") },
+        Case { name: "Private", more: gives("Private", MAP, mine("Private"), "private static") },
+        Case { name: "PrivateHasConstructor", has: "constructor", more: gives("PrivateHasConstructor", MAP, mine("PrivateHasConstructor"), "private static") },
+        Case { name: "Unmarked", more: gives("Unmarked", MAP, mine("Unmarked"), "static") },
+        Case { name: "PrivateConstructor", more: constructor(MAP, "private") },
+        Case { name: "Hidden", hidden: true, has: "deserialize" },
+        Case { name: "HiddenConstructor", hidden: true, has: "constructor" },
+        Case { name: "ReturnsText", more: method("deserialize ({MAP})Ljava/lang/String; public static", "ldc text \"a text\nareturn\n") },
+        Case { name: "ReturnsTextHasConstructor", has: "constructor", more: method("deserialize ({MAP})Ljava/lang/String; public static", "ldc text \"a text\nareturn\n") },
+        Case { name: "ReturnsObject", more: gives("ReturnsObject", MAP, "Ljava/lang/Object;", "public static") },
+        Case { name: "ReturnsObjectHasConstructor", has: "constructor", more: gives("ReturnsObjectHasConstructor", MAP, "Ljava/lang/Object;", "public static") },
+        Case { name: "ReturnsThing", more: gives("ReturnsThing", MAP, mine("Thing"), "public static") },
+        Case { name: "ReturnsSerializable", more: gives("ReturnsSerializable", MAP, "L{CS};", "public static") },
+        Case { name: "ReturnsAnother", more: does("deserialize", "OnlyDeserialize", "{made("OnlyDeserialize", "by ReturnsAnother")}areturn\n") },
+        Case { name: "ReturnsNothing", more: method("deserialize ({MAP})V public static", "return\n") },
+        Case { name: "ReturnsNull", more: does("deserialize", "ReturnsNull", NOTHING) },
+        Case { name: "ReturnsNullHasConstructor", has: "constructor", more: does("deserialize", "ReturnsNullHasConstructor", NOTHING) },
+        Case { name: "ReturnsNullHasValueOf", has: "valueOf", more: does("deserialize", "ReturnsNullHasValueOf", NOTHING) },
+        Case { name: "Throws", more: does("deserialize", "Throws", fails(state)) },
+        Case { name: "ThrowsHasConstructor", has: "constructor", more: does("deserialize", "ThrowsHasConstructor", fails(state)) },
+        Case { name: "ThrowsHasValueOf", has: "valueOf", more: does("deserialize", "ThrowsHasValueOf", fails(state)) },
+        Case { name: "ThrowsChecked", more: does("deserialize", "ThrowsChecked", fails("java/io/IOException")) },
+        Case { name: "ThrowsError", more: does("deserialize", "ThrowsError", fails("java/lang/InternalError")) },
+        Case { name: "ConstructorThrows", more: method("<init> ({MAP})V public", fails(state)) },
+        Case { name: "ValueOfThrows", more: does("valueOf", "ValueOfThrows", fails(state)) },
+        Case { name: "TakesHashMap", more: gives("TakesHashMap", "Ljava/util/HashMap;", mine("TakesHashMap"), "public static") },
+        Case { name: "TakesLinkedHashMap", more: gives("TakesLinkedHashMap", "Ljava/util/LinkedHashMap;", mine("TakesLinkedHashMap"), "public static") },
+        Case { name: "TakesObject", more: method("deserialize (Ljava/lang/Object;){mine("TakesObject")} public static", NOTHING) },
+        Case { name: "ConstructorTakesHashMap", more: constructor("Ljava/util/HashMap;", "public") },
+        // What `serialize` gives.
+        Case { name: "SavesNull", has: "deserialize", more: saves("aconst_null\n") },
+        Case { name: "SavesNothing", has: "deserialize", more: saves(EMPTY) },
+        Case { name: "SaveThrows", has: "deserialize", more: method("serialize ()Ljava/util/Map; public", fails(state)) },
+        Case { name: "SavesNullValue", has: "deserialize", more: saves(with(FILLED, "ldc text \"nothing", "aconst_null")) },
+        Case { name: "SavesMark", has: "deserialize", more: saves(with(FILLED, "ldc text \"==", "ldc text \"own.OnlyValueOf")) },
+        Case { name: "SavesNumberKeys", has: "deserialize", more: saves(with(EMPTY, "iconst_5\ninvokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;", "ldc text \"five")) },
+        Case { name: "SavesDots", has: "deserialize", more: saves(with(EMPTY, "ldc text \"a.b", "ldc text \"dotted")) },
+        // Handing it on to another class.
+        Case { name: "Receives", alias: "Receives", has: "deserialize" },
+        case("ReceivesPlain", "deserialize"),
+        Case { name: "Gives", delegate: "Receives" },
+        Case { name: "GivesHasOwn", delegate: "Receives", has: "deserialize" },
+        Case { name: "GivesToPlain", delegate: "ReceivesPlain" },
+        Case { name: "GivesNamed", delegate: "Receives", alias: "GivesNamed" },
+        Case { name: "GivesTwice", delegate: "Gives" },
+        Case { name: "GivesToItself", delegate: "GivesToItself", has: "deserialize" },
+        // One that holds others.
+        Case { name: "Box", alias: "Box", has: "deserialize" },
+        Case { name: "Abstract", abstracted: true, has: "constructor" },
+    ]
+}
+
+fn text_of(c: Case) -> String {
+    var out = "class own/{c.name} extends {c.above} implements {CS}{if c.hidden { " flags super" } else if c.abstracted { " flags public abstract" } else { "" }}\n"
+    if c.alias != "" {
+        out.push_str("class-annotation Lorg/bukkit/configuration/serialization/SerializableAs; value=s:{c.alias}\n")
+    }
+    if c.delegate != "" {
+        out.push_str("class-annotation Lorg/bukkit/configuration/serialization/DelegateDeserialization; value=c:Lown/{c.delegate};\n")
+    }
+    let init = "(Ljava/lang/String;Ljava/util/Map;)V"
+    out.push_str(method("<init> {init} public", "aload_0\naload_1\naload_2\ninvokespecial {c.above}.<init> {init}\nreturn\n"))
+    for h in c.has.split(" ") {
+        if h == "deserialize" or h == "valueOf" {
+            out.push_str(does(h, c.name, "{made(c.name, "by {h}")}areturn\n"))
+        } else if h == "constructor" {
+            out.push_str(constructor(MAP, "public").replace("own/Thing.", "{c.above}."))
+        }
+    }
+    return "{out}{c.more}endclass\n"
+}
+
+/// Files written by hand, `|` for the end of a line.
+const HAND: [(str, str); 16] = [
+    ("home_by_alias", "before: 1|a:|  ==: Home|  name: hand|  n: 5|after: 2|"),
+    ("home_by_class", "before: 1|a:|  ==: own.Home|  name: hand|  n: 5|after: 2|"),
+    ("home_by_other", "before: 1|a:|  ==: Other|  name: hand|  n: 5|after: 2|"),
+    ("home_small_letters", "before: 1|a:|  ==: home|  name: hand|  n: 5|after: 2|"),
+    ("home_mark_last", "before: 1|a:|  name: hand|  n: 5|  ==: Home|after: 2|"),
+    ("home_inside_a_list", "before: 1|a:|- ==: Home|  name: hand|  n: 5|- 5|after: 2|"),
+    ("home_flow", "before: 1|a: \{==: Home, name: hand, n: 5\}|after: 2|"),
+    ("home_at_the_top", "==: Home|name: hand|n: 5|"),
+    ("no_such_class", "before: 1|a:|  ==: Nowhere|  name: hand|after: 2|"),
+    ("a_java_class", "before: 1|a:|  ==: java.lang.String|  name: hand|after: 2|"),
+    ("mark_a_number", "before: 1|a:|  ==: 5|  name: hand|after: 2|"),
+    ("mark_empty", "before: 1|a:|  ==: ''|  name: hand|after: 2|"),
+    ("mark_null", "before: 1|a:|  ==:|  name: hand|after: 2|"),
+    ("mark_only", "before: 1|a:|  ==: Home|after: 2|"),
+    ("abstract", "before: 1|a:|  ==: own.Abstract|  name: hand|after: 2|"),
+    ("java_tag", "before: 1|a: !!own.Plain \{\}|after: 2|"),
+]
+
+const PLACES: str = "a box list mixed map map.first beside beside.home beside.number beside.flag 5 true twice section section.first missing"
+
+fn registers(name: String, alias: String) -> String {
+    let named = if alias == "" { String() } else { "ldc text \"{alias}\n" }
+    return "ldc class own/{name}\n{named}invokestatic {CSN}.registerClass (Ljava/lang/Class;{if alias == "" { "" } else { "Ljava/lang/String;" }})V\n"
+}
+
+fn unregisters(name: String) -> String {
+    return "ldc class own/{name}\ninvokestatic {CSN}.unregisterClass (Ljava/lang/Class;)V\n"
+}
+
+/// Says a label and what's on the stack: its class and its text.
+fn says(label: String) -> String {
+    return "ldc text \"{label}\ninvokestatic own/H.said (Ljava/lang/Object;Ljava/lang/String;)V\n"
+}
+
+/// Leaves the class a name stands for.
+fn class_named(name: String) -> String {
+    return "ldc text \"{name}\ninvokestatic {CSN}.getClassByAlias (Ljava/lang/String;)Ljava/lang/Class;\n"
+}
+
+fn by_alias(name: String) -> String {
+    return "{class_named(name)}concat (Ljava/lang/Class;)Ljava/lang/String; \"{name}: @\nsay\n"
+}
+
+/// A call on the configuration in place 0, whose first argument is `path`.
+fn call(verb: String, path: String, more: String, types: String, result: String) -> String {
+    let boxed = if result == "Z" {
+        "invokestatic java/lang/Boolean.valueOf (Z)Ljava/lang/Boolean;\n"
+    } else if result == "I" {
+        "invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;\n"
+    } else {
+        ""
+    }
+    return "aload_0\nldc text \"{path}\n{more}invokevirtual {YAML}.{verb} (Ljava/lang/String;{types}){result}\n{boxed}"
+}
+
+/// `getSerializable` for what's at `path`, with a home to give where there's none or without.
+fn get_serializable(path: str, class: str, has_other: bool) -> String {
+    let other = if has_other { "ldc text \"default\ninvokestatic own/H.home (Ljava/lang/String;)Lown/Home;\n" } else { "" }
+    let types = "Ljava/lang/Class;{if has_other { "L{CS};" } else { "" }}"
+    return "{call("getSerializable", path, "ldc class {class}\n{other}", types, "L{CS};")}{says("getSerializable({path}, {class}{if has_other { ", a home" } else { "" }})")}"
+}
+
+/// `getObject` for what's at `path`, with a text to give where it isn't of `class` or without.
+fn get_object(path: str, class: str, other: str) -> String {
+    let (more, types) = if other == "" { (String(), "") } else { ("ldc text \"{other}\n", "Ljava/lang/Object;") }
+    let shown = if other == "" { String() } else { ", {other}" }
+    return "{call("getObject", path, "ldc class {class}\n{more}", "Ljava/lang/Class;{types}", "Ljava/lang/Object;")}{says("getObject({path}, {class}{shown})")}"
+}
+
+/// The calls that say what a configuration makes of an object in it.
+fn calls() -> String {
+    var out = String()
+    for (path, class, has_other) in [("a", "own/Home", false), ("a", "own/Box", false), ("a", CS, false), ("a", "own/Box", true), ("missing", "own/Home", false), ("missing", "own/Home", true), ("text", "own/Home", false)] {
+        out.push_str(get_serializable(path, class, has_other))
+    }
+    for (path, class, other) in [("a", "own/Home", ""), ("a", "own/Thing", ""), ("a", "java/lang/Object", ""), ("a", "java/lang/String", ""), ("a", "java/lang/String", "d"), ("number", "java/lang/Integer", ""), ("number", "java/lang/Number", ""), ("number", "java/lang/Long", ""), ("number", "java/lang/String", "")] {
+        out.push_str(get_object(path, class, other))
+    }
+    for (verb, path, result) in [
+        ("isSet", "a", "Z"),
+        ("isSet", "a.name", "Z"),
+        ("contains", "a", "Z"),
+        ("contains", "a.name", "Z"),
+        ("get", "a.name", "Ljava/lang/Object;"),
+        ("getString", "a", "Ljava/lang/String;"),
+        ("getString", "a.name", "Ljava/lang/String;"),
+        ("isString", "a", "Z"),
+        ("getInt", "a", "I"),
+        ("getConfigurationSection", "a", "Lorg/bukkit/configuration/ConfigurationSection;"),
+        ("isConfigurationSection", "a", "Z"),
+        ("getList", "a", "Ljava/util/List;"),
+        ("getStringList", "a", "Ljava/util/List;"),
+        ("getMapList", "a", "Ljava/util/List;"),
+        ("getVector", "a", "Lorg/bukkit/util/Vector;"),
+        ("getLocation", "a", "Lorg/bukkit/Location;"),
+        ("getItemStack", "a", "Lorg/bukkit/inventory/ItemStack;"),
+        ("getStringList", "list", "Ljava/util/List;"),
+        ("getMapList", "list", "Ljava/util/List;"),
+        ("getMapList", "mixed", "Ljava/util/List;"),
+        ("getStringList", "mixed", "Ljava/util/List;"),
+        ("getConfigurationSection", "map", "Lorg/bukkit/configuration/ConfigurationSection;"),
+    ] {
+        out.push_str("{call(verb, path, "", "", result)}{says("{verb}({path})")}")
+    }
+    out.push_str(get_serializable("map.first", "own/Home", false))
+    for (deep, shown) in [("0", "false"), ("1", "true")] {
+        out.push_str("aload_0\niconst_{deep}\ninvokevirtual {YAML}.getKeys (Z)Ljava/util/Set;\n{says("getKeys({shown})")}")
+    }
+    // An object that's written into as if it was a section becomes one.
+    out.push_str("aload_0\nldc text \"a.name\nldc text \"new\ninvokevirtual {YAML}.set (Ljava/lang/String;Ljava/lang/Object;)V\n")
+    for path in ["a", "a.name"] {
+        out.push_str("{call("get", path, "", "", "Ljava/lang/Object;")}{says("once a.name is set, get({path})")}")
+    }
+    return out
+}
+
+/// `NAME` and what the probe of that name does.
+fn probes() -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for c in cases() {
+        if not c.abstracted {
+            out.push(("saves_{c.name}", "{registers(c.name, "")}{new_thing(c.name)}invokestatic own/H.keeps (Ljava/lang/Object;)V\n"))
+        }
+    }
+    for (name, text) in HAND {
+        out.push(("by_hand_{name}", "{registers("Home", "")}{registers("Abstract", "")}ldc text \"{text.replace("|", "%0A")}\ninvokestatic own/H.back (Ljava/lang/String;)V\n"))
+    }
+    let gets = PLACES.split(" ").map(|p| "{call("get", p, "", "", "Ljava/lang/Object;")}{says("get({p})")}").join("")
+    let start = "{registers("Home", "")}{registers("Box", "")}invokestatic own/H.nested ()L{YAML};\nastore_0\n"
+    let again = "aload_0\ninvokevirtual {YAML}.saveToString ()Ljava/lang/String;\ninvokestatic own/H.load (Ljava/lang/String;)L{YAML};\nastore_0\n"
+    // It was saved to a file first, and the numbers of what's there twice go on from one time to the next.
+    let to_text = "aload_0\ninvokevirtual {YAML}.saveToString ()Ljava/lang/String;\n"
+    out.push(("nested", "{start}{gets}{to_text}pop\n{to_text}invokestatic own/H.escaped (Ljava/lang/String;)Ljava/lang/String;\nsay\n"))
+    out.push(("nested_loaded", "{start}{again}{gets}"))
+    out.push(("calls_before_saving", "{start}{calls()}"))
+    out.push(("calls_after_loading", "{start}{again}{calls()}"))
+    out.push(("no_class", "{start}{call("getSerializable", "a", "aconst_null\n", "Ljava/lang/Class;", "L{CS};")}pop\n"))
+    // The names of the classes, registered as themselves and then under another name too: which class
+    // `own.C` and `OtherC` stand for, the name it's written with, and `own.C` once that was asked.
+    for named in [false, true] {
+        var code = String()
+        for c in cases() {
+            // Home was `Other` alone, so that one asks for a name there isn't.
+            let other = "Other{c.name}"
+            let given = if not named { String() } else if c.name == "Home" { String("Other") } else { other.copy() }
+            let known = class_named("own.{c.name}")
+            code.push_str("{registers(c.name, given)}{known}{class_named(other)}ldc class own/{c.name}\ninvokestatic {CSN}.getAlias (Ljava/lang/Class;)Ljava/lang/String;\n{known}concat (Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/String; \"{c.name}: @, @, @, @\nsay\n")
+        }
+        out.push((String(if named { "names_as_other" } else { "names" }), code))
+    }
+    let again_as_other = "{unregisters("Home")}{registers("Home", "Other")}"
+    out.push(("only_as_other", "{again_as_other}{by_alias("Home")}{by_alias("own.Home")}{by_alias("Other")}ldc text \"{HAND[0].1.replace("|", "%0A")}\ninvokestatic own/H.back (Ljava/lang/String;)V\nldc text \"{HAND[2].1.replace("|", "%0A")}\ninvokestatic own/H.back (Ljava/lang/String;)V\n"))
+    out.push(("unregistered_by_name", "{unregisters("Home")}{registers("Home", "")}ldc text \"Home\ninvokestatic {CSN}.unregisterClass (Ljava/lang/String;)V\n{by_alias("Home")}{by_alias("own.Home")}"))
+    out.push(("a_second_class_as_home", "{unregisters("Home")}{registers("Home", "")}{registers("OnlyDeserialize", "Home")}{by_alias("Home")}{by_alias("own.Home")}ldc text \"{HAND[0].1.replace("|", "%0A")}\ninvokestatic own/H.back (Ljava/lang/String;)V\n{unregisters("OnlyDeserialize")}{by_alias("Home")}{by_alias("own.OnlyDeserialize")}"))
+    // Straight, without a file.
+    for (label, mark, class) in [("home", "Home", ""), ("no_mark", "", ""), ("nowhere", "Nowhere", ""), ("as_Home", "", "Home"), ("as_NoneOfThem", "", "NoneOfThem"), ("as_Throws", "", "Throws"), ("as_Gives", "", "Gives"), ("as_Abstract", "", "Abstract")] {
+        let map = "ldc text \"map\ninvokestatic own/H.map (Ljava/lang/String;)Ljava/util/Map;\n"
+        let marked = if mark == "" { String(map) } else { with(map, "ldc text \"==", "ldc text \"{mark}") }
+        out.push(("deserializes_{label}", "{registers("Home", "")}{marked}{if class == "" { String() } else { "ldc class own/{class}\n" }}invokestatic {CSN}.deserializeObject (Ljava/util/Map;{if class == "" { "" } else { "Ljava/lang/Class;" }})L{CS};\n{says("gives")}"))
+    }
+    out.push(("the_plugins_config", "{registers("Home", "")}getstatic probe/Main.me Lprobe/Main;\ninvokevirtual probe/Main.saveDefaultConfig ()V\ngetstatic probe/Main.me Lprobe/Main;\ninvokevirtual probe/Main.reloadConfig ()V\ngetstatic probe/Main.me Lprobe/Main;\ninvokevirtual probe/Main.getConfig ()Lorg/bukkit/configuration/file/FileConfiguration;\ndup\nldc text \"home\ninvokevirtual org/bukkit/configuration/file/FileConfiguration.get (Ljava/lang/String;)Ljava/lang/Object;\n{says("get(home)")}invokevirtual org/bukkit/configuration/file/FileConfiguration.saveToString ()Ljava/lang/String;\ninvokestatic own/H.escaped (Ljava/lang/String;)Ljava/lang/String;\nsay\n"))
+    return out
+}
+
+fn new_thing(name: String) -> String {
+    return "new own/{name}\ndup\nldc text \"made\nldc text \"{name}\ninvokestatic own/H.map (Ljava/lang/String;)Ljava/util/Map;\ninvokespecial own/{name}.<init> (Ljava/lang/String;Ljava/util/Map;)V\n"
+}
+
+/// The plugin as `test.support.java_probes` reads it, with what Paper's printed as what's wanted.
+fn plugin() -> String {
+    var recorded = Map<String, String>()
+    for part in "\n{PRINTED}\n".split("\n== ")[1..] {
+        let (name, lines) = part.split_once("\n") ?? panic(part)
+        recorded.insert(name.trim().copy(), lines.trim().copy())
+    }
+    var out = "plugin own_classes_in_a_config\nwasm\nlog\n{HELP}\n{cases().map(|c| text_of(c)).join("")}"
+    for (name, code) in probes() {
+        let wants = recorded.remove(name) ?? panic("nothing is recorded for {name}")
+        // A class has more constants here than `ldc` reaches.
+        let far = "\n{code}".replace("\nldc ", "\nldc_w ")
+        out.push_str("probe {name}{far}{wants.lines().map(|w| "want {w}\n").join("")}")
+    }
+    assert(recorded.is_empty(), "nothing asks for {recorded}")
+    return out
+}
+
+/// What each probe printed on Paper, by its name.
+const PRINTED: str = #"
+== saves_Home
+before: 1\na:\n  ==: Home\n  name: Home\n  n: 5\nafter: 2\n
+own.Home | Home(by deserialize, {===Home, name=Home, n=5})
+before: 1\na:\n  ==: Home\n  name: Home\n  n: 5\nafter: 2\n
+== saves_OnlyDeserialize
+before: 1\na:\n  ==: own.OnlyDeserialize\n  name: OnlyDeserialize\n  n: 5\nafter: 2\n
+own.OnlyDeserialize | OnlyDeserialize(by deserialize, {===own.OnlyDeserialize, name=OnlyDeserialize, n=5})
+before: 1\na:\n  ==: own.OnlyDeserialize\n  name: OnlyDeserialize\n  n: 5\nafter: 2\n
+== saves_OnlyValueOf
+before: 1\na:\n  ==: own.OnlyValueOf\n  name: OnlyValueOf\n  n: 5\nafter: 2\n
+own.OnlyValueOf | OnlyValueOf(by valueOf, {===own.OnlyValueOf, name=OnlyValueOf, n=5})
+before: 1\na:\n  ==: own.OnlyValueOf\n  name: OnlyValueOf\n  n: 5\nafter: 2\n
+== saves_OnlyConstructor
+before: 1\na:\n  ==: own.OnlyConstructor\n  name: OnlyConstructor\n  n: 5\nafter: 2\n
+own.OnlyConstructor | OnlyConstructor(by the constructor, {===own.OnlyConstructor, name=OnlyConstructor, n=5})
+before: 1\na:\n  ==: own.OnlyConstructor\n  name: OnlyConstructor\n  n: 5\nafter: 2\n
+== saves_AllThree
+before: 1\na:\n  ==: own.AllThree\n  name: AllThree\n  n: 5\nafter: 2\n
+own.AllThree | AllThree(by deserialize, {===own.AllThree, name=AllThree, n=5})
+before: 1\na:\n  ==: own.AllThree\n  name: AllThree\n  n: 5\nafter: 2\n
+== saves_DeserializeAndValueOf
+before: 1\na:\n  ==: own.DeserializeAndValueOf\n  name: DeserializeAndValueOf\n  n: 5\nafter: 2\n
+own.DeserializeAndValueOf | DeserializeAndValueOf(by deserialize, {===own.DeserializeAndValueOf, name=DeserializeAndValueOf, n=5})
+before: 1\na:\n  ==: own.DeserializeAndValueOf\n  name: DeserializeAndValueOf\n  n: 5\nafter: 2\n
+== saves_DeserializeAndConstructor
+before: 1\na:\n  ==: own.DeserializeAndConstructor\n  name: DeserializeAndConstructor\n  n: 5\nafter: 2\n
+own.DeserializeAndConstructor | DeserializeAndConstructor(by deserialize, {===own.DeserializeAndConstructor, name=DeserializeAndConstructor, n=5})
+before: 1\na:\n  ==: own.DeserializeAndConstructor\n  name: DeserializeAndConstructor\n  n: 5\nafter: 2\n
+== saves_ValueOfAndConstructor
+before: 1\na:\n  ==: own.ValueOfAndConstructor\n  name: ValueOfAndConstructor\n  n: 5\nafter: 2\n
+own.ValueOfAndConstructor | ValueOfAndConstructor(by valueOf, {===own.ValueOfAndConstructor, name=ValueOfAndConstructor, n=5})
+before: 1\na:\n  ==: own.ValueOfAndConstructor\n  name: ValueOfAndConstructor\n  n: 5\nafter: 2\n
+== saves_NoneOfThem
+before: 1\na:\n  ==: own.NoneOfThem\n  name: NoneOfThem\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_OnlyNoArguments
+before: 1\na:\n  ==: own.OnlyNoArguments\n  name: OnlyNoArguments\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_AboveDeserialize
+before: 1\na:\n  ==: own.AboveDeserialize\n  name: AboveDeserialize\n  n: 5\nafter: 2\n
+own.AboveDeserialize | AboveDeserialize(by deserialize, {===own.AboveDeserialize, name=AboveDeserialize, n=5})
+before: 1\na:\n  ==: own.AboveDeserialize\n  name: AboveDeserialize\n  n: 5\nafter: 2\n
+== saves_InheritsDeserialize
+before: 1\na:\n  ==: own.InheritsDeserialize\n  name: InheritsDeserialize\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_InheritsDeserializeHasConstructor
+before: 1\na:\n  ==: own.InheritsDeserializeHasConstructor\n  name: InheritsDeserializeHasConstructor\n  n: 5\nafter: 2\n
+own.InheritsDeserializeHasConstructor | InheritsDeserializeHasConstructor(by the constructor, {===own.InheritsDeserializeHasConstructor, name=InheritsDeserializeHasConstructor, n=5})
+before: 1\na:\n  ==: own.InheritsDeserializeHasConstructor\n  name: InheritsDeserializeHasConstructor\n  n: 5\nafter: 2\n
+== saves_AboveValueOf
+before: 1\na:\n  ==: own.AboveValueOf\n  name: AboveValueOf\n  n: 5\nafter: 2\n
+own.AboveValueOf | AboveValueOf(by valueOf, {===own.AboveValueOf, name=AboveValueOf, n=5})
+before: 1\na:\n  ==: own.AboveValueOf\n  name: AboveValueOf\n  n: 5\nafter: 2\n
+== saves_InheritsValueOf
+before: 1\na:\n  ==: own.InheritsValueOf\n  name: InheritsValueOf\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_AboveConstructor
+before: 1\na:\n  ==: own.AboveConstructor\n  name: AboveConstructor\n  n: 5\nafter: 2\n
+own.AboveConstructor | AboveConstructor(by the constructor, {===own.AboveConstructor, name=AboveConstructor, n=5})
+before: 1\na:\n  ==: own.AboveConstructor\n  name: AboveConstructor\n  n: 5\nafter: 2\n
+== saves_InheritsConstructor
+before: 1\na:\n  ==: own.InheritsConstructor\n  name: InheritsConstructor\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_InheritsAlias
+before: 1\na:\n  ==: own.InheritsAlias\n  name: InheritsAlias\n  n: 5\nafter: 2\n
+own.InheritsAlias | InheritsAlias(by deserialize, {===own.InheritsAlias, name=InheritsAlias, n=5})
+before: 1\na:\n  ==: own.InheritsAlias\n  name: InheritsAlias\n  n: 5\nafter: 2\n
+== saves_NotStatic
+before: 1\na:\n  ==: own.NotStatic\n  name: NotStatic\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_NotStaticHasConstructor
+before: 1\na:\n  ==: own.NotStaticHasConstructor\n  name: NotStaticHasConstructor\n  n: 5\nafter: 2\n
+own.NotStaticHasConstructor | NotStaticHasConstructor(by the constructor, {===own.NotStaticHasConstructor, name=NotStaticHasConstructor, n=5})
+before: 1\na:\n  ==: own.NotStaticHasConstructor\n  name: NotStaticHasConstructor\n  n: 5\nafter: 2\n
+== saves_Private
+before: 1\na:\n  ==: own.Private\n  name: Private\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'private static own.Private own.Private.deserialize(java.util.Map)' of class own.Private for deserialization
+java.lang.IllegalAccessException: class org.bukkit.configuration.serialization.ConfigurationSerialization cannot access a member of class own.Private with modifiers "private static"
+null
+before: 1\nafter: 2\n
+== saves_PrivateHasConstructor
+before: 1\na:\n  ==: own.PrivateHasConstructor\n  name: PrivateHasConstructor\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'private static own.PrivateHasConstructor own.PrivateHasConstructor.deserialize(java.util.Map)' of class own.PrivateHasConstructor for deserialization
+java.lang.IllegalAccessException: class org.bukkit.configuration.serialization.ConfigurationSerialization cannot access a member of class own.PrivateHasConstructor with modifiers "private static"
+own.PrivateHasConstructor | PrivateHasConstructor(by the constructor, {===own.PrivateHasConstructor, name=PrivateHasConstructor, n=5})
+before: 1\na:\n  ==: own.PrivateHasConstructor\n  name: PrivateHasConstructor\n  n: 5\nafter: 2\n
+== saves_Unmarked
+before: 1\na:\n  ==: own.Unmarked\n  name: Unmarked\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'static own.Unmarked own.Unmarked.deserialize(java.util.Map)' of class own.Unmarked for deserialization
+java.lang.IllegalAccessException: class org.bukkit.configuration.serialization.ConfigurationSerialization cannot access a member of class own.Unmarked with package access
+null
+before: 1\nafter: 2\n
+== saves_PrivateConstructor
+before: 1\na:\n  ==: own.PrivateConstructor\n  name: PrivateConstructor\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_Hidden
+before: 1\na:\n  ==: own.Hidden\n  name: Hidden\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.Hidden own.Hidden.deserialize(java.util.Map)' of class own.Hidden for deserialization
+java.lang.IllegalAccessException: class org.bukkit.configuration.serialization.ConfigurationSerialization cannot access a member of class own.Hidden with modifiers "public static"
+null
+before: 1\nafter: 2\n
+== saves_HiddenConstructor
+before: 1\na:\n  ==: own.HiddenConstructor\n  name: HiddenConstructor\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call constructor 'public own.HiddenConstructor(java.util.Map)' of class own.HiddenConstructor for deserialization
+java.lang.IllegalAccessException: class org.bukkit.configuration.serialization.ConfigurationSerialization cannot access a member of class own.HiddenConstructor with modifiers "public"
+null
+before: 1\nafter: 2\n
+== saves_ReturnsText
+before: 1\na:\n  ==: own.ReturnsText\n  name: ReturnsText\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_ReturnsTextHasConstructor
+before: 1\na:\n  ==: own.ReturnsTextHasConstructor\n  name: ReturnsTextHasConstructor\n  n: 5\nafter: 2\n
+own.ReturnsTextHasConstructor | ReturnsTextHasConstructor(by the constructor, {===own.ReturnsTextHasConstructor, name=ReturnsTextHasConstructor, n=5})
+before: 1\na:\n  ==: own.ReturnsTextHasConstructor\n  name: ReturnsTextHasConstructor\n  n: 5\nafter: 2\n
+== saves_ReturnsObject
+before: 1\na:\n  ==: own.ReturnsObject\n  name: ReturnsObject\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_ReturnsObjectHasConstructor
+before: 1\na:\n  ==: own.ReturnsObjectHasConstructor\n  name: ReturnsObjectHasConstructor\n  n: 5\nafter: 2\n
+own.ReturnsObjectHasConstructor | ReturnsObjectHasConstructor(by the constructor, {===own.ReturnsObjectHasConstructor, name=ReturnsObjectHasConstructor, n=5})
+before: 1\na:\n  ==: own.ReturnsObjectHasConstructor\n  name: ReturnsObjectHasConstructor\n  n: 5\nafter: 2\n
+== saves_ReturnsThing
+before: 1\na:\n  ==: own.ReturnsThing\n  name: ReturnsThing\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_ReturnsSerializable
+before: 1\na:\n  ==: own.ReturnsSerializable\n  name: ReturnsSerializable\n  n: 5\nafter: 2\n
+own.ReturnsSerializable | ReturnsSerializable(by deserialize, {===own.ReturnsSerializable, name=ReturnsSerializable, n=5})
+before: 1\na:\n  ==: own.ReturnsSerializable\n  name: ReturnsSerializable\n  n: 5\nafter: 2\n
+== saves_ReturnsAnother
+before: 1\na:\n  ==: own.ReturnsAnother\n  name: ReturnsAnother\n  n: 5\nafter: 2\n
+own.OnlyDeserialize | OnlyDeserialize(by ReturnsAnother, {===own.ReturnsAnother, name=ReturnsAnother, n=5})
+before: 1\na:\n  ==: own.ReturnsAnother\n  name: ReturnsAnother\n  n: 5\nafter: 2\n
+== saves_ReturnsNothing
+before: 1\na:\n  ==: own.ReturnsNothing\n  name: ReturnsNothing\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_ReturnsNull
+before: 1\na:\n  ==: own.ReturnsNull\n  name: ReturnsNull\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ReturnsNull own.ReturnsNull.deserialize(java.util.Map)' of class own.ReturnsNull for deserialization: method returned null
+null
+before: 1\nafter: 2\n
+== saves_ReturnsNullHasConstructor
+before: 1\na:\n  ==: own.ReturnsNullHasConstructor\n  name: ReturnsNullHasConstructor\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ReturnsNullHasConstructor own.ReturnsNullHasConstructor.deserialize(java.util.Map)' of class own.ReturnsNullHasConstructor for deserialization: method returned null
+own.ReturnsNullHasConstructor | ReturnsNullHasConstructor(by the constructor, {===own.ReturnsNullHasConstructor, name=ReturnsNullHasConstructor, n=5})
+before: 1\na:\n  ==: own.ReturnsNullHasConstructor\n  name: ReturnsNullHasConstructor\n  n: 5\nafter: 2\n
+== saves_ReturnsNullHasValueOf
+before: 1\na:\n  ==: own.ReturnsNullHasValueOf\n  name: ReturnsNullHasValueOf\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ReturnsNullHasValueOf own.ReturnsNullHasValueOf.deserialize(java.util.Map)' of class own.ReturnsNullHasValueOf for deserialization: method returned null
+own.ReturnsNullHasValueOf | ReturnsNullHasValueOf(by valueOf, {===own.ReturnsNullHasValueOf, name=ReturnsNullHasValueOf, n=5})
+before: 1\na:\n  ==: own.ReturnsNullHasValueOf\n  name: ReturnsNullHasValueOf\n  n: 5\nafter: 2\n
+== saves_Throws
+before: 1\na:\n  ==: own.Throws\n  name: Throws\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.Throws own.Throws.deserialize(java.util.Map)' of class own.Throws for deserialization
+java.lang.IllegalStateException: no luck
+null
+before: 1\nafter: 2\n
+== saves_ThrowsHasConstructor
+before: 1\na:\n  ==: own.ThrowsHasConstructor\n  name: ThrowsHasConstructor\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ThrowsHasConstructor own.ThrowsHasConstructor.deserialize(java.util.Map)' of class own.ThrowsHasConstructor for deserialization
+java.lang.IllegalStateException: no luck
+own.ThrowsHasConstructor | ThrowsHasConstructor(by the constructor, {===own.ThrowsHasConstructor, name=ThrowsHasConstructor, n=5})
+before: 1\na:\n  ==: own.ThrowsHasConstructor\n  name: ThrowsHasConstructor\n  n: 5\nafter: 2\n
+== saves_ThrowsHasValueOf
+before: 1\na:\n  ==: own.ThrowsHasValueOf\n  name: ThrowsHasValueOf\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ThrowsHasValueOf own.ThrowsHasValueOf.deserialize(java.util.Map)' of class own.ThrowsHasValueOf for deserialization
+java.lang.IllegalStateException: no luck
+own.ThrowsHasValueOf | ThrowsHasValueOf(by valueOf, {===own.ThrowsHasValueOf, name=ThrowsHasValueOf, n=5})
+before: 1\na:\n  ==: own.ThrowsHasValueOf\n  name: ThrowsHasValueOf\n  n: 5\nafter: 2\n
+== saves_ThrowsChecked
+before: 1\na:\n  ==: own.ThrowsChecked\n  name: ThrowsChecked\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ThrowsChecked own.ThrowsChecked.deserialize(java.util.Map)' of class own.ThrowsChecked for deserialization
+java.io.IOException: no luck
+null
+before: 1\nafter: 2\n
+== saves_ThrowsError
+before: 1\na:\n  ==: own.ThrowsError\n  name: ThrowsError\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ThrowsError own.ThrowsError.deserialize(java.util.Map)' of class own.ThrowsError for deserialization
+java.lang.InternalError: no luck
+null
+before: 1\nafter: 2\n
+== saves_ConstructorThrows
+before: 1\na:\n  ==: own.ConstructorThrows\n  name: ConstructorThrows\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call constructor 'public own.ConstructorThrows(java.util.Map)' of class own.ConstructorThrows for deserialization
+java.lang.IllegalStateException: no luck
+null
+before: 1\nafter: 2\n
+== saves_ValueOfThrows
+before: 1\na:\n  ==: own.ValueOfThrows\n  name: ValueOfThrows\n  n: 5\nafter: 2\n
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.ValueOfThrows own.ValueOfThrows.valueOf(java.util.Map)' of class own.ValueOfThrows for deserialization
+java.lang.IllegalStateException: no luck
+null
+before: 1\nafter: 2\n
+== saves_TakesHashMap
+before: 1\na:\n  ==: own.TakesHashMap\n  name: TakesHashMap\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_TakesLinkedHashMap
+before: 1\na:\n  ==: own.TakesLinkedHashMap\n  name: TakesLinkedHashMap\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_TakesObject
+before: 1\na:\n  ==: own.TakesObject\n  name: TakesObject\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_ConstructorTakesHashMap
+before: 1\na:\n  ==: own.ConstructorTakesHashMap\n  name: ConstructorTakesHashMap\n  n: 5\nafter: 2\n
+null
+before: 1\nafter: 2\n
+== saves_SavesNull
+java.lang.NullPointerException: Cannot invoke "java.util.Map.size()" because "m" is null
+== saves_SavesNothing
+before: 1\na:\n  ==: own.SavesNothing\nafter: 2\n
+own.SavesNothing | SavesNothing(by deserialize, {===own.SavesNothing})
+before: 1\na:\n  ==: own.SavesNothing\nafter: 2\n
+== saves_SaveThrows
+java.lang.IllegalStateException: no luck
+== saves_SavesNullValue
+before: 1\na:\n  ==: own.SavesNullValue\n  name: x\n  n: 5\n  nothing: null\nafter: 2\n
+own.SavesNullValue | SavesNullValue(by deserialize, {===own.SavesNullValue, name=x, n=5, nothing=null})
+before: 1\na:\n  ==: own.SavesNullValue\n  name: x\n  n: 5\n  nothing: null\nafter: 2\n
+== saves_SavesMark
+before: 1\na:\n  ==: own.OnlyValueOf\n  name: x\n  n: 5\nafter: 2\n
+own.OnlyValueOf | OnlyValueOf(by valueOf, {===own.OnlyValueOf, name=x, n=5})
+before: 1\na:\n  ==: own.OnlyValueOf\n  name: x\n  n: 5\nafter: 2\n
+== saves_SavesNumberKeys
+before: 1\na:\n  ==: own.SavesNumberKeys\n  5: five\nafter: 2\n
+own.SavesNumberKeys | SavesNumberKeys(by deserialize, {===own.SavesNumberKeys, 5=five})
+before: 1\na:\n  ==: own.SavesNumberKeys\n  5: five\nafter: 2\n
+== saves_SavesDots
+before: 1\na:\n  ==: own.SavesDots\n  a.b: dotted\nafter: 2\n
+own.SavesDots | SavesDots(by deserialize, {===own.SavesDots, a.b=dotted})
+before: 1\na:\n  ==: own.SavesDots\n  a.b: dotted\nafter: 2\n
+== saves_Receives
+before: 1\na:\n  ==: Receives\n  name: Receives\n  n: 5\nafter: 2\n
+own.Receives | Receives(by deserialize, {===Receives, name=Receives, n=5})
+before: 1\na:\n  ==: Receives\n  name: Receives\n  n: 5\nafter: 2\n
+== saves_ReceivesPlain
+before: 1\na:\n  ==: own.ReceivesPlain\n  name: ReceivesPlain\n  n: 5\nafter: 2\n
+own.ReceivesPlain | ReceivesPlain(by deserialize, {===own.ReceivesPlain, name=ReceivesPlain, n=5})
+before: 1\na:\n  ==: own.ReceivesPlain\n  name: ReceivesPlain\n  n: 5\nafter: 2\n
+== saves_Gives
+before: 1\na:\n  ==: Receives\n  name: Gives\n  n: 5\nafter: 2\n
+own.Receives | Receives(by deserialize, {===Receives, name=Gives, n=5})
+before: 1\na:\n  ==: Receives\n  name: Gives\n  n: 5\nafter: 2\n
+== saves_GivesHasOwn
+before: 1\na:\n  ==: Receives\n  name: GivesHasOwn\n  n: 5\nafter: 2\n
+own.Receives | Receives(by deserialize, {===Receives, name=GivesHasOwn, n=5})
+before: 1\na:\n  ==: Receives\n  name: GivesHasOwn\n  n: 5\nafter: 2\n
+== saves_GivesToPlain
+before: 1\na:\n  ==: own.ReceivesPlain\n  name: GivesToPlain\n  n: 5\nafter: 2\n
+own.ReceivesPlain | ReceivesPlain(by deserialize, {===own.ReceivesPlain, name=GivesToPlain, n=5})
+before: 1\na:\n  ==: own.ReceivesPlain\n  name: GivesToPlain\n  n: 5\nafter: 2\n
+== saves_GivesNamed
+before: 1\na:\n  ==: Receives\n  name: GivesNamed\n  n: 5\nafter: 2\n
+own.Receives | Receives(by deserialize, {===Receives, name=GivesNamed, n=5})
+before: 1\na:\n  ==: Receives\n  name: GivesNamed\n  n: 5\nafter: 2\n
+== saves_GivesTwice
+before: 1\na:\n  ==: Receives\n  name: GivesTwice\n  n: 5\nafter: 2\n
+own.Receives | Receives(by deserialize, {===Receives, name=GivesTwice, n=5})
+before: 1\na:\n  ==: Receives\n  name: GivesTwice\n  n: 5\nafter: 2\n
+== saves_GivesToItself
+before: 1\na:\n  ==: own.GivesToItself\n  name: GivesToItself\n  n: 5\nafter: 2\n
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Specified class does not exist ('own.GivesToItself')
+== saves_Box
+before: 1\na:\n  ==: Box\n  name: Box\n  n: 5\nafter: 2\n
+own.Box | Box(by deserialize, {===Box, name=Box, n=5})
+before: 1\na:\n  ==: Box\n  name: Box\n  n: 5\nafter: 2\n
+== by_hand_home_by_alias
+own.Home | Home(by deserialize, {===Home, name=hand, n=5})
+before: 1\na:\n  ==: Home\n  name: hand\n  n: 5\nafter: 2\n
+== by_hand_home_by_class
+own.Home | Home(by deserialize, {===own.Home, name=hand, n=5})
+before: 1\na:\n  ==: own.Home\n  name: hand\n  n: 5\nafter: 2\n
+== by_hand_home_by_other
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Specified class does not exist ('Other')
+== by_hand_home_small_letters
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Specified class does not exist ('home')
+== by_hand_home_mark_last
+own.Home | Home(by deserialize, {name=hand, n=5, ===Home})
+before: 1\na:\n  ==: Home\n  name: hand\n  n: 5\nafter: 2\n
+== by_hand_home_inside_a_list
+java.util.ArrayList | [Home(by deserialize, {===Home, name=hand, n=5}), 5]
+before: 1\na:\n- ==: Home\n  name: hand\n  n: 5\n- 5\nafter: 2\n
+== by_hand_home_flow
+own.Home | Home(by deserialize, {===Home, name=hand, n=5})
+before: 1\na:\n  ==: Home\n  name: hand\n  n: 5\nafter: 2\n
+== by_hand_home_at_the_top
+null
+==: Home\nname: hand\nn: 5\n
+== by_hand_no_such_class
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Specified class does not exist ('Nowhere')
+== by_hand_a_java_class
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Specified class does not exist ('java.lang.String')
+== by_hand_mark_a_number
+threw java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String (java.lang.Integer and java.lang.String are in module java.base of loader 'bootstrap')
+== by_hand_mark_empty
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Specified class does not exist ('')
+== by_hand_mark_null
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Cannot have null alias
+== by_hand_mark_only
+own.Home | Home(by deserialize, {===Home})
+before: 1\na:\n  ==: Home\nafter: 2\n
+== by_hand_abstract
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call constructor 'public own.Abstract(java.util.Map)' of class own.Abstract for deserialization
+java.lang.InstantiationException
+null
+before: 1\nafter: 2\n
+== by_hand_java_tag
+threw org.bukkit.configuration.InvalidConfigurationException: Global tag is not allowed: tag:yaml.org,2002:own.Plain\n in 'reader', line 2, column 4:\n    a: !!own.Plain {}\n       ^\n
+its cause Global tag is not allowed: tag:yaml.org,2002:own.Plain\n in 'reader', line 2, column 4:\n    a: !!own.Plain {}\n       ^\n
+== nested
+get(a) => own.Home | Home(made, {name=alone, n=5})
+get(box) => own.Box | Box(made, {name=box, n=5, inside=Home(made, {name=in, n=5}), list=[Home(made, {name=l1, n=5}), Home(made, {name=l2, n=5})], map={first=Home(made, {name=m1, n=5}), second=Home(made, {name=m2, n=5})}})
+get(list) => java.util.ImmutableCollections$List12 | [Home(made, {name=l1, n=5}), Home(made, {name=l2, n=5})]
+get(mixed) => java.util.ImmutableCollections$ListN | [Home(made, {name=x1, n=5}), 5, text, [Home(made, {name=l1, n=5}), Home(made, {name=l2, n=5})], {first=Home(made, {name=m1, n=5}), second=Home(made, {name=m2, n=5})}]
+get(map) => java.util.LinkedHashMap | {first=Home(made, {name=m1, n=5}), second=Home(made, {name=m2, n=5})}
+get(map.first) => null
+get(beside) => org.bukkit.configuration.MemorySection | MemorySection[path='beside', root='YamlConfiguration']
+get(beside.home) => own.Home | Home(made, {name=beside, n=5})
+get(beside.number) => java.lang.Integer | 5
+get(beside.flag) => java.lang.Boolean | true
+get(5) => own.Home | Home(made, {name=five, n=5})
+get(true) => own.Home | Home(made, {name=yes, n=5})
+get(twice) => java.util.ImmutableCollections$List12 | [Home(made, {name=same, n=5}), Home(made, {name=same, n=5})]
+get(section) => org.bukkit.configuration.MemorySection | MemorySection[path='section', root='YamlConfiguration']
+get(section.first) => own.Home | Home(made, {name=m1, n=5})
+get(missing) => null
+a:\n  ==: Home\n  name: alone\n  n: 5\ntext: hi\nnumber: 5\nbox:\n  ==: Box\n  name: box\n  n: 5\n  inside:\n    ==: Home\n    name: in\n    n: 5\n  list:\n  - ==: Home\n    name: l1\n    n: 5\n  - ==: Home\n    name: l2\n    n: 5\n  map:\n    first:\n      ==: Home\n      name: m1\n      n: 5\n    second:\n      ==: Home\n      name: m2\n      n: 5\nlist:\n- ==: Home\n  name: l1\n  n: 5\n- ==: Home\n  name: l2\n  n: 5\nmixed:\n- ==: Home\n  name: x1\n  n: 5\n- 5\n- text\n- - ==: Home\n    name: l1\n    n: 5\n  - ==: Home\n    name: l2\n    n: 5\n- first:\n    ==: Home\n    name: m1\n    n: 5\n  second:\n    ==: Home\n    name: m2\n    n: 5\nmap:\n  first:\n    ==: Home\n    name: m1\n    n: 5\n  second:\n    ==: Home\n    name: m2\n    n: 5\nbeside:\n  home:\n    ==: Home\n    name: beside\n    n: 5\n  number: 5\n  flag: true\n'5':\n  ==: Home\n  name: five\n  n: 5\n'true':\n  ==: Home\n  name: 'yes'\n  n: 5\ntwice:\n- &id002\n  ==: Home\n  name: same\n  n: 5\n- *id002\nsection:\n  first:\n    ==: Home\n    name: m1\n    n: 5\n  second:\n    ==: Home\n    name: m2\n    n: 5\n
+== nested_loaded
+get(a) => own.Home | Home(by deserialize, {===Home, name=alone, n=5})
+get(box) => own.Box | Box(by deserialize, {===Box, name=box, n=5, inside=Home(by deserialize, {===Home, name=in, n=5}), list=[Home(by deserialize, {===Home, name=l1, n=5}), Home(by deserialize, {===Home, name=l2, n=5})], map={first=Home(by deserialize, {===Home, name=m1, n=5}), second=Home(by deserialize, {===Home, name=m2, n=5})}})
+get(list) => java.util.ArrayList | [Home(by deserialize, {===Home, name=l1, n=5}), Home(by deserialize, {===Home, name=l2, n=5})]
+get(mixed) => java.util.ArrayList | [Home(by deserialize, {===Home, name=x1, n=5}), 5, text, [Home(by deserialize, {===Home, name=l1, n=5}), Home(by deserialize, {===Home, name=l2, n=5})], {first=Home(by deserialize, {===Home, name=m1, n=5}), second=Home(by deserialize, {===Home, name=m2, n=5})}]
+get(map) => org.bukkit.configuration.MemorySection | MemorySection[path='map', root='YamlConfiguration']
+get(map.first) => own.Home | Home(by deserialize, {===Home, name=m1, n=5})
+get(beside) => org.bukkit.configuration.MemorySection | MemorySection[path='beside', root='YamlConfiguration']
+get(beside.home) => own.Home | Home(by deserialize, {===Home, name=beside, n=5})
+get(beside.number) => java.lang.Integer | 5
+get(beside.flag) => java.lang.Boolean | true
+get(5) => own.Home | Home(by deserialize, {===Home, name=five, n=5})
+get(true) => own.Home | Home(by deserialize, {===Home, name=yes, n=5})
+get(twice) => java.util.ArrayList | [Home(by deserialize, {===Home, name=same, n=5}), Home(by deserialize, {===Home, name=same, n=5})]
+get(section) => org.bukkit.configuration.MemorySection | MemorySection[path='section', root='YamlConfiguration']
+get(section.first) => own.Home | Home(by deserialize, {===Home, name=m1, n=5})
+get(missing) => null
+== calls_before_saving
+getSerializable(a, own/Home) => own.Home | Home(made, {name=alone, n=5})
+getSerializable(a, own/Box) => null
+getSerializable(a, org/bukkit/configuration/serialization/ConfigurationSerializable) => own.Home | Home(made, {name=alone, n=5})
+getSerializable(a, own/Box, a home) => own.Home | Home(made, {name=default, n=5})
+getSerializable(missing, own/Home) => null
+getSerializable(missing, own/Home, a home) => own.Home | Home(made, {name=default, n=5})
+getSerializable(text, own/Home) => null
+getObject(a, own/Home) => own.Home | Home(made, {name=alone, n=5})
+getObject(a, own/Thing) => own.Home | Home(made, {name=alone, n=5})
+getObject(a, java/lang/Object) => own.Home | Home(made, {name=alone, n=5})
+getObject(a, java/lang/String) => null
+getObject(a, java/lang/String, d) => java.lang.String | d
+getObject(number, java/lang/Integer) => java.lang.Integer | 5
+getObject(number, java/lang/Number) => java.lang.Integer | 5
+getObject(number, java/lang/Long) => null
+getObject(number, java/lang/String) => null
+isSet(a) => java.lang.Boolean | true
+isSet(a.name) => java.lang.Boolean | false
+contains(a) => java.lang.Boolean | true
+contains(a.name) => java.lang.Boolean | false
+get(a.name) => null
+getString(a) => java.lang.String | Home(made, {name=alone, n=5})
+getString(a.name) => null
+isString(a) => java.lang.Boolean | false
+getInt(a) => java.lang.Integer | 0
+getConfigurationSection(a) => null
+isConfigurationSection(a) => java.lang.Boolean | false
+getList(a) => null
+getStringList(a) => java.util.ArrayList | []
+getMapList(a) => java.util.ArrayList | []
+getVector(a) => null
+getLocation(a) => null
+getItemStack(a) => null
+getStringList(list) => java.util.ArrayList | []
+getMapList(list) => java.util.ArrayList | []
+getMapList(mixed) => java.util.ArrayList | [{first=Home(made, {name=m1, n=5}), second=Home(made, {name=m2, n=5})}]
+getStringList(mixed) => java.util.ArrayList | [5, text]
+getConfigurationSection(map) => null
+getSerializable(map.first, own/Home) => null
+getKeys(false) => java.util.LinkedHashSet | [a, text, number, box, list, mixed, map, beside, 5, true, twice, section]
+getKeys(true) => java.util.LinkedHashSet | [a, text, number, box, list, mixed, map, beside, beside.home, beside.number, beside.flag, 5, true, twice, section, section.first, section.second]
+once a.name is set, get(a) => org.bukkit.configuration.MemorySection | MemorySection[path='a', root='YamlConfiguration']
+once a.name is set, get(a.name) => java.lang.String | new
+== calls_after_loading
+getSerializable(a, own/Home) => own.Home | Home(by deserialize, {===Home, name=alone, n=5})
+getSerializable(a, own/Box) => null
+getSerializable(a, org/bukkit/configuration/serialization/ConfigurationSerializable) => own.Home | Home(by deserialize, {===Home, name=alone, n=5})
+getSerializable(a, own/Box, a home) => own.Home | Home(made, {name=default, n=5})
+getSerializable(missing, own/Home) => null
+getSerializable(missing, own/Home, a home) => own.Home | Home(made, {name=default, n=5})
+getSerializable(text, own/Home) => null
+getObject(a, own/Home) => own.Home | Home(by deserialize, {===Home, name=alone, n=5})
+getObject(a, own/Thing) => own.Home | Home(by deserialize, {===Home, name=alone, n=5})
+getObject(a, java/lang/Object) => own.Home | Home(by deserialize, {===Home, name=alone, n=5})
+getObject(a, java/lang/String) => null
+getObject(a, java/lang/String, d) => java.lang.String | d
+getObject(number, java/lang/Integer) => java.lang.Integer | 5
+getObject(number, java/lang/Number) => java.lang.Integer | 5
+getObject(number, java/lang/Long) => null
+getObject(number, java/lang/String) => null
+isSet(a) => java.lang.Boolean | true
+isSet(a.name) => java.lang.Boolean | false
+contains(a) => java.lang.Boolean | true
+contains(a.name) => java.lang.Boolean | false
+get(a.name) => null
+getString(a) => java.lang.String | Home(by deserialize, {===Home, name=alone, n=5})
+getString(a.name) => null
+isString(a) => java.lang.Boolean | false
+getInt(a) => java.lang.Integer | 0
+getConfigurationSection(a) => null
+isConfigurationSection(a) => java.lang.Boolean | false
+getList(a) => null
+getStringList(a) => java.util.ArrayList | []
+getMapList(a) => java.util.ArrayList | []
+getVector(a) => null
+getLocation(a) => null
+getItemStack(a) => null
+getStringList(list) => java.util.ArrayList | []
+getMapList(list) => java.util.ArrayList | []
+getMapList(mixed) => java.util.ArrayList | [{first=Home(by deserialize, {===Home, name=m1, n=5}), second=Home(by deserialize, {===Home, name=m2, n=5})}]
+getStringList(mixed) => java.util.ArrayList | [5, text]
+getConfigurationSection(map) => org.bukkit.configuration.MemorySection | MemorySection[path='map', root='YamlConfiguration']
+getSerializable(map.first, own/Home) => own.Home | Home(by deserialize, {===Home, name=m1, n=5})
+getKeys(false) => java.util.LinkedHashSet | [a, text, number, box, list, mixed, map, beside, 5, true, twice, section]
+getKeys(true) => java.util.LinkedHashSet | [a, text, number, box, list, mixed, map, map.first, map.second, beside, beside.home, beside.number, beside.flag, 5, true, twice, section, section.first, section.second]
+once a.name is set, get(a) => org.bukkit.configuration.MemorySection | MemorySection[path='a', root='YamlConfiguration']
+once a.name is set, get(a.name) => java.lang.String | new
+== no_class
+java.lang.IllegalArgumentException: Class cannot be null
+== names
+Home: class own.Home, null, Home, class own.Home
+OnlyDeserialize: class own.OnlyDeserialize, null, own.OnlyDeserialize, class own.OnlyDeserialize
+OnlyValueOf: class own.OnlyValueOf, null, own.OnlyValueOf, class own.OnlyValueOf
+OnlyConstructor: class own.OnlyConstructor, null, own.OnlyConstructor, class own.OnlyConstructor
+AllThree: class own.AllThree, null, own.AllThree, class own.AllThree
+DeserializeAndValueOf: class own.DeserializeAndValueOf, null, own.DeserializeAndValueOf, class own.DeserializeAndValueOf
+DeserializeAndConstructor: class own.DeserializeAndConstructor, null, own.DeserializeAndConstructor, class own.DeserializeAndConstructor
+ValueOfAndConstructor: class own.ValueOfAndConstructor, null, own.ValueOfAndConstructor, class own.ValueOfAndConstructor
+NoneOfThem: class own.NoneOfThem, null, own.NoneOfThem, class own.NoneOfThem
+OnlyNoArguments: class own.OnlyNoArguments, null, own.OnlyNoArguments, class own.OnlyNoArguments
+AboveDeserialize: class own.AboveDeserialize, null, own.AboveDeserialize, class own.AboveDeserialize
+InheritsDeserialize: class own.InheritsDeserialize, null, own.InheritsDeserialize, class own.InheritsDeserialize
+InheritsDeserializeHasConstructor: class own.InheritsDeserializeHasConstructor, null, own.InheritsDeserializeHasConstructor, class own.InheritsDeserializeHasConstructor
+AboveValueOf: class own.AboveValueOf, null, own.AboveValueOf, class own.AboveValueOf
+InheritsValueOf: class own.InheritsValueOf, null, own.InheritsValueOf, class own.InheritsValueOf
+AboveConstructor: class own.AboveConstructor, null, own.AboveConstructor, class own.AboveConstructor
+InheritsConstructor: class own.InheritsConstructor, null, own.InheritsConstructor, class own.InheritsConstructor
+InheritsAlias: class own.InheritsAlias, null, own.InheritsAlias, class own.InheritsAlias
+NotStatic: class own.NotStatic, null, own.NotStatic, class own.NotStatic
+NotStaticHasConstructor: class own.NotStaticHasConstructor, null, own.NotStaticHasConstructor, class own.NotStaticHasConstructor
+Private: class own.Private, null, own.Private, class own.Private
+PrivateHasConstructor: class own.PrivateHasConstructor, null, own.PrivateHasConstructor, class own.PrivateHasConstructor
+Unmarked: class own.Unmarked, null, own.Unmarked, class own.Unmarked
+PrivateConstructor: class own.PrivateConstructor, null, own.PrivateConstructor, class own.PrivateConstructor
+Hidden: class own.Hidden, null, own.Hidden, class own.Hidden
+HiddenConstructor: class own.HiddenConstructor, null, own.HiddenConstructor, class own.HiddenConstructor
+ReturnsText: class own.ReturnsText, null, own.ReturnsText, class own.ReturnsText
+ReturnsTextHasConstructor: class own.ReturnsTextHasConstructor, null, own.ReturnsTextHasConstructor, class own.ReturnsTextHasConstructor
+ReturnsObject: class own.ReturnsObject, null, own.ReturnsObject, class own.ReturnsObject
+ReturnsObjectHasConstructor: class own.ReturnsObjectHasConstructor, null, own.ReturnsObjectHasConstructor, class own.ReturnsObjectHasConstructor
+ReturnsThing: class own.ReturnsThing, null, own.ReturnsThing, class own.ReturnsThing
+ReturnsSerializable: class own.ReturnsSerializable, null, own.ReturnsSerializable, class own.ReturnsSerializable
+ReturnsAnother: class own.ReturnsAnother, null, own.ReturnsAnother, class own.ReturnsAnother
+ReturnsNothing: class own.ReturnsNothing, null, own.ReturnsNothing, class own.ReturnsNothing
+ReturnsNull: class own.ReturnsNull, null, own.ReturnsNull, class own.ReturnsNull
+ReturnsNullHasConstructor: class own.ReturnsNullHasConstructor, null, own.ReturnsNullHasConstructor, class own.ReturnsNullHasConstructor
+ReturnsNullHasValueOf: class own.ReturnsNullHasValueOf, null, own.ReturnsNullHasValueOf, class own.ReturnsNullHasValueOf
+Throws: class own.Throws, null, own.Throws, class own.Throws
+ThrowsHasConstructor: class own.ThrowsHasConstructor, null, own.ThrowsHasConstructor, class own.ThrowsHasConstructor
+ThrowsHasValueOf: class own.ThrowsHasValueOf, null, own.ThrowsHasValueOf, class own.ThrowsHasValueOf
+ThrowsChecked: class own.ThrowsChecked, null, own.ThrowsChecked, class own.ThrowsChecked
+ThrowsError: class own.ThrowsError, null, own.ThrowsError, class own.ThrowsError
+ConstructorThrows: class own.ConstructorThrows, null, own.ConstructorThrows, class own.ConstructorThrows
+ValueOfThrows: class own.ValueOfThrows, null, own.ValueOfThrows, class own.ValueOfThrows
+TakesHashMap: class own.TakesHashMap, null, own.TakesHashMap, class own.TakesHashMap
+TakesLinkedHashMap: class own.TakesLinkedHashMap, null, own.TakesLinkedHashMap, class own.TakesLinkedHashMap
+TakesObject: class own.TakesObject, null, own.TakesObject, class own.TakesObject
+ConstructorTakesHashMap: class own.ConstructorTakesHashMap, null, own.ConstructorTakesHashMap, class own.ConstructorTakesHashMap
+SavesNull: class own.SavesNull, null, own.SavesNull, class own.SavesNull
+SavesNothing: class own.SavesNothing, null, own.SavesNothing, class own.SavesNothing
+SaveThrows: class own.SaveThrows, null, own.SaveThrows, class own.SaveThrows
+SavesNullValue: class own.SavesNullValue, null, own.SavesNullValue, class own.SavesNullValue
+SavesMark: class own.SavesMark, null, own.SavesMark, class own.SavesMark
+SavesNumberKeys: class own.SavesNumberKeys, null, own.SavesNumberKeys, class own.SavesNumberKeys
+SavesDots: class own.SavesDots, null, own.SavesDots, class own.SavesDots
+Receives: class own.Receives, null, Receives, class own.Receives
+ReceivesPlain: class own.ReceivesPlain, null, own.ReceivesPlain, class own.ReceivesPlain
+Gives: null, null, Receives, null
+GivesHasOwn: null, null, Receives, null
+GivesToPlain: null, null, own.ReceivesPlain, null
+GivesNamed: null, null, Receives, null
+GivesTwice: null, null, Receives, null
+GivesToItself: null, null, own.GivesToItself, null
+Box: class own.Box, null, Box, class own.Box
+Abstract: class own.Abstract, null, own.Abstract, class own.Abstract
+== names_as_other
+Home: class own.Home, null, Home, class own.Home
+OnlyDeserialize: class own.OnlyDeserialize, class own.OnlyDeserialize, own.OnlyDeserialize, class own.OnlyDeserialize
+OnlyValueOf: class own.OnlyValueOf, class own.OnlyValueOf, own.OnlyValueOf, class own.OnlyValueOf
+OnlyConstructor: class own.OnlyConstructor, class own.OnlyConstructor, own.OnlyConstructor, class own.OnlyConstructor
+AllThree: class own.AllThree, class own.AllThree, own.AllThree, class own.AllThree
+DeserializeAndValueOf: class own.DeserializeAndValueOf, class own.DeserializeAndValueOf, own.DeserializeAndValueOf, class own.DeserializeAndValueOf
+DeserializeAndConstructor: class own.DeserializeAndConstructor, class own.DeserializeAndConstructor, own.DeserializeAndConstructor, class own.DeserializeAndConstructor
+ValueOfAndConstructor: class own.ValueOfAndConstructor, class own.ValueOfAndConstructor, own.ValueOfAndConstructor, class own.ValueOfAndConstructor
+NoneOfThem: class own.NoneOfThem, class own.NoneOfThem, own.NoneOfThem, class own.NoneOfThem
+OnlyNoArguments: class own.OnlyNoArguments, class own.OnlyNoArguments, own.OnlyNoArguments, class own.OnlyNoArguments
+AboveDeserialize: class own.AboveDeserialize, class own.AboveDeserialize, own.AboveDeserialize, class own.AboveDeserialize
+InheritsDeserialize: class own.InheritsDeserialize, class own.InheritsDeserialize, own.InheritsDeserialize, class own.InheritsDeserialize
+InheritsDeserializeHasConstructor: class own.InheritsDeserializeHasConstructor, class own.InheritsDeserializeHasConstructor, own.InheritsDeserializeHasConstructor, class own.InheritsDeserializeHasConstructor
+AboveValueOf: class own.AboveValueOf, class own.AboveValueOf, own.AboveValueOf, class own.AboveValueOf
+InheritsValueOf: class own.InheritsValueOf, class own.InheritsValueOf, own.InheritsValueOf, class own.InheritsValueOf
+AboveConstructor: class own.AboveConstructor, class own.AboveConstructor, own.AboveConstructor, class own.AboveConstructor
+InheritsConstructor: class own.InheritsConstructor, class own.InheritsConstructor, own.InheritsConstructor, class own.InheritsConstructor
+InheritsAlias: class own.InheritsAlias, class own.InheritsAlias, own.InheritsAlias, class own.InheritsAlias
+NotStatic: class own.NotStatic, class own.NotStatic, own.NotStatic, class own.NotStatic
+NotStaticHasConstructor: class own.NotStaticHasConstructor, class own.NotStaticHasConstructor, own.NotStaticHasConstructor, class own.NotStaticHasConstructor
+Private: class own.Private, class own.Private, own.Private, class own.Private
+PrivateHasConstructor: class own.PrivateHasConstructor, class own.PrivateHasConstructor, own.PrivateHasConstructor, class own.PrivateHasConstructor
+Unmarked: class own.Unmarked, class own.Unmarked, own.Unmarked, class own.Unmarked
+PrivateConstructor: class own.PrivateConstructor, class own.PrivateConstructor, own.PrivateConstructor, class own.PrivateConstructor
+Hidden: class own.Hidden, class own.Hidden, own.Hidden, class own.Hidden
+HiddenConstructor: class own.HiddenConstructor, class own.HiddenConstructor, own.HiddenConstructor, class own.HiddenConstructor
+ReturnsText: class own.ReturnsText, class own.ReturnsText, own.ReturnsText, class own.ReturnsText
+ReturnsTextHasConstructor: class own.ReturnsTextHasConstructor, class own.ReturnsTextHasConstructor, own.ReturnsTextHasConstructor, class own.ReturnsTextHasConstructor
+ReturnsObject: class own.ReturnsObject, class own.ReturnsObject, own.ReturnsObject, class own.ReturnsObject
+ReturnsObjectHasConstructor: class own.ReturnsObjectHasConstructor, class own.ReturnsObjectHasConstructor, own.ReturnsObjectHasConstructor, class own.ReturnsObjectHasConstructor
+ReturnsThing: class own.ReturnsThing, class own.ReturnsThing, own.ReturnsThing, class own.ReturnsThing
+ReturnsSerializable: class own.ReturnsSerializable, class own.ReturnsSerializable, own.ReturnsSerializable, class own.ReturnsSerializable
+ReturnsAnother: class own.ReturnsAnother, class own.ReturnsAnother, own.ReturnsAnother, class own.ReturnsAnother
+ReturnsNothing: class own.ReturnsNothing, class own.ReturnsNothing, own.ReturnsNothing, class own.ReturnsNothing
+ReturnsNull: class own.ReturnsNull, class own.ReturnsNull, own.ReturnsNull, class own.ReturnsNull
+ReturnsNullHasConstructor: class own.ReturnsNullHasConstructor, class own.ReturnsNullHasConstructor, own.ReturnsNullHasConstructor, class own.ReturnsNullHasConstructor
+ReturnsNullHasValueOf: class own.ReturnsNullHasValueOf, class own.ReturnsNullHasValueOf, own.ReturnsNullHasValueOf, class own.ReturnsNullHasValueOf
+Throws: class own.Throws, class own.Throws, own.Throws, class own.Throws
+ThrowsHasConstructor: class own.ThrowsHasConstructor, class own.ThrowsHasConstructor, own.ThrowsHasConstructor, class own.ThrowsHasConstructor
+ThrowsHasValueOf: class own.ThrowsHasValueOf, class own.ThrowsHasValueOf, own.ThrowsHasValueOf, class own.ThrowsHasValueOf
+ThrowsChecked: class own.ThrowsChecked, class own.ThrowsChecked, own.ThrowsChecked, class own.ThrowsChecked
+ThrowsError: class own.ThrowsError, class own.ThrowsError, own.ThrowsError, class own.ThrowsError
+ConstructorThrows: class own.ConstructorThrows, class own.ConstructorThrows, own.ConstructorThrows, class own.ConstructorThrows
+ValueOfThrows: class own.ValueOfThrows, class own.ValueOfThrows, own.ValueOfThrows, class own.ValueOfThrows
+TakesHashMap: class own.TakesHashMap, class own.TakesHashMap, own.TakesHashMap, class own.TakesHashMap
+TakesLinkedHashMap: class own.TakesLinkedHashMap, class own.TakesLinkedHashMap, own.TakesLinkedHashMap, class own.TakesLinkedHashMap
+TakesObject: class own.TakesObject, class own.TakesObject, own.TakesObject, class own.TakesObject
+ConstructorTakesHashMap: class own.ConstructorTakesHashMap, class own.ConstructorTakesHashMap, own.ConstructorTakesHashMap, class own.ConstructorTakesHashMap
+SavesNull: class own.SavesNull, class own.SavesNull, own.SavesNull, class own.SavesNull
+SavesNothing: class own.SavesNothing, class own.SavesNothing, own.SavesNothing, class own.SavesNothing
+SaveThrows: class own.SaveThrows, class own.SaveThrows, own.SaveThrows, class own.SaveThrows
+SavesNullValue: class own.SavesNullValue, class own.SavesNullValue, own.SavesNullValue, class own.SavesNullValue
+SavesMark: class own.SavesMark, class own.SavesMark, own.SavesMark, class own.SavesMark
+SavesNumberKeys: class own.SavesNumberKeys, class own.SavesNumberKeys, own.SavesNumberKeys, class own.SavesNumberKeys
+SavesDots: class own.SavesDots, class own.SavesDots, own.SavesDots, class own.SavesDots
+Receives: class own.Receives, class own.Receives, Receives, class own.Receives
+ReceivesPlain: class own.ReceivesPlain, class own.ReceivesPlain, own.ReceivesPlain, class own.ReceivesPlain
+Gives: null, class own.Gives, Receives, null
+GivesHasOwn: null, class own.GivesHasOwn, Receives, null
+GivesToPlain: null, class own.GivesToPlain, own.ReceivesPlain, null
+GivesNamed: null, class own.GivesNamed, Receives, null
+GivesTwice: null, class own.GivesTwice, Receives, null
+GivesToItself: null, class own.GivesToItself, own.GivesToItself, null
+Box: class own.Box, class own.Box, Box, class own.Box
+Abstract: class own.Abstract, class own.Abstract, own.Abstract, class own.Abstract
+== only_as_other
+Home: null
+own.Home: null
+Other: class own.Home
+threw org.yaml.snakeyaml.error.YAMLException: Could not deserialize object
+its cause java.lang.IllegalArgumentException: Specified class does not exist ('Home')
+own.Home | Home(by deserialize, {===Other, name=hand, n=5})
+before: 1\na:\n  ==: Other\n  name: hand\n  n: 5\nafter: 2\n
+== unregistered_by_name
+Home: null
+own.Home: class own.Home
+== a_second_class_as_home
+Home: class own.OnlyDeserialize
+own.Home: class own.Home
+own.OnlyDeserialize | OnlyDeserialize(by deserialize, {===Home, name=hand, n=5})
+before: 1\na:\n  ==: Home\n  name: hand\n  n: 5\nafter: 2\n
+Home: null
+own.OnlyDeserialize: null
+== deserializes_home
+gives => own.Home | Home(by deserialize, {name=map, n=5, ===Home})
+== deserializes_no_mark
+java.lang.IllegalArgumentException: Args doesn't contain type key ('==')
+== deserializes_nowhere
+java.lang.IllegalArgumentException: Specified class does not exist ('Nowhere')
+== deserializes_as_Home
+gives => own.Home | Home(by deserialize, {name=map, n=5})
+== deserializes_as_NoneOfThem
+gives => null
+== deserializes_as_Throws
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method 'public static own.Throws own.Throws.deserialize(java.util.Map)' of class own.Throws for deserialization
+java.lang.IllegalStateException: no luck
+gives => null
+== deserializes_as_Gives
+gives => null
+== deserializes_as_Abstract
+log ERROR [org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call constructor 'public own.Abstract(java.util.Map)' of class own.Abstract for deserialization
+java.lang.InstantiationException
+gives => null
+== the_plugins_config
+get(home) => own.Home | Home(by deserialize, {===Home, name=config, n=5})
+# The plugin's own.\nother: 1\nhome:\n  ==: Home\n  name: config\n  n: 5\n
+"#
+
+const HELP: str = #"
+file config.yml
+# The plugin's own.
+other: 1
+home:
+  ==: Home
+  name: config
+  n: 5
+endfile
+class own/Thing
+field how Ljava/lang/String; public
+field map Ljava/util/Map; public
+method <init> (Ljava/lang/String;Ljava/util/Map;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+aload_1
+putfield own/Thing.how Ljava/lang/String;
+aload_0
+aload_2
+putfield own/Thing.map Ljava/util/Map;
+return
+end
+method serialize ()Ljava/util/Map; public
+aload_0
+getfield own/Thing.map Ljava/util/Map;
+areturn
+end
+method toString ()Ljava/lang/String; public
+aload_0
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getSimpleName ()Ljava/lang/String;
+aload_0
+getfield own/Thing.how Ljava/lang/String;
+aload_0
+getfield own/Thing.map Ljava/util/Map;
+concat (Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)Ljava/lang/String; "@(@, @)
+areturn
+end
+endclass
+class own/H
+method map (Ljava/lang/String;)Ljava/util/Map; public static
+new java/util/LinkedHashMap
+dup
+invokespecial java/util/LinkedHashMap.<init> ()V
+astore_1
+aload_1
+ldc text "name
+aload_0
+invokevirtual java/util/LinkedHashMap.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_1
+ldc text "n
+iconst_5
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+invokevirtual java/util/LinkedHashMap.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_1
+areturn
+end
+method home (Ljava/lang/String;)Lown/Home; public static
+new own/Home
+dup
+ldc text "made
+aload_0
+invokestatic own/H.map (Ljava/lang/String;)Ljava/util/Map;
+invokespecial own/Home.<init> (Ljava/lang/String;Ljava/util/Map;)V
+areturn
+end
+method homes ()Ljava/util/Map; public static
+new java/util/LinkedHashMap
+dup
+invokespecial java/util/LinkedHashMap.<init> ()V
+astore_0
+aload_0
+ldc text "first
+ldc text "m1
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokevirtual java/util/LinkedHashMap.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_0
+ldc text "second
+ldc text "m2
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokevirtual java/util/LinkedHashMap.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_0
+areturn
+end
+method two ()Ljava/util/List; public static
+ldc text "l1
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+ldc text "l2
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokestatic java/util/List.of (Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List; interface
+areturn
+end
+method same ()Ljava/util/List; public static
+ldc text "same
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+dup
+invokestatic java/util/List.of (Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List; interface
+areturn
+end
+method mixed ()Ljava/util/List; public static
+ldc text "x1
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+iconst_5
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+ldc text "text
+invokestatic own/H.two ()Ljava/util/List;
+invokestatic own/H.homes ()Ljava/util/Map;
+invokestatic java/util/List.of (Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List; interface
+areturn
+end
+method box ()Lown/Box; public static
+ldc text "box
+invokestatic own/H.map (Ljava/lang/String;)Ljava/util/Map;
+astore_0
+aload_0
+ldc text "inside
+ldc text "in
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokeinterface java/util/Map.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_0
+ldc text "list
+invokestatic own/H.two ()Ljava/util/List;
+invokeinterface java/util/Map.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_0
+ldc text "map
+invokestatic own/H.homes ()Ljava/util/Map;
+invokeinterface java/util/Map.put (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+new own/Box
+dup
+ldc text "made
+aload_0
+invokespecial own/Box.<init> (Ljava/lang/String;Ljava/util/Map;)V
+areturn
+end
+# Homes in every place a configuration has for one.
+method nested ()Lorg/bukkit/configuration/file/YamlConfiguration; public static
+new org/bukkit/configuration/file/YamlConfiguration
+dup
+invokespecial org/bukkit/configuration/file/YamlConfiguration.<init> ()V
+astore_0
+aload_0
+ldc text "a
+ldc text "alone
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "text
+ldc text "hi
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "number
+iconst_5
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "box
+invokestatic own/H.box ()Lown/Box;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "list
+invokestatic own/H.two ()Ljava/util/List;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "mixed
+invokestatic own/H.mixed ()Ljava/util/List;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "map
+invokestatic own/H.homes ()Ljava/util/Map;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "beside.home
+ldc text "beside
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "beside.number
+iconst_5
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "beside.flag
+iconst_1
+invokestatic java/lang/Boolean.valueOf (Z)Ljava/lang/Boolean;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "5
+ldc text "five
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "true
+ldc text "yes
+invokestatic own/H.home (Ljava/lang/String;)Lown/Home;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "twice
+invokestatic own/H.same ()Ljava/util/List;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_0
+ldc text "section
+invokestatic own/H.homes ()Ljava/util/Map;
+invokevirtual org/bukkit/configuration/file/YamlConfiguration.createSection (Ljava/lang/String;Ljava/util/Map;)Lorg/bukkit/configuration/ConfigurationSection;
+pop
+aload_0
+areturn
+end
+method put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V public static
+aload_0
+aload_1
+aload_2
+invokevirtual org/bukkit/configuration/file/YamlConfiguration.set (Ljava/lang/String;Ljava/lang/Object;)V
+return
+end
+method load (Ljava/lang/String;)Lorg/bukkit/configuration/file/YamlConfiguration; public static
+new org/bukkit/configuration/file/YamlConfiguration
+dup
+invokespecial org/bukkit/configuration/file/YamlConfiguration.<init> ()V
+astore_1
+aload_1
+aload_0
+invokevirtual org/bukkit/configuration/file/YamlConfiguration.loadFromString (Ljava/lang/String;)V
+aload_1
+areturn
+end
+# A text on one line.
+method escaped (Ljava/lang/String;)Ljava/lang/String; public static
+aload_0
+ldc text "%0A
+ldc text "\n
+invokevirtual java/lang/String.replace (Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;
+areturn
+end
+# The class of something and what it says of itself.
+method told (Ljava/lang/Object;)Ljava/lang/String; public static
+aload_0
+ifnonnull some
+ldc text "null
+areturn
+label some
+aload_0
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getName ()Ljava/lang/String;
+aload_0
+concat (Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String; "@ | @
+areturn
+end
+method said (Ljava/lang/Object;Ljava/lang/String;)V public static
+aload_1
+aload_0
+invokestatic own/H.told (Ljava/lang/Object;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@ => @
+invokestatic probe/Main.say (Ljava/lang/String;)V
+return
+end
+# Saves something between two numbers, says the text, and loads it again.
+method keeps (Ljava/lang/Object;)V public static
+new org/bukkit/configuration/file/YamlConfiguration
+dup
+invokespecial org/bukkit/configuration/file/YamlConfiguration.<init> ()V
+astore_1
+aload_1
+ldc text "before
+iconst_1
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_1
+ldc text "a
+aload_0
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_1
+ldc text "after
+iconst_2
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+invokestatic own/H.put (Lorg/bukkit/configuration/file/YamlConfiguration;Ljava/lang/String;Ljava/lang/Object;)V
+aload_1
+invokevirtual org/bukkit/configuration/file/YamlConfiguration.saveToString ()Ljava/lang/String;
+astore_2
+aload_2
+invokestatic own/H.escaped (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.say (Ljava/lang/String;)V
+aload_2
+invokestatic own/H.back (Ljava/lang/String;)V
+return
+end
+# Loads a text, says what's at `a` and what it's saved as.
+method back (Ljava/lang/String;)V public static
+label from
+aload_0
+invokestatic own/H.load (Ljava/lang/String;)Lorg/bukkit/configuration/file/YamlConfiguration;
+astore_1
+aload_1
+ldc text "a
+invokevirtual org/bukkit/configuration/file/YamlConfiguration.get (Ljava/lang/String;)Ljava/lang/Object;
+invokestatic own/H.told (Ljava/lang/Object;)Ljava/lang/String;
+invokestatic probe/Main.say (Ljava/lang/String;)V
+aload_1
+invokevirtual org/bukkit/configuration/file/YamlConfiguration.saveToString ()Ljava/lang/String;
+invokestatic own/H.escaped (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.say (Ljava/lang/String;)V
+return
+label to
+label thrown
+astore_1
+aload_1
+concat (Ljava/lang/Throwable;)Ljava/lang/String; "threw @
+invokestatic own/H.escaped (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.say (Ljava/lang/String;)V
+aload_1
+invokevirtual java/lang/Throwable.getCause ()Ljava/lang/Throwable;
+ifnull bare
+aload_1
+invokevirtual java/lang/Throwable.getCause ()Ljava/lang/Throwable;
+concat (Ljava/lang/Throwable;)Ljava/lang/String; "its cause @
+invokestatic own/H.escaped (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.say (Ljava/lang/String;)V
+label bare
+return
+catch from to thrown java/lang/Throwable
+end
+endclass
+"#
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let report = run_plugins(calx, converter, dir, read_plugins(plugin()), has_wasm_ld())
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

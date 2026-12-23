@@ -1,0 +1,488 @@
+module jrt.entity_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BLOCK_FACE, CRAFT_LIVING_ENTITY, CRAFT_PLAYER, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, ENTITY_DEATH_EVENT, ENTITY_PICKUP_ITEM_EVENT, ENTITY_POTION_EFFECT_EVENT, ENTITY_POTION_EFFECT_EVENT_ACTION, ENTITY_POTION_EFFECT_EVENT_CAUSE, ENTITY_REGAIN_HEALTH_EVENT, ENTITY_REGAIN_HEALTH_EVENT_REGAIN_REASON, ENTITY_TELEPORT_EVENT, PLAYER_ATTEMPT_PICKUP_ITEM_EVENT, PLAYER_DEATH_EVENT, PLAYER_EXP_CHANGE_EVENT, PLAYER_INTERACT_ENTITY_EVENT, PLAYER_KICK_EVENT, PLAYER_KICK_EVENT_CAUSE, PLAYER_LEVEL_CHANGE_EVENT, PLAYER_PICKUP_ITEM_EVENT, PROJECTILE_HIT_EVENT}
+import jrt.damage.{cause_ref, new_source, type_ref}
+import jrt.damage_numbers.{Guards, final_damage, has_own_parts, put_damage, put_guarded}
+import jrt.entities.{LAST_DAMAGE, last_place, uuid_of}
+import jrt.ids.{uuid_from_text}
+import jrt.enums_bukkit.{known}
+import jrt.equipment.{slot_ref}
+import jrt.events.{new_event}
+import jrt.game.{component, json_of, listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{stack_nbt, stack_ref}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, get_type, player_ref}
+import jrt.potions.{effect_of, effect_ref, effect_type_ref}
+import jrt.stack.{Effect}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// Events about entities: those the server brings, and those of what a plugin does to entities itself,
+// which nobody else would tell. `jrt.damage_numbers` has the numbers of damage. The places of what each
+// event holds are above its class in `classes/entity_events.txt`.
+
+// The entity in a field, or null.
+fn entity_in(vm: mut Vm, e: Happening, name: str) -> Ref {
+    let who = e.entity(vm, name) else return NULL
+    return entity_ref(mut vm, who)
+}
+
+// The block a field has, in the world of `near`.
+fn block_in(vm: mut Vm, e: Happening, name: str, near: Ref) -> Ref {
+    let (x, y, z) = e.block(name) else return NULL
+    let who = if let ok(id) = uuid_of(vm, near) { id } else { return NULL }
+    let at = vm.host.entity(who) else return NULL
+    let world = world_ref(mut vm, at.place.world)
+    return if world == NULL { NULL } else { new_block(mut vm, world, x, y, z) }
+}
+
+// What the getters that aren't a value alone give.
+
+//@ org/bukkit/event/entity/EntityEvent.getEntityType()Lorg/bukkit/entity/EntityType;
+pub fn entity_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let entity = try vm.get_r(this, 1)
+    return try get_type(mut vm, entity)
+}
+
+//@ org/bukkit/event/entity/EntitySpawnEvent.getLocation()Lorg/bukkit/Location;
+//@ org/bukkit/event/entity/ItemSpawnEvent.getLocation()Lorg/bukkit/Location;
+pub fn spawn_place(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let entity = try vm.get_r(this, 1)
+    try vm.not_null(entity)
+    return last_place(mut vm, entity)
+}
+
+//@ org/bukkit/event/entity/EntityTransformEvent.getTransformedEntity()Lorg/bukkit/entity/Entity;
+//@ com/destroystokyo/paper/event/entity/EntityZapEvent.getReplacementEntity()Lorg/bukkit/entity/Entity;
+pub fn first_transformed(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, 2))
+    return if all.is_empty() { NULL } else { all[0] }
+}
+
+// Damage.
+
+/// An event about damage of the type `kind`. `direct` is what touched `entity` and `causing` who's
+/// behind it, both null where nobody is, and `at` where it came from, or null.
+pub fn damage_event(vm: mut Vm, entity: Ref, kind: String, direct: Ref, causing: Ref, at: Ref) -> Ref {
+    let event = new_event(mut vm, if direct == NULL { ENTITY_DAMAGE_EVENT } else { ENTITY_DAMAGE_BY_ENTITY_EVENT }, entity)
+    let why = cause_ref(mut vm, kind, direct != NULL)
+    vm.put_r(event, 2, why)
+    let of = type_ref(mut vm, kind)
+    let source = new_source(mut vm, of, causing, direct, at)
+    vm.put_r(event, 3, source)
+    if direct != NULL {
+        vm.put_r(event, 4, direct)
+    }
+    return event
+}
+
+/// Tells of damage and remembers it as the last. Gives whether it was cancelled.
+pub fn tell_damage(vm: mut Vm, event: Ref) -> bool {
+    let is_off = tell(mut vm, event)
+    let entity = vm.peek_r(event, 1)
+    if not is_off and entity != NULL {
+        vm.put_r(entity, LAST_DAMAGE, event)
+    }
+    return is_off
+}
+
+//@on entity_damage org/bukkit/event/entity/EntityDamageEvent org/bukkit/event/entity/EntityDamageByEntityEvent
+pub fn hurt(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let by = entity_in(mut vm, e, "attacker")
+    let direct = if e.tag("direct") != none { entity_in(mut vm, e, "direct") } else { by }
+    let kind = vm.host.entry_name(u64.wrap(e.long("source") ?? 0))
+    let damage = e.decimal("amount") ?? 0.0
+    let event = damage_event(mut vm, entity, kind, if direct == NULL { by } else { direct }, by, NULL)
+    let has_guards = e.tag("guards") != none
+    if has_guards {
+        let is_player = vm.is_a(entity, CRAFT_PLAYER)
+        put_guarded(mut vm, event, damage, guards_of(e.tag("guards") ?? Tag.End), is_player)
+        vm.put_i(event, 30, int(e.flag("critical")))
+    } else {
+        put_damage(mut vm, event, damage)
+    }
+    if tell_damage(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    if has_guards and has_own_parts(vm, event) {
+        reply.set("final", Tag.Float(f32.nearest(final_damage(vm, event).max(0.0))))
+    }
+    let now = vm.peek_d(event, 3)
+    if now != damage {
+        reply.set("amount", Tag.Float(f32.nearest(now.max(0.0))))
+    }
+}
+
+/// What the server says protects from some damage.
+pub fn guards_of(t: Tag) -> Guards {
+    let n = |from: Tag, key: str| (from.get(key) ?? Tag.End).as_float() ?? 0.0
+    return Guards {
+        last: n(t, "last"), cold: n(t, "cold"), hat: n(t, "hat"), shield: n(t, "shield"), armor: n(t, "armor"), toughness: n(t, "toughness"),
+        resistance: n(t, "resistance"), enchantments: n(t, "enchantments"), absorption: n(t, "absorption"),
+    }
+}
+
+// Death.
+
+// The stacks in a field, as an ArrayList the plugin can change.
+fn drops_in(vm: mut Vm, e: Happening) -> Ref {
+    var all: List<Ref> = []
+    if let List(each) = e.tag("drops") ?? Tag.End {
+        for t in each {
+            let item = stack_ref(mut vm, t)
+            all.push(item)
+        }
+    }
+    return vm.new_list(all)
+}
+
+// Tells the server what's dropped now, if that isn't what it had.
+fn say_drops(vm: Vm, list: Ref, e: Happening, reply: mut Reply) {
+    var now: List<Tag> = []
+    for item in listed(vm, list) {
+        if let ok(t) = stack_nbt(vm, item) {
+            if let tag = t {
+                now.push(tag)
+            }
+        }
+    }
+    let was = if let List(each) = e.tag("drops") ?? Tag.End { each } else { [] }
+    if now != was {
+        reply.set("drops", Tag.List(now))
+    }
+}
+
+// What a death was of.
+fn death_source(vm: mut Vm, e: Happening) -> Ref {
+    let kind = if let raw = e.long("source") { vm.host.entry_name(u64.wrap(raw)) } else { String("minecraft:generic") }
+    let by = if let who = e.player(vm, "attacker") { player_ref(mut vm, who) } else { NULL }
+    let of = type_ref(mut vm, kind)
+    return new_source(mut vm, of, by, if e.flag("direct") { by } else { NULL }, NULL)
+}
+
+fn fill_death(vm: mut Vm, event: Ref, e: Happening) -> Ref {
+    let source = death_source(mut vm, e)
+    vm.put_r(event, 2, source)
+    let drops = drops_in(mut vm, e)
+    vm.put_r(event, 3, drops)
+    vm.put_i(event, 2, e.int("xp") ?? 0)
+    vm.put_i(event, 4, 1)
+    return drops
+}
+
+//@on entity_death org/bukkit/event/entity/EntityDeathEvent
+pub fn died(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let event = new_event(mut vm, ENTITY_DEATH_EVENT, entity)
+    let drops = fill_death(mut vm, event, e)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_drops(vm, drops, e, mut reply)
+    let xp = vm.peek_i(event, 2)
+    if xp != (e.int("xp") ?? 0) {
+        reply.set("xp", Tag.Int(xp.max(0)))
+    }
+}
+
+//@on player_death org/bukkit/event/entity/PlayerDeathEvent org/bukkit/event/entity/EntityDeathEvent
+pub fn player_died(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_DEATH_EVENT, player)
+    let drops = fill_death(mut vm, event, e)
+    let json = e.json("message")
+    let message = component(mut vm, json)
+    vm.put_r(event, 6, message)
+    vm.put_i(event, 7, 1)
+    vm.put_i(event, 11, 1)
+    vm.put_i(event, 13, int(e.flag("keep_inventory")))
+    vm.put_i(event, 12, int(e.flag("keep_level")))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_drops(vm, drops, e, mut reply)
+    let xp = if vm.peek_i(event, 11) != 0 { vm.peek_i(event, 2).max(0) } else { 0 }
+    if xp != (e.int("xp") ?? 0) {
+        reply.set("xp", Tag.Int(xp))
+    }
+    let now = if let ok(j) = json_of(vm, vm.peek_r(event, 6)) { j } else { none }
+    if vm.peek_r(event, 6) != message {
+        reply.set_json("message", now)
+    }
+    for (name, place) in [("keep_inventory", 13), ("keep_level", 12)] {
+        if (vm.peek_i(event, usize.wrap(place)) != 0) != e.flag(name) {
+            reply.set(name, Tag.Byte(if vm.peek_i(event, usize.wrap(place)) != 0 { 1 } else { 0 }))
+        }
+    }
+    for (name, place) in [("new_exp", 8), ("new_level", 9), ("new_total_exp", 10)] {
+        if vm.peek_i(event, usize.wrap(place)) != 0 {
+            reply.set(name, Tag.Int(vm.peek_i(event, usize.wrap(place))))
+        }
+    }
+}
+
+// Health.
+
+/// Tells of health an entity is about to get back. Gives how much it is now, or `none` if it's cancelled.
+pub fn tell_heal(vm: mut Vm, entity: Ref, amount: f64, reason: Ref) -> f64? {
+    let event = new_event(mut vm, ENTITY_REGAIN_HEALTH_EVENT, entity)
+    vm.put_r(event, 2, reason)
+    vm.put_d(event, 2, amount)
+    return if tell(mut vm, event) { none } else { some(vm.peek_d(event, 2)) }
+}
+
+//@on entity_heal org/bukkit/event/entity/EntityRegainHealthEvent
+pub fn healed(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let name = match e.text("reason") ?? "" {
+        "eating" => "EATING",
+        "peaceful" => "REGEN",
+        "regen" => "MAGIC_REGEN",
+        "satiated" => "SATIATED",
+        "magic" => "MAGIC",
+        "crystal" => "ENDER_CRYSTAL",
+        "wither" => "WITHER",
+        "wither_spawn" => "WITHER_SPAWN",
+        _ => "CUSTOM",
+    }
+    let reason = known(mut vm, ENTITY_REGAIN_HEALTH_EVENT_REGAIN_REASON, name)
+    let had = e.decimal("amount") ?? 0.0
+    if let now = tell_heal(mut vm, entity, had, reason) {
+        if now != had {
+            reply.set("amount", Tag.Float(f32.nearest(now.max(0.0))))
+        }
+    } else {
+        reply.cancel()
+    }
+}
+
+// Effects.
+
+/// Tells of a potion effect that's about to change. `had` and `gets` are `none` for no effect. Gives
+/// whether it was cancelled, and whether it's to take the place of a stronger one.
+pub fn tell_effect(vm: mut Vm, entity: Ref, had: Effect?, gets: Effect?, cause: str, source: Ref, replaces: bool) -> (bool, bool) {
+    let action = if gets == none { if cause == "MILK" or cause == "DEATH" { "CLEARED" } else { "REMOVED" } } else if had == none { "ADDED" } else { "CHANGED" }
+    let event = new_event(mut vm, ENTITY_POTION_EFFECT_EVENT, entity)
+    if let old = had {
+        let o = effect_ref(mut vm, old)
+        vm.put_r(event, 2, o)
+    }
+    if let new = gets {
+        let o = effect_ref(mut vm, new)
+        vm.put_r(event, 3, o)
+    }
+    vm.put_r(event, 4, source)
+    let why = known(mut vm, ENTITY_POTION_EFFECT_EVENT_CAUSE, cause)
+    vm.put_r(event, 5, why)
+    let what = known(mut vm, ENTITY_POTION_EFFECT_EVENT_ACTION, action)
+    vm.put_r(event, 6, what)
+    let key = if let new = gets { new.key.copy() } else if let old = had { old.key.copy() } else { String("minecraft:speed") }
+    let kind = effect_type_ref(mut vm, key)
+    vm.put_r(event, 7, kind)
+    vm.put_i(event, 2, int(replaces))
+    let is_off = tell(mut vm, event)
+    return (is_off, vm.peek_i(event, 2) != 0)
+}
+
+//@on effect_apply org/bukkit/event/entity/EntityPotionEffectEvent
+pub fn affected(vm: mut Vm, e: Happening, reply: mut Reply) {
+    // One that works at once isn't added, so Bukkit's event isn't about it.
+    if e.flag("instant") {
+        return
+    }
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let key = vm.host.entry_name(u64.wrap(e.long("effect") ?? 0))
+    let flags = e.int("flags") ?? 0
+    let gets = Effect { key: key.copy(), duration: e.int("duration") ?? 0, amplifier: e.int("amplifier") ?? 0, ambient: flags & 1 != 0, particles: flags & 2 != 0, icon: flags & 4 != 0 }
+    var had: Effect? = none
+    if let left = e.int("current_duration") {
+        let seen = e.int("current_flags") ?? 0
+        had = some(Effect { key: key, duration: left, amplifier: e.int("current_amplifier") ?? 0, ambient: seen & 1 != 0, particles: seen & 2 != 0, icon: seen & 4 != 0 })
+    }
+    let cause = match e.text("cause") ?? "" {
+        "drink" => "POTION_DRINK",
+        "consume" => "FOOD",
+        "splash" => "POTION_SPLASH",
+        "cloud" => "AREA_EFFECT_CLOUD",
+        "arrow" => "ARROW",
+        _ => "UNKNOWN",
+    }
+    let stronger = if let old = had { gets.amplifier > old.amplifier or (gets.amplifier == old.amplifier and (gets.duration == -1 or (old.duration != -1 and gets.duration > old.duration))) } else { true }
+    var source = NULL
+    if let text = e.text("source_uuid") {
+        let given = vm.new_text(text)
+        if let ok(id) = uuid_from_text(mut vm, given) {
+            if let ok(who) = uuid_of(vm, id) {
+                source = entity_ref(mut vm, who)
+            }
+        }
+    }
+    if tell_effect(mut vm, entity, had, some(gets), cause, source, stronger).0 {
+        reply.cancel()
+    }
+}
+
+// Projectiles.
+
+//@on projectile_hit org/bukkit/event/entity/ProjectileHitEvent
+pub fn projectile_hit(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let projectile = entity_in(mut vm, e, "projectile")
+    if projectile == NULL {
+        return
+    }
+    let event = new_event(mut vm, PROJECTILE_HIT_EVENT, projectile)
+    let entity = entity_in(mut vm, e, "entity")
+    vm.put_r(event, 2, entity)
+    let block = block_in(mut vm, e, "pos", projectile)
+    vm.put_r(event, 3, block)
+    if block != NULL {
+        if let face = e.int("face") {
+            let side = known(mut vm, BLOCK_FACE, match face { 0 => "DOWN", 1 => "UP", 2 => "NORTH", 3 => "SOUTH", 4 => "WEST", _ => "EAST" })
+            vm.put_r(event, 4, side)
+        }
+    }
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+// Players and entities.
+
+//@on player_interact_entity org/bukkit/event/player/PlayerInteractEntityEvent
+pub fn clicked(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let entity = entity_in(mut vm, e, "entity")
+    if entity == NULL {
+        return
+    }
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_INTERACT_ENTITY_EVENT, player)
+    vm.put_r(event, 2, entity)
+    let hand = slot_ref(mut vm, if (e.int("hand") ?? 0) == 0 { "mainhand" } else { "offhand" })
+    vm.put_r(event, 3, hand)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+/// Bukkit has three for this, one after another, and any can stop it.
+//@on item_pickup org/bukkit/event/player/PlayerAttemptPickupItemEvent org/bukkit/event/player/PlayerPickupItemEvent org/bukkit/event/entity/EntityPickupItemEvent
+pub fn picked_up(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let item = entity_in(mut vm, e, "entity")
+    if item == NULL {
+        return
+    }
+    let player = player_ref(mut vm, who)
+    for class in [PLAYER_ATTEMPT_PICKUP_ITEM_EVENT, PLAYER_PICKUP_ITEM_EVENT, ENTITY_PICKUP_ITEM_EVENT] {
+        let event = new_event(mut vm, class, player)
+        vm.put_r(event, 2, item)
+        vm.put_i(event, 2, e.int("remaining") ?? 0)
+        if class != ENTITY_PICKUP_ITEM_EVENT {
+            vm.put_i(event, 3, 1)
+        }
+        if tell(mut vm, event) {
+            reply.cancel()
+            return
+        }
+    }
+}
+
+//@on player_experience_gain org/bukkit/event/player/PlayerExpChangeEvent
+pub fn gained(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_EXP_CHANGE_EVENT, player)
+    let had = e.int("amount") ?? 0
+    vm.put_i(event, 2, had)
+    _ = tell(mut vm, event)
+    let now = vm.peek_i(event, 2)
+    if now != had {
+        reply.set("amount", Tag.Int(now.max(0)))
+    }
+}
+
+//@on player_level_change org/bukkit/event/player/PlayerLevelChangeEvent
+pub fn new_level(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_LEVEL_CHANGE_EVENT, player)
+    vm.put_i(event, 2, e.int("old_level") ?? 0)
+    vm.put_i(event, 3, e.int("new_level") ?? 0)
+    _ = tell(mut vm, event)
+}
+
+/// Tells of a kick. Gives the reason and what everyone's told, both as JSON, or `none` if it's cancelled.
+pub fn tell_kick(vm: mut Vm, player: Ref, reason: String?, cause: str) -> (String?, String?)? {
+    let event = new_event(mut vm, PLAYER_KICK_EVENT, player)
+    let why = component(mut vm, reason)
+    vm.put_r(event, 2, why)
+    let name = if let ok(id) = uuid_of(vm, player) { vm.host.player_name(id) ?? "" } else { String() }
+    let left = component(mut vm, some("\{\"translate\":\"multiplayer.player.left\",\"color\":\"yellow\",\"with\":[\{\"text\":\"{name}\"\}]\}"))
+    vm.put_r(event, 3, left)
+    let kind = known(mut vm, PLAYER_KICK_EVENT_CAUSE, cause)
+    vm.put_r(event, 4, kind)
+    if tell(mut vm, event) {
+        return none
+    }
+    let now = if let ok(j) = json_of(vm, vm.peek_r(event, 2)) { j } else { none }
+    var said: String? = none
+    if vm.peek_r(event, 3) != left {
+        if let ok(j) = json_of(vm, vm.peek_r(event, 3)) {
+            said = j
+        }
+    }
+    return some((now, said))
+}
+
+//@on player_kick org/bukkit/event/player/PlayerKickEvent
+pub fn kicked(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let had = e.json("reason")
+    let (now, _) = tell_kick(mut vm, player, had, "KICK_COMMAND") else {
+        reply.cancel()
+        return
+    }
+    if now != had {
+        reply.set_json("reason", now)
+    }
+}
+
+/// Tells of an entity a plugin is about to teleport. Gives where it goes, or null if it's cancelled.
+pub fn tell_teleport(vm: mut Vm, entity: Ref, from: Ref, to: Ref) -> Ref {
+    let event = new_event(mut vm, ENTITY_TELEPORT_EVENT, entity)
+    vm.put_r(event, 2, from)
+    vm.put_r(event, 3, to)
+    return if tell(mut vm, event) { NULL } else { vm.peek_r(event, 3) }
+}
+
+/// Whether an object is of something that lives.
+pub fn is_living(vm: Vm, o: Ref) -> bool {
+    return o != NULL and vm.is_a(o, CRAFT_LIVING_ENTITY)
+}
+
+/// The effect an object is, or `none` for null.
+pub fn effect_in(vm: Vm, o: Ref) -> Effect? ! Thrown {
+    return if o == NULL { none } else { some(try effect_of(vm, o)) }
+}
