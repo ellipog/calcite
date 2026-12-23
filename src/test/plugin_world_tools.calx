@@ -4,6 +4,7 @@
 /// it, a chest's items included.
 module test.plugin_world_tools
 
+import plugin.abi_v1.{STATUS_WRONG_PHASE}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -21,6 +22,7 @@ import std.path.{join}
 import test.support.hostile.{Rig, answer, chunks_received, leave_heard, load_vanilla_data_for, named, open_server_on, packet, stopped, use_item}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
 import std.pool.{set_workers}
+import std.time.{Timestamp}
 import server.log.{Entry}
 import resources.identifier.{Identifier}
 import storage.level.{Spawn}
@@ -43,7 +45,7 @@ import calcite
 import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, Location, RegionCtx, Vec3}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
-import calcite.world_tools.{Edit, read_edit}
+import calcite.world_tools.{Edit, read_edit, unwatch_changes, watch_changes}
 import std.nbt.{Tag}
 import std.uuid.{Uuid}
 
@@ -54,6 +56,7 @@ pub struct Painter {
     gild: Gild
     gilt: Gilt
     heave: Heave
+    look: Look
     mend: Mend
     poke: Poke
     reclaim: Reclaim
@@ -107,6 +110,16 @@ fn tossed(ctx: RegionCtx, how: i32, x: i32) -> String ! AbiError {
 
 @command("toss")
 pub fn toss(ctx: RegionCtx, how: i32, x: i32) -> Text { return Text.plain(match tossed(ctx, how, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+// Watches the Overworld's changes too, or stops.
+fn looked(ctx: RegionCtx, turn: i32) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    if turn == 1 { try watch_changes(ctx, world) } else { try unwatch_changes(ctx, world) }
+    return "looking {turn}"
+}
+
+@command("look")
+pub fn look(ctx: RegionCtx, turn: i32) -> Text { return Text.plain(match looked(ctx, turn) { ok(s) => s, err(e) => "failed {e.code}" }) }
 
 // Heals what's about `x` and makes it glow.
 fn mended(ctx: RegionCtx, x: i32) -> String ! AbiError {
@@ -174,13 +187,13 @@ fn gilded(ctx: RegionCtx) -> String ! AbiError {
 @command("gild")
 pub fn gild(ctx: RegionCtx) -> Text { return Text.plain(match gilded(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
 
-fn how_gilt(ctx: RegionCtx, number: i32) -> String ! AbiError {
-    let s = try read_edit(ctx, try ctx.world_by_name(String("minecraft:overworld")), i64(number))
+fn how_gilt(ctx: RegionCtx, number: i64) -> String ! AbiError {
+    let s = try read_edit(ctx, try ctx.world_by_name(String("minecraft:overworld")), number)
     return "phase {s.phase} changed {s.changed} conflicts {s.conflicts} failed {s.failed}"
 }
 
 @command("gilt")
-pub fn gilt(ctx: RegionCtx, number: i32) -> Text { return Text.plain(match how_gilt(ctx, number) { ok(s) => s, err(e) => "failed {e.code}" }) }
+pub fn gilt(ctx: RegionCtx, number: i64) -> Text { return Text.plain(match how_gilt(ctx, number) { ok(s) => s, err(e) => "failed {e.code}" }) }
 
 @command("dab")
 pub fn dab(ctx: RegionCtx, x: i32) -> Text { return Text.plain(match dabbed(ctx, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
@@ -232,6 +245,8 @@ pub struct Wards {
     sky: Sky
     scratch: Scratch
     opened: Opened
+    ended: Ended
+    halting: Halting
 }
 
 // The scratch world's handle, kept to ask how deleting it goes: its name is gone before its files.
@@ -309,8 +324,8 @@ fn worn(data: List<u8>) -> bool {
 }
 
 // The changes from `from` on at height `y`, one line for each: place, cause, and what of it.
-fn listed(ctx: RegionCtx, from: i32, y: i32) -> String ! AbiError {
-    let page = try read_changes(ctx, try overworld(ctx), i64(from))
+fn listed(ctx: RegionCtx, from: i64, y: i32) -> String ! AbiError {
+    let page = try read_changes(ctx, try overworld(ctx), from)
     var lines = List<String>()
     for r in page.changes {
         if r.pos.y != y { continue }
@@ -330,7 +345,7 @@ fn listed(ctx: RegionCtx, from: i32, y: i32) -> String ! AbiError {
 }
 
 @command("changes")
-pub fn changes(ctx: RegionCtx, from: i32, y: i32) -> Text { return Text.plain(match listed(ctx, from, y) { ok(s) => s, err(e) => "failed {e.code}" }) }
+pub fn changes(ctx: RegionCtx, from: i64, y: i32) -> Text { return Text.plain(match listed(ctx, from, y) { ok(s) => s, err(e) => "failed {e.code}" }) }
 
 fn ward(ctx: RegionCtx, turn: i32) -> String ! AbiError {
     var boxes = List<Guard>()
@@ -643,6 +658,22 @@ fn tallied(ctx: RegionCtx) -> String ! AbiError {
 @command("tally")
 pub fn tally(ctx: RegionCtx) -> Text { return Text.plain(match tallied(ctx) { ok(s) => s, err(e) => "failed {e.code}" }) }
 
+// Whether one of the oldest changes kept is at y -50.
+fn marked(ctx: GlobalCtx) -> bool ! AbiError {
+    let page = try read_changes(ctx, try ctx.world_by_name(String("minecraft:overworld")), most: 16)
+    return page.changes.any(|c| c.pos.y == -50)
+}
+
+@on("tick_end")
+pub fn ended(ctx: GlobalCtx, _e: Event) ! AbiError {
+    if let ok(true) = marked(ctx) { try ctx.log(LOG_LEVEL_INFO, "read as a tick ends") }
+}
+
+@on("server_stopping")
+pub fn halting(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, match marked(ctx) { ok(_) => "read as the server stops", err(e) => "stopping {e.code}" })
+}
+
 // Nobody hits anything while a marker block is there.
 @on("player_attack_entity")
 pub fn hit(ctx: RegionCtx, _e: Event) ! AbiError {
@@ -661,6 +692,9 @@ fn notices(rig: mut Rig) -> List<String> {
     }
     return lines
 }
+
+// `MISSED_UNKNOWN`, what a page of another log says it missed.
+const UNKNOWN: i64 = 9223372036854775807
 
 // What Steve is told after running the plugin's command `line`.
 fn asked(rig: mut Rig, line: String) -> String {
@@ -699,7 +733,7 @@ fn holds(rig: mut Rig, x: i32, y: i32, z: i32, block: str) {
 }
 
 // The edit `number` once it's done, as the command `by` of the plugin that queued it says.
-fn finish(rig: mut Rig, number: i32, by: str = "progress") -> String {
+fn finish(rig: mut Rig, number: i64, by: str = "progress") -> String {
     for _ in 0..400 {
         let got = asked(mut rig, "{by} {number}")
         if got.contains("phase 2") { return got }
@@ -709,12 +743,12 @@ fn finish(rig: mut Rig, number: i32, by: str = "progress") -> String {
     panic("edit {number} never ended: {asked(mut rig, "{by} {number}")}")
 }
 
-fn number_in(text: String, after: str) -> i32 {
+fn number_in(text: String, after: str) -> i64 {
     let (_, rest) = text.split_once(after) else panic("no {after} in {text}")
-    var n = 0i32
+    var n = 0i64
     for c in rest.to_bytes() {
         if c < 48u8 or c > 57u8 { break }
-        n = n * 10 + i32(c) - 48
+        n = n * 10 + i64(c) - 48
     }
     return n
 }
@@ -2154,8 +2188,8 @@ fn placed_scenes(rig: mut Rig, steve: usize) {
 }
 
 // The number the next change gets, everything before it read.
-fn log_end(rig: mut Rig) -> i32 {
-    var from = 0
+fn log_end(rig: mut Rig) -> i64 {
+    var from = 0i64
     loop {
         let page = asked(mut rig, "changes {from} 1000")
         from = number_in(page.copy(), "next ")
@@ -2538,6 +2572,7 @@ fn split(dir: String) {
     let net = Net.new()!
     let (made, _) = started(dir, Link.live(net), net)
     var rig = made
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000000 })
     rig.server.enable_live_actors()
     let alex = rig.join(String("Alex"))
     rig.console("tp Alex 1024 -60 0")
@@ -2652,6 +2687,41 @@ fn split(dir: String) {
     later.tick_n(3)
     kept_through(mut later)
 
+    // A number kept from before the restart is told apart, and lets go of nothing. From 0 there's
+    // nothing to miss.
+    later.server.set_clock(Timestamp { unix_ms: 1700000001000 })
+    _ = expect(mut later, String("watching 1"), String("watching 1"))
+    later.tick_n(2)
+    later.console("setblock 20 -60 20 dirt")
+    later.tick_n(2)
+    for (number, missed) in [(from, UNKNOWN), (0i64, 0i64), (from, UNKNOWN)] {
+        let page = expect(mut later, "changes {number} -60", "missed {missed} waiting 0")
+        assert(page.contains("20,20 k0 c3"), "from {number}: {page}")
+    }
+    let end = log_end(mut later)
+    assert(end > from and end < 1i64 << 53, "the new log ends at {end}, the old one's number was {from}")
+    _ = expect(mut later, "changes {end} -60", String("missed 0 waiting 0"))
+
+    // While another plugin watches, this one's stopping and starting again begins no new log.
+    _ = expect(mut later, String("look 1"), String("looking 1"))
+    later.tick_n(2)
+    _ = expect(mut later, String("watching 0"), String("watching 0"))
+    later.tick_n(2)
+    later.console("setblock 21 -60 20 dirt")
+    _ = expect(mut later, String("watching 1"), String("watching 1"))
+    later.tick_n(2)
+    assert(expect(mut later, "changes {end} -60", String("missed 0 waiting 0")).contains("21,20 k0 c3"), "the log didn't go on")
+
+    // The log can be read as a tick ends, and not as the server stops.
+    _ = expect(mut later, String("look 0"), String("looking 0"))
+    let upto = log_end(mut later)
+    _ = expect(mut later, "changes {upto} -60", String("missed 0"))
+    later.server.server_started()
+    _ = notices(mut later)
+    later.console("setblock 20 -50 20 dirt")
+    later.tick_n(2)
+    let told = notices(mut later)
+    assert(told.contains("read as a tick ends"), "as a tick ends: {told.join("; ")}")
     // A world a plugin opens whose file of boxes is cut short is open, but for the log to say so, and
     // the file is kept for whoever can read it.
     let other = join(dir.copy(), "other")
@@ -2666,12 +2736,15 @@ fn split(dir: String) {
     assert(logged.any(|e| e.message.contains("protect in wards:scratch.")) and logged.any(|e| e.message.starts_with("The file they were in is kept as ") and e.message.ends_with("guards.dat_old")), logged.map(|e| e.message.copy()).join("; "))
     assert(read(join(boxes, "guards.dat_old"))! == [31u8, 139u8, 8u8])
     stopped(mut later)
+    let at_stop = notices(mut later)
+    assert(at_stop.contains("stopping {STATUS_WRONG_PHASE}"), "as the server stops: {at_stop.join("; ")}")
 }
 
 fn run(dir: String) {
     let net = Net.new()!
     let (made, steve) = started(dir.copy(), Link.record(net), net)
     var rig = made
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000000 })
     _ = expect(mut rig, String("badcalls"), String("bad -1 -1 -1 -1 -1 -9 ok -1 ok -1"))
     assert(asked(mut rig, String("changes 0 -60")).contains("failed"))
 
@@ -2700,9 +2773,12 @@ fn run(dir: String) {
     assert(log.contains("2,2 k0 c1 actor"), "the player's break: {log}")
     assert(log.contains("4,2 k2 c3 s5 false>true"), "the slot: {log}")
 
+    // The log's numbers begin at the recorded clock, so a replay gives the same ones.
+    let start = log_end(mut rig)
+    assert(start > 1700000000000i64 << 11, "the log is at {start}")
+
     // Two commands in one tick are told apart though nothing came of both together, and one a
     // player runs is theirs.
-    let start = log_end(mut rig)
     rig.console("item replace block 4 -60 2 container.6 with diamond 3")
     rig.console("item replace block 4 -60 2 container.6 with air")
     rig.send(steve, packet(ServerboundChatCommand { command: String("setblock 5 -60 2 stone") }, State.Play))
@@ -2861,6 +2937,21 @@ fn run(dir: String) {
     _ = expect(mut rig, String("watching 0"), String("watching 0"))
     rig.tick_n(2)
     _ = expect(mut rig, String("changes 0 -60"), String("failed"))
+
+    // Watched again, it's another log, though the server is the same. Neither the old number nor
+    // one past the end lets go of a change nobody has read, and one of its own does after them.
+    _ = expect(mut rig, String("watching 1"), String("watching 1"))
+    rig.tick_n(2)
+    rig.console("setblock 6 -40 6 stone")
+    rig.tick_n(2)
+    for number in [next, next + (1i64 << 40), 0] {
+        let page = expect(mut rig, "changes {number} -40", "missed {if number == 0 { 0i64 } else { UNKNOWN }} waiting 0")
+        assert(page.contains("6,6 k0 c3"), "from {number}: {page}")
+    }
+    let upto = log_end(mut rig)
+    _ = expect(mut rig, "changes {upto} -40", String("missed 0"))
+    let after = asked(mut rig, String("changes 0 -40"))
+    assert(not after.contains("6,6 k0 c3"), "a change read is still kept: {after}")
     _ = notices(mut rig)
     stopped(mut rig)
     _ = rig.server.take_logs()

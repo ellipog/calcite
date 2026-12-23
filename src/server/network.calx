@@ -323,7 +323,7 @@ import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAV
 import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER, Told as MobTold}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{AreaEffect, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -7712,6 +7712,37 @@ impl RidersLeft {
         turned.reverse()
         return RidersLeft { riders: turned, under: under, at: at }
     }
+}
+
+// One of a group given its share of a fall (CAL-3050): what it heard and showed as it was, `after` each
+// sound by how many went before it, how much of either has been sent, and whether its riders were just
+// given theirs.
+struct FallShown {
+    id: i32
+    sounds: List<EntitySound> = List<EntitySound>()
+    shown: List<Shown> = List<Shown>()
+    after: List<usize> = List<usize>()
+    played: usize = 0
+    sent: usize = 0
+    passed: bool = false
+}
+
+// What's left of a fall passed on to a group.
+enum FallLeft {
+    Riders(FallShare)
+    Shown(FallShown)
+}
+
+// One of a group on its way to another level, off what it rode and with what rode it off it, `cross_entity`.
+struct CrossLeft {
+    id: i32
+    c: Crossing
+    // Where it was and how it was turned.
+    from: (f64, f64, f64, f32, f32)
+    // What rode it and is still to be taken, the last first.
+    riders: List<i32>
+    // What rode it and came there, by its ID there, and whether it's a player.
+    taken: List<(i32, bool)> = List<(i32, bool)>()
 }
 
 fn entity_name(tag: JavaHashMap<String, Tag>) -> String {
@@ -38321,10 +38352,13 @@ impl Network {
         let id = i32.wrap(AbiHandle { raw: ask.entity }.index())
         let on = (ask.state, (ask.x, ask.y, ask.z))
         var all = self.take_entities(d)
+        var left = List<FallLeft>()
         if all.list.is_mob(id) {
-            all = self.mob_passed_fall(all, d, id, ask.amount, 1.0f32, false, some(on))
+            if let s = self.mob_passed_fall(mut all, d, id, ask.amount, 1.0f32, false, some(on)) { left.push(FallLeft.Shown(s)) }
+            all = self.pass_fall_left(all, d, left)
         } else if all.list.is_stand(id) {
-            all = self.stand_passed_fall(all, d, id, ask.amount, 1.0f32, false, some(on))
+            if let s = self.stand_passed_fall(mut all, d, id, ask.amount, 1.0f32, false, some(on)) { left.push(FallLeft.Shown(s)) }
+            all = self.pass_fall_left(all, d, left)
         } else if let f = self.block_facts(d) {
             let counted = self.levels[d].counted_at(f, ask.state, ask.x, ask.y, ask.z)
             if let (fell, modifier, stalagmite) = fall_taken(f, MovementStates.new(f), ask.amount, counted) {
@@ -38716,7 +38750,7 @@ impl Network {
                 guards = numbered
                 self.levels[d].protected_as = version
                 self.levels[d].set_guards(guards)
-                self.levels[d].watch_changes(kinds != 0, kinds & 2 != 0, kinds & 4 != 0, kinds & 8 != 0)
+                self.levels[d].watch_changes(kinds != 0, kinds & 2 != 0, kinds & 4 != 0, kinds & 8 != 0, self.log_start())
             }
             if kinds != 0 and least > 0 { self.levels[d].changes.trim(least) }
         }
@@ -40376,6 +40410,13 @@ impl Network {
         }
         self.sync_command_registry()
         return event_command(outcome, input, self.plugin_commands)
+    }
+
+    // The number a change log that begins now starts from. The recorded clock puts it past all that a
+    // server before this one gave out, with room for two million changes a second. It's below 2^53,
+    // so a plugin that keeps one as a double still has it exactly.
+    fn log_start(self) -> i64 {
+        return (self.clock.unix_ms & 0x3ffffffffff) << 11
     }
 
     // The recorded clock separates a fresh server's operation numbers from
@@ -103748,8 +103789,38 @@ impl Network {
     // `board_riders`; the new level's empty time none, `resetEmptyTime` (CAL-167); and where a
     // portal took it, a portal ticket put 3 about the chunk of the portal it found, or of where it
     // came out, `PLACE_PORTAL_TICKET`; an ender pearl's where it came, `ThrownEnderpearl.teleport`.
-    // Its ID there.
+    // Its ID there. What's left of a group is kept in a list, as a call for each rider on top of the
+    // other would run out of stack in a tall one (CAL-3050).
     fn cross_entity(mut self, ed: usize, id: i32, c: Crossing, as_passenger: bool) -> i32? {
+        let first = self.cross_begun(ed, id, c, as_passenger) else return none
+        var left = List<CrossLeft>()
+        left.push(first)
+        var came: i32? = none
+        while let next = left.pop() {
+            var now = next
+            let r = now.riders.pop() else {
+                came = self.cross_over(ed, now)
+                if let n = came {
+                    if not left.is_empty() { left[left.len() - 1].taken.push((n, false)) }
+                }
+                continue
+            }
+            if let slot = self.slot_of_entity(r) {
+                if self.player_taken_across(slot, ed, r, now.c, now.from) { now.taken.push((r, true)) }
+                left.push(now)
+                continue
+            }
+            let to = self.rider_crossing(ed, r, now.c, now.from)
+            left.push(now)
+            let rc = to else continue
+            if let rider = self.cross_begun(ed, r, rc, true) { left.push(rider) }
+        }
+        return came
+    }
+
+    // The entity `id` as `cross_entity` begins to take it: off what it rides and what rides it off it.
+    // None where it isn't there.
+    fn cross_begun(mut self, ed: usize, id: i32, c: Crossing, as_passenger: bool) -> CrossLeft? {
         // What rides it crosses by itself, so is asked about then.
         if not self.live_on.is_empty() {
             var kind: i32? = none
@@ -103777,12 +103848,17 @@ impl Network {
             }
             es.list.leave_for_travel(id)
         }
-        let riders = es.list.passengers_of(id)
+        var riders = es.list.passengers_of(id)
         self.put_entities(ed, es)
         self.post_rides(ed, off)
-        let from = (p.x, p.y, p.z, p.y_rot, p.x_rot)
         self.riders_off(ed, id, riders.copy(), (p.x, p.y, p.z))
-        let taken = self.riders_cross(ed, riders, c, from)
+        riders.reverse()
+        return some(CrossLeft { id: id, c: c, from: (p.x, p.y, p.z, p.y_rot, p.x_rot), riders: riders })
+    }
+
+    // The rest of `cross_entity` for one of the group whose riders, `one.taken`, are there: its ID there.
+    fn cross_over(mut self, ed: usize, one: own CrossLeft) -> i32? {
+        let CrossLeft { id: id, c: c, from: from, riders: _, taken: taken } = one
         var all = self.take_entities(ed)
         let saved = all.list.saved(id)
         // Its owner where it's a projectile, which `Projectile.restoreFrom` gives what's made again
@@ -103916,32 +103992,41 @@ impl Network {
         var out = List<(i32, bool)>()
         for r in riders {
             if let slot = self.slot_of_entity(r) {
-                var con = self.take_conn(slot) else continue
-                if con.player.dim != d {
-                    self.put_conn(slot, con)
-                    continue
-                }
-                let at = (con.player.x, con.player.y, con.player.z, con.player.y_rot, con.player.x_rot)
-                let pc = passenger_crossing(c, from, at)
-                let (went, changed) = self.player_cross(mut con, pc)
-                self.put_conn(slot, con)
-                if went {
-                    if changed {
-                        self.spectators_follow(d, r, pc.to, pc.x, pc.y, pc.z, pc.y_rot, pc.x_rot, pc.relatives, pc.portal, pc.found, pc.client)
-                    }
-                    out.push((r, true))
-                }
+                if self.player_taken_across(slot, d, r, c, from) { out.push((r, true)) }
                 continue
             }
-            let es = self.take_entities(d)
-            let seen = es.list.picking(r)
-            self.put_entities(d, es)
-            let p = seen else continue
-            if let n = self.cross_entity(d, r, passenger_crossing(c, from, (p.x, p.y, p.z, p.y_rot, p.x_rot)), true) {
-                out.push((n, false))
-            }
+            let rc = self.rider_crossing(d, r, c, from) else continue
+            if let n = self.cross_entity(d, r, rc, true) { out.push((n, false)) }
         }
         return out
+    }
+
+    // How the entity `r` of the level `d`, not a player, is taken as a passenger by `c` from `from`: none
+    // where it isn't there.
+    fn rider_crossing(mut self, d: usize, r: i32, c: Crossing, from: (f64, f64, f64, f32, f32)) -> Crossing? {
+        let es = self.take_entities(d)
+        let seen = es.list.picking(r)
+        self.put_entities(d, es)
+        let p = seen else return none
+        return some(passenger_crossing(c, from, (p.x, p.y, p.z, p.y_rot, p.x_rot)))
+    }
+
+    // The player `r` in `slot`, a passenger, taken from the level `d` as `riders_cross` has it: whether
+    // they came there.
+    fn player_taken_across(mut self, slot: usize, d: usize, r: i32, c: Crossing, from: (f64, f64, f64, f32, f32)) -> bool {
+        var con = self.take_conn(slot) else return false
+        if con.player.dim != d {
+            self.put_conn(slot, con)
+            return false
+        }
+        let at = (con.player.x, con.player.y, con.player.z, con.player.y_rot, con.player.x_rot)
+        let pc = passenger_crossing(c, from, at)
+        let (went, changed) = self.player_cross(mut con, pc)
+        self.put_conn(slot, con)
+        if went and changed {
+            self.spectators_follow(d, r, pc.to, pc.x, pc.y, pc.z, pc.y_rot, pc.x_rot, pc.relatives, pc.portal, pc.found, pc.client)
+        }
+        return went
     }
 
     // `ServerPlayer.teleport` of the player of `con`, a passenger, by `c` into another level
@@ -151455,50 +151540,95 @@ impl Network {
     // CAL-732): each that rides it in turn, `getPassengers`, falls as it did, `causeFallDamage`: a
     // player, `Player.causeFallDamage`; a mob as its kind has it, `mob_passed_fall`; an armor
     // stand, `stand_passed_fall` (CAL-775); anything else passes it on to what rides it in turn,
-    // `Entity.causeFallDamage`.
+    // `Entity.causeFallDamage`. What's left is kept in a list, as a call for each on top of the other
+    // would run out of stack in a tall group (CAL-3050).
     fn pass_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
         let riders = es.list.passengers_of(id)
         return self.pass_fall_riders(es, d, riders, fell, modifier, stalagmite)
     }
 
     fn pass_fall_riders(mut self, es: own LevelEntities, d: usize, riders: List<i32>, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
+        var left = List<FallLeft>()
+        left.push(FallLeft.Riders(FallShare.new(riders.copy(), fell, modifier, stalagmite)))
+        return self.pass_fall_left(es, d, left)
+    }
+
+    // Passes on and shows what's in `left`, the last first, and what that leaves in turn.
+    fn pass_fall_left(mut self, es: own LevelEntities, d: usize, given: own List<FallLeft>) -> LevelEntities {
         var all = es
+        var left = given
         let f = self.block_facts(d) else return all
-        for rider in riders {
-            if let slot = self.slot_of_entity(rider) {
-                self.put_entities(d, all)
-                if let lf = self.living_facts.take() {
-                    if let held = self.take_conn(slot) {
-                        var con = held
-                        _ = self.player_fall(mut con, f, lf, fell, modifier, if stalagmite { "stalagmite" } else { "fall" })
-                        self.put_conn(slot, con)
+        while let next = left.pop() {
+            match next {
+                FallLeft.Riders(share) => {
+                    var rest = share
+                    let rider = rest.riders.pop() else continue
+                    let (far, by, rock) = (rest.fell, rest.modifier, rest.stalagmite)
+                    left.push(FallLeft.Riders(rest))
+                    if let slot = self.slot_of_entity(rider) {
+                        self.put_entities(d, all)
+                        if let lf = self.living_facts.take() {
+                            if let held = self.take_conn(slot) {
+                                var con = held
+                                _ = self.player_fall(mut con, f, lf, far, by, if rock { "stalagmite" } else { "fall" })
+                                self.put_conn(slot, con)
+                            }
+                            self.living_facts = some(lf)
+                        }
+                        all = self.take_entities(d)
+                    } else if all.list.is_mob(rider) {
+                        if let s = self.mob_passed_fall(mut all, d, rider, far, by, rock) { left.push(FallLeft.Shown(s)) }
+                    } else if all.list.is_stand(rider) {
+                        if let s = self.stand_passed_fall(mut all, d, rider, far, by, rock) { left.push(FallLeft.Shown(s)) }
+                    } else {
+                        left.push(FallLeft.Riders(FallShare.new(all.list.passengers_of(rider), far, by, rock)))
                     }
-                    self.living_facts = some(lf)
-                }
-                all = self.take_entities(d)
-            } else if all.list.is_mob(rider) {
-                all = self.mob_passed_fall(all, d, rider, fell, modifier, stalagmite)
-            } else if all.list.is_stand(rider) {
-                all = self.stand_passed_fall(all, d, rider, fell, modifier, stalagmite)
-            } else {
-                all = self.pass_fall(all, d, rider, fell, modifier, stalagmite)
+                },
+                FallLeft.Shown(s) => all = self.show_passed_fall(all, d, s, mut left),
             }
         }
+        return all
+    }
+
+    // Sends what one given its share of a fall heard and showed, `s`, in turn, till its riders are to be
+    // given theirs, which goes to `left` with what's after it.
+    fn show_passed_fall(mut self, es: own LevelEntities, d: usize, s: own FallShown, left: mut List<FallLeft>) -> LevelEntities {
+        var all = es
+        var now = s
+        if now.passed {
+            now.passed = false
+            self.send_level_events(d)
+        }
+        while now.sent < now.shown.len() {
+            let n = now.sent
+            now.sent += 1
+            now.played = self.play_until(d, now.sounds, now.played, now.after[n])
+            if let Shown.PassedFall((far, by, rock)) = now.shown[n] {
+                self.send_level_events(d)
+                let riders = all.list.passengers_of(now.id)
+                now.passed = true
+                left.push(FallLeft.Shown(now))
+                left.push(FallLeft.Riders(FallShare.new(riders, far, by, rock)))
+                return all
+            }
+            all = self.show(all, d, now.id, now.shown[n].copy())
+        }
+        _ = self.play_until(d, now.sounds, now.played, now.sounds.len())
+        self.send_level_events(d)
         return all
     }
 
     // The mob `id` of the level `d`, `es`, given a share of a fall `fell` with the modifier
     // `modifier`, a stalagmite's where `stalagmite`, by what it rides, outside its tick,
     // `Mob.passed_fall` (CAL-732): what it heard and showed, its riders' shares and its death among
-    // it, sent in turn. Where `on` is given, its own fall onto that block (CAL-2676).
-    fn mob_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool, on: (u32, (i32, i32, i32))? = none) -> LevelEntities {
+    // it, to be sent in turn. Where `on` is given, its own fall onto that block (CAL-2676).
+    fn mob_passed_fall(mut self, all: mut LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool, on: (u32, (i32, i32, i32))? = none) -> FallShown? {
         self.prepare_straw_leave(d)
-        var all = es
-        let f = self.block_facts(d) else return all
-        let lf = self.living_facts.take() else return all
+        let f = self.block_facts(d) else return none
+        let lf = self.living_facts.take() else return none
         let items = self.items.take() else {
             self.living_facts = some(lf)
-            return all
+            return none
         }
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
@@ -151532,32 +151662,18 @@ impl Network {
         }
         self.items = some(items)
         self.living_facts = some(lf)
-        var k = 0usize
-        for n in 0..shown.len() {
-            k = self.play_until(d, sounds, k, after[n])
-            if let Shown.PassedFall((pf, pm, ps)) = shown[n] {
-                self.send_level_events(d)
-                all = self.pass_fall(all, d, id, pf, pm, ps)
-                self.send_level_events(d)
-            } else {
-                all = self.show(all, d, id, shown[n].copy())
-            }
-        }
-        _ = self.play_until(d, sounds, k, sounds.len())
-        self.send_level_events(d)
-        return all
+        return some(FallShown { id: id, sounds: sounds, shown: shown, after: after })
     }
 
     // The armor stand `id` of the level `d`, `es`, given a share of a fall `fell` with the
     // modifier `modifier`, a stalagmite's where `stalagmite`, by what it rides,
     // `LivingEntity.causeFallDamage` (CAL-775): its riders' shares first, then past its safe
-    // distance its fall sound and the block's, `playBlockFallSound`, as its own landing has them,
-    // sent in turn; its hurt, which `ArmorStand.hurtServer` turns away for a fall, dealt to nothing.
+    // distance its fall sound and the block's, `playBlockFallSound`, as its own landing has them, to
+    // be sent in turn; its hurt, which `ArmorStand.hurtServer` turns away for a fall, dealt to nothing.
     // Where `on` is given, its own fall onto that block (CAL-2676).
-    fn stand_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool, on: (u32, (i32, i32, i32))? = none) -> LevelEntities {
-        var all = es
-        let f = self.block_facts(d) else return all
-        let lf = self.living_facts.take() else return all
+    fn stand_passed_fall(mut self, all: mut LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool, on: (u32, (i32, i32, i32))? = none) -> FallShown? {
+        let f = self.block_facts(d) else return none
+        let lf = self.living_facts.take() else return none
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
@@ -151587,20 +151703,7 @@ impl Network {
             all.list.give_back_stand(stand)
         }
         self.living_facts = some(lf)
-        var k = 0usize
-        for n in 0..shown.len() {
-            k = self.play_until(d, sounds, k, after[n])
-            if let Shown.PassedFall((pf, pm, ps)) = shown[n] {
-                self.send_level_events(d)
-                all = self.pass_fall(all, d, id, pf, pm, ps)
-                self.send_level_events(d)
-            } else {
-                all = self.show(all, d, id, shown[n].copy())
-            }
-        }
-        _ = self.play_until(d, sounds, k, sounds.len())
-        self.send_level_events(d)
-        return all
+        return some(FallShown { id: id, sounds: sounds, shown: shown, after: after })
     }
 
     // `Player.causeFallDamage` of a fall `fell` with the modifier `modifier`, the damage named

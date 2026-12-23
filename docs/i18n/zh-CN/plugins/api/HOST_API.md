@@ -94,11 +94,11 @@ capabilities = ["files", "net_http"]
 grant = ["net_http"]
 ```
 
-在该模式下，`trusted-plugins` 中的 ID 无需授予即可获得这些能力，但其中八种始终需要授予。[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了哪些能力在申请后即授予，规则见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。未启用严格设置时，服务器会在启动时记录插件未经授予就获得了这 20 种能力中的哪些。
+在该模式下，`trusted-plugins` 中的 ID 无需授予即可获得这些能力，但始终需要授予的能力除外。[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了哪些能力在申请后即授予，规则见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。未启用严格设置时，服务器会在启动时记录插件未经授予就获得了其中哪些能力。
 
 ## 版本 {#versions}
 
-ABI 的当前版本为 1.22。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本，因此 `"1.0"` 适用于所有插件。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
+ABI 的当前版本为 1.22。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本。如果 WASM 插件调用的函数比其 `api_version` 更新，插件商店会拒绝该插件，因此请填写所用最新函数开始提供的版本。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
 
 ## 状态 {#status}
 

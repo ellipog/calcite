@@ -94,11 +94,11 @@ Con `require-trusted-plugins=true` en `calcite.properties`, solo 9 de las 32 cap
 grant = ["net_http"]
 ```
 
-En ese modo, un ID en `trusted-plugins` las recibe sin una concesión, salvo las ocho que siempre la necesitan. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica cuáles se conceden al solicitarlas, y [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md) tiene las reglas. Sin el modo estricto, el servidor registra al arrancar cuáles de las 20 recibió un plugin sin una concesión.
+En ese modo, un ID en `trusted-plugins` las recibe sin una concesión, salvo las que siempre la necesitan. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica cuáles se conceden al solicitarlas, y [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md) tiene las reglas. Sin el modo estricto, el servidor registra al arrancar cuáles de estas capacidades recibió un plugin sin una concesión.
 
 ## Versiones {#versions}
 
-La ABI está en la versión 1.22. Un plugin compilado para `calcite_v1` carga en cualquier Calcite con la versión mayor 1 de la ABI: el servidor solo comprueba la versión mayor de `api_version`, así que `"1.0"` es correcto para todos los plugins. Las versiones menores solo añaden funciones, eventos y proveedores, y la referencia indica en qué versión llegó cada uno. En un servidor más antiguo, una función más nueva devuelve `unsupported`, así que un plugin comprueba `has_feature` o `abi_version` antes de depender de una. Los identificadores se resuelven por nombre al cargar, nunca se incrustan al compilar, así que los plugins siguen funcionando tras las actualizaciones de Minecraft.
+La ABI está en la versión 1.22. Un plugin compilado para `calcite_v1` carga en cualquier Calcite con la versión mayor 1 de la ABI: el servidor solo comprueba la versión mayor de `api_version`. La tienda de plugins rechaza un plugin WASM que llame a una función más nueva que su `api_version`, así que indica la versión en la que llegó la más nueva que uses. Las versiones menores solo añaden funciones, eventos y proveedores, y la referencia indica en qué versión llegó cada uno. En un servidor más antiguo, una función más nueva devuelve `unsupported`, así que un plugin comprueba `has_feature` o `abi_version` antes de depender de una. Los identificadores se resuelven por nombre al cargar, nunca se incrustan al compilar, así que los plugins siguen funcionando tras las actualizaciones de Minecraft.
 
 ## Estado {#status}
 
