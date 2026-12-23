@@ -236,6 +236,10 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_dig_abort"` | não | `player`, `pos`, `item`? |
 | `"player_release_item"` | não | `player`, `hand`, `item`, `ticks` |
 | `"player_step"` | sim | `player`, `pos` |
+| `"player_bed"` | sim | `player`, `world`, `pos`, `what`, `result` |
+| `"player_fish"` | sim | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
+| `"player_food"` | sim | `player`, `food`*, `item`?, `why` |
+| `"player_toggle"` | sim | `player`, `what`, `on` |
 | `"client_payload"` | não | `player`, `channel`, `payload` |
 | `"client_channels"` | não | `player`, `channels`, `added` |
 | `"client_options"` | não | `player`, `options`, `before` |
@@ -428,7 +432,10 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sim | `entity`, `reason` |
+| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_shear"` | sim | `player`, `entity`, `item`, `hand` |
+| `"entity_shoot"` | sim | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
+| `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | não | `entity`, `reason` |
 | `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | não | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
@@ -441,7 +448,8 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"player_equipment_changed"` | não | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | não | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | sim | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
+| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
+| `"explosion_blocks"` | sim | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*? |
 | `"portal_use"` | sim | `entity`, `from`, `to` |
 

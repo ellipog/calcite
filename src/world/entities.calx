@@ -3088,6 +3088,9 @@ pub struct Entities {
     // Whether what's taken away now is unloaded, `UNLOADED_TO_CHUNK` or `UNLOADED_WITH_PLAYER`,
     // which notes no dismounts, `unload` (CAL-518).
     unloading: bool = false
+    // The entity plugins are being told of before it's added, here already but seen by nobody
+    // (CAL-2835).
+    expected: i32? = none
     /// The players riding what a command took within its level, in the order it took them, for
     /// the network to take along (CAL-492).
     pub riders_taken: List<RiderTaken> = List<RiderTaken>()
@@ -8852,6 +8855,10 @@ impl Entities {
     pub fn add_falling_fast(mut self, p: own FallingBlock) {
         let id = p.body.id
         let key = section_key(p.body.x, p.body.y, p.body.z)
+        if self.expected == some(id) {
+            self.put_new(id, key, Entity.Falling(p))
+            return
+        }
         let place = self.home.len()
         if p.body.removed or self.by_uuid.contains(p.body.uuid) {
             self.uuids_untold = true
@@ -9566,7 +9573,68 @@ impl Entities {
         let Entity.Knot(k) = slot.value else return none
         return some(k.body.copy())
     }
+    /// Puts `e` here before it's added, for plugins to be told of it (CAL-2835, D2585): it can be found
+    /// and changed, but it has no tracker yet, so nobody is sent it. Adding it then puts it in this
+    /// place as it is by then, and `refuse` takes it away again.
+    pub fn expect(mut self, e: own Entity) {
+        let id = id_of(e)
+        let b = body_of(e)
+        self.put_new(id, section_key(b.x, b.y, b.z), e)
+        self.expected = some(id)
+    }
+
+    /// Whether `id` is what plugins were told of, `expect`, and isn't added yet.
+    pub fn expects(self, id: i32) -> bool {
+        return self.expected == some(id)
+    }
+
+    /// The entity `id` as plugins that were told of it left it, or none where one took it away.
+    pub fn as_left(self, id: i32) -> Entity? {
+        if not self.at.contains(id) { return none }
+        let i = self.at[id]
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        if removed_of(row.value!) { return none }
+        return some(row.value!.copy())
+    }
+
+    /// Takes the entity `id`, which a plugin kept from being added, away again as if it had never been.
+    pub fn refuse(mut self, id: i32) {
+        self.expected = none
+        if not self.at.contains(id) { return }
+        let was = self.unloading
+        let gone = self.gone.len()
+        self.unloading = true
+        self.remove(id)
+        self.unloading = was
+        // Nobody was sent it, so nobody is told it's gone.
+        if self.gone.len() == gone + 1 {
+            _ = self.gone.pop()
+            _ = self.gone_after.pop()
+            _ = self.gone_shown.pop()
+        }
+        _ = self.gone_names.remove(id)
+        _ = self.raiders_left.remove(id)
+        _ = self.items_gone.remove(id)
+    }
+
+    // The entity `e`, expected here, in its place as it's added.
+    fn put_expected(mut self, id: i32, key: i64, e: own Entity) {
+        let i = self.at[id]
+        if let old = self.section_of.get(id) { self.out_of_section(id, old) }
+        if not body_of(e).passengers.is_empty() { self.now_carries(id) }
+        self.hot[i] = hot_of_entity(e)
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(e))
+        self.into_section(id, key)
+    }
+
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
+        if self.expected == some(id) {
+            self.expected = none
+            if self.at.contains(id) {
+                self.put_expected(id, key, e)
+                return
+            }
+        }
         // A warden among the wardens here, whom what's taken out tells why (CAL-1206), plus
         // incremental per-kind indices so tick-hot lookups never scan every store.
         let (is_mob, warden, is_cat, is_chicken, is_cart, is_arrow, is_creaking, is_copper_golem, is_iron_golem) = match e {
@@ -37188,6 +37256,32 @@ fn box_stand(s: own ArmorStand) -> Box<ArmorStand?> {
 fn unbox_stand(bx: own Box<ArmorStand?>) -> ArmorStand {
     var b = bx
     return b.value.take() ?? panic("empty stand")
+}
+
+/// The mob `m` as an entity, and an entity as the mob it is, for what's told of before it's added
+/// (CAL-2835).
+pub fn mob_entity(m: own Mob) -> Entity {
+    return Entity.Mob(box_mob(m))
+}
+
+pub fn entity_mob(e: own Entity) -> Mob? {
+    if let Entity.Mob(bx) = e { return some(unbox_mob(bx.copy())) }
+    return none
+}
+
+pub fn stand_entity(s: own ArmorStand) -> Entity {
+    return Entity.Stand(box_stand(s))
+}
+
+pub fn entity_stand(e: own Entity) -> ArmorStand? {
+    if let Entity.Stand(bx) = e { return some(unbox_stand(bx.copy())) }
+    return none
+}
+
+/// The ID, the type's name and the place of `e`.
+pub fn entity_spot(e: Entity) -> (i32, String, f64, f64, f64) {
+    let b = body_of(e)
+    return (b.id, type_name_of(e), b.x, b.y, b.z)
 }
 
 // Stage & pause state for zero-move in-place mob ticking inside `Box<Entity?>` (CAL-589).

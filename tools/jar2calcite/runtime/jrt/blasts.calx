@@ -1,0 +1,148 @@
+module jrt.blasts
+
+import jrt.base.{NULL, Ref}
+import jrt.bodies.{Unborn, merged, tag_of}
+import jrt.classes.{BLOCK_EXPLODE_EVENT, ENTITY_EXPLODE_EVENT, EXPLOSION_PRIME_EVENT, EXPLOSION_RESULT}
+import jrt.enums_bukkit.{known}
+import jrt.events.{new_event}
+import jrt.game.{listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.ids.{uuid_from_text}
+import jrt.entities.{uuid_of}
+import jrt.locations.{new_location}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{block_x, block_y, block_z, new_block, world_ref}
+import std.nbt.{Tag}
+
+// Explosions. The server asks twice: before anyone is hurt, which is where Bukkit's event of something
+// that's primed goes, and before the blocks break, which is where the one with the list of them goes.
+// TNT and end crystals are out of the world by then, and Bukkit's events have them all the same.
+
+// Whoever exploded, and whether they're gone, or `none` for an explosion that's nobody's. One that's gone
+// is there for as long as the listeners run.
+fn exploder(vm: mut Vm, e: Happening) -> (Uuid, bool)? {
+    let kind = e.text("source") ?? ""
+    if kind.is_empty() {
+        return none
+    }
+    if let who = e.entity(vm, "entity") {
+        return some((who, false))
+    }
+    let text = vm.new_text(e.text("uuid") ?? "")
+    let ok(id_ref) = uuid_from_text(mut vm, text) else return none
+    let ok(who) = uuid_of(vm, id_ref) else return none
+    let world = e.world(vm, "world") else return none
+    let (x, y, z) = e.point("center") else return none
+    var tag = tag_of("Pos", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    let actor = e.tag("actor") ?? Tag.End
+    if let by = actor.get("uuid") {
+        // What TNT saves of whoever lit it.
+        tag = merged(tag, tag_of("owner", by.copy()))
+    }
+    vm.host.unborn.push(Unborn { id: who, kind: kind, world: world, tag: tag })
+    return some((who, true))
+}
+
+fn forget(vm: mut Vm, who: Uuid) {
+    if let at = vm.host.unborn.position(|u| u.id == who) {
+        _ = vm.host.unborn.swap_remove(at)
+    }
+}
+
+//@on explosion org/bukkit/event/entity/ExplosionPrimeEvent
+pub fn primed(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let (who, is_gone) = exploder(mut vm, e) else return
+    let entity = entity_ref(mut vm, who)
+    if entity != NULL {
+        let event = new_event(mut vm, EXPLOSION_PRIME_EVENT, entity)
+        let had = f32.nearest(e.decimal("power") ?? 0.0)
+        vm.put_f(event, 2, had)
+        vm.put_i(event, 3, int(e.flag("fire")))
+        if tell(mut vm, event) {
+            reply.cancel()
+        } else if vm.peek_f(event, 2) != had {
+            reply.set("power", Tag.Float(vm.peek_f(event, 2).max(0.0)))
+        }
+    }
+    if is_gone {
+        forget(mut vm, who)
+    }
+}
+
+//@on explosion_blocks org/bukkit/event/entity/EntityExplodeEvent org/bukkit/event/block/BlockExplodeEvent
+pub fn blown(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let id = e.world(vm, "world") else return
+    let (x, y, z) = e.point("center") else return
+    let world = world_ref(mut vm, id)
+    if world == NULL {
+        return
+    }
+    let said = e.tag("blocks") ?? Tag.End
+    var each: List<Ref> = []
+    var had: List<(i32, i32, i32)> = []
+    if let List(all) = said {
+        for t in all {
+            if let IntArray(p) = t {
+                if p.len() == 3 {
+                    let block = new_block(mut vm, world, p[0], p[1], p[2])
+                    each.push(block)
+                    had.push((p[0], p[1], p[2]))
+                }
+            }
+        }
+    }
+    let list = vm.new_list(each)
+    let by = exploder(mut vm, e)
+    var event = NULL
+    if let (who, _) = by {
+        let entity = entity_ref(mut vm, who)
+        if entity != NULL {
+            event = new_event(mut vm, ENTITY_EXPLODE_EVENT, entity)
+            let at = new_location(mut vm, world, (x, y, z), 0.0, 0.0)
+            vm.put_r(event, 4, at)
+        }
+    }
+    if event == NULL {
+        let block = new_block(mut vm, world, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        event = new_event(mut vm, BLOCK_EXPLODE_EVENT, block)
+    }
+    let result = known(mut vm, EXPLOSION_RESULT, match e.text("effect") ?? "" {
+        "destroy_with_decay" => "DESTROY_WITH_DECAY",
+        "trigger" => "TRIGGER_BLOCK",
+        _ => "DESTROY",
+    })
+    vm.put_r(event, 2, result)
+    vm.put_r(event, 3, list)
+    let kept = f32.nearest(e.decimal("yield") ?? 1.0)
+    vm.put_f(event, 2, kept)
+    let is_off = tell(mut vm, event)
+    if let (who, is_gone) = by {
+        if is_gone {
+            forget(mut vm, who)
+        }
+    }
+    if is_off {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_f(event, 2)
+    if now != kept {
+        reply.set("yield", Tag.Float(if now > 0.0 { now } else { 0.0 }))
+    }
+    var left: List<(i32, i32, i32)> = []
+    for block in listed(vm, vm.peek_r(event, 3)) {
+        if block == NULL {
+            continue
+        }
+        let ok(bx) = block_x(vm, block) else continue
+        let ok(by_y) = block_y(vm, block) else continue
+        let ok(bz) = block_z(vm, block) else continue
+        left.push((bx, by_y, bz))
+    }
+    if left != had {
+        reply.set("blocks", Tag.List(left.map(|p| Tag.IntArray([p.0, p.1, p.2]))))
+    }
+}

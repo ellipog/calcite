@@ -345,7 +345,7 @@ import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.explosion.{Blown, Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
+import world.explosion.{Blown, Calculator, Cause, Explosion, Interaction as BlastEffect, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -465,7 +465,10 @@ import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN,
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
 import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
-import plugin.abi_v1.{EVENT_EXPLOSION}
+import plugin.abi_v1.{EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS}
+import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_TOGGLE}
+import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
+import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
@@ -561,6 +564,9 @@ const RAY_FILL: i32 = 2
 /// The most blocks hidden from a player sent them as their chunk's packet sent them a tick, in
 /// reply to their digs, uses and picks (D2490).
 const RESTATE_MOST: i32 = 64
+/// How many blocks from an explosion's middle, each way across, plugins may have it break one its
+/// rays didn't reach (CAL-2835).
+const BLAST_ADDS: i32 = 32
 /// With `ray`'s far range: how many sections a tick a player's reach may have looked up of those
 /// it found to show or hide, and send, so a join or a fast flight, whose first walk may name
 /// thousands, is spread over ticks; and how many ticks a section whose chunk's packet hasn't told
@@ -9572,6 +9578,48 @@ fn attribute_act(attributes: mut Attributes, a: u32, m: JavaHashMap<String, Tag>
     return STATUS_OK
 }
 
+// Who shoots what comes into a level next, with what, and how hard: `entity_shoot` (CAL-2835).
+struct ShotAsk {
+    by: i32
+    weapon: Tag
+    ammo: Tag
+    hand: i32
+    force: f32
+}
+
+// The handle of the player who casts the hook that comes into a level next, and the hand they do it
+// with: `player_fish`.
+struct CastAsk {
+    player: u64
+    hand: i32
+}
+
+// What `player_fish` says of the player `player` and the hook `id`.
+fn fish_fields(player: u64, id: i32, state: str, caught: u64?, xp: i32, hand: i32) -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+    fields.insert(String("hook"), Tag.Long(i64.wrap(mob_handle(id))))
+    fields.insert(String("state"), Tag.Str(String(state)))
+    if let what = caught { fields.insert(String("caught"), Tag.Long(i64.wrap(what))) }
+    fields.insert(String("xp"), Tag.Int(xp))
+    fields.insert(String("hand"), Tag.Int(hand))
+    return fields
+}
+
+// Which of `SpawnReason` the word `why` is.
+fn spawn_reason(why: str) -> u32 {
+    return match why {
+        "natural" => SPAWN_REASON_NATURAL,
+        "spawner" | "trial_spawner" => SPAWN_REASON_SPAWNER,
+        "spawner_egg" | "dispense_egg" => SPAWN_REASON_SPAWN_EGG,
+        "breeding" => SPAWN_REASON_BREEDING,
+        "command" => SPAWN_REASON_COMMAND,
+        "custom" => SPAWN_REASON_PLUGIN,
+        "infection" | "cured" | "drowned" | "frozen" | "piglin_zombified" | "lightning" | "metamorphosis" | "sheared" => SPAWN_REASON_CONVERSION,
+        _ => SPAWN_REASON_OTHER,
+    }
+}
+
 // The string `key` holds in `m`, where it holds one.
 fn text_field(m: JavaHashMap<String, Tag>, key: str) -> String? {
     if not m.contains(key) {
@@ -11549,8 +11597,23 @@ pub struct Network {
     // the plugins to be told of once it's over: the world, the place, and whether they're new
     // (CAL-2839).
     loading_for_plugin: bool = false
+    // Why the entity that's added next comes, in the words of `entity_spawn`, and why the one being
+    // added now does; whether it's a plugin's; and whether what's added is back rather than new, as
+    // from another dimension, so no plugin is asked (CAL-2835, D2585).
+    spawn_why: str = ""
+    spawning: str = ""
+    plugin_spawns: bool = false
+    spawns_hushed: bool = false
+    // The player out of the connections who throws, shoots or puts down what's added now, back among
+    // them while plugins are asked of it (CAL-2835).
+    spawn_lent: Box<Connection?>? = none
+    // Who shoots what's added next, and with what, and the player who casts it, `player_fish`.
+    shot_asked: ShotAsk? = none
+    cast_asked: CastAsk? = none
     // Whether a plugin that deals the hurt that's going on told its listeners of it itself (CAL-2835).
     hurt_told: bool = false
+    // Whether a plugin called off the explosion that was made last, `explosion` (CAL-2835).
+    blast_off: bool = false
     // How long the pass such a call makes may wait.
     plugin_waits: u64? = none
     late_loads: List<(usize, ChunkPos, bool)> = []
@@ -29882,7 +29945,7 @@ impl Network {
                                         }
                                         made.reverse()
                                         while let m = made.pop() {
-                                            self.add_mob(d, m)
+                                            self.add_mob_as(d, m, "natural")
                                         }
                                         let (n2, r2) = self.lend_spawning_state(d, mut maker)
                                         natural = n2
@@ -30116,7 +30179,7 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         self.put_entities(d, maker.entities.take()!)
-        for mob in maker.made { self.add_mob(d, mob.copy()) }
+        for mob in maker.made { self.add_mob_as(d, mob.copy(), "natural") }
         return some(traders)
     }
 
@@ -30154,7 +30217,7 @@ impl Network {
         let trader = made
         let (tx, tz) = (i32.saturate(trader.living.body.x.floor()), i32.saturate(trader.living.body.z.floor()))
         let holder = Held { id: trader.living.body.id, uuid: trader.living.body.uuid }
-        self.add_mob(d, trader)
+        self.add_mob_as(d, trader, "natural")
         for s in sounds {
             self.play_item_sound(d, s)
         }
@@ -30171,7 +30234,7 @@ impl Network {
             let (lx, ly, lz) = near
             let (llama, heard) = self.event_mob(d, TRADER_LLAMA, llama_kind_id, lx, ly, lz) else continue
             let llama_id = llama.living.body.id
-            self.add_mob(d, llama)
+            self.add_mob_as(d, llama, "natural")
             for s in heard {
                 self.play_item_sound(d, s)
             }
@@ -30410,7 +30473,7 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         for m in maker.made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "natural")
         }
     }
 
@@ -30534,7 +30597,7 @@ impl Network {
         // A chicken a baby took up given its rider, `startRiding` (D709).
         self.seat_boarded(d, mut maker)
         for m in maker.made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "village_invasion")
         }
     }
 
@@ -30582,7 +30645,7 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         for m in maker.made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "patrol")
         }
     }
 
@@ -30608,7 +30671,7 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         for m in maker.made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "natural")
         }
     }
 
@@ -30678,7 +30741,7 @@ impl Network {
             self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
         }
         for m in made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "natural")
         }
     }
 
@@ -30922,7 +30985,7 @@ impl Network {
             }
             self.seat_boarded(d, mut turn.maker.value)
             for m in turn.maker.value.made {
-                self.add_mob(d, m.copy())
+                self.add_mob_as(d, m.copy(), "natural")
             }
         }
         while let done_turn = turns.pop() {
@@ -31012,7 +31075,7 @@ impl Network {
             self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
         }
         for m in made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "natural")
         }
     }
 
@@ -31796,7 +31859,7 @@ impl Network {
                     boarded_vehicles.push(v)
                 }
             }
-            self.add_mob(d, mob)
+            self.add_mob_as(d, mob, "nether_portal")
         }
         // `NetherPortalBlock.randomTick`: `if (vehicle != null) vehicle.setPortalCooldown()`,
         // including an existing nearby chicken mounted via `maker.boarded` (CAL-1472).
@@ -44410,7 +44473,9 @@ impl Network {
         if self.plugin_world_handle(d) != order.world { return }
         if let EntityAction.Spawn(spawn) = order.action {
             let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
+            self.plugin_spawns = true
             self.spawned([spawn.copy()])
+            self.plugin_spawns = false
             self.levels[d].end_cause(was)
             return
         }
@@ -45321,6 +45386,11 @@ impl Network {
 
     // What a plugin's call reads of the world as it is.
     fn plugin_look(mut self, entity: u64, what: String, with: Tag) -> LiveAnswer {
+        if what == "get_heard" {
+            // Whether plugins listen to what an explosion does, so one of a plugin's waits.
+            let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
+            return LiveAnswer.Done(Tag.Byte(if is_heard { 1 } else { 0 }))
+        }
         if what == "get_ray" or what == "get_near" {
             let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
             if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
@@ -47960,6 +48030,13 @@ impl Network {
     // each pearl's under `.ender_pearls[i]`, as `childrenListOrEmpty` reports them (CAL-830): what
     // isn't a list, an element that isn't a compound, and a dimension that doesn't read.
     fn spawn_saved_pearls(mut self, con: mut Connection) {
+        let was = self.spawns_hushed
+        self.spawns_hushed = true
+        self.put_saved_pearls(mut con)
+        self.spawns_hushed = was
+    }
+
+    fn put_saved_pearls(mut self, con: mut Connection) {
         let data = con.player.data.copy() else return
         if not data.contains("ender_pearls") {
             return
@@ -55931,6 +56008,7 @@ impl Network {
         }
         var last_brush_state: u32? = none
         var last_brush_val = false
+        let asks = self.asks_of_spawn()
         let dropped_count = drops.len()
         let dropping_was = self.levels[d].changes.cause.copy()
         while let (dropped, before) = drops.pop() {
@@ -55949,6 +56027,13 @@ impl Network {
                     sent += 1
                 }
                 md_fast_stale = true
+            }
+            // Where plugins are asked of each, they're added one by one, with the level's entities in.
+            if asks {
+                let tells = if let Dropped.Tnt(_) = dropped { true } else { heard_at_once(dropped) }
+                _ = self.make_drop(d, dropped, none)
+                if tells { self.send_level_events(d) }
+                continue
             }
             match dropped {
                 Dropped.Tnt(p) => {
@@ -62699,9 +62784,11 @@ impl Network {
         // It as what makes a game event as it's broken, `onBrokenAfterFall`'s (CAL-698): itself,
         // as it was, where it went into the End or out of it as it landed (CAL-707).
         var by = es.list.event_source(id)
-        let p = match es.list.lend_falling(id) {
+        var away = false
+        var p = match es.list.lend_falling(id) {
             some(lent) => lent,
             none => {
+                away = true
                 let left = es.list.fell_away_of(id) else return es
                 by = EventSource { id: id, uuid: some(left.body.uuid) }
                 self.item_gone(mut es, d, id)
@@ -62771,6 +62858,14 @@ impl Network {
             // Only in water that's a source, `getFluidState(pos).isSourceOfType(Fluids.WATER)` (CAL-1137).
             if current != 0u32 and f.has(state, String("waterlogged")) and f.is_source_of(current, WATER_FLUID) {
                 placed = f.try_bool(state, String("waterlogged"), true)
+            }
+            if not away and self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) {
+                es.list.give_back_falling(p)
+                let (back, may) = self.change_let(es, d, id, fell.at, placed)
+                es = back
+                if not may { return self.falling_gone(es, d, id) }
+                let again = es.list.lend_falling(id) else return es
+                p = again
             }
             let lent_maps = self.maps_acquire(d)
             self.entities[d] = some(Box(some(es)))
@@ -63050,7 +63145,7 @@ impl Network {
             return es
         }
         let (x, y, z) = at
-        if self.dry == none {
+        if self.dry == none and not self.asks_of_spawn() {
             let id = self.take_entity_id()
             let seed = self.entity_seed(id)
             var e = ItemEntity.new(id, seed, x, y, z, item_stack(name))
@@ -63367,7 +63462,7 @@ impl Network {
             Shown.Worn(slots) => return self.shown_worn(es, d, id, slots),
             Shown.Raided(shown) => return self.shown_raided(es, d, id, shown),
             Shown.RaidRecruit(b) => return self.shown_raid_recruit(es, d, id, b),
-            Shown.Grazed(g) => return self.shown_grazed(es, d, g),
+            Shown.Grazed(g) => return self.shown_grazed(es, d, id, g),
             Shown.Lit(shown) => return self.shown_lit(es, d, shown),
             Shown.Plate(shown) => return self.shown_plate(es, d, shown),
             Shown.Tripwire(shown) => return self.shown_tripwire(es, d, shown),
@@ -63413,7 +63508,7 @@ impl Network {
             Shown.ChestItems(shown) => return self.shown_chest_items(es, d, id, shown),
             Shown.Opened(shown) => return self.shown_opened(es, d, id, shown),
             Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
-            Shown.Broke(shown) => return self.shown_broke(es, d, shown),
+            Shown.Broke(shown) => return self.shown_broke(es, d, id, shown),
             Shown.Trampled(shown) => return self.shown_trampled(es, d, id, shown),
             Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown),
             Shown.ChangedBlock => return self.shown_changed_block(es, d, id),
@@ -64026,9 +64121,21 @@ impl Network {
         self.send_level_events(d)
         self.put_entities(d, es)
         self.going_off(d, id, true)
+        self.blast_off = false
+        let is_creeper = not c.sulfur
         self.creeper_explodes(d, id, c)
         self.going_off(d, id, false)
         var all = self.take_entities(d)
+        if self.blast_off and is_creeper {
+            // A plugin called it off, so it's here still, and unlit (CAL-2835).
+            self.blast_off = false
+            if let lent = all.list.lend_mob(id) {
+                var creeper = lent
+                creeper.unlight()
+                all.list.give_back_mob(creeper)
+            }
+            return all
+        }
         _ = all.track_remove(id)
         let seen = match all.trackers.remove(id) {
             some(tr) => tr.seen_by.copy(),
@@ -64824,10 +64931,12 @@ impl Network {
 
     // `show_one`'s `Shown.Grazed`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_grazed(mut self, es: own LevelEntities, d: usize, g: Grazed) -> LevelEntities {
+    fn shown_grazed(mut self, es: own LevelEntities, d: usize, id: i32, g: Grazed) -> LevelEntities {
         self.send_level_events(d)
         if self.world.mob_griefing {
             self.put_entities(d, es)
+            let to = if g.whole { 0u32 } else { self.state_named(d, "minecraft:dirt") }
+            if not self.change_let_here(d, id, (g.x, g.y, g.z), to) { return self.take_entities(d) }
             let navigation = self.begin_block_navigation(d)
             self.levels[d].graze(g)
             _ = self.end_block_navigation(d, navigation)
@@ -65320,19 +65429,22 @@ impl Network {
         self.send_level_events(d)
         // Its `BLOCK_DESTROY` made by the enderman (CAL-1406).
         let by = es.list.event_source(id)
+        let (back, may) = self.change_let(es, d, id, shown, 0u32)
+        var all = back
+        if not may { return all }
         if let state = self.levels[d].take_block(x, y, z, by) {
             var tag: Tag? = none
             if let codecs = self.items {
                 tag = codecs.state_tag(state)
             }
-            if let lent = es.list.lend_mob(id) {
+            if let lent = all.list.lend_mob(id) {
                 var mob = lent
                 mob.set_carried(some(state), tag)
-                es.list.give_back_mob(mob)
+                all.list.give_back_mob(mob)
             }
         }
         self.send_level_events(d)
-        return es
+        return all
     }
 
     // `show_one`'s `Shown.Door`, in a function of its own, so its locals aren't in a debug
@@ -65402,7 +65514,7 @@ impl Network {
         self.send_level_events(d)
         self.put_entities(d, es)
         for m in self.reinforcements(d, id, t, none, none) {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "reinforcements")
         }
         return self.take_entities(d)
     }
@@ -65550,13 +65662,14 @@ impl Network {
 
     // `show_one`'s `Shown.Broke`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_broke(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32)) -> LevelEntities {
+    fn shown_broke(mut self, es: own LevelEntities, d: usize, id: i32, shown: (i32, i32, i32)) -> LevelEntities {
         let (x, y, z) = shown
         // A door a mob broke, `BreakDoorGoal.tick`: removed, its other half broken by its
         // shape's update, `destroyBlock`, and that half's drop added then and there, at
         // once seen, `addFreshEntity`, before the goal's crash and breaking (CAL-586).
         self.send_level_events(d)
         self.put_entities(d, es)
+        if not self.change_let_here(d, id, shown, 0u32) { return self.take_entities(d) }
         let scope = self.begin_block_navigation(d)
         self.levels[d].break_door(x, y, z)
         _ = self.end_block_navigation(d, scope)
@@ -65575,7 +65688,10 @@ impl Network {
         self.send_level_events(d)
         if trampled and self.world.mob_griefing {
             let by = es.list.event_source(id)
-            return self.trample(es, d, x, y, z, by)
+            let dirt = self.state_named(d, "minecraft:dirt")
+            let (all, may) = self.change_let(es, d, id, (x, y, z), dirt)
+            if not may { return all }
+            return self.trample(all, d, x, y, z, by)
         }
         return es
     }
@@ -66095,6 +66211,7 @@ impl Network {
         let ravager = es.list.event_source(id)
         self.put_entities(d, es)
         for (x, y, z) in leaves {
+            if not self.change_let_here(d, id, (x, y, z), 0u32) { continue }
             // The ravager what each one's drops read as `THIS_ENTITY` (CAL-678).
             self.lend_breaker(d, id, x, y, z)
             let navigation = self.begin_block_navigation(d)
@@ -66117,6 +66234,7 @@ impl Network {
         self.send_level_events(d)
         let by: EventSource? = if by_it { some(es.list.event_source(id)) } else { none }
         self.put_entities(d, es)
+        if not self.change_let_here(d, id, (x, y, z), 0u32) { return self.take_entities(d) }
         // It what the block's drops read as `THIS_ENTITY`, where it broke it (CAL-678).
         if by_it {
             self.lend_breaker(d, id, x, y, z)
@@ -66156,7 +66274,7 @@ impl Network {
         for bz in z - width..=z + width {
             for by in y..=y + height {
                 for bx in x - width..=x + width {
-                    if self.levels[d].wither_breaks(bx, by, bz, immune) and not self.levels[d].guarded(CAUSE_WITHER, bx, by, bz, some((x, y, z))) {
+                    if self.levels[d].wither_breaks(bx, by, bz, immune) and not self.levels[d].guarded(CAUSE_WITHER, bx, by, bz, some((x, y, z))) and self.change_let_here(d, id, (bx, by, bz), 0u32) {
                         // The wither what each one's drops read as `THIS_ENTITY` (CAL-678),
                         // and the world's maps lent for a container's loot rolled as it
                         // breaks (CAL-911).
@@ -66269,6 +66387,12 @@ impl Network {
                 let by = all.list.event_source(id)
                 let unit = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 }
                 let clear = not all.list.any_but_players(unit, id) and not self.player_meets(d, unit)
+                // Only one it would leave is asked about: into air, onto something.
+                if clear and (self.levels[d].state_here(x, y, z) ?? 1u32) == 0u32 and (self.levels[d].state_here(x, y - 1, z) ?? 0u32) != 0u32 {
+                    let (back, may) = self.change_let(all, d, id, shown, carried)
+                    all = back
+                    if not may or not all.list.is_mob(id) { return all }
+                }
                 let (next, placed) = self.leave_block_with_navigation(all, d, carried, shown, clear, by)
                 all = next
                 if placed {
@@ -71827,7 +71951,7 @@ impl Network {
                 }
             }
             for m in made {
-                self.add_mob(d, m.copy())
+                self.add_mob_as(d, m.copy(), "trial_spawner")
             }
         } else {
             group[0] = (ReadEntity.Mob(main.copy()), none)
@@ -73923,7 +74047,7 @@ impl Network {
                 if m.species == species and main < 0 {
                     main = m.living.body.id
                 }
-                self.add_mob(d, m.copy())
+                self.add_mob_as(d, m.copy(), "spawner")
             }
         } else {
             // With its passengers, each riding what it rides, all added where none's UUID is
@@ -74643,7 +74767,7 @@ impl Network {
         self.mob_facts = maker.facts.take()
         for m in maker.made {
             let id = m.living.body.id
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "raid")
             for (r, vehicle) in mounts {
                 if r == id {
                     var es = self.take_entities(d)
@@ -74756,7 +74880,7 @@ impl Network {
         self.mob_facts = maker.facts.take()
         for m in maker.made {
             let id = m.living.body.id
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "raid")
             for (r, vehicle) in mounts {
                 if r == id {
                     var es = self.take_entities(d)
@@ -76883,6 +77007,7 @@ impl Network {
         bolt.body.y_rot = yaw
         bolt.cause = cause
         let u = bolt.body.uuid
+        self.spawn_why = "trident"
         self.add_bolt(d, bolt)
         if let t = team {
             _ = self.put_on_team(Uuid.new(u.0, u.1).to_string(), t.copy())
@@ -76956,11 +77081,11 @@ impl Network {
         let id = mob.living.body.id
         let uuid = mob.living.body.uuid
         for m in maker.made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "enchantment")
         }
-        self.add_mob(d, mob)
+        self.add_mob_as(d, mob, "enchantment")
         for m in maker.riders {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "enchantment")
         }
         for s in sounds {
             self.play_item_sound(d, s)
@@ -78375,7 +78500,7 @@ impl Network {
         if let t = call {
             self.put_entities(d, all)
             for m in self.reinforcements(d, target, t, none, none) {
-                self.add_mob(d, m.copy())
+                self.add_mob_as(d, m.copy(), "reinforcements")
             }
             all = self.take_entities(d)
         }
@@ -80084,7 +80209,7 @@ impl Network {
             let (max_health, _) = player_maxes(con.player.attributes)
             self.heal_player(mut con, f32.nearest(amount), max_health, "magic")
         } else {
-            con.player.status.eat(strength + 1, 1.0f32)
+            self.feed(mut con, strength + 1, 1.0f32, none, "effect")
         }
         self.put_conn(slot, con)
         self.living_facts = some(lf)
@@ -80563,7 +80688,7 @@ impl Network {
     // particle where it's small, `isSmall`, and its sound played unless what it came from is
     // silent. First of all `EXPLODE` at its middle, made by what it came from (CAL-275).
     fn explode(mut self, d: usize, e: Explosion, source: Damage, look: BlastLook, silent: bool) {
-        if not self.levels[d].causing and not self.plugins_listen(EVENT_EXPLOSION) {
+        if not self.levels[d].causing and not self.plugins_listen(EVENT_EXPLOSION) and not self.plugins_listen(EVENT_EXPLOSION_BLOCKS) {
             self.explode_as(d, e, source, look, silent, none)
             return
         }
@@ -80624,19 +80749,10 @@ impl Network {
                     if state == 0u32 or f.is_air(state) { air.push(p) } else { solid.push(p) }
                 }
             }
-            var fields = JavaHashMap<String, Tag>()
-            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
-            fields.insert(String("center"), Tag.List([Tag.Double(e.x), Tag.Double(e.y), Tag.Double(e.z)]))
-            fields.insert(String("power"), Tag.Float(e.radius))
+            var fields = self.blast_fields(d, e, cause)
             fields.insert(String("blocks"), Tag.List(pos_tags(solid)))
             fields.insert(String("entities"), Tag.List(self.blast_handles(d, e)))
             fields.insert(String("cause"), Tag.Int(cause.kind))
-            fields.insert(String("source"), Tag.Str(cause.by.copy()))
-            if let (most, least) = cause.actor {
-                var who = JavaHashMap<String, Tag>()
-                who.insert(String("uuid"), Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
-                fields.insert(String("actor"), Tag.Compound(who))
-            }
             let outcome = self.located_region_event(d, EVENT_EXPLOSION, fields, mth_floor(e.x), mth_floor(e.z), none, 0)
             if outcome.cancelled { return none }
             if let Tag.Float(power) = outcome.field("power") {
@@ -80667,6 +80783,83 @@ impl Network {
             pending.place_count = pending.places.len()
         }
         return some(e.radius)
+    }
+
+    // What both of an explosion's events say of `e`: where it is, how strong, and what it came from,
+    // whose UUID it's known by where it's gone already (CAL-2835).
+    fn blast_fields(self, d: usize, e: Explosion, cause: ChangeCause) -> JavaHashMap<String, Tag> {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("center"), Tag.List([Tag.Double(e.x), Tag.Double(e.y), Tag.Double(e.z)]))
+        fields.insert(String("power"), Tag.Float(e.radius))
+        fields.insert(String("source"), Tag.Str(cause.by.copy()))
+        if let (most, least) = cause.actor {
+            var who = JavaHashMap<String, Tag>()
+            who.insert(String("uuid"), Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+            fields.insert(String("actor"), Tag.Compound(who))
+        }
+        var uuid = e.source_uuid
+        if let id = e.source {
+            if let box = self.entities[d] {
+                if let es = box.value {
+                    if let there = es.list.uuid_of(id) {
+                        uuid = some(there)
+                        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+                    }
+                }
+            }
+        }
+        if let (most, least) = uuid { fields.insert(String("uuid"), Tag.Str(Uuid.new(most, least).to_string())) }
+        return fields
+    }
+
+    // Plugins' `explosion_blocks` about the blocks the explosion `e` of the level `d` breaks,
+    // `pending`, once it has hurt what it reached: the blocks they leave and how much of what those
+    // drop is kept, `Explosion.kept`. False where one cancels it (CAL-2835).
+    fn blast_breaks(mut self, d: usize, f: Facts, e: mut Explosion, cause: ChangeCause, pending: mut ExpPending) -> bool {
+        let effect = match e.interaction {
+            BlastEffect.Keep => return true,
+            BlastEffect.Destroy => "destroy",
+            BlastEffect.DestroyWithDecay => "destroy_with_decay",
+            BlastEffect.Trigger => "trigger",
+        }
+        var solid = List<BlockPos>()
+        var air = List<BlockPos>()
+        for p in pending.positions() {
+            let state = self.levels[d].state_here(p.x, p.y, p.z) ?? 0u32
+            if state == 0u32 or f.is_air(state) { air.push(p) } else { solid.push(p) }
+        }
+        let part = if e.interaction == BlastEffect.DestroyWithDecay and e.radius > 1.0f32 { 1.0f32 / e.radius } else { 1.0f32 }
+        var fields = self.blast_fields(d, e, cause)
+        fields.insert(String("blocks"), Tag.List(pos_tags(solid)))
+        fields.insert(String("effect"), Tag.Str(String(effect)))
+        fields.insert(String("yield"), Tag.Float(part))
+        let outcome = self.located_region_event(d, EVENT_EXPLOSION_BLOCKS, fields, mth_floor(e.x), mth_floor(e.z), none, 0)
+        if outcome.cancelled { return false }
+        if let Tag.Float(now) = outcome.field("yield") {
+            if now != part { e.kept = some(now) }
+        }
+        if not outcome.touched.contains("blocks") { return true }
+        let Tag.List(rows) = outcome.field("blocks") else return true
+        var seen = Set<BlockPos>()
+        var wanted = List<BlockPos>()
+        for row in rows {
+            let Tag.IntArray(at) = row else continue
+            if at.len() != 3 { continue }
+            let p = BlockPos { x: at[0], y: at[1], z: at[2] }
+            // One they put in has to be about here, in a chunk that's there.
+            if (p.x - mth_floor(e.x)).abs() > BLAST_ADDS or (p.z - mth_floor(e.z)).abs() > BLAST_ADDS { continue }
+            if self.levels[d].state_here(p.x, p.y, p.z) == none or seen.contains(p) { continue }
+            seen.insert(p)
+            wanted.push(p)
+        }
+        if wanted == solid { return true }
+        wanted.extend(air)
+        pending.places = wanted
+        pending.compact = false
+        pending.all_air = false
+        pending.place_count = pending.places.len()
+        return true
     }
 
     // Whether the entity is something a player puts up or leaves, where a guard refuses `cause`.
@@ -80739,6 +80932,7 @@ impl Network {
         if let laid = cause {
             let power = self.screen_blast(d, f, e, laid, mut pending, ask) else {
                 self.levels[d].clear_exp_cache()
+                self.blast_off = true
                 return
             }
             if ask { self.post_blast(d, f, e, by) }
@@ -80751,11 +80945,19 @@ impl Network {
                 _ = self.screen_blast(d, f, e, laid, mut pending, false)
             }
         }
-        let place_count = pending.place_count
         self.blast_entities(d, f, e, source, cause)
+        // One it set off, such as an end crystal's, may have been called off, and this one wasn't.
+        self.blast_off = false
         // Refresh cat/minecart snapshots after `blast_entities` may have killed or blasted sitting
         // cats or minecarts before `blow_block` notifies comparators (CAL-1472).
         self.refresh_entity_place(d)
+        if let laid = cause {
+            if self.plugins_listen(EVENT_EXPLOSION_BLOCKS) and not self.blast_breaks(d, f, mut e, laid, mut pending) {
+                self.levels[d].clear_exp_cache()
+                return
+            }
+        }
+        let place_count = pending.place_count
         if e.interacts() {
             let air_intact = pending.all_air and self.levels[d].block_edit_count() == pending.edits_before
             let resident = air_intact and self.levels[d].exp_pending_chunks_resident(pending)
@@ -82201,6 +82403,7 @@ impl Network {
             let interaction = self.world.explosions.interaction(Cause.Mob, self.world.mob_griefing)
             let e = Explosion { x: c.x, y: c.y, z: c.z, radius: c.radius, interaction: interaction, calculator: Calculator.Plain, source: some(id), indirect: some(c.uuid), mob_griefing: self.world.mob_griefing, source_wet: c.wet }
             self.explode(d, e, source, plain_look(), c.silent)
+            if self.blast_off { return }
         }
         if not c.effects.is_empty() {
             let cloud_id = self.take_entity_id()
@@ -82286,7 +82489,7 @@ impl Network {
     fn ooze(mut self, d: usize, id: i32, x: f64, y: f64, z: f64, near: Aabb) {
         var slimes = self.ooze_slimes(d, id, x, y, z, near)
         while not slimes.is_empty() {
-            self.add_mob(d, slimes.remove(0))
+            self.add_mob_as(d, slimes.remove(0), "potion_effect")
         }
     }
 
@@ -83328,7 +83531,7 @@ impl Network {
             self.levels[d].level_event(1026, hx, hy, hz, 0)
             self.send_level_events(d)
         }
-        self.add_mob(d, zv)
+        self.add_mob_as(d, zv, "infection")
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
         if pre_vehicle != none {
@@ -83624,7 +83827,7 @@ impl Network {
             self.levels[d].level_event(1027, fbx, fby, fbz, 0)
             self.send_level_events(d)
         }
-        self.add_mob(d, v)
+        self.add_mob_as(d, v, "cured")
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
         if let pv = pre_vehicle {
@@ -83764,7 +83967,8 @@ impl Network {
             self.levels[d].level_event(event, cx, cy, cz, 0)
             self.send_level_events(d)
         }
-        self.add_mob(d, c)
+        let why = if species == DROWNED { "drowned" } else if species == STRAY { "frozen" } else if species == ZOMBIFIED_PIGLIN or species == ZOGLIN { "piglin_zombified" } else { "default" }
+        self.add_mob_as(d, c, why)
         self.rode_in(d, rode, new_id)
         if mid_tick {
             // The hoglin's or piglin's `pushEntities` after its move, gone but going on (CAL-200): what it became,
@@ -83893,7 +84097,7 @@ impl Network {
         // A player riding it off it and on what it became (CAL-1119).
         let rode = self.rider_over(d, id, mut c)
         let pre_vehicle = self.pre_ride_vehicle(d, id, mut c)
-        self.add_mob(d, c)
+        self.add_mob_as(d, c, "lightning")
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
         if pre_vehicle != none {
@@ -83956,7 +84160,7 @@ impl Network {
         // paired with those who see it (CAL-422).
         self.send_level_events(d)
         let new_id = c.living.body.id
-        self.add_mob(d, c)
+        self.add_mob_as(d, c, "metamorphosis")
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
         // Its riders' game events, as `ConversionType.SINGLE` has them (CAL-1106).
@@ -84625,7 +84829,7 @@ impl Network {
         let fox = b.species == FOX
         var kept: Mob? = none
         if fox {
-            self.add_mob(d, baby)
+            self.add_mob_as(d, baby, "breeding")
         } else {
             kept = some(baby)
         }
@@ -84636,7 +84840,7 @@ impl Network {
             self.add_orb(d, ExperienceOrb.new(orb_id, orb_seed, b.x, b.y, b.z, b.orb), none)
         }
         if let later = kept {
-            self.add_mob(d, later)
+            self.add_mob_as(d, later, "breeding")
         }
     }
 
@@ -84766,7 +84970,7 @@ impl Network {
             self.mob_takes_components(d, mut baby, held_facts, parts)
             self.living_facts = some(held_facts)
         }
-        self.add_mob(d, baby)
+        self.add_mob_as(d, baby, "breeding")
         // Seen by the player who used the egg too, out of the connections as it is.
         self.item_sees(d, id, mut con)
         if b.species == FOX {
@@ -84899,7 +85103,7 @@ impl Network {
             }
         }
         let new_id = c.living.body.id
-        self.add_mob(d, c)
+        self.add_mob_as(d, c, "sheared")
         self.item_sees(d, new_id, mut con)
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
@@ -84938,7 +85142,7 @@ impl Network {
             }
         }
         let new_id = c.living.body.id
-        self.add_mob(d, c)
+        self.add_mob_as(d, c, "sheared")
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
         // Its riders' game events, as `ConversionType.SINGLE` has them (CAL-1106).
@@ -85026,7 +85230,7 @@ impl Network {
         baby.born_villager(kind)
         baby.set_age(-24000)
         baby.living.snap_to(b.x, b.y, b.z, 0.0f32, 0.0f32)
-        self.add_mob(d, baby)
+        self.add_mob_as(d, baby, "breeding")
         var es = self.take_entities(d)
         if es.trackers.contains(id) {
             self.send_to_seen(es.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: 12i8 }))
@@ -85086,7 +85290,7 @@ impl Network {
                 cube.set_age(start_age)
             }
             cube.team = self.convert_team(team.copy(), s.uuid, cube.living.body.uuid)
-            self.add_mob(d, cube)
+            self.add_mob_as(d, cube, "slime_split")
         }
     }
 
@@ -95070,6 +95274,268 @@ impl Network {
         self.arriving = false
     }
 
+    // Whether plugins are asked before what's added now comes into its level (CAL-2835, D2585): not of
+    // what was saved or generated with its chunk or its player, nor of what comes from another
+    // dimension, and not in the middle of a plugin's call.
+    fn asks_of_spawn(self) -> bool {
+        if self.arriving or self.spawns_hushed or self.dry != none { return false }
+        return self.plugins_listen(EVENT_ENTITY_SPAWN) or self.shot_asked != none or self.cast_asked != none
+    }
+
+    // `entity_spawn` of `e`, about to be added to the level `d`: as the plugins left it, or none where
+    // one kept it away or took it out. It's among the level's entities as they hear of it, seen by
+    // nobody, so its handle works as any other's.
+    fn spawn_let(mut self, d: usize, e: own Entity) -> Entity? {
+        let (id, kind, x, y, z) = entity_spot(e)
+        var es = self.take_entities_keep_compact(d)
+        es.list.expect(e)
+        self.put_entities(d, es)
+        let why = if self.plugin_spawns { "custom" } else if self.spawning == "" { "default" } else { self.spawning }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("reason"), Tag.Int(i32.wrap(spawn_reason(why))))
+        fields.insert(String("why"), Tag.Str(String(why)))
+        fields.insert(String("kind"), Tag.Str(kind))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        // The player who's out of the connections is back in for as long as the plugins hear of it.
+        var slot: usize? = none
+        if let bx = self.spawn_lent.take() {
+            if let con = bx.value {
+                let at = con.conn.slot()
+                if at < self.connections.len() and self.connections[at] == none { slot = some(at) }
+            }
+            if let at = slot { self.connections[at] = some(bx) } else { self.spawn_lent = some(bx) }
+        }
+        let (cx, cz) = (mth_floor(x), mth_floor(z))
+        var refused = false
+        if let shot = self.shot_asked.take() { refused = not self.shot_let(d, id, shot, (cx, cz)) }
+        if let cast = self.cast_asked.take() { refused = refused or not self.cast_let(d, id, cast, (cx, cz)) }
+        if not refused and self.plugins_listen(EVENT_ENTITY_SPAWN) {
+            let outcome = self.located_region_event(d, EVENT_ENTITY_SPAWN, fields, cx, cz, none, 0, [(cx >> 4, cz >> 4)])
+            refused = outcome.cancelled
+        }
+        if let at = slot { self.spawn_lent = self.connections[at].take() }
+        es = self.take_entities_keep_compact(d)
+        var left: Entity? = none
+        if not refused { left = es.list.as_left(id) }
+        if left == none { es.list.refuse(id) }
+        self.put_entities(d, es)
+        return left
+    }
+
+    // `entity_shoot` of the projectile `id` that `shot` says who shoots, in the level `d` at the block
+    // column `at`: whether it goes.
+    fn shot_let(mut self, d: usize, id: i32, shot: ShotAsk, at: (i32, i32)) -> bool {
+        let by = self.entity_interact_handle(shot.by) else return true
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(by)))
+        fields.insert(String("projectile"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("weapon"), bundle_unmarked(shot.weapon).0)
+        fields.insert(String("ammo"), bundle_unmarked(shot.ammo).0)
+        fields.insert(String("hand"), Tag.Int(shot.hand))
+        fields.insert(String("force"), Tag.Float(shot.force))
+        let (x, z) = at
+        return not self.located_region_event(d, EVENT_ENTITY_SHOOT, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
+    }
+
+    // What the entity `by` of the level is about to shoot from `weapon`, `ammo` at `force`, for the add
+    // that comes next to ask plugins of, `entity_shoot` (CAL-2835).
+    fn shoots(mut self, by: i32, weapon: Tag, ammo: Tag, hand: i32, force: f32) {
+        if not self.plugins_listen(EVENT_ENTITY_SHOOT) { return }
+        self.shot_asked = some(ShotAsk { by: by, weapon: weapon.copy(), ammo: ammo.copy(), hand: hand, force: force })
+    }
+
+    fn mob_shoots(mut self, d: usize, owner: (i64, i64), weapon: Tag, ammo: Tag, hand: i32, force: f32) {
+        if not self.plugins_listen(EVENT_ENTITY_SHOOT) { return }
+        var by: i32? = none
+        if let bx = self.entities[d] {
+            if let es = bx.value { by = es.list.id_of_uuid(owner) }
+        }
+        if let id = by { self.shoots(id, weapon, ammo, hand, force) }
+    }
+
+    // `player_fish` as `cast` casts the hook `id`: whether it goes.
+    fn cast_let(mut self, d: usize, id: i32, cast: CastAsk, at: (i32, i32)) -> bool {
+        let fields = fish_fields(cast.player, id, "fishing", none, 0, cast.hand)
+        let (x, z) = at
+        return not self.located_region_event(d, EVENT_PLAYER_FISH, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
+    }
+
+    // `player_fish` as `con` reels in the hook `id`, `state` what becomes of it, with what they catch
+    // and the experience it gives: what of it's left to give, or none where a plugin leaves the hook as
+    // it is. The level's entities are back.
+    fn reel_let(mut self, con: mut Connection, id: i32, state: str, caught: u64?, xp: i32, hand: i32) -> i32? {
+        if not self.plugins_listen(EVENT_PLAYER_FISH) { return some(xp) }
+        let fields = fish_fields(plugin_player(con), id, state, caught, xp, hand)
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_FISH, fields)
+        if outcome.cancelled { return none }
+        if let Tag.Int(now) = outcome.field("xp") { return some(now.max(0)) }
+        return some(xp)
+    }
+
+    // `player_fish` of the item `e` that `con` caught with the hook `id` in the level `d`, and the
+    // experience `xp` for it: both as the plugins leave them, the item among the level's entities and
+    // seen by nobody meanwhile, and none of it where one refuses it.
+    fn catch_let(mut self, con: mut Connection, d: usize, id: i32, e: ItemEntity, xp: i32, hand: i32) -> (ItemEntity?, i32) {
+        let item = e.body.id
+        var es = self.take_entities_keep_compact(d)
+        es.list.expect(Entity.Item(e.copy()))
+        self.put_entities(d, es)
+        let given = self.reel_let(mut con, id, "caught_fish", some(mob_handle(item)), xp, hand)
+        es = self.take_entities_keep_compact(d)
+        var left: Entity? = none
+        if given != none { left = es.list.as_left(item) }
+        if left == none { es.list.refuse(item) }
+        self.put_entities(d, es)
+        let had = left else return (none, 0)
+        let Entity.Item(now) = had else return (none, 0)
+        return (some(now), given ?? xp)
+    }
+
+    // Plugins' `player_toggle` for `con`, about to start or stop `what`: whether they do (CAL-2835).
+    fn toggle_let(mut self, con: mut Connection, what: str, on: bool) -> bool {
+        if not self.plugins_listen(EVENT_PLAYER_TOGGLE) { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("what"), Tag.Str(String(what)))
+        fields.insert(String("on"), Tag.Byte(if on { 1i8 } else { 0i8 }))
+        return not self.client_player_event(mut con, EVENT_PLAYER_TOGGLE, fields).cancelled
+    }
+
+    // Plugins' `player_food` for `con`, whose food is about to be `to` for `why`, by eating `item`
+    // where it's that: what it's to be, or none where one leaves it as it is (CAL-2835).
+    fn food_let(mut self, con: mut Connection, to: i32, item: Tag?, why: str) -> i32? {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("food"), Tag.Int(to))
+        fields.insert(String("why"), Tag.Str(String(why)))
+        if let stack = item { fields.insert(String("item"), bundle_unmarked(stack).0) }
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_FOOD, fields)
+        if outcome.cancelled { return none }
+        if let Tag.Int(now) = outcome.field("food") { return some(now) }
+        return some(to)
+    }
+
+    // `FoodData.eat` for `con`, who eats `item` or has an effect that feeds them, plugins asked first.
+    fn feed(mut self, con: mut Connection, nutrition: i32, modifier: f32, item: Tag?, why: str) {
+        if not self.plugins_listen(EVENT_PLAYER_FOOD) {
+            con.player.status.eat(nutrition, modifier)
+            return
+        }
+        let was = con.player.status.food
+        let to = (was + nutrition).max(0).min(20)
+        let now = self.food_let(mut con, to, item, why) else {
+            // Their client has fed them already.
+            con.player.status.sent_food = -99999999
+            return
+        }
+        con.player.status.eat(nutrition, modifier)
+        if now != to {
+            con.player.status.food = now.max(0).min(20)
+            con.player.status.saturation = con.player.status.saturation.min(f32.nearest(con.player.status.food))
+        }
+    }
+
+    // A point of food `con` is about to lose to what they've done, `FoodData.tick`, where plugins are
+    // asked of it: spent here, so the tick that comes finds nothing more to take.
+    fn hunger_let(mut self, con: mut Connection, difficulty: i32) {
+        let s = con.player.status
+        if s.exhaustion <= 4.0f32 or s.saturation > 0.0f32 or difficulty == 0 or s.food <= 0 or not self.plugins_listen(EVENT_PLAYER_FOOD) { return }
+        let to = s.food - 1
+        con.player.status.exhaustion = s.exhaustion - 4.0f32
+        if let now = self.food_let(mut con, to, none, "hunger") { con.player.status.food = now.max(0).min(20) }
+    }
+
+    // `entity_change_block` of the entity `id` of the level `d`, about to make the block at `at` `to`:
+    // whether it may (CAL-2835).
+    fn change_let(mut self, es: own LevelEntities, d: usize, id: i32, at: (i32, i32, i32), to: u32) -> (LevelEntities, bool) {
+        if not self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) { return (es, true) }
+        self.put_entities(d, es)
+        let may = self.change_let_here(d, id, at, to)
+        return (self.take_entities(d), may)
+    }
+
+    // `change_let` with the level's entities in.
+    fn change_let_here(mut self, d: usize, id: i32, at: (i32, i32, i32), to: u32) -> bool {
+        if not self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) { return true }
+        let (x, y, z) = at
+        let from = self.levels[d].state_here(x, y, z) ?? 0u32
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("from"), Tag.Int(i32.wrap(from)))
+        fields.insert(String("state"), Tag.Int(i32.wrap(to)))
+        return not self.located_region_event(d, EVENT_ENTITY_CHANGE_BLOCK, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
+    }
+
+    // The default state of the block `name` in the level `d`, 0 where there are no block facts yet.
+    fn state_named(mut self, d: usize, name: str) -> u32 {
+        let f = self.block_facts(d) else return 0u32
+        let block = f.block_named(String(name)) else return 0u32
+        return f.default_state(block)
+    }
+
+    // Plugins' `player_bed` for `con` at the bed at `at`: whether they get in, where `what` is `enter`.
+    fn bed_let(mut self, con: mut Connection, at: (i32, i32, i32), what: str, result: str) -> bool {
+        if not self.plugins_listen(EVENT_PLAYER_BED) { return true }
+        let (x, y, z) = at
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(con.player.dim))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("what"), Tag.Str(String(what)))
+        fields.insert(String("result"), Tag.Str(String(result)))
+        return not self.client_player_event(mut con, EVENT_PLAYER_BED, fields).cancelled
+    }
+
+    // Plugins' `entity_shear` for `con`, about to use shears in `hand` on the mob `id` of the level `d`,
+    // where it can be shorn: whether they do.
+    fn shear_let(mut self, con: mut Connection, d: usize, id: i32, hand: i32) -> bool {
+        if not self.plugins_listen(EVENT_ENTITY_SHEAR) { return true }
+        let held = held_marked(con, hand) else return true
+        if stack_item(some(held.copy())) != "minecraft:shears" { return true }
+        let ready = if let bx = self.entities[d] { if let es = bx.value { es.list.is_mob(id) and es.list.mob(id).ready_for_shearing() } else { false } } else { false }
+        if not ready { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("item"), bundle_unmarked(held).0)
+        fields.insert(String("hand"), Tag.Int(hand))
+        return not self.client_player_event(mut con, EVENT_ENTITY_SHEAR, fields).cancelled
+    }
+
+    // The player `con`, out of the connections, throws, shoots or puts down what's added next: where
+    // plugins are asked of it, they're to find them online. Whether so, for `spawned_by` to have them
+    // back.
+    fn spawns_by(mut self, con: Connection) -> bool {
+        if not self.asks_of_spawn() { return false }
+        self.spawn_lent = some(Box(some(con.copy())))
+        return true
+    }
+
+    fn spawned_by(mut self, con: mut Connection, lent: bool) {
+        if not lent { return }
+        if let bx = self.spawn_lent.take() {
+            if let back = bx.value { con = back.copy() }
+        }
+    }
+
+    fn entity_present(self, d: usize, id: i32) -> bool {
+        let bx = self.entities[d] else return false
+        let es = bx.value else return false
+        return es.list.present(id)
+    }
+
+    // `add_mob` and `add_mob_with` of one that comes for `why`.
+    fn add_mob_as(mut self, d: usize, m: own Mob, why: str) {
+        self.spawn_why = why
+        self.add_mob(d, m)
+    }
+
+    fn add_mob_with_as(mut self, d: usize, m: own Mob, why: str, con: mut Connection) {
+        self.spawn_why = why
+        self.add_mob_with(d, m, mut con)
+    }
+
     // How many IDs vanilla's `loadEntityRecursive` draws for the entity `tag` saves, which
     // Calcite keeps as it is: one where its type's known, `EntityType.create`, and as many again
     // for each of its passengers, `Passengers`, in turn; none for one whose type isn't, which
@@ -96752,8 +97218,14 @@ impl Network {
         if self.uuid_refused(d, "ItemEntity", e.body) {
             return
         }
+        var item = e
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Item(item.copy())) else return
+            let Entity.Item(now) = had else return
+            item = now
+        }
         var es = self.take_entities(d)
-        self.register_item(mut es, d, e, except)
+        self.register_item(mut es, d, item, except)
         self.put_entities(d, es)
     }
 
@@ -96800,8 +97272,13 @@ impl Network {
         if self.uuid_refused(d, "ExperienceOrb", o.body) {
             return
         }
-        self.entries += 1
         var orb = o
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Orb(orb.copy())) else return
+            let Entity.Orb(now) = had else return
+            orb = now
+        }
+        self.entries += 1
         // Moved out of a block it's made in, as its constructor's `unstuckIfPossible` moves it
         // (CAL-172).
         if let shared = self.levels[d].shared_env() {
@@ -97052,7 +97529,9 @@ impl Network {
         // `arrow.getTrajectoryCorrectionFactor()` = `getGravity() * 4.0` (exact `double` 0.2).
         let corr = a.body.gravity_now() * 4.0
         a.shoot(xd, yd + across * corr, zd, 1.6f32, f32.nearest(14 - difficulty * 4))
+        self.mob_shoots(d, s.owner, s.weapon, s.item, 0, s.power)
         self.add_arrow(d, a)
+        self.shot_asked = none
         self.projectile_spawned(d, id, s.item.copy(), some(s.weapon.copy()))
     }
 
@@ -97194,7 +97673,9 @@ impl Network {
             self.levels[d].play_sound_from_source(String("item.crossbow.shoot"), s.x, s.y, s.z, s.source, 1.0f32, pitch)
             // Heard as it's played, before the arrow's tracked.
             self.send_level_events(d)
+            self.mob_shoots(d, s.owner, weapon, item, i32.wrap(s.hand), s.power / 3.0f32)
             self.add_arrow(d, a)
+            self.shot_asked = none
             self.projectile_spawned(d, id, item.copy(), some(weapon.copy()))
             match self.wear_crossbow(d, s.owner, s.hand, weapon.copy(), 1) {
                 some(worn) => weapon = worn,
@@ -97605,8 +98086,13 @@ impl Network {
         if self.uuid_refused(d, "Arrow", a.body) {
             return
         }
-        self.entries += 1
         var arrow = a
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Arrow(arrow.copy())) else return
+            let Entity.Arrow(now) = had else return
+            arrow = now
+        }
+        self.entries += 1
         arrow.body.entered = self.entries
         let id = arrow.body.id
         var tr = Tracker.of_arrow(arrow.body, arrow.data.pack_non_default())
@@ -97630,8 +98116,13 @@ impl Network {
         if self.uuid_refused(d, "ThrowableProjectile", p.body) {
             return
         }
-        self.entries += 1
         var thrown = p
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Thrown(thrown.copy())) else return
+            let Entity.Thrown(now) = had else return
+            thrown = now
+        }
+        self.entries += 1
         thrown.body.entered = self.entries
         let id = thrown.body.id
         // A llama's spit's values have no stack, and it sends no motion as that changes,
@@ -97702,8 +98193,13 @@ impl Network {
         if self.uuid_refused(d, "AreaEffectCloud", c.body) {
             return
         }
-        self.entries += 1
         var cloud = c
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Cloud(cloud.copy())) else return
+            let Entity.Cloud(now) = had else return
+            cloud = now
+        }
+        self.entries += 1
         cloud.body.entered = self.entries
         _ = self.read_cloud_particle(mut cloud)
         let id = cloud.body.id
@@ -97727,8 +98223,14 @@ impl Network {
         if self.uuid_refused(d, "PrimedTnt", p.body) {
             return
         }
+        var tnt = p
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Tnt(tnt.copy())) else return
+            let Entity.Tnt(now) = had else return
+            tnt = now
+        }
         var es = self.take_entities(d)
-        self.register_tnt(mut es, d, p, except)
+        self.register_tnt(mut es, d, tnt, except)
         self.put_entities(d, es)
     }
 
@@ -97757,8 +98259,14 @@ impl Network {
         if self.uuid_refused(d, "FallingBlockEntity", p.body) {
             return
         }
+        var falling = p
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Falling(falling.copy())) else return
+            let Entity.Falling(now) = had else return
+            falling = now
+        }
         var es = self.take_entities(d)
-        self.register_falling(mut es, d, p, except, true)
+        self.register_falling(mut es, d, falling, except, true)
         self.put_entities(d, es)
     }
 
@@ -97796,8 +98304,13 @@ impl Network {
         if self.uuid_refused(d, "Boat", b.body) {
             return
         }
-        self.entries += 1
         var boat = b
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Boat(boat.copy())) else return
+            let Entity.Boat(now) = had else return
+            boat = now
+        }
+        self.entries += 1
         boat.body.entered = self.entries
         let id = boat.body.id
         let boat_chunk = ChunkPos { x: mth_floor(boat.body.x) >> 4, z: mth_floor(boat.body.z) >> 4 }.pack()
@@ -97829,8 +98342,13 @@ impl Network {
         if self.uuid_refused(d, "Minecart", c.body) {
             return
         }
-        self.entries += 1
         var boat = c
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Cart(boat.copy())) else return
+            let Entity.Cart(now) = had else return
+            boat = now
+        }
+        self.entries += 1
         boat.body.entered = self.entries
         boat.tnt_explodes = self.world.explosions.tnt_explodes
         let id = boat.body.id
@@ -97885,8 +98403,13 @@ impl Network {
         if self.uuid_refused(d, "EyeOfEnder", e.body) {
             return
         }
-        self.entries += 1
         var eye = e
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Eye(eye.copy())) else return
+            let Entity.Eye(now) = had else return
+            eye = now
+        }
+        self.entries += 1
         eye.body.entered = self.entries
         let id = eye.body.id
         let values = self.thrown_values(eye.data.pack_non_default(), eye.item)
@@ -97910,8 +98433,13 @@ impl Network {
         if self.uuid_refused(d, "Fireball", b.body) {
             return
         }
-        self.entries += 1
         var fireball = b
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Fireball(fireball.copy())) else return
+            let Entity.Fireball(now) = had else return
+            fireball = now
+        }
+        self.entries += 1
         fireball.body.entered = self.entries
         let id = fireball.body.id
         // A small fireball's stack among them where it was set, as loading it sets it (CAL-200).
@@ -98008,11 +98536,11 @@ impl Network {
             vex.owner_team = vex.team
             vex.owner_illager_friend = self.entity_is_illager_friend("minecraft:evoker", true)
             for m in maker.made {
-                self.add_mob(d, m.copy())
+                self.add_mob_as(d, m.copy(), "spell")
             }
-            self.add_mob(d, vex)
+            self.add_mob_as(d, vex, "spell")
             for m in maker.riders {
-                self.add_mob(d, m.copy())
+                self.add_mob_as(d, m.copy(), "spell")
             }
             self.post_by_entity(d, "minecraft:entity_place", (f64(bx) + 0.5, f64(by) + 0.5, f64(bz) + 0.5), placer)
         }
@@ -98067,7 +98595,7 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         for m in maker.made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "village_defense")
         }
         if came {
             var back = self.take_entities(d)
@@ -98109,6 +98637,7 @@ impl Network {
         let seed = self.entity_seed(id)
         var bolt = LightningBolt.made(id, seed, f64(x) + 0.5, f64(y), f64(z) + 0.5)
         bolt.visual_only = trap
+        self.spawn_why = if trap { "trap" } else { "weather" }
         self.add_bolt(d, bolt)
     }
 
@@ -98131,7 +98660,7 @@ impl Network {
         self.mob_facts = some(facts)
         horse.set_trap(true)
         horse.set_age(0)
-        self.add_mob(d, horse)
+        self.add_mob_as(d, horse, "lightning")
     }
 
     // `SkeletonTrapGoal.tick`'s level part (CAL-349), of the skeleton horse `id` of the level `d`
@@ -98157,6 +98686,7 @@ impl Network {
         let bolt_seed = self.entity_seed(bolt_id)
         var bolt = LightningBolt.made(bolt_id, bolt_seed, x, y, z)
         bolt.visual_only = true
+        self.spawn_why = "trap"
         self.add_bolt(d, bolt)
         let biome = self.levels[d].biome(bx, by, bz)
         let o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
@@ -98199,10 +98729,10 @@ impl Network {
         back.list.give_back_mob(trap)
         self.put_entities(d, back)
         for m in maker.made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "jockey")
         }
         for m in added {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "trap")
         }
     }
 
@@ -98286,8 +98816,13 @@ impl Network {
         if self.uuid_refused(d, "LightningBolt", p.body) {
             return
         }
-        self.entries += 1
         var bolt = p
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Bolt(bolt.copy())) else return
+            let Entity.Bolt(now) = had else return
+            bolt = now
+        }
+        self.entries += 1
         bolt.body.entered = self.entries
         let id = bolt.body.id
         var tr = Tracker.of_bolt(bolt.body)
@@ -98391,8 +98926,13 @@ impl Network {
         if self.uuid_refused(d, "OminousItemSpawner", p.body) {
             return
         }
-        self.entries += 1
         var omen = p
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Omen(omen.copy())) else return
+            let Entity.Omen(now) = had else return
+            omen = now
+        }
+        self.entries += 1
         omen.body.entered = self.entries
         let id = omen.body.id
         var tr = Tracker.of_omen(omen.body)
@@ -98496,8 +99036,13 @@ impl Network {
         if self.uuid_refused(d, "Entity", p.body) {
             return
         }
-        self.entries += 1
         var prop = p
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Prop(prop.copy())) else return
+            let Entity.Prop(now) = had else return
+            prop = now
+        }
+        self.entries += 1
         prop.body.entered = self.entries
         let id = prop.body.id
         if prop.kind == MARKER {
@@ -98652,8 +99197,13 @@ impl Network {
         if self.uuid_refused(d, "Entity", c.body) {
             return
         }
-        self.entries += 1
         var custom = c
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Custom(custom.copy())) else return
+            let Entity.Custom(now) = had else return
+            custom = now
+        }
+        self.entries += 1
         custom.body.entered = self.entries
         let id = custom.body.id
         let made = self.custom_tracker(custom)
@@ -99581,8 +100131,13 @@ impl Network {
         if self.uuid_refused(d, "EvokerFangs", p.body) {
             return
         }
-        self.entries += 1
         var fangs = p
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Fangs(fangs.copy())) else return
+            let Entity.Fangs(now) = had else return
+            fangs = now
+        }
+        self.entries += 1
         fangs.body.entered = self.entries
         let id = fangs.body.id
         var tr = Tracker.of_fangs(fangs.body)
@@ -99746,8 +100301,13 @@ impl Network {
         if self.uuid_refused(d, "HangingEntity", h.body) {
             return
         }
-        self.entries += 1
         var hanging = h
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Hanging(hanging.copy())) else return
+            let Entity.Hanging(now) = had else return
+            hanging = now
+        }
+        self.entries += 1
         hanging.body.entered = self.entries
         let id = hanging.body.id
         var tr = hanging_tracker(hanging)
@@ -99773,8 +100333,16 @@ impl Network {
         if self.uuid_refused(d, "HangingEntity", h.body) {
             return
         }
-        self.entries += 1
         var hanging = h
+        let lent = self.spawns_by(con)
+        if lent {
+            let asked = self.spawn_let(d, Entity.Hanging(hanging.copy()))
+            self.spawned_by(mut con, lent)
+            let had = asked else return
+            let Entity.Hanging(now) = had else return
+            hanging = now
+        }
+        self.entries += 1
         hanging.body.entered = self.entries
         let id = hanging.body.id
         var tr = hanging_tracker(hanging)
@@ -101046,8 +101614,13 @@ impl Network {
         if self.uuid_refused(d, "LeashFenceKnotEntity", k.body) {
             return
         }
-        self.entries += 1
         var knot = k
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Knot(knot.copy())) else return
+            let Entity.Knot(now) = had else return
+            knot = now
+        }
+        self.entries += 1
         knot.body.entered = self.entries
         let id = knot.body.id
         var tr = Tracker.of_knot(knot.body)
@@ -101070,8 +101643,16 @@ impl Network {
         if self.uuid_refused(d, "LeashFenceKnotEntity", k.body) {
             return
         }
-        self.entries += 1
         var knot = k
+        let lent = self.spawns_by(con)
+        if lent {
+            let asked = self.spawn_let(d, Entity.Knot(knot.copy()))
+            self.spawned_by(mut con, lent)
+            let had = asked else return
+            let Entity.Knot(now) = had else return
+            knot = now
+        }
+        self.entries += 1
         knot.body.entered = self.entries
         let id = knot.body.id
         var tr = Tracker.of_knot(knot.body)
@@ -101659,8 +102240,13 @@ impl Network {
         if self.uuid_refused(d, "EndCrystal", c.body) {
             return
         }
-        self.entries += 1
         var crystal = c
+        if self.asks_of_spawn() {
+            let had = self.spawn_let(d, Entity.Crystal(crystal.copy())) else return
+            let Entity.Crystal(now) = had else return
+            crystal = now
+        }
+        self.entries += 1
         crystal.body.entered = self.entries
         let id = crystal.body.id
         var tr = Tracker.of_crystal(crystal.body, crystal.data.pack_non_default())
@@ -101683,8 +102269,16 @@ impl Network {
         if self.uuid_refused(d, "EndCrystal", c.body) {
             return
         }
-        self.entries += 1
         var crystal = c
+        let lent = self.spawns_by(con)
+        if lent {
+            let asked = self.spawn_let(d, Entity.Crystal(crystal.copy()))
+            self.spawned_by(mut con, lent)
+            let had = asked else return
+            let Entity.Crystal(now) = had else return
+            crystal = now
+        }
+        self.entries += 1
         crystal.body.entered = self.entries
         let id = crystal.body.id
         var tr = Tracker.of_crystal(crystal.body, crystal.data.pack_non_default())
@@ -101710,8 +102304,13 @@ impl Network {
         if self.uuid_refused(d, "ArmorStand", a.living.body) {
             return
         }
-        self.entries += 1
         var stand = a
+        if self.asks_of_spawn() {
+            let left = self.spawn_let(d, stand_entity(stand.copy())) else return
+            let now = entity_stand(left) else return
+            stand = now
+        }
+        self.entries += 1
         stand.living.body.entered = self.entries
         let id = stand.living.body.id
         var tr = Tracker.of_stand(stand.living.body, stand.living.y_head_rot, stand.living.data.pack_non_default())
@@ -101758,7 +102357,7 @@ impl Network {
         allay.living.snap_to(x, y, z, yaw, pitch)
         allay.persistence_required = true
         allay.reset_duplication()
-        self.add_mob_with(d, allay, mut con)
+        self.add_mob_with_as(d, allay, "duplication", mut con)
     }
 
     fn add_mob(mut self, d: usize, m: own Mob) {
@@ -101772,11 +102371,16 @@ impl Network {
         if self.uuid_refused(d, "Mob", m.living.body) {
             return
         }
+        var mb = m
+        if self.asks_of_spawn() {
+            let left = self.spawn_let(d, mob_entity(mb.copy())) else return
+            let now = entity_mob(left) else return
+            mb = now
+        }
         if let trace = mut self.rig_trace {
-            trace.push("spawn {self.journal_server_tick} {d} {m.living.body.id} {m.species} {m.living.body.x} {m.living.body.y} {m.living.body.z}")
+            trace.push("spawn {self.journal_server_tick} {d} {mb.living.body.id} {mb.species} {mb.living.body.x} {mb.living.body.y} {mb.living.body.z}")
         }
         self.entries += 1
-        var mb = m
         mb.living.body.entered = self.entries
         let spawn_sound = mb.spawn_sound
         mb.spawn_sound = 0
@@ -101906,8 +102510,16 @@ impl Network {
         if self.uuid_refused(d, "Mob", m.living.body) {
             return
         }
-        self.entries += 1
         var mb = m
+        let lent = self.spawns_by(con)
+        if lent {
+            let asked = self.spawn_let(d, mob_entity(mb.copy()))
+            self.spawned_by(mut con, lent)
+            let left = asked else return
+            let now = entity_mob(left) else return
+            mb = now
+        }
+        self.entries += 1
         mb.living.body.entered = self.entries
         let spawn_sound = mb.spawn_sound
         mb.spawn_sound = 0
@@ -103086,7 +103698,7 @@ impl Network {
         }
         let (yr, xr) = (mb.living.body.y_rot, mb.living.body.x_rot)
         mb.living.snap_to(con.player.x, con.player.y + f64(0.7f32), con.player.z, yr, xr)
-        self.add_mob_with(d, mb, mut con)
+        self.add_mob_with_as(d, mb, "shoulder_entity", mut con)
     }
 
     // The mob `mob`, lent out of the level `d`'s entities, hurt by `amount` of the damage type
@@ -103116,7 +103728,7 @@ impl Network {
             let them: SpawnerPlayer? = if same_dim { some(SpawnerPlayer { spectator: con.player.mode == GameType.Spectator, alive: alive, x: con.player.x, y: con.player.y, z: con.player.z }) } else { none }
             let in_way: Aabb? = if not same_dim or con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
             for r in self.reinforcements(d, id, t, them, in_way) {
-                self.add_mob_with(d, r.copy(), mut con)
+                self.add_mob_with_as(d, r.copy(), "reinforcements", mut con)
             }
             es = self.take_entities(d)
             m = es.list.lend_mob(id) ?? panic("a zombie thorns hurt that called reinforcements went missing")
@@ -103962,6 +104574,7 @@ impl Network {
         // (CAL-1111).
         let difficulty = self.difficulty_in(con.player.dim).id()
         if con.player.status.exhaustion > 4.0f32 and self.act_guarded(con, ACT_HUNGER) { con.player.status.exhaustion = 0.0f32 }
+        self.hunger_let(mut con, difficulty)
         // Asked again, as they may have been moved into a box or out of one since.
         let regenerates = self.regenerates(con, max_health)
         let (starves, fed) = food_step(mut con.player.status, con.player.entity_data.float(HEALTH), difficulty, regenerates, max_health)
@@ -104119,7 +104732,7 @@ impl Network {
     // fluids were looked at before, `was_eye`, `isUnderWater`, in a block whose fluid is water,
     // `blockPosition`; never while they ride something, `isPassenger`, so one who boards while
     // swimming stops (CAL-1353).
-    fn update_swimming(self, con: mut Connection) {
+    fn update_swimming(mut self, con: mut Connection) {
         var swim = false
         if not con.player.abilities.flying and con.player.vehicle == none {
             let sprinting = i32(con.player.entity_data.byte(SHARED_FLAGS)) & SPRINTING_FLAG != 0
@@ -104135,6 +104748,7 @@ impl Network {
             }
         }
         let was = i32(con.player.entity_data.byte(SHARED_FLAGS)) & SWIMMING_FLAG != 0
+        if was != swim and not self.toggle_let(mut con, "swim", swim) { return }
         con.player.entity_data.set_flag(SHARED_FLAGS, SWIMMING_FLAG, swim)
         if was != swim {
             self.record_player_action(mut con, if swim { "swim_start" } else { "swim_stop" })
@@ -104273,7 +104887,7 @@ impl Network {
         self.play_steps(d, mut con, sounds)
         self.post_player_events(d, f, mut con, posted)
         self.body_fall_reset(mut con)
-        if stopped {
+        if stopped and (not gliding(con) or self.toggle_let(mut con, "glide", false)) {
             self.end_glide(mut con)
         }
         if wall > 0.0f32 {
@@ -104290,6 +104904,7 @@ impl Network {
         if gliding(con) or not self.can_glide(con) or con.player.in_water or lava {
             return false
         }
+        if not self.toggle_let(mut con, "glide", true) { return false }
         con.player.entity_data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, true)
         self.record_player_action(mut con, "glide_start")
         return true
@@ -106019,6 +106634,14 @@ impl Network {
     // then added there, `addDuringTeleport`, an item merged with those about it. Whether it came
     // there, and where an ender pearl came, whose ticket's to be put.
     fn entity_arrive(mut self, d: usize, made: own ReadEntity, exit: PortalExit, way: PortalWay, portal: bool) -> (bool, (i32, i32)?) {
+        let was = self.spawns_hushed
+        self.spawns_hushed = true
+        let came = self.entity_put_over(d, made, exit, way, portal)
+        self.spawns_hushed = was
+        return came
+    }
+
+    fn entity_put_over(mut self, d: usize, made: own ReadEntity, exit: PortalExit, way: PortalWay, portal: bool) -> (bool, (i32, i32)?) {
         let to = exit.to
         var pearl_at: (i32, i32)? = none
         match made {
@@ -107160,6 +107783,7 @@ impl Network {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable("block.minecraft.bed.not_safe", []), overlay: true }, State.Play)
             return
         }
+        if not self.bed_let(mut con, (x, y, z), "enter", "ok") { return }
         if self.start_sleeping(mut con, f, x, y, z) {
             con.player.sleep_counter = 0
             let straw = f.is_a(f.block(state), "StrawBedBlock")
@@ -107299,6 +107923,7 @@ impl Network {
     fn stop_sleep_out(mut self, con: mut Connection, forceful: bool, update: bool) {
         let d = con.player.dim
         let id = con.player.entity_id
+        if let bed = con.player.sleeping { _ = self.bed_let(mut con, bed, "leave", "ok") }
         if con.player.sleeping != none {
             self.send_seen_and_self(mut con, encode_play(ClientboundAnimate { entity_id: id, action: 0u8 }))
         }
@@ -108450,7 +109075,11 @@ impl Network {
                         overflow.push((rest, server_only))
                     }
                 },
-                Handed.Ate(nutrition, modifier) => con.player.status.eat(nutrition, modifier),
+                Handed.Ate(nutrition, modifier) => {
+                    self.items = some(items.copy())
+                    self.feed(mut con, nutrition, modifier, held.copy(), "eat")
+                    _ = self.items.take()
+                },
                 Handed.Swapped(taken) => {
                     // `swapSingleItem`: a player with infinite materials given nothing keeps
                     // what they held (CAL-143).
@@ -111648,7 +112277,9 @@ impl Network {
         let away = f32.nearest(i32.saturate(f64((wrap_degrees(c.y_rot - 180.0f32) + 22.5f32) / 45.0f32).floor())) * 45.0f32
         let (sx, sy, sz) = (a.living.body.x, a.living.body.y, a.living.body.z)
         a.living.snap_to(sx, sy, sz, away, 0.0f32)
+        let lent = self.spawns_by(con)
         self.add_stand(d, a)
+        self.spawned_by(mut con, lent)
         self.item_sees(d, id, mut con)
         self.levels[d].play_sound_from_source(String("entity.armor_stand.place"), sx, sy, sz, SOUND_BLOCKS, 0.75f32, 0.8f32)
         self.post_by_player_at(mut con, "minecraft:entity_place", (sx, sy, sz))
@@ -112206,7 +112837,9 @@ impl Network {
                 return false
             }
         }
+        let lent = self.spawns_by(con)
         self.add_cart(d, cart, some(con.player.entity_id))
+        self.spawned_by(mut con, lent)
         self.item_sees(d, id, mut con)
         // `ENTITY_PLACE` at the rail's middle, made by them, of the block under it (CAL-275).
         let under = self.block_at(d, f, x, y - 1, z)
@@ -118125,7 +118758,14 @@ impl Network {
                 return true
             },
             // `handlePlayerAbilities`: flying, where they may fly.
-            PlayIn.PlayerAbilities(_) => {
+            PlayIn.PlayerAbilities(a) => {
+                let on = a.flags & 2 != 0 and con.player.abilities.may_fly
+                if on != con.player.abilities.flying and not self.toggle_let(mut con, "fly", on) {
+                    // Their client is told they fly, or don't, as they did.
+                    let abilities = con.player.abilities
+                    self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
+                    return true
+                }
                 _ = Network.apply_simple_play_state(mut con, p)
                 return true
             },
@@ -118157,7 +118797,9 @@ impl Network {
                 }
                 self.acted(mut con)
                 if c.action == 1 or c.action == 2 {
-                    self.set_sprinting(mut con, c.action == 1)
+                    let on = c.action == 1
+                    let was = i32(con.player.entity_data.byte(SHARED_FLAGS)) & SPRINTING_FLAG != 0
+                    if was == on or self.toggle_let(mut con, "sprint", on) { self.set_sprinting(mut con, on) }
                 }
                 // `START_FALL_FLYING`: they glide where they may, `tryToStartFallFlying`, else
                 // they're told they don't, `stopFallFlying` (CAL-286).
@@ -118388,7 +119030,8 @@ impl Network {
                 con.player.input_flags = i.flags
                 if client_loaded(con) {
                     self.acted(mut con)
-                    self.set_sneaking(mut con, i.flags & 32 != 0)
+                    let on = i.flags & 32 != 0
+                    if con.player.shift == on or self.toggle_let(mut con, "sneak", on) { self.set_sneaking(mut con, on) }
                 }
                 return true
             },
@@ -118847,7 +119490,7 @@ impl Network {
             let them = SpawnerPlayer { spectator: con.player.mode == GameType.Spectator, alive: alive, x: con.player.x, y: con.player.y, z: con.player.z }
             let in_way: Aabb? = if con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
             for m in self.reinforcements(d, id, t, some(them), in_way) {
-                self.add_mob_with(d, m.copy(), mut con)
+                self.add_mob_with_as(d, m.copy(), "reinforcements", mut con)
             }
             es = self.take_entities(d)
             mob = es.list.lend_mob(id) ?? panic("a zombie that called reinforcements went missing")
@@ -123686,7 +124329,7 @@ impl Network {
             let them = SpawnerPlayer { spectator: con.player.mode == GameType.Spectator, alive: alive, x: con.player.x, y: con.player.y, z: con.player.z }
             let in_way: Aabb? = if con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
             for r in self.reinforcements(d, id, t, some(them), in_way) {
-                self.add_mob_with(d, r.copy(), mut con)
+                self.add_mob_with_as(d, r.copy(), "reinforcements", mut con)
             }
             es = self.take_entities(d)
             m = es.list.lend_mob(id) ?? panic("a zombie swept that called reinforcements went missing")
@@ -125004,6 +125647,10 @@ impl Network {
                 self.send_inventory(mut con)
                 return true
             }
+        }
+        if not self.shear_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
+            self.send_inventory(mut con)
+            return true
         }
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
@@ -127137,7 +127784,8 @@ impl Network {
                             var handled = false
                             if let cx_cb_99603 = mut self.connections[slot] {
                                 if let con = mut cx_cb_99603.value {
-                                    if not con.held {
+                                    let asks = if let PlayIn.PlayerAbilities(_) = p { self.hooks.has(EVENT_PLAYER_TOGGLE) } else { false }
+                                    if not con.held and not asks {
                                         handled = Network.apply_simple_play_state(mut con, p)
                                     }
                                 }
@@ -145520,7 +146168,7 @@ impl Network {
         if not finalize and mob.grows_as_loaded() {
             if let frog = self.loaded_frog(d, mob) {
                 self.send_level_events(d)
-                self.add_mob(d, frog)
+                self.add_mob_as(d, frog, "command")
                 mob.living.body.removed = true
                 grown = true
             }
@@ -145564,7 +146212,7 @@ impl Network {
         }
         // Those it made as it was finalized were added as they were, `addFreshEntity`.
         for m in made {
-            self.add_mob(d, m.copy())
+            self.add_mob_as(d, m.copy(), "command")
         }
         if self.uuid_loaded(d, mob_uuid) {
             fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
@@ -145577,9 +146225,9 @@ impl Network {
         if grown {
             self.removed_tadpole_logged()
         } else {
-            self.add_mob(d, mob)
+            self.add_mob_as(d, mob, "command")
             for r in extra_riders {
-                self.add_mob(d, r.copy())
+                self.add_mob_as(d, r.copy(), "command")
             }
         }
         if not quiet {
@@ -145611,6 +146259,14 @@ impl Network {
     // sending their level events at once, and then adds its entities (CAL-856); the rest is left
     // for the level's next sending.
     fn add_placed_entities(mut self, d: usize) {
+        // What a structure has with it comes with the ground it's in, of which no plugin is asked.
+        let was = self.spawns_hushed
+        self.spawns_hushed = true
+        self.add_those_placed(d)
+        self.spawns_hushed = was
+    }
+
+    fn add_those_placed(mut self, d: usize) {
         let (placed, before) = self.levels[d].take_placed_entities_heard()
         if placed.is_empty() {
             return
@@ -146197,6 +146853,12 @@ impl Network {
     // though it's taken its ID and drawn what its making drew (CAL-548). Every `add_*` asks it
     // first.
     fn uuid_refused(mut self, d: usize, kind: str, b: Body) -> bool {
+        self.spawning = self.spawn_why
+        self.spawn_why = ""
+        // The one plugins have been told of, which comes in now.
+        if let bx = self.entities[d] {
+            if let es = bx.value { if es.list.expects(b.id) { return false } }
+        }
         if not self.uuid_loaded(d, b.uuid) {
             return false
         }
@@ -155870,7 +156532,9 @@ impl Network {
         thrown.lingering = lingering
         thrown.shoot_from_rotation(con.player.y_rot, con.player.x_rot, -20.0f32, 0.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, thrown)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -156531,7 +157195,9 @@ impl Network {
         }
         // Their connection's out, so they're paired with it as it's added, as the others are,
         // `ChunkMap.addEntity`.
+        let lent = self.spawns_by(con)
         self.add_boat(d, boat, some(con.player.entity_id))
+        self.spawned_by(mut con, lent)
         self.item_sees(d, id, mut con)
         self.post_by_player_at(mut con, "minecraft:entity_place", (hit.x, hit.y, hit.z))
         con.player.stats.award(String("minecraft:used"), item, 1)
@@ -156917,7 +157583,9 @@ impl Network {
         a.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 2.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         let (tx, ty, tz) = (a.body.x, a.body.y, a.body.z)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_arrow(d, a)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -157164,7 +157832,11 @@ impl Network {
             a.shoot(f64(shot.x), f64(shot.y), f64(shot.z), power, 1.0f32)
             self.crossbow_shot_heard(mut con, i)
             self.thrower = some((owner, con.player.entity_id))
+            self.shoots(con.player.entity_id, crossbow, item, hand, power / 3.0f32)
+            let lent = self.spawns_by(con)
             self.add_arrow(d, a)
+            self.spawned_by(mut con, lent)
+            self.shot_asked = none
             self.thrower = none
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
@@ -157223,7 +157895,9 @@ impl Network {
         r.shoot(sx, sy, sz, power, 1.0f32)
         self.crossbow_shot_heard(mut con, index)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, r)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -157406,7 +158080,11 @@ impl Network {
             }
             a.shoot_from_rotation(con.player.y_rot + angle, con.player.x_rot, 0.0f32, power, 1.0f32, self.player_known_movement(con), con.player.on_ground)
             self.thrower = some((owner, con.player.entity_id))
+            self.shoots(con.player.entity_id, bow, item, hand, power / 3.0f32)
+            let lent = self.spawns_by(con)
             self.add_arrow(d, a)
+            self.spawned_by(mut con, lent)
+            self.shot_asked = none
             self.thrower = none
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
@@ -157686,12 +158364,12 @@ impl Network {
             if one.grows_as_loaded() {
                 if let frog = self.loaded_frog(d, one) {
                     self.send_level_events_with(d, mut con)
-                    self.add_mob_with(d, frog, mut con)
+                    self.add_mob_with_as(d, frog, "spawner_egg", mut con)
                     self.removed_tadpole_logged()
                 }
                 continue
             }
-            self.add_mob_with(d, one.copy(), mut con)
+            self.add_mob_with_as(d, one.copy(), "spawner_egg", mut con)
         }
         for s in sounds {
             self.play_item_sound(d, s)
@@ -157719,12 +158397,12 @@ impl Network {
             if one.grows_as_loaded() {
                 if let frog = self.loaded_frog(d, one) {
                     self.send_level_events(d)
-                    self.add_mob(d, frog)
+                    self.add_mob_as(d, frog, "dispense_egg")
                     self.removed_tadpole_logged()
                 }
                 continue
             }
-            self.add_mob(d, one.copy())
+            self.add_mob_as(d, one.copy(), "dispense_egg")
         }
         for s in sounds {
             self.play_item_sound(d, s)
@@ -158159,7 +158837,9 @@ impl Network {
         let z = c.at_z + f64(step_z(c.face)) * 0.15
         let rocket = ThrownItem.rocket_made(id, seed, x, y, z, some(owner), held.copy(), flight, explosions)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, rocket)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -158234,8 +158914,17 @@ impl Network {
         let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
         let hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
         self.thrower = some((owner, con.player.entity_id))
+        if self.plugins_listen(EVENT_PLAYER_FISH) { self.cast_asked = some(CastAsk { player: plugin_player(con), hand: hand }) }
+        let lent = self.spawns_by(con)
         self.add_thrown(d, hook)
+        self.spawned_by(mut con, lent)
         self.thrower = none
+        self.cast_asked = none
+        // A cast plugins kept away leaves them free to cast again.
+        if lent and not self.entity_present(d, id) {
+            con.player.fishing = none
+            return
+        }
         con.player.fishing = some(id)
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -158483,6 +159172,23 @@ impl Network {
         let (dx, dy, dz) = (p.body.x - o.x, p.body.y - o.y, p.body.z - o.z)
         var wear = 0
         var caught = List<Tag>()
+        // Plugins are asked of what they pull in or that it's nothing, with the hook back in its place.
+        let asks = live and mine and self.plugins_listen(EVENT_PLAYER_FISH)
+        let rod_hand = if held_in(con, 0) == some(rod.copy()) { 0 } else { 1 }
+        if asks and o.can and o.rods and dx * dx + dy * dy + dz * dz <= 1024.0 and (p.hooked != none or p.nibble <= 0) {
+            var pulled: u64? = none
+            if let h = p.hooked { pulled = self.entity_interact_handle(if h == con.player.entity_id { con.player.entity_id } else { h }) }
+            let state = if p.hooked != none { "caught_entity" } else if p.body.on_ground { "in_ground" } else { "reel_in" }
+            var back = self.take_entities(d)
+            back.list.give_back_thrown(p)
+            self.put_entities(d, back)
+            if self.reel_let(mut con, id, state, pulled, 0, rod_hand) == none { return some(0) }
+            var again = self.take_entities(d)
+            let there = again.list.lend_thrown(id)
+            self.put_entities(d, again)
+            let still = there else return some(0)
+            p = still
+        }
         // A stale hook or another player's hook can still have vanilla
         // effects. Do not attribute those outcomes to this player's cast.
         let observe = live and here and mine and self.hooks.has(EVENT_PLAYER_ACTION)
@@ -158587,6 +159293,19 @@ impl Network {
                     e.body.vx = xa * 0.1
                     e.body.vy = ya * 0.1 + (xa * xa + ya * ya + za * za).sqrt().sqrt() * 0.08
                     e.body.vz = za * 0.1
+                    var value = p.body.random.next_int_below(6) + 1
+                    if asks {
+                        let (left, now) = self.catch_let(mut con, d, id, e, value, rod_hand)
+                        // Refused, the fish is gone and the line stays out.
+                        let kept = left else {
+                            var back = self.take_entities(d)
+                            back.list.give_back_thrown(p)
+                            self.put_entities(d, back)
+                            return some(0)
+                        }
+                        e = kept
+                        value = now
+                    }
                     // The item in the hook's level, `this.level()`, and the orb in its owner's,
                     // `owner.level()`, each seen by they who reel it in only where they're in it
                     // (CAL-680).
@@ -158596,7 +159315,7 @@ impl Network {
                     } else {
                         self.add_item(d, e, none)
                     }
-                    let value = p.body.random.next_int_below(6) + 1
+                    if value <= 0 { continue }
                     let orb_id = self.take_entity_id()
                     let orb_seed = self.entity_seed(orb_id)
                     let orb = ExperienceOrb.new(orb_id, orb_seed, o.x, o.y + 0.5, o.z + 0.5, value)
@@ -158786,7 +159505,9 @@ impl Network {
         let seed = self.entity_seed(id)
         let rocket = ThrownItem.rocket_stuck(id, seed, con.player.x, con.player.y, con.player.z, some(owner), held.copy(), flight, explosions, con.player.entity_id)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, rocket)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -159018,7 +159739,9 @@ impl Network {
         var eye = EyeOfEnder.thrown(id, seed, x, y + half, z, held.copy())
         eye.signal_to(f64(px), f64(py), f64(pz))
         self.post_by_player_at(mut con, "minecraft:projectile_shoot", (x, y + half, z))
+        let lent = self.spawns_by(con)
         self.add_eye(d, eye)
+        self.spawned_by(mut con, lent)
         if self.action_tracked(d, id) {
             self.record_player_action(mut con, "projectile_release", target: id, item: stack_item(some(held.copy())))
         }
@@ -159099,7 +159822,9 @@ impl Network {
         pearl.registered = con.player.serial
         pearl.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, pearl)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -159133,7 +159858,9 @@ impl Network {
         var ball = ThrownItem.snowball_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         ball.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, ball)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -159162,7 +159889,9 @@ impl Network {
         var ball = ThrownItem.ice_ball_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         ball.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, ball)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -159194,7 +159923,9 @@ impl Network {
         var egg = ThrownItem.egg_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         egg.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, egg)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -159248,7 +159979,7 @@ impl Network {
             if not roomy {
                 return
             }
-            self.add_mob(d, chicken)
+            self.add_mob_as(d, chicken, "egg")
         }
     }
 
@@ -159274,7 +160005,9 @@ impl Network {
         var bottle = ThrownItem.xp_bottle_thrown(id, seed, x, y + eyes - f64(0.1f32), z, owner, held.copy())
         bottle.shoot_from_rotation(con.player.y_rot, con.player.x_rot, -20.0f32, 0.7f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_thrown(d, bottle)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -159327,7 +160060,9 @@ impl Network {
         var charge = Fireball.wind_thrown(id, seed, x, y + eyes, z, owner)
         shoot_body_from(mut charge.body, con.player.y_rot, con.player.x_rot, 0.0f32, 1.5f32, 1.0f32, self.player_known_movement(con), con.player.on_ground)
         self.thrower = some((owner, con.player.entity_id))
+        let lent = self.spawns_by(con)
         self.add_fireball(d, charge)
+        self.spawned_by(mut con, lent)
         self.thrower = none
         if not con.player.removed {
             self.item_sees(d, id, mut con)
@@ -159552,7 +160287,7 @@ impl Network {
         self.living_facts = some(lf)
         self.mob_facts = some(facts)
         mite.living.snap_to(x, y, z, con.player.y_rot, con.player.x_rot)
-        self.add_mob_with(d, mite, mut con)
+        self.add_mob_with_as(d, mite, "ender_pearl", mut con)
     }
 
     // The silverfish an infested block let out at x, y, z in the level `d`, as `spawnInfestation`
@@ -159602,7 +160337,7 @@ impl Network {
         if self.uuid_loaded(d, mob.living.body.uuid) {
             return (none, true)
         }
-        self.add_mob(d, mob)
+        self.add_mob_as(d, mob, "beehive")
         return (some(id), false)
     }
 
@@ -159674,7 +160409,7 @@ impl Network {
         baby.set_age(-24000)
         baby.living.y_head_rot = yaw
         baby.living.snap_to(x, y, z, yaw, 0.0f32)
-        self.add_mob(d, baby)
+        self.add_mob_as(d, baby, "rehydration")
         self.levels[d].play_from_entity(String("entity.ghastling.spawn"), id, x, y, z, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
         return some(id)
     }
@@ -159699,7 +160434,7 @@ impl Network {
         let start_age = baby.baby_start_age()
         baby.set_age(start_age)
         baby.living.snap_to(x, y, z, yaw, 0.0f32)
-        self.add_mob(d, baby)
+        self.add_mob_as(d, baby, "egg")
         return some(id)
     }
 
@@ -159722,7 +160457,7 @@ impl Network {
         self.mob_facts = some(facts)
         tadpole.living.snap_to(x, y, z, yaw, 0.0f32)
         tadpole.persistence_required = true
-        self.add_mob(d, tadpole)
+        self.add_mob_as(d, tadpole, "egg")
         return some(id)
     }
 
@@ -159746,7 +160481,7 @@ impl Network {
         baby.set_age(-24000)
         baby.turtle.home = home
         baby.living.snap_to(x, y, z, 0.0f32, 0.0f32)
-        self.add_mob(d, baby)
+        self.add_mob_as(d, baby, "egg")
         return some(id)
     }
 
@@ -159779,7 +160514,7 @@ impl Network {
         golem.living.snap_to(x, y, z, 0.0f32, 0.0f32)
         let near = golem.living.body.bounding_box().inflate(5.0, 5.0, 5.0)
         let seen = golem.loot_entity()
-        self.add_mob(d, golem)
+        self.add_mob_as(d, golem, if iron { "build_irongolem" } else if copper { "build_coppergolem" } else { "build_snowman" })
         let was = self.catching_grant_chat
         if hold {
             self.catching_grant_chat = true
@@ -159872,7 +160607,7 @@ impl Network {
         }
         // The axe worn before the golem's added, as `useItemOn` has it (CAL-871).
         self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
-        self.add_mob_with(d, golem, mut con)
+        self.add_mob_with_as(d, golem, "reanimate", mut con)
         let lent_maps = self.maps_acquire(d)
         match remove_block(f, mut self.levels[d], x, y, z) {
             ok(_) => {},
@@ -159894,7 +160629,7 @@ impl Network {
             self.told_summoned(d, near, seen.copy(), mut con)
             self.put_conn(slot, con)
         }
-        self.add_mob(d, wither)
+        self.add_mob_as(d, wither, "build_wither")
         return some(id)
     }
 
@@ -159913,7 +160648,7 @@ impl Network {
         self.catching_grant_chat = was
         self.send_pending_grant_chat(mut con)
         self.told_summoned(d, near, seen, mut con)
-        self.add_mob(d, wither)
+        self.add_mob_as(d, wither, "build_wither")
         return some(id)
     }
 
@@ -160009,7 +160744,7 @@ impl Network {
             silverfish.living.body.vx = f64(mx)
             silverfish.living.body.vy = f64(my)
             silverfish.living.body.vz = f64(mz)
-            self.add_mob(d, silverfish)
+            self.add_mob_as(d, silverfish, "silverfish_block")
             self.levels[d].play_sound_from_source(String("entity.silverfish.hurt"), x, y, z, HOSTILE_SOURCE, 1.0f32, 1.0f32)
             self.send_level_events(d)
         }
@@ -160037,7 +160772,7 @@ impl Network {
             silverfish.living.body.vx = f64(mx)
             silverfish.living.body.vy = f64(my)
             silverfish.living.body.vz = f64(mz)
-            self.add_mob_with(d, silverfish, mut con)
+            self.add_mob_with_as(d, silverfish, "silverfish_block", mut con)
             self.levels[d].play_sound_from_source(String("entity.silverfish.hurt"), x, y, z, HOSTILE_SOURCE, 1.0f32, 1.0f32)
             self.send_level_events_with(d, mut con)
         }
@@ -160070,7 +160805,7 @@ impl Network {
         self.living_facts = some(lf)
         self.mob_facts = some(facts)
         fish.living.snap_to(x, y, z, 0.0f32, 0.0f32)
-        self.add_mob(d, fish)
+        self.add_mob_as(d, fish, "silverfish_block")
         let es = self.take_entities(d)
         if es.trackers.contains(id) {
             self.send_to_seen(es.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: 20i8 }))
@@ -163117,7 +163852,7 @@ impl Network {
     fn drink_instant(mut self, con: mut Connection, lf: LivingFacts, e: ActiveEffect) {
         let amplifier = e.amplifier()
         if e.id != INSTANT_HEALTH and e.id != INSTANT_DAMAGE {
-            con.player.status.eat(amplifier + 1, 1.0f32)
+            self.feed(mut con, amplifier + 1, 1.0f32, none, "effect")
             return
         }
         let harms = if players_inverted(lf) { e.id == INSTANT_HEALTH } else { e.id == INSTANT_DAMAGE }
@@ -165657,7 +166392,7 @@ impl Network {
             } else if k == OOZING {
                 var slimes = self.ooze_slimes(d, id, con.player.x, con.player.y + 0.5, con.player.z, box.inflate(2.0, 2.0, 2.0))
                 while not slimes.is_empty() {
-                    self.add_mob_with(d, slimes.remove(0), mut con)
+                    self.add_mob_with_as(d, slimes.remove(0), "potion_effect", mut con)
                 }
             } else {
                 let at = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
