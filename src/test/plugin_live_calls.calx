@@ -2,17 +2,18 @@
 /// drop and reloads (CAL-2676).
 module test.plugin_live_calls
 
-import protocol.play.{ServerboundAttack, ServerboundContainerButtonClick, ServerboundContainerClick, ServerboundContainerClose, ServerboundPickItemFromEntity, ServerboundPlayerAction}
+import protocol.play.{ServerboundAttack, ServerboundContainerButtonClick, ServerboundContainerClick, ServerboundContainerClose, ServerboundPickItemFromEntity, ServerboundPlayerAction, ServerboundPlayerInput}
 import protocol.state.{State}
 import std.env.{variable}
-import test.support.hostile.{Rig, leave_heard, packet, stopped}
+import test.support.hostile.{Rig, answer, leave_heard, packet, stopped}
 import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
+import world.digging.{ABORT_DESTROY_BLOCK, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, EntityInteractCall, LIVE_CALL_BLOCK_MINED, LIVE_CALL_ENTITY_HIT, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_LIVING_DROPS, LIVE_CALL_MENU_BUTTON, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD, LIVE_ENTITIES_ITEMS, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, LiveEntityCall, LiveMenuCall, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, EntityInteractCall, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_BLOCK_MINED, LIVE_CALL_ENTITY_HIT, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_LIVING_DROPS, LIVE_CALL_MENU_BUTTON, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD, LIVE_ENTITIES_ITEMS, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, LiveEntityCall, LiveMenuCall, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU"
 
 const CODE: str = #"
 import std.bytes.{u64_le}
@@ -73,6 +74,12 @@ impl Probe {
         } else if what == LIVE_CALL_ENTITY_HIT {
             let c = EntityInteractCall.read(input, 0)
             say(ctx, "hit hand {c.hand} health {(try ctx.live_entity(Entity { raw: c.entity })).health} with {shown(try ctx.live_player_stack(Player { raw: c.player }, 0))}")
+        } else if what == LIVE_CALL_ATTACK_BLOCK {
+            // It keeps a block from one who sneaks.
+            let c = BlockUseCall.read(input, 0)
+            if c.flags & 1 == 0 { return false }
+            say(ctx, "keeps {c.x} {c.y} {c.z}")
+            return true
         } else if what == LIVE_CALL_RELOAD {
             say(ctx, "reload")
         } else if what == LIVE_CALL_PLAYER_JOIN or what == LIVE_CALL_PLAYER_LEAVE {
@@ -121,6 +128,23 @@ fn dug(rig: mut Rig, client: usize) -> List<String> {
     rig.send(client, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 4, y: -60, z: 3 }, direction: 1u8, sequence: 90 }, State.Play))
     rig.tick_n(1)
     return lines(mut rig)
+}
+
+// The player `client` begins, gives up or ends a dig of the block at 4 -60 3.
+fn digs(rig: mut Rig, client: usize, action: i32) {
+    rig.send(client, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: 4, y: -60, z: 3 }, direction: 1u8, sequence: 91 }, State.Play))
+}
+
+fn sneaks(rig: mut Rig, client: usize, on: bool) {
+    rig.send(client, packet(ServerboundPlayerInput { flags: if on { 32u8 } else { 0u8 } }, State.Play))
+}
+
+// What came of a dig the plugin handled: what it said, whether the sign is still there, and whether
+// the client, which may have broken it, was sent it and what it says.
+fn kept(rig: mut Rig, client: usize) -> String {
+    let there = answer(mut rig, "execute if block 4 -60 3 oak_sign").contains("passed")
+    let heard = hears(mut rig, client)
+    return "{lines(mut rig)} there {there} sent {heard.contains("block_update")} {heard.contains("block_entity_data")}"
 }
 
 fn clicked(rig: mut Rig, client: usize, window: i32) {
@@ -188,7 +212,37 @@ pub fn main() {
     rig.send(alex, packet(ServerboundAttack { entity_id: pig }, State.Play))
     rig.tick_n(1)
     got.push("attack {lines(mut rig)}")
+    // A dig given up and begun again, which the plugin handles only now, isn't over with the time of
+    // the one before it, and one still to end by itself doesn't.
+    rig.console(String("setblock 4 -60 3 oak_sign\{front_text:\{messages:['a','','','']\}\}"))
+    rig.tick_n(1)
+    for late in [false, true] {
+        _ = hears(mut rig, alex)
+        digs(mut rig, alex, START_DESTROY_BLOCK)
+        digs(mut rig, alex, if late { STOP_DESTROY_BLOCK } else { ABORT_DESTROY_BLOCK })
+        rig.tick_n(if late { 2 } else { 25 })
+        sneaks(mut rig, alex, true)
+        digs(mut rig, alex, START_DESTROY_BLOCK)
+        if not late { digs(mut rig, alex, STOP_DESTROY_BLOCK) }
+        rig.tick_n(40)
+        got.push("{if late { "late" } else { "again" }} {kept(mut rig, alex)}")
+        sneaks(mut rig, alex, false)
+        rig.tick_n(1)
+    }
     rig.console(String("gamemode creative Alex"))
+    sneaks(mut rig, alex, true)
+    rig.tick_n(1)
+    _ = hears(mut rig, alex)
+    digs(mut rig, alex, START_DESTROY_BLOCK)
+    rig.tick_n(2)
+    got.push("at once {kept(mut rig, alex)}")
+    sneaks(mut rig, alex, false)
+    // A restart that keeps them connected closes a menu of the plugin's on their screen too.
+    got.push("open {step(mut rig, alex, 1)}")
+    _ = hears(mut rig, alex)
+    rig.server.close_screens_for_restart()
+    rig.tick_n(1)
+    got.push("restart {lines(mut rig)} closed {hears(mut rig, alex).contains("container_close")}")
     got.push("open {step(mut rig, alex, 0)}")
     rig.console(String("kill Alex"))
     rig.tick_n(2)
@@ -218,8 +272,13 @@ pub fn main() {
         "creative [mined minecraft:dirt at 4 -60 3 now minecraft:air worn 0 with 1083 x1]",
         "survival [mined minecraft:dirt at 4 -60 3 now minecraft:air worn 1 with 1074 x1 \{\"minecraft:damage\":1,\"minecraft:enchantments\":\{\"minecraft:efficiency\":5\}\}]",
         "attack [drops of the pig false by minecraft:player_attack from someone, true, hit hand 0 health 0.0 with 1074 x1 \{\"minecraft:damage\":1,\"minecraft:enchantments\":\{\"minecraft:efficiency\":5\}\}]",
-        "open [window 4, number: bad_argument]",
-        "die [close window 4 slot 0 button 0 input 0 mode 1] closed true",
+        "again [keeps 4 -60 3] there true sent true true",
+        "late [keeps 4 -60 3] there true sent true true",
+        "at once [keeps 4 -60 3] there true sent true true",
+        "open [window 4]",
+        "restart [close window 4 slot 0 button 0 input 0 mode 1] closed true",
+        "open [window 5, number: bad_argument]",
+        "die [close window 5 slot 0 button 0 input 0 mode 1] closed true",
         "leave [leave mode 1]",
     ])
 }
