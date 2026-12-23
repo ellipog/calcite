@@ -37,6 +37,8 @@ import plugin.manifest.{id_problem}
 import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
 import server.link.{Link, PlayerFileTape}
 import protocol.wire.{DecodeError, Reader, Writer}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, metadata, read_part, remove_file, rename}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
@@ -588,6 +590,7 @@ impl Task for Worker {
         thread_name("Plugin worker")
         var me = self
         var dbs = Map<String, Database>()
+        var cleared = Set<String>()
         while let job = me.jobs.wait() {
             match job {
                 Job.PauseForTest(resume) => {
@@ -615,7 +618,7 @@ impl Task for Worker {
                 },
                 Job.File(h, op, root, rel, data, cancel) => {
                     var signal = cancel
-                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data) } else { List<u8>() }))
+                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data, mut cleared) } else { List<u8>() }))
                 },
                 Job.Sql(h, db, sql, params, cancel) => {
                     var signal = cancel
@@ -1188,10 +1191,36 @@ pub fn http_result(status: u32, headers: List<Header>, body: List<u8>) -> List<u
     return nbt_bytes(Tag.Compound(m))
 }
 
-fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
+// What a write goes to before it's moved over its file, with 32 hex digits after it. A plugin can't
+// use such a name, so a file that has one is from a write the server was killed in.
+const TEMP: str = ".calcite-write-"
+
+fn is_temp(name: String) -> bool {
+    if name.len() != TEMP.len() + 32 or not name.starts_with(TEMP) { return false }
+    for b in name[TEMP.len()..].to_bytes() {
+        if b < 48 or (b > 57 and b < 97) or b > 102 { return false }
+    }
+    return true
+}
+
+// Removes what writes the server was killed in left in `folder`. A link or a folder isn't theirs.
+fn clear_temps(folder: String) {
+    let ok(names) = list(folder.copy()) else return
+    for name in names {
+        if not is_temp(name) { continue }
+        let at = path.join(folder.copy(), name.copy())
+        if let ok(some(Kind.File)) = kind(at.copy()) {
+            if let err(_) = remove_file(at) {}
+        }
+    }
+}
+
+// `cleared` has the folders `clear_temps` went through since the start.
+fn file_job(op: u32, root: String, rel: String, data: List<u8>, cleared: mut Set<String>) -> List<u8> {
     // Check both the plugin directory and files/ for links, on the worker.
     let files = sandboxed(root, String("files")) else return failure(String("path outside plugin folder"))
     let file = sandboxed(files, rel) else return failure(String("path outside plugin folder"))
+    if rel.split("/").any(|part| is_temp(part)) { return failure(String("a name the server keeps for itself")) }
     if op == FILE_OP_READ or op == FILE_OP_APPEND {
         match kind(file) {
             ok(some(Kind.File)) => {},
@@ -1210,6 +1239,7 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
         return match list(file) {
             ok(names) => {
                 var sorted = names.copy()
+                sorted.retain(|name| not is_temp(name))
                 sorted.sort()
                 success(some(sorted.join("\n").to_bytes()))
             },
@@ -1228,7 +1258,8 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
             err(e) => failure("{e}"),
         }
     }
-    if let err(e) = make_dir_all(path.parent_dir(file.copy()) ?? String(".")) {
+    let folder = path.parent_dir(file.copy()) ?? String(".")
+    if let err(e) = make_dir_all(folder.copy()) {
         return failure("{e}")
     }
     if op == FILE_OP_APPEND {
@@ -1237,8 +1268,15 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
             err(e) => failure("{e}"),
         }
     }
-    // Replaced whole: written beside it, then moved over it.
-    let temp = "{file}.calcite-tmp"
+    if not cleared.contains(folder) {
+        clear_temps(folder.copy())
+        // A plugin can have any number of folders, so they're not all kept.
+        if cleared.len() == 4096 { cleared.clear() }
+        cleared.insert(folder.copy())
+    }
+    // Replaced whole: written beside it, then moved over it. A fixed name would be taken for good
+    // once the server is killed before the move, and would be too long for a long file name.
+    let temp = path.join(folder, "{TEMP}{hex(random_bytes(16))}")
     let handle = match create_new(temp.copy(), 0o600) {
         ok(f) => f,
         err(e) => return failure("{e}"),
@@ -1251,12 +1289,13 @@ fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
 }
 
 // The lines of `FILE_OP_ENTRIES` for the folder `folder`. What's gone by the time it's asked about,
-// or is a link, which no operation follows, has none.
+// or is a link, which no operation follows, has none, nor does what a write goes to first.
 fn entries_of(folder: String) -> List<String> ! FsError {
     var names = try list(folder)
     names.sort()
     var lines = List<String>()
     for name in names {
+        if is_temp(name) { continue }
         let at = sandboxed(folder, name) else continue
         let ok(m) = metadata(at) else continue
         let size = match m.kind {

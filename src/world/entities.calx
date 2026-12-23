@@ -96,7 +96,7 @@ import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, 
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOGLIN, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, Passer, Sought}
-import world.mob.{SPECIES_TOP, SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
+import world.mob.{SPECIES_TOP, SavedMob, WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel, SentBlock}
@@ -2165,7 +2165,7 @@ struct PartCut {
 /// Lightweight per-entity snapshot for off-thread journal NBT serialization.
 pub enum DeferredEntityItem {
     Ready(Tag)
-    SimpleMob(Box<SimpleMobSnap>)
+    Mob(Box<SavedMob>)
     Thrown(Box<ThrownItem>)
 }
 
@@ -2176,7 +2176,7 @@ pub fn materialize_deferred_entity_tags(items: List<DeferredEntityItem>) -> List
     for item in items {
         match item {
             DeferredEntityItem.Ready(t) => tags.push(t.copy()),
-            DeferredEntityItem.SimpleMob(sb) => tags.push(sb.value.to_tag()),
+            DeferredEntityItem.Mob(m) => tags.push(m.value.to_tag()),
             DeferredEntityItem.Thrown(p) => tags.push(p.value.saved()),
         }
     }
@@ -3909,9 +3909,18 @@ impl Entities {
     }
 
     // Whether the hot row `i`, where it's valid, may answer for a read of the row: it follows the
-    // live row, so not where `source` gives the cut's (CAL-2677).
+    // live row, so not where `source` gives the cut's (CAL-2677). `scan_found_section_cached` asks
+    // the same of a whole section at once, `hot_only`.
     fn reads_hot(self, i: usize) -> bool {
         return i < self.hot.len() and not self.debug_no_hot_reads and not (self.cut_active and self.reads_cut(i))
+    }
+
+    /// What a mob's push finds in `b` with `players` there, `push_entities_from`, then what's near it
+    /// with every player, and what's alive with those lent out, for a test (CAL-2972).
+    pub fn finds_for_test(mut self, b: Aabb, except: i32, players: List<Follower>) -> (List<i32>, List<i32>, List<i32>) {
+        self.places[0].player_idx_ready = false
+        self.ensure_player_push_index(players)
+        return (self.found(b, except, 8 | PLAYERS | BOATS | CARTS, false, true), self.found(b, except, 12 | PLAYERS), self.found(b, except, 8 | LENT))
     }
 
     /// Whether a read of the entity `id` now goes by its hot row, for a test (CAL-2677).
@@ -8363,8 +8372,11 @@ impl Entities {
         return a.copy()
     }
 
-    /// Passengers need the live riding tree. Standalone projectiles can build their NBT on the saver.
+    /// The entity `id`, for a journal batch: none where it isn't saved by itself. A mob or a thrown item
+    /// with nothing riding it is copied, for the saver's thread to write. What carries something is written
+    /// here, as its passengers are saved in it.
     pub fn journal_deferred_item(mut self, id: i32) -> DeferredEntityItem? {
+        var mob: (SavedMob, i32?)? = none
         if let idx = self.at.get(id) {
             let store = self.source(idx)
             let off = self.offset[idx]
@@ -8380,12 +8392,16 @@ impl Entities {
                     let m = mut __mb81.value else panic("empty mob")
                     if m.living.body.vehicle != none { return none }
                     if m.living.body.passengers.is_empty() {
-                        if let snap = m.try_simple_save_snap() {
-                            return some(DeferredEntityItem.SimpleMob(Box(snap)))
-                        }
+                        m.living.attributes.share()
+                        mob = some((m.to_save(), m.raid))
                     }
                 }
             }
+        }
+        if let (copied, raid) = mob {
+            var saved = copied
+            if self.raid_ended(raid) { _ = saved.rest.remove("RaidId") }
+            return some(DeferredEntityItem.Mob(Box(saved)))
         }
         if not self.saved_by_itself(id) or self.is_knot(id) or self.is_hook(id) or self.is_bolt(id) or self.one_player_rides(id) or self.unsaved(id) {
             return none
@@ -8553,16 +8569,16 @@ impl Entities {
     // were in it still holding it (CAL-1161).
     fn mob_saved(self, m: Mob) -> Tag {
         let t = m.saved()
-        let r = m.raid else return t
-        for v in self.raids {
-            if v.id == r {
-                return t
-            }
-        }
+        if not self.raid_ended(m.raid) { return t }
         let Tag.Compound(c) = t else return t
         var out = c.copy()
         _ = out.remove("RaidId")
         return Tag.Compound(out)
+    }
+
+    fn raid_ended(self, raid: i32?) -> bool {
+        let r = raid else return false
+        return not self.raids.any(|v| v.id == r)
     }
 
     /// Adds the item `e`, last in the tick list and in its section, `addFreshEntity`.
@@ -18687,9 +18703,21 @@ impl Entities {
     fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
         let want_players = (kinds & PLAYERS) != 0
         let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
+        // Where every row is this thread's own and none is read from the cut, an entity's hot row
+        // says all this asks. A player has none.
+        let hot_only = all_local and not remote and not self.cut_active and not self.debug_no_hot_reads
         for (id, cached_idx) in sec {
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
+            }
+            if hot_only and usize(cached_idx) < self.hot.len() {
+                let h = self.hot[usize(cached_idx)]
+                if h.valid and h.entity_id == id {
+                    if h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y and (kinds & h.kind_bit) != 0 {
+                        out.push(id)
+                    }
+                    continue
+                }
             }
             self.scan_found_entry(id, cached_idx, b, kinds, remote, has_players, plain_source, all_local, filter_player_push, fast_local_player_push, want_players, mut out)
         }

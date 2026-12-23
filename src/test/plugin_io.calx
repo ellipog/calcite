@@ -20,8 +20,8 @@ import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
 import std.crypto.{P256Key, X509Builder, X509Name}
-import std.env.{os}
-import std.fs.{Kind, exists, kind, make_dir_all, make_link, metadata, read, remove_dir_all, set_modified, temp_dir, write, write_parts}
+import std.env.{os, variable}
+import std.fs.{Kind, exists, kind, list, make_dir_all, make_link, metadata, read, remove_dir_all, set_modified, temp_dir, write, write_parts}
 import std.http.{Header}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
@@ -29,7 +29,7 @@ import std.nbt.{Tag, decode_any, encode_any}
 import protocol.wire.{Reader, Writer}
 import std.net.{Address, Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
-import std.process.{Command, which}
+import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -187,7 +187,7 @@ fn checks(dir: String) {
         var sym_res = List<u8>()
         _ = io_sym.result(sym_done[0].plugin, sym_done[0].op, mut sym_res)
         check(snbt(sym_res).contains("ok:0b") and snbt(sym_res).contains("error:"), "sandbox failure reported: {snbt(sym_res)}")
-        check(not exists(path.join(dir.copy(), "escape.txt")) and not exists(String(".calcite-tmp")), String("nothing written outside sandbox or cwd"))
+        check(not exists(path.join(dir.copy(), "escape.txt")) and not list(String("."))!.any(|n| n.starts_with(".calcite-")), String("nothing written outside sandbox or cwd"))
     }
     io_sym.stop()
 
@@ -394,11 +394,12 @@ fn worker_failures(dir: String) {
     write("{dir}/blocked", [])!
     startup_failure("{dir}/blocked", Act.Sql(String("SELECT 1"), []))
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    // The name writes went to first before.
     let temp = "{root}/note.calcite-tmp"
     write(temp, "mine".to_bytes())!
     r.live(Act.File(FILE_OP_WRITE, String("note"), "other".to_bytes()))
     r.until(1, "existing temp")
-    check(r.seen[0].contains("ok:0b") and read(temp)! == "mine".to_bytes() and not exists("{root}/note"), String("existing temp preserved"))
+    check(r.seen[0].contains("ok:1b") and read(temp)! == "mine".to_bytes() and read("{root}/note")! == "other".to_bytes(), String("existing temp preserved"))
     let outside = "{dir}/outside.txt"
     let link = "{root}/linked.calcite-tmp"
     write(outside, "outside".to_bytes())!
@@ -406,7 +407,7 @@ fn worker_failures(dir: String) {
         startup_failure(plugins, Act.File(FILE_OP_READ, String("linked.calcite-tmp"), []))
         r.live(Act.File(FILE_OP_WRITE, String("linked"), "other".to_bytes()))
         r.until(1, "linked temp")
-        check(r.seen[1].contains("ok:0b") and kind(link)! == some(Kind.Link) and read(outside)! == "outside".to_bytes() and not exists("{root}/linked"), String("link and target preserved"))
+        check(r.seen[1].contains("ok:1b") and kind(link)! == some(Kind.Link) and read(outside)! == "outside".to_bytes() and read("{root}/linked")! == "other".to_bytes(), String("link and target preserved"))
     }
     write_parts("{root}/large", [(u64(MAX_BYTES), [1u8])], false)!
     r.live(Act.File(FILE_OP_READ, String("large"), []))
@@ -446,6 +447,95 @@ fn worker_failures(dir: String) {
     r.until(1, "mixed row after failure")
     check(r.seen[r.seen.len() - 1].contains(#"rows:[[{int:7L},{text:"ok"},{},{blob:[B;1B]},{real:1.5"#), "mixed row: {r.seen}")
     r.io.stop()
+}
+
+// Writes the same large file over and over, until it's killed.
+fn write_on(plugins: own String) {
+    var r = Runner { io: AsyncIo.new(plugins, false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    let large = "x".repeat(MAX_BYTES).to_bytes()
+    for _ in 0..2000 {
+        r.act(Act.File(FILE_OP_WRITE, String("logs/note"), large.copy()))
+        while r.seen.is_empty() {
+            r.act(Act.Cut)
+            unsafe { sleep(100000) }
+        }
+        r.seen.clear()
+    }
+}
+
+// What's in the folder `logs` but the file `note`.
+fn others_in(logs: String) -> List<String> {
+    var names = if let ok(found) = list(logs) { found.copy() } else { List<String>() }
+    names.retain(|n| n != "note")
+    names.sort()
+    return names
+}
+
+fn did(r: mut Runner, op: u32, name: String, data: str) -> String {
+    r.live(Act.File(op, "logs/{name}", data.to_bytes()))
+    r.until(1, "a file operation")
+    return r.seen[r.seen.len() - 1].copy()
+}
+
+// A server killed in the middle of a write leaves the file it was writing. A later write of the same
+// name is made all the same, no listing shows what was left, and the next write there removes it.
+fn cut_off(dir: String) {
+    let plugins = "{dir}/cut"
+    let logs = "{plugins}/homes/files/logs"
+    var left = List<String>()
+    for _ in 0..50 {
+        var child = Command.new(current_exe()).arg("plugin_io").env("CALCITE_IO_WRITER", plugins.copy()).spawn()!
+        let start = unsafe { Instant.now() }
+        while others_in(logs.copy()).is_empty() and child.try_wait() == none and unsafe { Instant.now() }.nanos_since(start) < 60000000000 { unsafe { sleep(50000) } }
+        child.kill()
+        _ = child.wait()
+        check(unsafe { Instant.now() }.nanos_since(start) < 60000000000, String("the writer began no file"))
+        left = others_in(logs.copy())
+        if not left.is_empty() { break }
+    }
+    check(left.len() == 1, "nothing was left of a write that was cut off: {left}")
+
+    var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    r.live(Act.File(FILE_OP_LIST, String("logs"), []))
+    r.until(1, "a listing")
+    let wrote = did(mut r, FILE_OP_WRITE, "note", "new")
+    check(wrote.contains("ok:1b") and read("{logs}/note")! == "new".to_bytes(), "a write after one that was cut off, which left {left}: {wrote}")
+    check(r.seen[0].contains("data:[B;]") or r.seen[0].contains("data:[B;110B,111B,116B,101B]"), "{left} is in a listing: {r.seen[0]}")
+    check(others_in(logs.copy()).is_empty(), "still there: {others_in(logs.copy())}")
+    r.io.stop()
+
+    // Only a file with the whole of such a name is the server's own, and a plugin can't use one.
+    let start = ".calcite-write-"
+    let ours = "{start}{"0123456789abcdef".repeat(2)}"
+    let (upper, short, long, other) = ("{start}{"A".repeat(32)}", "{start}{"1".repeat(31)}", "{start}{"1".repeat(33)}", "{start}{"1".repeat(31)}g")
+    let (folder, link) = ("{start}{"b".repeat(32)}", "{start}{"c".repeat(32)}")
+    for name in [ours.copy(), upper.copy(), short.copy(), long.copy(), other.copy()] { write("{logs}/{name}", "left".to_bytes())! }
+    make_dir_all("{logs}/{folder}/inside")!
+    let outside = "{dir}/beyond.txt"
+    write(outside, "outside".to_bytes())!
+    let linked = if let ok = make_link(outside.copy(), "{logs}/{link}") { true } else { false }
+    var again = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    for op in [FILE_OP_READ, FILE_OP_WRITE, FILE_OP_APPEND, FILE_OP_DELETE] {
+        let got = did(mut again, op, ours.copy(), "mine")
+        check(got.contains("ok:0b") and read("{logs}/{ours}")! == "left".to_bytes(), "operation {op} on the server's own file: {got}")
+    }
+    check(did(mut again, FILE_OP_WRITE, short.copy(), "mine").contains("ok:1b") and read("{logs}/{short}")! == "mine".to_bytes(), String("a name that's nearly one"))
+    check(not exists("{logs}/{ours}"), String("a run's first write in a folder leaves what's there"))
+    for name in [upper.copy(), long.copy(), other.copy()] { check(read("{logs}/{name}")! == "left".to_bytes(), "{name} was somebody's own") }
+    check(exists("{logs}/{folder}/inside") and (not linked or (kind("{logs}/{link}")! == some(Kind.Link) and read(outside)! == "outside".to_bytes())), String("a folder or a link was somebody's own"))
+
+    // A write that fails leaves nothing, the later of two of one name is the one that stays, and a
+    // name may be as long as the disk takes.
+    make_dir_all("{logs}/taken/inside")!
+    let before = others_in(logs.copy())
+    check(did(mut again, FILE_OP_WRITE, "taken", "mine").contains("ok:0b") and others_in(logs.copy()) == before, "a write over a folder: {others_in(logs.copy())}")
+    for data in ["one", "two"] { again.live(Act.File(FILE_OP_WRITE, String("logs/note"), data.to_bytes())) }
+    again.until(2, "two writes of one name")
+    check(read("{logs}/note")! == "two".to_bytes(), String("two writes of one name"))
+    let longest = "n".repeat(255)
+    let named = did(mut again, FILE_OP_WRITE, longest.copy(), "long")
+    check(named.contains("ok:1b") and read("{logs}/{longest}")! == "long".to_bytes(), "a name of 255 letters: {named}")
+    again.io.stop()
 }
 
 fn sql_result(host: mut ServiceHost, ctx: CtxToken, sql: String) -> String {
@@ -626,8 +716,8 @@ fn refused_handshake(r: mut Runner, srv: mut Server, what: str) {
     check(got.contains("ok:0b") and got.contains("the TLS handshake failed"), "{what}: the HTTPS request failed in the TLS handshake: {r.seen}")
 }
 
-// A folder's entries come with their sizes and times, but for links, and say no more than a list
-// where there are none.
+// A folder's entries come with their sizes and times, but for links and what a write goes to
+// first, and say no more than a list where there are none.
 fn entries_listed(dir: String) {
     let plugins = path.join(dir.copy(), "entries")
     let files = path.join(plugins.copy(), "homes/files")
@@ -635,6 +725,7 @@ fn entries_listed(dir: String) {
     make_dir_all(path.join(files.copy(), "empty"))!
     write(path.join(files.copy(), "maps/b.nbt"), "hello".to_bytes())!
     write(path.join(files.copy(), "maps/a one.nbt"), [])!
+    write(path.join(files.copy(), "maps/.calcite-write-0123456789abcdef0123456789abcdef"), [])!
     set_modified(path.join(files.copy(), "maps/b.nbt"), Timestamp { unix_ms: 1700000000123 })!
     set_modified(path.join(files.copy(), "maps/a one.nbt"), Timestamp { unix_ms: 1600000000000 })!
     if os() != "windows" { make_link(path.join(files.copy(), "maps/b.nbt"), path.join(files.copy(), "maps/c.nbt"))! }
@@ -1890,6 +1981,10 @@ fn task_clock(dir: String) {
 }
 
 pub fn main() {
+    if let plugins = variable("CALCITE_IO_WRITER") {
+        write_on(plugins)
+        return
+    }
     let dir = temp_dir()!
     udp_inbox_hardening()
     probation(dir)
@@ -1900,6 +1995,7 @@ pub fn main() {
     confined_sql(dir)
     sockets_gate(dir)
     canceled_results(dir)
+    cut_off(dir)
     worker_failures(dir)
     checks(dir.copy())
     entries_listed(dir.copy())

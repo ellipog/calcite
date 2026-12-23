@@ -44,7 +44,7 @@ import world.event_source.{EventSource}
 import registry.components.{ItemCodecs}
 import world.block_facts.{block_sound_set_keys, fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, step_sound_names}
 import world.placing.{sound_id_of}
-import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, bool_or, int_or, short_or}
+import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, SavedBody, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
 import world.vibrations.{post_chunk_reads}
@@ -6751,7 +6751,13 @@ impl Living {
     /// death times, absorption, impulse, attributes, fall flying and an empty brain, with what it
     /// keeps where vanilla puts it.
     pub fn save_into(self, t: mut JavaHashMap<String, Tag>, kind: str) {
-        var body = self.body.copy()
+        self.to_save().save_into(mut t, kind)
+    }
+
+    /// What `save_into` writes of it, as it is now, for another thread to put together (CAL-1781).
+    /// Its attributes are copied with one count where they're shared, `Attributes.share`.
+    pub fn to_save(self) -> SavedLiving {
+        var body = self.body.to_save()
         body.air = self.air()
         if self.invulnerable_time > 0 {
             body.extras.insert(String("invulnerable_time"), Tag.Int(self.invulnerable_time))
@@ -6760,8 +6766,58 @@ impl Living {
         if frozen > 0 {
             body.extras.insert(String("TicksFrozen"), Tag.Int(frozen))
         }
-        body.save_into(mut t, kind)
-        t.insert(String("Health"), Tag.Float(self.health()))
+        var worn = List<(usize, Tag)>()
+        for slot in 0..self.equipment.len() {
+            if let stack = self.equipment[slot] {
+                worn.push((slot, stack.copy()))
+            }
+        }
+        return SavedLiving {
+            body: body,
+            health: self.health(),
+            hurt_time: self.hurt_time,
+            death_time: self.death_time,
+            absorption: self.absorption,
+            impulse_grace: self.impulse_grace,
+            impulse_at: self.impulse_at,
+            attributes: self.attributes.copy(),
+            effects: self.effects.copy(),
+            fall_flying: i32(self.data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0,
+            sleeping: self.sleeping,
+            hurt_by_player: match self.hurt_by_player { some(who) => some((who, self.hurt_by_player_memory)), none => none },
+            hurt_by_mob: match self.hurt_by_mob { some(who) => some((who, self.body.tick_count - self.hurt_by_mob_stamp)), none => none },
+            worn: worn,
+            icon: if self.kept.contains("locator_bar_icon") { some(self.kept["locator_bar_icon"].copy()) } else { none },
+        }
+    }
+}
+
+/// What a living entity's saved with before its type's own, as it was in one tick (CAL-1781).
+pub struct SavedLiving {
+    body: SavedBody
+    health: f32
+    hurt_time: i32
+    death_time: i32
+    absorption: f32
+    impulse_grace: i32
+    impulse_at: (f64, f64, f64)?
+    attributes: Attributes
+    effects: List<ActiveEffect>
+    fall_flying: bool
+    sleeping: (i32, i32, i32)?
+    // Who last hurt it, a player with how much longer that's kept, a mob with how long ago it was.
+    hurt_by_player: ((i64, i64), i32)?
+    hurt_by_mob: ((i64, i64), i32)?
+    // What it wears and holds, by its slot.
+    worn: List<(usize, Tag)>
+    icon: Tag?
+}
+
+impl SavedLiving {
+    /// Puts it in `t` in the order vanilla puts it, as `Living.save_into` says.
+    pub fn save_into(self, t: mut JavaHashMap<String, Tag>, kind: str) {
+        self.body.save_into(mut t, kind)
+        t.insert(String("Health"), Tag.Float(self.health))
         t.insert(String("HurtTime"), Tag.Short(i16.wrap(self.hurt_time)))
         t.insert(String("DeathTime"), Tag.Short(i16.wrap(self.death_time)))
         t.insert(String("AbsorptionAmount"), Tag.Float(self.absorption))
@@ -6779,7 +6835,7 @@ impl Living {
             }
             t.insert(String("active_effects"), Tag.List(saved))
         }
-        t.insert(String("FallFlying"), flag(i32(self.data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0))
+        t.insert(String("FallFlying"), flag(self.fall_flying))
         if let at = self.sleeping {
             let (x, y, z) = at
             t.insert(String("sleeping_pos"), Tag.IntArray([x, y, z]))
@@ -6787,30 +6843,24 @@ impl Living {
         var brain = JavaHashMap<String, Tag>()
         brain.insert(String("memories"), Tag.Compound(JavaHashMap<String, Tag>()))
         t.insert(String("Brain"), Tag.Compound(brain))
-        if let who = self.hurt_by_player {
+        if let (who, left) = self.hurt_by_player {
             t.insert(String("last_hurt_by_player"), uuid_tag(who))
-            t.insert(String("last_hurt_by_player_memory_time"), Tag.Int(self.hurt_by_player_memory))
+            t.insert(String("last_hurt_by_player_memory_time"), Tag.Int(left))
         }
-        if let who = self.hurt_by_mob {
+        if let (who, since) = self.hurt_by_mob {
             t.insert(String("last_hurt_by_mob"), uuid_tag(who))
-            t.insert(String("ticks_since_last_hurt_by_mob"), Tag.Int(self.body.tick_count - self.hurt_by_mob_stamp))
+            t.insert(String("ticks_since_last_hurt_by_mob"), Tag.Int(since))
         }
-        let names = slot_names()
-        var worn = JavaHashMap<String, Tag>()
-        for slot in 0..names.len() {
-            if let stack = self.equipment[slot] {
+        if not self.worn.is_empty() {
+            let names = slot_names()
+            var worn = JavaHashMap<String, Tag>()
+            for (slot, stack) in self.worn {
                 worn.insert(names[slot].copy(), stack.copy())
             }
-        }
-        if not worn.is_empty() {
             t.insert(String("equipment"), Tag.Compound(worn))
         }
-        self.put_kept(mut t, "locator_bar_icon")
-    }
-
-    fn put_kept(self, t: mut JavaHashMap<String, Tag>, key: str) {
-        if self.kept.contains(key) {
-            t.insert(String(key), self.kept[key].copy())
+        if let icon = self.icon {
+            t.insert(String("locator_bar_icon"), icon.copy())
         }
     }
 }
@@ -7359,7 +7409,7 @@ impl ArmorStand {
             self.living.tell_met(told.before(i), sounds.len())
             if i.block {
                 c.advance(i.step)
-                if i.center_inside and forgets_fall(lf, f, i.state, self.living.body.player, self.living.body.portal) {
+                if forgets_fall(lf, f, i.state, i.center_inside, self.living.body.player, self.living.body.portal) {
                     self.living.body.reset_fall()
                 }
                 match self.living.touch(f, t.inside, i, mut c) {
@@ -8863,11 +8913,12 @@ pub fn same_worn(a: List<Tag?>, b: List<Tag?>) -> bool {
     return true
 }
 
-/// Whether being inside `state` forgets a fall: a block in `#fall_damage_resetting`,
-/// `Entity.onInsideBlock`, or, for a player, `ServerPlayer.isFallDamageResettingPortal` (26.4):
-/// an end portal or gateway, or a nether portal where it takes no wait, `portal`.
-pub fn forgets_fall(lf: LivingFacts, f: Facts, state: u32, player: bool, portal: bool) -> bool {
-    if f.in_set(state, lf.fall_resetting) {
+/// Whether being inside `state` forgets a fall: a block in `#fall_damage_resetting` that the middle
+/// went through, `center`, `Entity.onInsideBlock`, or, for a player whose box is in it anywhere,
+/// `ServerPlayer.isFallDamageResettingPortal` (26.4): an end portal or gateway, or a nether portal
+/// where it takes no wait, `portal`.
+pub fn forgets_fall(lf: LivingFacts, f: Facts, state: u32, center: bool, player: bool, portal: bool) -> bool {
+    if center and f.in_set(state, lf.fall_resetting) {
         return true
     }
     if not player {
