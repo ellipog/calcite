@@ -761,6 +761,24 @@ Una sección de chunk de 16×16×16 transferida en bloque: los ID de estado de b
 | `non_air` | `u32` | 16640 | Cuántos estados no son aire. El host los vuelve a contar al escribir. |
 | `reserved` | `u32` | 16644 | Cero. |
 
+### BlockLook
+
+Cómo es un bloque donde está, aparte de su estado. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Su bioma, una entrada de registro. |
+| `light` | `i32` | 8 | La más fuerte entre la luz del cielo y la de los bloques, de 0 a 15, igual de noche que de día. |
+| `sky_light` | `i32` | 12 | La luz que recibe del cielo. |
+| `block_light` | `i32` | 16 | La luz que recibe de los bloques. |
+| `power` | `u32` | 20 | La señal de redstone que da el bloque hacia cada lado, cuatro bits por lado: abajo, arriba, norte, sur, oeste y este. |
+| `around` | `u32` | 24 | La señal que da hacia este bloque el que está junto a cada lado, de la misma forma. |
+| `direct_power` | `i32` | 28 | La señal más fuerte que le dan directamente los bloques de alrededor. |
+| `temperature` | `f32` | 32 | La temperatura que hace ahí, que baja con la altura. |
+| `downfall` | `f32` | 36 | Lo húmedo que es el bioma. |
+| `stands` | `u32` | 40 | 1 si el estado por el que se pregunta puede quedarse ahí; si no, 0. |
+| `reserved` | `u32` | 44 | Cero. |
+
 ### StageInfo
 
 La etapa del chunk que procesa una llamada de generación del mundo. 40 bytes, con alineación de 8.
