@@ -1,0 +1,142 @@
+module jrt.mysql_facts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MYSQL_ROWS, SQLEXCEPTION}
+import jrt.mysql.{ask, catalog_of, has_plain_backslashes, info_of, setting}
+import jrt.mysql_parts.{Found, made, quoted}
+import jrt.mysql_rows.{new_rows}
+import jrt.mysql_talk.{VAR_STRING}
+import jrt.sql.{sql_error}
+import jrt.vm.{Vm}
+
+// What MySQL's `DatabaseMetaData` says of the tables there are, by a query of `information_schema`. The
+// columns each answer has, their names and their order are what Java's documentation of the interface says.
+
+// Asks for a list and gives it as a result.
+//~ pausable
+fn list(vm: mut Vm, c: Ref, sql: String) -> Ref ! Thrown {
+    for a in try ask(mut vm, c, sql) {
+        if let Rows(r) = a {
+            return new_rows(mut vm, MYSQL_ROWS, Found.new(r.copy()), NULL, true)
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "The server gave no list", "S1000")
+}
+
+// The condition that a column is like a pattern, where null and `%` mean anything.
+fn like(vm: Vm, c: Ref, column: str, pattern: Ref) -> String ! Thrown {
+    let text: String = if pattern == NULL { "%" } else { try vm.text(pattern) }
+    return if text == "%" { String() } else { " AND {column} LIKE {quoted(text, has_plain_backslashes(vm, c))}" }
+}
+
+// The condition that it's in the database that's named. Null means any, unless the connection's settings
+// say it's its own.
+fn within(vm: mut Vm, c: Ref, column: str, catalog: Ref) -> String ! Thrown {
+    var given = catalog
+    let info = info_of(vm, c)
+    if given == NULL and (try setting(mut vm, info, "nullDatabaseMeansCurrent")).to_lower_root() == "true" {
+        given = catalog_of(vm, c)
+    }
+    let name = if given == NULL { String() } else { try vm.text(given) }
+    return if name.is_empty() { "TRUE" } else { "{column} = {quoted(name, has_plain_backslashes(vm, c))}" }
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getTables(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/sql/ResultSet;
+//~ pausable
+pub fn tables(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, name: Ref, kinds: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_name = try like(vm, c, "TABLE_NAME", name)
+    var wanted = String()
+    if kinds != NULL {
+        var all: List<String> = []
+        if let Refs(xs) = vm.objects[kinds.page()].value[kinds.slot()].data {
+            for kind in xs {
+                all.push(quoted(try vm.text(kind), false))
+            }
+        }
+        if all.is_empty() {
+            all.push("NULL")
+        }
+        wanted = " HAVING TABLE_TYPE IN ({all.join(", ")})"
+    }
+    let kind = "CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN IF(TABLE_SCHEMA IN ('mysql', 'performance_schema'), 'SYSTEM TABLE', 'TABLE') WHEN TABLE_TYPE = 'TEMPORARY' THEN 'LOCAL TEMPORARY' ELSE TABLE_TYPE END"
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, {kind} AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE {place}{its_name}{wanted} ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getColumns(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;
+//~ pausable
+pub fn columns(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, table: Ref, name: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_table = try like(vm, c, "TABLE_NAME", table)
+    let its_name = try like(vm, c, "COLUMN_NAME", name)
+    let kind = "CASE UPPER(DATA_TYPE) WHEN 'DECIMAL' THEN 3 WHEN 'TINYINT' THEN IF(LOCATE('(1)', COLUMN_TYPE) != 0 AND LOCATE('unsigned', COLUMN_TYPE) = 0, -7, -6) WHEN 'BIT' THEN -7 WHEN 'SMALLINT' THEN 5 WHEN 'MEDIUMINT' THEN 4 WHEN 'INT' THEN 4 WHEN 'BIGINT' THEN -5 WHEN 'FLOAT' THEN 7 WHEN 'DOUBLE' THEN 8 WHEN 'DATE' THEN 91 WHEN 'YEAR' THEN 91 WHEN 'TIME' THEN 92 WHEN 'DATETIME' THEN 93 WHEN 'TIMESTAMP' THEN 93 WHEN 'CHAR' THEN 1 WHEN 'ENUM' THEN 1 WHEN 'SET' THEN 1 WHEN 'BINARY' THEN -2 WHEN 'GEOMETRY' THEN -2 WHEN 'VARBINARY' THEN -3 WHEN 'TINYBLOB' THEN -3 WHEN 'BLOB' THEN -4 WHEN 'MEDIUMBLOB' THEN -4 WHEN 'LONGBLOB' THEN -4 WHEN 'TEXT' THEN -1 WHEN 'MEDIUMTEXT' THEN -1 WHEN 'LONGTEXT' THEN -1 WHEN 'JSON' THEN -1 ELSE 12 END"
+    let size = "CASE WHEN CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN LEAST(CHARACTER_MAXIMUM_LENGTH, 2147483647) WHEN DATETIME_PRECISION IS NOT NULL THEN IF(DATA_TYPE = 'time', 8, 19) + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, 0) WHEN DATA_TYPE = 'date' THEN 10 WHEN DATA_TYPE = 'year' THEN 4 ELSE NUMERIC_PRECISION END"
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, {kind} AS DATA_TYPE, CONCAT(UPPER(DATA_TYPE), IF(LOCATE('unsigned', COLUMN_TYPE) != 0, ' UNSIGNED', '')) AS TYPE_NAME, {size} AS COLUMN_SIZE, 65535 AS BUFFER_LENGTH, NUMERIC_SCALE AS DECIMAL_DIGITS, 10 AS NUM_PREC_RADIX, IF(IS_NULLABLE = 'NO', 0, 1) AS NULLABLE, COLUMN_COMMENT AS REMARKS, COLUMN_DEFAULT AS COLUMN_DEF, 0 AS SQL_DATA_TYPE, 0 AS SQL_DATETIME_SUB, CHARACTER_OCTET_LENGTH AS CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE, IF(EXTRA LIKE '%auto_increment%', 'YES', 'NO') AS IS_AUTOINCREMENT, IF(EXTRA LIKE '%GENERATED%' AND EXTRA NOT LIKE '%DEFAULT_GENERATED%', 'YES', 'NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE {place}{its_table}{its_name} ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION")
+}
+
+fn table_named(vm: mut Vm, c: Ref, table: Ref) -> String ! Thrown {
+    if table == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Table not specified.", "S1009")
+    }
+    let text = try vm.text(table)
+    return quoted(text, has_plain_backslashes(vm, c))
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getPrimaryKeys(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;
+//~ pausable
+pub fn primary_keys(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, table: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_table = try table_named(mut vm, c, table)
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_SEQ, 'PRIMARY' AS PK_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE {place} AND TABLE_NAME = {its_table} AND INDEX_NAME = 'PRIMARY' ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getIndexInfo(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)Ljava/sql/ResultSet;
+//~ pausable
+pub fn indexes(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, table: Ref, only_unique: bool, _is_rough: bool) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_table = try table_named(mut vm, c, table)
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, NON_UNIQUE, NULL AS INDEX_QUALIFIER, INDEX_NAME, 3 AS TYPE, SEQ_IN_INDEX AS ORDINAL_POSITION, COLUMN_NAME, COLLATION AS ASC_OR_DESC, CARDINALITY, 0 AS PAGES, NULL AS FILTER_CONDITION FROM INFORMATION_SCHEMA.STATISTICS WHERE {place} AND TABLE_NAME = {its_table}{if only_unique { " AND NON_UNIQUE = 0" } else { "" }} ORDER BY NON_UNIQUE, INDEX_NAME, SEQ_IN_INDEX")
+}
+
+/// MySQL calls a database a catalog, and has nothing for a schema.
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getCatalogs()Ljava/sql/ResultSet;
+//~ pausable
+pub fn catalogs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    return try list(mut vm, c, "SELECT SCHEMA_NAME AS TABLE_CAT FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getSchemas()Ljava/sql/ResultSet;
+pub fn schemas(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_rows(mut vm, MYSQL_ROWS, made([("TABLE_SCHEM", VAR_STRING), ("TABLE_CATALOG", VAR_STRING)], []), NULL, true)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getTableTypes()Ljava/sql/ResultSet;
+pub fn table_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var all: List<List<String?>> = []
+    for kind in ["LOCAL TEMPORARY", "SYSTEM TABLE", "SYSTEM VIEW", "TABLE", "VIEW"] {
+        all.push([some(String(kind))])
+    }
+    return new_rows(mut vm, MYSQL_ROWS, made([("TABLE_TYPE", VAR_STRING)], all), NULL, true)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getUserName()Ljava/lang/String;
+//~ pausable
+pub fn user_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    for a in try ask(mut vm, c, "SELECT USER()") {
+        if let Rows(r) = a {
+            var found = Found.new(r.copy())
+            if found.go_to(1) {
+                return vm.new_text(found.text(0) ?? String())
+            }
+        }
+    }
+    return NULL
+}

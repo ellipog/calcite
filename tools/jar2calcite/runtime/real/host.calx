@@ -1,12 +1,12 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, SOCKET_KIND_TCP, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.bodies.{Waiting}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, SocketNews, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.nbt.{Tag}
@@ -22,6 +22,9 @@ import std.nbt.{Tag}
 pub const HTTP_CALLBACK: u32 = 1
 /// What comes of a TCP connection.
 pub const SOCKET_CALLBACK: u32 = 2
+
+/// Every server has this one. A plugin that makes sure of it gets on, and one that writes there is refused.
+const LOGS_FOLDER: str = "logs"
 
 /// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
 /// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
@@ -95,6 +98,7 @@ pub struct Host {
     own_lines: List<String> = []
     /// What came of each request, by its number. One that never started has a number below zero.
     answers: Map<i64, HttpResult> = Map()
+
     never_started: i64 = 0
     /// What has come of each connection since the plugin last asked.
     sockets: Map<i64, List<SocketNews>> = Map()
@@ -533,7 +537,7 @@ impl Host {
     }
 
     pub fn file_info(self, path: String) -> FileInfo? {
-        if path.is_empty() or path == "plugins" or path == BSTATS_FOLDER or path == FASTSTATS_FOLDER {
+        if path.is_empty() or path == "plugins" or path == LOGS_FOLDER or path == BSTATS_FOLDER or path == FASTSTATS_FOLDER {
             return some(FileInfo { is_folder: true, size: 0, modified: self.clock })
         }
         if let text = settings_off(path) {
@@ -587,6 +591,26 @@ impl Host {
         }
         self.made += 1
         return true
+    }
+
+    /// Asks the server's SQLite. `src/plugin/sql_engine.calx` says how the answer is laid out.
+    pub fn sql(mut self, ask: SqlAsk) -> List<u8> ! FileError {
+        var place: String? = some("")
+        match ask {
+            Open(path, _) => if let p = path { place = self.inside(p) },
+            Copy(_, _, path, _) => place = self.inside(path),
+            Attach(_, path, _) => if let p = path { place = self.inside(p) },
+            _ => {},
+        }
+        let at = place else fail self.outside()
+        match asked(self.ctx(), ask, at) {
+            ok(bytes) => {
+                self.made += 1
+                return bytes
+            },
+            // It isn't open any more.
+            err(e) => fail if e.code == STATUS_BAD_HANDLE { FileError.Missing } else { self.file_error(e) },
+        }
     }
 
     // The web.
@@ -1220,4 +1244,21 @@ fn member(tag: Tag, name: str) -> Tag {
         }
     }
     return Tag.End
+}
+
+// `at` is the ask's file, by its place in the data folder.
+fn asked(ctx: ServerCtx, ask: SqlAsk, at: String) -> List<u8> ! AbiError {
+    match ask {
+        Open(_, flags) => return try ctx.database_open(at, u32.wrap(flags)),
+        Close(id) => return try ctx.database_close(id),
+        Run(id, text) => return try ctx.database_run(id, text),
+        Prepare(id, text) => return try ctx.database_prepare(id, text),
+        Step(id, values, most) => return try ctx.database_step(id, values != none, values.copy() ?? [], most),
+        Reset(id, finish) => return try ctx.database_reset(id, finish),
+        Set(id, what, value) => return try ctx.database_set(id, what, value),
+        Columns(id) => return try ctx.database_columns(id),
+        Copy(id, name, _, restore) => return try ctx.database_copy(id, name, at, restore),
+        // The server takes the path of an `ATTACH` for one in the data folder.
+        Attach(id, _, name) => return try ctx.database_run(id, "ATTACH DATABASE '{if at.is_empty() { String(":memory:") } else { at.replace("'", "''") }}' AS '{name.replace("'", "''")}'".to_bytes()),
+    }
 }

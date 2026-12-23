@@ -1,0 +1,1012 @@
+module jrt.mysql_rows
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal
+import jrt.big_integer
+import jrt.boxes.{parse_double, parse_float}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BIG_DECIMAL, BIG_INTEGER, MYSQL_BLOB, BOOLEAN, BYTE_ARRAY, DOUBLE as DOUBLE_CLASS, FLOAT as FLOAT_CLASS, INSTANT, INTEGER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG as LONG_CLASS, MYSQL_COLUMNS, OBJECT, SHORT as SHORT_CLASS, SQLDATA_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQL_DATE, STRING as STRING_CLASS, TIME as TIME_CLASS, TIMESTAMP as TIMESTAMP_CLASS}
+import jrt.data.{Data}
+import jrt.moments
+import jrt.mysql_parts.{Found, Part}
+import jrt.mysql_talk.{BIT, COUNTS_UP, Column, DATE, DATE_TIME, DECIMAL, DOUBLE, FLOAT, LONG, LONG_LONG, MEDIUM, NOT_NULL, NULL_KIND, OLD_DECIMAL, SHORT, TIME, TIMESTAMP, TINY, YEAR}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long, text_of}
+import jrt.old_dates.{sql_date_of_text, sql_time_of_text, stamp_instant, stamp_of_text}
+import jrt.sql.{sql_error}
+import jrt.streams_io.{new_input}
+import jrt.vm.{Vm}
+
+// What a query of `jrt.mysql` gave: MySQL's `ResultSet` and `ResultSetMetaData`. All the rows are here
+// once the query is over, and each value is the text the server sent, or its bytes.
+
+// A result's references and numbers: its statement, and whether the last value was NULL, whether it's
+// closed, and whether it goes back too.
+const STATEMENT: usize = 0
+const WAS_NULL: usize = 0
+const IS_CLOSED: usize = 1
+const GOES_BACK: usize = 2
+
+const FORWARD_ONLY: i32 = 1003
+const WRONG_USE: str = "S1009"
+const GENERAL: str = "S1000"
+
+/// A new result, of a statement or of null.
+pub fn new_rows(vm: mut Vm, class: i32, found: own Found, statement: Ref, goes_back: bool) -> Ref {
+    let r = vm.new_object(class)
+    vm.set_data(r, Data.MySql(Box(Part.Found(found))))
+    vm.put_r(r, STATEMENT, statement)
+    vm.put_i(r, GOES_BACK, if goes_back { 1 } else { 0 })
+    return r
+}
+
+fn is_open(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, IS_CLOSED) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Operation not allowed after ResultSet closed", GENERAL)
+    }
+}
+
+// Where it is.
+
+fn row_of(vm: Vm, this: Ref) -> i64 {
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            return i64.wrap(f.at)
+        }
+    }
+    return 0
+}
+
+fn count(vm: Vm, this: Ref) -> i64 {
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            return i64.wrap(f.count())
+        }
+    }
+    return 0
+}
+
+fn go_to(vm: mut Vm, this: Ref, row: i64) -> bool {
+    if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = mut b.value {
+            return f.go_to(row)
+        }
+    }
+    return false
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.next()Z
+pub fn next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    let row = row_of(vm, this) + 1
+    return go_to(mut vm, this, row)
+}
+
+// Going anywhere but on is for a result that was asked to.
+fn move_to(vm: mut Vm, this: Ref, row: i64) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    if vm.peek_i(this, GOES_BACK) == 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Operation not allowed for a result set of type ResultSet.TYPE_FORWARD_ONLY.", GENERAL)
+    }
+    return go_to(mut vm, this, row)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.previous()Z
+pub fn previous(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let row = row_of(vm, this) - 1
+    return try move_to(mut vm, this, row)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.first()Z
+pub fn first(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try move_to(mut vm, this, 1)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.last()Z
+pub fn last(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let row = count(vm, this)
+    return try move_to(mut vm, this, row)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.beforeFirst()V
+pub fn before_first(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try move_to(mut vm, this, 0)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.afterLast()V
+pub fn after_last(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let row = count(vm, this) + 1
+    _ = try move_to(mut vm, this, row)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.absolute(I)Z
+pub fn absolute(vm: mut Vm, this: Ref, row: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    let to = if row < 0 { count(vm, this) + 1 + i64(row) } else { i64(row) }
+    return try move_to(mut vm, this, to)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.relative(I)Z
+pub fn relative(vm: mut Vm, this: Ref, rows: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    let row = row_of(vm, this) + i64(rows)
+    return try move_to(mut vm, this, row)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.isBeforeFirst()Z
+pub fn is_before_first(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    return row_of(vm, this) == 0 and count(vm, this) > 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.isAfterLast()Z
+pub fn is_after_last(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    return count(vm, this) > 0 and row_of(vm, this) > count(vm, this)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.isFirst()Z
+pub fn is_first(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    return row_of(vm, this) == 1 and count(vm, this) > 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.isLast()Z
+pub fn is_last(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    return row_of(vm, this) == count(vm, this) and count(vm, this) > 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getRow()I
+pub fn get_row(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try is_open(mut vm, this)
+    return if row_of(vm, this) > count(vm, this) { 0 } else { i32.wrap(row_of(vm, this)) }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, IS_CLOSED, 1)
+    vm.set_data(this, Data.Nothing)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.isClosed()Z
+pub fn is_closed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try vm.get_i(this, IS_CLOSED) != 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.wasNull()Z
+pub fn was_null(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try vm.get_i(this, WAS_NULL) != 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getStatement()Ljava/sql/Statement;
+pub fn get_statement(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    return vm.peek_r(this, STATEMENT)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getType()I
+pub fn get_type(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try is_open(mut vm, this)
+    return FORWARD_ONLY + vm.peek_i(this, GOES_BACK)
+}
+
+/// It's only for reading.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getConcurrency()I
+pub fn get_changes(_this: Ref) -> i32 {
+    return 1007
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getFetchDirection()I
+pub fn get_direction(_this: Ref) -> i32 {
+    return 1000
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getHoldability()I
+pub fn get_holds(_this: Ref) -> i32 {
+    return 2
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getFetchSize()I
+pub fn get_fetch_size(_this: Ref) -> i32 {
+    return 0
+}
+
+/// All rows are here already, whatever it's set to.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.setFetchSize(I)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.setFetchDirection(I)V
+pub fn hint(vm: mut Vm, this: Ref, _to: i32) ! Thrown {
+    try is_open(mut vm, this)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getWarnings()Ljava/sql/SQLWarning;
+pub fn get_warnings(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    return NULL
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.clearWarnings()V
+pub fn clear_warnings(vm: mut Vm, this: Ref) ! Thrown {
+    try is_open(mut vm, this)
+}
+
+// Values.
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.findColumn(Ljava/lang/String;)I
+pub fn find(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
+    try is_open(mut vm, this)
+    if name == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Column 'null' not found.", "S0022")
+    }
+    let text = try vm.text(name)
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            if let position = f.position(text) {
+                return i32.wrap(position) + 1
+            }
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "Column '{text}' not found.", "S0022")
+}
+
+// A column's kind, where it can be read now.
+fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
+    try is_open(mut vm, this)
+    var most: usize = 0
+    var kind: u8 = 0
+    var is_text = false
+    var has_row = false
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            most = f.columns.len()
+            has_row = f.has_row()
+            if column > 0 and usize.wrap(column) <= most {
+                kind = f.columns[usize.wrap(column) - 1].kind
+                is_text = not f.columns[usize.wrap(column) - 1].is_bytes()
+            }
+        }
+    }
+    if column < 1 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Column Index out of range, {column} < 1.", WRONG_USE)
+    }
+    if usize.wrap(column) > most {
+        fail sql_error(mut vm, SQLEXCEPTION, "Column Index out of range, {column} > {most}.", WRONG_USE)
+    }
+    if not has_row {
+        let words = if count(vm, this) == 0 {
+            "Illegal operation on empty result set."
+        } else if row_of(vm, this) == 0 {
+            "Before start of result set"
+        } else {
+            "After end of result set"
+        }
+        fail sql_error(mut vm, SQLEXCEPTION, words, GENERAL)
+    }
+    return (kind, is_text)
+}
+
+fn bytes_in(vm: mut Vm, this: Ref, column: i32) -> List<u8>? {
+    var out: List<u8>? = none
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            out = f.value(usize.wrap(column) - 1)
+        }
+    }
+    vm.put_i(this, WAS_NULL, if out == none { 1 } else { 0 })
+    return out
+}
+
+// Bits are a number, the highest first.
+fn bits_text(bytes: List<u8>) -> String {
+    var n: u64 = 0
+    for b in bytes {
+        n = (n << 8) | u64(b)
+    }
+    return "{n}"
+}
+
+fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
+    let (kind, _) = try look(mut vm, this, column)
+    if kind == BIT {
+        let bytes = bytes_in(mut vm, this, column) else return none
+        return some(bits_text(bytes))
+    }
+    var out: String? = none
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            out = f.text(usize.wrap(column) - 1)
+        }
+    }
+    vm.put_i(this, WAS_NULL, if out == none { 1 } else { 0 })
+    return out
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getString(I)Ljava/lang/String;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNString(I)Ljava/lang/String;
+pub fn get_string(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let (kind, _) = try look(mut vm, this, column)
+    let text = try text_in(mut vm, this, column) else return NULL
+    // A year is a date to Java.
+    return vm.new_text(if kind == YEAR { "{text}-01-01" } else { text })
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getString(Ljava/lang/String;)Ljava/lang/String;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNString(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_string_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_string(mut vm, this, column)
+}
+
+fn is_number(kind: u8) -> bool {
+    return match kind {
+        TINY | SHORT | MEDIUM | LONG | LONG_LONG | FLOAT | DOUBLE | DECIMAL | OLD_DECIMAL | BIT | YEAR => true,
+        _ => false,
+    }
+}
+
+// A value as a whole number for one of Java's types, `name`, or none for a NULL.
+fn whole(vm: mut Vm, this: Ref, column: i32, low: i64, high: i64, name: str) -> i64? ! Thrown {
+    let (kind, _) = try look(mut vm, this, column)
+    let text = try text_in(mut vm, this, column) else return none
+    if kind == DATE or kind == DATE_TIME or kind == TIMESTAMP or kind == TIME {
+        let from = if kind == DATE { "DATE" } else if kind == TIME { "TIME" } else { "TIMESTAMP" }
+        fail sql_error(mut vm, SQLDATA_EXCEPTION, "Unsupported conversion from {from} to {name}", WRONG_USE)
+    }
+    if let n = i64.parse(text) {
+        if n < low or n > high {
+            fail out_of_range(mut vm, text, name)
+        }
+        return some(n)
+    }
+    if text.is_empty() {
+        return some(0)
+    }
+    let d = f64.parse(text.trim()) else fail not_a_value(mut vm, text)
+    if d.is_nan() {
+        fail not_a_value(mut vm, text)
+    }
+    if d < f64.nearest(low) or d > f64.nearest(high) {
+        fail out_of_range(mut vm, text, name)
+    }
+    return some(i64.saturate(d))
+}
+
+fn out_of_range(vm: mut Vm, text: String, name: str) -> Thrown {
+    return sql_error(mut vm, SQLDATA_EXCEPTION, "Value '{text}' is outside of valid range for type {name}", "22003")
+}
+
+fn not_a_value(vm: mut Vm, text: String) -> Thrown {
+    return sql_error(mut vm, SQLDATA_EXCEPTION, "Cannot determine value type from string '{text}'", WRONG_USE)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getInt(I)I
+pub fn get_int(vm: mut Vm, this: Ref, column: i32) -> i32 ! Thrown {
+    return i32.wrap(try whole(mut vm, this, column, i64(i32.MIN), i64(i32.MAX), "java.lang.Integer") ?? 0)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getInt(Ljava/lang/String;)I
+pub fn get_int_of(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_int(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getLong(I)J
+pub fn get_long(vm: mut Vm, this: Ref, column: i32) -> i64 ! Thrown {
+    return try whole(mut vm, this, column, i64.MIN, i64.MAX, "java.lang.Long") ?? 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getLong(Ljava/lang/String;)J
+pub fn get_long_of(vm: mut Vm, this: Ref, name: Ref) -> i64 ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_long(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getShort(I)S
+pub fn get_short(vm: mut Vm, this: Ref, column: i32) -> i16 ! Thrown {
+    return i16.wrap(try whole(mut vm, this, column, -32768, 32767, "java.lang.Short") ?? 0)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getShort(Ljava/lang/String;)S
+pub fn get_short_of(vm: mut Vm, this: Ref, name: Ref) -> i16 ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_short(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getByte(I)B
+pub fn get_byte(vm: mut Vm, this: Ref, column: i32) -> i8 ! Thrown {
+    return i8.wrap(try whole(mut vm, this, column, -128, 127, "java.lang.Byte") ?? 0)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getByte(Ljava/lang/String;)B
+pub fn get_byte_of(vm: mut Vm, this: Ref, name: Ref) -> i8 ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_byte(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getDouble(I)D
+pub fn get_double(vm: mut Vm, this: Ref, column: i32) -> f64 ! Thrown {
+    let s = try number_text(mut vm, this, column) else return 0.0
+    return try parse_double(mut vm, s)
+}
+
+// A value's text where it's a number, or none for a NULL and for no text at all.
+fn number_text(vm: mut Vm, this: Ref, column: i32) -> Ref? ! Thrown {
+    let text = try text_in(mut vm, this, column) else return none
+    if text.is_empty() {
+        return none
+    }
+    if f64.parse(text.trim()) == none {
+        fail not_a_value(mut vm, text)
+    }
+    return some(vm.new_text(text))
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getDouble(Ljava/lang/String;)D
+pub fn get_double_of(vm: mut Vm, this: Ref, name: Ref) -> f64 ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_double(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getFloat(I)F
+pub fn get_float(vm: mut Vm, this: Ref, column: i32) -> f32 ! Thrown {
+    let s = try number_text(mut vm, this, column) else return 0.0
+    return try parse_float(mut vm, s)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getFloat(Ljava/lang/String;)F
+pub fn get_float_of(vm: mut Vm, this: Ref, name: Ref) -> f32 ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_float(mut vm, this, column)
+}
+
+/// A number is true unless it's 0 or less, but for -1, and a text by what it says.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBoolean(I)Z
+pub fn get_boolean(vm: mut Vm, this: Ref, column: i32) -> bool ! Thrown {
+    let (kind, _) = try look(mut vm, this, column)
+    let text = try text_in(mut vm, this, column) else return false
+    if not is_number(kind) {
+        match text.to_lower_root() {
+            "y" | "yes" | "t" | "true" => return true,
+            "n" | "no" | "f" | "false" | "" => return false,
+            _ => {},
+        }
+    }
+    let n = f64.parse(text) else fail not_a_value(mut vm, text)
+    return n > 0.0 or n == -1.0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBoolean(Ljava/lang/String;)Z
+pub fn get_boolean_of(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_boolean(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBytes(I)[B
+pub fn get_bytes(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    _ = try look(mut vm, this, column)
+    let bytes = bytes_in(mut vm, this, column) else return NULL
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBytes(Ljava/lang/String;)[B
+pub fn get_bytes_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_bytes(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBinaryStream(I)Ljava/io/InputStream;
+pub fn get_stream(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    _ = try look(mut vm, this, column)
+    let bytes = bytes_in(mut vm, this, column) else return NULL
+    return new_input(mut vm, bytes)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBinaryStream(Ljava/lang/String;)Ljava/io/InputStream;
+pub fn get_stream_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_stream(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBlob(I)Ljava/sql/Blob;
+pub fn get_blob(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let bytes = try get_bytes(mut vm, this, column)
+    if bytes == NULL {
+        return NULL
+    }
+    let b = vm.new_object(MYSQL_BLOB)
+    vm.put_r(b, 0, bytes)
+    return b
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBlob(Ljava/lang/String;)Ljava/sql/Blob;
+pub fn get_blob_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_blob(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBigDecimal(I)Ljava/math/BigDecimal;
+pub fn get_decimal(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let text = try text_in(mut vm, this, column) else return NULL
+    if f64.parse(text) == none {
+        fail not_a_value(mut vm, text)
+    }
+    let s = vm.new_text(text)
+    let d = vm.new_object(BIG_DECIMAL)
+    try big_decimal.init(mut vm, d, s)
+    return d
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBigDecimal(Ljava/lang/String;)Ljava/math/BigDecimal;
+pub fn get_decimal_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_decimal(mut vm, this, column)
+}
+
+// Dates and times, which come as `2024-02-29 12:30:00.5` or a part of that.
+
+// A value's date and time as text, where either can be missing.
+fn moment(vm: mut Vm, this: Ref, column: i32, name: str) -> (String, String)? ! Thrown {
+    let (kind, is_text) = try look(mut vm, this, column)
+    let whole_text = try text_in(mut vm, this, column) else return none
+    let text = whole_text.trim().copy()
+    if kind == YEAR {
+        return some(("{text}-01-01", String()))
+    }
+    if is_number(kind) or (not is_text and kind != DATE and kind != DATE_TIME and kind != TIMESTAMP and kind != TIME) {
+        let from = type_name_at(vm, this, column)
+        fail sql_error(mut vm, SQLDATA_EXCEPTION, "Unsupported conversion from {from} to {name}", WRONG_USE)
+    }
+    if text.starts_with("0000-00-00") {
+        fail sql_error(mut vm, SQLDATA_EXCEPTION, "Zero date value prohibited", WRONG_USE)
+    }
+    let (date, time) = text.split_once(" ") ?? text.split_once("T") ?? if text.contains(":") { (String(), text.copy()) } else { (text.copy(), String()) }
+    let parts = date.split("-")
+    if not date.is_empty() and (parts.len() != 3 or parts.any(|p| i32.parse(p) == none)) {
+        fail not_a_value(mut vm, text)
+    }
+    if not time.is_empty() and time.split(":").len() < 2 {
+        fail not_a_value(mut vm, text)
+    }
+    return some((date, time))
+}
+
+fn type_name_at(vm: Vm, this: Ref, column: i32) -> String {
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            return f.columns[usize.wrap(column) - 1].type_name()
+        }
+    }
+    return String()
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTimestamp(I)Ljava/sql/Timestamp;
+pub fn get_stamp(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let (date, time) = try moment(mut vm, this, column, "java.sql.Timestamp") else return NULL
+    let day: String = if date.is_empty() { "1970-01-01" } else { date }
+    let clock: String = if time.is_empty() { "00:00:00" } else { time }
+    let s = vm.new_text("{day} {clock}")
+    return try stamp_of_text(mut vm, s)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTimestamp(Ljava/lang/String;)Ljava/sql/Timestamp;
+pub fn get_stamp_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_stamp(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getDate(I)Ljava/sql/Date;
+pub fn get_date(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let (date, _) = try moment(mut vm, this, column, "java.sql.Date") else return NULL
+    let s = vm.new_text(if date.is_empty() { "1970-01-01" } else { date })
+    return try sql_date_of_text(mut vm, s)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getDate(Ljava/lang/String;)Ljava/sql/Date;
+pub fn get_date_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_date(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTime(I)Ljava/sql/Time;
+pub fn get_time(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let (_, time) = try moment(mut vm, this, column, "java.sql.Time") else return NULL
+    let short = time[..time.find(".") ?? time.len()].copy()
+    if short.starts_with("-") or (i32.parse(short[..short.find(":") ?? 0]) ?? 0) > 23 {
+        fail sql_error(mut vm, SQLDATA_EXCEPTION, "The value '{short}' is an invalid TIME value. JDBC Time objects represent a wall-clock time and not a duration as MySQL treats them. If you are treating this type as a duration, consider retrieving this value as a string and dealing with it according to your requirements.", WRONG_USE)
+    }
+    let s = vm.new_text(if short.is_empty() { "00:00:00" } else { short })
+    return try sql_time_of_text(mut vm, s)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTime(Ljava/lang/String;)Ljava/sql/Time;
+pub fn get_time_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_time(mut vm, this, column)
+}
+
+// Its parts as numbers: a LocalDateTime, or the LocalDate or LocalTime in it.
+fn local(vm: mut Vm, this: Ref, column: i32, class: i32, name: str) -> Ref ! Thrown {
+    let (date, time) = try moment(mut vm, this, column, name) else return NULL
+    var numbers = [1970, 1, 1, 0, 0, 0, 0]
+    if not date.is_empty() {
+        for (i, part) in date.split("-").enumerate() {
+            numbers[i] = i32.parse(part) ?? 0
+        }
+    }
+    let (clock, fraction) = time.split_once(".") ?? (time.copy(), String())
+    if not clock.is_empty() {
+        for (i, part) in clock.split(":").enumerate() {
+            numbers[3 + i.min(2)] = i32.parse(part) ?? 0
+        }
+    }
+    numbers[6] = i32.parse("{fraction}000000000"[..9]) ?? 0
+    return if class == LOCAL_DATE {
+        try moments.date_of(mut vm, numbers[0], numbers[1], numbers[2])
+    } else if class == LOCAL_TIME {
+        try moments.time_of_all(mut vm, numbers[3], numbers[4], numbers[5], numbers[6])
+    } else {
+        try moments.local_of_all(mut vm, numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5], numbers[6])
+    }
+}
+
+/// A value as the class its column has.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(I)Ljava/lang/Object;
+pub fn get_object(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    _ = try look(mut vm, this, column)
+    if bytes_in(mut vm, this, column) == none {
+        return NULL
+    }
+    var class: str = ""
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            class = f.columns[usize.wrap(column) - 1].class_name()
+        }
+    }
+    match class {
+        "java.lang.Boolean" => {
+            let v = try get_boolean(mut vm, this, column)
+            return box_bool(mut vm, v)
+        },
+        "java.lang.Integer" => {
+            let v = try get_int(mut vm, this, column)
+            return box_int(mut vm, v)
+        },
+        "java.lang.Long" => {
+            let v = try get_long(mut vm, this, column)
+            return box_long(mut vm, v)
+        },
+        "java.math.BigInteger" => return try big_whole(mut vm, this, column),
+        "java.math.BigDecimal" => return try get_decimal(mut vm, this, column),
+        "java.lang.Float" => {
+            let v = try get_float(mut vm, this, column)
+            return box_float(mut vm, v)
+        },
+        "java.lang.Double" => {
+            let v = try get_double(mut vm, this, column)
+            return box_double(mut vm, v)
+        },
+        "java.sql.Timestamp" => return try get_stamp(mut vm, this, column),
+        "java.time.LocalDateTime" => return try local(mut vm, this, column, LOCAL_DATE_TIME, class),
+        "java.sql.Date" => return try get_date(mut vm, this, column),
+        "java.sql.Time" => return try get_time(mut vm, this, column),
+        "[B" => return try get_bytes(mut vm, this, column),
+        _ => return try get_string(mut vm, this, column),
+    }
+}
+
+fn big_whole(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let text = try text_in(mut vm, this, column) else return NULL
+    if text.trim_prefix("-").is_empty() or text.trim_prefix("-").to_bytes().any(|b| b < b'0' or b > b'9') {
+        fail not_a_value(mut vm, text)
+    }
+    let n = try big_integer.read(mut vm, text, 10)
+    return big_integer.new_big(mut vm, n)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(Ljava/lang/String;)Ljava/lang/Object;
+pub fn get_object_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_object(mut vm, this, column)
+}
+
+/// A value as the class that's asked for.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(ILjava/lang/Class;)Ljava/lang/Object;
+pub fn get_as(vm: mut Vm, this: Ref, column: i32, class: Ref) -> Ref ! Thrown {
+    if class == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Type parameter can not be null", WRONG_USE)
+    }
+    let c = try vm.get_i(class, 0)
+    _ = try look(mut vm, this, column)
+    if bytes_in(mut vm, this, column) == none {
+        return NULL
+    }
+    match c {
+        STRING_CLASS => return try get_string(mut vm, this, column),
+        INTEGER => {
+            let v = try get_int(mut vm, this, column)
+            return box_int(mut vm, v)
+        },
+        LONG_CLASS => {
+            let v = try get_long(mut vm, this, column)
+            return box_long(mut vm, v)
+        },
+        SHORT_CLASS => {
+            let v = try get_short(mut vm, this, column)
+            let o = vm.new_object(SHORT_CLASS)
+            vm.put_i(o, 0, i32(v))
+            return o
+        },
+        BOOLEAN => {
+            let v = try get_boolean(mut vm, this, column)
+            return box_bool(mut vm, v)
+        },
+        DOUBLE_CLASS => {
+            let v = try get_double(mut vm, this, column)
+            return box_double(mut vm, v)
+        },
+        FLOAT_CLASS => {
+            let v = try get_float(mut vm, this, column)
+            return box_float(mut vm, v)
+        },
+        BIG_DECIMAL => return try get_decimal(mut vm, this, column),
+        BIG_INTEGER => return try big_whole(mut vm, this, column),
+        BYTE_ARRAY => return try get_bytes(mut vm, this, column),
+        TIMESTAMP_CLASS => return try get_stamp(mut vm, this, column),
+        SQL_DATE => return try get_date(mut vm, this, column),
+        TIME_CLASS => return try get_time(mut vm, this, column),
+        LOCAL_DATE_TIME => return try local(mut vm, this, column, c, "java.time.LocalDateTime"),
+        LOCAL_DATE => return try local(mut vm, this, column, c, "java.time.LocalDate"),
+        LOCAL_TIME => return try local(mut vm, this, column, c, "java.time.LocalTime"),
+        INSTANT => {
+            let stamp = try get_stamp(mut vm, this, column)
+            return try stamp_instant(mut vm, stamp)
+        },
+        OBJECT => return try get_object(mut vm, this, column),
+        _ => {
+            let shown = vm.class_name(c)
+            fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Conversion not supported for type {shown}", WRONG_USE)
+        },
+    }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;
+pub fn get_as_of(vm: mut Vm, this: Ref, name: Ref, class: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_as(mut vm, this, column, class)
+}
+
+// What it says of its columns.
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getMetaData()Ljava/sql/ResultSetMetaData;
+pub fn get_facts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    var head = Found.nothing()
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            head = f.head()
+        }
+    }
+    let m = vm.new_object(MYSQL_COLUMNS)
+    vm.set_data(m, Data.MySql(Box(Part.Found(head))))
+    return m
+}
+
+fn column_at(vm: mut Vm, this: Ref, at: i32) -> Column ! Thrown {
+    try vm.not_null(this)
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            if at > 0 and usize.wrap(at) <= f.columns.len() {
+                return f.columns[usize.wrap(at) - 1].copy()
+            }
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "Column index out of range.", WRONG_USE)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getColumnCount()I
+pub fn column_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            return i32.wrap(f.columns.len())
+        }
+    }
+    return 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getColumnLabel(I)Ljava/lang/String;
+pub fn label(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return vm.new_text(c.name.copy())
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getColumnName(I)Ljava/lang/String;
+pub fn real_name(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return vm.new_text(if c.real_name.is_empty() { c.name.copy() } else { c.real_name.copy() })
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getColumnType(I)I
+pub fn sql_type(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    return (try column_at(mut vm, this, at)).sql_type()
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getColumnTypeName(I)Ljava/lang/String;
+pub fn type_name(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return vm.new_text(c.type_name())
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getColumnClassName(I)Ljava/lang/String;
+pub fn class_name(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return vm.new_text(String(c.class_name()))
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getTableName(I)Ljava/lang/String;
+pub fn table_name(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return vm.new_text(c.real_table.copy())
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getCatalogName(I)Ljava/lang/String;
+pub fn catalog_name(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return vm.new_text(c.database.copy())
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getSchemaName(I)Ljava/lang/String;
+pub fn schema_name(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    _ = try column_at(mut vm, this, at)
+    return vm.new_text("")
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isNullable(I)I
+pub fn is_nullable(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    return if (try column_at(mut vm, this, at)).flags & NOT_NULL != 0 { 0 } else { 1 }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isAutoIncrement(I)Z
+pub fn is_counted_up(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    return (try column_at(mut vm, this, at)).flags & COUNTS_UP != 0
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isSigned(I)Z
+pub fn is_signed(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return is_number(c.kind) and c.kind != BIT and c.kind != YEAR and not c.is_unsigned()
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getScale(I)I
+pub fn scale(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return if c.kind == DECIMAL or c.kind == OLD_DECIMAL { i32(c.decimals) } else { 0 }
+}
+
+// How many characters a value can have. A text's length comes as bytes, up to four a character.
+fn width(c: Column) -> i32 {
+    let is_words = not c.is_bytes() and not is_number(c.kind) and c.kind != NULL_KIND
+    return i32.wrap(i64(if is_words { c.length / 4 } else { c.length }).min(i64(i32.MAX)))
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getPrecision(I)I
+pub fn precision(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    if c.kind != DECIMAL and c.kind != OLD_DECIMAL {
+        return width(c)
+    }
+    // The length has room for a sign and a point.
+    return width(c) - (if c.is_unsigned() { 0 } else { 1 }) - (if c.decimals > 0 { 1 } else { 0 })
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.getColumnDisplaySize(I)I
+pub fn display_size(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return width(c)
+}
+
+// A Blob's reference is its bytes, or null once it's freed.
+
+fn blob_bytes(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
+    let held = try vm.get_r(this, 0)
+    if held == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Invalid operation on closed BLOB", WRONG_USE)
+    }
+    return try byte_array(vm, held)
+}
+
+//@ com/mysql/cj/jdbc/Blob.length()J
+pub fn blob_length(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return i64.wrap((try blob_bytes(mut vm, this)).len())
+}
+
+//@ com/mysql/cj/jdbc/Blob.getBytes(JI)[B
+pub fn blob_part(vm: mut Vm, this: Ref, from: i64, len: i32) -> Ref ! Thrown {
+    let bytes = try blob_bytes(mut vm, this)
+    if from < 1 {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"pos\" argument can not be < 1.", WRONG_USE)
+    }
+    if from - 1 > i64.wrap(bytes.len()) {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"pos\" argument can not be larger than the BLOB's length.", WRONG_USE)
+    }
+    let start = usize.wrap(from - 1)
+    if len < 0 or usize.wrap(len) > bytes.len() - start {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"pos\" + \"length\" arguments can not be larger than the BLOB's length.", WRONG_USE)
+    }
+    return new_byte_array(mut vm, bytes[start..start + usize.wrap(len)].copy())
+}
+
+//@ com/mysql/cj/jdbc/Blob.getBinaryStream()Ljava/io/InputStream;
+pub fn blob_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try blob_bytes(mut vm, this)
+    return new_input(mut vm, bytes)
+}
+
+/// Writes over its bytes from a place on, and past their end.
+//@ com/mysql/cj/jdbc/Blob.setBytes(J[B)I
+pub fn blob_write(vm: mut Vm, this: Ref, from: i64, bytes: Ref) -> i32 ! Thrown {
+    var all = try blob_bytes(mut vm, this)
+    let more = try byte_array(vm, bytes)
+    if from < 1 or from - 1 > i64.wrap(all.len()) {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"pos\" argument can not be < 1.", WRONG_USE)
+    }
+    for (i, b) in more.enumerate() {
+        let place = usize.wrap(from - 1) + i
+        if place < all.len() {
+            all[place] = b
+        } else {
+            all.push(b)
+        }
+    }
+    let held = new_byte_array(mut vm, all)
+    vm.put_r(this, 0, held)
+    return i32.wrap(more.len())
+}
+
+//@ com/mysql/cj/jdbc/Blob.truncate(J)V
+pub fn blob_cut(vm: mut Vm, this: Ref, len: i64) ! Thrown {
+    var all = try blob_bytes(mut vm, this)
+    if len < 0 or len > i64.wrap(all.len()) {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"len\" argument can not be larger than the BLOB's length.", WRONG_USE)
+    }
+    all.truncate(usize.wrap(len))
+    let held = new_byte_array(mut vm, all)
+    vm.put_r(this, 0, held)
+}
+
+//@ com/mysql/cj/jdbc/Blob.free()V
+pub fn blob_free(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, NULL)
+}
+
+/// Whether the driver's own class is of the kind asked for, which `Wrapper` is for.
+//@ com/mysql/cj/jdbc/ConnectionImpl.isWrapperFor(Ljava/lang/Class;)Z
+//@ com/mysql/cj/jdbc/StatementImpl.isWrapperFor(Ljava/lang/Class;)Z
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.isWrapperFor(Ljava/lang/Class;)Z
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isWrapperFor(Ljava/lang/Class;)Z
+//@ com/mysql/cj/jdbc/DatabaseMetaData.isWrapperFor(Ljava/lang/Class;)Z
+//@ com/mysql/cj/jdbc/MysqlDataSource.isWrapperFor(Ljava/lang/Class;)Z
+pub fn is_wrapper(vm: Vm, this: Ref, class: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let c = try vm.get_i(class, 0)
+    return vm.is_a(this, c)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.unwrap(Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/mysql/cj/jdbc/StatementImpl.unwrap(Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.unwrap(Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.unwrap(Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/mysql/cj/jdbc/DatabaseMetaData.unwrap(Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/mysql/cj/jdbc/MysqlDataSource.unwrap(Ljava/lang/Class;)Ljava/lang/Object;
+pub fn unwrap(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
+    if not try is_wrapper(vm, this, class) {
+        let shown = try text_of(mut vm, class)
+        fail sql_error(mut vm, SQLEXCEPTION, "Unable to unwrap to {shown}", WRONG_USE)
+    }
+    return this
+}
