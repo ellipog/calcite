@@ -153,7 +153,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 `level-seed`、`level-type`、`generator-settings`、`generate-structures`、`initial-enabled-packs` 和 `initial-disabled-packs` 仅在创建新世界时生效，对已有世界没有影响。`use-native-transport` 和 `enable-jmx-monitoring` 在 Calcite 中不起作用。
 
-只有在进程间完全无法移交连接时，服务端才会送走玩家：客户端协议版本不兼容（例如升级到新的游戏版本）、新进程无法解析交接数据格式、手动执行了 `restart transfer`、由存储插件保存的世界仍有待完成的恢复、运行在 Windows 平台，或开启了输入录制（`record-inputs`）。控制台会在重启日志中写明原因，随后玩家会通过转移数据包自动重连，或在 `accepts-transfers` 关闭时收到重连提示（见下文）。
+只有在进程间完全无法移交连接时，服务端才会送走玩家：客户端协议版本不兼容（例如升级到新的游戏版本）、新进程无法解析交接数据格式、手动执行了 `restart transfer`、由存储插件保存的世界仍有待完成的恢复、运行在 Windows 平台，或开启了输入录制（`record-inputs`）。控制台会在重启日志中写明原因，随后玩家会通过转移数据包自动重连，或在 `accepts-transfers` 关闭时收到重连提示（见下文）。旧版本往往无法读取新版本移交的数据，因此重启回旧版本时通常会送走玩家。
 
 ### 进程保持器 {#the-holder}
 
@@ -349,7 +349,7 @@ Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 
 | --- | --- | --- |
 | `rescue-journal` | `true` | 设为 `false` 关闭救援日志，崩溃损失与原版一致 |
 | `rescue-interval-ticks` | 5 | 写入救援日志的间隔刻数，范围 1 至 1200。5 刻即四分之一秒 |
-| `rescue-journal-max-mb` | 256 | 日志体积上限（MiB），超过后压缩为各文件与区块的最新副本，范围 16 至 65536 |
+| `rescue-journal-max-mb` | 256 | 日志体积上限（MiB），超过后压缩为各文件与区块的最新副本，范围 16 至 65536。压缩完成前磁盘占用可达约两倍，压缩失败时会更多 |
 
 性能开销（20 个机器人行走且每秒有若干区块变动的实测）：在默认的四分之一秒间隔下，写入量约 110 KiB/s、每秒约 3.5 次落盘同步；在 1 秒间隔（`rescue-interval-ticks=20`）下，约 45 KiB/s、每秒 1 次同步。20 名玩家在线时，默认间隔每次写入占用主线程约 1 毫秒；1 秒间隔因单次累积数据更多，约占 5 毫秒。100 名玩家分布在 8 处时，默认间隔下写入约 2.8 MiB/s、每秒 4 次同步，每次写入占用主线程约 3 毫秒。区块仍按原版节奏保存至世界目录，但每次写盘都会等到下一批救援日志落盘后（大多在四分之一秒内）再执行，确保世界文件绝不超前于救援日志。
 

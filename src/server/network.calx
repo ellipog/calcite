@@ -99,7 +99,7 @@ import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, mob_handle}
+import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -254,7 +254,7 @@ import server.crash_keeper.{Flush, Keep, ServerLoad}
 import server.light_service.{LightProbe}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{SETTLE_NANOS, Save, Saving, WRITERS as SAVE_WRITERS}
+import server.saving.{SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -1228,7 +1228,6 @@ struct OpenContainer {
     // snapshot until an edit replaces it. They never enter the physical slots.
     virtual_slots: Shared<List<Tag?>>? = none
     state: i32 = 0
-    spectator: bool = false
     // A crafting table's result and grid, which its menu holds, as no block entity does (CAL-147),
     // or a merchant's payments and what its trade gives; and a merchant's menu's trade picked,
     // `selectionHint`, and the offer its payments buy, `activeOffer` (CAL-160).
@@ -2919,11 +2918,6 @@ impl LentWorlds for LentLevels {
 // The most bytes a page of a world's changes or an edit's undo takes.
 const PLUGIN_PAGE: usize = 1048576
 
-unsafe fn entities_slot_at(base: u64, dim: usize) -> Box<Box<LevelEntities?>?> {
-    let cell: [u64; 1] = [base]
-    return unsafe { cell.as_ptr().cast<*(Box<LevelEntities?>?)>().read().add(dim).to_box() }
-}
-
 fn resolve_entity_kind(name: String, builtin: i32?, custom_entities: Shared<PluginRegistries>?) -> u32? {
     if let k = builtin { return some(u32.wrap(k)) }
     let types = custom_entities else return none
@@ -3046,9 +3040,11 @@ fn in_entity_box(box: BlockBox, x: f64, y: f64, z: f64) -> bool {
     return bx >= box.min_x and bx <= box.max_x and by >= box.min_y and by <= box.max_y and bz >= box.min_z and bz <= box.max_z
 }
 
+/// The entities of the worlds as a plugin's call reads them, of the network at `network`: a level's own
+/// are found as the call asks, as they're with the level while it writes blocks (CAL-3041).
 struct LentEntities {
-    entities_at: u64
-    entities_count: usize
+    network: u64
+    count: usize
     worlds: Shared<List<(u64, String)>>
     owners: Shared<Owners>? = none
     items: Shared<ItemCodecs>? = none
@@ -3059,49 +3055,38 @@ struct LentEntities {
 }
 
 impl LentEntities {
-    fn of(entities: List<Box<LevelEntities?>?>, worlds: Shared<List<(u64, String)>>, owners: Shared<Owners>?, items: Shared<ItemCodecs>?, custom_entities: Shared<PluginRegistries>?, world_filter: u64 = 0) -> LentEntities {
-        return LentEntities {
-            entities_at: unsafe { u64(entities.as_ptr().addr()) },
-            entities_count: entities.len(),
-            worlds: worlds.copy(),
-            owners: owners.copy(),
-            items: items.copy(),
-            custom_entities: custom_entities.copy(),
-            world_filter: world_filter,
-        }
+    // Where the entities of world `dim` are now, for `level_entities_at`; 0 where they aren't at hand.
+    fn place(self, dim: usize) -> u64 {
+        let network = unsafe { network_at(self.network) }
+        let at = network.value.entities_from(dim)
+        unsafe { _ = network.into_ptr() }
+        return at
     }
 
     fn entity_in_dim(self, dim: usize, world: u64, id: i32) -> EventEntity? {
-        if dim >= self.entities_count { return none }
-        let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-        var found: EventEntity? = none
-        if let bx = slot.value {
-            if let es = bx.value {
-                found = event_entity_of(es, dim, world, id, self.owners, self.items, self.custom_entities)
-            }
-        }
-        unsafe { _ = slot.into_ptr() }
+        let at = self.place(dim)
+        if at == 0 { return none }
+        let es = unsafe { level_entities_at(at) }
+        let found = event_entity_of(es.value, dim, world, id, self.owners, self.items, self.custom_entities)
+        unsafe { _ = es.into_ptr() }
         return found
     }
 
     fn nbt_in_dim(self, dim: usize, id: i32) -> EntityNbtRead {
-        if dim >= self.entities_count { return EntityNbtRead.Missing }
-        var slot = unsafe { entities_slot_at(self.entities_at, dim) }
+        let at = self.place(dim)
+        if at == 0 { return EntityNbtRead.Missing }
+        var es = unsafe { level_entities_at(at) }
         var found = EntityNbtRead.Missing
-        if let bx = mut slot.value {
-            if let live = mut bx.value {
-                if let (_, name, _, _, _) = live.list.interaction_entity(id) {
-                    let builtin = if let codecs = self.items { codecs.value.builtin_id("entity_type", name.copy()) } else { none }
-                    if resolve_entity_kind(name, builtin, self.custom_entities.copy()) != none {
-                        found = match live.list.saved_without_id(id) {
-                            some(tag) => EntityNbtRead.Value(tag),
-                            none => EntityNbtRead.Empty,
-                        }
-                    }
+        if let (_, name, _, _, _) = es.value.list.interaction_entity(id) {
+            let builtin = if let codecs = self.items { codecs.value.builtin_id("entity_type", name.copy()) } else { none }
+            if resolve_entity_kind(name, builtin, self.custom_entities.copy()) != none {
+                found = match es.value.list.saved_without_id(id) {
+                    some(tag) => EntityNbtRead.Value(tag),
+                    none => EntityNbtRead.Empty,
                 }
             }
         }
-        unsafe { _ = slot.into_ptr() }
+        unsafe { _ = es.into_ptr() }
         return found
     }
 }
@@ -3115,18 +3100,16 @@ impl LentRegionEntities for LentEntities {
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
         var found: Uuid? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    let whole = if let (dragon, _) = es.list.part_of(id) { dragon } else { id }
-                    if let u = es.list.uuid_of(whole) {
-                        if es.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
-                    }
-                }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            let whole = if let (dragon, _) = es.value.list.part_of(id) { dragon } else { id }
+            if let u = es.value.list.uuid_of(whole) {
+                if es.value.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
             }
-            unsafe { _ = slot.into_ptr() }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
@@ -3136,17 +3119,15 @@ impl LentRegionEntities for LentEntities {
             if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some((d, mth_floor(s.snapshot.x) >> 4, mth_floor(s.snapshot.z) >> 4)) }
         }
         var found: (usize, i32, i32)? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    if let entity = es.list.id_with_uuid((id.most, id.least)) {
-                        if let (x, z) = es.list.entity_chunk(entity) { found = some((dim, x, z)) }
-                    }
-                }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            if let entity = es.value.list.id_with_uuid((id.most, id.least)) {
+                if let (x, z) = es.value.list.entity_chunk(entity) { found = some((dim, x, z)) }
             }
-            unsafe { _ = slot.into_ptr() }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
@@ -3158,7 +3139,7 @@ impl LentRegionEntities for LentEntities {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
-        let limit = self.entities_count.min(self.worlds.value.len())
+        let limit = self.count
         if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
             for dim in 0..limit {
                 if self.worlds.value[dim].0 == region_world {
@@ -3183,7 +3164,7 @@ impl LentRegionEntities for LentEntities {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return EntityNbtRead.Missing }
         let id = i32.wrap(handle.index())
-        let limit = self.entities_count.min(self.worlds.value.len())
+        let limit = self.count
         if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
             for dim in 0..limit {
                 if self.worlds.value[dim].0 == region_world {
@@ -3217,7 +3198,7 @@ impl LentRegionEntities for LentEntities {
         }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             let w = self.worlds.value[dim].0
             if w == 0 { continue }
             if let ev = self.entity_in_dim(dim, w, i32.wrap(handle.index())) { return some(ev) }
@@ -3231,7 +3212,7 @@ impl LentRegionEntities for LentEntities {
         }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return EntityNbtRead.Missing }
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 { continue }
             let res = self.nbt_in_dim(dim, i32.wrap(handle.index()))
             match res {
@@ -3247,27 +3228,25 @@ impl LentRegionEntities for LentEntities {
             if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some(s.snapshot.entity) }
         }
         var found: u64? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    if let entity = es.list.id_with_uuid((id.most, id.least)) { found = some(mob_handle(entity)) }
-                }
-            }
-            unsafe { _ = slot.into_ptr() }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            if let entity = es.value.list.id_with_uuid((id.most, id.least)) { found = some(mob_handle(entity)) }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
 
     fn in_world_box(self, dim: usize, box: BlockBox, out: mut List<EntitySnapshot>) {
-        if dim >= self.entities_count or dim >= self.worlds.value.len() or self.worlds.value[dim].0 == 0 { return }
+        if dim >= self.count or self.worlds.value[dim].0 == 0 { return }
         self.push_in_box(dim, box, none, mut out)
     }
 
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {
         if self.world_filter != 0 and self.world_filter != region_world { return }
-        if dim >= self.entities_count or dim >= self.worlds.value.len() { return }
+        if dim >= self.count { return }
         let world = self.worlds.value[dim].0
         if world == 0 or world != region_world { return }
         self.push_in_box(dim, box, some(region), mut out)
@@ -3280,13 +3259,11 @@ impl LentEntities {
         if let (s, d, _) = self.striker {
             if d == dim and (region == none or some(s.region) == region) and in_entity_box(box, s.snapshot.x, s.snapshot.y, s.snapshot.z) { out.push(s.snapshot) }
         }
-        let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-        if let bx = slot.value {
-            if let es = bx.value {
-                event_entities_in(es, dim, region, self.worlds.value[dim].0, box, self.owners, self.items, self.custom_entities, mut out)
-            }
-        }
-        unsafe { _ = slot.into_ptr() }
+        let at = self.place(dim)
+        if at == 0 { return }
+        let es = unsafe { level_entities_at(at) }
+        event_entities_in(es.value, dim, region, self.worlds.value[dim].0, box, self.owners, self.items, self.custom_entities, mut out)
+        unsafe { _ = es.into_ptr() }
     }
 }
 
@@ -3540,6 +3517,7 @@ fn take_players(host: mut PluginHost) {
 // Takes back what a call in the middle of a turn or a step was lent, but the players, which the step
 // may have lent for its own calls too, `take_players`.
 fn unbind_mob_ai(host: mut PluginHost) {
+    host.bindings.whole_reads = none
     host.bindings.blocks = none
     host.bindings.levels = none
     host.bindings.in_level = false
@@ -3751,7 +3729,8 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         let network = unsafe { network_at(turn.network) }
         levels = LentLevels.of(network.value.levels)
         levels.active = some((d, here))
-        rest = some(LentEntities.of(network.value.entities, frame.worlds, owners, frame.codecs, frame.custom_entities))
+        let count = network.value.entities.len().min(frame.worlds.value.len())
+        rest = some(LentEntities { network: turn.network, count: count, worlds: frame.worlds.copy(), owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() })
         unsafe { _ = network.into_ptr() }
     }
     let entities = TurnEntities { rest: rest, at: turn.entities, by: by, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
@@ -3933,10 +3912,12 @@ impl RuleCaller {
         return levels
     }
 
-    // The players whose NBT an event's handlers in the server scope may read. None here may read an
-    // inventory, so what's been put in those doesn't matter (CAL-2911).
-    fn players(self) -> PlayersNow {
-        return PlayersNow { network: self.network, put: List<InventoryChange>(), alone: self.turn }
+    // The players as an event's handlers in the server scope read them, with what `host` has waiting for
+    // their inventories (CAL-2911).
+    fn players(self, host: PluginHost) -> PlayersNow {
+        var put = host.inventory_changes.copy()
+        put.extend(host.kept_inventory.copy())
+        return PlayersNow { network: self.network, put: put, alone: self.turn }
     }
 }
 
@@ -3991,6 +3972,22 @@ impl BlockRuleCalls for RuleCaller {
     }
 }
 
+// Lends the calls in the server scope, where a plugin has them, what a region's call can't read in the
+// events of the blocks' rules (CAL-3040): the other worlds, the entities of every world and the
+// players' inventories. No entity can be read where the level's own are out of reach, as an answer
+// without them would be wrong.
+fn lend_whole_reads(dr: mut Driver, c: RuleCaller, here: u64) {
+    if not dr.host.whole_world() { return }
+    if dr.host.bindings.players == none { dr.host.bindings.players = some(c.players(dr.host)) }
+    let network = unsafe { network_at(c.network) }
+    let count = network.value.entities.len().min(c.frame.worlds.value.len())
+    let custom = network.value.world.custom_entities.copy()
+    let away = network.value.entities_from(c.d) == 0
+    unsafe { _ = network.into_ptr() }
+    let entities = LentEntities { network: c.network, count: count, worlds: c.frame.worlds.copy(), owners: c.frame.owners.copy(), items: dr.host.bindings.items.copy(), custom_entities: custom }
+    dr.host.bindings.whole_reads = some(WholeReads { levels: c.terrain_levels(here), entities: if away { none } else { some(entities) }, inventories: Shared(List<PlayerItems>()) })
+}
+
 fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, state: u32, origin: BlockPos) -> bool {
     if dr.host.bindings.service_ctx != 0 { return false }
     let world = c.frame.worlds.value[c.d].0
@@ -4013,7 +4010,7 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     // A piston's step has lent its own calls the players already, and calls it again after this.
     let lent = dr.host.bindings.players != none
-    if not lent { dr.host.bindings.players = some(c.players()) }
+    lend_whole_reads(mut dr, c, here)
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_BLOCK_PHYSICS, SCOPE_REGION, input)
@@ -4045,7 +4042,7 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     // A piston's step has lent its own calls the players already, and calls it again after this.
     let lent = dr.host.bindings.players != none
-    if not lent { dr.host.bindings.players = some(c.players()) }
+    lend_whole_reads(mut dr, c, here)
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_REDSTONE_CHANGE, SCOPE_REGION, input)
@@ -10798,6 +10795,8 @@ pub struct Network {
     stores: List<DimensionStores> = List<DimensionStores>()
     // Which of those keep their records in an instance, by dimension (CAL-1867).
     in_instance: List<bool> = List<bool>()
+    // Whether one of the dimensions the server started with does, so its world is pinned to a provider.
+    provider_world: bool = false
     provider_checkpoints: Map<usize, ProviderCheckpoint> = Map<usize, ProviderCheckpoint>()
     provider_dimensions: Set<usize> = Set<usize>()
     shared_provider_dimensions: Set<usize> = Set<usize>()
@@ -12444,6 +12443,12 @@ impl Network {
         return self.locale
     }
 
+    /// Whether a restart stops this server before the new process starts: a storage provider keeps its
+    /// own world, which no new process opens while this one may run on (D2645).
+    pub fn stops_to_restart(self) -> bool {
+        return self.provider_world and not self.link.replaying()
+    }
+
     /// Why a hot restart can't hand the players over, or none: a replay or a recording, which
     /// couldn't play it back.
     pub fn hot_restart_refused(self) -> String? {
@@ -13400,7 +13405,7 @@ impl Network {
                     some(l) => String(l.code()),
                     none => String(),
                 }
-                players.push(HandedPlayer { claim: self.handed_claim(con), socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
+                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
             }
             self.put_conn(slot, con)
         }
@@ -13864,6 +13869,14 @@ impl Network {
             // A connection kept what it was told of secure chat as it logged in.
             con.carried.secure = some(p.secure)
             con.waived = p.waived
+            // Where their client connected, which plugins read and a restart by transfer sends them
+            // back to (CAL-2821).
+            if let said = p.handshake {
+                con.hooks.client_protocol = p.client_protocol
+                con.rejoin.host = said.host.copy()
+                con.rejoin.port = said.port
+                con.hooks.handshake = some(said.copy())
+            }
             con.joined = true
             if let carried_loc = Locale.parse(p.locale_override.copy()) {
                 self.player_locales.insert(p.profile.id.to_string(), carried_loc)
@@ -16937,7 +16950,8 @@ impl Network {
     }
 
     // Where the entities of the level `d` are, for `level_entities_at`: in `entities`, or with the
-    // level while it writes blocks, `NavigationNotice`; 0 where they're out (CAL-2911).
+    // level while it writes blocks, `NavigationNotice`, or where it says they're out to,
+    // `Level.entities_out`; 0 where they're out of reach (CAL-2911).
     fn entities_from(self, d: usize) -> u64 {
         if d >= self.entities.len() { return 0 }
         if let held = self.entities[d] {
@@ -16945,7 +16959,7 @@ impl Network {
             return entities_address(es)
         }
         if let (at, _) = self.levels[d].navigation_notice { return notice_entities(at) }
-        return 0
+        return self.levels[d].entities_out
     }
 
     fn player_save_snap(self, con: Connection, id: Uuid) -> PlayerSaveSnap {
@@ -17247,7 +17261,9 @@ impl Network {
         self.journal_prune_wait_warned = false
         var saving = self.saving.take() else return
         let entity_setups = self.entity_journal_setups(setup)
-        let live = LiveJournal.new(setup.level.copy(), self.dynamic_root.copy() ?? String())
+        // The same one for as long as the server runs, as the stores of the worlds a plugin made have it
+        // from when they were opened (CAL-2902).
+        let live = self.dynamic_journal.copy() ?? LiveJournal.new(setup.level.copy(), self.dynamic_root.copy() ?? String())
         self.dynamic_journal = some(live.copy())
         saving.open_journal_with(setup, some(live))
         for d in self.all_levels() {
@@ -17359,6 +17375,7 @@ impl Network {
         }
         // Counted only where there is one, as entity chunks saved later wait for the batch after it.
         if saves.is_empty() { return }
+        self.levels[d].batched(batch_seq)
         self.journal_batches = batch_seq
         if not self.hand_batch(saves, [], batch_seq) { return }
         if let s = mut self.saving { s.settle_providers(0) }
@@ -17659,6 +17676,7 @@ impl Network {
             for (pos, tag) in pois {
                 saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
+            self.levels[d].batched(batch_seq)
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
@@ -17930,6 +17948,7 @@ impl Network {
                     es.journal_unloaded.insert(k, (pos, tag, keep_seq))
                 }
             }
+            if let jobs = mut es.jobs { jobs.batched(batch_seq) }
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
         }
         self.put_entities_box_inner(d, es_bx, false)
@@ -18898,6 +18917,7 @@ impl Network {
         let registries = self.world.registries.copy() else return
         var items = ItemCodecs.new(registries)
         items.set_language(self.lang.copy())
+        self.share_item_defaults(mut items)
         self.levels[d].shared_items = some(Shared(items))
     }
 
@@ -31747,7 +31767,10 @@ impl Network {
             let open = c.player.container else continue
             var parts = List<(i32, i32, i32)>()
             for p in open.opening.parts {
-                parts.push((p.x, p.y, p.z))
+                // Not one put in its place since, `isOwnContainer` (CAL-2787).
+                if self.levels[d].opened_id(p.x, p.y, p.z) == p.id {
+                    parts.push((p.x, p.y, p.z))
+                }
             }
             let range = c.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
             out.push(Viewer { x: c.player.x, y: c.player.y, z: c.player.z, range: range, parts: parts })
@@ -34890,6 +34913,8 @@ impl Network {
         // (CAL-910). Strip any 26.4 `?query` suffix so we keep the bare host.
         con.rejoin.host = ConnectionDetails.from_intent(p.host_name.copy(), i32(p.port)).host
         con.rejoin.port = p.port
+        // No plugin was shown it, so it's kept as the client sent it.
+        if con.hooks.handshake == none { con.hooks.handshake = some(HandshakeInfo.of(p)) }
         return true
     }
 
@@ -36547,7 +36572,7 @@ impl Network {
             }
         }
         self.plugin_assets_offered = true
-        self.refresh_plugin_resource_pack()
+        self.refresh_plugin_resource_pack(first: true)
     }
 
     pub fn stop_plugin_resource_pack(mut self) {
@@ -36588,7 +36613,8 @@ impl Network {
         return plugin_pack_url(settings, pack.hash)
     }
 
-    fn refresh_plugin_resource_pack(mut self) {
+    // `first` is the offer as the server starts.
+    fn refresh_plugin_resource_pack(mut self, first: bool = false) {
         if not self.plugin_assets_offered { return }
         let here = self.plugin_pack_settings == none
         var assets = List<(String, Assets)>()
@@ -36662,12 +36688,16 @@ impl Network {
             }
         } else { none }
         self.plugin_asset_pack = next
+        // Who's in play as the server starts was kept through a hot restart, and has the pack from the
+        // server before. Sent again, it has their game load every texture anew (CAL-3091).
+        let based = if let d = self.driver.value { d.host.has_pack_base() } else { false }
+        let kept_have_it = first and here and not based
         for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
             if not con.gone and not con.closing {
                 if con.registry_configuring {
                     if con.pending_plugin_pack == none { con.pending_plugin_pack = some(PluginPackUpdate { previous: previous }) }
-                } else if con.phase == Phase.Play {
+                } else if con.phase == Phase.Play and not kept_have_it {
                     self.update_plugin_resource_pack(mut con, previous)
                 }
             }
@@ -37207,7 +37237,8 @@ impl Network {
         self.bind_plugin_items()
         let items = if let d = self.driver.value { d.host.bindings.items.copy() } else { none }
         if self.whole_world() { self.bind_world_state() }
-        return LentEntities.of(self.entities, worlds, owners, items, self.world.custom_entities.copy(), world)
+        let count = self.entities.len().min(worlds.value.len())
+        return LentEntities { network: unsafe { u64(addr_of(mut self).addr()) }, count: count, worlds: worlds.copy(), owners: owners.copy(), items: items, custom_entities: self.world.custom_entities.copy(), world_filter: world }
     }
 
     // Whether the player `con` has been here since the server started, whose data may not have been
@@ -41027,7 +41058,9 @@ impl Network {
             level.world_seed = world_seed
             level.features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
             level.experimental_redstone = level.features & REDSTONE_EXPERIMENTS != 0
-            level.shared_items = some(Shared(ItemCodecs.new(self.world.registries.copy()!)))
+            var items = ItemCodecs.new(self.world.registries.copy()!)
+            self.share_item_defaults(mut items)
+            level.shared_items = some(Shared(items))
         }
         level.set_bounds(dim.min_y, dim.height, biome_seed)
         level.set_flat_light(dim.ground.light())
@@ -41142,9 +41175,17 @@ impl Network {
         var entities = self.take_entities(d)
         entities.list.journaling = true
         entities.shared_checkpoint = true
+        // What the batches take to the provider is read from the saves themselves till its store has
+        // them, as what the store has then is older (CAL-3017).
+        var readers = StoreReaders {}
+        if self.saving != none {
+            readers.chunks = self.levels[d].keep_unstored()
+            if let jobs = mut entities.jobs { readers.entities = some(jobs.keep_unstored()) }
+        }
         self.put_entities(d, entities)
         if let saving = mut self.saving {
             saving.provider(key.copy(), provider)
+            saving.read_by(key.copy(), readers)
             if let c = context {
                 let folder = "dimensions/{key.replace(":", "/")}/region"
                 saving.context(folder, c.copy())
@@ -41158,6 +41199,23 @@ impl Network {
         let key = self.world.dims[d].id.to_string()
         let context = self.world.dims[d].context.copy()
         self.share_provider(d, key, context, provider)
+    }
+
+    /// For a test: the rescue journal's next batch can't be written, so the journal fails (CAL-3017).
+    pub fn fail_journal_for_test(mut self) {
+        if let saving = mut self.saving { saving.fail_next_journal_sync() }
+    }
+
+    /// For a test: a restart hands this server's own stores over in place though they're an
+    /// instance's, as it does those of a world that a plugin made (D2645).
+    pub fn restarts_in_place_for_test(mut self) {
+        self.provider_world = false
+    }
+
+    /// For a test: the journal that the stores of the worlds a plugin made are given as they're
+    /// opened (CAL-2902).
+    pub fn plugin_worlds_journal_for_test(self) -> LiveJournal? {
+        return self.dynamic_journal.copy()
     }
 
     fn open_dynamic_anvil_journal(mut self, d: usize) {
@@ -49880,7 +49938,7 @@ impl Network {
         }
         let initial = if virtual_menu { con.virtual_state } else { 0 }
         con.menu_serial = con.menu_serial.wrapping_add(1)
-        con.player.container = some(OpenContainer { id: id, opening: opened, menu: menu, virtual_slots: top, tracked: menu_view, state: initial, spectator: con.player.mode == GameType.Spectator, held: held, offers: offered })
+        con.player.container = some(OpenContainer { id: id, opening: opened, menu: menu, virtual_slots: top, tracked: menu_view, state: initial, held: held, offers: offered })
         // A crafter's menu's result, made as the menu's made, `addSlots`' `refreshRecipeResult`
         // (CAL-1201).
         self.crafter_refreshed(con)
@@ -52439,7 +52497,7 @@ impl Network {
 
     // `doCloseContainer` of the container's menu the player has open (CAL-144): its `removed`,
     // what the cursor carries put back in the inventory, or dropped for a player who's left, then
-    // the container's `stopOpen`, unless they opened it as a spectator; then the inventory menu
+    // the container's `stopOpen`, unless they're a spectator now (CAL-2787); then the inventory menu
     // takes what the client was sent of the inventory, `transferState`, and is theirs again.
     fn remove_container(mut self, con: mut Connection) {
         let open = con.player.container.take() else return
@@ -52512,7 +52570,7 @@ impl Network {
             self.stop_trading(con.player.dim, trader)
         }
         self.menu_effects(mut con, fx)
-        if not open.spectator {
+        if con.player.mode != GameType.Spectator {
             let d = con.player.dim
             self.refresh_entity_place(d)
             if let shared = self.levels[d].shared_env() {
@@ -53270,8 +53328,8 @@ impl Network {
                 return none
             },
             Dropped.HeartGone(u) => {
-                // A removed heart's creaking torn down, `removeProtector(null)`, unless it's
-                // tearing down already (CAL-412).
+                // A removed heart's creaking torn down, `removeProtector(null)`, one that's tearing
+                // down already too (CAL-412, CAL-2645).
                 if let id = self.creaking_of(d, u) {
                     self.tear_down_creaking(d, id)
                 }
@@ -53677,6 +53735,17 @@ impl Network {
         }
         self.packet_items = some(items.copy())
         self.items = some(items)
+    }
+
+    // Gives `items`, codecs of the world's registries, the default components the server's own have
+    // read, so what reads stacks with them doesn't read those from their JSON each time (CAL-2683).
+    // Where a reload changed the registries, the server's own must have been made anew before.
+    fn share_item_defaults(mut self, items: mut ItemCodecs) {
+        if self.items_ready() {
+            if let bound = self.items {
+                items.share_defaults(bound)
+            }
+        }
     }
 
     // Whether players' items can be read and sent: the item codecs and their streams, made the
@@ -61606,7 +61675,9 @@ impl Network {
         self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
+        self.levels[d].entities_out = entities_address(out)
         self.levels[d].press_plate(x, y, z, (all + players, living + players), by)
+        self.levels[d].entities_out = 0
         self.maps_release(d, lent_maps)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
@@ -61629,7 +61700,9 @@ impl Network {
         self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
+        self.levels[d].entities_out = entities_address(out)
         self.levels[d].trip(x, y, z)
+        self.levels[d].entities_out = 0
         self.maps_release(d, lent_maps)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
@@ -69234,13 +69307,14 @@ impl Network {
         return uuid_of(m, "creaking")
     }
 
-    // The creaking of the UUID `u` in the level `d`, by entity ID, where it's there and not
-    // tearing down, `getEntity(uuid) instanceof Creaking` (CAL-412).
+    // The creaking of the UUID `u` in the level `d`, by entity ID, where it's there,
+    // `getEntity(uuid) instanceof Creaking` (CAL-412), one that's tearing down already too, as
+    // `getCreakingProtector` only asks whether it's removed (CAL-2645).
     fn creaking_of(mut self, d: usize, u: (i64, i64)) -> i32? {
         let es = self.take_entities(d)
         var out: i32? = none
         if let id = es.list.id_of_uuid(u) {
-            if es.list.is_creaking(id) and not es.list.mob(id).creaking_tearing() {
+            if es.list.is_creaking(id) {
                 out = some(id)
             }
         }
@@ -69611,8 +69685,8 @@ impl Network {
     // killed or torn down in the order their hearts broke, after the turns: where its own owner's
     // turn ticked it after its heart broke, it ticked first, heartless, so dying, where a single
     // owner's run has it dead or gone as its heart breaks. Each is found again by its UUID, so one
-    // tearing down or gone by now is left as it is; and what their deaths posted is heard now, as
-    // a single owner's run hears it before the block entities tick (CAL-2624).
+    // gone by now is left as it is; and what their deaths posted is heard now, as a single owner's
+    // run hears it before the block entities tick (CAL-2624).
     fn split_creakings_done(mut self) {
         if self.split_creakings.is_empty() {
             return
@@ -69645,30 +69719,33 @@ impl Network {
         if self.split_creaking(d, id, some(source)) {
             return
         }
-        let lf = self.living_facts.take() else return
-        let items = self.items.take() else {
-            self.living_facts = some(lf)
+        var es = self.take_entities(d)
+        // What caused it and what dealt it, a blast's TNT gone by now among them, as `die(source)`
+        // has them for its loot and its killer's `killing_blow` (CAL-2644).
+        let attacker = self.looted_in(es, d, source.cause)
+        let dealt_by = if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none }
+        let lf = self.living_facts.take() else {
+            self.put_entities(d, es)
             return
         }
-        var es = self.take_entities(d)
+        let items = self.items.take() else {
+            self.living_facts = some(lf)
+            self.put_entities(d, es)
+            return
+        }
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
         var deaths = List<Death>()
         if let lent = es.list.lend_mob(id) {
             var mob = lent
+            // The rule as it is now, not as its last turn had it (CAL-2872).
+            mob.mob_drops = self.world.mob_drops
             // Its slots' chances by the player who broke its heart, as `die` drops what it wears,
             // `Mob.dropCustomDeathLoot` (CAL-883).
             var chances = List<f32>()
-            if mob.drops_loot() and not source.converts {
-                var attacker: LootEntity? = none
-                if let slot = self.slot_of_entity(source.cause) {
-                    if let taken = self.take_conn(slot) {
-                        attacker = some(self.looted(taken) ?? self.brief(taken))
-                        self.put_conn(slot, taken)
-                    }
-                }
-                let (back, worked) = self.killer_drop_chances(es, d, items, mob, source, attacker, none, lf.damage.tags_of(source.kind))
+            if mob.drops_loot() and not source.converts and not mob.living.dead {
+                let (back, worked) = self.killer_drop_chances(es, d, items, mob, source, attacker, dealt_by, lf.damage.tags_of(source.kind))
                 es = back
                 chances = worked
             }
@@ -69677,7 +69754,11 @@ impl Network {
             mob.living.set_health(lf, 0.0f32)
             for n in 0..mob.living.shown.len() {
                 if let Shown.Died(death) = mob.living.shown[n] {
-                    deaths.push(death.copy())
+                    var dead = death.copy()
+                    dead.attacker = attacker.copy()
+                    dead.direct_attacker = if source.direct == source.cause { attacker.copy() } else { dealt_by.copy() }
+                    dead.direct = source.direct == source.cause
+                    deaths.push(dead)
                 } else {
                     shown.push(mob.living.shown[n].copy())
                     after.push(mob.living.shown_after[n])
@@ -69738,8 +69819,8 @@ impl Network {
     }
 
     /// For tests (CAL-2624): the creaking `id` of the level `d` dead of an explosion where `blown`,
-    /// else torn down unless it's tearing down already, as its heart's `removeProtector` has it, in
-    /// the turn of the owner holding `turn_of`.
+    /// else torn down, as its heart's `removeProtector` has it, in the turn of the owner holding
+    /// `turn_of`.
     pub fn creaking_heart_gone_in_turn(mut self, d: usize, id: i32, blown: bool, turn_of: i32) {
         var es = self.take_entities(d)
         let k = es.list.owner_slot(turn_of) else panic("no owner holds {turn_of}")
@@ -74626,6 +74707,8 @@ impl Network {
         }
         let lent = all.list.lend_mob(target) else return (all, false, false)
         var mob = lent
+        // The rule as it is now, not as its last turn had it (CAL-2872).
+        mob.mob_drops = self.world.mob_drops
         let lf = self.living_facts.take() else {
             all.list.give_back_mob(mob)
             return (all, false, false)
@@ -89293,6 +89376,7 @@ impl Network {
             }
             self.in_instance.push(s.in_instance())
         }
+        self.provider_world = self.in_instance.contains(true)
         self.stores = stores
     }
 
@@ -93121,7 +93205,11 @@ impl Network {
             if not fresh {
                 if (unloading or (shared and not es.empty.contains(k))) and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none, 0u64))
-                    if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
+                    if not shared {
+                        cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+                    } else if let jobs = mut es.jobs {
+                        jobs.hold_unstored(pos, none)
+                    }
                 }
                 if not es.empty.contains(k) {
                     es.empty.insert(k)
@@ -93144,16 +93232,21 @@ impl Network {
         let alone = counted == 0 and es.empty.contains(k) and not es.journal_unloaded.contains(k) and not es.journal_reloaded.contains(k)
         es.empty.remove(k)
         let encoded = write_entities(pos, some(tags))
-        if (shared or (unloading and not alone)) and self.journal_every > 0 {
-            es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
-            if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
-        }
-        if not shared {
-            if let held = es.jobs.take() {
-                var jobs = held
-                jobs.write_gated(pos, encoded, entity_tick, if alone { 0u64 } else { need_seq })
-                es.jobs = some(jobs)
+        if shared {
+            if self.journal_every > 0 {
+                es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
+                if let jobs = mut es.jobs { jobs.hold_unstored(pos, encoded) }
             }
+            return (some(ids), none)
+        }
+        if unloading and not alone and self.journal_every > 0 {
+            es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
+            cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+        }
+        if let held = es.jobs.take() {
+            var jobs = held
+            jobs.write_gated(pos, encoded, entity_tick, if alone { 0u64 } else { need_seq })
+            es.jobs = some(jobs)
         }
         return (some(ids), none)
     }
@@ -119000,6 +119093,8 @@ impl Network {
     fn hurt_mob_out(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, source: Damage, amount: f32, part: usize?, missing: mut List<String>) -> (LevelEntities, Mob, Hurt) {
         var es = es_in
         var mob = mob_in
+        // The rule as it is now, not as its last turn had it (CAL-2872).
+        mob.mob_drops = self.world.mob_drops
         let lf_in = self.living_facts.take() else return (es, mob, Hurt())
         var lf = lf_in
         if mob.spikes(lf.damage, source) and source.direct == con.player.entity_id {
@@ -125702,10 +125797,11 @@ impl Network {
             var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(self.world_features()) }
             t.resources = self.resource_names()
             // Codecs of its own, for `item_stack` arguments to read with as the tree's shared.
-            if let r = self.world.registries {
+            if let r = self.world.registries.copy() {
                 if let merged = self.plugin_commands { merged.bind_resources(r.value, mut t) }
                 var items = ItemCodecs.new(r.copy())
                 items.set_language(self.lang.copy())
+                self.share_item_defaults(mut items)
                 t.items = some(Shared(items))
                 var loot = LootCodecs.new(r.copy())
                 loot.set_language(self.lang.copy())
@@ -126450,7 +126546,6 @@ impl Network {
         // What's made from the registries is made again from these: the commands, the item
         // codecs and the loot, which the levels share.
         self.commands = none
-        self.lend_items_anew()
         self.mob_kinds.clear()
         self.envs_lent.clear()
         self.cached_watery = none
@@ -126460,6 +126555,8 @@ impl Network {
             let items = codecs_of(registries.copy(), self.lang)
             self.install_item_codecs(items)
         }
+        // After those, whose default components they take (CAL-2683).
+        self.lend_items_anew()
         self.ready_loot = none
         self.refresh_station_loot()
         // The block and fluid tags bound again for natural spawning, random ticks, precipitation
@@ -162985,7 +163082,7 @@ impl Network {
             if let at = vehicle_closed_at {
                 self.post_by_player_at(mut con, "minecraft:container_close", at)
             }
-            if not open.spectator {
+            if con.player.mode != GameType.Spectator {
                 self.refresh_entity_place(d)
                 if let shared = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = shared.value
@@ -174541,6 +174638,45 @@ fn plugin_inventory_reload() {
     server.reload_packs(source, repository, ["vanilla"])
     assert(server.items!.stack(repair, false) != none, "reloaded item tag")
     assert(server.driver.value!.host.bindings.items!.value.stack(repair, false) == server.items!.stack(repair, false), "plugins use the reloaded item tags")
+}
+
+// What a level reads its chunks' items with after a reload has the default components of the new
+// tags, not those the server read before it (CAL-2683). A chestplate's own don't read without the tag
+// of what repairs it, so it has no durability then. Reloads add the tag and take it away again.
+@test
+fn level_item_defaults_reload() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    server.world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    server.levels[0].shared_items = none
+    server.lend_items(0)
+    let plate = String("minecraft:iron_chestplate")
+    let durability = String("minecraft:max_damage")
+    assert(server.levels[0].shared_items!.value.own_defaults_for_test() > 1000, "the level's codecs were lent no default components")
+    assert(server.levels[0].shared_items!.value.default_component(plate.copy(), durability.copy()) == none, "a chestplate without its tag has a durability")
+    for tagged in [true, false] {
+        var pack = ZipWriter.new()
+        let tag = if tagged { "repairs_iron_armor" } else { "repairs_nothing" }
+        pack.add("data/minecraft/tags/item/{tag}.json", #"{"values":["minecraft:iron_ingot"]}"#.to_bytes())
+        let setup = PackSetup {
+            datapacks: "build/no-default-packs", make: false, safe: false, init: true, features: VANILLA_FEATURES,
+            config: DataPacks { enabled: ["vanilla"], disabled: [] },
+        }
+        var logs = List<Entry>()
+        var allow = AllowList.nothing()
+        let repository = discover(Zip.open(pack.finish())!, setup, mut allow, mut logs)
+        let source = server.rcon_source()
+        server.reload_packs(source, repository, ["vanilla"])
+        // As the server's own are made from the new registries.
+        let fresh = codecs_of(server.world.registries.copy()!, server.lang)
+        let lent = server.levels[0].shared_items.copy() ?? panic("the level has no item codecs after the reload")
+        assert(lent.value.own_defaults_for_test() > 1000, "the reload lent the level no default components")
+        assert((fresh.default_component(plate.copy(), durability.copy()) != none) == tagged, "tag {tagged}: a chestplate's durability doesn't go with its tag")
+        for name in ["minecraft:repairable", "minecraft:max_damage", "minecraft:lore"] {
+            assert(lent.value.default_component(plate.copy(), String(name)) == fresh.default_component(plate.copy(), String(name)), "tag {tagged}: the level tells a chestplate's {name} as before the reload")
+        }
+    }
 }
 
 @test

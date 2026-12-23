@@ -4010,6 +4010,9 @@ pub struct Level {
     /// once they've ticked (CAL-157).
     pub sent: SentLog = SentLog()
     pub navigation_notice: (u64, fn(u64, Level))? = none
+    /// Where the level's entities are while they're out of the network and one of them presses a plate or
+    /// a tripwire, for what a plugin reads of them in the events of it (CAL-3040); 0 otherwise.
+    pub entities_out: u64 = 0
     // Its random, `Level.random`, which the server seeds from its input as it starts, and which
     // can write its draws to the RNG tape (D312); here, so what a block set does can draw from it
     // as vanilla's does, and `none` only while it's lent out (D323).
@@ -17595,7 +17598,8 @@ impl Level {
                 lv.dirty_freq = true
             }
             let power = received_power(arrived, pos.x, pos.y, pos.z, kind == LISTENER_CALIBRATED)
-            let by = self.source_of(arrived.source)
+            var by = self.source_of(arrived.source)
+            by.untargetable = by.untargetable or arrived.untargetable
             match sculk_activate(f, mut self, now, pos.x, pos.y, pos.z, power, frequency_of, by) {
                 ok => {},
                 err(thrown) => self.report(thrown.message),
@@ -26842,7 +26846,7 @@ impl Level {
                     if keep_for_journal or keep_for_preflush {
                         if let w = self.body_to_whole(k, gone, ticks) {
                             if keep_for_journal {
-                                self.journal_unloaded.insert(k, w.copy())
+                                self.journal_gone(k, w)
                             }
                             if keep_for_preflush {
                                 self.preflush_unloaded.insert(k, w)
@@ -26854,7 +26858,7 @@ impl Level {
                 if keep_for_journal or keep_for_preflush {
                     if let w = save {
                         if keep_for_journal {
-                            self.journal_unloaded.insert(k, w.copy())
+                            self.journal_gone(k, w)
                         }
                         if keep_for_preflush {
                             self.preflush_unloaded.insert(k, w.copy())
@@ -26865,7 +26869,7 @@ impl Level {
             } else if keep_for_journal or keep_for_preflush {
                 if let w = self.body_to_whole(k, gone, ticks) {
                     if keep_for_journal {
-                        self.journal_unloaded.insert(k, w.copy())
+                        self.journal_gone(k, w)
                     }
                     if keep_for_preflush {
                         self.preflush_unloaded.insert(k, w)
@@ -27018,9 +27022,32 @@ impl Level {
             self.journal_dirty.insert(k)
             self.journal_order.push_last(k)
         }
-        if not self.saves_whole(k) {
-            self.journal_unloaded.insert(k, whole.copy())
-        }
+        if not self.saves_whole(k) { self.journal_gone(k, whole) }
+    }
+
+    // Keeps `whole`, the unloaded chunk at `k`, for the rescue journal's next batch. Where only the
+    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017).
+    fn journal_gone(mut self, k: i64, whole: Whole) {
+        self.journal_unloaded.insert(k, whole.copy())
+        self.hold_unstored(k, whole, true, false)
+    }
+
+    fn hold_unstored(mut self, k: i64, whole: Whole, gone: bool, ready: bool) {
+        if not self.chunks_checkpointed { return }
+        if let jobs = mut self.jobs { jobs.hold_unstored(unpacked(k), whole.copy(), gone, ready) }
+    }
+
+    /// What the rescue journal's saver tells the chunk IO thread with what came of the chunks it takes to
+    /// the storage provider that keeps the level (CAL-3017).
+    pub fn keep_unstored(mut self) -> ChunkGate? {
+        let jobs = mut self.jobs else return none
+        return some(jobs.keep_unstored())
+    }
+
+    /// The rescue journal's batch numbered `batch` has each chunk `journal_snapshots` gave so far. Told
+    /// before the saver has the batch.
+    pub fn batched(mut self, batch: u64) {
+        if let jobs = mut self.jobs { jobs.batched(batch) }
     }
 
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
@@ -27958,6 +27985,7 @@ impl Level {
                 // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
                 if let unloaded = self.journal_unloaded.remove(k) {
+                    self.hold_unstored(k, unloaded, true, true)
                     out.push((unpacked(k), some(unloaded)))
                 }
             } else if not self.waiting_places(k).is_empty() {
@@ -27970,6 +27998,7 @@ impl Level {
             } else if let whole = self.snapshot(k) {
                 self.journal_dirty.remove(k)
                 _ = self.journal_unloaded.remove(k)
+                self.hold_unstored(k, whole, false, true)
                 out.push((unpacked(k), some(whole)))
             } else {
                 self.journal_dirty.remove(k)
@@ -36058,7 +36087,7 @@ impl BlockLevel for Level {
         return tag_vibration_has_current(saved)
     }
 
-    fn vibration_add_candidate_fast(mut self, p: i64, x: i32, y: i32, z: i32, kind: u8, event: String, freq: i32, distance: f32, ox: f64, oy: f64, oz: f64, source: (i64, i64)?, owner: (i64, i64)?, now: i64) {
+    fn vibration_add_candidate_fast(mut self, p: i64, x: i32, y: i32, z: i32, kind: u8, event: String, freq: i32, distance: f32, ox: f64, oy: f64, oz: f64, by: EventSource, now: i64) {
         if not self.live_vib.contains(p) {
             let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
             let pos = BlockPos { x: x, y: y, z: z }
@@ -36080,8 +36109,9 @@ impl BlockLevel for Level {
                 x: ox,
                 y: oy,
                 z: oz,
-                source: source,
-                owner: owner,
+                source: by.uuid,
+                owner: by.owner,
+                untargetable: by.untargetable,
             })
             lv.selector.tick = now
             lv.selector_freq = freq

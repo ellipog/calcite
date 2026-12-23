@@ -92,8 +92,12 @@ pub const INDEX_ISSUED_AHEAD_MAX: i64 = 3600
 // SQLITE_CONSTRAINT_UNIQUE: an insert or update another row's unique key already has.
 const UNIQUE_FAILED: i32 = 2067
 
-// The reviews columns `details_at` reads, in its order.
-const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down,creator_submission,page"
+// The reviews columns `details_at` reads, in its order: these, and then `WHOLE_TEXTS` or
+// `SHORT_TEXTS`.
+const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down"
+const WHOLE_TEXTS: str = "creator_submission,page"
+// Without the listing's description and translations, which can be 640 kB together.
+const SHORT_TEXTS: str = "json_remove(creator_submission,'$.listing.description','$.listing.translations'),NULL"
 
 /// The plugin ID is supplied separately. A pin names a release version, which only its parser
 /// makes, so a pin never holds `1.2`, `1+ci` or `1.2.0+ci.7`; an exact pin names the SHA-256
@@ -892,12 +896,26 @@ fn signs_handovers(signer: OnlineKey, now: i64) ! StoreError {
 }
 
 impl DirectoryStore {
+    /// The publisher's draft with ID `id`, in a list that's empty if there's none.
     pub fn creator_projects(self, owner: Owner, id: String) -> List<Json> ! StoreError {
         var items: List<Json> = []
         for row in try self.db.query(#"
             SELECT json_set(listing,'$.id',id,'$.revision',revision,'$.updated',updated) FROM creator_projects
-            WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY updated DESC, id LIMIT 100
-            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
+            WHERE provider=? AND account=? AND id=?
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy())]) {
+            items.push(try json_record(row[0].as_text() ?? String()))
+        }
+        return items
+    }
+
+    /// The publisher's drafts, the newest first, without their long texts: a draft's description
+    /// can be 80 kB, and so can each of its translations.
+    pub fn creator_project_list(self, owner: Owner) -> List<Json> ! StoreError {
+        var items: List<Json> = []
+        for row in try self.db.query(#"
+            SELECT json_set(json_remove(listing,'$.description','$.translations'),'$.id',id,'$.revision',revision,'$.updated',updated)
+            FROM creator_projects WHERE provider=? AND account=? ORDER BY updated DESC, id LIMIT 100
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy())]) {
             items.push(try json_record(row[0].as_text() ?? String()))
         }
         return items
@@ -917,20 +935,6 @@ impl DirectoryStore {
             WHERE provider=? AND account=? AND id=? AND revision=? AND revision<2147483647
             "#, [Value.Text("{listing}"), Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()),
             Value.Text(id.copy()), Value.Int(revision)])) == 1
-    }
-
-    /// The publisher's projects, or the one with ID `id` when it isn't empty, each with its `id`,
-    /// `revision` and when it last changed, `updated`, the newest first, for the creator pages
-    /// (CAL-2248).
-    pub fn studio_projects(self, owner: Owner, id: String) -> List<Json> ! StoreError {
-        var items: List<Json> = []
-        for row in try self.db.query(#"
-            SELECT json_set(listing,'$.id',id,'$.revision',revision,'$.updated',updated) FROM creator_projects
-            WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY updated DESC, id LIMIT 100
-            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
-            items.push(try json_record(row[0].as_text() ?? String()))
-        }
-        return items
     }
 
     /// Removes the publisher's project with ID `id`: false when they have none. Its uploads stay.
@@ -961,17 +965,24 @@ impl DirectoryStore {
         return some(try json_record(row[0].as_text() ?? String()))
     }
 
-    pub fn creator_releases(self, owner: Owner, id: String, digest: String) -> List<(ReviewDetails, Json?)> ! StoreError {
-        var out: List<(ReviewDetails, Json?)> = []
-        for row in try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) AND (?='' OR sha256=?) ORDER BY staged_at DESC, sha256 LIMIT 100",
-            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy()),
-                Value.Text(digest.copy()), Value.Text(digest.copy())]) {
-            let details = try details_at(row)
-            let source = details.submission.copy()
-            out.push((details, source))
+    /// The publisher's uploads, or those of the plugin with ID `id` when it isn't empty, the
+    /// newest first, without their listings' descriptions and translations.
+    pub fn creator_releases(self, owner: Owner, id: String) -> List<ReviewDetails> ! StoreError {
+        var out: List<ReviewDetails> = []
+        for row in try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY staged_at DESC, sha256 LIMIT 100",
+            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
+            out.push(try details_at(row))
         }
         return out
     }
+
+    /// The publisher's upload `digest`, whole, or none when they have no such one.
+    pub fn creator_release(self, owner: Owner, digest: String) -> ReviewDetails? ! StoreError {
+        let row = try self.db.query_one("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE provider=? AND account=? AND sha256=?",
+            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(digest.copy())]) else return none
+        return some(try details_at(row))
+    }
+
     /// One writer, including across processes. Readers need no lock. Published blobs go to
     /// `<root>/blobs`.
     pub fn open(root: String) -> DirectoryStore ! StoreError {
@@ -1269,10 +1280,11 @@ impl DirectoryStore {
     }
 
     /// Up to `limit`, at most `PAGE_MAX`, of the reviews staged for `asker`, whatever their
-    /// decision, by SHA-256, after `after` when given: the uploads `upload_state` gives them.
+    /// decision, by SHA-256, after `after` when given: the uploads `upload_state` gives them,
+    /// without their listings' descriptions and translations.
     pub fn uploads_of(self, asker: Owner, after: String?, limit: usize) -> List<ReviewDetails> ! StoreError {
         let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
-        let rows = try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE provider=?1 AND account=?2 AND (?3 IS NULL OR sha256 > ?3) ORDER BY sha256 LIMIT ?4",
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{SHORT_TEXTS} FROM reviews WHERE provider=?1 AND account=?2 AND (?3 IS NULL OR sha256 > ?3) ORDER BY sha256 LIMIT ?4",
             [Value.Text(asker.provider.copy()), Value.Text(asker.account.copy()), from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))])
         var out: List<ReviewDetails> = []
         for row in rows {
@@ -1298,14 +1310,14 @@ impl DirectoryStore {
     /// when there's no such review (CAL-1955).
     pub fn details(self, digest: String) -> ReviewDetails? ! StoreError {
         if not digest_ok(digest.copy()) { return none }
-        let row = try self.db.query_one("SELECT {DETAIL_COLUMNS} FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
+        let row = try self.db.query_one("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
         return some(try details_at(row))
     }
 
     /// As `pending`, with each review's details: the admins' queue.
     pub fn queue(self, after: String?, limit: usize) -> List<ReviewDetails> ! StoreError {
         let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
-        let rows = try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE decision='pending' AND (?1 IS NULL OR sha256 > ?1) ORDER BY sha256 LIMIT ?2",
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE decision='pending' AND (?1 IS NULL OR sha256 > ?1) ORDER BY sha256 LIMIT ?2",
             [from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))])
         var out: List<ReviewDetails> = []
         for row in rows {
@@ -1316,7 +1328,7 @@ impl DirectoryStore {
 
     /// The last `limit`, at most `DECIDED_MAX`, reviews decided, newest decision first.
     pub fn decided(self, limit: usize) -> List<ReviewDetails> ! StoreError {
-        let rows = try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE decision<>'pending' ORDER BY decided_at DESC, sha256 LIMIT ?",
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS},{WHOLE_TEXTS} FROM reviews WHERE decision<>'pending' ORDER BY decided_at DESC, sha256 LIMIT ?",
             [Value.Int(i64.wrap(u64(limit.min(DECIDED_MAX))))])
         var out: List<ReviewDetails> = []
         for row in rows {

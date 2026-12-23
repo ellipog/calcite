@@ -1,0 +1,269 @@
+/// A real server whose own world a storage plugin keeps, restarted and updated (CAL-2902). Each time
+/// it stops first and comes back by itself, with everything in the world that was there.
+module test.support.kept_world
+
+import server.build_info.{current_target}
+import server.log.{Entry}
+import server.updater.{archive_name}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{Kind, copy, copy_dir_all, is_file, make_dir_all, set_mode, walk, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.path.{join}
+import std.process.{Child, Command, Stdio, current_exe}
+import std.tar.{Writer as TarWriter}
+import std.thread.{sleep}
+import storage.pin.{pin_first}
+import storage.world.{WorldFolder}
+import test.support.plugin_fixture.{build_plugin}
+
+// Keeps each region's records in a file, a save after the last, and in another where each chunk's
+// newest one is and how long.
+const KEEPER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, STATUS_NOT_FOUND}
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+
+fn read_or_missing(status: i32) -> bool { return status >= 0 or status == STATUS_NOT_FOUND }
+
+// The answer to `input`, none where the store's files fail.
+fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
+    var store = 0u64
+    if abi.storage_current_handle(ctx, mut store) != 0 { return none }
+    let op = u32_le(input, 4)
+    var out: List<u8> = [0]
+    if op == 5 { out.extend(input[8..16].copy()) }
+    if op == 7 { put_u32_le(mut out, 0) }
+    if op != 2 and op != 3 and op != 4 and op != 6 { return some(out) }
+    let kind = input[8]
+    let x = i32_le(input, 9)
+    let z = i32_le(input, 13)
+    var entry = List<u8>()
+    if op == 6 {
+        if not read_or_missing(abi.storage_file_read(ctx, store, "{kind}.{x}.{z}.index", mut entry)) { return none }
+        for _ in 0..128 { out.push(0) }
+        for i in 0..entry.len() / 12 {
+            if u32_le(entry, i * 12 + 8) != 0 { out[1 + i / 8] |= u8.wrap(1u32 << u32.wrap(i % 8)) }
+        }
+        return some(out)
+    }
+    let region = "{kind}.{x >> 5}.{z >> 5}"
+    let index = "{region}.index"
+    let slot = u64.wrap((x & 31) + (z & 31) * 32) * 12
+    if not read_or_missing(abi.storage_file_read_at(ctx, store, index.copy(), slot, 12, mut entry)) { return none }
+    let size = if entry.len() == 12 { u32_le(entry, 8) } else { 0 }
+    var old = List<u8>()
+    if size != 0 and abi.storage_file_read_at(ctx, store, region.copy(), u64_le(entry, 0), size, mut old) != i32.wrap(size) { return none }
+    if op == 2 {
+        if size == 0 { return some([1]) }
+        out.extend(old)
+        return some(out)
+    }
+    let at: usize = if input[25] == 0 { 26 } else { 42 }
+    let next = input[at..at + 16].copy()
+    out.extend(next.copy())
+    if size != 0 and old[..16] == next { return some(out) }
+    if (size != 0) != (at == 42) or (size != 0 and old[..16] != input[26..42]) { return some([4]) }
+    var record = next
+    record.extend(if op == 3 { input[at + 16..].copy() } else { [0, 0, 0, 0] })
+    var end = 0u64
+    if not read_or_missing(abi.storage_file_size(ctx, store, region.copy(), mut end)) { return none }
+    entry.clear()
+    put_u64_le(mut entry, end)
+    put_u32_le(mut entry, u32.wrap(record.len()))
+    if abi.storage_file_write_at(ctx, store, region, end, record) != 0 or abi.storage_file_write_at(ctx, store, index, slot, entry) != 0 { return none }
+    return some(out)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.storage_claim(ctx, "keeper:store", 1, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) != i32.wrap(len) { return -1 }
+    let out = answer(ctx, input) else return -2
+    return abi.invocation_output(ctx, out)
+}
+"#
+
+/// Builds the storage plugin into `dir`'s `plugins` folder, allowed to keep worlds.
+pub fn build_keeper(dir: String) {
+    assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"providers\", \"dynamic_worlds\"", api: "1.7"), "the keeper fixture needs calx")
+    write_text(join(dir, "plugins/capabilities.toml"), "[plugins.keeper]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
+}
+
+/// Has a test program run `relay` with the server it names.
+pub const RELAY: str = "CALCITE_KEPT_WORLD_RELAY"
+
+/// Runs the server `exe` with this process's input and output, and stays till the test puts a file
+/// `done` in the folder. A program's output is read only till it ends, and a server that restarts
+/// starts another with the same output and ends.
+pub fn relay(exe: String) {
+    var server = Command.new(exe).args(["--hot-test", "files"]).env_remove(String(RELAY)).env("CALCITE_CI_ROLE", "server").spawn()!
+    println("The first server ended well: {server.wait().status.success()}")
+    while not is_file("done") { unsafe { sleep(20000000) } }
+}
+
+/// The longest the server may take to its next log line: a busy CI runner can be slow.
+const QUIET_MS: u64 = 120000
+
+/// The server and what it and those after it have logged.
+struct Console {
+    server: Child
+    lines: List<String>
+}
+
+impl Console {
+    fn give_up(self, why: String) -> never {
+        self.server.kill_tree()
+        panic("{why}:\n{self.lines.join(String("\n"))}")
+    }
+
+    fn enter(self, command: String) {
+        if let err(e) = self.server.write_text("{command}\n") { self.give_up("typing {command}: {e}") }
+    }
+
+    fn heard(self, from: usize, text: str) -> bool {
+        for i in from..self.lines.len() {
+            if self.lines[i].contains(text) { return true }
+        }
+        return false
+    }
+
+    // Reads on till a line from `from` on holds `text`.
+    fn hear(mut self, from: usize, text: str) {
+        while not self.heard(from, text) {
+            let line = self.server.read_line(QUIET_MS) else self.give_up("the server never said {text}")
+            self.lines.push(line)
+        }
+    }
+
+    // Types `command`, again while the chunk it's about still loads. The server must say `text`.
+    fn enter_loaded(mut self, command: String, text: str) {
+        for _ in 0..480 {
+            let from = self.lines.len()
+            self.enter(command.copy())
+            while not self.heard(from, "That position is not loaded") {
+                let line = self.server.read_line(QUIET_MS) else self.give_up("{command} got no answer")
+                self.lines.push(line)
+                if self.heard(from, text) { return }
+                if self.heard(from, "Test failed") or self.heard(from, "Could not set the block") { self.give_up("{command} wasn't answered with {text}") }
+            }
+            if let line = self.server.read_line(250) { self.lines.push(line) }
+        }
+        self.give_up("the chunk of {command} never loaded")
+    }
+
+    fn place(mut self, at: str) {
+        self.enter_loaded("setblock {at} minecraft:gold_block", "Changed the block at")
+    }
+
+    fn holds(mut self, at: str) {
+        self.enter_loaded("execute if block {at} minecraft:gold_block", "Test passed")
+    }
+
+    // Has the server update to a release that `program` stands for, and waits for that to be up.
+    fn update(mut self, web: mut Server, program: String) {
+        let name = archive_name(current_target()!)!
+        // Not one there ever was, so nothing real is fetched if the server doesn't ask `web`.
+        let tag = "nightly-2000-01-01"
+        let quoted = program.replace("'", "'\"'\"'")
+        var tar = TarWriter.new()
+        tar.add_dir(String("calcite"))
+        tar.add(String("calcite/calcite"), "#!/bin/sh\necho 'The update runs'\nexec '{quoted}' \"$@\"\n".to_bytes(), mode: 0o755)
+        let archive = tar.finish_gz(6)
+        let from = self.lines.len()
+        self.enter("update {tag} --force")
+        var quiet = 0u64
+        while not (self.heard(from, "The update runs") and self.heard(from, "Done (")) {
+            if let request = web.next(20) {
+                let answer = if request.path == "/api/releases.json" {
+                    Response.json(String("\{\"latest_version\":\"99.0\",\"lines\":[]\}"))
+                } else if request.path == "/releases/download/{tag}/SHA256SUMS" {
+                    Response.text("{hex(sha256(archive))}  {name}\n")
+                } else if request.path == "/releases/download/{tag}/{name}" {
+                    Response.new(200, String("application/octet-stream"), archive.copy())
+                } else {
+                    Response.text(String("not found"), 404)
+                }
+                web.respond(request, answer)
+            }
+            if let line = self.server.read_line(20) {
+                self.lines.push(line)
+                quiet = 0
+            } else {
+                quiet += 20
+                if self.server.ended() or quiet > QUIET_MS { self.give_up("the update never ran") }
+            }
+        }
+    }
+}
+
+/// Runs `program` in `startup`, which has vanilla's data, on a world that the plugin in `plugins`
+/// keeps. A block placed just before `restart` is there after it, and one placed just before an
+/// update, with the first, after that. With `guarded` the server has a supervisor. `test` is the
+/// test this is in, which must run `relay` where `RELAY` is set.
+pub fn kept_world_restarts(startup: String, plugins: String, guarded: bool, program: String, test: str) {
+    let world = join(startup.copy(), "world")
+    make_dir_all(world.copy())!
+    _ = pin_first(world.copy(), "keeper", 1)!
+    copy_dir_all(plugins, join(startup.copy(), "plugins"))!
+    write_text(join(startup.copy(), "eula.txt"), "eula=true\n")!
+    write_text(join(startup.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
+    write_text(join(startup.copy(), "calcite.properties"), "console-dashboard=off\ncrash-guard={guarded}\nheartbeat=false\nauto-update=off\ntrusted-plugins=keeper\nplugin-tick-budget-ms=500\n")!
+    // Its own copy, as the update puts another in its place.
+    let exe = join(startup.copy(), if os() == "windows" { "calcite.exe" } else { "calcite" })
+    copy(program.copy(), exe.copy())!
+    set_mode(exe.copy(), 0o755)!
+    var web = Server.listen(0)!
+    // The server asks `web` for updates, which it does for a test only with `--hot-test`.
+    let command = Command.new(current_exe()).arg(test).dir(startup.copy()).env(RELAY, exe).env("CALCITE_UPDATER_TEST_PORT", "{web.port}")
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!, lines: List<String>() }
+    console.hear(0, "Done (")
+    console.enter(String("forceload add 0 0"))
+    console.place("0 100 0")
+
+    let from = console.lines.len()
+    console.enter(String("restart"))
+    console.hear(from, "A storage provider keeps this world, so the server stops and then starts again")
+    console.hear(from, "Done (")
+    console.holds("0 100 0")
+    console.place("1 100 0")
+
+    // On Windows the program isn't replaced while it runs, and an update always stopped it first.
+    if os() != "windows" {
+        console.update(mut web, program)
+        console.holds("0 100 0")
+        console.holds("1 100 0")
+    }
+
+    console.enter(String("stop"))
+    // The last server lets the world go once all of it is saved.
+    var waited = 0u64
+    var notes = List<Entry>()
+    loop {
+        if let ok(folder) = WorldFolder.open(startup.copy(), String("world"), mut notes) {
+            folder.close(mut notes)
+            break
+        }
+        if waited > QUIET_MS { console.give_up("the server never let the world go") }
+        if let line = console.server.read_line(100) { console.lines.push(line) }
+        waited += 100
+    }
+    write_text(join(startup.copy(), "done"), "")!
+    while let line = console.server.read_line(QUIET_MS) { console.lines.push(line) }
+    console.server.kill_tree()
+    if not console.heard(0, "The first server ended well: true") { console.give_up("the first server didn't end well") }
+    web.shutdown(1000)
+    assert(is_file(join(world.copy(), "dimensions/minecraft/overworld/storage/keeper/0.0.0")), "the plugin has no record of the chunk")
+    for entry in walk(startup)! {
+        assert(entry.kind != Kind.File or not entry.path.ends_with(".mca"), "the plugin's world has a region file: {entry.path}")
+        assert(entry.kind != Kind.File or not entry.path.contains("entities-provider-"), "a journal stayed behind: {entry.path}")
+    }
+}
