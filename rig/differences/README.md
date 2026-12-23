@@ -80,10 +80,11 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`rcon-client-cap.md`](rcon-client-cap.md) | exploit | Open RCON client connections are capped at 32 instead of growing without bound |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
-| [`split-hot-regions.md`](split-hot-regions.md) | feature | With `parallel-regions`, a crowded region's random ticks and precipitation run by cell while there are others in its dimension |
-| [`split-natural-spawning.md`](split-natural-spawning.md) | feature | With `parallel-regions`, each region spawns mobs over its own chunks, with its own random streams |
-| [`split-random-ticks.md`](split-random-ticks.md) | feature | With `parallel-regions`, random ticks and precipitation run on each region's worker, on streams of each chunk's own |
+| [`split-hot-regions.md`](split-hot-regions.md) | feature | With `parallel-regions`, a crowded region's random ticks and precipitation run by cell while its dimension has players in others too |
+| [`split-natural-spawning.md`](split-natural-spawning.md) | feature | With `parallel-regions` and players in two or more regions, each region spawns mobs over its own chunks, with its own random streams |
+| [`split-random-ticks.md`](split-random-ticks.md) | feature | With `parallel-regions` and players in two or more regions, random ticks and precipitation run on each region's worker, on streams of each chunk's own |
 | [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
+| [`tnt-max-tick-time.md`](tnt-max-tick-time.md) | feature | With `tnt-max-tick-time`, TNT waits for the next tick once a tick has taken that long. Off by default |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
 | [`waiting-connection-unread-limit.md`](waiting-connection-unread-limit.md) | exploit | A client that sends more than 2 MiB while the server has its connection wait, or 8 MiB in play, is disconnected |

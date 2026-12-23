@@ -92,7 +92,16 @@ Ett anrop kraschar när:
 - det får slut på bränsle eller överskrider sin budget,
 - dess `on_call` returnerar en negativ status, utom en tjänsts eller en hanterares för en annan plugins händelse, vars status går tillbaka till dess anropare.
 
-Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter. Efter en panik, en trap eller ett anrop som stoppats över sin budget nekar en WebAssembly-plugins instans varje senare anrop, som kraschar, tills pluginen laddas om, men dess världsgenereringssteg får en ny instans. En native plugins nästa anrop körs som vanligt.
+Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter.
+
+En krasch kostar pluginen bara det anropet, och nästa anrop körs som vanligt. Efter en panik, en trap eller ett anrop som stoppats över sin budget får en WebAssembly-plugin en ny instans för nästa anrop:
+
+- Det som värden förvarar finns kvar: pluginens poster, uppgifter, hanterare, kommandon, anspråk, tjänster och handtag, och allt som den väntar på, till exempel en fil.
+- Det som modulen hade i sitt eget minne mellan anrop är borta. En Calx-plugin har något där bara om den använder `Global` från `std.memory`, som då är tom. I en C- eller Rust-plugin går alla statiska variabler tillbaka till sitt startvärde, och `on_load` körs inte igen för att sätta dem. Det som måste finnas kvar lägger du i en [post](data-and-config.md). Låt kod som behöver ett cachat värde läsa det igen när det saknas. `on_unload` körs också i den nya instansen, så om den sparar statiska variabler måste den först kontrollera att de har lästs in. Annars skriver den över posten med startvärdena.
+
+En plugin som begär [`hold_tick`](#plugins-that-may-be-slow) får ingen ny instans efter en krasch. En som är konverterad från Java har allt den vet i det minnet, så i en ny instans skulle den inte göra något och inte heller rapportera någon krasch. I stället kraschar dess följande anrop tills du laddar om den eller kraschgränsen stänger av den.
+
+En plugin som [lagrar världar](../../../../../docs/plugins/STORAGE.md) (på engelska) gör det i en egen instans, skild från pluginens andra anrop. En krasch i ett lagringsanrop stänger den instansen, vare sig den är native eller WebAssembly, och servern öppnar en ny.
 
 När en protokollöversättare kraschar på en ram säger raden i loggen och rapporten också vad den höll på med: paketet, spelaren och storleken på paketets innehåll, till exempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. Ett paket från en äldre klient anges med numret det har i den klientens protokoll.
 
@@ -100,7 +109,7 @@ Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-s
 
 Sätt `plugin-fault-limit=0` för att aldrig inaktivera en plugin för dess krascher, till exempel en översättare som alla spelare på en äldre version är beroende av. För en enda plugin sätter du `fault-limit` (0 till 1000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gäller då i stället för serverns gräns.
 
-Med gränsen 0 stoppas ett anrop som kraschar fortfarande, och en klient kopplas fortfarande från när översättaren kraschar på en av dess ramar. I varje tidsfönster får bara de 5 första krascherna en rad i loggen och en kraschrapport. Därefter säger en rad hur många fler det var. En WebAssembly-plugin som har slutat svara efter en panik fortsätter att krascha tills den laddas om.
+Med gränsen 0 stoppas ett anrop som kraschar fortfarande, och en klient kopplas fortfarande från när översättaren kraschar på en av dess ramar. I varje tidsfönster får bara de 5 första krascherna en rad i loggen och en kraschrapport. Därefter säger en rad hur många fler det var.
 
 ## Karantän {#quarantine}
 
