@@ -56,6 +56,24 @@ Outros subcomandos de `/profile`:
 
 O `/perf start|stop` do vanilla usa o mesmo profiler e escreve a análise hierárquica completa em `server/profiling.txt` e `server/profile.json`, dentro de `debug/profiling/*.zip` (que pode ser arrastado direto para `calcitemc.com/profile`).
 
+## Um arquivo para entregar {#a-file-to-hand-over}
+
+Quando um servidor está com lag, trava ou crashou, o `/diag` grava um único arquivo de texto para quem for investigar. Ele exige nível de permissão 4 e também funciona pelo console. O comando perfila o servidor por 10 segundos, grava `debug/diag/diag-<time>.txt` na pasta do servidor e diz qual parte dos ticks demorou mais. Nada é enviado.
+
+O arquivo contém:
+
+- a versão, a máquina, a memória, as threads e as configurações e regras de jogo que um perfil inclui
+- os tempos dos ticks, os últimos picos de lag, as entidades e os chunks mais movimentados com suas coordenadas, e o tempo de cada plugin
+- os três últimos crash reports dos últimos 30 dias
+- os últimos avisos e erros do log, até 500 linhas, e os do log anterior se o servidor iniciou há menos de meia hora
+- o perfil, que abre no visualizador se você salvar essa parte em um arquivo separado
+
+Se já houver outro perfilamento rodando, o arquivo é gravado na hora, sem perfil.
+
+Ele não inclui nomes, UUIDs nem endereços dos jogadores, chat, comandos, a semente do mundo nem caminhos fora da pasta do servidor. Do log, ele mostra só as linhas que o Calcite sabe que podem ser compartilhadas. Qualquer outro aviso, como o de um plugin, aparece com o horário e com `[left out]` no lugar do texto, para você encontrá-lo no log do próprio servidor. Quando uma linha repete uma configuração que não é compartilhada, como uma senha, aparece `[setting]`. Leia o arquivo antes de compartilhar.
+
+O `/diag full` mantém todas as linhas do log, com os nomes, os endereços, o chat, os comandos e os caminhos que houver nelas. A semente e o que as configurações contêm continuam de fora.
+
 ## Plugins {#plugins}
 
 Toda chamada a um plugin é cronometrada, sempre, com ou sem um perfil em andamento. O tempo de um plugin é só o dele: quando o handler chama o serviço de outro plugin, o tempo do serviço vai para a linha do provedor, não para a de quem chamou. Isso difere de `plugin-tick-budget-ms`, que cobra de quem chama o tempo dos serviços que ele espera, já que foi ele que decidiu chamá-los. Etapas em threads de trabalho, como a geração do mundo, rodam fora do tick e são contadas à parte.

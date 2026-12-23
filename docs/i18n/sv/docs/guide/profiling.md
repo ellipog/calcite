@@ -56,6 +56,24 @@ Andra underkommandon till `/profile`:
 
 Vanillas `/perf start|stop` använder samma profilerare, och skriver fullständiga hierarkiska uppdelningar till `server/profiling.txt` och `server/profile.json` i `debug/profiling/*.zip` (som kan släppas direkt på `calcitemc.com/profile`).
 
+## En fil att lämna över {#a-file-to-hand-over}
+
+När en server laggar, står stilla eller har kraschat skriver `/diag` en enda textfil till den som ska undersöka det. Kommandot kräver behörighetsnivå 4 och fungerar även från konsolen. Det profilerar servern i 10 sekunder, skriver `debug/diag/diag-<time>.txt` i serverns mapp och säger vilken del av tickarna som tog längst tid. Ingenting laddas upp.
+
+Filen innehåller:
+
+- versionen, maskinen, minnet, trådarna, och de inställningar och spelregler som en profil har
+- hur lång tid tickarna tog, de senaste laggtopparna, entiteterna och de mest belastade chunkarna med koordinater, och varje plugins tid
+- de tre senaste kraschrapporterna från de senaste 30 dagarna
+- loggens senaste varningar och fel, högst 500 rader, och de från loggen innan om servern startade för mindre än en halvtimme sedan
+- profilen, som går att öppna i visaren om du sparar den delen som en egen fil
+
+Om en annan profilering redan pågår skrivs filen direkt, utan profil.
+
+Spelarnas namn, UUID:n och adresser är inte med, och inte heller chatt, kommandon, världens frö eller sökvägar utanför serverns mapp. Från loggen visas bara de rader som Calcite vet går bra att dela. Andra varningar, till exempel från en plugin, står där med klockslaget och `[left out]` i stället för texten, så att du hittar dem i serverns egen logg. Där en rad upprepar en inställning som inte delas, till exempel ett lösenord, står det `[setting]`. Läs filen innan du delar den.
+
+`/diag full` behåller alla rader i loggen, med namnen, adresserna, chatten, kommandona och sökvägarna i dem. Fröet och det som inställningarna innehåller är fortfarande inte med.
+
 ## Pluginer {#plugins}
 
 Varje anrop till en plugin tidtas, alltid, oavsett om en profil körs eller inte. En plugins tid är dess egen: när dess hanterare anropar en annan plugins tjänst hamnar tjänstens tid på leverantörens rad, inte anroparens. Det skiljer sig från `plugin-tick-budget-ms`, som debiterar anroparen för de tjänster den väntar på, eftersom anroparen valde att anropa dem. Arbetarsteg, som världsgenerering, körs utanför ticken och räknas separat.
