@@ -254,6 +254,12 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 除非插件拥有 `modded_clients` 权限，服务器会拒绝没有 `base` 的物品，因为只有装有添加该物品的模组的客户端才能显示它。
 
+`components` 中带有 `enchantable` 的物品可以附上其 `base` 能附上的附魔：在附魔台和铁砧中、用 `/enchant` 以及来自战利品时都一样。使用 `base: "minecraft:mace"` 和 `enchantable: {value: 15}` 时，它可以附上 `minecraft:density`，但不能附上 `minecraft:sharpness`。数据包改变基础物品能附上的附魔时，该物品也随之改变。没有 `enchantable` 的物品，例如外观像剑的菜单按钮，不会因基础物品而附上任何附魔。如果附魔的 `supported_items` 列出了某个物品或包含它的标签，则无论其基础物品是什么，都可以附在它上面。只有 `minecraft:mace` 能使出重锤的猛击，因此增强猛击的致密在只是外观像重锤的物品上不起作用。只有带物品标签 `minecraft:swords` 的物品才能横扫，所以横扫之刃也只对这些物品有效。
+
+带有 `max_damage` 且 `max_stack` 为 1 的物品与原版一样，`damage` 从 0 开始，除非其 `components` 给出其他值。因此它会磨损并最终损坏，两个可以在铁砧、砂轮或合成格中合并，耐久和经验修补附魔也对它有效。它因什么而磨损取决于自己的 `components`，而不是基础物品的：带有 `weapon` 时，每次攻击都会磨损。如果它永远不应磨损，请加上 `unbreakable: {}`。
+
+无论发射器如何处理 `base`，它都会把插件的物品掷出，除非其 `components` 给出 `dispense_behavior`。
+
 与原版一样，创造模式下 `custom_data` 由客户端写入，因此创造模式玩家可以给基础物品的堆叠加上标记，制造任意自定义物品的堆叠。服务器会把它变回自定义物品，但不带插件自己的组件，因为这些组件从不发送给客户端。`creative` 为 false（默认 true）的物品不能这样制造。服务器会忽略将放入它的创造模式槽位操作，在创造模式下也不能移动或移除该物品或装有它的堆叠：服务器会把该槽位重新发给客户端。
 
 `custom_data` 中的 `"calcite:item"` 归服务器所有：`registry_register` 拒绝组件中设置了它的物品定义，`item_make` 拒绝设置了它的组件。

@@ -5971,6 +5971,9 @@ enum GenIn {
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
     Close
+    // The closed jobs are gone, as an unloaded world's are: the thread ends, which holds a sender
+    // to its own inbox, so never sees it close.
+    Ended
     // A chunk read for `STRUCTURE_STARTS` with no starts saved, whose starts the scheduler makes
     // (CAL-526).
     Proto(ProtoWork)
@@ -7037,7 +7040,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
         GenIn.TicketLevel(_, _, _) => false,
         GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-        GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _, _) | GenIn.Flush(_, _) | GenIn.Rest(_, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
+        GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Ended | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _, _) | GenIn.Flush(_, _) | GenIn.Rest(_, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
         _ => true,
     }
 }
@@ -7066,6 +7069,7 @@ impl Task for GenThread {
             var progressed = false
             // What's come, without waiting.
             while let m = inbox.next() {
+                if let GenIn.Ended = m { return }
                 let is_close = dispatch_out != none and match m {
                     GenIn.Close => true,
                     _ => false,
@@ -7204,6 +7208,7 @@ impl Task for GenThread {
                     next = inbox.wait()
                 }
                 let m = next else return
+                if let GenIn.Ended = m { return }
                 let is_close = dispatch_out != none and match m {
                     GenIn.Close => true,
                     _ => false,
@@ -7569,6 +7574,7 @@ impl GenOut {
                 }
                 self.maybe_finish_drain(mut s)
             },
+            GenIn.Ended => {},
             GenIn.Close => {
                 s.closing = true
                 self.let_go_now(mut s)
@@ -10513,6 +10519,7 @@ impl TerrainTurn {
 
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
+@handle
 pub struct ChunkJobs {
     release_on_close: bool = false
     deterministic_saves: bool = false
@@ -10616,6 +10623,13 @@ fn empty_chunk_of(context: ChunkContext) -> Shared<Chunk>? {
 }
 
 impl ChunkJobs {
+    // Its generator's thread ends with it once its files are closed. Before that the thread goes
+    // on, as it may still have chunks to save.
+    fn drop(mut self) {
+        if not self.close_requested or self.closing_away > 0 { return }
+        if let gen = mut self.to_gen { gen.send(GenIn.Ended) }
+    }
+
     /// The caller has stopped dispatch on the server and scheduler. The generator
     /// must still answer structure requests from in-flight readers. Dropping the
     /// barrier releases workers with their old contexts.
