@@ -1335,3 +1335,19 @@ Experience is about to mend an item a player holds or wears. Cancelling leaves t
 | `orb` | [`handle:entity`](README.md#handles) | no | The experience orb, left out for experience from mining. Optional. |
 | `points` | `i32` | no | The experience there is. |
 | `amount` | `i32` | yes | How much durability it gets back. |
+
+## menu_result
+
+What's in a crafting grid, an anvil, a smithing table, a grindstone, a cartography table, a loom or a stonecutter changed, or an anvil's name did, and its result is worked out again. When a click crafts several, it comes before each. `menu_info` and the menu's slots show it as it is now.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `slot` | `i32` | no | The result's slot in the menu. |
+| `result` | `item` | yes | What it makes, left out for nothing. Optional. |
+| `recipe` | `str` | no | The recipe's ID, for a crafting grid or a smithing table that makes something. Optional. |

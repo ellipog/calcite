@@ -1335,3 +1335,19 @@ Erfarenhet är på väg att laga ett föremål som en spelare håller eller bär
 | `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetskulan, utelämnad för erfarenhet från brytning. Valfritt. |
 | `points` | `i32` | nej | Erfarenheten som finns. |
 | `amount` | `i32` | ja | Hur mycket hållbarhet det får tillbaka. |
+
+## menu_result
+
+Det som ligger i ett tillverkningsrutnät, ett städ, ett smidesbord, en slipsten, ett kartritarbord, en vävstol eller en stensåg har ändrats, eller så har namnet i ett städ det, och resultatet räknas ut på nytt. När ett klick tillverkar flera kommer den före var och en. `menu_info` och menyns platser visar den som den är nu.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `slot` | `i32` | nej | Resultatets plats i menyn. |
+| `result` | `item` | ja | Vad den ger, utelämnat för ingenting. Valfritt. |
+| `recipe` | `str` | nej | Receptets ID, för ett tillverkningsrutnät eller ett smidesbord som ger något. Valfritt. |

@@ -1335,3 +1335,19 @@ A experiência está prestes a reparar um item que um jogador segura ou veste. C
 | `orb` | [`handle:entity`](README.md#handles) | não | O orbe de experiência, omitido para experiência de mineração. Opcional. |
 | `points` | `i32` | não | A experiência que há. |
 | `amount` | `i32` | sim | Quanta durabilidade ele recupera. |
+
+## menu_result
+
+Mudou o que há em uma grade de fabricação, uma bigorna, uma mesa de ferraria, um rebolo, uma mesa de cartografia, um tear ou um cortador de pedras, ou o nome em uma bigorna, e o resultado é calculado de novo. Quando um clique fabrica vários, ele vem antes de cada um. `menu_info` e os espaços do menu mostram como está agora.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `info` | `nbt` | não | O que `menu_info` diz do menu. |
+| `slot` | `i32` | não | O espaço do resultado no menu. |
+| `result` | `item` | sim | O que ele faz, omitido se não fizer nada. Opcional. |
+| `recipe` | `str` | não | O ID da receita, para uma grade de fabricação ou uma mesa de ferraria que faz algo. Opcional. |

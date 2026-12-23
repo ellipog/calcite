@@ -1,11 +1,12 @@
 // Inventories, the menus over them and what's told of a click, against the stand-in host.
 import code.{start}
-import jrt.bags.{Bag}
+import jrt.bags.{Bag, Made, Station}
 import jrt.bukkit_text.{plain}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{EVENT_PRIORITY, INVENTORY_CLICK_EVENT, INVENTORY_CLOSE_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, OBJECT}
+import jrt.classes.{CRAFT_ITEM_EVENT, EVENT_PRIORITY, INVENTORY_CLICK_EVENT, INVENTORY_CLOSE_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, OBJECT, PREPARE_ANVIL_EVENT, PREPARE_ITEM_CRAFT_EVENT}
 import jrt.clicks.{Clicked, action_name, click_name}
 import jrt.clicks as clicked
+import jrt.craft_events
 import jrt.enums_bukkit.{constant_name, known}
 import jrt.events
 import jrt.inventories
@@ -14,12 +15,13 @@ import jrt.menu_events
 import jrt.menus
 import jrt.object.{text_of}
 import jrt.outside.{Uuid}
-import jrt.players.{player_ref}
+import jrt.players.{player_ref, uuid_of}
 import jrt.plugins
+import jrt.recipes
 import jrt.slots.{new_item, stacks_in}
 import jrt.stack.{Stack}
 import jrt.vm.{Vm}
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 const PLUGIN_YML: str = ##"
     name: Menus
@@ -34,6 +36,8 @@ fn main() {
     shared()
     clicks()
     clicks_through()
+    crafting()
+    in_an_anvil()
     println("menus: all passed")
 }
 
@@ -122,6 +126,88 @@ fn clicks_through() {
     assert(click(mut vm, 0).cancelled == some(true), "a click a listener stops")
     assert(click(mut vm, 1).cancelled == none, "one it lets through")
     same_lines(done(mut vm), ["0 CONTAINER PICKUP_ALL", "1 CONTAINER PICKUP_ALL", "container 1 1 \{count:7,id:\"minecraft:dirt\"\}"], "both were heard")
+}
+
+fn on_craft(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_name(vm.class_at(event))
+    if vm.is_a(event, PREPARE_ITEM_CRAFT_EVENT) {
+        let asked = vm.peek_r(event, 2)
+        let by = recipe_name(mut vm, asked)
+        vm.host.bags.done.push("prepared {by} {vm.peek_i(event, 2)}")
+        return
+    }
+    let recipe = if vm.is_a(event, CRAFT_ITEM_EVENT) { vm.peek_r(event, 5) } else { NULL }
+    let name = recipe_name(mut vm, recipe)
+    vm.host.bags.done.push("{class} {name}")
+}
+
+fn recipe_name(vm: mut Vm, recipe: Ref) -> String {
+    if recipe == NULL {
+        return "nothing"
+    }
+    let key = recipes.get_key(vm, recipe)!
+    return text_of(mut vm, key)!
+}
+
+const PLANKS: str = "\{type:\"minecraft:crafting_shapeless\",ingredients:[\"minecraft:oak_log\"],result:\{id:\"minecraft:oak_planks\",count:4\}\}"
+
+/// A click that takes what a grid made has an event of its own, with the recipe.
+fn crafting() {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    let who = uuid_of(vm, ann)!
+    vm.host.bags.recipes.insert("minecraft:oak_planks", parse_snbt(PLANKS)!)
+    vm.host.bags.makes = some(Made { recipe: "minecraft:oak_planks", result: Stack.new("minecraft:oak_planks", 4) })
+    vm.host.bags.make(Bag.Menu(who), 47)
+    vm.host.bags.put(Bag.Menu(who), 0, some(Stack.new("minecraft:oak_planks", 4)))
+    vm.host.bags.put(Bag.Menu(who), 1, some(Stack.new("minecraft:oak_log", 1)))
+    _ = done(mut vm)
+    listen(mut vm, INVENTORY_CLICK_EVENT, on_craft)
+    _ = click(mut vm, 0)
+    _ = click(mut vm, 1)
+    same_lines(done(mut vm), ["org.bukkit.event.inventory.CraftItemEvent minecraft:oak_planks", "org.bukkit.event.inventory.InventoryClickEvent nothing"], "taking what's made, and an ingredient")
+    listen(mut vm, PREPARE_ITEM_CRAFT_EVENT, on_craft)
+    let info = "\{number:0L,menu:inventory,size:5\}"
+    _ = result(mut vm, "\{player:1L,slot:0,info:{info},recipe:\"minecraft:oak_planks\",result:\{id:\"minecraft:oak_planks\",count:4\}\}")
+    _ = result(mut vm, "\{player:1L,slot:0,info:{info}\}")
+    vm.host.bags.recipes.insert("minecraft:repair_item", parse_snbt("\{type:\"minecraft:crafting_special_repairitem\"\}")!)
+    _ = result(mut vm, "\{player:1L,slot:0,info:{info},recipe:\"minecraft:repair_item\",result:\{id:\"minecraft:shears\",count:1\}\}")
+    same_lines(done(mut vm), ["prepared minecraft:oak_planks 0", "prepared nothing 0", "prepared minecraft:repair_item 1"], "what a grid is about to make")
+}
+
+fn result(vm: mut Vm, snbt: String) -> Reply {
+    let Compound(fields) = parse_snbt(snbt)! else return Reply()
+    var reply = Reply()
+    craft_events.prepared(mut vm, Happening { fields: fields }, mut reply)
+    return reply
+}
+
+fn on_anvil(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let view = vm.peek_r(event, 1)
+    let top = try menus.get_top(vm, view)
+    let typed = try craft_events.get_rename_text(mut vm, "inventory", top)
+    vm.host.bags.done.push("anvil {shown(mut vm, typed)} {try craft_events.get_repair_cost(vm, "view", view)}")
+    try craft_events.set_repair_cost(mut vm, "inventory", top, 7)
+    let made = new_item(mut vm, Stack.new("minecraft:diamond", 3))
+    vm.put_r(event, 2, made)
+}
+
+/// A plugin puts something else in an anvil's result, and says what it costs.
+fn in_an_anvil() {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    let who = uuid_of(vm, ann)!
+    _ = vm.host.bags.open_station(who, Station { menu: "minecraft:anvil" })
+    if let m = mut vm.host.bags.menus.find(who.text()) {
+        m.typed = some("Blade")
+    }
+    vm.host.bags.set_property(who, 0, 2)
+    _ = done(mut vm)
+    listen(mut vm, PREPARE_ANVIL_EVENT, on_anvil)
+    let reply = result(mut vm, "\{player:1L,slot:2,info:\{number:1L,menu:\"minecraft:anvil\",size:3,name:Blade\},result:\{id:\"minecraft:iron_sword\",count:1\}\}")
+    same_lines(done(mut vm), ["anvil Blade 2", "property Ann 0 7"], "what it knows and what it sets")
+    let to = reply.changes[0].1.copy()
+    assert(reply.changes.len() == 1 and reply.changes[0].0 == "result" and Stack.from_nbt(to) == Stack.new("minecraft:diamond", 3), "its own result: {to}")
 }
 
 // A machine with a plugin that's enabled, the overworld, Ann and Bob.

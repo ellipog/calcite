@@ -98,6 +98,7 @@ import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.live_recipes.{LiveRecipes, RecipeOp}
+import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
@@ -120,7 +121,7 @@ import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
-import plugin.abi_v1.{EVENT_CREATIVE_SLOT, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MENU_DRAG, EVENT_SWAP_HANDS}
+import plugin.abi_v1.{EVENT_CREATIVE_SLOT, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -9731,6 +9732,8 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // Whether a plugin is being asked what a menu makes, so what it does meanwhile doesn't ask again.
+    asking_result: bool = false
     // Plugins' own containers somebody has open (CAL-2835), and how many menus the server numbered.
     plugin_containers: Map<(u32, u64, i64), PluginContainer> = Map()
     menus_numbered: i64 = 0
@@ -39617,17 +39620,25 @@ impl Network {
     fn plugin_menu(mut self, raw: u64) -> MenuView? {
         let slot = self.plugin_slot(raw) else return none
         var found: (usize, i64, Opening, usize)? = none
+        var typed: String? = none
         if let cx_menu_1 = self.connections[slot] {
             let c = cx_menu_1.value else return none
-            if let open = c.player.container { found = some((c.player.dim, c.menu_number, open.opening.copy(), open.menu.slots())) }
+            if let open = c.player.container {
+                found = some((c.player.dim, c.menu_number, open.opening.copy(), open.menu.slots()))
+                if open.opening.kind == ANVIL_MENU { typed = open.anvil.name.copy() }
+            }
         }
         let (d, number, opening_now, slots) = found else return some(MenuView())
-        return some(self.opening_view(d, number, opening_now, slots))
+        var v = self.opening_view(d, number, opening_now, slots)
+        v.name = typed
+        return some(v)
     }
 
     fn menu_view(mut self, con: Connection) -> MenuView {
         let open = con.player.container else return MenuView()
-        return self.opening_view(con.player.dim, con.menu_number, open.opening, open.menu.slots())
+        var v = self.opening_view(con.player.dim, con.menu_number, open.opening, open.menu.slots())
+        if open.opening.kind == ANVIL_MENU { v.name = open.anvil.name.copy() }
+        return v
     }
 
     // What plugins see of the menu `o` opens for a player in the level `d`, `slots` with their own.
@@ -39662,6 +39673,90 @@ impl Network {
         return v
     }
 
+    // What's in the slots their menu makes its result of, for `asked_result` to see what changed;
+    // nothing where no plugin asks (CAL-2835).
+    fn made_of(self, con: Connection) -> List<Tag?> {
+        var out = List<Tag?>()
+        if not self.plugins_listen(EVENT_MENU_RESULT) { return out }
+        let (_, count) = making_slots(con) else return out
+        let slots = self.container_slots(con)
+        for n in input_places(con, count) { out.push(stack_in(slots, n)) }
+        return out
+    }
+
+    // Tells plugins what their menu makes now, if what it's made of isn't `was` any more, and puts
+    // there what they say instead (CAL-2835).
+    fn asked_result(mut self, con: mut Connection, was: List<Tag?>, anyway: bool = false) {
+        if self.asking_result or not self.plugins_listen(EVENT_MENU_RESULT) { return }
+        let (at, count) = making_slots(con) else return
+        let slots = self.container_slots(con)
+        var same = not anyway and was.len() == count
+        if same {
+            let places = input_places(con, count)
+            for i in 0..count {
+                if not same_stack(stack_in(slots, places[i]), was[i]) { same = false }
+            }
+        }
+        if same { return }
+        let made = stack_in(slots, at)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("info"), view_tag(self.menu_view(con)))
+        fields.insert(String("slot"), Tag.Int(i32.wrap(at)))
+        if let stack = made {
+            fields.insert(String("result"), bundle_unmarked(stack).0)
+            if let name = self.recipe_making(con, slots) { fields.insert(String("recipe"), Tag.Str(name)) }
+        }
+        let menu = menu_identity(con)
+        self.asking_result = true
+        let outcome = self.client_player_event(mut con, EVENT_MENU_RESULT, fields)
+        self.asking_result = false
+        if con.closing or con.gone or menu_identity(con) != menu { return }
+        if outcome.changed("result") {
+            let now = outcome.field("result")
+            self.set_menu_slot(mut con, at, if let s = now { if is_empty_stack(s) { none } else { some(s.copy()) } } else { none })
+        }
+    }
+
+    // The recipe a grid or a smithing table makes what's in it by.
+    fn recipe_making(self, con: Connection, slots: Slots) -> String? {
+        let open = con.player.container else {
+            let used = con.player.menu.used else return none
+            return some(used.id.copy())
+        }
+        if open.opening.kind == SMITHING_MENU {
+            let recipes = self.world.recipes else return none
+            let k = smithing_find(recipes.value, stack_in(slots, 0), stack_in(slots, 1), stack_in(slots, 2)) else return none
+            return some(recipes.value.all[recipes.value.smithing[k].at].id.to_string())
+        }
+        let used = open.menu.used else return none
+        return if open.opening.kind == CRAFTING_MENU { some(used.id.copy()) } else { none }
+    }
+
+    // The same part way through a click that crafts several, whose changes are only in `slots` and
+    // `menu` yet: the player has them while plugins are asked, and what they changed goes on.
+    fn asked_in_click(mut self, con: mut Connection, menu: mut Menu, slots: mut Slots) {
+        if not self.plugins_listen(EVENT_MENU_RESULT) { return }
+        con.player.inventory = slots.inv.copy()
+        menu.used = slots.used.copy()
+        if let taken = con.player.container.take() {
+            var open = taken
+            open.held = slots.container.copy()
+            open.menu = menu.copy()
+            con.player.container = some(open)
+        } else {
+            con.player.menu = menu.copy()
+        }
+        self.asked_result(mut con, [], anyway: true)
+        slots.inv = con.player.inventory.copy()
+        if let open = con.player.container {
+            slots.container = open.held.copy()
+            menu = open.menu.copy()
+        } else {
+            menu = con.player.menu.copy()
+        }
+        slots.used = menu.used.copy()
+    }
+
     // What `container_close` says of the menu that closes.
     fn closed_fields(mut self, con: Connection) -> JavaHashMap<String, Tag> {
         var fields = JavaHashMap<String, Tag>()
@@ -39676,6 +39771,8 @@ impl Network {
         let c = cx_menu_3.value else return 0
         let open = c.player.container else return 0
         if open.opening.kind == ANVIL_MENU and which == 0 { return open.anvil.cost }
+        if open.opening.kind == ANVIL_MENU and which == 1 { return open.anvil.repair_count }
+        if open.opening.kind == ANVIL_MENU and which == 2 { return open.anvil.most }
         if open.opening.kind == ENCHANTMENT_MENU and usize.wrap(which) < open.offers.len() { return open.offers[usize.wrap(which)] }
         return if usize.wrap(which) < open.data.len() { open.data[usize.wrap(which)] } else { 0 }
     }
@@ -40111,6 +40208,7 @@ impl Network {
         if n > size or not self.items_ready() { return }
         if let open = con.player.container { if open.virtual_slots != none { return } }
         hand_moving(mut con)
+        let made_of = self.made_of(con)
         var slots = self.container_slots(con)
         var fx = List<Effect>()
         if con.player.container == none { slots.used = con.player.menu.used.copy() }
@@ -40122,6 +40220,7 @@ impl Network {
         let kept = con.player.container.take() else {
             con.player.menu.used = slots.used
             self.menu_effects(mut con, fx)
+            self.asked_result(mut con, made_of)
             return
         }
         var open = kept
@@ -40146,6 +40245,7 @@ impl Network {
         for (old, now) in inputs { self.furnace_input(con.player.dim, open.opening, old, now) }
         con.player.container = some(open)
         self.menu_effects(mut con, fx)
+        self.asked_result(mut con, made_of)
     }
 
     fn retitle_menu(mut self, con: mut Connection, title: Component) {
@@ -40166,7 +40266,24 @@ impl Network {
         var id = 0
         if let open = mut con.player.container {
             id = open.id
-            if open.opening.kind == ANVIL_MENU and which == 0 { open.anvil.cost = value }
+            if open.opening.kind == ANVIL_MENU {
+                // Only the cost is the client's to know.
+                match which {
+                    0 => {
+                        open.anvil.cost = value
+                        open.anvil.set_by_plugin = true
+                    },
+                    1 => {
+                        open.anvil.repair_count = value
+                        return
+                    },
+                    2 => {
+                        open.anvil.most = value
+                        return
+                    },
+                    _ => return,
+                }
+            }
             if open.opening.kind == ENCHANTMENT_MENU and which < open.offers.len() { open.offers[which] = value }
             while open.data.len() <= which and which < 16 { open.data.push(0) }
             if which < open.data.len() { open.data[which] = value }
@@ -48933,7 +49050,7 @@ impl Network {
     }
 
     fn watches_crafts(self) -> bool {
-        return self.plugins_listen(EVENT_CRAFT_ITEM) or self.plugins_listen(EVENT_PLAYER_CRAFTED)
+        return self.plugins_listen(EVENT_CRAFT_ITEM) or self.plugins_listen(EVENT_PLAYER_CRAFTED) or self.plugins_listen(EVENT_MENU_RESULT)
     }
 
     // The advancement effect already owns the pre-take grid. Remember its
@@ -49021,6 +49138,21 @@ impl Network {
     // special recipe. Ask just once for the take. A full inventory, mismatched
     // cursor, clone or other no-op never reaches a handler.
     fn craft_click(mut self, con: mut Connection, menu: mut Menu, slots: mut Slots, who: Clicker, button: i32, input: i32, fx: mut List<Effect>, receipts: mut List<(usize, Tag)>) -> (bool, bool)? {
+        let inventory = con.player.inventory.copy()
+        let own_menu = con.player.menu.copy()
+        let container = con.player.container.copy()
+        let identity = menu_identity(con)
+        let done = self.craft_steps(mut con, mut menu, mut slots, who, button, input, mut fx, mut receipts)
+        // Nothing of a click that's given up stays, what plugins saw of it on the way neither.
+        if done == none and self.plugins_listen(EVENT_MENU_RESULT) and menu_identity(con) == identity {
+            con.player.inventory = inventory
+            con.player.menu = own_menu
+            con.player.container = container
+        }
+        return done
+    }
+
+    fn craft_steps(mut self, con: mut Connection, menu: mut Menu, slots: mut Slots, who: Clicker, button: i32, input: i32, fx: mut List<Effect>, receipts: mut List<(usize, Tag)>) -> (bool, bool)? {
         let check = self.plugins_listen(EVENT_CRAFT_ITEM)
         let observe = self.plugins_listen(EVENT_PLAYER_CRAFTED)
         var previous: (String, Tag, Tag)? = none
@@ -49074,6 +49206,11 @@ impl Network {
             menu = cursor
             fx.extend(effects)
             if not step.0 or not step.1 { return some((step.0, edited)) }
+            // The next is crafted of what's left, which plugins are asked of first.
+            let shown = menu_identity(con)
+            self.asked_in_click(mut con, mut menu, mut slots)
+            if menu_identity(con) != shown or con.closing or con.gone { return none }
+            if stack_in(slots, 0) == none { return some((step.0, edited)) }
         }
     }
 
@@ -49149,6 +49286,7 @@ impl Network {
         // click splits a stack into share them (CAL-665).
         self.mark_carried(mut con)
         if self.items == none { return true }
+        let made_of = self.made_of(con)
         var menu = con.player.menu.copy()
         menu.suppress()
         var fx = List<Effect>()
@@ -49199,6 +49337,8 @@ impl Network {
             self.suppress("container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
             return true
         }
+        self.asked_result(mut con, made_of)
+        if con.player.container != none or con.closing or con.gone { return true }
         for i in 0..click.slots.len() {
             con.player.menu.receive(click.slots[i], click.stacks[i])
         }
@@ -49894,6 +50034,7 @@ impl Network {
         let creative = con.player.mode == GameType.Creative
         var fx = List<Effect>()
         var placed = BookPlaced.Nothing
+        let made_of = self.made_of(con)
         if kind == INVENTORY_MENU {
             let taken = self.items.take() else return
             var slots = Slots { inv: con.player.inventory.copy(), recipes: some(r.copy()), used: con.player.menu.used.copy(), limited: self.crafting_book(con) }
@@ -49934,6 +50075,7 @@ impl Network {
             con.player.container = some(open)
         }
         self.menu_effects(mut con, fx)
+        self.asked_result(mut con, made_of)
         match placed {
             BookPlaced.Ghost => {
                 let shown = RecipeShown { bytes: r.value.display_bytes(usize.wrap(p.recipe)) }
@@ -50702,6 +50844,7 @@ impl Network {
         open.anvil.name = some(typed)
         con.player.container = some(open)
         self.anvil_changed(mut con)
+        self.asked_result(mut con, [], anyway: true)
         var listened = false
         if let o = con.player.container.take() {
             var now = o
@@ -51356,6 +51499,7 @@ impl Network {
             }
         }
         let had_book = lectern and slots.container.len() > 0 and slots.container[0] != none
+        let made_of = self.made_of(con)
         var open = con.player.container.take() else return true
         var resync = c.state_id != open.state
         if self.items == none {
@@ -51521,6 +51665,9 @@ impl Network {
             self.suppress("container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
             return true
         }
+        self.asked_result(mut con, made_of)
+        if con.closing or con.gone { return true }
+        if let now_open = con.player.container { if now_open.id != id { return true } } else { return true }
         if let after = con.player.container.take() {
             var now = after
             for i in 0..click.slots.len() {
@@ -168571,6 +168718,27 @@ fn why_closed(con: Connection) -> str {
     if con.closing or con.gone { return "disconnect" }
     if con.player.removed_changing { return "teleport" }
     return if player_alive(con) { "unknown" } else { "death" }
+}
+
+// The slot of what a menu makes, and how many it's made of; none for a menu that makes nothing.
+fn making_slots(con: Connection) -> (usize, usize)? {
+    let open = con.player.container else return some((0, 4))
+    if open.virtual_slots != none { return none }
+    return match open.opening.kind {
+        CRAFTING_MENU => some((0, 9)),
+        ANVIL_MENU | GRINDSTONE_MENU | CARTOGRAPHY_MENU => some((2, 2)),
+        SMITHING_MENU | LOOM_MENU => some((3, 3)),
+        STONECUTTER_MENU => some((1, 1)),
+        _ => none,
+    }
+}
+
+// The slots it's made of: a grid's come after its result, and a station's before it.
+fn input_places(con: Connection, count: usize) -> List<usize> {
+    let grid = if let open = con.player.container { open.opening.kind == CRAFTING_MENU } else { true }
+    var out = List<usize>()
+    for n in 0..count { out.push(if grid { n + 1 } else { n }) }
+    return out
 }
 
 fn menu_identity(con: Connection) -> (u64, i32) {

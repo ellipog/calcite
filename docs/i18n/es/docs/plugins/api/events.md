@@ -1335,3 +1335,19 @@ La experiencia está a punto de reparar un objeto que un jugador sostiene o llev
 | `orb` | [`handle:entity`](README.md#handles) | no | El orbe de experiencia; se omite para la experiencia de minar. Opcional. |
 | `points` | `i32` | no | La experiencia que hay. |
 | `amount` | `i32` | sí | Cuánta durabilidad recupera. |
+
+## menu_result
+
+Ha cambiado lo que hay en una cuadrícula de fabricación, un yunque, una mesa de herrería, una piedra de afilar, una mesa de cartografía, un telar o un cortapiedras, o el nombre de un yunque, y su resultado se calcula de nuevo. Cuando un clic fabrica varios, llega antes de cada uno. `menu_info` y las casillas del menú lo muestran como está ahora.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `slot` | `i32` | no | La casilla del resultado en el menú. |
+| `result` | `item` | sí | Lo que hace, omitido si no hace nada. Opcional. |
+| `recipe` | `str` | no | El ID de la receta, para una cuadrícula de fabricación o una mesa de herrería que hace algo. Opcional. |

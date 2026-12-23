@@ -1335,3 +1335,19 @@ Erfaring er i ferd med å reparere en gjenstand en spiller holder eller har på 
 | `orb` | [`handle:entity`](README.md#handles) | nei | Erfaringskulen, utelatt for erfaring fra utvinning. Valgfritt. |
 | `points` | `i32` | nei | Erfaringen det er. |
 | `amount` | `i32` | ja | Hvor mye holdbarhet den får tilbake. |
+
+## menu_result
+
+Det som ligger i et håndverksrutenett, en ambolt, et smibord, en slipestein, et kartografbord, en vevstol eller en steinsag, er endret, eller navnet i en ambolt er det, og resultatet blir funnet på nytt. Når ett klikk lager flere, kommer den før hver av dem. `menu_info` og plassene i menyen viser den slik den er nå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `slot` | `i32` | nei | Plassen til resultatet i menyen. |
+| `result` | `item` | ja | Det den lager, utelatt for ingenting. Valgfritt. |
+| `recipe` | `str` | nei | ID-en til oppskriften, for et håndverksrutenett eller et smibord som lager noe. Valgfritt. |
