@@ -2,9 +2,13 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.chars.{value_of as box_char}
-import jrt.classes.{BYTE, DUPLICATE_FORMAT_FLAGS_EXCEPTION, FORMATTER, FORMATTER_CLOSED_EXCEPTION, FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, ILLEGAL_FORMAT_ARGUMENT_INDEX_EXCEPTION, ILLEGAL_FORMAT_CODE_POINT_EXCEPTION, ILLEGAL_FORMAT_CONVERSION_EXCEPTION, ILLEGAL_FORMAT_EXCEPTION, ILLEGAL_FORMAT_FLAGS_EXCEPTION, ILLEGAL_FORMAT_PRECISION_EXCEPTION, ILLEGAL_FORMAT_WIDTH_EXCEPTION, MISSING_FORMAT_ARGUMENT_EXCEPTION, MISSING_FORMAT_WIDTH_EXCEPTION, OBJECT_ARRAY, SHORT, STRING_BUILDER, UNKNOWN_FORMAT_CONVERSION_EXCEPTION}
+import jrt.classes.{BYTE, DATE, DUPLICATE_FORMAT_FLAGS_EXCEPTION, FORMATTER, FORMATTER_CLOSED_EXCEPTION, FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, ILLEGAL_FORMAT_ARGUMENT_INDEX_EXCEPTION, ILLEGAL_FORMAT_CODE_POINT_EXCEPTION, ILLEGAL_FORMAT_CONVERSION_EXCEPTION, ILLEGAL_FORMAT_EXCEPTION, ILLEGAL_FORMAT_FLAGS_EXCEPTION, ILLEGAL_FORMAT_PRECISION_EXCEPTION, ILLEGAL_FORMAT_WIDTH_EXCEPTION, MISSING_FORMAT_ARGUMENT_EXCEPTION, MISSING_FORMAT_WIDTH_EXCEPTION, NO_SUCH_METHOD_ERROR, OBJECT_ARRAY, SHORT, STRING_BUILDER, UNKNOWN_FORMAT_CONVERSION_EXCEPTION, UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION}
 import jrt.builder
+import jrt.date_formats
 import jrt.format
+import jrt.format_dates
+import jrt.formatters
+import jrt.old_dates
 import jrt.locales.{locale_constant}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long}
 import jrt.vm.{MESSAGE, Vm}
@@ -19,7 +23,11 @@ fn main() {
     indexes(mut vm)
     mistakes(mut vm)
     locales(mut vm)
+    hex_with_places(mut vm)
+    dates(mut vm)
+    mistakes_in_dates(mut vm)
     formatter(mut vm)
+    formatter_to_a_file(mut vm)
     println("format: all passed")
 }
 
@@ -214,7 +222,9 @@ fn mistake(vm: mut Vm, pattern: str, args: own List<Ref>, class: i32, message: s
         err(e) => {
             let o = vm.caught(e)
             let given = vm.text(vm.peek_r(o, MESSAGE))!
-            assert(vm.is_a(o, class) and vm.is_a(o, ILLEGAL_FORMAT_EXCEPTION) and given == message, "{pattern} threw {vm.class_name(vm.class_of(o)!)}: {given}, want {message}")
+            // Only what a date itself lacks isn't a mistake in the format.
+            let is_other = class == UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION or class == NO_SUCH_METHOD_ERROR
+            assert(vm.is_a(o, class) and (is_other or vm.is_a(o, ILLEGAL_FORMAT_EXCEPTION)) and given == message, "{pattern} threw {vm.class_name(vm.class_of(o)!)}: {given}, want {message}")
         },
     }
 }
@@ -271,19 +281,123 @@ fn formatter(vm: mut Vm) {
     let b = vm.new_object(STRING_BUILDER)
     builder.init(mut vm, b)
     let f = vm.new_object(FORMATTER)
-    format.formatter_init_to(mut vm, f, b)!
+    formatters.init_to(mut vm, f, b)!
     let one = box_int(mut vm, 1)
     let xs = vm.new_array_of(OBJECT_ARRAY, [one])
     let p = vm.new_text("<%d>")
-    _ = format.formatter_format(mut vm, f, p, xs)!
-    _ = format.formatter_format(mut vm, f, p, xs)!
-    let got = format.formatter_to_string(mut vm, f)!
+    _ = formatters.format(mut vm, f, p, xs)!
+    _ = formatters.format(mut vm, f, p, xs)!
+    let got = formatters.to_string(mut vm, f)!
     assert(vm.text(got)! == "<1><1>" and vm.text(b)! == "<1><1>", "a Formatter adds to its builder")
-    format.formatter_close(mut vm, f)!
-    match format.formatter_format(mut vm, f, p, xs) {
+    // What's before a mistake is there, and nothing after it.
+    let short = vm.new_text("(%d, %d)")
+    if let err(e) = formatters.format(mut vm, f, short, xs) {
+        let o = vm.caught(e)
+        assert(vm.is_a(o, MISSING_FORMAT_ARGUMENT_EXCEPTION) and vm.text(b)! == "<1><1>(1, ", "up to the mistake: {vm.text(b)!}")
+    } else {
+        panic("one argument was enough for two")
+    }
+    formatters.close(mut vm, f)!
+    formatters.close(mut vm, f)!
+    match formatters.format(mut vm, f, p, xs) {
         ok(_) => panic("a closed Formatter wrote"),
         err(e) => closed(mut vm, e),
     }
+}
+
+fn formatter_to_a_file(vm: mut Vm) {
+    let f = vm.new_object(FORMATTER)
+    let path = vm.new_text("report.txt")
+    let latin = vm.new_text("ISO-8859-1")
+    formatters.init_path_named(mut vm, f, path, latin)!
+    let one = box_int(mut vm, 7)
+    let xs = vm.new_array_of(OBJECT_ARRAY, [one])
+    let p = vm.new_text("på %03d%n")
+    _ = formatters.format(mut vm, f, p, xs)!
+    formatters.close(mut vm, f)!
+    assert(vm.host.files["report.txt"] == [112, 229, 32, 48, 48, 55, 10], "a file in its character set")
+    assert(formatters.io_exception(vm, f)! == NULL, "nothing went wrong")
+}
+
+fn hex_with_places(vm: mut Vm) {
+    for (pattern, v, want) in [
+        ("%a", 1.0, "0x1.0p0"), ("%.1a", 1.0, "0x1.0p0"), ("%.3a", 1.0, "0x1.000p0"), ("%.1a", 0.1, "0x1.ap-4"), ("%.2a", 0.1, "0x1.9ap-4"),
+        ("%.1a", 1.96875, "0x1.0p1"), ("%.1a", 1.03125, "0x1.0p0"), ("%.1a", 1.09375, "0x1.2p0"), ("%.14a", 1.5, "0x1.80000000000000p0"), ("%.2A", -255.5, "-0X1.FFP7"), ("%.1a", 0.0, "0x0.0p0"),
+    ] {
+        doubles(mut vm, pattern, v, want)
+    }
+}
+
+// The examples of `java.util.Formatter`'s documentation, and each letter.
+fn dates(vm: mut Vm) {
+    vm.write_date = some(format_dates.written)
+    let new_york = old_dates.time_zone_called(mut vm, "America/New_York")
+    old_dates.set_default_zone(mut vm, new_york)
+    let landing = vm.new_object(DATE)
+    vm.put_l(landing, 0, -14182980000)
+    format_all(mut vm, "%tc", [landing], "Sun Jul 20 16:17:00 EDT 1969")
+    let birthday = vm.new_object(DATE)
+    // 23 May 1995 in New York.
+    vm.put_l(birthday, 0, 801201600000)
+    format_all(mut vm, "Duke's Birthday: %1$tb %1$te, %1$tY", [birthday], "Duke's Birthday: May 23, 1995")
+    format_all(mut vm, "Duke's Birthday: %1$tm %<te,%<tY", [birthday], "Duke's Birthday: 05 23,1995")
+
+    let utc = old_dates.time_zone_called(mut vm, "UTC")
+    old_dates.set_default_zone(mut vm, utc)
+    // 5 March 2024, 15:04:09.042.
+    let millis = box_long(mut vm, 1709651049042)
+    for (pattern, want) in [
+        ("%tH %1$tI %1$tk %1$tl %1$tM %1$tS %1$tL %1$tN", "15 03 15 3 04 09 042 042000000"), ("%tp %1$Tp %1$tz %1$tZ %1$ts %1$tQ", "pm PM +0000 UTC 1709651049 1709651049042"),
+        ("%tB %1$tb %1$th %1$tA %1$ta", "March Mar Mar Tuesday Tue"), ("%tC %1$tY %1$ty %1$tj %1$tm %1$td %1$te", "20 2024 24 065 03 05 5"),
+        ("%tR|%1$tT|%1$tr|%1$tD|%1$tF|%1$tc", "15:04|15:04:09|03:04:09 PM|03/05/24|2024-03-05|Tue Mar 05 15:04:09 UTC 2024"),
+        ("[%12tF] [%-12tF] [%TA]", "[  2024-03-05] [2024-03-05  ] [TUESDAY]"),
+    ] {
+        let args: List<Ref> = if pattern.contains("[%12") { [millis, millis, millis] } else { [millis] }
+        format_all(mut vm, pattern, args, want)
+    }
+    let before = box_long(mut vm, -1500)
+    format_all(mut vm, "%ts %1$tQ %1$tL %1$tT", [before], "-1 -1500 500 23:59:58")
+    let midnight = box_long(mut vm, 0)
+    format_all(mut vm, "%tI %1$tl %1$tH %1$tp", [midnight], "12 12 00 am")
+    format_all(mut vm, "%tY %1$6tF %1$TA", [NULL], "null   null NULL")
+
+    // `java.time`, each with the parts it has.
+    for (class, text, pattern, want) in [
+        ("date", "2024-03-05", "%tF %1$tA", "2024-03-05 Tuesday"), ("local", "2024-03-05T15:04:09.5", "%tT.%1$tL %1$tD", "15:04:09.500 03/05/24"),
+        ("zoned", "2024-07-05T15:04:09+02:00[Europe/Oslo]", "%tz %1$tZ %1$ts", "+0200 CEST 1720184649"), ("offset", "2024-03-05T15:04:09-05:30", "%tz %1$tZ %1$tQ", "-0530 -05:30 1709670849000"),
+    ] {
+        let s = vm.new_text(String(text))
+        let o = match class {
+            "date" => date_formats.date_parse(mut vm, s)!,
+            "local" => date_formats.local_parse(mut vm, s)!,
+            "zoned" => date_formats.zoned_parse(mut vm, s)!,
+            _ => date_formats.offset_parse(mut vm, s)!,
+        }
+        format_all(mut vm, pattern, [o], want)
+    }
+    let french = locale_constant(mut vm, "FRANCE")!
+    let xs = vm.new_array_of(OBJECT_ARRAY, [millis])
+    let p = vm.new_text("%tA %1$te %1$tB %1$tY")
+    let got = format.string_format_in(mut vm, french, p, xs)!
+    assert(vm.text(got)! == "mardi 5 mars 2024", "in French: {vm.text(got)!}")
+}
+
+fn mistakes_in_dates(vm: mut Vm) {
+    let one = box_long(mut vm, 1)
+    let word = vm.new_text("x")
+    let half = box_double(mut vm, 0.5)
+    mistake(mut vm, "%tY", [word], ILLEGAL_FORMAT_CONVERSION_EXCEPTION, "Y != java.lang.String")
+    mistake(mut vm, "%TA", [half], ILLEGAL_FORMAT_CONVERSION_EXCEPTION, "A != java.lang.Double")
+    mistake(mut vm, "%ti", [one], UNKNOWN_FORMAT_CONVERSION_EXCEPTION, "Conversion = 'ti'")
+    mistake(mut vm, "%.3tY", [one], ILLEGAL_FORMAT_PRECISION_EXCEPTION, "3")
+    mistake(mut vm, "%-tY", [one], MISSING_FORMAT_WIDTH_EXCEPTION, "%-tY")
+    mistake(mut vm, "%#tY", [one], FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, "Conversion = Y, Flags = #")
+    let s = vm.new_text("2024-03-05")
+    let day = date_formats.date_parse(mut vm, s)!
+    mistake(mut vm, "%tH", [day], UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unsupported field: HourOfDay")
+    mistake(mut vm, "%tZ", [day], ILLEGAL_FORMAT_CONVERSION_EXCEPTION, "Z != java.time.LocalDate")
+    vm.write_date = none
+    mistake(mut vm, "%tY", [one], NO_SUCH_METHOD_ERROR, "java.util.Formatter's %tY, which none of the plugin's own texts has")
 }
 
 fn closed(vm: mut Vm, e: Thrown) {
