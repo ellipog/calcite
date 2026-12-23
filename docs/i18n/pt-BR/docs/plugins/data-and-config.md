@@ -164,6 +164,8 @@ O que uma chamada grava permanece mesmo que ela falhe depois. Enquanto uma [reca
 
 Se a pasta tiver o mesmo nome que o ID do plugin, sem diferenciar maiúsculas, nenhum pacote de dados é lido de `plugins/<id>/data/`.
 
+Desde a 1.21, a mesma capacidade dá a um plugin bancos de dados SQLite na pasta de dados, como o `homes.db` que ele tinha no Paper, com as [chamadas de banco de dados](api/database.md). Elas são para código que traz seu próprio driver de banco de dados: para um plugin escrito para o Calcite, [`async_sql`](async-io.md) é melhor. Elas seguem as regras da pasta para caminhos e os limites dela de bytes e de tempo, mas não contam entre as chamadas. Uma instrução ainda em execução quando o tempo do tick acaba termina com o `interrupted` do SQLite, e uma em `on_load` ou `on_unload` enquanto o servidor inicia ou para tem 10 minutos. O próprio SQLite grava o arquivo, então o que uma nova versão muda enquanto carrega ou está em teste não fica na memória: vai para o arquivo na hora, mesmo que essa versão não assuma. Os bancos de dados da versão antiga são fechados quando a nova assume.
+
 Os dados de plugin ficam separados de onde os chunks do mundo são guardados. Um plugin também pode guardar os chunks de mundos criados com `world_create`: veja [criar mundos](worlds-and-blocks.md#storage) e o [contrato do provedor de armazenamento de mundos](../../../../../docs/plugins/STORAGE.md).
 
 Referência (em inglês): [data](../../../../../docs/plugins/api/data.md), [config](../../../../../docs/plugins/api/config.md), [pasta de dados](../../../../../docs/plugins/api/data_folder.md).
