@@ -213,7 +213,7 @@ import worldgen.interval.{Thrown}
 import worldgen.locate.{KnownStart, LevelStarts, Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, after_load, scan_known}
 import worldgen.references.{ChunkBitset, StartsCame}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, light_value as region_light_value}
-import worldgen.pieces.{LateStarts, StartPatch}
+import worldgen.pieces.{LateStarts, StartPatch, with_late_pieces}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{Shape, edge_faces, is_in_playlist_mode, update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, facing_of}
@@ -1333,6 +1333,18 @@ impl Columns {
             }
         }
         return AIR_STATE
+    }
+
+    // Whether the block there conducts redstone, where the chunk that's kept to be ticked knows.
+    fn cached_conductor(self, x: i32, y: i32, z: i32) -> bool? {
+        if self.rtick_kind == RTICK_SAVED {
+            if let sc = self.rtick_saved {
+                return sc.value.known_conductor(x, y, z)
+            }
+        } else if self.rtick_kind == RTICK_LIVE {
+            return self.live_chunks[self.rtick_live_idx].known_conductor(x, y, z)
+        }
+        return none
     }
 
     fn cached_air_rows(self, y0: i32, y1: i32) -> bool {
@@ -3706,6 +3718,9 @@ pub struct Level {
     // Structure starts synchronously fetched for referenced start chunks not yet held in
     // `columns.rests` or `protos`, as `StructureManager.fillStartsForStructure` reads them.
     fetched_starts: OpenHashMap<i64, Tag?> = OpenHashMap<i64, Tag?>()
+    // The starts of the chunks that were in `protos` and are being loaded, till they're in, as
+    // vanilla's holder has its `ProtoChunk` all along, `keep_starts`.
+    loading_starts: OpenHashMap<i64, Tag?> = OpenHashMap<i64, Tag?>()
     /// What the network lends the loot the level rolls by itself, the world's scores, storages
     /// and attributes as they were when it last lent them, and the entities that may be its
     /// rolls' `THIS_ENTITY` (CAL-678); none till it's first lent.
@@ -4754,6 +4769,8 @@ impl Level {
                             v.columns.rests.index.insert(key, held.copy())
                         } else if let proto = self.protos.find(key) {
                             if proto.started { v.fetched_starts.insert(key, proto.starts.copy()) }
+                        } else if let kept = self.loading_starts.find(key) {
+                            v.fetched_starts.insert(key, kept.copy())
                         } else if let cached = self.fetched_starts.find(key) {
                             v.fetched_starts.insert(key, cached.copy())
                         }
@@ -4937,6 +4954,12 @@ impl Level {
     }
 
     fn put_column_body(mut self, k: i64, column: own Body) {
+        if not self.loading_starts.is_empty() {
+            match column {
+                Body.Loading => {},
+                _ => _ = self.loading_starts.remove(k),
+            }
+        }
         self.drop_chunk_vibrations(k)
         let tracked = self.tracks_weather_readiness()
         let before = tracked and self.weather_ready_key(k)
@@ -9548,6 +9571,7 @@ impl Level {
             }
         }
         _ = self.fetched_starts.remove(k)
+        _ = self.loading_starts.remove(k)
         self.protos.insert(k, proto)
         return true
     }
@@ -9734,6 +9758,19 @@ impl Level {
     fn drop_proto(mut self, k: i64) {
         _ = self.protos.remove(k)
         _ = self.fetched_starts.remove(k)
+        _ = self.loading_starts.remove(k)
+    }
+
+    // The same as its chunk loads, but for its starts, kept till that's in. A mob spawning in a
+    // chunk that refers to them asks for them before then, and reading them again waits behind
+    // every chunk asked for as players move, which held a tick for up to half a second.
+    fn keep_starts(mut self, k: i64) {
+        let held = self.protos.remove(k)
+        _ = self.fetched_starts.remove(k)
+        if self.columns.slots.contains(k) { return }
+        if let p = held {
+            if p.started { self.loading_starts.insert(k, p.starts) }
+        }
     }
 
     /// Whether `ensureLoadedAndValid` reads the chunk at `pos` at `EMPTY` now, its points of
@@ -25493,6 +25530,14 @@ impl Level {
         if let packed = self.columns.rests.take(k) {
             self.columns.rests.put(k, with_late_rest(packed, pieces.value))
         }
+        if self.protos.contains(k) {
+            let starts = with_late_starts(self.protos[k].starts, pieces.value)
+            self.protos[k].starts = starts
+        }
+        if self.loading_starts.contains(k) {
+            let starts = with_late_starts(self.loading_starts[k], pieces.value)
+            self.loading_starts.insert(k, starts)
+        }
         if self.columns.slots.contains(k) {
             if let Body.Saved(s) = mut self.columns.slots[k] {
                 with_late_saved(mut s, pieces.value)
@@ -25927,8 +25972,10 @@ impl Level {
         let reach = if self.opened { LIGHT_BORDER } else { FULL }
         // What it held for a status before `FULL` goes once its level's past them, or its chunk
         // loads (CAL-526).
-        if level > PROTO_LEVEL or level <= reach {
+        if level > PROTO_LEVEL {
             self.drop_proto(k)
+        } else if level <= reach {
+            self.keep_starts(k)
         }
         // Taken past `STRUCTURE_REFERENCES` before it's read, its references are made; let go of
         // then, as its holder goes past 44, vanilla saves its `ProtoChunk` with them, and reads
@@ -30656,7 +30703,7 @@ fn spawn_index_test_facts(level: Level, inputs: Shared<SpawnInputs>) -> List<Str
     for (k, starts) in inputs.value.held.value {
         if let list = starts {
             for s in list.value {
-                out.push("held {k} {s.structure} {s.references} {s.pieces} {s.whole}")
+                out.push("held {k} {s.structure} {s.references} {s.pieces.value} {s.whole}")
             }
         } else {
             out.push("held {k} none")
@@ -30668,7 +30715,7 @@ fn spawn_index_test_facts(level: Level, inputs: Shared<SpawnInputs>) -> List<Str
         }
         for (k, list) in cache.starts {
             for s in list.value {
-                out.push("starts {k} {s.structure} {s.references} {s.pieces} {s.whole}")
+                out.push("starts {k} {s.structure} {s.references} {s.pieces.value} {s.whole}")
             }
         }
     }
@@ -31630,6 +31677,14 @@ impl SpawnLevel for Level {
         return self.state_here(x, y, z) ?? AIR_STATE
     }
 
+    // Of the chunk being spawned in, the one `chunk_state` reads first.
+    fn known_conductor(self, x: i32, y: i32, z: i32) -> bool? {
+        if self.terrain != none or self.columns.rtick_key != pack_chunk(x >> 4, z >> 4) {
+            return none
+        }
+        return self.columns.cached_conductor(x, y, z)
+    }
+
     // `Level.getHeight`: the world's bottom where the chunk isn't loaded.
     fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
         let cx = x >> 4
@@ -32487,6 +32542,9 @@ impl Level {
             }
             return (true, saved_start(p.starts, id))
         }
+        if let starts = self.loading_starts.find(key) {
+            return (true, saved_start(starts, id))
+        }
         if self.fetched_starts.contains(key) {
             return (true, saved_start(self.fetched_starts[key], id))
         }
@@ -32643,7 +32701,7 @@ fn saved_start(starts: Tag?, id: String) -> HeldStart? {
 fn valid_starts(index: StructureIndex) -> List<KnownStart> {
     var out = List<KnownStart>()
     for s in index.starts {
-        if not s.pieces.is_empty() {
+        if not s.pieces.value.is_empty() {
             out.push(KnownStart { structure: s.structure.copy(), references: s.references })
         }
     }
@@ -32685,6 +32743,14 @@ impl SavedSource for GivenSaved {
         }
         return StartsScan {}
     }
+}
+
+// `starts`, a chunk's `structures.starts`, with `pieces` put in them (CAL-2554).
+fn with_late_starts(starts: Tag?, pieces: List<StartPatch>) -> Tag? {
+    let held = starts else return none
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert("starts", held.copy())
+    return starts_of(with_late_pieces(Tag.Compound(structures), pieces))
 }
 
 // `s` with `pieces` put in its starts, where it has its rest (CAL-2554).
