@@ -351,6 +351,10 @@ Si el almacenamiento original se ha perdido definitivamente, restaura una copia 
 | `rescue-interval-ticks` | 5 | Ticks entre escrituras del diario, de 1 a 1200. 5 es un cuarto de segundo |
 | `rescue-journal-max-mb` | 256 | Tamaño en MiB a partir del cual el diario se compacta a la última copia de cada archivo y chunk, de 16 a 65536. Hasta que termina puede ocupar alrededor del doble en el disco, y más si falla |
 
+Si el disco no puede escribir el diario durante un rato, por ejemplo porque está lleno, el servidor sigue funcionando y lo dice en el registro, con el motivo. Lo que falta se guarda en memoria y se vuelve a intentar, primero al cabo de un segundo y al final cada 30 segundos, y el registro avisa cuando ya está escrito. Hasta entonces tampoco se escriben en el mundo los chunks ni los archivos de los jugadores, así que un fallo pierde lo ocurrido desde ese momento y `save-all` dice que no pudo guardar. Si no se puede escribir el archivo de un jugador, se reintenta igual y no detiene nada más.
+
+Si detienes el servidor mientras tanto, guarda el mundo sin el diario. Antes deja un archivo vacío en la carpeta del mundo, `rescue-past-…`, que le indica al siguiente arranque que el diario es más antiguo que el mundo. No lo borres: el siguiente arranque lo elimina.
+
 Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por segundo: al cuarto de segundo predeterminado, unos 110 KiB/s escritos y 3.5 sincronizaciones por segundo; a un segundo (`rescue-interval-ticks=20`), unos 45 KiB/s y 1 sincronización. Cada escritura le toma al tick del servidor alrededor de un milisegundo con el valor predeterminado y 20 jugadores, y unos 5 ms a un segundo, donde acumula más cambios. Con 100 jugadores en 8 lugares son unos 2.8 MiB/s y 4 sincronizaciones por segundo con el valor predeterminado, y cada escritura ocupa unos 3 ms de un tick. Los chunks se guardan en el mundo cuando los guarda vanilla, y cada uno se escribe a disco una vez que lo hace la siguiente escritura del diario, casi siempre en menos de un cuarto de segundo, para que el mundo nunca vaya por delante del diario.
 
 ### Qué se pierde en un fallo {#what-a-crash-loses}
