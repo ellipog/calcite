@@ -514,7 +514,7 @@ Kjør `/reload` etter at du har endret filen. Ved vellykket omlasting beholder e
 
 `"redstone_change"` kjører på tick-budsjettet i regionen med redstone-støvet før noen av de to ledningsberegningene skriver en ny signalstyrke. Endringer i `new_power` holdes innenfor 0 til 15 og påvirker støv lenger ute i kretsen. Andre redstone-komponenter utløser ikke hendelsen.
 
-En plugin med `whole_world` kan lese NBT-en til spillere i begge. Hvis en mob eller en annen entitet utløser en av dem, for eksempel ved å tråkke på en trykkplate, har den NBT-en ikke med det en spiller rir på, eller enderperlene deres.
+En plugin med `whole_world` når blokkene og entitetene i alle verdener, og NBT-en og inventaret til spillere, i begge. Når en entitet utløser en av dem på en annen måte enn med en trykkplate eller snubletråd, for eksempel en pil i en treknapp eller en sau som spiser gress, kan det være at spillere er de eneste entitetene den kan lese. Da gir `entities_in_box` `wrong_phase` og lesing med et håndtak `stale_handle`, og NBT-en til spillere har ikke med det de rir på, eller enderperlene deres.
 
 `"weather_change"` kjører i den globale instansen med serverens tick-budsjett, før regn eller torden slås av eller på. Dette gjelder endringer fra værsyklusen, en kommando, en plugins verdensinnstillinger eller søvn. Håndtereren kan endre begge flaggene eller avbryte for å beholde de forrige verdiene. Avbrudd spoler ikke tilbake værtellere eller tilfeldige trekk. Endringer som bare gjelder en teller, utløser ikke hendelsen.
 
