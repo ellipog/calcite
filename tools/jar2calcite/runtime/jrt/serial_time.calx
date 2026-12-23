@@ -1,0 +1,259 @@
+module jrt.serial_time
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.calendar.{Civil, civil, days_to}
+import jrt.classes.{DURATION, INSTANT, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, MONTH_DAY, OFFSET_DATE_TIME, OFFSET_TIME, PERIOD, STREAM_CORRUPTED_EXCEPTION, YEAR, YEAR_MONTH, ZONED_DATE_TIME, ZONE_ID, ZONE_OFFSET}
+import jrt.moments.{Parts, new_moment, new_month_day, new_offset, parts_of, zone_called}
+import jrt.vm.{Vm}
+import std.text.mutf8.{decode as decode_mutf8, encode as encode_mutf8}
+
+// How `java.time`'s classes are written in an object stream. Each is a `java.time.Ser`, whose data is a number
+// for its class and then its parts. They aren't in the specification, but in each class's documentation, under
+// "Serialized Form".
+
+pub fn is_time(class: i32) -> bool {
+    return [DURATION, INSTANT, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, MONTH_DAY, OFFSET_DATE_TIME, OFFSET_TIME, PERIOD, YEAR, YEAR_MONTH, ZONED_DATE_TIME, ZONE_ID, ZONE_OFFSET].contains(class)
+}
+
+fn put(out: mut List<u8>, v: i64, n: i32) {
+    for i in (0..n).rev() {
+        out.push(u8.wrap(v >> (i * 8)))
+    }
+}
+
+fn put_date(out: mut List<u8>, c: Civil) {
+    put(mut out, c.year, 4)
+    put(mut out, i64(c.month), 1)
+    put(mut out, i64(c.day), 1)
+}
+
+// A time leaves out the parts at its end that are 0, and turns the bits of the last one it has.
+fn put_time(out: mut List<u8>, c: Civil, nano: i64) {
+    if nano != 0 {
+        put(mut out, i64(c.hour), 1)
+        put(mut out, i64(c.minute), 1)
+        put(mut out, i64(c.second), 1)
+        put(mut out, nano, 4)
+    } else if c.second != 0 {
+        put(mut out, i64(c.hour), 1)
+        put(mut out, i64(c.minute), 1)
+        put(mut out, i64(~c.second), 1)
+    } else if c.minute != 0 {
+        put(mut out, i64(c.hour), 1)
+        put(mut out, i64(~c.minute), 1)
+    } else {
+        put(mut out, i64(~c.hour), 1)
+    }
+}
+
+fn put_offset(out: mut List<u8>, seconds: i32) {
+    if seconds % 900 == 0 {
+        put(mut out, i64(seconds / 900), 1)
+    } else {
+        put(mut out, 127, 1)
+        put(mut out, i64(seconds), 4)
+    }
+}
+
+fn put_zone(vm: Vm, out: mut List<u8>, zone: Ref) ! Thrown {
+    if vm.class_at(zone) == ZONE_OFFSET {
+        put(mut out, 8, 1)
+        put_offset(mut out, vm.peek_i(zone, 0))
+        return
+    }
+    put(mut out, 7, 1)
+    var name: List<u8> = []
+    encode_mutf8(try vm.text(vm.peek_r(zone, 0)), mut name)
+    put(mut out, i64.wrap(name.len()), 2)
+    out.extend(name)
+}
+
+/// The data of one of them.
+pub fn time_bytes(vm: mut Vm, o: Ref) -> List<u8> ! Thrown {
+    let class = vm.class_at(o)
+    var out: List<u8> = []
+    if class == DURATION or class == INSTANT {
+        put(mut out, if class == DURATION { 1 } else { 2 }, 1)
+        put(mut out, vm.peek_l(o, 0), 8)
+        put(mut out, vm.peek_l(o, 1), 4)
+        return out
+    }
+    if class == PERIOD {
+        put(mut out, 14, 1)
+        for at in 0usize..3usize {
+            put(mut out, vm.peek_l(o, at), 4)
+        }
+        return out
+    }
+    if class == ZONE_ID or class == ZONE_OFFSET {
+        try put_zone(vm, mut out, o)
+        return out
+    }
+    let p = try parts_of(mut vm, o)
+    let c = civil(p.seconds, p.nano)
+    if class == LOCAL_DATE {
+        put(mut out, 3, 1)
+        put_date(mut out, c)
+    } else if class == LOCAL_TIME {
+        put(mut out, 4, 1)
+        put_time(mut out, c, p.nano)
+    } else if class == OFFSET_TIME {
+        put(mut out, 9, 1)
+        put_time(mut out, c, p.nano)
+        put_offset(mut out, p.offset)
+    } else if class == MONTH_DAY {
+        put(mut out, 13, 1)
+        put(mut out, i64(c.month), 1)
+        put(mut out, i64(c.day), 1)
+    } else if class == YEAR {
+        put(mut out, 11, 1)
+        put(mut out, c.year, 4)
+    } else if class == YEAR_MONTH {
+        put(mut out, 12, 1)
+        put(mut out, c.year, 4)
+        put(mut out, i64(c.month), 1)
+    } else {
+        put(mut out, if class == LOCAL_DATE_TIME { 5 } else if class == ZONED_DATE_TIME { 6 } else { 10 }, 1)
+        put_date(mut out, c)
+        put_time(mut out, c, p.nano)
+        if class != LOCAL_DATE_TIME {
+            put_offset(mut out, p.offset)
+        }
+        if class == ZONED_DATE_TIME {
+            try put_zone(vm, mut out, p.zone)
+        }
+    }
+    return out
+}
+
+struct Reader {
+    bytes: List<u8>
+    at: usize = 0
+}
+
+impl Reader {
+    // The next number, with its sign. What isn't there is 0.
+    fn number(mut self, n: usize) -> i64 {
+        var v = 0i64
+        for i in 0..n {
+            let b = if self.at < self.bytes.len() { self.bytes[self.at] } else { 0u8 }
+            v = if i == 0 { i64(i8.wrap(b)) } else { v << 8 | i64(b) }
+            self.at += 1
+        }
+        return v
+    }
+
+    // Seconds since 1970 of the start of a day.
+    fn date(mut self) -> i64 {
+        let year = self.number(4)
+        let month = i32.wrap(self.number(1))
+        let day = i32.wrap(self.number(1))
+        return day_seconds(year, month, day)
+    }
+
+    // Seconds since midnight, and nanoseconds.
+    fn time(mut self) -> (i64, i64) {
+        let hour = self.number(1)
+        if hour < 0 {
+            return (~hour * 3600, 0)
+        }
+        let minute = self.number(1)
+        if minute < 0 {
+            return (hour * 3600 + ~minute * 60, 0)
+        }
+        let second = self.number(1)
+        if second < 0 {
+            return (hour * 3600 + minute * 60 + ~second, 0)
+        }
+        return (hour * 3600 + minute * 60 + second, self.number(4))
+    }
+
+    fn offset(mut self) -> i32 {
+        let quarters = self.number(1)
+        return if quarters == 127 { i32.wrap(self.number(4)) } else { i32.wrap(quarters * 900) }
+    }
+}
+
+fn day_seconds(year: i64, month: i32, day: i32) -> i64 {
+    return days_to(year, month, day) * 86400
+}
+
+fn zone_in(vm: mut Vm, r: mut Reader) -> Ref ! Thrown {
+    if r.number(1) == 8 {
+        let ahead = r.offset()
+        return new_offset(mut vm, ahead)
+    }
+    let n = usize.wrap(r.number(2) & 0xFFFF)
+    let to = (r.at + n).min(r.bytes.len())
+    let name = match decode_mutf8(r.bytes, r.at.min(to), to) {
+        ok(text) => text,
+        err(_) => String(),
+    }
+    r.at = to
+    return try zone_called(mut vm, name)
+}
+
+/// The object some data is of.
+pub fn time_from(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    var r = Reader { bytes: bytes.copy() }
+    let kind = r.number(1)
+    if kind == 1 or kind == 2 {
+        let seconds = r.number(8)
+        let nano = r.number(4)
+        let o = vm.new_object(if kind == 1 { DURATION } else { INSTANT })
+        vm.put_l(o, 0, seconds)
+        vm.put_l(o, 1, nano)
+        return o
+    }
+    if kind == 14 {
+        let o = vm.new_object(PERIOD)
+        for at in 0usize..3usize {
+            let v = r.number(4)
+            vm.put_l(o, at, v)
+        }
+        return o
+    }
+    if kind == 7 or kind == 8 {
+        r.at = 0
+        return try zone_in(mut vm, mut r)
+    }
+    var p = Parts { class: LOCAL_DATE, seconds: 0, nano: 0, offset: 0, zone: NULL }
+    match kind {
+        3 => p.seconds = r.date(),
+        4 | 9 => {
+            p.class = if kind == 4 { LOCAL_TIME } else { OFFSET_TIME }
+            let (seconds, nano) = r.time()
+            p.seconds = seconds
+            p.nano = nano
+            if kind == 9 {
+                p.offset = r.offset()
+                p.zone = new_offset(mut vm, p.offset)
+            }
+        },
+        13 => {
+            let month = r.number(1)
+            let day = r.number(1)
+            return try new_month_day(mut vm, month, day)
+        },
+        5 | 6 | 10 => {
+            p.class = if kind == 5 { LOCAL_DATE_TIME } else if kind == 6 { ZONED_DATE_TIME } else { OFFSET_DATE_TIME }
+            let day = r.date()
+            let (seconds, nano) = r.time()
+            p.seconds = day + seconds
+            p.nano = nano
+            if kind != 5 {
+                p.offset = r.offset()
+                p.zone = if kind == 6 { try zone_in(mut vm, mut r) } else { new_offset(mut vm, p.offset) }
+            }
+        },
+        11 | 12 => {
+            let year = r.number(4)
+            let month = if kind == 12 { i32.wrap(r.number(1)) } else { 1 }
+            let o = vm.new_object(if kind == 11 { YEAR } else { YEAR_MONTH })
+            vm.put_l(o, 0, day_seconds(year, month, 1))
+            return o
+        },
+        _ => fail vm.raise(STREAM_CORRUPTED_EXCEPTION, "Unknown serialized type"),
+    }
+    return try new_moment(mut vm, p)
+}

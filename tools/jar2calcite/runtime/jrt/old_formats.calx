@@ -1,0 +1,784 @@
+module jrt.old_formats
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.calendar.{two}
+import jrt.chars.{append_to}
+import jrt.classes.{DATE, DATE_FORMAT_SYMBOLS, GREGORIAN_CALENDAR, ILLEGAL_ARGUMENT_EXCEPTION, NUMBER, PARSE_EXCEPTION, SIMPLE_DATE_FORMAT, STRING_ARRAY}
+import jrt.boxes.{long_value}
+import jrt.data.{Str}
+import jrt.date_formats.{known_words, style_pattern}
+import jrt.locales.{country_of, default_locale, language_of}
+import jrt.old_dates.{AM_PM, DATE_FIELD, DAY_OF_WEEK, DAY_OF_WEEK_IN_MONTH, DAY_OF_YEAR, DST_OFFSET, ERA, HOUR, HOUR_OF_DAY, MILLISECOND, MINUTE, MONTH, SECOND, Shown, WEEK_OF_MONTH, WEEK_OF_YEAR, YEAR, ZONE_OFFSET, calendar_clear, calendar_get, calendar_init_both, calendar_millis, calendar_set, calendar_set_lenient, calendar_week_year, calendar_zone, default_zone, fill_calendar, new_date, offsets_at, shown_at, time_zone_called, zone_equals, zone_shown}
+import jrt.vm.{Vm}
+import jrt.words.{Width, words_in, zone_of_letters}
+
+// `java.text.SimpleDateFormat` and `DateFormat`.
+
+const ZONE: usize = 0
+const LOCALE: usize = 1
+const PATTERN: usize = 2
+const IS_LENIENT: usize = 0
+/// Where the hundred years begin that a year of two digits is in, in milliseconds since 1970.
+const CENTURY: usize = 1
+/// How long 80 years are, which is how far back they begin.
+const LETTERS: str = "GyYMLwWDdFEuaHkKhmsSzZX"
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+struct Piece {
+    /// The letter, or a space for text that stands as it is.
+    letter: rune
+    count: i32 = 0
+    text: String = ""
+}
+
+fn read_pattern(vm: mut Vm, pattern: String) -> List<Piece> ! Thrown {
+    var out: List<Piece> = []
+    var rs: List<rune> = []
+    for r in pattern.runes() {
+        rs.push(r)
+    }
+    var text = String()
+    var quoted = false
+    var at: usize = 0
+    while at < rs.len() {
+        let r = rs[at]
+        if r == '\'' {
+            if at + 1 < rs.len() and rs[at + 1] == '\'' {
+                text.push('\'')
+                at += 2
+                continue
+            }
+            quoted = not quoted
+            at += 1
+            continue
+        }
+        if quoted or not ((r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')) {
+            text.push(r)
+            at += 1
+            continue
+        }
+        if not LETTERS.contains("{r}") {
+            fail illegal(mut vm, "Illegal pattern character '{r}'")
+        }
+        if not text.is_empty() {
+            out.push(Piece { letter: ' ', text: text.copy() })
+            text.clear()
+        }
+        var count = 0
+        while at < rs.len() and rs[at] == r {
+            count += 1
+            at += 1
+        }
+        if r == 'X' and count > 3 {
+            fail illegal(mut vm, "invalid ISO 8601 format: length={count}")
+        }
+        out.push(Piece { letter: r, count: count })
+    }
+    if quoted {
+        fail illegal(mut vm, "Unterminated quote")
+    }
+    if not text.is_empty() {
+        out.push(Piece { letter: ' ', text: text })
+    }
+    return out
+}
+
+fn set_up(vm: mut Vm, o: Ref, pattern: String, locale: Ref) ! Thrown {
+    let pieces = try read_pattern(mut vm, pattern)
+    if pieces.any(|p| p.letter == 'E' or p.letter == 'a' or p.letter == 'G' or ((p.letter == 'M' or p.letter == 'L') and p.count > 2)) {
+        try known_words(mut vm, "t0,0,0", locale)
+    }
+    let zone = default_zone(mut vm)
+    let t = vm.new_text(pattern.copy())
+    vm.put_r(o, PATTERN, t)
+    vm.put_r(o, LOCALE, locale)
+    vm.put_r(o, ZONE, zone)
+    vm.put_i(o, IS_LENIENT, 1)
+    // 80 years ago by the calendar.
+    let now = vm.now_millis()
+    let s = try shown_at(vm, zone, now)
+    let was = vm.new_object(GREGORIAN_CALENDAR)
+    fill_calendar(mut vm, was, zone, "US", now)
+    try calendar_set(mut vm, was, 1, i32.wrap(s.year) - 80)
+    let start = try calendar_millis(mut vm, was)
+    vm.put_l(o, CENTURY, start)
+}
+
+//@ java/text/SimpleDateFormat.<init>()V
+pub fn init_default(vm: mut Vm, this: Ref) ! Thrown {
+    let locale = try default_locale(mut vm)
+    let pattern = try style_pattern(mut vm, 3, 3, locale)
+    try set_up(mut vm, this, pattern, locale)
+}
+
+//@ java/text/SimpleDateFormat.<init>(Ljava/lang/String;)V
+pub fn init(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    let locale = try default_locale(mut vm)
+    try init_in(mut vm, this, pattern, locale)
+}
+
+//@ java/text/SimpleDateFormat.<init>(Ljava/lang/String;Ljava/util/Locale;)V
+pub fn init_in(vm: mut Vm, this: Ref, pattern: Ref, locale: Ref) ! Thrown {
+    let text = try vm.text(pattern)
+    try vm.not_null(locale)
+    try set_up(mut vm, this, text, locale)
+}
+
+//@ java/text/DateFormat.<init>()V
+pub fn date_format_init(_this: Ref) {
+}
+
+//@ java/text/SimpleDateFormat.toPattern()Ljava/lang/String;
+pub fn to_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATTERN)
+}
+
+//@ java/text/SimpleDateFormat.applyPattern(Ljava/lang/String;)V
+pub fn apply_pattern(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(pattern)
+    _ = try read_pattern(mut vm, text)
+    vm.put_r(this, PATTERN, pattern)
+}
+
+//@ java/text/SimpleDateFormat.set2DigitYearStart(Ljava/util/Date;)V
+pub fn set_century(vm: mut Vm, this: Ref, date: Ref) ! Thrown {
+    let at = try vm.get_l(date, 0)
+    try vm.set_l(this, CENTURY, at)
+}
+
+//@ java/text/SimpleDateFormat.get2DigitYearStart()Ljava/util/Date;
+pub fn get_century(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_l(this, CENTURY)
+    return new_date(mut vm, DATE, at)
+}
+
+// `DateFormat`'s own: 0 is full, 1 long, 2 medium, which is the usual one, and 3 short.
+
+fn styled(vm: mut Vm, date: i32, time: i32, locale: Ref) -> Ref ! Thrown {
+    if date > 3 or time > 3 or date < -1 or time < -1 {
+        fail illegal(mut vm, "Illegal {if date > 3 or date < -1 { "date style {date}" } else { "time style {time}" }}")
+    }
+    let pattern = try style_pattern(mut vm, date, time, locale)
+    let o = vm.new_object(SIMPLE_DATE_FORMAT)
+    try set_up(mut vm, o, pattern, locale)
+    return o
+}
+
+//@ java/text/DateFormat.getInstance()Ljava/text/DateFormat;
+pub fn instance(vm: mut Vm) -> Ref ! Thrown {
+    return try both_instance_styles(mut vm, 3, 3)
+}
+
+//@ java/text/DateFormat.getDateInstance()Ljava/text/DateFormat;
+pub fn date_instance(vm: mut Vm) -> Ref ! Thrown {
+    return try date_instance_style(mut vm, 2)
+}
+
+//@ java/text/DateFormat.getDateInstance(I)Ljava/text/DateFormat;
+pub fn date_instance_style(vm: mut Vm, style: i32) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try date_instance_in(mut vm, style, locale)
+}
+
+//@ java/text/DateFormat.getDateInstance(ILjava/util/Locale;)Ljava/text/DateFormat;
+pub fn date_instance_in(vm: mut Vm, style: i32, locale: Ref) -> Ref ! Thrown {
+    return try styled(mut vm, style, -1, locale)
+}
+
+//@ java/text/DateFormat.getTimeInstance()Ljava/text/DateFormat;
+pub fn time_instance(vm: mut Vm) -> Ref ! Thrown {
+    return try time_instance_style(mut vm, 2)
+}
+
+//@ java/text/DateFormat.getTimeInstance(I)Ljava/text/DateFormat;
+pub fn time_instance_style(vm: mut Vm, style: i32) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try time_instance_in(mut vm, style, locale)
+}
+
+//@ java/text/DateFormat.getTimeInstance(ILjava/util/Locale;)Ljava/text/DateFormat;
+pub fn time_instance_in(vm: mut Vm, style: i32, locale: Ref) -> Ref ! Thrown {
+    return try styled(mut vm, -1, style, locale)
+}
+
+//@ java/text/DateFormat.getDateTimeInstance()Ljava/text/DateFormat;
+pub fn both_instance(vm: mut Vm) -> Ref ! Thrown {
+    return try both_instance_styles(mut vm, 2, 2)
+}
+
+//@ java/text/DateFormat.getDateTimeInstance(II)Ljava/text/DateFormat;
+pub fn both_instance_styles(vm: mut Vm, date: i32, time: i32) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try both_instance_in(mut vm, date, time, locale)
+}
+
+//@ java/text/DateFormat.getDateTimeInstance(IILjava/util/Locale;)Ljava/text/DateFormat;
+pub fn both_instance_in(vm: mut Vm, date: i32, time: i32, locale: Ref) -> Ref ! Thrown {
+    return try styled(mut vm, date, time, locale)
+}
+
+//@ java/text/DateFormat.getTimeZone()Ljava/util/TimeZone;
+pub fn get_zone(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ZONE)
+}
+
+//@ java/text/DateFormat.setTimeZone(Ljava/util/TimeZone;)V
+pub fn set_zone(vm: mut Vm, this: Ref, zone: Ref) ! Thrown {
+    try vm.not_null(zone)
+    try vm.set_r(this, ZONE, zone)
+}
+
+//@ java/text/DateFormat.setCalendar(Ljava/util/Calendar;)V
+pub fn set_calendar(vm: mut Vm, this: Ref, calendar: Ref) ! Thrown {
+    let zone = try calendar_zone(vm, calendar)
+    try vm.set_r(this, ZONE, zone)
+}
+
+//@ java/text/DateFormat.isLenient()Z
+pub fn is_lenient(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_LENIENT)) != 0
+}
+
+//@ java/text/DateFormat.setLenient(Z)V
+pub fn set_lenient(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, IS_LENIENT, if on { 1 } else { 0 })
+}
+
+// Writing.
+
+fn padded(n: i64, width: i32) -> String {
+    let digits = "{n.abs()}".pad_start(usize.wrap(width), '0')
+    return if n < 0 { "-{digits}" } else { digits }
+}
+
+// `+0100`, or with a colon.
+fn offset_text(millis: i32, colon: str) -> String {
+    let n = millis.abs() / 60000
+    return "{if millis < 0 { "-" } else { "+" }}{two(n / 60)}{colon}{two(n % 60)}"
+}
+
+fn write_piece(vm: mut Vm, p: Piece, s: Shown, calendar: Ref, locale: (String, String), millis: i64) -> String ! Thrown {
+    let words = words_in(locale.0)
+    let width = if p.count >= 4 { Width.Whole } else { Width.Short }
+    let zone = try calendar_zone(vm, calendar)
+    return match p.letter {
+        ' ' => p.text.copy(),
+        'G' => String(if s.year > 0 { words.ad } else { words.bc }),
+        'y' | 'Y' => {
+            let year = if p.letter == 'Y' { i64(try calendar_week_year(mut vm, calendar)) } else if s.year > 0 { s.year } else { 1 - s.year }
+            if p.count == 2 { two(i32.wrap(year % 100)) } else { padded(year, p.count) }
+        },
+        'M' | 'L' => if p.count >= 3 { words.month(s.month - 1, width, p.letter == 'L') } else { padded(i64(s.month), p.count) },
+        'd' => padded(i64(s.day), p.count),
+        'D' => padded(i64(s.day_of_year), p.count),
+        'w' => padded(i64(try calendar_get(mut vm, calendar, i32.wrap(WEEK_OF_YEAR))), p.count),
+        'W' => padded(i64(try calendar_get(mut vm, calendar, i32.wrap(WEEK_OF_MONTH))), p.count),
+        'F' => padded(i64((s.day - 1) / 7 + 1), p.count),
+        'E' => words.day(s.weekday, width),
+        'u' => padded(i64(s.weekday + 1), p.count),
+        'a' => String(if s.hour < 12 { words.am } else { words.pm }),
+        'H' => padded(i64(s.hour), p.count),
+        'k' => padded(i64(if s.hour == 0 { 24 } else { s.hour }), p.count),
+        'K' => padded(i64(s.hour % 12), p.count),
+        'h' => padded(i64(if s.hour % 12 == 0 { 12 } else { s.hour % 12 }), p.count),
+        'm' => padded(i64(s.minute), p.count),
+        's' => padded(i64(s.second), p.count),
+        'S' => padded(i64(s.milli), p.count),
+        'z' => try zone_shown(vm, zone, millis, p.count >= 4),
+        'Z' => offset_text(s.offset, ""),
+        _ => {
+            if s.offset == 0 {
+                "Z"
+            } else {
+                let whole = offset_text(s.offset, if p.count == 3 { ":" } else { "" })
+                if p.count == 1 { whole[..3].copy() } else { whole }
+            }
+        },
+    }
+}
+
+fn written(vm: mut Vm, this: Ref, millis: i64) -> String ! Thrown {
+    let pattern = try vm.text(try vm.get_r(this, PATTERN))
+    let locale = vm.peek_r(this, LOCALE)
+    let zone = vm.peek_r(this, ZONE)
+    let s = try shown_at(vm, zone, millis)
+    let place = (try language_of(vm, locale), try country_of(vm, locale))
+    // Only for what depends on where weeks start.
+    let calendar = vm.new_object(GREGORIAN_CALENDAR)
+    fill_calendar(mut vm, calendar, zone, place.1, millis)
+    var out = String()
+    for p in try read_pattern(mut vm, pattern) {
+        out.push_str(try write_piece(mut vm, p, s, calendar, place, millis))
+    }
+    return out
+}
+
+//@ java/text/DateFormat.format(Ljava/util/Date;)Ljava/lang/String;
+pub fn format(vm: mut Vm, this: Ref, date: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let millis = try vm.get_l(date, 0)
+    let text = try written(mut vm, this, millis)
+    return vm.new_text(text)
+}
+
+// The milliseconds of what `format` takes: a `Date` or a number of them.
+fn millis_in(vm: mut Vm, o: Ref) -> i64 ! Thrown {
+    if vm.is_a(o, DATE) {
+        return vm.peek_l(o, 0)
+    }
+    if not vm.is_a(o, NUMBER) {
+        fail illegal(mut vm, "Cannot format given Object as a Date")
+    }
+    return try long_value(vm, o)
+}
+
+/// The text of a `Date`, or its milliseconds, in a `DateFormat`.
+//@ java/text/DateFormat.format(Ljava/lang/Object;)Ljava/lang/String;
+pub fn format_any(vm: mut Vm, this: Ref, o: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let millis = try millis_in(mut vm, o)
+    let text = try written(mut vm, this, millis)
+    return vm.new_text(text)
+}
+
+//@ java/text/DateFormat.format(Ljava/util/Date;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+//@ java/text/DateFormat.format(Ljava/lang/Object;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+pub fn format_to(vm: mut Vm, this: Ref, o: Ref, out: Ref, position: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(position)
+    let millis = try millis_in(mut vm, o)
+    let text = try written(mut vm, this, millis)
+    try append_to(mut vm, out, Str.new(text))
+    return out
+}
+
+// Reading.
+
+struct Reading {
+    text: String
+    at: usize
+    /// The fields in the order they came, and each one's value.
+    fields: List<(usize, i32)>
+    is_short_year: bool
+}
+
+impl Reading {
+    fn skip_spaces(mut self) {
+        while self.at < self.text.len() and (self.text.byte_at(self.at) == b' ' or self.text.byte_at(self.at) == b'\t') {
+            self.at += 1
+        }
+    }
+
+    // A whole number of at most `most` digits, with a minus before it perhaps.
+    fn number(mut self, most: i32) -> i32? {
+        let from = self.at
+        let is_negative = self.at < self.text.len() and self.text.byte_at(self.at) == b'-'
+        if is_negative {
+            self.at += 1
+        }
+        var v: i64 = 0
+        var n = 0
+        while self.at < self.text.len() and n < most and self.text.byte_at(self.at) >= b'0' and self.text.byte_at(self.at) <= b'9' {
+            v = (v * 10 + i64(self.text.byte_at(self.at) - b'0')).min(9999999999)
+            self.at += 1
+            n += 1
+        }
+        if n == 0 {
+            self.at = from
+            return none
+        }
+        return some(i32.wrap(if is_negative { -v } else { v }))
+    }
+
+    // The longest of some words that's next, in any case.
+    fn word(mut self, words: List<String>) -> i32? {
+        var best: usize = 0
+        var found = -1
+        for (i, w) in words.enumerate() {
+            let end = self.at + w.len()
+            if w.len() <= best or end > self.text.len() or (end < self.text.len() and self.text.byte_at(end) & 0xC0 == 0x80) {
+                continue
+            }
+            if self.text[self.at..end].to_lower_root() == w.to_lower_root() {
+                best = w.len()
+                found = i32.wrap(i)
+            }
+        }
+        self.at += best
+        return if found < 0 { none } else { some(found) }
+    }
+
+    fn put(mut self, field: usize, v: i32) {
+        self.fields.push((field, v))
+    }
+}
+
+// `+hh:mm`, `+hhmm` or `+hh` after a sign, in minutes.
+fn read_offset(r: mut Reading, with_colon: bool, hours_only: bool) -> i32? {
+    if r.at >= r.text.len() or (r.text.byte_at(r.at) != b'+' and r.text.byte_at(r.at) != b'-') {
+        return none
+    }
+    let is_negative = r.text.byte_at(r.at) == b'-'
+    r.at += 1
+    let from = r.at
+    let first = r.number(2) else return none
+    var hours = first
+    var minutes = 0
+    if r.at - from == 1 and r.at < r.text.len() and not hours_only and r.text.byte_at(r.at) != b':' {
+        return none
+    }
+    if not hours_only {
+        if r.at < r.text.len() and r.text.byte_at(r.at) == b':' {
+            r.at += 1
+        } else if with_colon {
+            return none
+        }
+        let second = r.number(2) else return none
+        minutes = second
+    }
+    if hours > 23 or minutes > 59 {
+        return none
+    }
+    hours = hours * 60 + minutes
+    return some(if is_negative { -hours } else { hours })
+}
+
+fn read_zone(vm: mut Vm, r: mut Reading, p: Piece) -> bool ! Thrown {
+    if p.letter == 'X' {
+        if r.at < r.text.len() and r.text.byte_at(r.at) == b'Z' {
+            r.at += 1
+            r.put(ZONE_OFFSET, 0)
+            r.put(DST_OFFSET, 0)
+            return true
+        }
+        let minutes = read_offset(mut r, p.count == 3, p.count == 1) else return false
+        r.put(ZONE_OFFSET, minutes * 60000)
+        r.put(DST_OFFSET, 0)
+        return true
+    }
+    if r.at < r.text.len() and (r.text.byte_at(r.at) == b'+' or r.text.byte_at(r.at) == b'-') {
+        let minutes = read_offset(mut r, false, false) else return false
+        r.put(ZONE_OFFSET, minutes * 60000)
+        r.put(DST_OFFSET, 0)
+        return true
+    }
+    let rest = r.text[r.at..].copy()
+    if rest.to_upper_root().starts_with("GMT") {
+        r.at += 3
+        let minutes = read_offset(mut r, false, false) ?? 0
+        r.put(ZONE_OFFSET, minutes * 60000)
+        r.put(DST_OFFSET, 0)
+        return true
+    }
+    let (length, name, is_summer) = zone_of_letters(rest) else return false
+    r.at += length
+    let zone = time_zone_called(mut vm, name)
+    let (all, summer) = try offsets_at(vm, zone, vm.now_millis())
+    r.put(ZONE_OFFSET, all - summer)
+    r.put(DST_OFFSET, if is_summer { 3600000 } else { 0 })
+    return true
+}
+
+// Reads one piece, and gives false where it doesn't fit.
+fn read_piece(vm: mut Vm, r: mut Reading, p: Piece, abuts: bool, language: String) -> bool ! Thrown {
+    if p.letter == ' ' {
+        if not r.text[r.at..].starts_with(p.text) {
+            // The place of the first character that differs.
+            for c in p.text.runes() {
+                if not r.text[r.at..].starts_with("{c}") {
+                    break
+                }
+                r.at += "{c}".len()
+            }
+            return false
+        }
+        r.at += p.text.len()
+        return true
+    }
+    r.skip_spaces()
+    if r.at >= r.text.len() {
+        return false
+    }
+    let words = words_in(language)
+    match p.letter {
+        'z' | 'Z' | 'X' => return try read_zone(mut vm, mut r, p),
+        'G' => {
+            let v = r.word([String(words.bc), String(words.ad)]) else return false
+            r.put(ERA, v)
+            return true
+        },
+        'a' => {
+            let v = r.word([String(words.am), String(words.pm)]) else return false
+            r.put(AM_PM, v)
+            return true
+        },
+        'E' => {
+            var all: List<String> = []
+            for w in [Width.Whole, Width.Short] {
+                for d in 0..7 {
+                    all.push(words.day(d, w))
+                }
+            }
+            let v = r.word(all) else return false
+            r.put(DAY_OF_WEEK, (v % 7 + 1) % 7 + 1)
+            return true
+        },
+        'M' | 'L' if p.count > 2 => {
+            var all: List<String> = []
+            for (w, alone) in [(Width.Whole, false), (Width.Short, false), (Width.Whole, true), (Width.Short, true)] {
+                for m in 0..12 {
+                    all.push(words.month(m, w, alone))
+                }
+            }
+            let v = r.word(all) else return false
+            r.put(MONTH, v % 12)
+            return true
+        },
+        _ => {},
+    }
+    let from = r.at
+    let v = r.number(if abuts { p.count } else { 19 }) else return false
+    let digits = r.at - from
+    let (field, value) = match p.letter {
+        'y' | 'Y' => {
+            r.is_short_year = p.count <= 2 and digits == 2 and v >= 0
+            (YEAR, v)
+        },
+        'M' | 'L' => (MONTH, v - 1),
+        'd' => (DATE_FIELD, v),
+        'D' => (DAY_OF_YEAR, v),
+        'w' => (WEEK_OF_YEAR, v),
+        'W' => (WEEK_OF_MONTH, v),
+        'F' => (DAY_OF_WEEK_IN_MONTH, v),
+        'u' => (DAY_OF_WEEK, v % 7 + 1),
+        'H' => (HOUR_OF_DAY, v),
+        'k' => (HOUR_OF_DAY, if v == 24 { 0 } else { v }),
+        'K' => (HOUR, v),
+        'h' => (HOUR, if v == 12 { 0 } else { v }),
+        'm' => (MINUTE, v),
+        's' => (SECOND, v),
+        _ => (MILLISECOND, v),
+    }
+    r.put(field, value)
+    return true
+}
+
+/// The milliseconds a `DateFormat` reads from a text, from the byte `from` on, and the byte where it ends,
+/// or none and where it goes wrong.
+fn read(vm: mut Vm, this: Ref, text: String, from: usize) -> (i64?, usize) ! Thrown {
+    let pattern = try vm.text(try vm.get_r(this, PATTERN))
+    let locale = vm.peek_r(this, LOCALE)
+    let zone = vm.peek_r(this, ZONE)
+    let language = try language_of(vm, locale)
+    let pieces = try read_pattern(mut vm, pattern)
+    var r = Reading { text: text.copy(), at: from, fields: [], is_short_year: false }
+    for (i, p) in pieces.enumerate() {
+        // A number right before another one is only as long as its letters.
+        let abuts = i + 1 < pieces.len() and pieces[i + 1].letter != ' ' and is_number(pieces[i + 1])
+        if not (try read_piece(mut vm, mut r, p, abuts, language)) {
+            return (none, r.at)
+        }
+    }
+    let calendar = vm.new_object(GREGORIAN_CALENDAR)
+    try calendar_init_both(mut vm, calendar, zone, locale)
+    try calendar_clear(mut vm, calendar)
+    let lenient = vm.peek_i(this, IS_LENIENT) != 0
+    try calendar_set_lenient(mut vm, calendar, lenient)
+    let start = vm.peek_l(this, CENTURY)
+    let first = (try shown_at(vm, zone, start)).year
+    for (field, v) in r.fields {
+        let year = if field == YEAR and r.is_short_year { i32.wrap(first + (i64(v) - first).floor_mod(100)) } else { v }
+        try calendar_set(mut vm, calendar, i32.wrap(field), year)
+    }
+    match calendar_millis(mut vm, calendar) {
+        ok(millis) => {
+            if r.is_short_year and millis < start {
+                // The first of those hundred years begins part of the way through.
+                for (field, v) in r.fields {
+                    if field == YEAR {
+                        try calendar_set(mut vm, calendar, i32.wrap(field), i32.wrap(first + (i64(v) - first).floor_mod(100)) + 100)
+                    }
+                }
+                return (some(try calendar_millis(mut vm, calendar)), r.at)
+            }
+            return (some(millis), r.at)
+        },
+        // Only a strict one refuses a date for its values.
+        err(_) => return (none, from),
+    }
+}
+
+fn is_number(p: Piece) -> bool {
+    return match p.letter {
+        'G' | 'E' | 'a' | 'z' | 'Z' | 'X' => false,
+        'M' | 'L' => p.count <= 2,
+        _ => true,
+    }
+}
+
+//@ java/text/DateFormat.parse(Ljava/lang/String;)Ljava/util/Date;
+//@ java/text/DateFormat.parseObject(Ljava/lang/String;)Ljava/lang/Object;
+pub fn parse(vm: mut Vm, this: Ref, s: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(s)
+    let (found, at) = try read(mut vm, this, text, 0)
+    let millis = found else {
+        let e = vm.new_throwable(PARSE_EXCEPTION, "Unparseable date: \"{text}\"")
+        vm.put_i(e, 1, i32.wrap(text[..at].utf16_len()))
+        fail Thrown.Ex(e)
+    }
+    return new_date(mut vm, DATE, millis)
+}
+
+//@ java/text/DateFormat.parse(Ljava/lang/String;Ljava/text/ParsePosition;)Ljava/util/Date;
+//@ java/text/DateFormat.parseObject(Ljava/lang/String;Ljava/text/ParsePosition;)Ljava/lang/Object;
+pub fn parse_at(vm: mut Vm, this: Ref, s: Ref, position: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(s)
+    let unit = try vm.get_i(position, 0)
+    let from = byte_at_unit(text, unit)
+    let (found, at) = try read(mut vm, this, text, from)
+    let end = i32.wrap(text[..at].utf16_len())
+    let millis = found else {
+        vm.put_i(position, 1, end)
+        return NULL
+    }
+    vm.put_i(position, 0, end)
+    return new_date(mut vm, DATE, millis)
+}
+
+fn byte_at_unit(text: String, unit: i32) -> usize {
+    var at: usize = 0
+    var n = 0
+    for r in text.runes() {
+        if n >= unit {
+            break
+        }
+        n += if u32(r) > 0xFFFF { 2 } else { 1 }
+        at += "{r}".len()
+    }
+    return at
+}
+
+//@ java/text/ParseException.<init>(Ljava/lang/String;I)V
+pub fn parse_exception_init(vm: mut Vm, this: Ref, message: Ref, at: i32) {
+    vm.put_r(this, 0, message)
+    vm.put_i(this, 1, at)
+}
+
+//@ java/text/ParseException.getErrorOffset()I
+pub fn parse_exception_at(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ java/text/DateFormat.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, SIMPLE_DATE_FORMAT) or not vm.is_a(this, SIMPLE_DATE_FORMAT) {
+        return this == other
+    }
+    let same_pattern = (try vm.text(vm.peek_r(this, PATTERN))) == (try vm.text(vm.peek_r(other, PATTERN)))
+    let same_zone = try zone_equals(vm, vm.peek_r(this, ZONE), vm.peek_r(other, ZONE))
+    return same_pattern and same_zone and (try language_of(vm, vm.peek_r(this, LOCALE))) == (try language_of(vm, vm.peek_r(other, LOCALE)))
+}
+
+//@ java/text/SimpleDateFormat.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, PATTERN))).java_hash()
+}
+
+//@ java/text/DateFormat.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    return vm.new_like(class, this)
+}
+
+// `DateFormatSymbols`. refs: its Locale.
+
+//@ java/text/DateFormatSymbols.<init>()V
+pub fn symbols_init(vm: mut Vm, this: Ref) ! Thrown {
+    let locale = try default_locale(mut vm)
+    vm.put_r(this, 0, locale)
+}
+
+//@ java/text/DateFormatSymbols.<init>(Ljava/util/Locale;)V
+pub fn symbols_init_in(vm: mut Vm, this: Ref, locale: Ref) ! Thrown {
+    try vm.not_null(locale)
+    try known_words(mut vm, "t0,0,0", locale)
+    vm.put_r(this, 0, locale)
+}
+
+//@ java/text/DateFormatSymbols.getInstance()Ljava/text/DateFormatSymbols;
+pub fn symbols_default(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try symbols_in(mut vm, locale)
+}
+
+//@ java/text/DateFormatSymbols.getInstance(Ljava/util/Locale;)Ljava/text/DateFormatSymbols;
+pub fn symbols_in(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(DATE_FORMAT_SYMBOLS)
+    try symbols_init_in(mut vm, o, locale)
+    return o
+}
+
+fn texts(vm: mut Vm, all: List<String>) -> Ref {
+    var out: List<Ref> = []
+    for t in all {
+        out.push(vm.new_text(t.copy()))
+    }
+    return vm.new_array_of(STRING_ARRAY, out)
+}
+
+// The months, with an empty thirteenth as Java has it, or the days from Sunday after an empty first.
+fn names(vm: mut Vm, this: Ref, days: bool, width: Width) -> Ref ! Thrown {
+    let words = words_in(try language_of(vm, try vm.get_r(this, 0)))
+    var all: List<String> = []
+    if days {
+        all.push("")
+        for i in 0..7 {
+            all.push(words.day((i + 6) % 7, width))
+        }
+    } else {
+        for i in 0..12 {
+            all.push(words.month(i, width, false))
+        }
+        all.push("")
+    }
+    return texts(mut vm, all)
+}
+
+//@ java/text/DateFormatSymbols.getMonths()[Ljava/lang/String;
+pub fn symbols_months(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try names(mut vm, this, false, Width.Whole)
+}
+
+//@ java/text/DateFormatSymbols.getShortMonths()[Ljava/lang/String;
+pub fn symbols_short_months(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try names(mut vm, this, false, Width.Short)
+}
+
+//@ java/text/DateFormatSymbols.getWeekdays()[Ljava/lang/String;
+pub fn symbols_days(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try names(mut vm, this, true, Width.Whole)
+}
+
+//@ java/text/DateFormatSymbols.getShortWeekdays()[Ljava/lang/String;
+pub fn symbols_short_days(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try names(mut vm, this, true, Width.Short)
+}
+
+//@ java/text/DateFormatSymbols.getAmPmStrings()[Ljava/lang/String;
+pub fn symbols_halves(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let words = words_in(try language_of(vm, try vm.get_r(this, 0)))
+    return texts(mut vm, [String(words.am), String(words.pm)])
+}
+
+//@ java/text/DateFormatSymbols.getEras()[Ljava/lang/String;
+pub fn symbols_eras(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let words = words_in(try language_of(vm, try vm.get_r(this, 0)))
+    return texts(mut vm, [String(words.bc), String(words.ad)])
+}

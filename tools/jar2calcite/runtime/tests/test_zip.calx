@@ -1,0 +1,506 @@
+// Checksums, deflate in pieces, zip files and jars, and the plugin's own jar.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{ADLER32, BYTE_ARRAY, BYTE_ARRAY_OUTPUT_STREAM, CRC32, CRC32_C, DEFLATER, DEFLATER_OUTPUT_STREAM, INFLATER, INFLATER_INPUT_STREAM, INFLATER_OUTPUT_STREAM, JAR_FILE, JAR_INPUT_STREAM, JAR_OUTPUT_STREAM, MANIFEST, OBJECT, ZIP_ENTRY, ZIP_FILE, ZIP_INPUT_STREAM, ZIP_OUTPUT_STREAM}
+import jrt.data.{Data}
+import jrt.files.{read_path, write_path}
+import jrt.inflate.{Inflate}
+import jrt.jars
+import jrt.own_jar.{plugin_file, protection_domain}
+import jrt.security.{domain_source, source_location}
+import jrt.streams_io.{drain, finish, new_input, packer_init, put_bytes, written}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.zips
+import std.zlib.{Format, compress}
+
+fn main() {
+    var vm = start()
+    pieces()
+    damaged()
+    checksums(mut vm)
+    inflaters(mut vm)
+    deflaters(mut vm)
+    streams(mut vm)
+    zip_files(mut vm)
+    passing(mut vm)
+    java_jars(mut vm)
+    mistakes(mut vm)
+    its_own(mut vm)
+    println("zip: all passed")
+}
+
+fn is(got: String, want: String, why: String) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let o1 = vm.class_of(o)!
+    let class = vm.class_name(o1)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { class } else { "{class}: {vm.text(message)!}" }
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn random(state: mut u32) -> u32 {
+    state = state * 1664525 + 1013904223
+    return state >> 16
+}
+
+// Text that repeats now and then, bytes that don't, and a long run of one.
+fn sample(state: mut u32, n: usize) -> List<u8> {
+    var out: List<u8> = []
+    while out.len() < n {
+        match random(mut state) % 4 {
+            0 => out.extend("homes:\n  world: ".to_bytes()),
+            1 => out.push(u8.wrap(random(mut state))),
+            2 => {
+                let b = u8.wrap(random(mut state))
+                for _ in 0..random(mut state) % 600 {
+                    out.push(b)
+                }
+            },
+            _ => {
+                if out.len() > 10 {
+                    let from = usize(random(mut state)) % (out.len() - 5)
+                    let part = out[from..(from + 40).min(out.len())].copy()
+                    out.extend(part)
+                }
+            },
+        }
+    }
+    return out
+}
+
+// What's compressed at every level comes out the same, whatever pieces it's put in and taken out in.
+fn pieces() {
+    var state = 1u32
+    for round in 0..60 {
+        let plain = sample(mut state, [0usize, 1, 300, 5000, 70000][usize.wrap(round % 5)])
+        let raw = round % 2 == 0
+        var packed = compress(plain, if raw { Format.Raw } else { Format.Zlib }, u32.wrap(round % 10))
+        let own_length = packed.len()
+        packed.extend([1, 2, 3])
+        var z = Inflate { raw }
+        var got: List<u8> = []
+        var at: usize = 0
+        var turns = 0
+        while not z.is_done() {
+            turns += 1
+            assert(turns < 1000000, "it goes on for ever")
+            if let Bad(why) = z.go_on(usize(random(mut state)) % 900) {
+                panic("{why} in round {round}")
+            }
+            got.extend(z.take(usize(random(mut state)) % 900))
+            if z.remaining() == 0 and not z.is_done() and at < packed.len() {
+                let n = (usize(random(mut state)) % 700 + 1).min(packed.len() - at)
+                z.add(packed[at..at + n])
+                at += n
+            }
+        }
+        assert(got == plain, "round {round}: {got.len()} bytes, not {plain.len()}")
+        assert(z.total_out == i64.wrap(plain.len()))
+        assert(at - z.remaining() == own_length, "round {round}: {at - z.remaining()} of {own_length} read")
+    }
+}
+
+// What's wrong is said, or comes out as something else. Nothing else happens.
+fn damaged() {
+    var state = 7u32
+    let plain = sample(mut state, 3000)
+    let packed = compress(plain, Format.Zlib, 6)
+    var wrong = 0
+    for _ in 0..3000 {
+        var bytes = packed.copy()
+        for _ in 0..random(mut state) % 3 + 1 {
+            bytes[usize(random(mut state)) % packed.len()] = u8.wrap(random(mut state))
+        }
+        var z = Inflate { raw: false }
+        z.add(bytes)
+        var made: usize = 0
+        while made < 10000000 {
+            let step = z.go_on(4096)
+            made += z.take(100000).len()
+            match step {
+                Went => {},
+                Bad(_) => {
+                    wrong += 1
+                    break
+                },
+                _ => break,
+            }
+        }
+    }
+    assert(wrong > 2500, "only {wrong} were noticed")
+}
+
+fn checksums(vm: mut Vm) {
+    let nine = new_byte_array(mut vm, "123456789".to_bytes())
+    for (class, want) in [(CRC32, 0xCBF43926i64), (CRC32_C, 0xE3069283), (ADLER32, 0x091E01DE)] {
+        let c = vm.new_object(class)
+        if class == ADLER32 {
+            zips.adler_init(mut vm, c)!
+        }
+        zips.checksum_part(mut vm, c, nine, 0, 4)!
+        zips.checksum_part(mut vm, c, nine, 4, 5)!
+        assert(zips.checksum_value(vm, c)! == want, "{vm.class_name(class)}")
+    }
+}
+
+fn inflaters(vm: mut Vm) {
+    let plain = "hello hello hello hello".to_bytes()
+    let packed = new_byte_array(mut vm, compress(plain, Format.Zlib, 9))
+    let z = vm.new_object(INFLATER)
+    zips.inflater_init(mut vm, z)
+    assert(zips.inflater_needs_input(mut vm, z)! and not zips.inflater_finished(mut vm, z)!)
+    zips.inflater_input(mut vm, z, packed)!
+    let to = vm.new_bytes(BYTE_ARRAY, 100)!
+    assert(zips.inflate_part(mut vm, z, to, 0, 10)! == 10 and not zips.inflater_finished(mut vm, z)!)
+    assert(zips.inflate_part(mut vm, z, to, 10, 90)! == 13 and zips.inflater_finished(mut vm, z)!)
+    assert(byte_array(vm, to)![..23] == plain)
+    assert(zips.inflater_bytes_written(mut vm, z)! == 23 and zips.inflater_remaining(mut vm, z)! == 0)
+    zips.inflater_reset(mut vm, z)!
+    let o2 = new_byte_array(mut vm, [1, 2, 3, 4])
+    zips.inflater_input(mut vm, z, o2)!
+    if let err(thrown) = zips.inflate_array(mut vm, z, to) {
+        is(told(mut vm, thrown), String("java.util.zip.DataFormatException: incorrect header check"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    zips.inflater_end(mut vm, z)!
+    if let err(thrown) = zips.inflate_array(mut vm, z, to) {
+        is(told(mut vm, thrown), String("java.lang.NullPointerException: Inflater has been closed"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}
+
+fn all_of(vm: mut Vm, d: Ref) -> List<u8> {
+    var out: List<u8> = []
+    let part = vm.new_bytes(BYTE_ARRAY, 10)!
+    while not zips.deflater_finished(mut vm, d)! {
+        let n = zips.deflate_array(mut vm, d, part)!
+        assert(n > 0)
+        out.extend(byte_array(vm, part)![..usize.wrap(n)])
+    }
+    return out
+}
+
+fn deflaters(vm: mut Vm) {
+    let words = "a line, a line, another line".to_bytes()
+    let d = vm.new_object(DEFLATER)
+    zips.deflater_init(mut vm, d)!
+    let o3 = new_byte_array(mut vm, words)
+    zips.deflater_input_part(mut vm, d, o3, 0, 10)!
+    let part = vm.new_bytes(BYTE_ARRAY, 200)!
+    assert(zips.deflate_array(mut vm, d, part)! == 0 and zips.deflater_needs_input(mut vm, d)!)
+    let o4 = new_byte_array(mut vm, words)
+    zips.deflater_input_part(mut vm, d, o4, 10, i32.wrap(words.len()) - 10)!
+    zips.deflater_finish(mut vm, d)!
+    assert(all_of(mut vm, d) == compress(words, Format.Zlib, 6))
+    assert(zips.deflater_total_in(vm, d)! == i32.wrap(words.len()))
+
+    // A message at a time over one connection, as WebSockets do: each can be read before the next is written.
+    zips.deflater_init_raw(mut vm, d, 1, true)!
+    var z = Inflate { raw: true }
+    for message in ["first", "second", ""] {
+        let o5 = new_byte_array(mut vm, message.to_bytes())
+        zips.deflater_input(mut vm, d, o5)!
+        let n = zips.deflate_flush(mut vm, d, part, 0, 200, 2)!
+        z.add(byte_array(vm, part)![..usize.wrap(n)])
+        _ = z.go_on(1000)
+        is(String.from_utf8(z.take(1000)) ?? "?", String(message), "a flushed message")
+    }
+    zips.deflater_finish(mut vm, d)!
+    z.add(all_of(mut vm, d))
+    _ = z.go_on(10)
+    assert(z.is_done())
+}
+
+fn streams(vm: mut Vm) {
+    // Around a raw Deflater and Inflater of the plugin's.
+    let d = vm.new_object(DEFLATER)
+    zips.deflater_init_raw(mut vm, d, 9, true)!
+    let out = vm.new_with(BYTE_ARRAY_OUTPUT_STREAM, Data.Bytes([]))
+    let o = vm.new_object(DEFLATER_OUTPUT_STREAM)
+    packer_init(mut vm, o, out, d)!
+    put_bytes(mut vm, o, [1, 1, 1, 1])!
+    finish(mut vm, o)!
+    let packed = written(vm, out)!
+    assert(packed == compress([1, 1, 1, 1], Format.Raw, 9))
+    let z = vm.new_object(INFLATER)
+    zips.inflater_init_raw(mut vm, z, true)
+    let i = vm.new_object(INFLATER_INPUT_STREAM)
+    let o6 = new_input(mut vm, packed)
+    packer_init(mut vm, i, o6, z)!
+    assert(drain(mut vm, i)! == [1, 1, 1, 1])
+    let plain_out = vm.new_with(BYTE_ARRAY_OUTPUT_STREAM, Data.Bytes([]))
+    let through = vm.new_object(INFLATER_OUTPUT_STREAM)
+    zips.inflater_out_init_plain(mut vm, through, plain_out)!
+    put_bytes(mut vm, through, compress([5, 6], Format.Zlib, 6).map(|b| i8.wrap(b)))!
+    assert(written(vm, plain_out)! == [5, 6])
+}
+
+fn entry(vm: mut Vm, name: str) -> Ref {
+    let e = vm.new_object(ZIP_ENTRY)
+    let o7 = t(mut vm, name)
+    zips.entry_init(mut vm, e, o7)!
+    return e
+}
+
+fn put_entry(vm: mut Vm, z: Ref, name: str, text: str) {
+    let e = entry(mut vm, name)
+    zips.entry_set_time(mut vm, e, 1700000000000)!
+    zips.zip_out_next(mut vm, z, e)!
+    put_bytes(mut vm, z, text.to_bytes().map(|b| i8.wrap(b)))!
+    zips.zip_out_close_entry(mut vm, z)!
+}
+
+fn a_zip(vm: mut Vm) -> List<u8> {
+    let out = vm.new_with(BYTE_ARRAY_OUTPUT_STREAM, Data.Bytes([]))
+    let z = vm.new_object(ZIP_OUTPUT_STREAM)
+    zips.zip_out_init(mut vm, z, out)!
+    put_entry(mut vm, z, "lang/", "")
+    put_entry(mut vm, z, "lang/en.yml", "hello: Hello\nhello: Hello\nhello: Hello\n")
+    put_entry(mut vm, z, "blå.txt", "x")
+    let o8 = entry(mut vm, "blå.txt")
+    if let err(thrown) = zips.zip_out_next(mut vm, z, o8) {
+        is(told(mut vm, thrown), String("java.util.zip.ZipException: duplicate entry: blå.txt"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    // One that isn't compressed has to say what it is first.
+    let plain = entry(mut vm, "plain")
+    zips.entry_set_method(mut vm, plain, 0)!
+    if let err(thrown) = zips.zip_out_next(mut vm, z, plain) {
+        is(told(mut vm, thrown), String("java.util.zip.ZipException: STORED entry missing size, compressed size, or crc-32"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    zips.entry_set_size(mut vm, plain, 9)!
+    zips.entry_set_crc(mut vm, plain, 0xCBF43926)!
+    zips.entry_set_time(mut vm, plain, 1700000000000)!
+    zips.zip_out_next(mut vm, z, plain)!
+    put_bytes(mut vm, z, "123456789".to_bytes().map(|b| i8.wrap(b)))!
+    let o9 = t(mut vm, "made by a test")
+    zips.zip_out_comment(mut vm, z, o9)!
+    zips.zip_out_close(mut vm, z)!
+    return written(vm, out)!
+}
+
+fn names_in(vm: mut Vm, z: Ref) -> String {
+    var names: List<String> = []
+    let all = zips.zip_entries(mut vm, z)!
+    while (vm.hooks.has_more)(mut vm, all)! != 0 {
+        let e = (vm.hooks.next_element)(mut vm, all)!
+        let o10 = zips.entry_name(vm, e)!
+        names.push(vm.text(o10)!)
+    }
+    return names.join(",")
+}
+
+fn zip_files(vm: mut Vm) {
+    let bytes = a_zip(mut vm)
+    write_path(mut vm, "a.zip", bytes, false)!
+    let z = vm.new_object(ZIP_FILE)
+    let o11 = t(mut vm, "a.zip")
+    zips.zip_init_text(mut vm, z, o11)!
+    is(names_in(mut vm, z), "lang/,lang/en.yml,blå.txt,plain", "what's in it")
+    let o12 = zips.zip_comment(mut vm, z)!
+    is(vm.text(o12)!, "made by a test", "its comment")
+    let o13 = t(mut vm, "lang/en.yml")
+    let e = zips.zip_entry(mut vm, z, o13)!
+    assert(zips.entry_size(vm, e)! == 39 and zips.entry_packed(vm, e)! < 39 and zips.entry_method(vm, e)! == 8)
+    assert(zips.entry_time(mut vm, e)! == 1700000000000)
+    let input = zips.zip_input(mut vm, z, e)!
+    is(String.from_utf8(drain(mut vm, input)!.map(|b| u8.wrap(b))) ?? "?", "hello: Hello\nhello: Hello\nhello: Hello\n", "a file")
+    // A folder is found without its `/`.
+    let o14 = t(mut vm, "lang")
+    let folder = zips.zip_entry(mut vm, z, o14)!
+    let o15 = t(mut vm, "nope")
+    assert(zips.entry_folder(vm, folder)! and zips.zip_entry(mut vm, z, o15)! == NULL)
+    assert(zips.zip_size(mut vm, z)! == 4)
+    zips.zip_close(mut vm, z)!
+    if let err(thrown) = zips.zip_size(mut vm, z) {
+        is(told(mut vm, thrown), String("java.lang.IllegalStateException: zip file closed"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+}
+
+fn passing(vm: mut Vm) {
+    let bytes = a_zip(mut vm)
+    let z = vm.new_object(ZIP_INPUT_STREAM)
+    let o16 = new_input(mut vm, bytes)
+    zips.zip_in_init(mut vm, z, o16)!
+    var all: List<String> = []
+    loop {
+        let e = zips.zip_in_next(mut vm, z)!
+        if e == NULL {
+            break
+        }
+        let o17 = zips.entry_name(vm, e)!
+        let name = vm.text(o17)!
+        // One of them is passed over.
+        if name == "blå.txt" {
+            continue
+        }
+        let got = drain(mut vm, z)!
+        assert(zips.zip_in_read_byte(mut vm, z)! == -1)
+        all.push("{name} {got.len()} {zips.entry_size(vm, e)!}")
+    }
+    is(all.join(","), "lang/ 0 0,lang/en.yml 39 39,plain 9 9", "one after the other")
+}
+
+fn java_jars(vm: mut Vm) {
+    let m = vm.new_object(MANIFEST)
+    let text = "Manifest-Version: 1.0\r\nMain-Class: a.B\r\nLong: 012345678901234567890123456789012345678901234567890123456789012345\r\n 6789\r\n\r\nName: a/B.class\r\nSealed: true\r\n\r\n"
+    let o18 = new_input(mut vm, text.to_bytes())
+    jars.manifest_init_from(mut vm, m, o18)!
+    let owned = jars.main_attributes(vm, m)!
+    let o19 = t(mut vm, "main-class")
+    let o20 = jars.attribute(mut vm, owned, o19)!
+    is(vm.text(o20)!, "a.B", "whatever the case")
+    let o21 = t(mut vm, "Long")
+    let o22 = jars.attribute(mut vm, owned, o21)!
+    is(vm.text(o22)!, "0123456789012345678901234567890123456789012345678901234567890123456789", "over two lines")
+    let version = jars.name_constant(mut vm, "MANIFEST_VERSION")!
+    let o23 = jars.attribute_by_name(mut vm, owned, version)!
+    is(vm.text(o23)!, "1.0", "by a constant")
+    let o24 = t(mut vm, "a/B.class")
+    let section = jars.attributes_of(mut vm, m, o24)!
+    let o25 = t(mut vm, "Sealed")
+    let o26 = jars.attribute(mut vm, section, o25)!
+    is(vm.text(o26)!, "true", "a section's")
+    let copy = vm.new_with(BYTE_ARRAY_OUTPUT_STREAM, Data.Bytes([]))
+    jars.manifest_write(mut vm, m, copy)!
+    is(String.from_utf8(written(vm, copy)!) ?? "?", String(text), "written again")
+
+    let out = vm.new_with(BYTE_ARRAY_OUTPUT_STREAM, Data.Bytes([]))
+    let j = vm.new_object(JAR_OUTPUT_STREAM)
+    jars.jar_out_init(mut vm, j, out, m)!
+    put_entry(mut vm, j, "a/B.class", "code")
+    zips.zip_out_close(mut vm, j)!
+    let bytes = written(vm, out)!
+    write_path(mut vm, "a.jar", bytes, false)!
+    let f = vm.new_object(JAR_FILE)
+    let o27 = t(mut vm, "a.jar")
+    zips.zip_init_text(mut vm, f, o27)!
+    let read = jars.jar_manifest(mut vm, f)!
+    let o28 = jars.main_attributes(vm, read)!
+    let o29 = t(mut vm, "Main-Class")
+    let o30 = jars.attribute(mut vm, o28, o29)!
+    is(vm.text(o30)!, "a.B", "a jar's")
+    let i = vm.new_object(JAR_INPUT_STREAM)
+    let o31 = new_input(mut vm, bytes)
+    jars.jar_in_init(mut vm, i, o31)!
+    assert(jars.jar_in_manifest(vm, i)! != NULL)
+    let first = jars.jar_in_next(mut vm, i)!
+    let o32 = zips.entry_name(vm, first)!
+    is(vm.text(o32)!, "a/B.class", "the first after it")
+    assert(drain(mut vm, i)!.len() == 4 and jars.jar_in_next(mut vm, i)! == NULL)
+}
+
+fn mistakes(vm: mut Vm) {
+    let z = vm.new_object(ZIP_FILE)
+    let o33 = t(mut vm, "gone.zip")
+    if let err(thrown) = zips.zip_init_text(mut vm, z, o33) {
+        is(told(mut vm, thrown), String("java.nio.file.NoSuchFileException: gone.zip"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    write_path(mut vm, "empty.zip", [], false)!
+    let o34 = t(mut vm, "empty.zip")
+    if let err(thrown) = zips.zip_init_text(mut vm, z, o34) {
+        is(told(mut vm, thrown), String("java.util.zip.ZipException: zip file is empty"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    write_path(mut vm, "not.zip", "this is no zip at all, only text".to_bytes(), false)!
+    let o35 = t(mut vm, "not.zip")
+    if let err(thrown) = zips.zip_init_text(mut vm, z, o35) {
+        is(told(mut vm, thrown), String("java.util.zip.ZipException: zip END header not found"), "thrown")
+    } else {
+        panic("nothing was thrown")
+    }
+    // Damaged anywhere, a zip is an exception or still a zip.
+    let good = a_zip(mut vm)
+    var state = 3u32
+    for _ in 0..400 {
+        var bytes = good.copy()
+        for _ in 0..random(mut state) % 4 + 1 {
+            bytes[usize(random(mut state)) % good.len()] = u8.wrap(random(mut state))
+        }
+        write_path(mut vm, "bad.zip", bytes, false)!
+        let f = vm.new_object(ZIP_FILE)
+        let o36 = t(mut vm, "bad.zip")
+        if let ok = zips.zip_init_text(mut vm, f, o36) {
+            let o37 = t(mut vm, "lang/en.yml")
+            let e = zips.zip_entry(mut vm, f, o37)!
+            if e != NULL {
+                if let err(why) = zips.zip_input(mut vm, f, e) {
+                    assert(why != Thrown.Waiting)
+                }
+            }
+        }
+        let s = vm.new_object(ZIP_INPUT_STREAM)
+        let o38 = new_input(mut vm, bytes)
+        zips.zip_in_init(mut vm, s, o38)!
+        for _ in 0..9 {
+            match zips.zip_in_next(mut vm, s) {
+                ok(e) => {
+                    if e == NULL {
+                        break
+                    }
+                },
+                err(_) => break,
+            }
+        }
+    }
+}
+
+fn its_own(vm: mut Vm) {
+    vm.resources.insert("plugin.yml", "main: a.B\nname: 'Homes'\n".to_bytes())
+    vm.resources.insert("lang/en.yml", "a: b".to_bytes())
+    let any = vm.new_object(OBJECT)
+    let file = plugin_file(mut vm, any)!
+    let f = vm.new_object(JAR_FILE)
+    zips.zip_init(mut vm, f, file)!
+    is(names_in(mut vm, f), "lang/en.yml,plugin.yml", "its own jar")
+    let bytes = read_path(mut vm, "plugins/Homes.jar")!
+    assert(bytes[..2] == [0x50, 0x4B])
+    let of_any = vm.class_object(OBJECT)
+    let domain = protection_domain(mut vm, of_any)!
+    let o39 = domain_source(vm, domain)!
+    let place = source_location(vm, o39)!
+    let text = (vm.hooks.to_string)(mut vm, place)!
+    is(vm.text(text)!, "file:/server/plugins/Homes.jar", "where its code is from")
+
+    // With another plugin and a library in the bundle, each has its own jar.
+    let count = i32.wrap(vm.classes.len())
+    vm.resources.insert("\u{1}1/plugin.yml", "name: Shops\n".to_bytes())
+    vm.resources.insert("\u{1}2/lib.txt", "of the library".to_bytes())
+    vm.owners = [(0, -1), (count - 3, 0), (count - 2, 1), (count - 1, 2)]
+    vm.sees = [[0, 1], [1, 0]]
+    vm.libraries = [("some-lib-1.0", 1)]
+    for (i, name) in ["homes/Main", "homes/Main.2", "lib/Tool"].enumerate() {
+        let at = usize.wrap(count) - 3 + i
+        vm.classes[at].name = String(name)
+        vm.classes[at].is_known = true
+    }
+    for (path, want) in [("plugins/Homes.jar", "lang/en.yml,plugin.yml,homes/Main.class"), ("plugins/Shops.jar", "plugin.yml,homes/Main.class"), ("libraries/some-lib-1.0.jar", "lib.txt,lib/Tool.class")] {
+        let one = vm.new_object(JAR_FILE)
+        let where_at = t(mut vm, path)
+        zips.zip_init_text(mut vm, one, where_at)!
+        is(names_in(mut vm, one), String(want), String(path))
+    }
+    let theirs = vm.class_object(count - 2)
+    let other = domain_source(vm, protection_domain(mut vm, theirs)!)!
+    let there = source_location(vm, other)!
+    let shown_there = (vm.hooks.to_string)(mut vm, there)!
+    is(vm.text(shown_there)!, "file:/server/plugins/Shops.jar", "where the other's code is from")
+}

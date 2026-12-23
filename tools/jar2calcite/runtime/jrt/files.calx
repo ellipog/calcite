@@ -6,7 +6,9 @@ import jrt.classes.{ACCESS_DENIED_EXCEPTION, DIRECTORY_NOT_EMPTY_EXCEPTION, FILE
 import jrt.outside.{FileError, FileInfo}
 import jrt.lang.{library_enum}
 import jrt.object.{text_of}
+import jrt.sources.{jar_at}
 import jrt.vm.{Vm}
+import jrt.zip_format.{stored_zip}
 
 // `java.io.File` and `java.nio.file`. A path is kept as the plugin gave it, tidied as Java tidies
 // it, and is from the server's folder as on Paper. The rest of the library uses `new_file`,
@@ -42,7 +44,7 @@ fn below(parent: String, child: String) -> String {
     return if child.starts_with("/") { "{parent}{child}" } else { "{parent}/{child}" }
 }
 
-fn absolute(vm: Vm, path: String) -> String {
+pub fn absolute(vm: Vm, path: String) -> String {
     if path.starts_with("/") {
         return path.copy()
     }
@@ -87,13 +89,113 @@ fn parent_of(path: String) -> String? {
     return some(path[..at].copy())
 }
 
-fn name_of(path: String) -> String {
+pub fn name_of(path: String) -> String {
     return path[(path.find_last("/") ?? 0)..].trim_prefix("/").copy()
+}
+
+// The files themselves, by their path as the host has it. Those in `/tmp` are in the plugin's memory, and so is
+// its own jar.
+
+pub fn disk_read_file(vm: Vm, at: String) -> List<u8> ! FileError {
+    if let source = jar_named(vm, at) {
+        return the_jar(vm, source)
+    }
+    return if vm.disk.has(at) { try vm.disk.read(at) } else { try vm.host.read_file(at) }
+}
+
+pub fn disk_file_info(vm: Vm, at: String) -> FileInfo? {
+    if let source = jar_named(vm, at) {
+        return some(FileInfo { is_folder: false, size: i64.wrap(the_jar(vm, source).len()), modified: 0 })
+    }
+    return if vm.disk.has(at) { vm.disk.info(at) } else { vm.host.file_info(at) }
+}
+
+// The jar of a plugin or a library whose path this is, by its number in `jrt.sources`.
+fn jar_named(vm: Vm, at: String) -> i32? {
+    if not at.ends_with(".jar") or vm.resources.is_empty() or not (at.starts_with("plugins/") or at.starts_with("libraries/")) {
+        return none
+    }
+    return jar_at(vm, at)
+}
+
+fn the_jar(vm: Vm, source: i32) -> List<u8> {
+    // The files of the first one have no number before their names.
+    let start = if source == 0 { String() } else { "\u{1}{source}/" }
+    var files: List<(String, List<u8>)> = []
+    for (name, bytes) in vm.resources {
+        if name.starts_with(start) and (source > 0 or not name.starts_with("\u{1}")) {
+            files.push((name[start.len()..].copy(), bytes.copy()))
+        }
+    }
+    var classes: List<String> = []
+    for (i, c) in vm.classes.enumerate() {
+        let is_code = c.is_known and not c.is_elsewhere and not c.is_dynamic and not c.name.starts_with("[") and not c.name.contains("$$Lambda$")
+        if is_code and vm.source_of(i32.wrap(i)) == source {
+            // The second plugin's `a/B` is `a/B.2` to the machine.
+            classes.push("{c.name[..c.name.find(".") ?? c.name.len()]}.class")
+        }
+    }
+    return stored_zip(files, classes)
+}
+
+pub fn disk_list_folder(vm: Vm, at: String) -> List<String>? {
+    return if vm.disk.has(at) { vm.disk.list(at) } else { vm.host.list_folder(at) }
+}
+
+pub fn disk_write_file(vm: mut Vm, at: String, bytes: List<u8>, append: bool) ! FileError {
+    if vm.disk.has(at) {
+        let now = vm.host.now_millis()
+        try vm.disk.write(at, bytes, append, now)
+    } else {
+        try vm.host.write_file(at, bytes, append)
+    }
+}
+
+pub fn disk_make_folder(vm: mut Vm, at: String) -> bool {
+    if vm.disk.has(at) {
+        let now = vm.host.now_millis()
+        return vm.disk.make_folder(at, now)
+    }
+    return vm.host.make_folder(at)
+}
+
+pub fn disk_delete_file(vm: mut Vm, at: String) -> bool {
+    return if vm.disk.has(at) { vm.disk.delete(at) } else { vm.host.delete_file(at) }
+}
+
+pub fn disk_rename_file(vm: mut Vm, from: String, to: String) -> bool {
+    if not vm.disk.has(from) and not vm.disk.has(to) {
+        return vm.host.rename_file(from, to)
+    }
+    // From one to the other it's a copy, a folder with all that's in it.
+    if from == to {
+        return true
+    }
+    if let names = disk_list_folder(vm, from) {
+        if to.starts_with("{from}/") or not disk_make_folder(mut vm, to) {
+            return false
+        }
+        for n in names {
+            if not disk_rename_file(mut vm, "{from}/{n}", "{to}/{n}") {
+                return false
+            }
+        }
+        return disk_delete_file(mut vm, from)
+    }
+    match disk_read_file(vm, from) {
+        ok(bytes) => {
+            if let err(_) = disk_write_file(mut vm, to, bytes, false) {
+                return false
+            }
+        },
+        err(_) => return false,
+    }
+    return disk_delete_file(mut vm, from)
 }
 
 // Reading and writing for the rest of the library.
 
-fn why(e: FileError) -> String {
+pub fn why(e: FileError) -> String {
     return match e {
         Missing => MISSING,
         Denied(_) => "Permission denied",
@@ -102,8 +204,8 @@ fn why(e: FileError) -> String {
 }
 
 // Java's `File` calls nothing a file when its path is empty.
-fn info(vm: Vm, path: String) -> FileInfo? {
-    return if path.is_empty() { none } else { vm.host.file_info(host_path(vm, path)) }
+pub fn info(vm: Vm, path: String) -> FileInfo? {
+    return if path.is_empty() { none } else { disk_file_info(vm, host_path(vm, path)) }
 }
 
 /// Everything in the file, or the `FileNotFoundException` Java throws when it opens one it can't.
@@ -116,7 +218,7 @@ pub fn read_path(vm: mut Vm, path: String) -> List<u8> ! Thrown {
         fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} ({MISSING})")
     }
     let at = host_path(vm, path)
-    match vm.host.read_file(at) {
+    match disk_read_file(vm, at) {
         ok(bytes) => return bytes,
         err(e) => fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} ({why(e)})"),
     }
@@ -128,7 +230,7 @@ pub fn write_path(vm: mut Vm, path: String, bytes: List<u8>, append: bool) ! Thr
         fail vm.raise(FILE_NOT_FOUND_EXCEPTION, " ({MISSING})")
     }
     let at = host_path(vm, path)
-    if let err(e) = vm.host.write_file(at, bytes, append) {
+    if let err(e) = disk_write_file(mut vm, at, bytes, append) {
         fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} ({why(e)})")
     }
 }
@@ -136,7 +238,7 @@ pub fn write_path(vm: mut Vm, path: String, bytes: List<u8>, append: bool) ! Thr
 /// Writes on the end of a file that's open, where Java throws a plain `IOException`.
 pub fn write_more(vm: mut Vm, path: String, bytes: List<u8>) ! Thrown {
     let at = host_path(vm, path)
-    if let err(e) = vm.host.write_file(at, bytes, true) {
+    if let err(e) = disk_write_file(mut vm, at, bytes, true) {
         fail vm.raise(IOEXCEPTION, why(e))
     }
 }
@@ -148,14 +250,14 @@ pub fn make_folders(vm: mut Vm, path: String) -> bool {
 }
 
 fn folders_at(vm: mut Vm, at: String) -> bool {
-    if vm.host.file_info(at) != none {
+    if disk_file_info(vm, at) != none {
         return false
     }
-    if vm.host.make_folder(at) {
+    if disk_make_folder(mut vm, at) {
         return true
     }
     let above = parent_of(at) else return false
-    return folders_at(mut vm, above) and vm.host.make_folder(at)
+    return folders_at(mut vm, above) and disk_make_folder(mut vm, at)
 }
 
 // java.io.File
@@ -299,7 +401,7 @@ pub fn get_parent_file(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn mkdir(vm: mut Vm, this: Ref) -> bool ! Thrown {
     let path = try file_path(vm, this)
     let at = host_path(vm, path)
-    return not path.is_empty() and vm.host.make_folder(at)
+    return not path.is_empty() and disk_make_folder(mut vm, at)
 }
 
 //@ java/io/File.mkdirs()Z
@@ -318,7 +420,7 @@ pub fn create_new_file(vm: mut Vm, this: Ref) -> bool ! Thrown {
         return false
     }
     let at = host_path(vm, path)
-    if let err(e) = vm.host.write_file(at, [], false) {
+    if let err(e) = disk_write_file(mut vm, at, [], false) {
         fail vm.raise(IOEXCEPTION, why(e))
     }
     return true
@@ -328,7 +430,7 @@ pub fn create_new_file(vm: mut Vm, this: Ref) -> bool ! Thrown {
 pub fn delete(vm: mut Vm, this: Ref) -> bool ! Thrown {
     let path = try file_path(vm, this)
     let at = host_path(vm, path)
-    return not path.is_empty() and vm.host.delete_file(at)
+    return not path.is_empty() and disk_delete_file(mut vm, at)
 }
 
 //@ java/io/File.renameTo(Ljava/io/File;)Z
@@ -337,13 +439,13 @@ pub fn rename_to(vm: mut Vm, this: Ref, to: Ref) -> bool ! Thrown {
     let into = try file_path(vm, to)
     let a = host_path(vm, from)
     let b = host_path(vm, into)
-    return not from.is_empty() and not into.is_empty() and vm.host.rename_file(a, b)
+    return not from.is_empty() and not into.is_empty() and disk_rename_file(mut vm, a, b)
 }
 
 // The names in the folder, or `none` if it isn't one. Java gives them in no order it promises.
 fn names_in(vm: Vm, this: Ref) -> List<String>? ! Thrown {
     let path = try file_path(vm, this)
-    return if path.is_empty() { none } else { vm.host.list_folder(host_path(vm, path)) }
+    return if path.is_empty() { none } else { disk_list_folder(vm, host_path(vm, path)) }
 }
 
 fn text_array(vm: mut Vm, items: List<String>) -> Ref {
@@ -485,7 +587,7 @@ fn names_of(path: String) -> List<String> {
     return out
 }
 
-fn resolved(path: String, other: String) -> String {
+pub fn resolved(path: String, other: String) -> String {
     if other.starts_with("/") or path.is_empty() {
         return other.copy()
     }
@@ -632,7 +734,7 @@ pub fn to_absolute(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ java/nio/file/Path.toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;
 pub fn to_real(vm: mut Vm, this: Ref, _options: Ref) -> Ref ! Thrown {
     let path = try path_text(vm, this)
-    if vm.host.file_info(host_path(vm, path)) == none {
+    if disk_file_info(vm, host_path(vm, path)) == none {
         fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
     }
     let full = absolute(vm, path)
@@ -739,7 +841,7 @@ pub fn link_option(vm: mut Vm, name: String) -> Ref {
 }
 
 // The names of the options in an array.
-fn names_given(vm: Vm, options: Ref) -> List<String> ! Thrown {
+pub fn names_given(vm: Vm, options: Ref) -> List<String> ! Thrown {
     var out: List<String> = []
     let n = try vm.array_length(options)
     for i in 0..n {
@@ -769,7 +871,7 @@ pub fn failure(vm: mut Vm, class: i32, file: String, other: String, reason: Stri
     return Thrown.Ex(e)
 }
 
-fn failed(vm: mut Vm, path: String, e: FileError) -> Thrown {
+pub fn failed(vm: mut Vm, path: String, e: FileError) -> Thrown {
     return match e {
         Missing => failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", ""),
         Denied(_) => failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", ""),
@@ -793,8 +895,8 @@ pub fn failure_reason(vm: Vm, this: Ref) -> Ref ! Thrown {
 }
 
 // What a Path's file is, where an empty path is the server's folder.
-fn at_path(vm: Vm, path: String) -> FileInfo? {
-    return vm.host.file_info(host_path(vm, path))
+pub fn at_path(vm: Vm, path: String) -> FileInfo? {
+    return disk_file_info(vm, host_path(vm, path))
 }
 
 /// Everything in a `Path`'s file, with `Files`' exceptions.
@@ -805,7 +907,7 @@ pub fn read_file(vm: mut Vm, path: String) -> List<u8> ! Thrown {
         }
     }
     let at = host_path(vm, path)
-    match vm.host.read_file(at) {
+    match disk_read_file(vm, at) {
         ok(bytes) => return bytes,
         err(e) => fail failed(mut vm, path, e),
     }
@@ -843,13 +945,13 @@ pub fn open_to_write(vm: mut Vm, path: String, options: Ref) -> bool ! Thrown {
         fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
     }
     let at = host_path(vm, path)
-    if let err(e) = vm.host.write_file(at, [], false) {
+    if let err(e) = disk_write_file(mut vm, at, [], false) {
         fail failed(mut vm, path, e)
     }
     return false
 }
 
-fn has_option(given: List<String>, name: str) -> bool {
+pub fn has_option(given: List<String>, name: str) -> bool {
     return given.contains(name)
 }
 
@@ -864,7 +966,7 @@ fn write_file(vm: mut Vm, path: String, bytes: List<u8>, options: Ref) ! Thrown 
             all.extend(tail)
         }
     }
-    if let err(e) = vm.host.write_file(at, all, not over) {
+    if let err(e) = disk_write_file(mut vm, at, all, not over) {
         fail failed(mut vm, path, e)
     }
 }
@@ -1010,7 +1112,7 @@ pub fn create_directory(vm: mut Vm, path: Ref, _attributes: Ref) -> Ref ! Thrown
         fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, to, "", "")
     }
     let at = host_path(vm, to)
-    if not vm.host.make_folder(at) {
+    if not disk_make_folder(mut vm, at) {
         fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, to, "", "")
     }
     return path
@@ -1039,7 +1141,7 @@ pub fn create_file(vm: mut Vm, path: Ref, _attributes: Ref) -> Ref ! Thrown {
         fail failure(mut vm, FILE_ALREADY_EXISTS_EXCEPTION, to, "", "")
     }
     let at = host_path(vm, to)
-    if let err(e) = vm.host.write_file(at, [], false) {
+    if let err(e) = disk_write_file(mut vm, at, [], false) {
         fail failed(mut vm, to, e)
     }
     return path
@@ -1048,11 +1150,11 @@ pub fn create_file(vm: mut Vm, path: Ref, _attributes: Ref) -> Ref ! Thrown {
 // Deletes a file or an empty folder that's there.
 fn remove(vm: mut Vm, path: String) ! Thrown {
     let at = host_path(vm, path)
-    let inside = vm.host.list_folder(at) ?? List<String>()
+    let inside = disk_list_folder(vm, at) ?? List<String>()
     if not inside.is_empty() {
         fail failure(mut vm, DIRECTORY_NOT_EMPTY_EXCEPTION, path, "", "")
     }
-    if not vm.host.delete_file(at) {
+    if not disk_delete_file(mut vm, at) {
         fail failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", "")
     }
 }
@@ -1107,13 +1209,13 @@ pub fn files_copy(vm: mut Vm, source: Ref, target: Ref, options: Ref) -> Ref ! T
     let at = host_path(vm, to)
     let i = at_path(vm, from) else return target
     if i.is_folder {
-        if not vm.host.make_folder(at) {
+        if not disk_make_folder(mut vm, at) {
             fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, to, "", "")
         }
         return target
     }
     let bytes = try read_file(mut vm, from)
-    if let err(e) = vm.host.write_file(at, bytes, false) {
+    if let err(e) = disk_write_file(mut vm, at, bytes, false) {
         fail failed(mut vm, to, e)
     }
     return target
@@ -1133,15 +1235,15 @@ pub fn files_move(vm: mut Vm, source: Ref, target: Ref, options: Ref) -> Ref ! T
     }
     let a = host_path(vm, from)
     let b = host_path(vm, to)
-    if not vm.host.rename_file(a, b) {
+    if not disk_rename_file(mut vm, a, b) {
         fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, from, to, "")
     }
     return target
 }
 
-fn listed(vm: mut Vm, path: String) -> List<String> ! Thrown {
+pub fn listed(vm: mut Vm, path: String) -> List<String> ! Thrown {
     let at = host_path(vm, path)
-    if let names = vm.host.list_folder(at) {
+    if let names = disk_list_folder(vm, at) {
         return names
     }
     let class = if at_path(vm, path) == none { NO_SUCH_FILE_EXCEPTION } else { NOT_DIRECTORY_EXCEPTION }
@@ -1199,7 +1301,7 @@ pub fn make_way_for(vm: mut Vm, to: String, options: Ref) ! Thrown {
         try remove(mut vm, to)
     }
     let at = host_path(vm, to)
-    if let err(e) = vm.host.write_file(at, [], false) {
+    if let err(e) = disk_write_file(mut vm, at, [], false) {
         fail failed(mut vm, to, e)
     }
 }

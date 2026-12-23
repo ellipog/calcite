@@ -1,0 +1,1484 @@
+module jrt.old_dates
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.calendar.{days_to, month_length, old_civil, old_days_to, two, week_of_old_year, week_within, weeks_in}
+import jrt.classes.{CALENDAR, DATE, DEFAULT_ZONE, GREGORIAN_CALENDAR, ILLEGAL_ARGUMENT_EXCEPTION, INSTANT, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, SQL_DATE, STRING_ARRAY, TIME, TIMESTAMP, TIME_ZONE, UNSUPPORTED_OPERATION_EXCEPTION, ZONE_INFO}
+import jrt.data.{Data}
+import jrt.locales.{country_of, default_locale, language_of}
+import jrt.moments.{default_zone_name, epoch_milli, instant_millis, new_offset, zone_called, zone_id, zoned_at}
+import jrt.times.{pair}
+import jrt.vm.{Vm, compare_longs}
+import jrt.words.{Width, words_in, zone_words}
+import jrt.zones
+
+// `java.util.Date`, `TimeZone` and `Calendar`, and `java.sql`'s dates. All count in milliseconds since
+// 1970, and by the calendar Rome had before 15 October 1582.
+
+const DAY: i64 = 86400000
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+// `TimeZone`.
+
+const NAME: usize = 0
+/// Its offset in milliseconds, or `REGION`.
+const OFFSET: usize = 0
+const REGION: i32 = 1000000000
+
+/// Java's own short names, which the tz database hasn't got.
+const SHORT_NAMES: [(str, str); 25] = [
+    ("ACT", "Australia/Darwin"), ("AET", "Australia/Sydney"), ("AGT", "America/Argentina/Buenos_Aires"), ("ART", "Africa/Cairo"),
+    ("AST", "America/Anchorage"), ("BET", "America/Sao_Paulo"), ("BST", "Asia/Dhaka"), ("CAT", "Africa/Harare"),
+    ("CNT", "America/St_Johns"), ("CST", "America/Chicago"), ("CTT", "Asia/Shanghai"), ("EAT", "Africa/Addis_Ababa"),
+    ("ECT", "Europe/Paris"), ("IET", "America/Indiana/Indianapolis"), ("IST", "Asia/Kolkata"), ("JST", "Asia/Tokyo"),
+    ("MIT", "Pacific/Apia"), ("NET", "Asia/Yerevan"), ("NST", "Pacific/Auckland"), ("PLT", "Asia/Karachi"),
+    ("PNT", "America/Phoenix"), ("PRT", "America/Puerto_Rico"), ("PST", "America/Los_Angeles"), ("SST", "Pacific/Guadalcanal"),
+    ("VST", "Asia/Ho_Chi_Minh"),
+]
+
+/// The name the database has for one of Java's.
+fn known_name(name: String) -> String {
+    for (short, long) in SHORT_NAMES {
+        if name == short {
+            return String(long)
+        }
+    }
+    return name.copy()
+}
+
+fn new_zone(vm: mut Vm, name: String, offset: i32) -> Ref {
+    let o = vm.new_object(ZONE_INFO)
+    let t = vm.new_text(name.copy())
+    vm.put_r(o, NAME, t)
+    vm.put_i(o, OFFSET, offset)
+    return o
+}
+
+/// The `TimeZone` called `name`, or GMT if there's none.
+pub fn time_zone_called(vm: mut Vm, name: String) -> Ref {
+    if name == "UTC" or name == "GMT" {
+        return new_zone(mut vm, name, 0)
+    }
+    if name.starts_with("GMT+") or name.starts_with("GMT-") {
+        if let minutes = custom_offset(name[4..].copy()) {
+            let sign = if name.byte_at(3) == b'-' { -1 } else { 1 }
+            let shown = if minutes == 0 { String("GMT") } else { "{name[..4]}{two(minutes / 60)}:{two(minutes % 60)}" }
+            return new_zone(mut vm, shown, minutes * 60000 * sign)
+        }
+    }
+    if zones.is_zone(known_name(name)) {
+        return new_zone(mut vm, name, REGION)
+    }
+    return new_zone(mut vm, "GMT", 0)
+}
+
+// The minutes in `h`, `hh`, `hmm`, `hhmm` or `h:mm`.
+fn custom_offset(text: String) -> i32? {
+    let digits = text.replace(":", "")
+    let n = i32.parse(digits) else return none
+    if digits.len() > 4 or digits.is_empty() or n < 0 or (text.contains(":") and digits.len() < 3) {
+        return none
+    }
+    let hours = if digits.len() <= 2 { n } else { n / 100 }
+    let minutes = if digits.len() <= 2 { 0 } else { n % 100 }
+    return if hours > 23 or minutes > 59 { none } else { some(hours * 60 + minutes) }
+}
+
+//@ java/util/TimeZone.getTimeZone(Ljava/lang/String;)Ljava/util/TimeZone;
+pub fn get_time_zone(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    return time_zone_called(mut vm, text)
+}
+
+//@ java/util/TimeZone.getTimeZone(Ljava/time/ZoneId;)Ljava/util/TimeZone;
+pub fn time_zone_of(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    let id = try zone_id(vm, zone)
+    if id.starts_with("+") or id.starts_with("-") {
+        return time_zone_called(mut vm, "GMT{id}")
+    }
+    return time_zone_called(mut vm, if id == "Z" { "UTC" } else { id })
+}
+
+//@ java/util/TimeZone.getDefault()Ljava/util/TimeZone;
+pub fn default_zone(vm: mut Vm) -> Ref {
+    let name = default_zone_name(mut vm)
+    return time_zone_called(mut vm, name)
+}
+
+//@ java/util/TimeZone.setDefault(Ljava/util/TimeZone;)V
+pub fn set_default_zone(vm: mut Vm, zone: Ref) {
+    // `java.time` asks for it too. Null is the server's own again.
+    let holder = vm.single(DEFAULT_ZONE)
+    let name = if zone == NULL { NULL } else { vm.peek_r(zone, NAME) }
+    vm.put_r(holder, 0, name)
+}
+
+//@ java/util/TimeZone.getAvailableIDs()[Ljava/lang/String;
+pub fn zone_names(vm: mut Vm) -> Ref {
+    var all: List<Ref> = []
+    for name in zones.names() {
+        all.push(vm.new_text(name.copy()))
+    }
+    for (short, _) in SHORT_NAMES {
+        all.push(vm.new_text(String(short)))
+    }
+    return vm.new_array_of(STRING_ARRAY, all)
+}
+
+//@ java/util/SimpleTimeZone.<init>(ILjava/lang/String;)V
+pub fn simple_zone_init(vm: mut Vm, this: Ref, offset: i32, name: Ref) ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "")
+    }
+    vm.put_r(this, NAME, name)
+    vm.put_i(this, OFFSET, offset)
+}
+
+//@ java/util/TimeZone.getID()Ljava/lang/String;
+pub fn zone_get_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ java/util/TimeZone.setID(Ljava/lang/String;)V
+pub fn zone_set_id(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(name)
+    // It keeps its rules. One with rules finds them by its name, so it can only get another of theirs.
+    if vm.peek_i(this, OFFSET) == REGION and (try vm.text(name)) != (try vm.text(vm.peek_r(this, NAME))) {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.TimeZone.setID on a zone with rules")
+    }
+    vm.put_r(this, NAME, name)
+}
+
+fn zone_text(vm: Vm, zone: Ref) -> String ! Thrown {
+    return try vm.text(try vm.get_r(zone, NAME))
+}
+
+fn rules(vm: Vm, zone: Ref) -> zones.Zone? ! Thrown {
+    if (try vm.get_i(zone, OFFSET)) != REGION {
+        return none
+    }
+    return zones.load(known_name(try zone_text(vm, zone)))
+}
+
+/// How far ahead of UTC a `TimeZone` is at a moment, and how much of that is for the summer.
+pub fn offsets_at(vm: Vm, zone: Ref, millis: i64) -> (i32, i32) ! Thrown {
+    let r = (try rules(vm, zone)) else return (vm.peek_i(zone, OFFSET), 0)
+    let at = millis.floor_div(1000)
+    let k = r.at(at)
+    return (k.offset * 1000, if k.is_summer { (k.offset - r.standard_at(at)) * 1000 } else { 0 })
+}
+
+// The moment a clock shows `clock`, the later one if it shows twice, and moved on where it's skipped.
+fn moment_of_clock(vm: Vm, zone: Ref, clock: i64) -> i64 ! Thrown {
+    let r = (try rules(vm, zone)) else return clock - i64(vm.peek_i(zone, OFFSET))
+    let s = clock.floor_div(1000)
+    if let c = r.change_at(s) {
+        let offset = if c.after.offset < c.before.offset { c.after.offset } else { c.before.offset }
+        return clock - i64(offset) * 1000
+    }
+    return clock - i64(r.offset_at_clock(s)) * 1000
+}
+
+//@ java/util/TimeZone.getOffset(J)I
+pub fn zone_offset(vm: Vm, this: Ref, millis: i64) -> i32 ! Thrown {
+    return (try offsets_at(vm, this, millis)).0
+}
+
+//@ java/util/TimeZone.getRawOffset()I
+pub fn zone_raw(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let (all, summer) = try offsets_at(vm, this, vm.now_millis())
+    return all - summer
+}
+
+//@ java/util/TimeZone.getDSTSavings()I
+pub fn zone_savings(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if try zone_uses_summer(vm, this) { 3600000 } else { 0 }
+}
+
+//@ java/util/TimeZone.useDaylightTime()Z
+//@ java/util/TimeZone.observesDaylightTime()Z
+pub fn zone_uses_summer(vm: Vm, this: Ref) -> bool ! Thrown {
+    let r = (try rules(vm, this)) else return false
+    return r.uses_summer()
+}
+
+//@ java/util/TimeZone.inDaylightTime(Ljava/util/Date;)Z
+pub fn zone_in_summer(vm: Vm, this: Ref, date: Ref) -> bool ! Thrown {
+    return (try offsets_at(vm, this, try vm.get_l(date, 0))).1 != 0
+}
+
+//@ java/util/TimeZone.toZoneId()Ljava/time/ZoneId;
+pub fn zone_to_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = known_name(try zone_text(vm, this))
+    let offset = vm.peek_i(this, OFFSET)
+    if offset == REGION or name == "UTC" or name == "GMT" or name.starts_with("GMT") {
+        return try zone_called(mut vm, name)
+    }
+    return new_offset(mut vm, offset / 1000)
+}
+
+//@ java/util/TimeZone.hasSameRules(Ljava/util/TimeZone;)Z
+pub fn zone_same_rules(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or vm.peek_i(this, OFFSET) != vm.peek_i(other, OFFSET) {
+        return false
+    }
+    return vm.peek_i(this, OFFSET) != REGION or known_name(try zone_text(vm, this)) == known_name(try zone_text(vm, other))
+}
+
+//@ java/util/TimeZone.equals(Ljava/lang/Object;)Z
+pub fn zone_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, TIME_ZONE) and (try zone_text(vm, this)) == (try zone_text(vm, other)) and vm.peek_i(this, OFFSET) == vm.peek_i(other, OFFSET)
+}
+
+//@ java/util/TimeZone.hashCode()I
+pub fn zone_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try zone_text(vm, this)).java_hash() ^ vm.peek_i(this, OFFSET)
+}
+
+/// A zone's name in English, as `z` in a pattern has it.
+pub fn zone_shown(vm: Vm, zone: Ref, millis: i64, whole: bool) -> String ! Thrown {
+    let name = try zone_text(vm, zone)
+    let r = (try rules(vm, zone)) else return zone_words(name, name, false, whole) ?? name
+    let k = r.at(millis.floor_div(1000))
+    return zone_words(known_name(name), k.name, k.is_summer, whole) ?? gmt_text(k.offset)
+}
+
+fn gmt_text(seconds: i32) -> String {
+    let n = seconds.abs()
+    return "GMT{if seconds < 0 { "-" } else { "+" }}{two(n / 3600)}:{two(n / 60 % 60)}"
+}
+
+// A moment when it's summer in a zone, or when it isn't, near now.
+fn moment_in(vm: Vm, zone: Ref, summer: bool) -> i64 ! Thrown {
+    let now = vm.now_millis()
+    let r = (try rules(vm, zone)) else return now
+    if r.at(now.floor_div(1000)).is_summer == summer {
+        return now
+    }
+    let c = r.next_change(now.floor_div(1000)) else return now
+    return c.at * 1000
+}
+
+//@ java/util/TimeZone.getDisplayName()Ljava/lang/String;
+pub fn zone_display(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try zone_display_style(mut vm, this, false, 1)
+}
+
+//@ java/util/TimeZone.getDisplayName(ZI)Ljava/lang/String;
+pub fn zone_display_style(vm: mut Vm, this: Ref, summer: bool, style: i32) -> Ref ! Thrown {
+    if style != 0 and style != 1 {
+        fail illegal(mut vm, "Illegal style: {style}")
+    }
+    let at = try moment_in(vm, this, summer)
+    let t = try zone_shown(vm, this, at, style == 1)
+    return vm.new_text(t)
+}
+
+//@ java/util/TimeZone.getDisplayName(ZILjava/util/Locale;)Ljava/lang/String;
+pub fn zone_display_in(vm: mut Vm, this: Ref, summer: bool, style: i32, locale: Ref) -> Ref ! Thrown {
+    let language = try language_of(vm, locale)
+    if style == 1 and language != "en" and not language.is_empty() {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.TimeZone.getDisplayName in the language `{language}`")
+    }
+    return try zone_display_style(mut vm, this, summer, style)
+}
+
+//@ java/util/TimeZone.getDisplayName(Ljava/util/Locale;)Ljava/lang/String;
+pub fn zone_display_locale(vm: mut Vm, this: Ref, locale: Ref) -> Ref ! Thrown {
+    return try zone_display_in(mut vm, this, false, 1, locale)
+}
+
+// A copy of an object with its numbers, its references and its payload.
+fn copied(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(o)
+    return vm.new_like(class, o)
+}
+
+//@ java/util/TimeZone.clone()Ljava/lang/Object;
+//@ java/util/Date.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try copied(mut vm, this)
+}
+
+// `Date`.
+
+pub fn new_date(vm: mut Vm, class: i32, millis: i64) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_l(o, 0, millis)
+    if class == TIMESTAMP {
+        vm.put_l(o, 1, millis.floor_mod(1000) * 1000000)
+    }
+    return o
+}
+
+//@ java/util/Date.<init>()V
+pub fn date_init(vm: mut Vm, this: Ref) {
+    let now = vm.now_millis()
+    vm.put_l(this, 0, now)
+}
+
+//@ java/util/Date.<init>(J)V
+//@ java/sql/Date.<init>(J)V
+//@ java/sql/Time.<init>(J)V
+pub fn date_init_at(vm: mut Vm, this: Ref, millis: i64) {
+    vm.put_l(this, 0, millis)
+}
+
+//@ java/util/Date.<init>(III)V
+pub fn date_init_day(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32) ! Thrown {
+    try date_init_second(mut vm, this, year, month, day, 0, 0, 0)
+}
+
+//@ java/util/Date.<init>(IIIII)V
+pub fn date_init_minute(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, hour: i32, minute: i32) ! Thrown {
+    try date_init_second(mut vm, this, year, month, day, hour, minute, 0)
+}
+
+// Its year is from 1900 and its month from 0.
+//@ java/util/Date.<init>(IIIIII)V
+pub fn date_init_second(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) ! Thrown {
+    let zone = default_zone(mut vm)
+    let days = days_of_month(i64(year) + 1900, i64(month)) + i64(day) - 1
+    let clock = days * DAY + i64(hour) * 3600000 + i64(minute) * 60000 + i64(second) * 1000
+    let at = try moment_of_clock(vm, zone, clock)
+    vm.put_l(this, 0, at)
+}
+
+// The first day of a month from 0, which can be past the year's end.
+fn days_of_month(year: i64, month: i64) -> i64 {
+    return old_days_to(year + month.floor_div(12), i32.wrap(month.floor_mod(12)) + 1, 1)
+}
+
+//@ java/util/Date.getTime()J
+pub fn date_time(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ java/util/Date.setTime(J)V
+pub fn date_set_time(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
+    try vm.set_l(this, 0, millis)
+    if vm.is_a(this, TIMESTAMP) {
+        vm.put_l(this, 1, millis.floor_mod(1000) * 1000000)
+    }
+}
+
+//@ java/util/Date.from(Ljava/time/Instant;)Ljava/util/Date;
+pub fn date_from(vm: mut Vm, instant: Ref) -> Ref ! Thrown {
+    let millis = match epoch_milli(mut vm, instant) {
+        ok(v) => v,
+        err(e) => {
+            let why = vm.caught(e)
+            if instant == NULL {
+                fail Thrown.Ex(why)
+            }
+            fail illegal(mut vm, "java.lang.ArithmeticException: long overflow")
+        },
+    }
+    return new_date(mut vm, DATE, millis)
+}
+
+//@ java/util/Date.toInstant()Ljava/time/Instant;
+pub fn date_to_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let millis = try vm.get_l(this, 0)
+    return instant_millis(mut vm, millis)
+}
+
+//@ java/util/Date.before(Ljava/util/Date;)Z
+pub fn date_before(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, 0)) < try vm.get_l(other, 0)
+}
+
+//@ java/util/Date.after(Ljava/util/Date;)Z
+pub fn date_after(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, 0)) > try vm.get_l(other, 0)
+}
+
+//@ java/util/Date.compareTo(Ljava/util/Date;)I
+//@ java/util/Date.compareTo(Ljava/lang/Object;)I
+pub fn date_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, DATE)
+    return compare_longs(try vm.get_l(this, 0), try vm.get_l(other, 0))
+}
+
+//@ java/util/Date.equals(Ljava/lang/Object;)Z
+pub fn date_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, DATE) and vm.peek_l(this, 0) == vm.peek_l(other, 0)
+}
+
+//@ java/util/Date.hashCode()I
+pub fn date_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let millis = try vm.get_l(this, 0)
+    return i32.wrap(millis) ^ i32.wrap(millis >> 32)
+}
+
+/// What a clock and a calendar in a zone show at a moment.
+pub struct Shown {
+    pub year: i64
+    /// From 1.
+    pub month: i32
+    pub day: i32
+    pub day_of_year: i32
+    /// 0 for Monday.
+    pub weekday: i32
+    pub hour: i32
+    pub minute: i32
+    pub second: i32
+    pub milli: i32
+    pub offset: i32
+    pub summer: i32
+    pub days: i64
+}
+
+pub fn shown_at(vm: Vm, zone: Ref, millis: i64) -> Shown ! Thrown {
+    let (offset, summer) = try offsets_at(vm, zone, millis)
+    let clock = millis + i64(offset)
+    let days = clock.floor_div(DAY)
+    let rest = i32.wrap(clock.floor_mod(DAY))
+    let (year, month, day) = old_civil(days)
+    return Shown {
+        year: year,
+        month: month,
+        day: day,
+        day_of_year: i32.wrap(days - old_days_to(year, 1, 1)) + 1,
+        weekday: i32.wrap((days + 3).floor_mod(7)),
+        hour: rest / 3600000,
+        minute: rest / 60000 % 60,
+        second: rest / 1000 % 60,
+        milli: rest % 1000,
+        offset: offset,
+        summer: summer,
+        days: days,
+    }
+}
+
+fn here(vm: mut Vm, this: Ref) -> Shown ! Thrown {
+    let millis = try vm.get_l(this, 0)
+    let zone = default_zone(mut vm)
+    return try shown_at(vm, zone, millis)
+}
+
+//@ java/util/Date.toString()Ljava/lang/String;
+pub fn date_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try here(mut vm, this)
+    let zone = default_zone(mut vm)
+    let name = try zone_shown(vm, zone, vm.peek_l(this, 0), false)
+    let words = words_in("en")
+    return vm.new_text("{words.day(s.weekday, Width.Short)} {words.month(s.month - 1, Width.Short, false)} {two(s.day)} {two(s.hour)}:{two(s.minute)}:{two(s.second)} {name} {s.year}")
+}
+
+/// A date as a log's `SimpleFormatter` begins with it.
+pub fn log_text(vm: mut Vm, date: Ref) -> String ! Thrown {
+    let s = try here(mut vm, date)
+    let hour = if s.hour % 12 == 0 { 12 } else { s.hour % 12 }
+    return "{words_in("en").month(s.month - 1, Width.Short, false)} {two(s.day)}, {s.year} {hour}:{two(s.minute)}:{two(s.second)} {if s.hour < 12 { "AM" } else { "PM" }}"
+}
+
+//@ java/util/Date.getYear()I
+pub fn date_year(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try here(mut vm, this)).year) - 1900
+}
+
+//@ java/util/Date.getMonth()I
+pub fn date_month(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try here(mut vm, this)).month - 1
+}
+
+//@ java/util/Date.getDate()I
+pub fn date_day(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try here(mut vm, this)).day
+}
+
+//@ java/util/Date.getDay()I
+pub fn date_weekday(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return ((try here(mut vm, this)).weekday + 1) % 7
+}
+
+//@ java/util/Date.getHours()I
+pub fn date_hours(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try here(mut vm, this)).hour
+}
+
+//@ java/util/Date.getMinutes()I
+pub fn date_minutes(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try here(mut vm, this)).minute
+}
+
+//@ java/util/Date.getSeconds()I
+pub fn date_seconds(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try here(mut vm, this)).second
+}
+
+// `java.sql.Timestamp`, whose second number is the nanoseconds of its second, and `Date` and `Time`.
+
+//@ java/sql/Timestamp.<init>(J)V
+pub fn stamp_init(vm: mut Vm, this: Ref, millis: i64) {
+    vm.put_l(this, 0, millis)
+    vm.put_l(this, 1, millis.floor_mod(1000) * 1000000)
+}
+
+fn new_stamp(vm: mut Vm, seconds: i64, nanos: i64) -> Ref {
+    let o = vm.new_object(TIMESTAMP)
+    vm.put_l(o, 0, seconds * 1000 + nanos / 1000000)
+    vm.put_l(o, 1, nanos)
+    return o
+}
+
+//@ java/sql/Timestamp.from(Ljava/time/Instant;)Ljava/sql/Timestamp;
+pub fn stamp_from(vm: mut Vm, instant: Ref) -> Ref ! Thrown {
+    let s = try vm.get_l(instant, 0)
+    let n = vm.peek_l(instant, 1)
+    return new_stamp(mut vm, s, n)
+}
+
+//@ java/sql/Timestamp.toInstant()Ljava/time/Instant;
+pub fn stamp_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = (try vm.get_l(this, 0)).floor_div(1000)
+    let n = vm.peek_l(this, 1)
+    return pair(mut vm, INSTANT, s, n)
+}
+
+//@ java/sql/Timestamp.getNanos()I
+pub fn stamp_nanos(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ java/sql/Timestamp.setNanos(I)V
+pub fn stamp_set_nanos(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    if n < 0 or n > 999999999 {
+        fail illegal(mut vm, "nanos > 999999999 or < 0")
+    }
+    let s = (try vm.get_l(this, 0)).floor_div(1000)
+    vm.put_l(this, 0, s * 1000 + i64(n) / 1000000)
+    vm.put_i(this, 1, n)
+}
+
+// The clock's milliseconds of a `java.time` date or time, in the default zone.
+fn clock_moment(vm: mut Vm, clock: i64) -> i64 ! Thrown {
+    let zone = default_zone(mut vm)
+    return try moment_of_clock(vm, zone, clock)
+}
+
+//@ java/sql/Timestamp.valueOf(Ljava/time/LocalDateTime;)Ljava/sql/Timestamp;
+pub fn stamp_of_local(vm: mut Vm, local: Ref) -> Ref ! Thrown {
+    let s = try vm.get_l(local, 0)
+    let n = vm.peek_l(local, 1)
+    let at = try clock_moment(mut vm, s * 1000)
+    return new_stamp(mut vm, at.floor_div(1000), n)
+}
+
+//@ java/sql/Timestamp.toLocalDateTime()Ljava/time/LocalDateTime;
+pub fn stamp_to_local(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try here(mut vm, this)
+    let clock = days_to(s.year, s.month, s.day) * 86400 + i64(s.hour) * 3600 + i64(s.minute) * 60 + i64(s.second)
+    let n = vm.peek_l(this, 1)
+    return pair(mut vm, LOCAL_DATE_TIME, clock, n)
+}
+
+//@ java/sql/Timestamp.toString()Ljava/lang/String;
+pub fn stamp_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try here(mut vm, this)
+    let n = vm.peek_l(this, 1)
+    var fraction = "{n:09}"
+    while fraction.len() > 1 and fraction.ends_with("0") {
+        fraction.truncate(fraction.len() - 1)
+    }
+    return vm.new_text("{s.year:04}-{two(s.month)}-{two(s.day)} {two(s.hour)}:{two(s.minute)}:{two(s.second)}.{fraction}")
+}
+
+// `2024-03-05`, or `12:30:15`, as three numbers.
+fn three(text: String, between: str) -> (i32, i32, i32)? {
+    let parts = text.split(between)
+    if parts.len() != 3 {
+        return none
+    }
+    let a = i32.parse(parts[0]) else return none
+    let b = i32.parse(parts[1]) else return none
+    let c = i32.parse(parts[2]) else return none
+    return some((a, b, c))
+}
+
+fn date_in(text: String) -> i64? {
+    let (year, month, day) = three(text, "-") else return none
+    if month < 1 or month > 12 or day < 1 or day > 31 {
+        return none
+    }
+    return some((old_days_to(i64(year), month, 1) + i64(day) - 1) * DAY)
+}
+
+//@ java/sql/Timestamp.valueOf(Ljava/lang/String;)Ljava/sql/Timestamp;
+pub fn stamp_of_text(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let message = "Timestamp format must be yyyy-mm-dd hh:mm:ss[.fffffffff]"
+    if s == NULL {
+        fail illegal(mut vm, "null string")
+    }
+    let text = (try vm.text(s)).trim().copy()
+    let (day, clock) = text.split_once(" ") else fail illegal(mut vm, message)
+    let (time, fraction) = clock.split_once(".") ?? (clock.copy(), String("0"))
+    let days = date_in(day) else fail illegal(mut vm, message)
+    let (hour, minute, second) = three(time, ":") else fail illegal(mut vm, message)
+    if fraction.len() > 9 or not fraction.to_bytes().all(|b| b >= b'0' and b <= b'9') {
+        fail illegal(mut vm, message)
+    }
+    let n = i64.parse(fraction.pad_end(9, '0')) else fail illegal(mut vm, message)
+    let at = try clock_moment(mut vm, days + i64(hour) * 3600000 + i64(minute) * 60000 + i64(second) * 1000)
+    return new_stamp(mut vm, at.floor_div(1000), n)
+}
+
+fn stamp_order(vm: Vm, a: Ref, b: Ref) -> i32 ! Thrown {
+    let first = compare_longs((try vm.get_l(a, 0)).floor_div(1000), (try vm.get_l(b, 0)).floor_div(1000))
+    let x = vm.peek_l(a, 1)
+    let y = if vm.is_a(b, TIMESTAMP) { vm.peek_l(b, 1) } else { vm.peek_l(b, 0).floor_mod(1000) * 1000000 }
+    return if first != 0 { first } else { compare_longs(x, y) }
+}
+
+//@ java/sql/Timestamp.compareTo(Ljava/sql/Timestamp;)I
+//@ java/sql/Timestamp.compareTo(Ljava/util/Date;)I
+//@ java/sql/Timestamp.compareTo(Ljava/lang/Object;)I
+pub fn stamp_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, DATE)
+    return try stamp_order(vm, this, other)
+}
+
+//@ java/sql/Timestamp.before(Ljava/sql/Timestamp;)Z
+pub fn stamp_before(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try stamp_order(vm, this, other)) < 0
+}
+
+//@ java/sql/Timestamp.after(Ljava/sql/Timestamp;)Z
+pub fn stamp_after(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try stamp_order(vm, this, other)) > 0
+}
+
+//@ java/sql/Timestamp.equals(Ljava/lang/Object;)Z
+//@ java/sql/Timestamp.equals(Ljava/sql/Timestamp;)Z
+pub fn stamp_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, TIMESTAMP) and (try stamp_order(vm, this, other)) == 0
+}
+
+//@ java/sql/Date.valueOf(Ljava/time/LocalDate;)Ljava/sql/Date;
+pub fn sql_date_of(vm: mut Vm, date: Ref) -> Ref ! Thrown {
+    let s = try vm.get_l(date, 0)
+    let at = try clock_moment(mut vm, s * 1000)
+    return new_date(mut vm, SQL_DATE, at)
+}
+
+//@ java/sql/Date.valueOf(Ljava/lang/String;)Ljava/sql/Date;
+pub fn sql_date_of_text(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    if s == NULL {
+        fail illegal(mut vm, "")
+    }
+    let text = try vm.text(s)
+    let days = date_in(text) else {
+        let e = vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION)
+        fail Thrown.Ex(e)
+    }
+    let at = try clock_moment(mut vm, days)
+    return new_date(mut vm, SQL_DATE, at)
+}
+
+//@ java/sql/Date.toLocalDate()Ljava/time/LocalDate;
+pub fn sql_date_to_local(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try here(mut vm, this)
+    return pair(mut vm, LOCAL_DATE, days_to(s.year, s.month, s.day) * 86400, 0)
+}
+
+//@ java/sql/Date.toString()Ljava/lang/String;
+pub fn sql_date_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try here(mut vm, this)
+    return vm.new_text("{s.year:04}-{two(s.month)}-{two(s.day)}")
+}
+
+//@ java/sql/Date.toInstant()Ljava/time/Instant;
+//@ java/sql/Time.toInstant()Ljava/time/Instant;
+pub fn sql_no_instant(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let e = vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION)
+    fail Thrown.Ex(e)
+}
+
+//@ java/sql/Time.valueOf(Ljava/time/LocalTime;)Ljava/sql/Time;
+pub fn sql_time_of(vm: mut Vm, time: Ref) -> Ref ! Thrown {
+    let s = try vm.get_l(time, 0)
+    let at = try clock_moment(mut vm, s * 1000)
+    return new_date(mut vm, TIME, at)
+}
+
+//@ java/sql/Time.valueOf(Ljava/lang/String;)Ljava/sql/Time;
+pub fn sql_time_of_text(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let text = if s == NULL { String() } else { try vm.text(s) }
+    let (hour, minute, second) = three(text, ":") else {
+        let e = vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION)
+        fail Thrown.Ex(e)
+    }
+    let at = try clock_moment(mut vm, i64(hour) * 3600000 + i64(minute) * 60000 + i64(second) * 1000)
+    return new_date(mut vm, TIME, at)
+}
+
+//@ java/sql/Time.toLocalTime()Ljava/time/LocalTime;
+pub fn sql_time_to_local(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try here(mut vm, this)
+    return pair(mut vm, LOCAL_TIME, i64(s.hour) * 3600 + i64(s.minute) * 60 + i64(s.second), 0)
+}
+
+//@ java/sql/Time.toString()Ljava/lang/String;
+pub fn sql_time_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try here(mut vm, this)
+    return vm.new_text("{two(s.hour)}:{two(s.minute)}:{two(s.second)}")
+}
+
+// `Calendar`. Setting a field only notes it and when it was set, and the time is worked out from the fields
+// set last once something asks for it. That's what lets `set(MONTH, …)` then `set(DATE, …)` pass over a day
+// that isn't there.
+
+pub const ERA: usize = 0
+pub const YEAR: usize = 1
+pub const MONTH: usize = 2
+pub const WEEK_OF_YEAR: usize = 3
+pub const WEEK_OF_MONTH: usize = 4
+pub const DATE_FIELD: usize = 5
+pub const DAY_OF_YEAR: usize = 6
+pub const DAY_OF_WEEK: usize = 7
+pub const DAY_OF_WEEK_IN_MONTH: usize = 8
+pub const AM_PM: usize = 9
+pub const HOUR: usize = 10
+pub const HOUR_OF_DAY: usize = 11
+pub const MINUTE: usize = 12
+pub const SECOND: usize = 13
+pub const MILLISECOND: usize = 14
+pub const ZONE_OFFSET: usize = 15
+pub const DST_OFFSET: usize = 16
+const FIELD_COUNT: usize = 17
+const FIELD_NAMES: [str; 17] = ["ERA", "YEAR", "MONTH", "WEEK_OF_YEAR", "WEEK_OF_MONTH", "DAY_OF_MONTH", "DAY_OF_YEAR", "DAY_OF_WEEK", "DAY_OF_WEEK_IN_MONTH", "AM_PM", "HOUR", "HOUR_OF_DAY", "MINUTE", "SECOND", "MILLISECOND", "ZONE_OFFSET", "DST_OFFSET"]
+
+const ZONE: usize = 0
+const MILLIS: usize = 0
+const HAS_TIME: usize = 1
+const HAS_FIELDS: usize = 2
+const IS_LENIENT: usize = 3
+const FIRST_DAY: usize = 4
+const LEAST_DAYS: usize = 5
+const COUNTER: usize = 6
+/// When a field was set that was worked out from the time.
+const WORKED_OUT: i32 = 1
+
+fn numbers(vm: Vm, o: Ref) -> List<i32> {
+    if let Ints(xs) = vm.objects[o.page()].value[o.slot()].data {
+        if xs.len() == FIELD_COUNT * 2 {
+            return xs.copy()
+        }
+    }
+    return [0; FIELD_COUNT * 2]
+}
+
+fn number(vm: Vm, o: Ref, at: usize) -> i32 {
+    if let Ints(xs) = vm.objects[o.page()].value[o.slot()].data {
+        if at < xs.len() {
+            return xs[at]
+        }
+    }
+    return 0
+}
+
+fn put_number(vm: mut Vm, o: Ref, at: usize, v: i32) {
+    if let Ints(xs) = mut vm.objects[o.page()].value[o.slot()].data {
+        if at < xs.len() {
+            xs[at] = v
+        }
+    }
+}
+
+fn check_field(field: i32) -> usize ! Thrown {
+    if field < 0 or field >= 17 {
+        fail Thrown.Bounds(field, 17)
+    }
+    return usize.wrap(field)
+}
+
+/// Makes `o` a calendar in a zone, with the time `millis`.
+pub fn fill_calendar(vm: mut Vm, o: Ref, zone: Ref, country: String, millis: i64) {
+    let (first, least) = weeks_in(country)
+    vm.set_data(o, Data.Ints([0; FIELD_COUNT * 2]))
+    vm.put_r(o, ZONE, zone)
+    vm.put_l(o, MILLIS, millis)
+    vm.put_i(o, HAS_TIME, 1)
+    vm.put_i(o, HAS_FIELDS, 0)
+    vm.put_i(o, IS_LENIENT, 1)
+    // From 1 for Sunday.
+    vm.put_i(o, FIRST_DAY, (first + 1) % 7 + 1)
+    vm.put_i(o, LEAST_DAYS, least)
+    vm.put_i(o, COUNTER, 2)
+}
+
+fn init_at(vm: mut Vm, o: Ref, zone: Ref, locale: Ref) ! Thrown {
+    let country = try country_of(vm, locale)
+    let now = vm.now_millis()
+    fill_calendar(mut vm, o, zone, country, now)
+}
+
+//@ java/util/GregorianCalendar.<init>()V
+pub fn calendar_init(vm: mut Vm, this: Ref) ! Thrown {
+    let zone = default_zone(mut vm)
+    try calendar_init_zone(mut vm, this, zone)
+}
+
+//@ java/util/GregorianCalendar.<init>(Ljava/util/TimeZone;)V
+pub fn calendar_init_zone(vm: mut Vm, this: Ref, zone: Ref) ! Thrown {
+    let locale = try default_locale(mut vm)
+    try calendar_init_both(mut vm, this, zone, locale)
+}
+
+//@ java/util/GregorianCalendar.<init>(Ljava/util/Locale;)V
+pub fn calendar_init_locale(vm: mut Vm, this: Ref, locale: Ref) ! Thrown {
+    let zone = default_zone(mut vm)
+    try calendar_init_both(mut vm, this, zone, locale)
+}
+
+//@ java/util/GregorianCalendar.<init>(Ljava/util/TimeZone;Ljava/util/Locale;)V
+pub fn calendar_init_both(vm: mut Vm, this: Ref, zone: Ref, locale: Ref) ! Thrown {
+    try vm.not_null(zone)
+    let own_zone = try copied(mut vm, zone)
+    try init_at(mut vm, this, own_zone, locale)
+}
+
+//@ java/util/GregorianCalendar.<init>(III)V
+pub fn calendar_init_day(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32) ! Thrown {
+    try calendar_init_second(mut vm, this, year, month, day, 0, 0, 0)
+}
+
+//@ java/util/GregorianCalendar.<init>(IIIII)V
+pub fn calendar_init_minute(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, hour: i32, minute: i32) ! Thrown {
+    try calendar_init_second(mut vm, this, year, month, day, hour, minute, 0)
+}
+
+//@ java/util/GregorianCalendar.<init>(IIIIII)V
+pub fn calendar_init_second(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) ! Thrown {
+    try calendar_init(mut vm, this)
+    try calendar_clear(mut vm, this)
+    try calendar_set_second(mut vm, this, year, month, day, hour, minute, second)
+}
+
+fn new_calendar(vm: mut Vm, zone: Ref, locale: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(GREGORIAN_CALENDAR)
+    try calendar_init_both(mut vm, o, zone, locale)
+    return o
+}
+
+//@ java/util/Calendar.getInstance()Ljava/util/Calendar;
+pub fn calendar_now(vm: mut Vm) -> Ref ! Thrown {
+    let zone = default_zone(mut vm)
+    return try calendar_now_zone(mut vm, zone)
+}
+
+//@ java/util/Calendar.getInstance(Ljava/util/TimeZone;)Ljava/util/Calendar;
+pub fn calendar_now_zone(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try new_calendar(mut vm, zone, locale)
+}
+
+//@ java/util/Calendar.getInstance(Ljava/util/Locale;)Ljava/util/Calendar;
+pub fn calendar_now_locale(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let zone = default_zone(mut vm)
+    return try new_calendar(mut vm, zone, locale)
+}
+
+//@ java/util/Calendar.getInstance(Ljava/util/TimeZone;Ljava/util/Locale;)Ljava/util/Calendar;
+pub fn calendar_now_both(vm: mut Vm, zone: Ref, locale: Ref) -> Ref ! Thrown {
+    return try new_calendar(mut vm, zone, locale)
+}
+
+// Works the fields out from the time.
+fn work_out_fields(vm: mut Vm, this: Ref) ! Thrown {
+    let zone = vm.peek_r(this, ZONE)
+    let s = try shown_at(vm, zone, vm.peek_l(this, MILLIS))
+    // Weeks here start with 0 for Monday.
+    let first = (vm.peek_i(this, FIRST_DAY) + 5) % 7
+    let least = vm.peek_i(this, LEAST_DAYS)
+    let (_, week) = week_of_old_year(s.days, first, least)
+    var xs: List<i32> = [WORKED_OUT; FIELD_COUNT * 2]
+    xs[ERA] = if s.year > 0 { 1 } else { 0 }
+    xs[YEAR] = i32.wrap(if s.year > 0 { s.year } else { 1 - s.year })
+    xs[MONTH] = s.month - 1
+    xs[WEEK_OF_YEAR] = week
+    xs[WEEK_OF_MONTH] = week_within(s.day, s.weekday, first, least)
+    xs[DATE_FIELD] = s.day
+    xs[DAY_OF_YEAR] = s.day_of_year
+    xs[DAY_OF_WEEK] = (s.weekday + 1) % 7 + 1
+    xs[DAY_OF_WEEK_IN_MONTH] = (s.day - 1) / 7 + 1
+    xs[AM_PM] = s.hour / 12
+    xs[HOUR] = s.hour % 12
+    xs[HOUR_OF_DAY] = s.hour
+    xs[MINUTE] = s.minute
+    xs[SECOND] = s.second
+    xs[MILLISECOND] = s.milli
+    xs[ZONE_OFFSET] = s.offset - s.summer
+    xs[DST_OFFSET] = s.summer
+    vm.set_data(this, Data.Ints(xs))
+    vm.put_i(this, HAS_FIELDS, 1)
+}
+
+// The last `weekday`, from 0 for Monday, on or before a day.
+fn on_or_before(days: i64, weekday: i32) -> i64 {
+    return days - (days + 3 - i64(weekday)).floor_mod(7)
+}
+
+// Works the time out from the fields that were set last, as `Calendar`'s documentation says which count.
+fn work_out_time(vm: mut Vm, this: Ref) ! Thrown {
+    let xs = numbers(vm, this)
+    let set = xs[FIELD_COUNT..].copy()
+    let lenient = vm.peek_i(this, IS_LENIENT) != 0
+    if not lenient {
+        try check_ranges(mut vm, this, xs)
+    }
+    let first_day = (vm.peek_i(this, FIRST_DAY) + 5) % 7
+    let least = vm.peek_i(this, LEAST_DAYS)
+    var year = if set[YEAR] != 0 { i64(xs[YEAR]) } else { 1970i64 }
+    if set[ERA] != 0 and xs[ERA] == 0 {
+        year = 1 - year
+    }
+    let weekday = if set[DAY_OF_WEEK] != 0 { (xs[DAY_OF_WEEK] + 5).floor_mod(7) } else { first_day }
+    let days = match day_way(set) {
+        DAY_OF_YEAR => old_days_to(year, 1, 1) + i64(xs[DAY_OF_YEAR]) - 1,
+        WEEK_OF_YEAR => {
+            let start = old_days_to(year, 1, 1)
+            var from = on_or_before(start + 6, first_day)
+            if from - start >= i64(least) {
+                from -= 7
+            }
+            on_or_before(from + 6, weekday) + 7 * (i64(xs[WEEK_OF_YEAR]) - 1)
+        },
+        way => {
+            let month = if set[MONTH] != 0 { i64(xs[MONTH]) } else { 0i64 }
+            let start = days_of_month(year, month)
+            match way {
+                WEEK_OF_MONTH => {
+                    var from = on_or_before(start + 6, first_day)
+                    if from - start >= i64(least) {
+                        from -= 7
+                    }
+                    on_or_before(from + 6, weekday) + 7 * (i64(xs[WEEK_OF_MONTH]) - 1)
+                },
+                DAY_OF_WEEK_IN_MONTH => {
+                    let which = if set[DAY_OF_WEEK_IN_MONTH] != 0 { i64(xs[DAY_OF_WEEK_IN_MONTH]) } else { 1i64 }
+                    if which >= 0 {
+                        on_or_before(start + 7 * which - 1, weekday)
+                    } else {
+                        on_or_before(days_of_month(year, month + 1) - 1 + 7 * (which + 1), weekday)
+                    }
+                },
+                _ => start + (if set[DATE_FIELD] != 0 { i64(xs[DATE_FIELD]) - 1 } else { 0i64 }),
+            }
+        },
+    }
+    // The hour, by whichever clock was set last.
+    let half = if set[HOUR] == 0 or set[AM_PM] == 0 { 0 } else { set[HOUR].max(set[AM_PM]) }
+    var hours: i64 = 0
+    if set[HOUR_OF_DAY] != 0 and set[HOUR_OF_DAY] >= half and (half != 0 or set[HOUR_OF_DAY] >= set[HOUR].max(set[AM_PM])) {
+        hours = i64(xs[HOUR_OF_DAY])
+    } else {
+        hours = (if set[HOUR] != 0 { i64(xs[HOUR]) } else { 0i64 }) + (if set[AM_PM] != 0 { i64(xs[AM_PM]) * 12 } else { 0i64 })
+    }
+    var clock = days * DAY + hours * 3600000
+    for (field, each) in [(MINUTE, 60000i64), (SECOND, 1000i64), (MILLISECOND, 1i64)] {
+        if set[field] != 0 {
+            clock += i64(xs[field]) * each
+        }
+    }
+    let zone = vm.peek_r(this, ZONE)
+    let millis = if set[ZONE_OFFSET] > WORKED_OUT or set[DST_OFFSET] > WORKED_OUT { clock - i64(xs[ZONE_OFFSET]) - i64(xs[DST_OFFSET]) } else { try moment_of_clock(vm, zone, clock) }
+    vm.put_l(this, MILLIS, millis)
+    vm.put_i(this, HAS_TIME, 1)
+    vm.put_i(this, HAS_FIELDS, 0)
+    if not lenient {
+        // A day that isn't there would have become another one.
+        let kept = numbers(vm, this)
+        try work_out_fields(mut vm, this)
+        for f in 0..FIELD_COUNT {
+            if set[f] > WORKED_OUT and number(vm, this, f) != kept[f] {
+                vm.put_i(this, HAS_TIME, 0)
+                let became = number(vm, this, f)
+                fail illegal(mut vm, "{FIELD_NAMES[f]}: {kept[f]} -> {became}")
+            }
+        }
+    }
+}
+
+// The field that says which day it is, by when each was set.
+fn day_way(set: List<i32>) -> usize {
+    let weekday = set[DAY_OF_WEEK]
+    let in_week = set[WEEK_OF_MONTH]
+    let in_month = set[DAY_OF_WEEK_IN_MONTH]
+    let in_year = set[WEEK_OF_YEAR]
+    var best = set[DATE_FIELD]
+    var way = DATE_FIELD
+    if weekday != 0 {
+        for (stamp, field) in [(in_week, WEEK_OF_MONTH), (in_month, DAY_OF_WEEK_IN_MONTH)] {
+            if stamp != 0 and stamp.max(weekday) > best {
+                best = stamp.max(weekday)
+                way = field
+            }
+        }
+    }
+    if set[DAY_OF_YEAR] > best {
+        best = set[DAY_OF_YEAR]
+        way = DAY_OF_YEAR
+    }
+    if weekday != 0 and in_year != 0 and in_year.max(weekday) > best {
+        best = in_year.max(weekday)
+        way = WEEK_OF_YEAR
+    }
+    if best != 0 {
+        // Where the day of the week was last, the kind of week set last goes with it.
+        if best == weekday and way != DATE_FIELD and way != DAY_OF_YEAR {
+            let last = in_week.max(in_month).max(in_year)
+            return if last == in_week { WEEK_OF_MONTH } else if last == in_month { DAY_OF_WEEK_IN_MONTH } else { WEEK_OF_YEAR }
+        }
+        return way
+    }
+    let any = in_week.max(in_month.max(weekday)).max(in_year)
+    if any == 0 {
+        return DATE_FIELD
+    }
+    return if any == in_week { WEEK_OF_MONTH } else if any == in_year { WEEK_OF_YEAR } else { DAY_OF_WEEK_IN_MONTH }
+}
+
+fn check_ranges(vm: mut Vm, this: Ref, xs: List<i32>) ! Thrown {
+    for f in 0..FIELD_COUNT {
+        if xs[FIELD_COUNT + f] > WORKED_OUT {
+            let (low, high) = limits(f)
+            if xs[f] < low or xs[f] > high {
+                vm.put_i(this, HAS_TIME, 0)
+                fail illegal(mut vm, String(FIELD_NAMES[f]))
+            }
+        }
+    }
+}
+
+// The lowest and the highest value a field can ever have.
+fn limits(field: usize) -> (i32, i32) {
+    return match field {
+        ERA | AM_PM => (0, 1),
+        YEAR => (1, 292278994),
+        MONTH | HOUR => (0, 11),
+        WEEK_OF_YEAR => (1, 53),
+        WEEK_OF_MONTH => (0, 6),
+        DATE_FIELD => (1, 31),
+        DAY_OF_YEAR => (1, 366),
+        DAY_OF_WEEK => (1, 7),
+        DAY_OF_WEEK_IN_MONTH => (-1, 6),
+        HOUR_OF_DAY => (0, 23),
+        MINUTE | SECOND => (0, 59),
+        MILLISECOND => (0, 999),
+        ZONE_OFFSET => (-46800000, 50400000),
+        _ => (0, 7200000),
+    }
+}
+
+/// The time of a calendar in milliseconds since 1970.
+//@ java/util/Calendar.getTimeInMillis()J
+pub fn calendar_millis(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    if (try vm.get_i(this, HAS_TIME)) == 0 {
+        try work_out_time(mut vm, this)
+    }
+    return vm.peek_l(this, MILLIS)
+}
+
+fn complete(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try calendar_millis(mut vm, this)
+    if vm.peek_i(this, HAS_FIELDS) == 0 {
+        try work_out_fields(mut vm, this)
+    }
+}
+
+//@ java/util/Calendar.setTimeInMillis(J)V
+pub fn calendar_set_millis(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
+    try vm.set_l(this, MILLIS, millis)
+    vm.put_i(this, HAS_TIME, 1)
+    vm.put_i(this, HAS_FIELDS, 0)
+}
+
+//@ java/util/Calendar.getTime()Ljava/util/Date;
+pub fn calendar_time(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let millis = try calendar_millis(mut vm, this)
+    return new_date(mut vm, DATE, millis)
+}
+
+//@ java/util/Calendar.setTime(Ljava/util/Date;)V
+pub fn calendar_set_time(vm: mut Vm, this: Ref, date: Ref) ! Thrown {
+    let millis = try vm.get_l(date, 0)
+    try calendar_set_millis(mut vm, this, millis)
+}
+
+//@ java/util/Calendar.get(I)I
+pub fn calendar_get(vm: mut Vm, this: Ref, field: i32) -> i32 ! Thrown {
+    try complete(mut vm, this)
+    let at = try check_field(field)
+    return number(vm, this, at)
+}
+
+//@ java/util/Calendar.set(II)V
+pub fn calendar_set(vm: mut Vm, this: Ref, field: i32, v: i32) ! Thrown {
+    let at = try check_field(field)
+    // The other fields go on from what the time made them.
+    if (try vm.get_i(this, HAS_TIME)) != 0 and vm.peek_i(this, HAS_FIELDS) == 0 {
+        try work_out_fields(mut vm, this)
+    }
+    let when = vm.peek_i(this, COUNTER)
+    put_number(mut vm, this, at, v)
+    put_number(mut vm, this, FIELD_COUNT + at, when)
+    vm.put_i(this, COUNTER, when + 1)
+    vm.put_i(this, HAS_TIME, 0)
+    vm.put_i(this, HAS_FIELDS, 0)
+}
+
+//@ java/util/Calendar.set(III)V
+pub fn calendar_set_day(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32) ! Thrown {
+    try calendar_set(mut vm, this, 1, year)
+    try calendar_set(mut vm, this, 2, month)
+    try calendar_set(mut vm, this, 5, day)
+}
+
+//@ java/util/Calendar.set(IIIII)V
+pub fn calendar_set_minute(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, hour: i32, minute: i32) ! Thrown {
+    try calendar_set_day(mut vm, this, year, month, day)
+    try calendar_set(mut vm, this, 11, hour)
+    try calendar_set(mut vm, this, 12, minute)
+}
+
+//@ java/util/Calendar.set(IIIIII)V
+pub fn calendar_set_second(vm: mut Vm, this: Ref, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) ! Thrown {
+    try calendar_set_minute(mut vm, this, year, month, day, hour, minute)
+    try calendar_set(mut vm, this, 13, second)
+}
+
+//@ java/util/Calendar.clear()V
+pub fn calendar_clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.set_data(this, Data.Ints([0; FIELD_COUNT * 2]))
+    vm.put_i(this, HAS_TIME, 0)
+    vm.put_i(this, HAS_FIELDS, 0)
+}
+
+//@ java/util/Calendar.clear(I)V
+pub fn calendar_clear_field(vm: mut Vm, this: Ref, field: i32) ! Thrown {
+    let at = try check_field(field)
+    try vm.not_null(this)
+    if vm.peek_i(this, HAS_TIME) != 0 and vm.peek_i(this, HAS_FIELDS) == 0 {
+        try work_out_fields(mut vm, this)
+    }
+    put_number(mut vm, this, at, 0)
+    put_number(mut vm, this, FIELD_COUNT + at, 0)
+    vm.put_i(this, HAS_TIME, 0)
+    vm.put_i(this, HAS_FIELDS, 0)
+}
+
+//@ java/util/Calendar.isSet(I)Z
+pub fn calendar_is_set(vm: mut Vm, this: Ref, field: i32) -> bool ! Thrown {
+    let at = try check_field(field)
+    try vm.not_null(this)
+    if vm.peek_i(this, HAS_TIME) != 0 and vm.peek_i(this, HAS_FIELDS) == 0 {
+        try work_out_fields(mut vm, this)
+    }
+    return number(vm, this, FIELD_COUNT + at) != 0
+}
+
+// Sets the clock to `days` and `rest` of the day, by the calendar's zone.
+fn set_clock(vm: mut Vm, this: Ref, clock: i64) ! Thrown {
+    let millis = try moment_of_clock(vm, vm.peek_r(this, ZONE), clock)
+    try calendar_set_millis(mut vm, this, millis)
+}
+
+fn clock_now(vm: Vm, this: Ref) -> i64 {
+    return vm.peek_l(this, MILLIS) + i64(number(vm, this, ZONE_OFFSET)) + i64(number(vm, this, DST_OFFSET))
+}
+
+//@ java/util/Calendar.add(II)V
+pub fn calendar_add(vm: mut Vm, this: Ref, field: i32, n: i32) ! Thrown {
+    if n == 0 {
+        return
+    }
+    let at = try check_field(field)
+    if at == ERA or at >= ZONE_OFFSET {
+        let e = vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION)
+        fail Thrown.Ex(e)
+    }
+    try complete(mut vm, this)
+    let by = i64(n)
+    let clock = clock_now(vm, this)
+    if at == YEAR or at == MONTH {
+        let (year, month, day) = old_civil(clock.floor_div(DAY))
+        let total = year * 12 + i64(month) - 1 + by * (if at == YEAR { 12i64 } else { 1 })
+        let there = total.floor_div(12)
+        let in_year = i32.wrap(total.floor_mod(12)) + 1
+        let kept = day.min(month_length(there, in_year))
+        try set_clock(mut vm, this, old_days_to(there, in_year, kept) * DAY + clock.floor_mod(DAY))
+        return
+    }
+    let each: i64 = match at {
+        WEEK_OF_YEAR | WEEK_OF_MONTH | DAY_OF_WEEK_IN_MONTH => DAY * 7,
+        DATE_FIELD | DAY_OF_YEAR | DAY_OF_WEEK => DAY,
+        AM_PM => DAY / 2,
+        HOUR | HOUR_OF_DAY => 3600000,
+        MINUTE => 60000,
+        SECOND => 1000,
+        _ => 1,
+    }
+    if each >= DAY / 2 {
+        try set_clock(mut vm, this, clock + by * each)
+        return
+    }
+    // An hour later is an hour later, whatever the clocks do.
+    let millis = vm.peek_l(this, MILLIS)
+    try calendar_set_millis(mut vm, this, millis + by * each)
+}
+
+//@ java/util/Calendar.roll(IZ)V
+pub fn calendar_roll_one(vm: mut Vm, this: Ref, field: i32, up: bool) ! Thrown {
+    try calendar_roll(mut vm, this, field, if up { 1 } else { -1 })
+}
+
+// Like `add`, but no larger field changes.
+//@ java/util/Calendar.roll(II)V
+pub fn calendar_roll(vm: mut Vm, this: Ref, field: i32, n: i32) ! Thrown {
+    if n == 0 {
+        return
+    }
+    let at = try check_field(field)
+    try complete(mut vm, this)
+    let had = number(vm, this, at)
+    if at == DAY_OF_WEEK {
+        let first = vm.peek_i(this, FIRST_DAY)
+        let into = (had - first).floor_mod(7)
+        let to = (into + n).floor_mod(7)
+        try calendar_add(mut vm, this, field, to - into)
+        return
+    }
+    if at == ERA or at == WEEK_OF_YEAR or at == WEEK_OF_MONTH or at == DAY_OF_WEEK_IN_MONTH or at >= ZONE_OFFSET {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.Calendar.roll of {FIELD_NAMES[at]}")
+    }
+    let low = try calendar_least(vm, this, field)
+    let high = try calendar_most(mut vm, this, field)
+    let size = high - low + 1
+    let to = low + (had - low + n % size).floor_mod(size)
+    if at == MONTH or at == YEAR {
+        try calendar_add(mut vm, this, field, to - had)
+        return
+    }
+    let clock = clock_now(vm, this)
+    let each: i64 = match at {
+        DATE_FIELD | DAY_OF_YEAR => DAY,
+        AM_PM => DAY / 2,
+        HOUR | HOUR_OF_DAY => 3600000,
+        MINUTE => 60000,
+        SECOND => 1000,
+        _ => 1,
+    }
+    try set_clock(mut vm, this, clock + i64(to - had) * each)
+}
+
+//@ java/util/Calendar.getActualMaximum(I)I
+pub fn calendar_most(vm: mut Vm, this: Ref, field: i32) -> i32 ! Thrown {
+    let at = try check_field(field)
+    try complete(mut vm, this)
+    let (year, month, _) = old_civil(clock_now(vm, this).floor_div(DAY))
+    let first = (vm.peek_i(this, FIRST_DAY) + 5) % 7
+    let least = vm.peek_i(this, LEAST_DAYS)
+    let length = month_length(year, month)
+    return match at {
+        DATE_FIELD => length,
+        DAY_OF_YEAR => i32.wrap(old_days_to(year + 1, 1, 1) - old_days_to(year, 1, 1)),
+        WEEK_OF_MONTH => week_within(length, i32.wrap((old_days_to(year, month, length) + 3).floor_mod(7)), first, least),
+        WEEK_OF_YEAR => {
+            // The week of the last day that's still in this year's weeks.
+            var day = old_days_to(year, 12, 31)
+            while week_of_old_year(day, first, least).0 != year {
+                day -= 1
+            }
+            week_of_old_year(day, first, least).1
+        },
+        DAY_OF_WEEK_IN_MONTH => {
+            let day = number(vm, this, DATE_FIELD)
+            (day - 1) % 7 / 7 + (length - (day - 1) % 7 - 1) / 7 + 1
+        },
+        _ => limits(at).1,
+    }
+}
+
+//@ java/util/Calendar.getActualMinimum(I)I
+//@ java/util/Calendar.getMinimum(I)I
+//@ java/util/Calendar.getGreatestMinimum(I)I
+pub fn calendar_least(vm: Vm, this: Ref, field: i32) -> i32 ! Thrown {
+    let at = try check_field(field)
+    try vm.not_null(this)
+    return if at == DAY_OF_WEEK_IN_MONTH { 1 } else { limits(at).0 }
+}
+
+//@ java/util/Calendar.getMaximum(I)I
+pub fn calendar_top(vm: Vm, this: Ref, field: i32) -> i32 ! Thrown {
+    let at = try check_field(field)
+    try vm.not_null(this)
+    return limits(at).1
+}
+
+//@ java/util/Calendar.getTimeZone()Ljava/util/TimeZone;
+pub fn calendar_zone(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ZONE)
+}
+
+//@ java/util/Calendar.setTimeZone(Ljava/util/TimeZone;)V
+pub fn calendar_set_zone(vm: mut Vm, this: Ref, zone: Ref) ! Thrown {
+    try vm.not_null(zone)
+    try vm.set_r(this, ZONE, zone)
+    // The time stays, and the fields are other ones there.
+    vm.put_i(this, HAS_FIELDS, 0)
+}
+
+//@ java/util/Calendar.isLenient()Z
+pub fn calendar_lenient(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_LENIENT)) != 0
+}
+
+//@ java/util/Calendar.setLenient(Z)V
+pub fn calendar_set_lenient(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, IS_LENIENT, if on { 1 } else { 0 })
+}
+
+//@ java/util/Calendar.getFirstDayOfWeek()I
+pub fn calendar_first_day(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, FIRST_DAY)
+}
+
+//@ java/util/Calendar.setFirstDayOfWeek(I)V
+pub fn calendar_set_first_day(vm: mut Vm, this: Ref, day: i32) ! Thrown {
+    _ = try calendar_millis(mut vm, this)
+    vm.put_i(this, FIRST_DAY, day)
+    vm.put_i(this, HAS_FIELDS, 0)
+}
+
+//@ java/util/Calendar.getMinimalDaysInFirstWeek()I
+pub fn calendar_least_days(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LEAST_DAYS)
+}
+
+//@ java/util/Calendar.setMinimalDaysInFirstWeek(I)V
+pub fn calendar_set_least_days(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    _ = try calendar_millis(mut vm, this)
+    vm.put_i(this, LEAST_DAYS, n)
+    vm.put_i(this, HAS_FIELDS, 0)
+}
+
+//@ java/util/GregorianCalendar.isLeapYear(I)Z
+pub fn calendar_leap(vm: Vm, this: Ref, year: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    return if year <= 1582 { year % 4 == 0 } else { month_length(i64(year), 2) == 29 }
+}
+
+//@ java/util/Calendar.toInstant()Ljava/time/Instant;
+pub fn calendar_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let millis = try calendar_millis(mut vm, this)
+    return instant_millis(mut vm, millis)
+}
+
+//@ java/util/GregorianCalendar.toZonedDateTime()Ljava/time/ZonedDateTime;
+pub fn calendar_zoned(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let millis = try calendar_millis(mut vm, this)
+    let zone = vm.peek_r(this, ZONE)
+    let id = try zone_to_id(mut vm, zone)
+    return try zoned_at(mut vm, millis.floor_div(1000), millis.floor_mod(1000) * 1000000, id)
+}
+
+//@ java/util/GregorianCalendar.from(Ljava/time/ZonedDateTime;)Ljava/util/GregorianCalendar;
+pub fn calendar_from(vm: mut Vm, zoned: Ref) -> Ref ! Thrown {
+    let millis = (try vm.get_l(zoned, 0)) * 1000 - vm.peek_l(zoned, 2) * 1000 + vm.peek_l(zoned, 1) / 1000000
+    let id = vm.peek_r(zoned, 0)
+    let zone = try time_zone_of(mut vm, id)
+    let o = vm.new_object(GREGORIAN_CALENDAR)
+    // Its weeks are ISO's.
+    fill_calendar(mut vm, o, zone, "DE", millis)
+    return o
+}
+
+//@ java/util/Calendar.compareTo(Ljava/util/Calendar;)I
+//@ java/util/Calendar.compareTo(Ljava/lang/Object;)I
+pub fn calendar_compare(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, CALENDAR)
+    let a = try calendar_millis(mut vm, this)
+    let b = try calendar_millis(mut vm, other)
+    return compare_longs(a, b)
+}
+
+//@ java/util/Calendar.before(Ljava/lang/Object;)Z
+pub fn calendar_before(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, CALENDAR) and (try calendar_compare(mut vm, this, other)) < 0
+}
+
+//@ java/util/Calendar.after(Ljava/lang/Object;)Z
+pub fn calendar_after(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, CALENDAR) and (try calendar_compare(mut vm, this, other)) > 0
+}
+
+//@ java/util/Calendar.equals(Ljava/lang/Object;)Z
+pub fn calendar_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, CALENDAR) or (try calendar_compare(mut vm, this, other)) != 0 {
+        return false
+    }
+    for at in [IS_LENIENT, FIRST_DAY, LEAST_DAYS] {
+        if vm.peek_i(this, at) != vm.peek_i(other, at) {
+            return false
+        }
+    }
+    return try zone_equals(vm, vm.peek_r(this, ZONE), vm.peek_r(other, ZONE))
+}
+
+//@ java/util/Calendar.hashCode()I
+pub fn calendar_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let millis = try calendar_millis(mut vm, this)
+    let zone = try zone_hash(vm, vm.peek_r(this, ZONE))
+    let rest = vm.peek_i(this, IS_LENIENT) | (vm.peek_i(this, FIRST_DAY) << 1) | (vm.peek_i(this, LEAST_DAYS) << 4) | (zone << 7)
+    return rest ^ i32.wrap(millis) ^ i32.wrap(millis >> 32)
+}
+
+//@ java/util/Calendar.clone()Ljava/lang/Object;
+pub fn calendar_clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = try copied(mut vm, this)
+    let xs = numbers(vm, this)
+    vm.set_data(made, Data.Ints(xs))
+    return made
+}
+
+// A field's value as a word: styles 1 for short and 2 for whole, or with 32768 for one that stands alone.
+//@ java/util/Calendar.getDisplayName(IILjava/util/Locale;)Ljava/lang/String;
+pub fn calendar_name(vm: mut Vm, this: Ref, field: i32, style: i32, locale: Ref) -> Ref ! Thrown {
+    let at = try check_field(field)
+    let words = words_in(try language_of(vm, locale))
+    let v = try calendar_get(mut vm, this, field)
+    let alone = style & 32768 != 0
+    let width = match style & 32767 {
+        1 => Width.Short,
+        2 => Width.Whole,
+        4 => Width.Letter,
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, ""),
+    }
+    return match at {
+        MONTH => vm.new_text(words.month(v, width, alone)),
+        DAY_OF_WEEK => vm.new_text(words.day((v + 5) % 7, width)),
+        AM_PM => vm.new_text(String(if v == 0 { words.am } else { words.pm })),
+        ERA => vm.new_text(String(if v == 0 { words.bc } else { words.ad })),
+        _ => NULL,
+    }
+}
+
+/// The year a calendar's weeks count a day in.
+//@ java/util/GregorianCalendar.getWeekYear()I
+pub fn calendar_week_year(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try complete(mut vm, this)
+    let first = (vm.peek_i(this, FIRST_DAY) + 5) % 7
+    return i32.wrap(week_of_old_year(clock_now(vm, this).floor_div(DAY), first, vm.peek_i(this, LEAST_DAYS)).0)
+}

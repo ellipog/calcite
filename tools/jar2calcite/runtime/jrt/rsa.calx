@@ -1,0 +1,335 @@
+module jrt.rsa
+
+import jrt.hashes.{HashKind}
+import std.bigint.{BigInt}
+
+// RSA as PKCS #1 (RFC 8017) has it, and the files its keys are in: X.509's SubjectPublicKeyInfo and PKCS #8.
+
+pub struct PublicKey {
+    pub modulus: BigInt
+    pub exponent: BigInt
+}
+
+pub struct PrivateKey {
+    pub modulus: BigInt
+    pub public_exponent: BigInt
+    pub exponent: BigInt
+    /// The two primes, or 0 for a key that came without them.
+    pub p: BigInt
+    pub q: BigInt
+}
+
+impl PrivateKey {
+    pub fn public_key(self) -> PublicKey {
+        return PublicKey { modulus: self.modulus.copy(), exponent: self.public_exponent.copy() }
+    }
+
+    // `c` to the power of the key, by the two primes on their own, which is about four times as fast.
+    fn raise(self, c: BigInt) -> BigInt {
+        if self.p.is_zero() or self.q.is_zero() {
+            return c.mod_pow(self.exponent, self.modulus)
+        }
+        let a = c.floor_mod(self.p).mod_pow(self.exponent.floor_mod(self.p - 1), self.p)
+        let b = c.floor_mod(self.q).mod_pow(self.exponent.floor_mod(self.q - 1), self.q)
+        // The inverse of q modulo the prime p, by Fermat.
+        let turn = self.q.floor_mod(self.p).mod_pow(self.p - 2, self.p)
+        let h = ((a - b.copy()) * turn).floor_mod(self.p)
+        return b + h * self.q
+    }
+}
+
+/// How many bytes a modulus takes.
+pub fn size_of(modulus: BigInt) -> usize {
+    return usize.wrap((modulus.bit_len() + 7) / 8)
+}
+
+fn sized(n: BigInt, len: usize) -> List<u8> {
+    let digits = n.to_bytes_be()
+    var out: List<u8> = []
+    for _ in digits.len()..len {
+        out.push(0)
+    }
+    out.extend(digits)
+    return out
+}
+
+// The start of a signature's text: the hash's name in DER.
+fn hash_prefix(hash: HashKind) -> List<u8> {
+    let id: List<u8> = match hash {
+        Md5 => [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x05],
+        Sha1 => [0x2B, 0x0E, 0x03, 0x02, 0x1A],
+        _ => [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, match hash {
+            Sha256 => 1,
+            Sha384 => 2,
+            Sha512 => 3,
+            Sha224 => 4,
+            Sha3At224 => 7,
+            Sha3At256 => 8,
+            Sha3At384 => 9,
+            _ => 10,
+        }],
+    }
+    return sequence([tagged(6, id), tagged(5, [])])
+}
+
+// What's signed: the hash after `00 01 FF … 00`, as long as the key.
+fn signed_text(hash: HashKind, message: List<u8>, len: usize) -> List<u8>? {
+    let inner = sequence([hash_prefix(hash), tagged(4, hash.digest(message))])
+    if len < inner.len() + 11 {
+        return none
+    }
+    var out: List<u8> = [0, 1]
+    for _ in 0..len - inner.len() - 3 {
+        out.push(0xFF)
+    }
+    out.push(0)
+    out.extend(inner)
+    return some(out)
+}
+
+/// `SHA256withRSA` and the like, or none if the key is too short for the hash.
+pub fn sign(key: PrivateKey, hash: HashKind, message: List<u8>) -> List<u8>? {
+    let len = size_of(key.modulus)
+    let text = signed_text(hash, message, len) else return none
+    return some(sized(key.raise(BigInt.from_bytes_be(text)), len))
+}
+
+pub fn verify(key: PublicKey, hash: HashKind, message: List<u8>, signature: List<u8>) -> bool {
+    let len = size_of(key.modulus)
+    let s = BigInt.from_bytes_be(signature)
+    if signature.len() != len or s >= key.modulus {
+        return false
+    }
+    let text = signed_text(hash, message, len) else return false
+    return sized(s.mod_pow(key.exponent, key.modulus), len) == text
+}
+
+/// Encrypts with PKCS #1's padding, whose `filler` is random and has no zeros, or none if it's too long.
+pub fn encrypt(key: PublicKey, message: List<u8>, filler: List<u8>) -> List<u8>? {
+    let len = size_of(key.modulus)
+    if message.len() + 11 > len or filler.len() != len - message.len() - 3 {
+        return none
+    }
+    var text: List<u8> = [0, 2]
+    text.extend(filler)
+    text.push(0)
+    text.extend(message)
+    return some(sized(BigInt.from_bytes_be(text).mod_pow(key.exponent, key.modulus), len))
+}
+
+/// What `encrypt` was given, or none if this isn't something it made.
+pub fn decrypt(key: PrivateKey, bytes: List<u8>) -> List<u8>? {
+    let len = size_of(key.modulus)
+    let c = BigInt.from_bytes_be(bytes)
+    if bytes.len() != len or c >= key.modulus {
+        return none
+    }
+    return unpadded(sized(key.raise(c), len), 2)
+}
+
+// What stands after the padding of a block of `kind`.
+fn unpadded(text: List<u8>, kind: u8) -> List<u8>? {
+    if text.len() < 11 or text[0] != 0 or text[1] != kind {
+        return none
+    }
+    var at: usize = 2
+    while at < text.len() and text[at] != 0 {
+        at += 1
+    }
+    return if at < 10 or at == text.len() { none } else { some(text[at + 1..]) }
+}
+
+/// Encrypting with a private key, which a public one undoes: a signature without a hash.
+pub fn encrypt_private(key: PrivateKey, message: List<u8>) -> List<u8>? {
+    let len = size_of(key.modulus)
+    if message.len() + 11 > len {
+        return none
+    }
+    var text: List<u8> = [0, 1]
+    for _ in 0..len - message.len() - 3 {
+        text.push(0xFF)
+    }
+    text.push(0)
+    text.extend(message)
+    return some(sized(key.raise(BigInt.from_bytes_be(text)), len))
+}
+
+pub fn decrypt_public(key: PublicKey, bytes: List<u8>) -> List<u8>? {
+    let len = size_of(key.modulus)
+    let c = BigInt.from_bytes_be(bytes)
+    if bytes.len() != len or c >= key.modulus {
+        return none
+    }
+    return unpadded(sized(c.mod_pow(key.exponent, key.modulus), len), 1)
+}
+
+/// A key from two primes, or none if they don't go with the exponent 65537.
+pub fn from_primes(p: BigInt, q: BigInt) -> PrivateKey? {
+    let e = BigInt.from(65537)
+    let one = BigInt.from(1)
+    let a = p - 1
+    let b = q - 1
+    let all = a * b / a.gcd(b)
+    if p == q or e.gcd(all) != one {
+        return none
+    }
+    // Euclid's way to the number that times e is 1 modulo `all`.
+    var r = all.copy()
+    var next = e.copy()
+    var x = BigInt.zero()
+    var y = one
+    while not next.is_zero() {
+        let (d, rest) = r.div_rem(next)
+        let z = x - d * y
+        r = next
+        next = rest
+        x = y
+        y = z
+    }
+    return some(PrivateKey { modulus: p * q, public_exponent: e, exponent: x.floor_mod(all), p: p.copy(), q: q.copy() })
+}
+
+// DER, as much as keys take.
+
+fn tagged(tag: u8, body: List<u8>) -> List<u8> {
+    var out: List<u8> = [tag]
+    if body.len() < 128 {
+        out.push(u8.wrap(body.len()))
+    } else {
+        var len: List<u8> = []
+        var n = body.len()
+        while n > 0 {
+            len.insert(0, u8.wrap(n))
+            n /= 256
+        }
+        out.push(0x80 | u8.wrap(len.len()))
+        out.extend(len)
+    }
+    out.extend(body)
+    return out
+}
+
+fn sequence(parts: List<List<u8>>) -> List<u8> {
+    var body: List<u8> = []
+    for p in parts {
+        body.extend(p)
+    }
+    return tagged(0x30, body)
+}
+
+fn integer(n: BigInt) -> List<u8> {
+    var bytes = n.to_bytes_be()
+    // A first bit of one would make it negative.
+    if bytes.is_empty() or bytes[0] >= 0x80 {
+        bytes.insert(0, 0)
+    }
+    return tagged(2, bytes)
+}
+
+// `rsaEncryption`.
+fn rsa_id() -> List<u8> {
+    return sequence([tagged(6, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]), tagged(5, [])])
+}
+
+/// A public key as `getEncoded()` gives it, X.509's SubjectPublicKeyInfo.
+pub fn write_public(key: PublicKey) -> List<u8> {
+    var bits: List<u8> = [0]
+    bits.extend(sequence([integer(key.modulus), integer(key.exponent)]))
+    return sequence([rsa_id(), tagged(3, bits)])
+}
+
+/// A private key as `getEncoded()` gives it, PKCS #8.
+pub fn write_private(key: PrivateKey) -> List<u8> {
+    let zero = BigInt.zero()
+    let has_primes = not key.p.is_zero()
+    let dp = if has_primes { key.exponent.floor_mod(key.p - 1) } else { zero.copy() }
+    let dq = if has_primes { key.exponent.floor_mod(key.q - 1) } else { zero.copy() }
+    let turn = if has_primes { key.q.floor_mod(key.p).mod_pow(key.p - 2, key.p) } else { zero.copy() }
+    let inner = sequence([integer(zero), integer(key.modulus), integer(key.public_exponent), integer(key.exponent), integer(key.p), integer(key.q), integer(dp), integer(dq), integer(turn)])
+    return sequence([integer(zero), rsa_id(), tagged(4, inner)])
+}
+
+struct Der {
+    bytes: List<u8>
+    at: usize
+}
+
+impl Der {
+    // The body of the next value, if it has this tag.
+    fn next(mut self, tag: u8) -> Der? {
+        if self.at + 2 > self.bytes.len() or self.bytes[self.at] != tag {
+            return none
+        }
+        var len = usize(self.bytes[self.at + 1])
+        var from = self.at + 2
+        if len >= 0x80 {
+            let count = len & 0x7F
+            if count == 0 or count > 4 or from + count > self.bytes.len() {
+                return none
+            }
+            len = 0
+            for i in 0..count {
+                len = len * 256 + usize(self.bytes[from + i])
+            }
+            from += count
+        }
+        if len > self.bytes.len() - from {
+            return none
+        }
+        self.at = from + len
+        return some(Der { bytes: self.bytes[from..from + len], at: 0 })
+    }
+
+    fn integer(mut self) -> BigInt? {
+        let body = self.next(2) else return none
+        return some(BigInt.from_bytes_be(body.bytes))
+    }
+
+    // Steps over the algorithm's name, if it's RSA's.
+    fn is_rsa(mut self) -> bool {
+        var id = self.next(0x30) else return false
+        let name = id.next(6) else return false
+        return name.bytes == [0x2Au8, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+    }
+}
+
+/// The key in an X.509 SubjectPublicKeyInfo, or none if it isn't an RSA one.
+pub fn read_public(der: List<u8>) -> PublicKey? {
+    var whole = Der { bytes: der.copy(), at: 0 }
+    var info = whole.next(0x30) else return none
+    if not info.is_rsa() {
+        return none
+    }
+    let bits = info.next(3) else return none
+    if bits.bytes.is_empty() {
+        return none
+    }
+    var inside = Der { bytes: bits.bytes[1..], at: 0 }
+    var key = inside.next(0x30) else return none
+    let n = key.integer() else return none
+    let e = key.integer() else return none
+    return if n.is_zero() or e.is_zero() { none } else { some(PublicKey { modulus: n, exponent: e }) }
+}
+
+/// The key in a PKCS #8 file's bytes, or none if it isn't an RSA one.
+pub fn read_private(der: List<u8>) -> PrivateKey? {
+    var whole = Der { bytes: der.copy(), at: 0 }
+    var info = whole.next(0x30) else return none
+    _ = info.integer() ?? return_zero()
+    if not info.is_rsa() {
+        return none
+    }
+    var text = info.next(4) else return none
+    var key = text.next(0x30) else return none
+    _ = key.integer() ?? return_zero()
+    let n = key.integer() else return none
+    let e = key.integer() else return none
+    let d = key.integer() else return none
+    let p = key.integer() ?? BigInt.zero()
+    let q = key.integer() ?? BigInt.zero()
+    return if n.is_zero() or d.is_zero() { none } else { some(PrivateKey { modulus: n, public_exponent: e, exponent: d, p: p, q: q }) }
+}
+
+fn return_zero() -> BigInt {
+    return BigInt.zero()
+}

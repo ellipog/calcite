@@ -1,0 +1,3460 @@
+module jrt.moments
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.calendar.{BILLION, Civil, DAY, civil, days_to, fraction_in_threes, iso_date, iso_time, month_length, offset_text, two}
+import jrt.classes.{ARITHMETIC_EXCEPTION, CHRONO_FIELD, CHRONO_UNIT, CLOCK, DATE_TIME_EXCEPTION, DATE_TIME_PARSE_EXCEPTION, DAY_OF_WEEK, DAY_OF_WEEK_ARRAY, DEFAULT_ZONE, DURATION, FIXED_ADJUSTER, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, INSTANT, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, MONTH, MONTH_ARRAY, MONTH_DAY, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OFFSET_DATE_TIME, OFFSET_TIME, PARSED, PERIOD, TIME_LINE_ORDER, UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, VALUE_RANGE, WEEK_FIELD, YEAR, YEAR_MONTH, ZONED_DATE_TIME, ZONE_ID, ZONE_OFFSET, ZONE_OFFSET_TRANSITION, ZONE_RULES, ZONE_RULES_EXCEPTION}
+import jrt.lang.{library_enum}
+import jrt.object.{new_table, table_put, text_of}
+import jrt.times.{moved, new_duration, pair, read_pair}
+import jrt.vm.{Vm, compare_longs}
+import jrt.weeks
+import jrt.zones
+
+// `java.time`'s moments, dates and times. Each has two numbers, seconds and the nanoseconds past them: an
+// `Instant` since 1970, a `LocalDate` and the ones with a time as a clock in UTC would show them, and a
+// `LocalTime` since midnight. An `OffsetDateTime` has its offset as well, and a `ZonedDateTime` its zone
+// and the offset there, so nearly everything is one function for all of them.
+
+const SECONDS: usize = 0
+const NANOS: usize = 1
+/// A `ZonedDateTime`'s offset.
+const AHEAD: usize = 2
+/// Its zone, or an `OffsetDateTime`'s offset.
+const WHERE: usize = 0
+
+/// One of them, taken apart.
+pub struct Parts {
+    pub class: i32
+    /// By its own clock, but for an `Instant`.
+    pub seconds: i64
+    pub nano: i64
+    pub offset: i32
+    pub zone: Ref
+}
+
+impl Parts {
+    pub fn has_date(self) -> bool {
+        return self.class == LOCAL_DATE or self.class == LOCAL_DATE_TIME or self.class == OFFSET_DATE_TIME or self.class == ZONED_DATE_TIME
+    }
+
+    pub fn has_time(self) -> bool {
+        return self.class == LOCAL_TIME or self.class == LOCAL_DATE_TIME or self.has_offset()
+    }
+
+    pub fn has_offset(self) -> bool {
+        return self.class == OFFSET_DATE_TIME or self.class == ZONED_DATE_TIME or self.class == OFFSET_TIME
+    }
+
+    pub fn has_moment(self) -> bool {
+        return self.class == INSTANT or (self.has_offset() and self.class != OFFSET_TIME)
+    }
+
+    pub fn moment(self) -> i64 {
+        return self.seconds - i64(self.offset)
+    }
+
+    pub fn civil(self) -> Civil {
+        return civil(self.seconds, self.nano)
+    }
+}
+
+pub fn is_moment(class: i32) -> bool {
+    return class == INSTANT or class == LOCAL_DATE or class == LOCAL_TIME or class == LOCAL_DATE_TIME or class == OFFSET_DATE_TIME or class == ZONED_DATE_TIME or class == OFFSET_TIME
+}
+
+pub fn parts_of(vm: mut Vm, o: Ref) -> Parts ! Thrown {
+    let class = try vm.class_of(o)
+    // Less than a date is kept as the first day it can be, and `value_in` knows what there is of it.
+    let first = match class {
+        YEAR | YEAR_MONTH => some(vm.peek_l(o, SECONDS)),
+        MONTH_DAY => some(days_to(2000, vm.peek_i(o, 0), vm.peek_i(o, 1)) * DAY),
+        MONTH => some(days_to(2000, vm.peek_i(o, 0) + 1, 1) * DAY),
+        DAY_OF_WEEK => some((i64(vm.peek_i(o, 0)) + 4) * DAY),
+        _ => none,
+    }
+    if let seconds = first {
+        return Parts { class: class, seconds: seconds, nano: 0, offset: 0, zone: NULL }
+    }
+    if not is_moment(class) {
+        let name = vm.class_name(class)
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.time with a {name}")
+    }
+    var p = Parts { class: class, seconds: vm.peek_l(o, SECONDS), nano: vm.peek_l(o, NANOS), offset: 0, zone: NULL }
+    if class == ZONED_DATE_TIME {
+        p.offset = vm.peek_i(o, AHEAD)
+        p.zone = vm.peek_r(o, WHERE)
+    } else if class == OFFSET_DATE_TIME or class == OFFSET_TIME {
+        p.zone = vm.peek_r(o, WHERE)
+        p.offset = vm.peek_i(p.zone, 0)
+    }
+    return p
+}
+
+const FIRST: i64 = -31557014167219200
+const LAST: i64 = 31556889864403199
+
+/// An object for what `p` says. A `ZonedDateTime`'s offset has to be right already.
+pub fn new_moment(vm: mut Vm, p: Parts) -> Ref ! Thrown {
+    if p.class != LOCAL_TIME and p.class != OFFSET_TIME and (p.seconds < FIRST or p.seconds > LAST) {
+        if p.class == INSTANT {
+            fail bad(mut vm, "Instant exceeds minimum or maximum instant")
+        }
+        fail bad(mut vm, "Invalid value for Year (valid values -999999999 - 999999999): {civil(p.seconds, 0).year}")
+    }
+    let o = pair(mut vm, p.class, p.seconds, p.nano)
+    if p.class == ZONED_DATE_TIME {
+        vm.put_i(o, AHEAD, p.offset)
+        vm.put_r(o, WHERE, p.zone)
+    } else if p.class == OFFSET_DATE_TIME or p.class == OFFSET_TIME {
+        vm.put_r(o, WHERE, p.zone)
+    }
+    return o
+}
+
+pub fn bad(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(DATE_TIME_EXCEPTION, message)
+}
+
+fn unsupported(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, message)
+}
+
+fn too_far(vm: mut Vm) -> Thrown {
+    return vm.raise(ARITHMETIC_EXCEPTION, "long overflow")
+}
+
+// Checks, with Java's messages.
+
+pub fn check_part(vm: mut Vm, name: String, v: i64, low: i64, high: i64) ! Thrown {
+    if v < low or v > high {
+        let (most_low, least_high) = inner_range(name, low, high)
+        fail bad(mut vm, "Invalid value for {name} (valid values {range_shown(low, most_low, least_high, high)}): {v}")
+    }
+}
+
+/// The highest a field's lowest value can be, and the lowest its highest can: not every month has 31 days.
+pub fn inner_range(name: String, low: i64, high: i64) -> (i64, i64) {
+    let words = name.split("[")
+    return match words[0] {
+        "DayOfMonth" => (low, 28),
+        "DayOfYear" => (low, 365),
+        "AlignedWeekOfMonth" => (low, 4),
+        "YearOfEra" => (low, 999999999),
+        "WeekOfMonth" => (1, 4),
+        "WeekOfYear" => (1, 52),
+        "WeekOfWeekBasedYear" => (low, 52),
+        "DayOfQuarter" => (low, 90),
+        _ => (low, high),
+    }
+}
+
+pub fn range_shown(low: i64, most_low: i64, least_high: i64, high: i64) -> String {
+    let from = if low == most_low { String() } else { "/{most_low}" }
+    let to = if least_high == high { String() } else { "{least_high}/" }
+    return "{low}{from} - {to}{high}"
+}
+
+pub fn check_date(vm: mut Vm, year: i64, month: i64, day: i64) ! Thrown {
+    try check_part(mut vm, "Year", year, -999999999, 999999999)
+    try check_part(mut vm, "MonthOfYear", month, 1, 12)
+    try check_part(mut vm, "DayOfMonth", day, 1, 31)
+    if day > i64(month_length(year, i32.wrap(month))) {
+        if day == 29 {
+            fail bad(mut vm, "Invalid date 'February 29' as '{year}' is not a leap year")
+        }
+        fail bad(mut vm, "Invalid date '{MONTHS[usize.wrap(month - 1)]} {day}'")
+    }
+}
+
+fn check_time(vm: mut Vm, hour: i32, minute: i32, second: i32, nano: i32) ! Thrown {
+    try check_part(mut vm, "HourOfDay", i64(hour), 0, 23)
+    try check_part(mut vm, "MinuteOfHour", i64(minute), 0, 59)
+    try check_part(mut vm, "SecondOfMinute", i64(second), 0, 59)
+    try check_part(mut vm, "NanoOfSecond", i64(nano), 0, 999999999)
+}
+
+fn date_seconds(vm: mut Vm, year: i32, month: i32, day: i32) -> i64 ! Thrown {
+    try check_date(mut vm, i64(year), i64(month), i64(day))
+    return days_to(i64(year), month, day) * DAY
+}
+
+fn time_seconds(vm: mut Vm, hour: i32, minute: i32, second: i32, nano: i32) -> i64 ! Thrown {
+    try check_time(mut vm, hour, minute, second, nano)
+    return i64(hour) * 3600 + i64(minute) * 60 + i64(second)
+}
+
+// `DayOfWeek` and `Month`.
+
+const DAYS: [str; 7] = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
+const MONTHS: [str; 12] = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
+
+/// A `DayOfWeek`, from 0 for Monday.
+pub fn weekday_at(vm: mut Vm, at: i32) -> Ref {
+    return library_enum(mut vm, DAY_OF_WEEK, at, String(DAYS[usize.wrap(at)]))
+}
+
+/// A `Month`, from 0 for January.
+pub fn month_at(vm: mut Vm, at: i32) -> Ref {
+    return library_enum(mut vm, MONTH, at, String(MONTHS[usize.wrap(at)]))
+}
+
+//@ java/time/DayOfWeek.*:Ljava/time/DayOfWeek;
+pub fn weekday_constant(vm: mut Vm, name: String) -> Ref {
+    return weekday_at(mut vm, i32.wrap(DAYS.position(|d| name == d) ?? 0))
+}
+
+//@ java/time/Month.*:Ljava/time/Month;
+pub fn month_constant(vm: mut Vm, name: String) -> Ref {
+    return month_at(mut vm, i32.wrap(MONTHS.position(|m| name == m) ?? 0))
+}
+
+//@ java/time/DayOfWeek.values()[Ljava/time/DayOfWeek;
+pub fn weekdays(vm: mut Vm) -> Ref {
+    var all: List<Ref> = []
+    for i in 0..7 {
+        all.push(weekday_at(mut vm, i))
+    }
+    return vm.new_array_of(DAY_OF_WEEK_ARRAY, all)
+}
+
+//@ java/time/Month.values()[Ljava/time/Month;
+pub fn months(vm: mut Vm) -> Ref {
+    var all: List<Ref> = []
+    for i in 0..12 {
+        all.push(month_at(mut vm, i))
+    }
+    return vm.new_array_of(MONTH_ARRAY, all)
+}
+
+fn enum_name(vm: mut Vm, name: Ref) -> String ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Name is null")
+    }
+    return try vm.text(name)
+}
+
+//@ java/time/DayOfWeek.valueOf(Ljava/lang/String;)Ljava/time/DayOfWeek;
+pub fn weekday_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try enum_name(mut vm, name)
+    let at = DAYS.position(|d| text == d) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant java.time.DayOfWeek.{text}")
+    return weekday_at(mut vm, i32.wrap(at))
+}
+
+//@ java/time/Month.valueOf(Ljava/lang/String;)Ljava/time/Month;
+pub fn month_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try enum_name(mut vm, name)
+    let at = MONTHS.position(|m| text == m) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant java.time.Month.{text}")
+    return month_at(mut vm, i32.wrap(at))
+}
+
+//@ java/time/DayOfWeek.of(I)Ljava/time/DayOfWeek;
+pub fn weekday_of(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    if n < 1 or n > 7 {
+        fail bad(mut vm, "Invalid value for DayOfWeek: {n}")
+    }
+    return weekday_at(mut vm, n - 1)
+}
+
+//@ java/time/Month.of(I)Ljava/time/Month;
+pub fn month_of(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    if n < 1 or n > 12 {
+        fail bad(mut vm, "Invalid value for MonthOfYear: {n}")
+    }
+    return month_at(mut vm, n - 1)
+}
+
+//@ java/time/DayOfWeek.getValue()I
+//@ java/time/Month.getValue()I
+pub fn enum_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, 0)) + 1
+}
+
+//@ java/time/DayOfWeek.plus(J)Ljava/time/DayOfWeek;
+pub fn weekday_plus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let at = i64(try vm.get_i(this, 0)) + n.floor_mod(7)
+    return weekday_at(mut vm, i32.wrap(at % 7))
+}
+
+//@ java/time/DayOfWeek.minus(J)Ljava/time/DayOfWeek;
+pub fn weekday_minus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try weekday_plus(mut vm, this, -(n % 7))
+}
+
+//@ java/time/Month.plus(J)Ljava/time/Month;
+pub fn month_plus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let at = i64(try vm.get_i(this, 0)) + n.floor_mod(12)
+    return month_at(mut vm, i32.wrap(at % 12))
+}
+
+//@ java/time/Month.minus(J)Ljava/time/Month;
+pub fn month_minus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try month_plus(mut vm, this, -(n % 12))
+}
+
+//@ java/time/Month.length(Z)I
+pub fn month_days(vm: Vm, this: Ref, leap: bool) -> i32 ! Thrown {
+    return month_length(if leap { 2000 } else { 2001 }, (try vm.get_i(this, 0)) + 1)
+}
+
+//@ java/time/Month.maxLength()I
+pub fn month_most(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try month_days(vm, this, true)
+}
+
+//@ java/time/Month.minLength()I
+pub fn month_least(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try month_days(vm, this, false)
+}
+
+//@ java/time/Month.firstDayOfYear(Z)I
+pub fn month_first_day(vm: Vm, this: Ref, leap: bool) -> i32 ! Thrown {
+    let year: i64 = if leap { 2000 } else { 2001 }
+    return i32.wrap(days_to(year, (try vm.get_i(this, 0)) + 1, 1) - days_to(year, 1, 1)) + 1
+}
+
+//@ java/time/Month.firstMonthOfQuarter()Ljava/time/Month;
+pub fn month_quarter(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return month_at(mut vm, at / 3 * 3)
+}
+
+//@ java/time/DayOfWeek.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/DayOfWeek;
+pub fn weekday_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    if vm.is_a(o, DAY_OF_WEEK) {
+        return o
+    }
+    return try get_weekday(mut vm, o)
+}
+
+//@ java/time/Month.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/Month;
+pub fn month_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    if vm.is_a(o, MONTH) {
+        return o
+    }
+    return try get_month(mut vm, o)
+}
+
+// `ChronoUnit` and `ChronoField`, by their places in the enums.
+
+pub const UNIT_NANOS: i32 = 0
+pub const UNIT_SECONDS: i32 = 3
+pub const UNIT_MINUTES: i32 = 4
+pub const UNIT_HOURS: i32 = 5
+pub const UNIT_HALF_DAYS: i32 = 6
+pub const UNIT_DAYS: i32 = 7
+pub const UNIT_WEEKS: i32 = 8
+pub const UNIT_MONTHS: i32 = 9
+pub const UNIT_YEARS: i32 = 10
+const UNIT_ERAS: i32 = 14
+const UNIT_FOREVER: i32 = 15
+const UNITS: [str; 16] = ["NANOS", "MICROS", "MILLIS", "SECONDS", "MINUTES", "HOURS", "HALF_DAYS", "DAYS", "WEEKS", "MONTHS", "YEARS", "DECADES", "CENTURIES", "MILLENNIA", "ERAS", "FOREVER"]
+const UNIT_TEXTS: [str; 16] = ["Nanos", "Micros", "Millis", "Seconds", "Minutes", "Hours", "HalfDays", "Days", "Weeks", "Months", "Years", "Decades", "Centuries", "Millennia", "Eras", "Forever"]
+/// Each unit's length in seconds, 0 for those shorter than one.
+const UNIT_LENGTHS: [i64; 16] = [0, 0, 0, 1, 60, 3600, 43200, 86400, 604800, 2629746, 31556952, 315569520, 3155695200, 31556952000, 31556952000000000, 9223372036854775807]
+
+pub const NANO_OF_SECOND: i32 = 0
+pub const NANO_OF_DAY: i32 = 1
+pub const MICRO_OF_SECOND: i32 = 2
+pub const MICRO_OF_DAY: i32 = 3
+pub const MILLI_OF_SECOND: i32 = 4
+pub const MILLI_OF_DAY: i32 = 5
+pub const SECOND_OF_MINUTE: i32 = 6
+pub const SECOND_OF_DAY: i32 = 7
+pub const MINUTE_OF_HOUR: i32 = 8
+pub const MINUTE_OF_DAY: i32 = 9
+pub const HOUR_OF_AMPM: i32 = 10
+pub const CLOCK_HOUR_OF_AMPM: i32 = 11
+pub const HOUR_OF_DAY: i32 = 12
+pub const CLOCK_HOUR_OF_DAY: i32 = 13
+pub const AMPM_OF_DAY: i32 = 14
+pub const DAY_OF_WEEK_FIELD: i32 = 15
+pub const DAY_OF_MONTH: i32 = 18
+pub const DAY_OF_YEAR: i32 = 19
+pub const EPOCH_DAY: i32 = 20
+pub const ALIGNED_WEEK_OF_MONTH: i32 = 21
+pub const MONTH_OF_YEAR: i32 = 23
+pub const PROLEPTIC_MONTH: i32 = 24
+pub const YEAR_OF_ERA: i32 = 25
+pub const YEAR_FIELD: i32 = 26
+pub const ERA: i32 = 27
+pub const INSTANT_SECONDS: i32 = 28
+pub const OFFSET_SECONDS: i32 = 29
+const FIELDS: [str; 30] = [
+    "NANO_OF_SECOND", "NANO_OF_DAY", "MICRO_OF_SECOND", "MICRO_OF_DAY", "MILLI_OF_SECOND", "MILLI_OF_DAY", "SECOND_OF_MINUTE",
+    "SECOND_OF_DAY", "MINUTE_OF_HOUR", "MINUTE_OF_DAY", "HOUR_OF_AMPM", "CLOCK_HOUR_OF_AMPM", "HOUR_OF_DAY", "CLOCK_HOUR_OF_DAY",
+    "AMPM_OF_DAY", "DAY_OF_WEEK", "ALIGNED_DAY_OF_WEEK_IN_MONTH", "ALIGNED_DAY_OF_WEEK_IN_YEAR", "DAY_OF_MONTH", "DAY_OF_YEAR",
+    "EPOCH_DAY", "ALIGNED_WEEK_OF_MONTH", "ALIGNED_WEEK_OF_YEAR", "MONTH_OF_YEAR", "PROLEPTIC_MONTH", "YEAR_OF_ERA", "YEAR", "ERA",
+    "INSTANT_SECONDS", "OFFSET_SECONDS",
+]
+pub const FIELD_TEXTS: [str; 30] = [
+    "NanoOfSecond", "NanoOfDay", "MicroOfSecond", "MicroOfDay", "MilliOfSecond", "MilliOfDay", "SecondOfMinute", "SecondOfDay",
+    "MinuteOfHour", "MinuteOfDay", "HourOfAmPm", "ClockHourOfAmPm", "HourOfDay", "ClockHourOfDay", "AmPmOfDay", "DayOfWeek",
+    "AlignedDayOfWeekInMonth", "AlignedDayOfWeekInYear", "DayOfMonth", "DayOfYear", "EpochDay", "AlignedWeekOfMonth",
+    "AlignedWeekOfYear", "MonthOfYear", "ProlepticMonth", "YearOfEra", "Year", "Era", "InstantSeconds", "OffsetSeconds",
+]
+
+/// The lowest and the highest value of a field.
+pub fn field_range(field: i32) -> (i64, i64) {
+    if field >= 1000 {
+        return weeks.range_for(field)
+    }
+    return match field {
+        NANO_OF_SECOND => (0, 999999999),
+        NANO_OF_DAY => (0, 86399999999999),
+        MICRO_OF_SECOND => (0, 999999),
+        MICRO_OF_DAY => (0, 86399999999),
+        MILLI_OF_SECOND => (0, 999),
+        MILLI_OF_DAY => (0, 86399999),
+        SECOND_OF_MINUTE | MINUTE_OF_HOUR => (0, 59),
+        SECOND_OF_DAY => (0, 86399),
+        MINUTE_OF_DAY => (0, 1439),
+        HOUR_OF_AMPM => (0, 11),
+        CLOCK_HOUR_OF_AMPM | MONTH_OF_YEAR => (1, 12),
+        HOUR_OF_DAY => (0, 23),
+        CLOCK_HOUR_OF_DAY => (1, 24),
+        AMPM_OF_DAY | ERA => (0, 1),
+        DAY_OF_WEEK_FIELD | 16 | 17 => (1, 7),
+        DAY_OF_MONTH => (1, 31),
+        DAY_OF_YEAR => (1, 366),
+        EPOCH_DAY => (-365243219162, 365241780471),
+        ALIGNED_WEEK_OF_MONTH => (1, 5),
+        22 => (1, 53),
+        PROLEPTIC_MONTH => (-11999999988, 11999999999),
+        YEAR_OF_ERA => (1, 1000000000),
+        YEAR_FIELD => (-999999999, 999999999),
+        OFFSET_SECONDS => (-64800, 64800),
+        _ => (i64.MIN, i64.MAX),
+    }
+}
+
+//@ java/time/temporal/ChronoUnit.*:Ljava/time/temporal/ChronoUnit;
+pub fn unit_constant(vm: mut Vm, name: String) -> Ref {
+    let at = UNITS.position(|u| name == u) ?? 0
+    return library_enum(mut vm, CHRONO_UNIT, i32.wrap(at), name)
+}
+
+//@ java/time/temporal/ChronoUnit.valueOf(Ljava/lang/String;)Ljava/time/temporal/ChronoUnit;
+pub fn unit_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try enum_name(mut vm, name)
+    if not UNITS.any(|u| text == u) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant java.time.temporal.ChronoUnit.{text}")
+    }
+    return unit_constant(mut vm, text)
+}
+
+//@ java/time/temporal/ChronoField.*:Ljava/time/temporal/ChronoField;
+pub fn field_constant(vm: mut Vm, name: String) -> Ref {
+    let at = FIELDS.position(|f| name == f) ?? 0
+    return library_enum(mut vm, CHRONO_FIELD, i32.wrap(at), name)
+}
+
+pub fn field_at(vm: mut Vm, at: i32) -> Ref {
+    return library_enum(mut vm, CHRONO_FIELD, at, String(FIELDS[usize.wrap(at)]))
+}
+
+//@ java/time/temporal/ChronoUnit.toString()Ljava/lang/String;
+pub fn unit_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return vm.new_text(String(UNIT_TEXTS[usize.wrap(at)]))
+}
+
+//@ java/time/temporal/ChronoField.toString()Ljava/lang/String;
+pub fn field_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return vm.new_text(String(FIELD_TEXTS[usize.wrap(at)]))
+}
+
+/// The place of a `TemporalUnit` in `ChronoUnit`.
+pub fn unit_of(vm: mut Vm, unit: Ref) -> i32 ! Thrown {
+    if not vm.is_a(unit, CHRONO_UNIT) {
+        try vm.not_null(unit)
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.time with a TemporalUnit that isn't a ChronoUnit")
+    }
+    return vm.peek_i(unit, 0)
+}
+
+pub fn field_of(vm: mut Vm, field: Ref) -> i32 ! Thrown {
+    if not vm.is_a(field, CHRONO_FIELD) and not vm.is_a(field, WEEK_FIELD) {
+        try vm.not_null(field)
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.time with a TemporalField of the plugin's own")
+    }
+    return vm.peek_i(field, 0)
+}
+
+/// The name Java shows a field by.
+pub fn field_name(field: i32) -> String {
+    return if field >= 1000 { weeks.name_of(field) } else { String(FIELD_TEXTS[usize.wrap(field)]) }
+}
+
+/// What Java says is missing for it: a week needs the day of the week first.
+pub fn missing_name(field: i32) -> String {
+    return if field >= 1000 and field < weeks.QUARTER_FIELD { "DayOfWeek" } else { field_name(field) }
+}
+
+//@ java/time/temporal/ChronoUnit.getDuration()Ljava/time/Duration;
+pub fn unit_duration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    let nanos: i64 = match at {
+        0 => 1,
+        1 => 1000,
+        2 => 1000000,
+        UNIT_FOREVER => 999999999,
+        _ => 0,
+    }
+    return new_duration(mut vm, UNIT_LENGTHS[usize.wrap(at)], nanos)
+}
+
+//@ java/time/temporal/ChronoUnit.isDateBased()Z
+pub fn unit_is_date(vm: Vm, this: Ref) -> bool ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return at >= UNIT_DAYS and at != UNIT_FOREVER
+}
+
+//@ java/time/temporal/ChronoUnit.isTimeBased()Z
+pub fn unit_is_time(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) < UNIT_DAYS
+}
+
+//@ java/time/temporal/ChronoField.isDateBased()Z
+pub fn field_is_date(vm: Vm, this: Ref) -> bool ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return at >= DAY_OF_WEEK_FIELD and at <= ERA
+}
+
+//@ java/time/temporal/ChronoField.isTimeBased()Z
+pub fn field_is_time(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) < DAY_OF_WEEK_FIELD
+}
+
+//@ java/time/temporal/ChronoField.range()Ljava/time/temporal/ValueRange;
+pub fn field_whole_range(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return range_of_field(mut vm, at)
+}
+
+//@ java/time/temporal/ChronoField.checkValidValue(J)J
+pub fn field_check(vm: mut Vm, this: Ref, v: i64) -> i64 ! Thrown {
+    let at = try vm.get_i(this, 0)
+    let (low, high) = field_range(at)
+    try check_part(mut vm, field_name(at), v, low, high)
+    return v
+}
+
+pub fn new_range(vm: mut Vm, low: i64, high: i64) -> Ref {
+    return new_whole_range(mut vm, low, low, high, high)
+}
+
+pub fn new_whole_range(vm: mut Vm, low: i64, most_low: i64, least_high: i64, high: i64) -> Ref {
+    let o = vm.new_object(VALUE_RANGE)
+    vm.put_l(o, 0, low)
+    vm.put_l(o, 1, high)
+    vm.put_l(o, 2, most_low)
+    vm.put_l(o, 3, least_high)
+    return o
+}
+
+/// All a field can be.
+pub fn range_of_field(vm: mut Vm, field: i32) -> Ref {
+    let (low, high) = field_range(field)
+    let (most_low, least_high) = inner_range(field_name(field), low, high)
+    return new_whole_range(mut vm, low, most_low, least_high, high)
+}
+
+//@ java/time/temporal/ValueRange.getMinimum()J
+pub fn range_low(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ java/time/temporal/ValueRange.getMaximum()J
+pub fn range_high(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 1)
+}
+
+//@ java/time/temporal/ValueRange.isValidValue(J)Z
+pub fn range_has(vm: Vm, this: Ref, v: i64) -> bool ! Thrown {
+    return v >= try vm.get_l(this, 0) and v <= vm.peek_l(this, 1)
+}
+
+//@ java/time/LocalDate.range(Ljava/time/temporal/TemporalField;)Ljava/time/temporal/ValueRange;
+//@ java/time/LocalDateTime.range(Ljava/time/temporal/TemporalField;)Ljava/time/temporal/ValueRange;
+//@ java/time/OffsetDateTime.range(Ljava/time/temporal/TemporalField;)Ljava/time/temporal/ValueRange;
+//@ java/time/ZonedDateTime.range(Ljava/time/temporal/TemporalField;)Ljava/time/temporal/ValueRange;
+//@ java/time/Instant.range(Ljava/time/temporal/TemporalField;)Ljava/time/temporal/ValueRange;
+//@ java/time/LocalTime.range(Ljava/time/temporal/TemporalField;)Ljava/time/temporal/ValueRange;
+//@ java/time/OffsetTime.range(Ljava/time/temporal/TemporalField;)Ljava/time/temporal/ValueRange;
+pub fn range_of(vm: mut Vm, this: Ref, field: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, this)
+    let at = try field_of(mut vm, field)
+    if value_in(p, at) == none {
+        fail unsupported(mut vm, "Unsupported field: {missing_name(at)}")
+    }
+    let c = p.civil()
+    let (low, high) = field_range(at)
+    if at >= 1000 {
+        return new_range(mut vm, low, weeks.most_on(at, p.seconds.floor_div(DAY)))
+    }
+    let most = match at {
+        DAY_OF_MONTH => i64(month_length(c.year, c.month)),
+        DAY_OF_YEAR => i64(month_length(c.year, 2)) + 337,
+        ALIGNED_WEEK_OF_MONTH => if c.month == 2 and month_length(c.year, 2) == 28 { 4 } else { 5 },
+        _ => high,
+    }
+    return new_range(mut vm, low, most)
+}
+
+/// The value of a field, or none for one it doesn't have.
+pub fn value_in(p: Parts, field: i32) -> i64? {
+    if field == INSTANT_SECONDS {
+        return if p.has_moment() { some(p.moment()) } else { none }
+    }
+    if field == OFFSET_SECONDS {
+        return if p.has_offset() { some(i64(p.offset)) } else { none }
+    }
+    if p.class == INSTANT {
+        return match field {
+            NANO_OF_SECOND => some(p.nano),
+            MICRO_OF_SECOND => some(p.nano / 1000),
+            MILLI_OF_SECOND => some(p.nano / 1000000),
+            _ => none,
+        }
+    }
+    if field < DAY_OF_WEEK_FIELD {
+        if not p.has_time() {
+            return none
+        }
+        let s = p.seconds.floor_mod(DAY)
+        let hour = s / 3600
+        return some(match field {
+            NANO_OF_SECOND => p.nano,
+            NANO_OF_DAY => s * BILLION + p.nano,
+            MICRO_OF_SECOND => p.nano / 1000,
+            MICRO_OF_DAY => s * 1000000 + p.nano / 1000,
+            MILLI_OF_SECOND => p.nano / 1000000,
+            MILLI_OF_DAY => s * 1000 + p.nano / 1000000,
+            SECOND_OF_MINUTE => s % 60,
+            SECOND_OF_DAY => s,
+            MINUTE_OF_HOUR => s / 60 % 60,
+            MINUTE_OF_DAY => s / 60,
+            HOUR_OF_AMPM => hour % 12,
+            CLOCK_HOUR_OF_AMPM => if hour % 12 == 0 { 12 } else { hour % 12 },
+            HOUR_OF_DAY => hour,
+            CLOCK_HOUR_OF_DAY => if hour == 0 { 24 } else { hour },
+            _ => hour / 12,
+        })
+    }
+    let has = match p.class {
+        LOCAL_TIME | OFFSET_TIME => false,
+        YEAR => field >= YEAR_OF_ERA and field <= ERA,
+        YEAR_MONTH => (field >= MONTH_OF_YEAR and field <= ERA) or field == weeks.QUARTER_FIELD,
+        MONTH => field == MONTH_OF_YEAR or field == weeks.QUARTER_FIELD,
+        MONTH_DAY => field == MONTH_OF_YEAR or field == DAY_OF_MONTH or field == weeks.QUARTER_FIELD,
+        DAY_OF_WEEK => field == DAY_OF_WEEK_FIELD,
+        _ => true,
+    }
+    if not has {
+        return none
+    }
+    if field >= 1000 {
+        return some(weeks.value_for(field, p.seconds.floor_div(DAY)))
+    }
+    let c = p.civil()
+    return some(match field {
+        DAY_OF_WEEK_FIELD => i64(c.weekday) + 1,
+        16 => i64((c.day - 1) % 7) + 1,
+        17 => i64((c.day_of_year - 1) % 7) + 1,
+        DAY_OF_MONTH => i64(c.day),
+        DAY_OF_YEAR => i64(c.day_of_year),
+        EPOCH_DAY => p.seconds.floor_div(DAY),
+        ALIGNED_WEEK_OF_MONTH => i64((c.day - 1) / 7) + 1,
+        22 => i64((c.day_of_year - 1) / 7) + 1,
+        MONTH_OF_YEAR => i64(c.month),
+        PROLEPTIC_MONTH => c.year * 12 + i64(c.month) - 1,
+        YEAR_OF_ERA => if c.year >= 1 { c.year } else { 1 - c.year },
+        YEAR_FIELD => c.year,
+        _ => if c.year >= 1 { 1 } else { 0 },
+    })
+}
+
+//@ java/time/temporal/TemporalAccessor.isSupported(Ljava/time/temporal/TemporalField;)Z
+pub fn has_field(vm: mut Vm, this: Ref, field: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if field == NULL {
+        return false
+    }
+    let at = try field_of(mut vm, field)
+    if vm.is_a(this, PARSED) {
+        return parsed_value(vm, this, at) != none
+    }
+    let p = try parts_of(mut vm, this)
+    return value_in(p, at) != none
+}
+
+//@ java/time/temporal/TemporalAccessor.getLong(Ljava/time/temporal/TemporalField;)J
+pub fn get_long(vm: mut Vm, this: Ref, field: Ref) -> i64 ! Thrown {
+    let at = try field_of(mut vm, field)
+    let found = if vm.is_a(this, PARSED) { parsed_value(vm, this, at) } else { value_in(try parts_of(mut vm, this), at) }
+    let v = found else fail unsupported(mut vm, "Unsupported field: {missing_name(at)}")
+    return v
+}
+
+//@ java/time/temporal/TemporalAccessor.get(Ljava/time/temporal/TemporalField;)I
+pub fn get_int(vm: mut Vm, this: Ref, field: Ref) -> i32 ! Thrown {
+    let at = try field_of(mut vm, field)
+    let (low, high) = field_range(at)
+    let v = try get_long(mut vm, this, field)
+    if low < -2147483648 or high > 2147483647 {
+        fail unsupported(mut vm, "Invalid field '{field_name(at)}' for get() method, use getLong() instead")
+    }
+    return i32.wrap(v)
+}
+
+//@ java/time/temporal/ChronoField.isSupportedBy(Ljava/time/temporal/TemporalAccessor;)Z
+pub fn field_is_in(vm: mut Vm, this: Ref, of: Ref) -> bool ! Thrown {
+    return try has_field(mut vm, of, this)
+}
+
+//@ java/time/temporal/ChronoField.getFrom(Ljava/time/temporal/TemporalAccessor;)J
+pub fn field_from(vm: mut Vm, this: Ref, of: Ref) -> i64 ! Thrown {
+    return try get_long(mut vm, of, this)
+}
+
+fn supports_unit(class: i32, unit: i32) -> bool {
+    return match class {
+        INSTANT => unit <= UNIT_DAYS,
+        LOCAL_TIME | OFFSET_TIME => unit < UNIT_DAYS,
+        LOCAL_DATE => unit >= UNIT_DAYS and unit != UNIT_FOREVER,
+        YEAR_MONTH => unit >= UNIT_MONTHS and unit != UNIT_FOREVER,
+        YEAR => unit >= UNIT_YEARS and unit != UNIT_FOREVER,
+        _ => unit != UNIT_FOREVER,
+    }
+}
+
+//@ java/time/temporal/Temporal.isSupported(Ljava/time/temporal/TemporalUnit;)Z
+pub fn has_unit(vm: mut Vm, this: Ref, unit: Ref) -> bool ! Thrown {
+    let p = try parts_of(mut vm, this)
+    return unit != NULL and supports_unit(p.class, try unit_of(mut vm, unit))
+}
+
+// Zones.
+
+fn new_zone(vm: mut Vm, class: i32, name: String, offset: i32) -> Ref {
+    let o = vm.new_object(class)
+    let text = vm.new_text(name.copy())
+    vm.put_r(o, 0, text)
+    vm.put_i(o, 0, offset)
+    return o
+}
+
+//@ java/time/ZoneOffset.UTC:Ljava/time/ZoneOffset;
+pub fn zone_utc(vm: mut Vm) -> Ref {
+    let o = vm.single(ZONE_OFFSET)
+    if vm.peek_r(o, 0) == NULL {
+        let text = vm.new_text("Z")
+        vm.put_r(o, 0, text)
+    }
+    return o
+}
+
+/// The name of the time zone the plugin set for everything, or else the server's own.
+pub fn default_zone_name(vm: mut Vm) -> String {
+    let given = vm.peek_r(vm.single(DEFAULT_ZONE), 0)
+    if let ok(name) = vm.text(given) {
+        return name
+    }
+    return vm.host.time_zone()
+}
+
+//@ java/time/ZoneId.systemDefault()Ljava/time/ZoneId;
+pub fn zone_default(vm: mut Vm) -> Ref ! Thrown {
+    let name = default_zone_name(mut vm)
+    return try zone_called(mut vm, name)
+}
+
+/// An offset's `ZoneOffset`.
+pub fn new_offset(vm: mut Vm, seconds: i32) -> Ref {
+    return if seconds == 0 { zone_utc(mut vm) } else { new_zone(mut vm, ZONE_OFFSET, offset_text(seconds), seconds) }
+}
+
+//@ java/time/ZoneOffset.ofTotalSeconds(I)Ljava/time/ZoneOffset;
+pub fn zone_seconds(vm: mut Vm, seconds: i32) -> Ref ! Thrown {
+    if seconds < -64800 or seconds > 64800 {
+        fail bad(mut vm, "Zone offset not in valid range: -18:00 to +18:00")
+    }
+    return new_offset(mut vm, seconds)
+}
+
+//@ java/time/ZoneOffset.ofHours(I)Ljava/time/ZoneOffset;
+pub fn zone_hours(vm: mut Vm, hours: i32) -> Ref ! Thrown {
+    return try zone_hours_minutes_seconds(mut vm, hours, 0, 0)
+}
+
+//@ java/time/ZoneOffset.ofHoursMinutes(II)Ljava/time/ZoneOffset;
+pub fn zone_hours_minutes(vm: mut Vm, hours: i32, minutes: i32) -> Ref ! Thrown {
+    return try zone_hours_minutes_seconds(mut vm, hours, minutes, 0)
+}
+
+//@ java/time/ZoneOffset.ofHoursMinutesSeconds(III)Ljava/time/ZoneOffset;
+pub fn zone_hours_minutes_seconds(vm: mut Vm, hours: i32, minutes: i32, seconds: i32) -> Ref ! Thrown {
+    if hours < -18 or hours > 18 {
+        fail bad(mut vm, "Zone offset hours not in valid range: value {hours} is not in the range -18 to 18")
+    }
+    if (hours > 0 and (minutes < 0 or seconds < 0)) or (hours < 0 and (minutes > 0 or seconds > 0)) {
+        fail bad(mut vm, "Zone offset minutes and seconds must be {if hours > 0 { "positive" } else { "negative" }} because hours is {if hours > 0 { "positive" } else { "negative" }}")
+    }
+    if (minutes > 0 and seconds < 0) or (minutes < 0 and seconds > 0) {
+        fail bad(mut vm, "Zone offset minutes and seconds must have the same sign")
+    }
+    if minutes < -59 or minutes > 59 {
+        fail bad(mut vm, "Zone offset minutes not in valid range: value {minutes} is not in the range -59 to 59")
+    }
+    if seconds < -59 or seconds > 59 {
+        fail bad(mut vm, "Zone offset seconds not in valid range: value {seconds} is not in the range -59 to 59")
+    }
+    return try zone_seconds(mut vm, hours * 3600 + minutes * 60 + seconds)
+}
+
+//@ java/time/ZoneOffset.*:Ljava/time/ZoneOffset;
+pub fn zone_limit(vm: mut Vm, name: String) -> Ref {
+    return new_offset(mut vm, if name == "MIN" { -64800 } else { 64800 })
+}
+
+// The seconds in `+h`, `+hh`, `+hh:mm`, `+hhmm` and the like, or none.
+fn read_offset(text: String) -> i32? {
+    if text == "Z" {
+        return some(0)
+    }
+    if not text.starts_with("+") and not text.starts_with("-") {
+        return none
+    }
+    let parts = text[1..].split(":")
+    var digits = parts.join("")
+    if parts.len() > 1 and parts.any(|p| p.len() != 2) {
+        return none
+    }
+    if digits.len() == 1 {
+        digits = "0{digits}"
+    }
+    if (digits.len() != 2 and digits.len() != 4 and digits.len() != 6) or not digits.to_bytes().all(|b| b >= b'0' and b <= b'9') {
+        return none
+    }
+    let v = (i32.parse(digits) ?? 0) * (if digits.len() == 2 { 10000 } else if digits.len() == 4 { 100 } else { 1 })
+    if v / 100 % 100 > 59 or v % 100 > 59 {
+        return none
+    }
+    let seconds = v / 10000 * 3600 + v / 100 % 100 * 60 + v % 100
+    return if seconds > 64800 { none } else if text.starts_with("-") { some(-seconds) } else { some(seconds) }
+}
+
+//@ java/time/ZoneOffset.of(Ljava/lang/String;)Ljava/time/ZoneOffset;
+pub fn offset_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    let seconds = read_offset(text) else fail bad(mut vm, "Invalid ID for ZoneOffset, invalid format: {text}")
+    return new_offset(mut vm, seconds)
+}
+
+//@ java/time/ZoneId.of(Ljava/lang/String;)Ljava/time/ZoneId;
+pub fn zone_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    return try zone_called(mut vm, text)
+}
+
+pub fn zone_called(vm: mut Vm, text: String) -> Ref ! Thrown {
+    if text == "Z" or text.starts_with("+") or text.starts_with("-") {
+        let seconds = read_offset(text) else fail bad(mut vm, "Invalid ID for ZoneOffset, invalid format: {text}")
+        return new_offset(mut vm, seconds)
+    }
+    if text == "UTC" or text == "GMT" or text == "UT" {
+        return new_zone(mut vm, ZONE_ID, text, 0)
+    }
+    for prefix in ["UTC", "GMT", "UT"] {
+        if text.starts_with("{prefix}+") or text.starts_with("{prefix}-") {
+            let seconds = read_offset(text[prefix.len()..].copy()) else fail bad(mut vm, "Invalid ID for offset-based ZoneId: {text}")
+            return new_zone(mut vm, ZONE_ID, if seconds == 0 { String(prefix) } else { "{prefix}{offset_text(seconds)}" }, seconds)
+        }
+    }
+    let bytes = text.to_bytes()
+    let is_plain = bytes.len() >= 2 and (bytes[0] | 0x20) >= b'a' and (bytes[0] | 0x20) <= b'z' and bytes.all(|b| ((b | 0x20) >= b'a' and (b | 0x20) <= b'z') or (b >= b'0' and b <= b'9') or b == b'/' or b == b'.' or b == b'~' or b == b'_' or b == b'+' or b == b'-')
+    if not is_plain {
+        fail bad(mut vm, "Invalid ID for region-based ZoneId, invalid format: {text}")
+    }
+    if not zones.is_zone(text) {
+        fail vm.raise(ZONE_RULES_EXCEPTION, "Unknown time-zone ID: {text}")
+    }
+    return new_zone(mut vm, ZONE_ID, text, REGION)
+}
+
+/// What a `ZoneId` has for its offset when the database has its rules.
+const REGION: i32 = 1000000
+
+//@ java/time/ZoneId.getAvailableZoneIds()Ljava/util/Set;
+pub fn zone_ids(vm: mut Vm) -> Ref ! Thrown {
+    let set = new_table(mut vm, HASH_SET, false)
+    for name in zones.names() {
+        let t = vm.new_text(name.copy())
+        _ = try table_put(mut vm, set, t, NULL)
+    }
+    return set
+}
+
+//@ java/time/ZoneId.getId()Ljava/lang/String;
+//@ java/time/ZoneId.toString()Ljava/lang/String;
+pub fn zone_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+pub fn zone_id(vm: Vm, zone: Ref) -> String ! Thrown {
+    return try vm.text(try vm.get_r(zone, 0))
+}
+
+//@ java/time/ZoneId.equals(Ljava/lang/Object;)Z
+pub fn zone_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, try vm.class_of(this)) and (try zone_id(vm, this)) == (try zone_id(vm, other))
+}
+
+//@ java/time/ZoneId.hashCode()I
+pub fn zone_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if vm.is_a(this, ZONE_OFFSET) { vm.peek_i(this, 0) } else { (try zone_id(vm, this)).java_hash() }
+}
+
+//@ java/time/ZoneOffset.getTotalSeconds()I
+pub fn zone_total(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/time/ZoneOffset.compareTo(Ljava/time/ZoneOffset;)I
+//@ java/time/ZoneOffset.compareTo(Ljava/lang/Object;)I
+pub fn offset_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, ZONE_OFFSET)
+    return (try vm.get_i(other, 0)) - (try vm.get_i(this, 0))
+}
+
+//@ java/time/ZoneId.normalized()Ljava/time/ZoneId;
+pub fn zone_normalized(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let offset = try vm.get_i(this, 0)
+    return if offset == REGION { this } else { new_offset(mut vm, offset) }
+}
+
+/// The rules of a zone from the database, or none for one with a fixed offset.
+pub fn rules_of(vm: Vm, zone: Ref) -> zones.Zone? ! Thrown {
+    if (try vm.get_i(zone, 0)) != REGION {
+        return none
+    }
+    return zones.load(try zone_id(vm, zone))
+}
+
+/// How far ahead of UTC a zone is at a moment.
+pub fn offset_at(vm: Vm, zone: Ref, moment: i64) -> i32 ! Thrown {
+    let rules = (try rules_of(vm, zone)) else return vm.peek_i(zone, 0)
+    return rules.at(moment).offset
+}
+
+/// The offset of a zone whose clock shows `clock`, and the time it shows instead where it skips that one.
+/// Where it shows twice, `wanted` picks which if it's one of the two.
+fn placed(vm: Vm, zone: Ref, clock: i64, wanted: i32?) -> (i64, i32) ! Thrown {
+    let rules = (try rules_of(vm, zone)) else return (clock, vm.peek_i(zone, 0))
+    if let c = rules.change_at(clock) {
+        if c.after.offset > c.before.offset {
+            return (clock + i64(c.after.offset - c.before.offset), c.after.offset)
+        }
+        return (clock, if wanted == some(c.after.offset) { c.after.offset } else { c.before.offset })
+    }
+    return (clock, rules.offset_at_clock(clock))
+}
+
+/// A `ZonedDateTime` whose clock shows `clock`.
+pub fn zoned_at_clock(vm: mut Vm, clock: i64, nano: i64, zone: Ref, wanted: i32?) -> Ref ! Thrown {
+    try vm.not_null(zone)
+    let (seconds, offset) = try placed(vm, zone, clock, wanted)
+    return try new_moment(mut vm, Parts { class: ZONED_DATE_TIME, seconds: seconds, nano: nano, offset: offset, zone: zone })
+}
+
+pub fn zoned_at(vm: mut Vm, moment: i64, nano: i64, zone: Ref) -> Ref ! Thrown {
+    let offset = try offset_at(vm, zone, moment)
+    return try new_moment(mut vm, Parts { class: ZONED_DATE_TIME, seconds: moment + i64(offset), nano: nano, offset: offset, zone: zone })
+}
+
+fn offset_date_time(vm: mut Vm, moment: i64, nano: i64, offset: i32) -> Ref ! Thrown {
+    let zone = new_offset(mut vm, offset)
+    return try new_moment(mut vm, Parts { class: OFFSET_DATE_TIME, seconds: moment + i64(offset), nano: nano, offset: offset, zone: zone })
+}
+
+//@ java/time/ZoneId.getRules()Ljava/time/zone/ZoneRules;
+pub fn zone_rules(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(ZONE_RULES)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+//@ java/time/zone/ZoneRules.getOffset(Ljava/time/Instant;)Ljava/time/ZoneOffset;
+pub fn rules_offset(vm: mut Vm, this: Ref, instant: Ref) -> Ref ! Thrown {
+    let offset = try offset_at(vm, try vm.get_r(this, 0), try vm.get_l(instant, SECONDS))
+    return new_offset(mut vm, offset)
+}
+
+//@ java/time/zone/ZoneRules.getOffset(Ljava/time/LocalDateTime;)Ljava/time/ZoneOffset;
+pub fn rules_offset_local(vm: mut Vm, this: Ref, local: Ref) -> Ref ! Thrown {
+    let clock = try vm.get_l(local, SECONDS)
+    let zone = try vm.get_r(this, 0)
+    let offset = if let rules = try rules_of(vm, zone) { rules.offset_at_clock(clock) } else { vm.peek_i(zone, 0) }
+    return new_offset(mut vm, offset)
+}
+
+//@ java/time/zone/ZoneRules.getStandardOffset(Ljava/time/Instant;)Ljava/time/ZoneOffset;
+pub fn rules_standard(vm: mut Vm, this: Ref, instant: Ref) -> Ref ! Thrown {
+    let at = try vm.get_l(instant, SECONDS)
+    let zone = try vm.get_r(this, 0)
+    let offset = if let rules = try rules_of(vm, zone) { rules.standard_at(at) } else { vm.peek_i(zone, 0) }
+    return new_offset(mut vm, offset)
+}
+
+//@ java/time/zone/ZoneRules.isDaylightSavings(Ljava/time/Instant;)Z
+pub fn rules_summer(vm: Vm, this: Ref, instant: Ref) -> bool ! Thrown {
+    let at = try vm.get_l(instant, SECONDS)
+    let rules = (try rules_of(vm, try vm.get_r(this, 0))) else return false
+    return rules.at(at).is_summer
+}
+
+//@ java/time/zone/ZoneRules.getDaylightSavings(Ljava/time/Instant;)Ljava/time/Duration;
+pub fn rules_savings(vm: mut Vm, this: Ref, instant: Ref) -> Ref ! Thrown {
+    let at = try vm.get_l(instant, SECONDS)
+    let saved = if let rules = try rules_of(vm, try vm.get_r(this, 0)) { rules.at(at).offset - rules.standard_at(at) } else { 0 }
+    return new_duration(mut vm, i64(saved), 0)
+}
+
+//@ java/time/zone/ZoneRules.isFixedOffset()Z
+pub fn rules_fixed(vm: Vm, this: Ref) -> bool ! Thrown {
+    let rules = (try rules_of(vm, try vm.get_r(this, 0))) else return true
+    return rules.is_fixed()
+}
+
+//@ java/time/zone/ZoneRules.getValidOffsets(Ljava/time/LocalDateTime;)Ljava/util/List;
+pub fn rules_valid(vm: mut Vm, this: Ref, local: Ref) -> Ref ! Thrown {
+    let clock = try vm.get_l(local, SECONDS)
+    let zone = try vm.get_r(this, 0)
+    var all: List<Ref> = []
+    let rules = (try rules_of(vm, zone)) else {
+        let offset = vm.peek_i(zone, 0)
+        all.push(new_offset(mut vm, offset))
+        return vm.new_list(all)
+    }
+    if let c = rules.change_at(clock) {
+        if c.after.offset < c.before.offset {
+            all.push(new_offset(mut vm, c.before.offset))
+            all.push(new_offset(mut vm, c.after.offset))
+        }
+    } else {
+        all.push(new_offset(mut vm, rules.offset_at_clock(clock)))
+    }
+    return vm.new_list(all)
+}
+
+fn new_transition(vm: mut Vm, c: zones.Change?) -> Ref {
+    let change = c else return NULL
+    let o = vm.new_object(ZONE_OFFSET_TRANSITION)
+    vm.put_l(o, 0, change.at)
+    vm.put_i(o, 1, change.before.offset)
+    vm.put_i(o, 2, change.after.offset)
+    return o
+}
+
+//@ java/time/zone/ZoneRules.nextTransition(Ljava/time/Instant;)Ljava/time/zone/ZoneOffsetTransition;
+pub fn rules_next(vm: mut Vm, this: Ref, instant: Ref) -> Ref ! Thrown {
+    let at = try vm.get_l(instant, SECONDS)
+    let rules = (try rules_of(vm, try vm.get_r(this, 0))) else return NULL
+    return new_transition(mut vm, rules.next_change(at))
+}
+
+//@ java/time/zone/ZoneRules.previousTransition(Ljava/time/Instant;)Ljava/time/zone/ZoneOffsetTransition;
+pub fn rules_previous(vm: mut Vm, this: Ref, instant: Ref) -> Ref ! Thrown {
+    let at = (try vm.get_l(instant, SECONDS)) + (if vm.peek_l(instant, NANOS) > 0 { 1i64 } else { 0 })
+    let rules = (try rules_of(vm, try vm.get_r(this, 0))) else return NULL
+    return new_transition(mut vm, rules.last_change(at))
+}
+
+//@ java/time/zone/ZoneRules.getTransition(Ljava/time/LocalDateTime;)Ljava/time/zone/ZoneOffsetTransition;
+pub fn rules_transition(vm: mut Vm, this: Ref, local: Ref) -> Ref ! Thrown {
+    let clock = try vm.get_l(local, SECONDS)
+    let rules = (try rules_of(vm, try vm.get_r(this, 0))) else return NULL
+    return new_transition(mut vm, rules.change_at(clock))
+}
+
+//@ java/time/zone/ZoneOffsetTransition.getInstant()Ljava/time/Instant;
+pub fn transition_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_l(this, 0)
+    return pair(mut vm, INSTANT, at, 0)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.toEpochSecond()J
+pub fn transition_seconds(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.getOffsetBefore()Ljava/time/ZoneOffset;
+pub fn transition_before(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let offset = try vm.get_i(this, 1)
+    return new_offset(mut vm, offset)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.getOffsetAfter()Ljava/time/ZoneOffset;
+pub fn transition_after(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let offset = try vm.get_i(this, 2)
+    return new_offset(mut vm, offset)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.getDateTimeBefore()Ljava/time/LocalDateTime;
+pub fn transition_clock_before(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let clock = (try vm.get_l(this, 0)) + vm.peek_l(this, 1)
+    return pair(mut vm, LOCAL_DATE_TIME, clock, 0)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.getDateTimeAfter()Ljava/time/LocalDateTime;
+pub fn transition_clock_after(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let clock = (try vm.get_l(this, 0)) + vm.peek_l(this, 2)
+    return pair(mut vm, LOCAL_DATE_TIME, clock, 0)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.isGap()Z
+pub fn transition_gap(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, 2)) > vm.peek_l(this, 1)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.isOverlap()Z
+pub fn transition_overlap(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, 2)) < vm.peek_l(this, 1)
+}
+
+//@ java/time/zone/ZoneOffsetTransition.getDuration()Ljava/time/Duration;
+pub fn transition_length(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let length = (try vm.get_l(this, 2)) - vm.peek_l(this, 1)
+    return new_duration(mut vm, length, 0)
+}
+
+// `Clock`. refs: its zone, and the Instant it always gives or null. prims: how far it's ahead, as a Duration.
+
+fn new_clock(vm: mut Vm, zone: Ref, fixed: Ref, seconds: i64, nanos: i64) -> Ref {
+    let o = pair(mut vm, CLOCK, seconds, nanos)
+    vm.put_r(o, 0, zone)
+    vm.put_r(o, 1, fixed)
+    return o
+}
+
+//@ java/time/Clock.systemUTC()Ljava/time/Clock;
+pub fn clock_utc(vm: mut Vm) -> Ref {
+    let zone = zone_utc(mut vm)
+    return new_clock(mut vm, zone, NULL, 0, 0)
+}
+
+//@ java/time/Clock.systemDefaultZone()Ljava/time/Clock;
+pub fn clock_default(vm: mut Vm) -> Ref ! Thrown {
+    let zone = try zone_default(mut vm)
+    return new_clock(mut vm, zone, NULL, 0, 0)
+}
+
+//@ java/time/Clock.system(Ljava/time/ZoneId;)Ljava/time/Clock;
+pub fn clock_system(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    try vm.not_null(zone)
+    return new_clock(mut vm, zone, NULL, 0, 0)
+}
+
+//@ java/time/Clock.fixed(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/Clock;
+pub fn clock_fixed(vm: mut Vm, at: Ref, zone: Ref) -> Ref ! Thrown {
+    try vm.not_null(at)
+    try vm.not_null(zone)
+    return new_clock(mut vm, zone, at, 0, 0)
+}
+
+//@ java/time/Clock.offset(Ljava/time/Clock;Ljava/time/Duration;)Ljava/time/Clock;
+pub fn clock_offset(vm: mut Vm, base: Ref, by: Ref) -> Ref ! Thrown {
+    let zone = try vm.get_r(base, 0)
+    let fixed = vm.peek_r(base, 1)
+    let (s, n) = try read_pair(vm, by)
+    let seconds = vm.peek_l(base, 0) + s + (vm.peek_l(base, 1) + n) / BILLION
+    let nanos = (vm.peek_l(base, 1) + n) % BILLION
+    return new_clock(mut vm, zone, fixed, seconds, nanos)
+}
+
+//@ java/time/Clock.withZone(Ljava/time/ZoneId;)Ljava/time/Clock;
+pub fn clock_with_zone(vm: mut Vm, this: Ref, zone: Ref) -> Ref ! Thrown {
+    try vm.not_null(zone)
+    let (s, n) = try read_pair(vm, this)
+    let fixed = vm.peek_r(this, 1)
+    return new_clock(mut vm, zone, fixed, s, n)
+}
+
+//@ java/time/Clock.getZone()Ljava/time/ZoneId;
+pub fn clock_zone(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// The seconds and nanoseconds it is by a clock, or by the server's for null.
+fn now_by(vm: mut Vm, clock: Ref) -> (i64, i64) ! Thrown {
+    let millis = vm.now_millis()
+    var at = (millis.floor_div(1000), millis.floor_mod(1000) * 1000000)
+    if clock != NULL {
+        if not vm.is_a(clock, CLOCK) or vm.class_at(clock) != CLOCK {
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "java.time with a Clock of the plugin's own")
+        }
+        let fixed = vm.peek_r(clock, 1)
+        if fixed != NULL {
+            at = try read_pair(vm, fixed)
+        }
+        let nanos = at.1 + vm.peek_l(clock, 1)
+        at = (at.0 + vm.peek_l(clock, 0) + nanos / BILLION, nanos % BILLION)
+    }
+    return at
+}
+
+//@ java/time/Clock.instant()Ljava/time/Instant;
+pub fn clock_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let (s, n) = try now_by(mut vm, this)
+    return pair(mut vm, INSTANT, s, n)
+}
+
+//@ java/time/Clock.millis()J
+pub fn clock_millis(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    let (s, n) = try now_by(mut vm, this)
+    return s * 1000 + n / 1000000
+}
+
+// Now.
+
+pub fn now_in(vm: mut Vm, class: i32, clock: Ref, zone: Ref) -> Ref ! Thrown {
+    let (s, n) = try now_by(mut vm, clock)
+    if class == ZONED_DATE_TIME {
+        return try zoned_at(mut vm, s, n, zone)
+    }
+    let offset = try offset_at(vm, zone, s)
+    if class == OFFSET_DATE_TIME {
+        return try offset_date_time(mut vm, s, n, offset)
+    }
+    let shown = s + i64(offset)
+    return match class {
+        LOCAL_DATE => pair(mut vm, class, shown.floor_div(DAY) * DAY, 0),
+        LOCAL_TIME => pair(mut vm, class, shown.floor_mod(DAY), n),
+        OFFSET_TIME => {
+            let ahead = new_offset(mut vm, offset)
+            try new_moment(mut vm, Parts { class, seconds: shown.floor_mod(DAY), nano: n, offset, zone: ahead })
+        },
+        _ => pair(mut vm, class, shown, n),
+    }
+}
+
+//@ java/time/Instant.now()Ljava/time/Instant;
+pub fn instant_now(vm: mut Vm) -> Ref ! Thrown {
+    let (s, n) = try now_by(mut vm, NULL)
+    return pair(mut vm, INSTANT, s, n)
+}
+
+//@ java/time/Instant.now(Ljava/time/Clock;)Ljava/time/Instant;
+pub fn instant_now_by(vm: mut Vm, clock: Ref) -> Ref ! Thrown {
+    return try clock_instant(mut vm, clock)
+}
+
+//@ java/time/LocalDate.now()Ljava/time/LocalDate;
+pub fn date_now(vm: mut Vm) -> Ref ! Thrown {
+    let zone = try zone_default(mut vm)
+    return try now_in(mut vm, LOCAL_DATE, NULL, zone)
+}
+
+//@ java/time/LocalTime.now()Ljava/time/LocalTime;
+pub fn time_now(vm: mut Vm) -> Ref ! Thrown {
+    let zone = try zone_default(mut vm)
+    return try now_in(mut vm, LOCAL_TIME, NULL, zone)
+}
+
+//@ java/time/LocalDateTime.now()Ljava/time/LocalDateTime;
+pub fn local_now(vm: mut Vm) -> Ref ! Thrown {
+    let zone = try zone_default(mut vm)
+    return try now_in(mut vm, LOCAL_DATE_TIME, NULL, zone)
+}
+
+//@ java/time/OffsetDateTime.now()Ljava/time/OffsetDateTime;
+pub fn offset_now(vm: mut Vm) -> Ref ! Thrown {
+    let zone = try zone_default(mut vm)
+    return try now_in(mut vm, OFFSET_DATE_TIME, NULL, zone)
+}
+
+//@ java/time/ZonedDateTime.now()Ljava/time/ZonedDateTime;
+pub fn zoned_now(vm: mut Vm) -> Ref ! Thrown {
+    let zone = try zone_default(mut vm)
+    return try now_in(mut vm, ZONED_DATE_TIME, NULL, zone)
+}
+
+//@ java/time/LocalDate.now(Ljava/time/ZoneId;)Ljava/time/LocalDate;
+pub fn date_now_in(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    return try now_in(mut vm, LOCAL_DATE, NULL, zone)
+}
+
+//@ java/time/LocalTime.now(Ljava/time/ZoneId;)Ljava/time/LocalTime;
+pub fn time_now_in(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    return try now_in(mut vm, LOCAL_TIME, NULL, zone)
+}
+
+//@ java/time/LocalDateTime.now(Ljava/time/ZoneId;)Ljava/time/LocalDateTime;
+pub fn local_now_in(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    return try now_in(mut vm, LOCAL_DATE_TIME, NULL, zone)
+}
+
+//@ java/time/OffsetDateTime.now(Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;
+pub fn offset_now_in(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    return try now_in(mut vm, OFFSET_DATE_TIME, NULL, zone)
+}
+
+//@ java/time/ZonedDateTime.now(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn zoned_now_in(vm: mut Vm, zone: Ref) -> Ref ! Thrown {
+    return try now_in(mut vm, ZONED_DATE_TIME, NULL, zone)
+}
+
+//@ java/time/LocalDate.now(Ljava/time/Clock;)Ljava/time/LocalDate;
+pub fn date_now_by(vm: mut Vm, clock: Ref) -> Ref ! Thrown {
+    let zone = try vm.get_r(clock, 0)
+    return try now_in(mut vm, LOCAL_DATE, clock, zone)
+}
+
+//@ java/time/LocalTime.now(Ljava/time/Clock;)Ljava/time/LocalTime;
+pub fn time_now_by(vm: mut Vm, clock: Ref) -> Ref ! Thrown {
+    let zone = try vm.get_r(clock, 0)
+    return try now_in(mut vm, LOCAL_TIME, clock, zone)
+}
+
+//@ java/time/LocalDateTime.now(Ljava/time/Clock;)Ljava/time/LocalDateTime;
+pub fn local_now_by(vm: mut Vm, clock: Ref) -> Ref ! Thrown {
+    let zone = try vm.get_r(clock, 0)
+    return try now_in(mut vm, LOCAL_DATE_TIME, clock, zone)
+}
+
+//@ java/time/ZonedDateTime.now(Ljava/time/Clock;)Ljava/time/ZonedDateTime;
+pub fn zoned_now_by(vm: mut Vm, clock: Ref) -> Ref ! Thrown {
+    let zone = try vm.get_r(clock, 0)
+    return try now_in(mut vm, ZONED_DATE_TIME, clock, zone)
+}
+
+// Making one.
+
+//@ java/time/LocalDate.of(III)Ljava/time/LocalDate;
+pub fn date_of(vm: mut Vm, year: i32, month: i32, day: i32) -> Ref ! Thrown {
+    let s = try date_seconds(mut vm, year, month, day)
+    return pair(mut vm, LOCAL_DATE, s, 0)
+}
+
+//@ java/time/LocalDate.of(ILjava/time/Month;I)Ljava/time/LocalDate;
+pub fn date_of_month(vm: mut Vm, year: i32, month: Ref, day: i32) -> Ref ! Thrown {
+    let m = try enum_value(vm, month)
+    return try date_of(mut vm, year, m, day)
+}
+
+//@ java/time/LocalDate.ofEpochDay(J)Ljava/time/LocalDate;
+pub fn date_of_epoch_day(vm: mut Vm, day: i64) -> Ref ! Thrown {
+    try check_part(mut vm, "EpochDay", day, -365243219162, 365241780471)
+    return pair(mut vm, LOCAL_DATE, day * DAY, 0)
+}
+
+//@ java/time/LocalDate.ofYearDay(II)Ljava/time/LocalDate;
+pub fn date_of_year_day(vm: mut Vm, year: i32, day: i32) -> Ref ! Thrown {
+    try check_part(mut vm, "Year", i64(year), -999999999, 999999999)
+    try check_part(mut vm, "DayOfYear", i64(day), 1, 366)
+    if day == 366 and month_length(i64(year), 2) == 28 {
+        fail bad(mut vm, "Invalid date 'DayOfYear 366' as '{year}' is not a leap year")
+    }
+    return pair(mut vm, LOCAL_DATE, (days_to(i64(year), 1, 1) + i64(day) - 1) * DAY, 0)
+}
+
+//@ java/time/LocalDate.ofInstant(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/LocalDate;
+pub fn date_of_instant(vm: mut Vm, instant: Ref, zone: Ref) -> Ref ! Thrown {
+    let s = try vm.get_l(instant, SECONDS)
+    let shown = s + i64(try offset_at(vm, zone, s))
+    return pair(mut vm, LOCAL_DATE, shown.floor_div(DAY) * DAY, 0)
+}
+
+//@ java/time/LocalDate.*:Ljava/time/LocalDate;
+pub fn date_constant(vm: mut Vm, name: String) -> Ref {
+    return pair(mut vm, LOCAL_DATE, match name {
+        "MIN" => -365243219162 * DAY,
+        "MAX" => 365241780471 * DAY,
+        _ => 0,
+    }, 0)
+}
+
+//@ java/time/LocalTime.of(II)Ljava/time/LocalTime;
+pub fn time_of(vm: mut Vm, hour: i32, minute: i32) -> Ref ! Thrown {
+    return try time_of_all(mut vm, hour, minute, 0, 0)
+}
+
+//@ java/time/LocalTime.of(III)Ljava/time/LocalTime;
+pub fn time_of_second(vm: mut Vm, hour: i32, minute: i32, second: i32) -> Ref ! Thrown {
+    return try time_of_all(mut vm, hour, minute, second, 0)
+}
+
+//@ java/time/LocalTime.of(IIII)Ljava/time/LocalTime;
+pub fn time_of_all(vm: mut Vm, hour: i32, minute: i32, second: i32, nano: i32) -> Ref ! Thrown {
+    let s = try time_seconds(mut vm, hour, minute, second, nano)
+    return pair(mut vm, LOCAL_TIME, s, i64(nano))
+}
+
+//@ java/time/LocalTime.ofSecondOfDay(J)Ljava/time/LocalTime;
+pub fn time_of_day_second(vm: mut Vm, s: i64) -> Ref ! Thrown {
+    try check_part(mut vm, "SecondOfDay", s, 0, 86399)
+    return pair(mut vm, LOCAL_TIME, s, 0)
+}
+
+//@ java/time/LocalTime.ofNanoOfDay(J)Ljava/time/LocalTime;
+pub fn time_of_day_nano(vm: mut Vm, n: i64) -> Ref ! Thrown {
+    try check_part(mut vm, "NanoOfDay", n, 0, 86399999999999)
+    return pair(mut vm, LOCAL_TIME, n / BILLION, n % BILLION)
+}
+
+//@ java/time/LocalTime.ofInstant(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/LocalTime;
+pub fn time_of_instant(vm: mut Vm, instant: Ref, zone: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, instant)
+    let shown = s + i64(try offset_at(vm, zone, s))
+    return pair(mut vm, LOCAL_TIME, shown.floor_mod(DAY), n)
+}
+
+//@ java/time/LocalTime.*:Ljava/time/LocalTime;
+pub fn time_constant(vm: mut Vm, name: String) -> Ref {
+    return match name {
+        "MAX" => pair(mut vm, LOCAL_TIME, DAY - 1, 999999999),
+        "NOON" => pair(mut vm, LOCAL_TIME, DAY / 2, 0),
+        _ => vm.single(LOCAL_TIME),
+    }
+}
+
+//@ java/time/LocalDateTime.of(IIIII)Ljava/time/LocalDateTime;
+pub fn local_of(vm: mut Vm, year: i32, month: i32, day: i32, hour: i32, minute: i32) -> Ref ! Thrown {
+    return try local_of_all(mut vm, year, month, day, hour, minute, 0, 0)
+}
+
+//@ java/time/LocalDateTime.of(IIIIII)Ljava/time/LocalDateTime;
+pub fn local_of_second(vm: mut Vm, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> Ref ! Thrown {
+    return try local_of_all(mut vm, year, month, day, hour, minute, second, 0)
+}
+
+//@ java/time/LocalDateTime.of(IIIIIII)Ljava/time/LocalDateTime;
+pub fn local_of_all(vm: mut Vm, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, nano: i32) -> Ref ! Thrown {
+    let date = try date_seconds(mut vm, year, month, day)
+    let time = try time_seconds(mut vm, hour, minute, second, nano)
+    return pair(mut vm, LOCAL_DATE_TIME, date + time, i64(nano))
+}
+
+//@ java/time/LocalDateTime.of(ILjava/time/Month;III)Ljava/time/LocalDateTime;
+pub fn local_of_month(vm: mut Vm, year: i32, month: Ref, day: i32, hour: i32, minute: i32) -> Ref ! Thrown {
+    let m = try enum_value(vm, month)
+    return try local_of_all(mut vm, year, m, day, hour, minute, 0, 0)
+}
+
+//@ java/time/LocalDateTime.of(ILjava/time/Month;IIII)Ljava/time/LocalDateTime;
+pub fn local_of_month_second(vm: mut Vm, year: i32, month: Ref, day: i32, hour: i32, minute: i32, second: i32) -> Ref ! Thrown {
+    let m = try enum_value(vm, month)
+    return try local_of_all(mut vm, year, m, day, hour, minute, second, 0)
+}
+
+//@ java/time/LocalDateTime.of(Ljava/time/LocalDate;Ljava/time/LocalTime;)Ljava/time/LocalDateTime;
+pub fn local_of_both(vm: mut Vm, date: Ref, time: Ref) -> Ref ! Thrown {
+    let day = try vm.get_l(date, SECONDS)
+    let (s, n) = try read_pair(vm, time)
+    return pair(mut vm, LOCAL_DATE_TIME, day + s, n)
+}
+
+//@ java/time/LocalDateTime.ofInstant(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/LocalDateTime;
+pub fn local_of_instant(vm: mut Vm, instant: Ref, zone: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, instant)
+    let shown = s + i64(try offset_at(vm, zone, s))
+    return pair(mut vm, LOCAL_DATE_TIME, shown, n)
+}
+
+//@ java/time/LocalDateTime.ofEpochSecond(JILjava/time/ZoneOffset;)Ljava/time/LocalDateTime;
+pub fn local_of_epoch(vm: mut Vm, seconds: i64, nano: i32, offset: Ref) -> Ref ! Thrown {
+    try check_part(mut vm, "NanoOfSecond", i64(nano), 0, 999999999)
+    let shown = seconds + try vm.get_l(offset, 0)
+    return pair(mut vm, LOCAL_DATE_TIME, shown, i64(nano))
+}
+
+//@ java/time/LocalDateTime.*:Ljava/time/LocalDateTime;
+pub fn local_constant(vm: mut Vm, name: String) -> Ref {
+    return if name == "MIN" { pair(mut vm, LOCAL_DATE_TIME, FIRST, 0) } else { pair(mut vm, LOCAL_DATE_TIME, LAST, 999999999) }
+}
+
+//@ java/time/Instant.EPOCH:Ljava/time/Instant;
+pub fn instant_epoch(vm: mut Vm) -> Ref {
+    return vm.single(INSTANT)
+}
+
+//@ java/time/Instant.*:Ljava/time/Instant;
+pub fn instant_constant(vm: mut Vm, name: String) -> Ref {
+    return if name == "MIN" { pair(mut vm, INSTANT, FIRST, 0) } else { pair(mut vm, INSTANT, LAST, 999999999) }
+}
+
+//@ java/time/Instant.ofEpochMilli(J)Ljava/time/Instant;
+pub fn instant_millis(vm: mut Vm, n: i64) -> Ref {
+    return pair(mut vm, INSTANT, n.floor_div(1000), n.floor_mod(1000) * 1000000)
+}
+
+//@ java/time/Instant.ofEpochSecond(J)Ljava/time/Instant;
+pub fn instant_seconds(vm: mut Vm, n: i64) -> Ref ! Thrown {
+    return try new_moment(mut vm, Parts { class: INSTANT, seconds: n, nano: 0, offset: 0, zone: NULL })
+}
+
+//@ java/time/Instant.ofEpochSecond(JJ)Ljava/time/Instant;
+pub fn instant_seconds_nanos(vm: mut Vm, n: i64, nanos: i64) -> Ref ! Thrown {
+    let start = try instant_seconds(mut vm, n)
+    return try moved(mut vm, INSTANT, start, 0, nanos)
+}
+
+//@ java/time/OffsetDateTime.of(Ljava/time/LocalDateTime;Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;
+pub fn offset_of_local(vm: mut Vm, local: Ref, offset: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, local)
+    let ahead = try vm.get_i(offset, 0)
+    return try new_moment(mut vm, Parts { class: OFFSET_DATE_TIME, seconds: s, nano: n, offset: ahead, zone: offset })
+}
+
+//@ java/time/OffsetDateTime.of(Ljava/time/LocalDate;Ljava/time/LocalTime;Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;
+pub fn offset_of_both(vm: mut Vm, date: Ref, time: Ref, offset: Ref) -> Ref ! Thrown {
+    let local = try local_of_both(mut vm, date, time)
+    return try offset_of_local(mut vm, local, offset)
+}
+
+//@ java/time/OffsetDateTime.of(IIIIIIILjava/time/ZoneOffset;)Ljava/time/OffsetDateTime;
+pub fn offset_of_all(vm: mut Vm, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, nano: i32, offset: Ref) -> Ref ! Thrown {
+    let local = try local_of_all(mut vm, year, month, day, hour, minute, second, nano)
+    return try offset_of_local(mut vm, local, offset)
+}
+
+//@ java/time/OffsetDateTime.ofInstant(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;
+pub fn offset_of_instant(vm: mut Vm, instant: Ref, zone: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, instant)
+    let offset = try offset_at(vm, zone, s)
+    return try offset_date_time(mut vm, s, n, offset)
+}
+
+//@ java/time/ZonedDateTime.of(Ljava/time/LocalDateTime;Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn zoned_of_local(vm: mut Vm, local: Ref, zone: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, local)
+    return try zoned_at_clock(mut vm, s, n, zone, none)
+}
+
+//@ java/time/ZonedDateTime.ofLocal(Ljava/time/LocalDateTime;Ljava/time/ZoneId;Ljava/time/ZoneOffset;)Ljava/time/ZonedDateTime;
+pub fn zoned_of_local_wanted(vm: mut Vm, local: Ref, zone: Ref, wanted: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, local)
+    let offset: i32? = if wanted == NULL { none } else { some(vm.peek_i(wanted, 0)) }
+    return try zoned_at_clock(mut vm, s, n, zone, offset)
+}
+
+//@ java/time/ZonedDateTime.of(Ljava/time/LocalDate;Ljava/time/LocalTime;Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn zoned_of_both(vm: mut Vm, date: Ref, time: Ref, zone: Ref) -> Ref ! Thrown {
+    let local = try local_of_both(mut vm, date, time)
+    return try zoned_of_local(mut vm, local, zone)
+}
+
+//@ java/time/ZonedDateTime.of(IIIIIIILjava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn zoned_of_all(vm: mut Vm, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, nano: i32, zone: Ref) -> Ref ! Thrown {
+    let local = try local_of_all(mut vm, year, month, day, hour, minute, second, nano)
+    return try zoned_of_local(mut vm, local, zone)
+}
+
+//@ java/time/ZonedDateTime.ofInstant(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn zoned_of_instant(vm: mut Vm, instant: Ref, zone: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, instant)
+    return try zoned_at(mut vm, s, n, zone)
+}
+
+// What a formatter has read. `jrt.date_formats` makes one: a `ZonedDateTime`'s numbers and zone, then whether
+// it has the date, the time and the offset, and in its payload the fields that are left with their values.
+
+const HAS_DATE: usize = 3
+const HAS_TIME: usize = 4
+const HAS_OFFSET: usize = 5
+
+fn left_field(vm: Vm, o: Ref, field: i32) -> i64? {
+    if let Longs(xs) = vm.objects[o.page()].value[o.slot()].data {
+        for i in 0..xs.len() / 2 {
+            if xs[i * 2] == i64(field) {
+                return some(xs[i * 2 + 1])
+            }
+        }
+    }
+    return none
+}
+
+fn parsed_value(vm: Vm, o: Ref, field: i32) -> i64? {
+    if let v = left_field(vm, o, field) {
+        return some(v)
+    }
+    if field == OFFSET_SECONDS {
+        return if vm.peek_i(o, HAS_OFFSET) != 0 { some(vm.peek_l(o, AHEAD)) } else { none }
+    }
+    let has = if field < DAY_OF_WEEK_FIELD { vm.peek_i(o, HAS_TIME) } else { vm.peek_i(o, HAS_DATE) }
+    if has == 0 {
+        return none
+    }
+    return value_in(Parts { class: LOCAL_DATE_TIME, seconds: vm.peek_l(o, SECONDS), nano: vm.peek_l(o, NANOS), offset: 0, zone: NULL }, field)
+}
+
+// The offset or the zone of one, as a `ZoneId`, or null.
+fn parsed_zone(vm: mut Vm, o: Ref) -> Ref {
+    let zone = vm.peek_r(o, WHERE)
+    if zone != NULL or vm.peek_i(o, HAS_OFFSET) == 0 {
+        return zone
+    }
+    let offset = vm.peek_i(o, AHEAD)
+    return new_offset(mut vm, offset)
+}
+
+// A `Year`, `YearMonth` or `MonthDay` of the fields there are, or null.
+fn of_fields(vm: mut Vm, class: i32, year: i64?, month: i64?, day: i64?) -> Ref ! Thrown {
+    if class == MONTH_DAY {
+        let m = month else return NULL
+        let d = day else return NULL
+        return try new_month_day(mut vm, m, d)
+    }
+    let y = year else return NULL
+    try check_part(mut vm, "Year", y, -999999999, 999999999)
+    if class == YEAR {
+        return first_day(mut vm, YEAR, y, 1)
+    }
+    let m = month else return NULL
+    try check_part(mut vm, "MonthOfYear", m, 1, 12)
+    return first_day(mut vm, YEAR_MONTH, y, i32.wrap(m))
+}
+
+pub fn new_month_day(vm: mut Vm, month: i64, day: i64) -> Ref ! Thrown {
+    try check_part(mut vm, "MonthOfYear", month, 1, 12)
+    try check_part(mut vm, "DayOfMonth", day, 1, 31)
+    if day > i64(month_length(2000, i32.wrap(month))) {
+        fail bad(mut vm, "Illegal value for DayOfMonth field, value {day} is not valid for month {MONTHS[usize.wrap(month - 1)]}")
+    }
+    let o = vm.new_object(MONTH_DAY)
+    vm.put_l(o, 0, month)
+    vm.put_l(o, 1, day)
+    return o
+}
+
+// One as a `class`, or null if something's missing.
+fn from_parsed(vm: mut Vm, o: Ref, class: i32) -> Ref ! Thrown {
+    if class == YEAR or class == YEAR_MONTH or class == MONTH_DAY {
+        let year = parsed_value(vm, o, YEAR_FIELD)
+        let month = parsed_value(vm, o, MONTH_OF_YEAR)
+        let day = parsed_value(vm, o, DAY_OF_MONTH)
+        return try of_fields(mut vm, class, year, month, day)
+    }
+    let s = vm.peek_l(o, SECONDS)
+    let n = vm.peek_l(o, NANOS)
+    let has_date = vm.peek_i(o, HAS_DATE) != 0
+    let has_time = vm.peek_i(o, HAS_TIME) != 0
+    let has_offset = vm.peek_i(o, HAS_OFFSET) != 0
+    let zone = parsed_zone(mut vm, o)
+    if class == LOCAL_DATE {
+        return if has_date { pair(mut vm, class, s.floor_div(DAY) * DAY, 0) } else { NULL }
+    }
+    if class == LOCAL_TIME {
+        return if has_time { pair(mut vm, class, s.floor_mod(DAY), n) } else { NULL }
+    }
+    if class == OFFSET_TIME {
+        if not has_time or not has_offset {
+            return NULL
+        }
+        let its = vm.peek_i(o, AHEAD)
+        let ahead = new_offset(mut vm, its)
+        return try new_moment(mut vm, Parts { class, seconds: s.floor_mod(DAY), nano: n, offset: 0, zone: ahead })
+    }
+    if class == INSTANT {
+        if let moment = left_field(vm, o, INSTANT_SECONDS) {
+            let nano = left_field(vm, o, NANO_OF_SECOND) ?? 0
+            return pair(mut vm, class, moment, nano)
+        }
+    }
+    if not has_date or not has_time {
+        return NULL
+    }
+    if class == LOCAL_DATE_TIME {
+        return pair(mut vm, class, s, n)
+    }
+    if zone == NULL {
+        return NULL
+    }
+    // An offset says when it was, whatever the zone's would be.
+    let ahead = if has_offset { vm.peek_i(o, AHEAD) } else { (try placed(vm, zone, s, none)).1 }
+    let clock = if has_offset { s } else { (try placed(vm, zone, s, none)).0 }
+    let moment = clock - i64(ahead)
+    return match class {
+        INSTANT => pair(mut vm, class, moment, n),
+        OFFSET_DATE_TIME => if has_offset or vm.is_a(zone, ZONE_OFFSET) { try offset_date_time(mut vm, moment, n, ahead) } else { NULL },
+        _ => try zoned_at(mut vm, moment, n, zone),
+    }
+}
+
+//@ java/time/format/Parsed.toString()Ljava/lang/String;
+pub fn parsed_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var fields: List<String> = []
+    if let Longs(xs) = vm.objects[this.page()].value[this.slot()].data {
+        for i in 0..xs.len() / 2 {
+            fields.push("{FIELD_TEXTS[usize.wrap(xs[i * 2] % 30)]}={xs[i * 2 + 1]}")
+        }
+    }
+    let zone = vm.peek_r(this, WHERE)
+    var out = "\{{fields.join(", ")}\},ISO{if zone == NULL { String() } else { ",{try zone_id(vm, zone)}" }}"
+    let c = civil(vm.peek_l(this, SECONDS), vm.peek_l(this, NANOS))
+    let has_date = vm.peek_i(this, HAS_DATE) != 0
+    let has_time = vm.peek_i(this, HAS_TIME) != 0
+    if has_date or has_time {
+        out.push_str(" resolved to {if has_date { iso_date(c) } else { String() }}{if has_date and has_time { "T" } else { "" }}{if has_time { iso_time(c) } else { String() }}")
+    }
+    return vm.new_text(out)
+}
+
+// Turning one into another.
+
+/// `o` as a `class`, as its `from` has it.
+pub fn converted(vm: mut Vm, o: Ref, class: i32) -> Ref ! Thrown {
+    if vm.is_a(o, PARSED) {
+        let made = try from_parsed(mut vm, o, class)
+        if made != NULL {
+            return made
+        }
+        fail not_a(mut vm, o, class)
+    }
+    let p = try parts_of(mut vm, o)
+    if p.class == class {
+        return o
+    }
+    match class {
+        LOCAL_DATE => if p.has_date() {
+            return pair(mut vm, class, p.seconds.floor_div(DAY) * DAY, 0)
+        },
+        LOCAL_TIME => if p.has_time() {
+            return pair(mut vm, class, p.seconds.floor_mod(DAY), p.nano)
+        },
+        LOCAL_DATE_TIME => if p.has_date() and p.has_time() {
+            return pair(mut vm, class, p.seconds, p.nano)
+        },
+        INSTANT => if p.has_moment() {
+            return pair(mut vm, class, p.moment(), p.nano)
+        },
+        OFFSET_DATE_TIME => if p.has_moment() and p.has_offset() {
+            return try offset_date_time(mut vm, p.moment(), p.nano, p.offset)
+        },
+        OFFSET_TIME => if p.has_offset() {
+            let ahead = new_offset(mut vm, p.offset)
+            return try new_moment(mut vm, Parts { class, seconds: p.seconds.floor_mod(DAY), nano: p.nano, offset: 0, zone: ahead })
+        },
+        YEAR | YEAR_MONTH | MONTH_DAY => {
+            let made = try of_fields(mut vm, class, value_in(p, YEAR_FIELD), value_in(p, MONTH_OF_YEAR), value_in(p, DAY_OF_MONTH))
+            if made != NULL {
+                return made
+            }
+        },
+        _ => if p.class == OFFSET_DATE_TIME {
+            return try zoned_at(mut vm, p.moment(), p.nano, p.zone)
+        },
+    }
+    fail not_a(mut vm, o, class)
+}
+
+fn not_a(vm: mut Vm, o: Ref, class: i32) -> Thrown {
+    let wanted = vm.class_name(class)
+    let shown_text = match text_of(mut vm, o) {
+        ok(t) => t,
+        err(e) => return e,
+    }
+    let what = wanted[(wanted.find_last(".") ?? 0) + 1..].copy()
+    let had = vm.class_name(vm.class_at(o))
+    return bad(mut vm, "Unable to obtain {what} from TemporalAccessor: {shown_text} of type {had}")
+}
+
+//@ java/time/Instant.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/Instant;
+pub fn instant_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, o, INSTANT)
+}
+
+//@ java/time/LocalDate.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/LocalDate;
+pub fn date_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, o, LOCAL_DATE)
+}
+
+//@ java/time/LocalTime.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/LocalTime;
+pub fn time_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, o, LOCAL_TIME)
+}
+
+//@ java/time/LocalDateTime.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/LocalDateTime;
+pub fn local_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, o, LOCAL_DATE_TIME)
+}
+
+//@ java/time/OffsetDateTime.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/OffsetDateTime;
+pub fn offset_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, o, OFFSET_DATE_TIME)
+}
+
+//@ java/time/ZonedDateTime.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/ZonedDateTime;
+pub fn zoned_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, o, ZONED_DATE_TIME)
+}
+
+//@ java/time/ZoneOffset.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/ZoneOffset;
+pub fn zone_offset_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    if vm.is_a(o, ZONE_OFFSET) {
+        return o
+    }
+    if vm.is_a(o, PARSED) {
+        let v = parsed_value(vm, o, OFFSET_SECONDS) else fail not_a(mut vm, o, ZONE_OFFSET)
+        return new_offset(mut vm, i32.wrap(v))
+    }
+    let p = try parts_of(mut vm, o)
+    if not p.has_offset() {
+        fail not_a(mut vm, o, ZONE_OFFSET)
+    }
+    return new_offset(mut vm, p.offset)
+}
+
+//@ java/time/ZoneId.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/ZoneId;
+pub fn zone_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let zone = if vm.is_a(o, PARSED) { parsed_zone(mut vm, o) } else { (try parts_of(mut vm, o)).zone }
+    if zone == NULL {
+        fail not_a(mut vm, o, ZONE_ID)
+    }
+    return zone
+}
+
+//@ java/time/LocalDateTime.toLocalDate()Ljava/time/LocalDate;
+//@ java/time/OffsetDateTime.toLocalDate()Ljava/time/LocalDate;
+//@ java/time/ZonedDateTime.toLocalDate()Ljava/time/LocalDate;
+//@ java/time/chrono/ChronoLocalDateTime.toLocalDate()Ljava/time/chrono/ChronoLocalDate;
+pub fn to_date(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, this, LOCAL_DATE)
+}
+
+//@ java/time/LocalDateTime.toLocalTime()Ljava/time/LocalTime;
+//@ java/time/OffsetDateTime.toLocalTime()Ljava/time/LocalTime;
+//@ java/time/ZonedDateTime.toLocalTime()Ljava/time/LocalTime;
+//@ java/time/chrono/ChronoLocalDateTime.toLocalTime()Ljava/time/LocalTime;
+pub fn to_time(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, this, LOCAL_TIME)
+}
+
+//@ java/time/OffsetDateTime.toLocalDateTime()Ljava/time/LocalDateTime;
+//@ java/time/ZonedDateTime.toLocalDateTime()Ljava/time/LocalDateTime;
+pub fn to_local(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, this, LOCAL_DATE_TIME)
+}
+
+//@ java/time/OffsetDateTime.toInstant()Ljava/time/Instant;
+//@ java/time/ZonedDateTime.toInstant()Ljava/time/Instant;
+//@ java/time/chrono/ChronoZonedDateTime.toInstant()Ljava/time/Instant;
+pub fn to_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, this, INSTANT)
+}
+
+//@ java/time/ZonedDateTime.toOffsetDateTime()Ljava/time/OffsetDateTime;
+pub fn to_offset(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, this, OFFSET_DATE_TIME)
+}
+
+//@ java/time/OffsetDateTime.toZonedDateTime()Ljava/time/ZonedDateTime;
+pub fn to_zoned(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, this, ZONED_DATE_TIME)
+}
+
+//@ java/time/OffsetDateTime.getOffset()Ljava/time/ZoneOffset;
+//@ java/time/ZonedDateTime.getOffset()Ljava/time/ZoneOffset;
+pub fn get_offset(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, this)
+    return if p.class == OFFSET_DATE_TIME { p.zone } else { new_offset(mut vm, p.offset) }
+}
+
+//@ java/time/ZonedDateTime.getZone()Ljava/time/ZoneId;
+pub fn get_zone(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WHERE)
+}
+
+//@ java/time/LocalDate.atStartOfDay()Ljava/time/LocalDateTime;
+pub fn at_start(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try vm.get_l(this, SECONDS)
+    return pair(mut vm, LOCAL_DATE_TIME, s, 0)
+}
+
+//@ java/time/LocalDate.atStartOfDay(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn at_start_in(vm: mut Vm, this: Ref, zone: Ref) -> Ref ! Thrown {
+    let s = try vm.get_l(this, SECONDS)
+    return try zoned_at_clock(mut vm, s, 0, zone, none)
+}
+
+//@ java/time/LocalDate.atTime(Ljava/time/LocalTime;)Ljava/time/LocalDateTime;
+pub fn at_time(vm: mut Vm, this: Ref, time: Ref) -> Ref ! Thrown {
+    return try local_of_both(mut vm, this, time)
+}
+
+//@ java/time/LocalDate.atTime(II)Ljava/time/LocalDateTime;
+pub fn at_hour(vm: mut Vm, this: Ref, hour: i32, minute: i32) -> Ref ! Thrown {
+    return try at_second(mut vm, this, hour, minute, 0)
+}
+
+//@ java/time/LocalDate.atTime(III)Ljava/time/LocalDateTime;
+pub fn at_second(vm: mut Vm, this: Ref, hour: i32, minute: i32, second: i32) -> Ref ! Thrown {
+    let s = try vm.get_l(this, SECONDS)
+    let time = try time_seconds(mut vm, hour, minute, second, 0)
+    return pair(mut vm, LOCAL_DATE_TIME, s + time, 0)
+}
+
+//@ java/time/LocalTime.atDate(Ljava/time/LocalDate;)Ljava/time/LocalDateTime;
+pub fn at_date(vm: mut Vm, this: Ref, date: Ref) -> Ref ! Thrown {
+    return try local_of_both(mut vm, date, this)
+}
+
+//@ java/time/LocalDateTime.atZone(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn local_at_zone(vm: mut Vm, this: Ref, zone: Ref) -> Ref ! Thrown {
+    return try zoned_of_local(mut vm, this, zone)
+}
+
+//@ java/time/LocalDateTime.atOffset(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;
+pub fn local_at_offset(vm: mut Vm, this: Ref, offset: Ref) -> Ref ! Thrown {
+    return try offset_of_local(mut vm, this, offset)
+}
+
+//@ java/time/Instant.atZone(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn instant_at_zone(vm: mut Vm, this: Ref, zone: Ref) -> Ref ! Thrown {
+    return try zoned_of_instant(mut vm, this, zone)
+}
+
+//@ java/time/Instant.atOffset(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;
+pub fn instant_at_offset(vm: mut Vm, this: Ref, offset: Ref) -> Ref ! Thrown {
+    return try offset_of_instant(mut vm, this, offset)
+}
+
+//@ java/time/OffsetDateTime.atZoneSameInstant(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+//@ java/time/ZonedDateTime.withZoneSameInstant(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn same_instant(vm: mut Vm, this: Ref, zone: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, this)
+    return try zoned_at(mut vm, p.moment(), p.nano, zone)
+}
+
+//@ java/time/OffsetDateTime.atZoneSimilarLocal(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+//@ java/time/ZonedDateTime.withZoneSameLocal(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;
+pub fn same_clock(vm: mut Vm, this: Ref, zone: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, this)
+    return try zoned_at_clock(mut vm, p.seconds, p.nano, zone, some(p.offset))
+}
+
+//@ java/time/OffsetDateTime.withOffsetSameInstant(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;
+pub fn same_instant_offset(vm: mut Vm, this: Ref, offset: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, this)
+    let ahead = try vm.get_i(offset, 0)
+    return try offset_date_time(mut vm, p.moment(), p.nano, ahead)
+}
+
+//@ java/time/OffsetDateTime.withOffsetSameLocal(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;
+pub fn same_clock_offset(vm: mut Vm, this: Ref, offset: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, this)
+    let ahead = try vm.get_i(offset, 0)
+    return try new_moment(mut vm, Parts { class: OFFSET_DATE_TIME, seconds: p.seconds, nano: p.nano, offset: ahead, zone: offset })
+}
+
+//@ java/time/Instant.getEpochSecond()J
+//@ java/time/OffsetDateTime.toEpochSecond()J
+//@ java/time/ZonedDateTime.toEpochSecond()J
+//@ java/time/chrono/ChronoZonedDateTime.toEpochSecond()J
+pub fn epoch_second(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return (try parts_of(mut vm, this)).moment()
+}
+
+//@ java/time/Instant.toEpochMilli()J
+pub fn epoch_milli(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    // Counted back up from the next second before 1970, so the lowest there is fits.
+    let back: i64 = if s < 0 and n > 0 { 1 } else { 0 }
+    let whole = (s + back).checked_mul(1000) else fail too_far(mut vm)
+    let v = whole.checked_add(n / 1000000 - back * 1000) else fail too_far(mut vm)
+    return v
+}
+
+//@ java/time/LocalDateTime.toEpochSecond(Ljava/time/ZoneOffset;)J
+pub fn local_epoch(vm: Vm, this: Ref, offset: Ref) -> i64 ! Thrown {
+    return (try vm.get_l(this, SECONDS)) - try vm.get_l(offset, 0)
+}
+
+//@ java/time/LocalDateTime.toInstant(Ljava/time/ZoneOffset;)Ljava/time/Instant;
+//@ java/time/chrono/ChronoLocalDateTime.toInstant(Ljava/time/ZoneOffset;)Ljava/time/Instant;
+pub fn local_instant(vm: mut Vm, this: Ref, offset: Ref) -> Ref ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    let moment = s - try vm.get_l(offset, 0)
+    return pair(mut vm, INSTANT, moment, n)
+}
+
+//@ java/time/LocalDate.toEpochDay()J
+//@ java/time/chrono/ChronoLocalDate.toEpochDay()J
+pub fn epoch_day(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return (try vm.get_l(this, SECONDS)).floor_div(DAY)
+}
+
+//@ java/time/LocalTime.toSecondOfDay()I
+pub fn second_of_day(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, SECONDS)
+}
+
+//@ java/time/LocalTime.toNanoOfDay()J
+pub fn nano_of_day(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    return s * BILLION + n
+}
+
+// What they show.
+
+fn clock_face(vm: Vm, this: Ref) -> Civil ! Thrown {
+    let (s, n) = try read_pair(vm, this)
+    return civil(s, n)
+}
+
+//@ java/time/LocalDate.getYear()I
+//@ java/time/LocalDateTime.getYear()I
+//@ java/time/OffsetDateTime.getYear()I
+//@ java/time/ZonedDateTime.getYear()I
+pub fn get_year(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try clock_face(vm, this)).year)
+}
+
+//@ java/time/LocalDate.getMonthValue()I
+//@ java/time/LocalDateTime.getMonthValue()I
+//@ java/time/OffsetDateTime.getMonthValue()I
+//@ java/time/ZonedDateTime.getMonthValue()I
+//@ java/time/YearMonth.getMonthValue()I
+pub fn get_month_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return civil(try vm.get_l(this, SECONDS), 0).month
+}
+
+//@ java/time/LocalDate.getMonth()Ljava/time/Month;
+//@ java/time/LocalDateTime.getMonth()Ljava/time/Month;
+//@ java/time/OffsetDateTime.getMonth()Ljava/time/Month;
+//@ java/time/ZonedDateTime.getMonth()Ljava/time/Month;
+//@ java/time/YearMonth.getMonth()Ljava/time/Month;
+pub fn get_month(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let month = try get_month_value(vm, this)
+    return month_at(mut vm, month - 1)
+}
+
+//@ java/time/LocalDate.getDayOfMonth()I
+//@ java/time/LocalDateTime.getDayOfMonth()I
+//@ java/time/OffsetDateTime.getDayOfMonth()I
+//@ java/time/ZonedDateTime.getDayOfMonth()I
+pub fn get_day(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try clock_face(vm, this)).day
+}
+
+//@ java/time/LocalDate.getDayOfYear()I
+//@ java/time/LocalDateTime.getDayOfYear()I
+//@ java/time/OffsetDateTime.getDayOfYear()I
+//@ java/time/ZonedDateTime.getDayOfYear()I
+pub fn get_day_of_year(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try clock_face(vm, this)).day_of_year
+}
+
+//@ java/time/LocalDate.getDayOfWeek()Ljava/time/DayOfWeek;
+//@ java/time/LocalDateTime.getDayOfWeek()Ljava/time/DayOfWeek;
+//@ java/time/OffsetDateTime.getDayOfWeek()Ljava/time/DayOfWeek;
+//@ java/time/ZonedDateTime.getDayOfWeek()Ljava/time/DayOfWeek;
+pub fn get_weekday(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = (try clock_face(vm, this)).weekday
+    return weekday_at(mut vm, at)
+}
+
+//@ java/time/LocalTime.getHour()I
+//@ java/time/OffsetTime.getHour()I
+//@ java/time/LocalDateTime.getHour()I
+//@ java/time/OffsetDateTime.getHour()I
+//@ java/time/ZonedDateTime.getHour()I
+pub fn get_hour(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try clock_face(vm, this)).hour
+}
+
+//@ java/time/LocalTime.getMinute()I
+//@ java/time/OffsetTime.getMinute()I
+//@ java/time/LocalDateTime.getMinute()I
+//@ java/time/OffsetDateTime.getMinute()I
+//@ java/time/ZonedDateTime.getMinute()I
+pub fn get_minute(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try clock_face(vm, this)).minute
+}
+
+//@ java/time/LocalTime.getSecond()I
+//@ java/time/OffsetTime.getSecond()I
+//@ java/time/LocalDateTime.getSecond()I
+//@ java/time/OffsetDateTime.getSecond()I
+//@ java/time/ZonedDateTime.getSecond()I
+pub fn get_second(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try clock_face(vm, this)).second
+}
+
+//@ java/time/LocalTime.getNano()I
+//@ java/time/OffsetTime.getNano()I
+//@ java/time/LocalDateTime.getNano()I
+//@ java/time/OffsetDateTime.getNano()I
+//@ java/time/ZonedDateTime.getNano()I
+//@ java/time/Instant.getNano()I
+pub fn get_nano(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, NANOS)
+}
+
+//@ java/time/LocalDate.isLeapYear()Z
+//@ java/time/Year.isLeapYear()Z
+//@ java/time/YearMonth.isLeapYear()Z
+//@ java/time/Year.isLeap()Z
+pub fn is_leap_year(vm: Vm, this: Ref) -> bool ! Thrown {
+    return month_length(civil(try vm.get_l(this, SECONDS), 0).year, 2) == 29
+}
+
+//@ java/time/LocalDate.lengthOfMonth()I
+//@ java/time/YearMonth.lengthOfMonth()I
+pub fn length_of_month(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let c = civil(try vm.get_l(this, SECONDS), 0)
+    return month_length(c.year, c.month)
+}
+
+//@ java/time/LocalDate.lengthOfYear()I
+//@ java/time/YearMonth.lengthOfYear()I
+//@ java/time/Year.length()I
+pub fn length_of_year(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if try is_leap_year(vm, this) { 366 } else { 365 }
+}
+
+// Moving one.
+
+// The clock `n` months later, on the last day of a month that's too short.
+fn months_later(vm: mut Vm, seconds: i64, n: i64) -> i64 ! Thrown {
+    let c = civil(seconds, 0)
+    let total = (c.year * 12 + i64(c.month) - 1).checked_add(n) else fail too_far(mut vm)
+    let year = total.floor_div(12)
+    let month = i32.wrap(total.floor_mod(12)) + 1
+    try check_part(mut vm, "Year", year, -999999999, 999999999)
+    return (days_to(year, month, c.day.min(month_length(year, month)))) * DAY + seconds.floor_mod(DAY)
+}
+
+/// `n` of a unit after `this`.
+pub fn later(vm: mut Vm, this: Ref, n: i64, unit: i32) -> Ref ! Thrown {
+    var p = try parts_of(mut vm, this)
+    if not supports_unit(p.class, unit) or unit == UNIT_ERAS {
+        fail unsupported(mut vm, "Unsupported unit: {UNIT_TEXTS[usize.wrap(unit)]}")
+    }
+    if n == 0 {
+        return this
+    }
+    if unit >= UNIT_MONTHS {
+        let each: i64 = match unit {
+            UNIT_MONTHS => 1,
+            UNIT_YEARS => 12,
+            11 => 120,
+            12 => 1200,
+            _ => 12000,
+        }
+        let count = n.checked_mul(each) else fail too_far(mut vm)
+        p.seconds = try months_later(mut vm, p.seconds, count)
+        return try replaced(mut vm, p, true)
+    }
+    let length = UNIT_LENGTHS[usize.wrap(unit)]
+    if p.class == LOCAL_TIME or p.class == OFFSET_TIME {
+        // Round the clock as often as it takes.
+        let each: i64 = if length > 0 { length } else { 1 }
+        let small = n % (if length > 0 { DAY / each } else { i64.MAX })
+        let (s, nanos) = if length > 0 { (small * each, 0i64) } else { split_nanos(n, unit) }
+        let whole = p.nano + nanos
+        p.seconds = (p.seconds + s % DAY + whole.floor_div(BILLION)).floor_mod(DAY)
+        p.nano = whole.floor_mod(BILLION)
+        return try new_moment(mut vm, p)
+    }
+    var (seconds, nanos) = split_nanos(n, unit)
+    if length > 0 {
+        let much = n.checked_mul(length) else fail too_far(mut vm)
+        seconds = much
+        nanos = 0
+    }
+    let whole = p.nano + nanos
+    p.nano = whole.floor_mod(BILLION)
+    let there = p.seconds.checked_add(seconds + whole.floor_div(BILLION)) else fail too_far(mut vm)
+    p.seconds = there
+    return try replaced(mut vm, p, unit >= UNIT_DAYS)
+}
+
+// `n` nanoseconds, microseconds or milliseconds as seconds and nanoseconds, both with its sign.
+fn split_nanos(n: i64, unit: i32) -> (i64, i64) {
+    let per: i64 = match unit {
+        0 => BILLION,
+        1 => 1000000,
+        _ => 1000,
+    }
+    return (n / per, n % per * (BILLION / per))
+}
+
+// An object for `p` after its clock moved. In a zone, a day later is by the clock and an hour later by the
+// time that goes by.
+fn replaced(vm: mut Vm, p: Parts, by_clock: bool) -> Ref ! Thrown {
+    if p.class == ZONED_DATE_TIME {
+        if by_clock {
+            return try zoned_at_clock(mut vm, p.seconds, p.nano, p.zone, some(p.offset))
+        }
+        return try zoned_at(mut vm, p.moment(), p.nano, p.zone)
+    }
+    return try new_moment(mut vm, p)
+}
+
+fn earlier(vm: mut Vm, this: Ref, n: i64, unit: i32) -> Ref ! Thrown {
+    if n == i64.MIN {
+        let part = try later(mut vm, this, i64.MAX, unit)
+        return try later(mut vm, part, 1, unit)
+    }
+    return try later(mut vm, this, -n, unit)
+}
+
+//@ java/time/Instant.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/Instant;
+//@ java/time/LocalDate.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/LocalDate;
+//@ java/time/LocalTime.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/ZonedDateTime;
+//@ java/time/temporal/Temporal.plus(JLjava/time/temporal/TemporalUnit;)Ljava/time/temporal/Temporal;
+pub fn plus_unit(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let at = try unit_of(mut vm, unit)
+    return try later(mut vm, this, n, at)
+}
+
+//@ java/time/Instant.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/Instant;
+//@ java/time/LocalDate.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/LocalDate;
+//@ java/time/LocalTime.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/ZonedDateTime;
+//@ java/time/temporal/Temporal.minus(JLjava/time/temporal/TemporalUnit;)Ljava/time/temporal/Temporal;
+pub fn minus_unit(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let at = try unit_of(mut vm, unit)
+    return try earlier(mut vm, this, n, at)
+}
+
+//@ java/time/temporal/ChronoUnit.addTo(Ljava/time/temporal/Temporal;J)Ljava/time/temporal/Temporal;
+pub fn unit_add(vm: mut Vm, this: Ref, to: Ref, n: i64) -> Ref ! Thrown {
+    let unit = try vm.get_i(this, 0)
+    return try later(mut vm, to, n, unit)
+}
+
+fn by_amount(vm: mut Vm, this: Ref, amount: Ref, sign: i64) -> Ref ! Thrown {
+    if vm.is_a(amount, DURATION) {
+        let (s, n) = try read_pair(vm, amount)
+        let part = try later(mut vm, this, s * sign, UNIT_SECONDS)
+        return try later(mut vm, part, n * sign, UNIT_NANOS)
+    }
+    if vm.is_a(amount, PERIOD) {
+        let count = vm.peek_l(amount, 0) * 12 + vm.peek_l(amount, 1)
+        var out = this
+        if count != 0 {
+            out = try later(mut vm, out, count * sign, UNIT_MONTHS)
+        }
+        let days = vm.peek_l(amount, 2)
+        return if days == 0 { out } else { try later(mut vm, out, days * sign, UNIT_DAYS) }
+    }
+    try vm.not_null(amount)
+    fail vm.raise(NO_SUCH_METHOD_ERROR, "java.time with a TemporalAmount of the plugin's own")
+}
+
+//@ java/time/Instant.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/Instant;
+//@ java/time/LocalDate.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalDate;
+//@ java/time/LocalTime.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/ZonedDateTime;
+//@ java/time/temporal/Temporal.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/temporal/Temporal;
+pub fn plus_amount(vm: mut Vm, this: Ref, amount: Ref) -> Ref ! Thrown {
+    return try by_amount(mut vm, this, amount, 1)
+}
+
+//@ java/time/Instant.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/Instant;
+//@ java/time/LocalDate.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalDate;
+//@ java/time/LocalTime.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/ZonedDateTime;
+//@ java/time/temporal/Temporal.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/temporal/Temporal;
+pub fn minus_amount(vm: mut Vm, this: Ref, amount: Ref) -> Ref ! Thrown {
+    return try by_amount(mut vm, this, amount, -1)
+}
+
+//@ java/time/Duration.addTo(Ljava/time/temporal/Temporal;)Ljava/time/temporal/Temporal;
+//@ java/time/Period.addTo(Ljava/time/temporal/Temporal;)Ljava/time/temporal/Temporal;
+pub fn amount_add(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try by_amount(mut vm, to, this, 1)
+}
+
+//@ java/time/Duration.subtractFrom(Ljava/time/temporal/Temporal;)Ljava/time/temporal/Temporal;
+//@ java/time/Period.subtractFrom(Ljava/time/temporal/Temporal;)Ljava/time/temporal/Temporal;
+pub fn amount_subtract(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    return try by_amount(mut vm, from, this, -1)
+}
+
+//@ java/time/LocalDate.plusYears(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.plusYears(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusYears(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusYears(J)Ljava/time/ZonedDateTime;
+pub fn plus_years(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_YEARS)
+}
+
+//@ java/time/LocalDate.minusYears(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.minusYears(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusYears(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusYears(J)Ljava/time/ZonedDateTime;
+pub fn minus_years(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_YEARS)
+}
+
+//@ java/time/LocalDate.plusMonths(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.plusMonths(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusMonths(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusMonths(J)Ljava/time/ZonedDateTime;
+pub fn plus_months(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_MONTHS)
+}
+
+//@ java/time/LocalDate.minusMonths(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.minusMonths(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusMonths(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusMonths(J)Ljava/time/ZonedDateTime;
+pub fn minus_months(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_MONTHS)
+}
+
+//@ java/time/LocalDate.plusWeeks(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.plusWeeks(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusWeeks(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusWeeks(J)Ljava/time/ZonedDateTime;
+pub fn plus_weeks(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_WEEKS)
+}
+
+//@ java/time/LocalDate.minusWeeks(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.minusWeeks(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusWeeks(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusWeeks(J)Ljava/time/ZonedDateTime;
+pub fn minus_weeks(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_WEEKS)
+}
+
+//@ java/time/LocalDate.plusDays(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.plusDays(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusDays(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusDays(J)Ljava/time/ZonedDateTime;
+pub fn plus_days(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_DAYS)
+}
+
+//@ java/time/LocalDate.minusDays(J)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.minusDays(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusDays(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusDays(J)Ljava/time/ZonedDateTime;
+pub fn minus_days(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_DAYS)
+}
+
+//@ java/time/LocalTime.plusHours(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.plusHours(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.plusHours(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusHours(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusHours(J)Ljava/time/ZonedDateTime;
+pub fn plus_hours(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_HOURS)
+}
+
+//@ java/time/LocalTime.minusHours(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.minusHours(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.minusHours(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusHours(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusHours(J)Ljava/time/ZonedDateTime;
+pub fn minus_hours(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_HOURS)
+}
+
+//@ java/time/LocalTime.plusMinutes(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.plusMinutes(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.plusMinutes(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusMinutes(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusMinutes(J)Ljava/time/ZonedDateTime;
+pub fn plus_minutes(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_MINUTES)
+}
+
+//@ java/time/LocalTime.minusMinutes(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.minusMinutes(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.minusMinutes(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusMinutes(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusMinutes(J)Ljava/time/ZonedDateTime;
+pub fn minus_minutes(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_MINUTES)
+}
+
+//@ java/time/Instant.plusSeconds(J)Ljava/time/Instant;
+//@ java/time/LocalTime.plusSeconds(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.plusSeconds(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.plusSeconds(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusSeconds(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusSeconds(J)Ljava/time/ZonedDateTime;
+pub fn plus_seconds(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_SECONDS)
+}
+
+//@ java/time/Instant.minusSeconds(J)Ljava/time/Instant;
+//@ java/time/LocalTime.minusSeconds(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.minusSeconds(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.minusSeconds(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusSeconds(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusSeconds(J)Ljava/time/ZonedDateTime;
+pub fn minus_seconds(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_SECONDS)
+}
+
+//@ java/time/Instant.plusMillis(J)Ljava/time/Instant;
+pub fn plus_millis(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, 2)
+}
+
+//@ java/time/Instant.minusMillis(J)Ljava/time/Instant;
+pub fn minus_millis(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, 2)
+}
+
+//@ java/time/Instant.plusNanos(J)Ljava/time/Instant;
+//@ java/time/LocalTime.plusNanos(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.plusNanos(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.plusNanos(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.plusNanos(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.plusNanos(J)Ljava/time/ZonedDateTime;
+pub fn plus_nanos(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try later(mut vm, this, n, UNIT_NANOS)
+}
+
+//@ java/time/Instant.minusNanos(J)Ljava/time/Instant;
+//@ java/time/LocalTime.minusNanos(J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.minusNanos(J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.minusNanos(J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.minusNanos(J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.minusNanos(J)Ljava/time/ZonedDateTime;
+pub fn minus_nanos(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try earlier(mut vm, this, n, UNIT_NANOS)
+}
+
+// Changing one part.
+
+pub fn with_value(vm: mut Vm, this: Ref, field: i32, v: i64) -> Ref ! Thrown {
+    var p = try parts_of(mut vm, this)
+    let had = value_in(p, field) else fail unsupported(mut vm, "Unsupported field: {missing_name(field)}")
+    let (low, high) = field_range(field)
+    try check_part(mut vm, field_name(field), v, low, high)
+    if had == v {
+        return this
+    }
+    if field >= 1000 {
+        let (by_days, by_months) = weeks.moves(field, p.seconds.floor_div(DAY), v)
+        p.seconds = if by_months != 0 { try months_later(mut vm, p.seconds, by_months) } else { p.seconds + by_days * DAY }
+        return try replaced(mut vm, p, true)
+    }
+    let day = p.seconds.floor_div(DAY) * DAY
+    let c = p.civil()
+    match field {
+        NANO_OF_SECOND => p.nano = v,
+        MICRO_OF_SECOND => p.nano = v * 1000,
+        MILLI_OF_SECOND => p.nano = v * 1000000,
+        NANO_OF_DAY => {
+            p.seconds = day + v / BILLION
+            p.nano = v % BILLION
+        },
+        MICRO_OF_DAY => {
+            p.seconds = day + v / 1000000
+            p.nano = v % 1000000 * 1000
+        },
+        MILLI_OF_DAY => {
+            p.seconds = day + v / 1000
+            p.nano = v % 1000 * 1000000
+        },
+        SECOND_OF_DAY => p.seconds = day + v,
+        SECOND_OF_MINUTE => p.seconds += v - had,
+        MINUTE_OF_HOUR | MINUTE_OF_DAY => p.seconds += (v - had) * 60,
+        HOUR_OF_AMPM | HOUR_OF_DAY => p.seconds += (v - had) * 3600,
+        CLOCK_HOUR_OF_AMPM => p.seconds += (v % 12 - had % 12) * 3600,
+        CLOCK_HOUR_OF_DAY => p.seconds += (v % 24 - had % 24) * 3600,
+        AMPM_OF_DAY => p.seconds += (v - had) * DAY / 2,
+        DAY_OF_WEEK_FIELD | 16 | 17 | EPOCH_DAY => p.seconds += (v - had) * DAY,
+        ALIGNED_WEEK_OF_MONTH | 22 => p.seconds += (v - had) * DAY * 7,
+        DAY_OF_MONTH => {
+            try check_date(mut vm, c.year, i64(c.month), v)
+            p.seconds += (v - had) * DAY
+        },
+        DAY_OF_YEAR => {
+            if v == 366 and month_length(c.year, 2) == 28 {
+                fail bad(mut vm, "Invalid date 'DayOfYear 366' as '{c.year}' is not a leap year")
+            }
+            p.seconds += (v - had) * DAY
+        },
+        MONTH_OF_YEAR | PROLEPTIC_MONTH => p.seconds = try months_later(mut vm, p.seconds, v - had),
+        YEAR_FIELD => p.seconds = try months_later(mut vm, p.seconds, (v - had) * 12),
+        YEAR_OF_ERA => p.seconds = try months_later(mut vm, p.seconds, ((if c.year >= 1 { v } else { 1 - v }) - c.year) * 12),
+        ERA => p.seconds = try months_later(mut vm, p.seconds, (1 - c.year - c.year) * 12),
+        INSTANT_SECONDS => {
+            let zone = p.zone
+            return match p.class {
+                INSTANT => try new_moment(mut vm, Parts { class: INSTANT, seconds: v, nano: p.nano, offset: 0, zone: NULL }),
+                ZONED_DATE_TIME => try zoned_at(mut vm, v, p.nano, zone),
+                _ => try offset_date_time(mut vm, v, p.nano, p.offset),
+            }
+        },
+        _ => {
+            // The offset: the clock stays as it is.
+            if p.class == ZONED_DATE_TIME {
+                return try zoned_at_clock(mut vm, p.seconds, p.nano, p.zone, some(i32.wrap(v)))
+            }
+            p.offset = i32.wrap(v)
+            p.zone = new_offset(mut vm, i32.wrap(v))
+        },
+    }
+    return try replaced(mut vm, p, true)
+}
+
+//@ java/time/Instant.with(Ljava/time/temporal/TemporalField;J)Ljava/time/Instant;
+//@ java/time/LocalDate.with(Ljava/time/temporal/TemporalField;J)Ljava/time/LocalDate;
+//@ java/time/LocalTime.with(Ljava/time/temporal/TemporalField;J)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.with(Ljava/time/temporal/TemporalField;J)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.with(Ljava/time/temporal/TemporalField;J)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.with(Ljava/time/temporal/TemporalField;J)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.with(Ljava/time/temporal/TemporalField;J)Ljava/time/ZonedDateTime;
+//@ java/time/temporal/Temporal.with(Ljava/time/temporal/TemporalField;J)Ljava/time/temporal/Temporal;
+pub fn with_field(vm: mut Vm, this: Ref, field: Ref, v: i64) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    return try with_value(mut vm, this, at, v)
+}
+
+//@ java/time/LocalDate.withYear(I)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.withYear(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withYear(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withYear(I)Ljava/time/ZonedDateTime;
+pub fn with_year(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, YEAR_FIELD, i64(v))
+}
+
+//@ java/time/LocalDate.withMonth(I)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.withMonth(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withMonth(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withMonth(I)Ljava/time/ZonedDateTime;
+pub fn with_month(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, MONTH_OF_YEAR, i64(v))
+}
+
+//@ java/time/LocalDate.withDayOfMonth(I)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.withDayOfMonth(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withDayOfMonth(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withDayOfMonth(I)Ljava/time/ZonedDateTime;
+pub fn with_day(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, DAY_OF_MONTH, i64(v))
+}
+
+//@ java/time/LocalDate.withDayOfYear(I)Ljava/time/LocalDate;
+//@ java/time/LocalDateTime.withDayOfYear(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withDayOfYear(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withDayOfYear(I)Ljava/time/ZonedDateTime;
+pub fn with_day_of_year(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, DAY_OF_YEAR, i64(v))
+}
+
+//@ java/time/LocalTime.withHour(I)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.withHour(I)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.withHour(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withHour(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withHour(I)Ljava/time/ZonedDateTime;
+pub fn with_hour(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, HOUR_OF_DAY, i64(v))
+}
+
+//@ java/time/LocalTime.withMinute(I)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.withMinute(I)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.withMinute(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withMinute(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withMinute(I)Ljava/time/ZonedDateTime;
+pub fn with_minute(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, MINUTE_OF_HOUR, i64(v))
+}
+
+//@ java/time/LocalTime.withSecond(I)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.withSecond(I)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.withSecond(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withSecond(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withSecond(I)Ljava/time/ZonedDateTime;
+pub fn with_second(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, SECOND_OF_MINUTE, i64(v))
+}
+
+//@ java/time/LocalTime.withNano(I)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.withNano(I)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.withNano(I)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.withNano(I)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.withNano(I)Ljava/time/ZonedDateTime;
+pub fn with_nano(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try with_value(mut vm, this, NANO_OF_SECOND, i64(v))
+}
+
+// `TemporalAdjusters`. prims: which one it is, and the day of the week or how many.
+
+const FIRST_OF_MONTH: i32 = 0
+const LAST_OF_MONTH: i32 = 1
+const FIRST_OF_NEXT_MONTH: i32 = 2
+const FIRST_OF_YEAR: i32 = 3
+const LAST_OF_YEAR: i32 = 4
+const FIRST_OF_NEXT_YEAR: i32 = 5
+const NEXT: i32 = 6
+const NEXT_OR_SAME: i32 = 7
+const PREVIOUS: i32 = 8
+const PREVIOUS_OR_SAME: i32 = 9
+const IN_MONTH: i32 = 10
+
+fn new_adjuster(vm: mut Vm, kind: i32, day: i32, count: i32) -> Ref {
+    let o = vm.new_object(FIXED_ADJUSTER)
+    vm.put_i(o, 0, kind)
+    vm.put_i(o, 1, day)
+    vm.put_i(o, 2, count)
+    return o
+}
+
+//@ java/time/temporal/TemporalAdjusters.firstDayOfMonth()Ljava/time/temporal/TemporalAdjuster;
+pub fn first_of_month(vm: mut Vm) -> Ref {
+    return new_adjuster(mut vm, FIRST_OF_MONTH, 0, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.lastDayOfMonth()Ljava/time/temporal/TemporalAdjuster;
+pub fn last_of_month(vm: mut Vm) -> Ref {
+    return new_adjuster(mut vm, LAST_OF_MONTH, 0, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.firstDayOfNextMonth()Ljava/time/temporal/TemporalAdjuster;
+pub fn first_of_next_month(vm: mut Vm) -> Ref {
+    return new_adjuster(mut vm, FIRST_OF_NEXT_MONTH, 0, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.firstDayOfYear()Ljava/time/temporal/TemporalAdjuster;
+pub fn first_of_year(vm: mut Vm) -> Ref {
+    return new_adjuster(mut vm, FIRST_OF_YEAR, 0, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.lastDayOfYear()Ljava/time/temporal/TemporalAdjuster;
+pub fn last_of_year(vm: mut Vm) -> Ref {
+    return new_adjuster(mut vm, LAST_OF_YEAR, 0, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.firstDayOfNextYear()Ljava/time/temporal/TemporalAdjuster;
+pub fn first_of_next_year(vm: mut Vm) -> Ref {
+    return new_adjuster(mut vm, FIRST_OF_NEXT_YEAR, 0, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.next(Ljava/time/DayOfWeek;)Ljava/time/temporal/TemporalAdjuster;
+pub fn next(vm: mut Vm, day: Ref) -> Ref ! Thrown {
+    let weekday = try vm.get_i(day, 0)
+    return new_adjuster(mut vm, NEXT, weekday, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.nextOrSame(Ljava/time/DayOfWeek;)Ljava/time/temporal/TemporalAdjuster;
+pub fn next_or_same(vm: mut Vm, day: Ref) -> Ref ! Thrown {
+    let weekday = try vm.get_i(day, 0)
+    return new_adjuster(mut vm, NEXT_OR_SAME, weekday, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.previous(Ljava/time/DayOfWeek;)Ljava/time/temporal/TemporalAdjuster;
+pub fn previous(vm: mut Vm, day: Ref) -> Ref ! Thrown {
+    let weekday = try vm.get_i(day, 0)
+    return new_adjuster(mut vm, PREVIOUS, weekday, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.previousOrSame(Ljava/time/DayOfWeek;)Ljava/time/temporal/TemporalAdjuster;
+pub fn previous_or_same(vm: mut Vm, day: Ref) -> Ref ! Thrown {
+    let weekday = try vm.get_i(day, 0)
+    return new_adjuster(mut vm, PREVIOUS_OR_SAME, weekday, 0)
+}
+
+//@ java/time/temporal/TemporalAdjusters.firstInMonth(Ljava/time/DayOfWeek;)Ljava/time/temporal/TemporalAdjuster;
+pub fn first_in_month(vm: mut Vm, day: Ref) -> Ref ! Thrown {
+    return try in_month(mut vm, 1, day)
+}
+
+//@ java/time/temporal/TemporalAdjusters.lastInMonth(Ljava/time/DayOfWeek;)Ljava/time/temporal/TemporalAdjuster;
+pub fn last_in_month(vm: mut Vm, day: Ref) -> Ref ! Thrown {
+    return try in_month(mut vm, -1, day)
+}
+
+//@ java/time/temporal/TemporalAdjusters.dayOfWeekInMonth(ILjava/time/DayOfWeek;)Ljava/time/temporal/TemporalAdjuster;
+pub fn in_month(vm: mut Vm, count: i32, day: Ref) -> Ref ! Thrown {
+    let weekday = try vm.get_i(day, 0)
+    return new_adjuster(mut vm, IN_MONTH, weekday, count)
+}
+
+// The days `kind` moves a date by.
+fn adjusted_by(c: Civil, days: i64, kind: i32, weekday: i32, count: i32) -> i64 {
+    let ahead = i64((weekday - c.weekday).floor_mod(7))
+    let behind = i64((c.weekday - weekday).floor_mod(7))
+    return match kind {
+        FIRST_OF_MONTH => 1 - i64(c.day),
+        LAST_OF_MONTH => i64(month_length(c.year, c.month) - c.day),
+        FIRST_OF_NEXT_MONTH => i64(month_length(c.year, c.month) - c.day) + 1,
+        FIRST_OF_YEAR => 1 - i64(c.day_of_year),
+        LAST_OF_YEAR => days_to(c.year, 12, 31) - days,
+        FIRST_OF_NEXT_YEAR => days_to(c.year + 1, 1, 1) - days,
+        NEXT => if ahead == 0 { 7 } else { ahead },
+        NEXT_OR_SAME => ahead,
+        PREVIOUS => if behind == 0 { -7 } else { -behind },
+        PREVIOUS_OR_SAME => -behind,
+        _ => {
+            if count >= 0 {
+                let first = days - i64(c.day) + 1
+                let into = (i64(weekday) - (first + 3)).floor_mod(7)
+                first + into + i64(count - 1) * 7 - days
+            } else {
+                let last = days + i64(month_length(c.year, c.month) - c.day)
+                let back = ((last + 3) - i64(weekday)).floor_mod(7)
+                last - back + i64(count + 1) * 7 - days
+            }
+        },
+    }
+}
+
+//@ java/time/Instant.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/Instant;
+//@ java/time/LocalDate.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/LocalDate;
+//@ java/time/LocalTime.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/ZonedDateTime;
+//@ java/time/temporal/Temporal.with(Ljava/time/temporal/TemporalAdjuster;)Ljava/time/temporal/Temporal;
+pub fn with_adjuster(vm: mut Vm, this: Ref, adjuster: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(adjuster)
+    // What an enum, a date, a time and an offset say of themselves first.
+    let first = match class {
+        DAY_OF_WEEK | MONTH | LOCAL_DATE | LOCAL_TIME | ZONE_OFFSET => vm.peek_l(adjuster, 0),
+        _ => 0,
+    }
+    match class {
+        FIXED_ADJUSTER => {
+            let p = try parts_of(mut vm, this)
+            let kind = vm.peek_i(adjuster, 0)
+            let by = adjusted_by(p.civil(), p.seconds.floor_div(DAY), kind, vm.peek_i(adjuster, 1), vm.peek_i(adjuster, 2))
+            return try later(mut vm, this, by, UNIT_DAYS)
+        },
+        DAY_OF_WEEK => return try with_value(mut vm, this, DAY_OF_WEEK_FIELD, first + 1),
+        MONTH => return try with_value(mut vm, this, MONTH_OF_YEAR, first + 1),
+        LOCAL_DATE => return try with_value(mut vm, this, EPOCH_DAY, first.floor_div(DAY)),
+        LOCAL_TIME => {
+            let nano = vm.peek_l(adjuster, NANOS)
+            return try with_value(mut vm, this, NANO_OF_DAY, first * BILLION + nano)
+        },
+        LOCAL_DATE_TIME => {
+            let (s, n) = try read_pair(vm, adjuster)
+            var p = try parts_of(mut vm, this)
+            p.seconds = s
+            p.nano = n
+            return try replaced(mut vm, p, true)
+        },
+        ZONE_OFFSET => return try with_value(mut vm, this, OFFSET_SECONDS, first),
+        YEAR | YEAR_MONTH => {
+            let its = try parts_of(mut vm, adjuster)
+            let field = if class == YEAR { YEAR_FIELD } else { PROLEPTIC_MONTH }
+            return try with_value(mut vm, this, field, value_in(its, field) ?? 0)
+        },
+        MONTH_DAY => {
+            let its_month = vm.peek_l(adjuster, 0)
+            let its_day = vm.peek_i(adjuster, 1)
+            let there = try with_value(mut vm, this, MONTH_OF_YEAR, its_month)
+            let c = (try parts_of(mut vm, there)).civil()
+            return try with_value(mut vm, there, DAY_OF_MONTH, i64(its_day.min(month_length(c.year, c.month))))
+        },
+        OFFSET_TIME => {
+            let its = try parts_of(mut vm, adjuster)
+            let there = try with_value(mut vm, this, NANO_OF_DAY, its.seconds * BILLION + its.nano)
+            return try with_value(mut vm, there, OFFSET_SECONDS, i64(its.offset))
+        },
+        _ => return try (vm.hooks.adjust_into)(mut vm, adjuster, this),
+    }
+}
+
+//@ java/time/Instant.truncatedTo(Ljava/time/temporal/TemporalUnit;)Ljava/time/Instant;
+//@ java/time/LocalTime.truncatedTo(Ljava/time/temporal/TemporalUnit;)Ljava/time/LocalTime;
+//@ java/time/OffsetTime.truncatedTo(Ljava/time/temporal/TemporalUnit;)Ljava/time/OffsetTime;
+//@ java/time/LocalDateTime.truncatedTo(Ljava/time/temporal/TemporalUnit;)Ljava/time/LocalDateTime;
+//@ java/time/OffsetDateTime.truncatedTo(Ljava/time/temporal/TemporalUnit;)Ljava/time/OffsetDateTime;
+//@ java/time/ZonedDateTime.truncatedTo(Ljava/time/temporal/TemporalUnit;)Ljava/time/ZonedDateTime;
+pub fn truncated(vm: mut Vm, this: Ref, unit: Ref) -> Ref ! Thrown {
+    let at = try unit_of(mut vm, unit)
+    var p = try parts_of(mut vm, this)
+    if at > UNIT_DAYS {
+        fail unsupported(mut vm, "Unit is too large to be used for truncation")
+    }
+    let length = UNIT_LENGTHS[usize.wrap(at)]
+    if length == 0 {
+        let (_, each) = split_nanos(1, at)
+        p.nano -= p.nano % each.max(1)
+    } else {
+        p.nano = 0
+        p.seconds -= p.seconds.floor_mod(length)
+    }
+    return try replaced(mut vm, p, true)
+}
+
+// Comparing, and the time between.
+
+/// How many whole units there are from `this` to `other`.
+pub fn between(vm: mut Vm, this: Ref, other: Ref, unit: i32) -> i64 ! Thrown {
+    let a = try parts_of(mut vm, this)
+    let end = try converted(mut vm, other, a.class)
+    var b = try parts_of(mut vm, end)
+    if not supports_unit(a.class, unit) or unit == UNIT_ERAS {
+        fail unsupported(mut vm, "Unsupported unit: {UNIT_TEXTS[usize.wrap(unit)]}")
+    }
+    if a.class == ZONED_DATE_TIME {
+        let there = try zoned_at(mut vm, b.moment(), b.nano, a.zone)
+        b = try parts_of(mut vm, there)
+    } else if a.class == OFFSET_DATE_TIME {
+        b.seconds = b.moment() + i64(a.offset)
+        b.offset = a.offset
+    }
+    if unit < UNIT_DAYS or a.class == INSTANT {
+        var seconds = b.moment() - a.moment()
+        var nanos = b.nano - a.nano
+        // Both with the same sign, so it's rounded toward 0.
+        if seconds > 0 and nanos < 0 {
+            seconds -= 1
+            nanos += BILLION
+        } else if seconds < 0 and nanos > 0 {
+            seconds += 1
+            nanos -= BILLION
+        }
+        let length = UNIT_LENGTHS[usize.wrap(unit)]
+        if length > 0 {
+            return seconds / length
+        }
+        let per: i64 = match unit {
+            0 => BILLION,
+            1 => 1000000,
+            _ => 1000,
+        }
+        let whole = seconds.checked_mul(per) else fail too_far(mut vm)
+        let v = whole.checked_add(nanos / (BILLION / per)) else fail too_far(mut vm)
+        return v
+    }
+    var from = a.seconds.floor_div(DAY)
+    let to = b.seconds.floor_div(DAY)
+    let early = (a.seconds.floor_mod(DAY), a.nano)
+    let late = (b.seconds.floor_mod(DAY), b.nano)
+    // A day that isn't over doesn't count.
+    if to > from and (late.0 < early.0 or (late.0 == early.0 and late.1 < early.1)) {
+        from += 1
+    } else if to < from and (late.0 > early.0 or (late.0 == early.0 and late.1 > early.1)) {
+        from -= 1
+    }
+    if unit == UNIT_DAYS {
+        return to - from
+    }
+    if unit == UNIT_WEEKS {
+        return (to - from) / 7
+    }
+    let x = civil(from * DAY, 0)
+    let y = civil(to * DAY, 0)
+    // The start is a day later or earlier there where the time of day says so.
+    let count = ((y.year * 12 + i64(y.month)) * 32 + i64(y.day) - (x.year * 12 + i64(x.month)) * 32 - i64(x.day)) / 32
+    return count / (match unit {
+        UNIT_MONTHS => 1i64,
+        UNIT_YEARS => 12,
+        11 => 120,
+        12 => 1200,
+        _ => 12000,
+    })
+}
+
+//@ java/time/temporal/Temporal.until(Ljava/time/temporal/Temporal;Ljava/time/temporal/TemporalUnit;)J
+pub fn until(vm: mut Vm, this: Ref, other: Ref, unit: Ref) -> i64 ! Thrown {
+    let at = try unit_of(mut vm, unit)
+    return try between(mut vm, this, other, at)
+}
+
+//@ java/time/temporal/ChronoUnit.between(Ljava/time/temporal/Temporal;Ljava/time/temporal/Temporal;)J
+pub fn unit_between(vm: mut Vm, this: Ref, from: Ref, to: Ref) -> i64 ! Thrown {
+    let unit = try vm.get_i(this, 0)
+    return try between(mut vm, from, to, unit)
+}
+
+//@ java/time/Duration.between(Ljava/time/temporal/Temporal;Ljava/time/temporal/Temporal;)Ljava/time/Duration;
+pub fn duration_between(vm: mut Vm, from: Ref, to: Ref) -> Ref ! Thrown {
+    let a = try parts_of(mut vm, from)
+    if a.class == LOCAL_DATE {
+        fail unsupported(mut vm, "Unsupported unit: Seconds")
+    }
+    let end = try converted(mut vm, to, a.class)
+    let b = try parts_of(mut vm, end)
+    let borrow: i64 = if b.nano < a.nano { 1 } else { 0 }
+    return new_duration(mut vm, b.moment() - a.moment() - borrow, b.nano - a.nano + borrow * BILLION)
+}
+
+fn order(a: Parts, b: Parts) -> i32 {
+    return if a.moment() != b.moment() { compare_longs(a.moment(), b.moment()) } else { compare_longs(a.nano, b.nano) }
+}
+
+fn both(vm: mut Vm, this: Ref, other: Ref) -> (Parts, Parts) ! Thrown {
+    let a = try parts_of(mut vm, this)
+    try vm.not_null(other)
+    _ = try vm.cast(other, a.class)
+    return (a, try parts_of(mut vm, other))
+}
+
+//@ java/time/Instant.compareTo(Ljava/time/Instant;)I
+//@ java/time/LocalTime.compareTo(Ljava/time/LocalTime;)I
+//@ java/time/OffsetTime.compareTo(Ljava/time/OffsetTime;)I
+//@ java/time/OffsetDateTime.compareTo(Ljava/time/OffsetDateTime;)I
+//@ java/time/LocalDate.compareTo(Ljava/time/chrono/ChronoLocalDate;)I
+//@ java/time/LocalDateTime.compareTo(Ljava/time/chrono/ChronoLocalDateTime;)I
+//@ java/time/ZonedDateTime.compareTo(Ljava/time/chrono/ChronoZonedDateTime;)I
+//@ java/time/chrono/ChronoZonedDateTime.compareTo(Ljava/time/chrono/ChronoZonedDateTime;)I
+//@ java/time/Instant.compareTo(Ljava/lang/Object;)I
+//@ java/time/LocalTime.compareTo(Ljava/lang/Object;)I
+//@ java/time/OffsetTime.compareTo(Ljava/lang/Object;)I
+//@ java/time/LocalDateTime.compareTo(Ljava/lang/Object;)I
+//@ java/time/OffsetDateTime.compareTo(Ljava/lang/Object;)I
+//@ java/time/ZonedDateTime.compareTo(Ljava/lang/Object;)I
+//@ java/time/LocalDate.compareTo(Ljava/lang/Object;)I
+pub fn compare(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let (a, b) = try both(mut vm, this, other)
+    // Dates and those with a time give how far their first different parts are apart.
+    if a.class == LOCAL_DATE or a.class == LOCAL_DATE_TIME {
+        let x = a.civil()
+        let y = b.civil()
+        if x.year != y.year {
+            return i32.wrap(x.year - y.year)
+        }
+        if x.month != y.month or x.day != y.day {
+            return if x.month != y.month { x.month - y.month } else { x.day - y.day }
+        }
+    }
+    let first = order(a, b)
+    if first != 0 or not a.has_offset() {
+        return first
+    }
+    // The same moment on two clocks.
+    let by_clock = compare_longs(a.seconds, b.seconds)
+    if by_clock != 0 or a.class == OFFSET_DATE_TIME or a.class == OFFSET_TIME {
+        return by_clock
+    }
+    let x = try zone_id(vm, a.zone)
+    let y = try zone_id(vm, b.zone)
+    return if x < y { -1 } else if x > y { 1 } else { 0 }
+}
+
+//@ java/time/Instant.isBefore(Ljava/time/Instant;)Z
+//@ java/time/LocalTime.isBefore(Ljava/time/LocalTime;)Z
+//@ java/time/OffsetTime.isBefore(Ljava/time/OffsetTime;)Z
+//@ java/time/OffsetDateTime.isBefore(Ljava/time/OffsetDateTime;)Z
+//@ java/time/LocalDate.isBefore(Ljava/time/chrono/ChronoLocalDate;)Z
+//@ java/time/LocalDateTime.isBefore(Ljava/time/chrono/ChronoLocalDateTime;)Z
+//@ java/time/ZonedDateTime.isBefore(Ljava/time/chrono/ChronoZonedDateTime;)Z
+//@ java/time/chrono/ChronoZonedDateTime.isBefore(Ljava/time/chrono/ChronoZonedDateTime;)Z
+pub fn is_before(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let (a, b) = try both(mut vm, this, other)
+    return order(a, b) < 0
+}
+
+//@ java/time/Instant.isAfter(Ljava/time/Instant;)Z
+//@ java/time/LocalTime.isAfter(Ljava/time/LocalTime;)Z
+//@ java/time/OffsetTime.isAfter(Ljava/time/OffsetTime;)Z
+//@ java/time/OffsetDateTime.isAfter(Ljava/time/OffsetDateTime;)Z
+//@ java/time/LocalDate.isAfter(Ljava/time/chrono/ChronoLocalDate;)Z
+//@ java/time/LocalDateTime.isAfter(Ljava/time/chrono/ChronoLocalDateTime;)Z
+//@ java/time/ZonedDateTime.isAfter(Ljava/time/chrono/ChronoZonedDateTime;)Z
+//@ java/time/chrono/ChronoZonedDateTime.isAfter(Ljava/time/chrono/ChronoZonedDateTime;)Z
+pub fn is_after(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let (a, b) = try both(mut vm, this, other)
+    return order(a, b) > 0
+}
+
+//@ java/time/OffsetDateTime.isEqual(Ljava/time/OffsetDateTime;)Z
+//@ java/time/LocalDate.isEqual(Ljava/time/chrono/ChronoLocalDate;)Z
+//@ java/time/LocalDateTime.isEqual(Ljava/time/chrono/ChronoLocalDateTime;)Z
+//@ java/time/ZonedDateTime.isEqual(Ljava/time/chrono/ChronoZonedDateTime;)Z
+//@ java/time/chrono/ChronoZonedDateTime.isEqual(Ljava/time/chrono/ChronoZonedDateTime;)Z
+pub fn is_equal(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let (a, b) = try both(mut vm, this, other)
+    return order(a, b) == 0
+}
+
+//@ java/time/Instant.equals(Ljava/lang/Object;)Z
+//@ java/time/LocalTime.equals(Ljava/lang/Object;)Z
+//@ java/time/OffsetTime.equals(Ljava/lang/Object;)Z
+//@ java/time/LocalDateTime.equals(Ljava/lang/Object;)Z
+//@ java/time/OffsetDateTime.equals(Ljava/lang/Object;)Z
+//@ java/time/ZonedDateTime.equals(Ljava/lang/Object;)Z
+//@ java/time/LocalDate.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let a = try parts_of(mut vm, this)
+    if not vm.is_a(other, a.class) {
+        return false
+    }
+    let b = try parts_of(mut vm, other)
+    if a.seconds != b.seconds or a.nano != b.nano or a.offset != b.offset {
+        return false
+    }
+    return a.class != ZONED_DATE_TIME or try zone_equals(vm, a.zone, b.zone)
+}
+
+fn date_hash(c: Civil) -> i32 {
+    let y = i32.wrap(c.year)
+    return (y & -2048) ^ ((y << 11) + (c.month << 6) + c.day)
+}
+
+fn long_hash(v: i64) -> i32 {
+    return i32.wrap(v ^ (v >>> 32))
+}
+
+//@ java/time/Instant.hashCode()I
+//@ java/time/LocalTime.hashCode()I
+//@ java/time/OffsetTime.hashCode()I
+//@ java/time/LocalDateTime.hashCode()I
+//@ java/time/OffsetDateTime.hashCode()I
+//@ java/time/ZonedDateTime.hashCode()I
+//@ java/time/LocalDate.hashCode()I
+pub fn hash_code(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let p = try parts_of(mut vm, this)
+    if p.class == INSTANT {
+        return long_hash(p.seconds) + 51 * i32.wrap(p.nano)
+    }
+    let time = long_hash(p.seconds.floor_mod(DAY) * BILLION + p.nano)
+    let date = date_hash(p.civil())
+    return match p.class {
+        LOCAL_DATE => date,
+        LOCAL_TIME => time,
+        LOCAL_DATE_TIME => date ^ time,
+        OFFSET_TIME => time ^ p.offset,
+        OFFSET_DATE_TIME => date ^ time ^ p.offset,
+        _ => {
+            let zone = try zone_hash(vm, p.zone)
+            date ^ time ^ p.offset ^ ((zone << 3) | (zone >>> 29))
+        },
+    }
+}
+
+/// `toString()`.
+pub fn moment_text(vm: Vm, p: Parts) -> String ! Thrown {
+    let c = p.civil()
+    return match p.class {
+        INSTANT => "{iso_date(c)}T{two(c.hour)}:{two(c.minute)}:{two(c.second)}{fraction_in_threes(p.nano)}Z",
+        LOCAL_DATE => iso_date(c),
+        LOCAL_TIME => iso_time(c),
+        LOCAL_DATE_TIME => "{iso_date(c)}T{iso_time(c)}",
+        OFFSET_TIME => "{iso_time(c)}{offset_text(p.offset)}",
+        OFFSET_DATE_TIME => "{iso_date(c)}T{iso_time(c)}{offset_text(p.offset)}",
+        YEAR => "{c.year}",
+        YEAR_MONTH => iso_date(c)[..iso_date(c).len() - 3].trim_prefix("+").copy(),
+        MONTH => String(MONTHS[usize.wrap(c.month - 1)]),
+        MONTH_DAY => "--{two(c.month)}-{two(c.day)}",
+        DAY_OF_WEEK => String(DAYS[usize.wrap(c.weekday)]),
+        _ => {
+            let zone = if vm.is_a(p.zone, ZONE_OFFSET) { String() } else { "[{try zone_id(vm, p.zone)}]" }
+            "{iso_date(c)}T{iso_time(c)}{offset_text(p.offset)}{zone}"
+        },
+    }
+}
+
+//@ java/time/Instant.toString()Ljava/lang/String;
+//@ java/time/LocalTime.toString()Ljava/lang/String;
+//@ java/time/OffsetTime.toString()Ljava/lang/String;
+//@ java/time/LocalDateTime.toString()Ljava/lang/String;
+//@ java/time/OffsetDateTime.toString()Ljava/lang/String;
+//@ java/time/ZonedDateTime.toString()Ljava/lang/String;
+//@ java/time/LocalDate.toString()Ljava/lang/String;
+//@ java/time/Year.toString()Ljava/lang/String;
+//@ java/time/YearMonth.toString()Ljava/lang/String;
+//@ java/time/MonthDay.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, this)
+    let t = try moment_text(vm, p)
+    return vm.new_text(t)
+}
+
+//@ java/time/OffsetDateTime.timeLineOrder()Ljava/util/Comparator;
+//@ java/time/chrono/ChronoLocalDate.timeLineOrder()Ljava/util/Comparator;
+//@ java/time/chrono/ChronoLocalDateTime.timeLineOrder()Ljava/util/Comparator;
+//@ java/time/chrono/ChronoZonedDateTime.timeLineOrder()Ljava/util/Comparator;
+pub fn time_line_order(vm: mut Vm) -> Ref {
+    return vm.single(TIME_LINE_ORDER)
+}
+
+//@ calcite/TimeLineOrder.compare(Ljava/lang/Object;Ljava/lang/Object;)I
+pub fn order_by_time(vm: mut Vm, _this: Ref, a: Ref, b: Ref) -> i32 ! Thrown {
+    let (x, y) = try both(mut vm, a, b)
+    return order(x, y)
+}
+
+// `Year` and `YearMonth`, each kept as its first day.
+
+fn first_day(vm: mut Vm, class: i32, year: i64, month: i32) -> Ref {
+    return pair(mut vm, class, days_to(year, month, 1) * DAY, 0)
+}
+
+//@ java/time/Year.of(I)Ljava/time/Year;
+pub fn year_of(vm: mut Vm, year: i32) -> Ref ! Thrown {
+    try check_part(mut vm, "Year", i64(year), -999999999, 999999999)
+    return first_day(mut vm, YEAR, i64(year), 1)
+}
+
+//@ java/time/Year.now()Ljava/time/Year;
+pub fn year_now(vm: mut Vm) -> Ref ! Thrown {
+    let date = try date_now(mut vm)
+    let year = try get_year(vm, date)
+    return try year_of(mut vm, year)
+}
+
+//@ java/time/Year.isLeap(J)Z
+pub fn year_is_leap(year: i64) -> bool {
+    return month_length(year, 2) == 29
+}
+
+//@ java/time/Year.getValue()I
+//@ java/time/YearMonth.getYear()I
+pub fn year_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(civil(try vm.get_l(this, SECONDS), 0).year)
+}
+
+//@ java/time/YearMonth.of(II)Ljava/time/YearMonth;
+pub fn year_month_of(vm: mut Vm, year: i32, month: i32) -> Ref ! Thrown {
+    try check_date(mut vm, i64(year), i64(month), 1)
+    return first_day(mut vm, YEAR_MONTH, i64(year), month)
+}
+
+//@ java/time/YearMonth.now()Ljava/time/YearMonth;
+pub fn year_month_now(vm: mut Vm) -> Ref ! Thrown {
+    let date = try date_now(mut vm)
+    return try year_month_from(mut vm, date)
+}
+
+//@ java/time/YearMonth.from(Ljava/time/temporal/TemporalAccessor;)Ljava/time/YearMonth;
+pub fn year_month_from(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try converted(mut vm, o, YEAR_MONTH)
+}
+
+fn months_on(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    let start = vm.peek_l(this, SECONDS)
+    let s = try months_later(mut vm, start, n)
+    return pair(mut vm, class, s, 0)
+}
+
+//@ java/time/YearMonth.plusMonths(J)Ljava/time/YearMonth;
+pub fn year_month_plus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try months_on(mut vm, this, n)
+}
+
+//@ java/time/YearMonth.minusMonths(J)Ljava/time/YearMonth;
+pub fn year_month_minus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try months_on(mut vm, this, -n)
+}
+
+//@ java/time/Year.plusYears(J)Ljava/time/Year;
+//@ java/time/YearMonth.plusYears(J)Ljava/time/YearMonth;
+pub fn year_plus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try months_on(mut vm, this, n * 12)
+}
+
+//@ java/time/Year.minusYears(J)Ljava/time/Year;
+//@ java/time/YearMonth.minusYears(J)Ljava/time/YearMonth;
+pub fn year_minus(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try months_on(mut vm, this, -n * 12)
+}
+
+//@ java/time/YearMonth.atDay(I)Ljava/time/LocalDate;
+pub fn year_month_at_day(vm: mut Vm, this: Ref, day: i32) -> Ref ! Thrown {
+    let c = try clock_face(vm, this)
+    return try date_of(mut vm, i32.wrap(c.year), c.month, day)
+}
+
+//@ java/time/YearMonth.atEndOfMonth()Ljava/time/LocalDate;
+pub fn year_month_end(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let last = try length_of_month(vm, this)
+    return try year_month_at_day(mut vm, this, last)
+}
+
+//@ java/time/Year.atDay(I)Ljava/time/LocalDate;
+pub fn year_at_day(vm: mut Vm, this: Ref, day: i32) -> Ref ! Thrown {
+    let year = try year_value(vm, this)
+    return try date_of_year_day(mut vm, year, day)
+}
+
+//@ java/time/Year.equals(Ljava/lang/Object;)Z
+//@ java/time/YearMonth.equals(Ljava/lang/Object;)Z
+pub fn year_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, try vm.class_of(this)) and vm.peek_l(this, SECONDS) == vm.peek_l(other, SECONDS)
+}
+
+//@ java/time/Year.hashCode()I
+//@ java/time/YearMonth.hashCode()I
+pub fn year_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let c = try clock_face(vm, this)
+    return i32.wrap(c.year) ^ (if vm.class_at(this) == YEAR { 0 } else { c.month << 27 })
+}
+
+//@ java/time/Year.compareTo(Ljava/time/Year;)I
+//@ java/time/YearMonth.compareTo(Ljava/time/YearMonth;)I
+//@ java/time/Year.compareTo(Ljava/lang/Object;)I
+//@ java/time/YearMonth.compareTo(Ljava/lang/Object;)I
+pub fn year_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, try vm.class_of(this))
+    let a = try clock_face(vm, this)
+    let b = try clock_face(vm, other)
+    return if a.year != b.year { i32.wrap(a.year - b.year) } else { a.month - b.month }
+}
+
+//@ java/time/Year.isBefore(Ljava/time/Year;)Z
+//@ java/time/YearMonth.isBefore(Ljava/time/YearMonth;)Z
+pub fn year_is_before(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try year_compare(vm, this, other)) < 0
+}
+
+//@ java/time/Year.isAfter(Ljava/time/Year;)Z
+//@ java/time/YearMonth.isAfter(Ljava/time/YearMonth;)Z
+pub fn year_is_after(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return (try year_compare(vm, this, other)) > 0
+}
+
+// `Period`. prims: years, months and days.
+
+fn new_period(vm: mut Vm, years: i64, month_count: i64, days: i64) -> Ref ! Thrown {
+    for v in [years, month_count, days] {
+        if v < -2147483648 or v > 2147483647 {
+            fail vm.raise(ARITHMETIC_EXCEPTION, "integer overflow")
+        }
+    }
+    if years == 0 and month_count == 0 and days == 0 {
+        return vm.single(PERIOD)
+    }
+    let o = vm.new_object(PERIOD)
+    vm.put_l(o, 0, years)
+    vm.put_l(o, 1, month_count)
+    vm.put_l(o, 2, days)
+    return o
+}
+
+//@ java/time/Period.ZERO:Ljava/time/Period;
+pub fn period_zero(vm: mut Vm) -> Ref {
+    return vm.single(PERIOD)
+}
+
+//@ java/time/Period.of(III)Ljava/time/Period;
+pub fn period_of(vm: mut Vm, years: i32, month_count: i32, days: i32) -> Ref ! Thrown {
+    return try new_period(mut vm, i64(years), i64(month_count), i64(days))
+}
+
+//@ java/time/Period.ofYears(I)Ljava/time/Period;
+pub fn period_years(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    return try new_period(mut vm, i64(n), 0, 0)
+}
+
+//@ java/time/Period.ofMonths(I)Ljava/time/Period;
+pub fn period_months(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    return try new_period(mut vm, 0, i64(n), 0)
+}
+
+//@ java/time/Period.ofWeeks(I)Ljava/time/Period;
+pub fn period_weeks(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    return try new_period(mut vm, 0, 0, i64(n) * 7)
+}
+
+//@ java/time/Period.ofDays(I)Ljava/time/Period;
+pub fn period_days(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    return try new_period(mut vm, 0, 0, i64(n))
+}
+
+//@ java/time/Period.between(Ljava/time/LocalDate;Ljava/time/LocalDate;)Ljava/time/Period;
+pub fn period_between(vm: mut Vm, from: Ref, to: Ref) -> Ref ! Thrown {
+    let a = try clock_face(vm, from)
+    let b = try clock_face(vm, to)
+    var count = (b.year - a.year) * 12 + i64(b.month - a.month)
+    var days = i64(b.day - a.day)
+    if count > 0 and days < 0 {
+        count -= 1
+        let first = vm.peek_l(from, SECONDS)
+        let start = try months_later(mut vm, first, count)
+        days = (vm.peek_l(to, SECONDS) - start) / DAY
+    } else if count < 0 and days > 0 {
+        count += 1
+        days -= i64(month_length(b.year, b.month))
+    }
+    return try new_period(mut vm, count / 12, count % 12, days)
+}
+
+//@ java/time/LocalDate.until(Ljava/time/chrono/ChronoLocalDate;)Ljava/time/Period;
+pub fn date_until(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return try period_between(mut vm, this, other)
+}
+
+fn period(vm: Vm, o: Ref) -> (i64, i64, i64) ! Thrown {
+    return (try vm.get_l(o, 0), vm.peek_l(o, 1), vm.peek_l(o, 2))
+}
+
+//@ java/time/Period.getYears()I
+pub fn period_get_years(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/time/Period.getMonths()I
+pub fn period_get_months(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ java/time/Period.getDays()I
+pub fn period_get_days(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 2)
+}
+
+//@ java/time/Period.toTotalMonths()J
+pub fn period_total(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return (try vm.get_l(this, 0)) * 12 + vm.peek_l(this, 1)
+}
+
+//@ java/time/Period.get(Ljava/time/temporal/TemporalUnit;)J
+pub fn period_get(vm: mut Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    return match try unit_of(mut vm, unit) {
+        UNIT_YEARS => y,
+        UNIT_MONTHS => m,
+        UNIT_DAYS => d,
+        at => fail unsupported(mut vm, "Unsupported unit: {UNIT_TEXTS[usize.wrap(at)]}"),
+    }
+}
+
+//@ java/time/Period.isZero()Z
+pub fn period_is_zero(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try period(vm, this)) == (0i64, 0i64, 0i64)
+}
+
+//@ java/time/Period.isNegative()Z
+pub fn period_is_negative(vm: Vm, this: Ref) -> bool ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    return y < 0 or m < 0 or d < 0
+}
+
+fn period_sum(vm: mut Vm, this: Ref, amount: Ref, sign: i64) -> Ref ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    if not vm.is_a(amount, PERIOD) {
+        let had = try text_of(mut vm, amount)
+        fail bad(mut vm, "Unit must be Years, Months or Days, but was Seconds: {had}")
+    }
+    let (a, b, c) = try period(vm, amount)
+    return try new_period(mut vm, y + a * sign, m + b * sign, d + c * sign)
+}
+
+//@ java/time/Period.plus(Ljava/time/temporal/TemporalAmount;)Ljava/time/Period;
+pub fn period_plus(vm: mut Vm, this: Ref, amount: Ref) -> Ref ! Thrown {
+    return try period_sum(mut vm, this, amount, 1)
+}
+
+//@ java/time/Period.minus(Ljava/time/temporal/TemporalAmount;)Ljava/time/Period;
+pub fn period_minus(vm: mut Vm, this: Ref, amount: Ref) -> Ref ! Thrown {
+    return try period_sum(mut vm, this, amount, -1)
+}
+
+//@ java/time/Period.plusDays(J)Ljava/time/Period;
+pub fn period_plus_days(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    return try new_period(mut vm, y, m, d.saturating_add(n))
+}
+
+//@ java/time/Period.plusMonths(J)Ljava/time/Period;
+pub fn period_plus_months(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    return try new_period(mut vm, y, m.saturating_add(n), d)
+}
+
+//@ java/time/Period.plusYears(J)Ljava/time/Period;
+pub fn period_plus_years(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    return try new_period(mut vm, y.saturating_add(n), m, d)
+}
+
+//@ java/time/Period.multipliedBy(I)Ljava/time/Period;
+pub fn period_times(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    return try new_period(mut vm, y * i64(n), m * i64(n), d * i64(n))
+}
+
+//@ java/time/Period.negated()Ljava/time/Period;
+pub fn period_negated(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try period_times(mut vm, this, -1)
+}
+
+//@ java/time/Period.normalized()Ljava/time/Period;
+pub fn period_normalized(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    let total = y * 12 + m
+    return try new_period(mut vm, total / 12, total % 12, d)
+}
+
+//@ java/time/Period.toString()Ljava/lang/String;
+pub fn period_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    var out = String("P")
+    for (v, letter) in [(y, "Y"), (m, "M"), (d, "D")] {
+        if v != 0 {
+            out.push_str("{v}{letter}")
+        }
+    }
+    return vm.new_text(if out.len() == 1 { "P0D" } else { out })
+}
+
+//@ java/time/Period.parse(Ljava/lang/CharSequence;)Ljava/time/Period;
+pub fn period_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let whole = try text_of(mut vm, s)
+    let upper = whole.to_upper_root()
+    let sign: i64 = if upper.starts_with("-") { -1 } else { 1 }
+    var left = upper.trim_prefix(if sign < 0 { "-" } else { "+" }).copy()
+    var got: [i64; 3] = [0, 0, 0]
+    var last = -1
+    var is_good = left.starts_with("P") and left.len() > 1
+    left = left.trim_prefix("P").copy()
+    while is_good and not left.is_empty() {
+        var n: usize = 0
+        while n < left.len() and ((left.byte_at(n) >= b'0' and left.byte_at(n) <= b'9') or (n == 0 and (left.byte_at(n) == b'-' or left.byte_at(n) == b'+'))) {
+            n += 1
+        }
+        let v = i64.parse(left[..n]) else {
+            is_good = false
+            break
+        }
+        let letter = if n < left.len() { left.byte_at(n) } else { 0u8 }
+        let at = match letter {
+            b'Y' => 0,
+            b'M' => 1,
+            b'W' => 2,
+            b'D' => 3,
+            _ => -1,
+        }
+        if at <= last or v.abs() > 2147483647 {
+            is_good = false
+            break
+        }
+        last = at
+        got[usize.wrap(at.min(2))] += v * (if at == 2 { 7i64 } else { 1 })
+        left = left[n + 1..].copy()
+    }
+    if not is_good {
+        fail vm.raise(DATE_TIME_PARSE_EXCEPTION, "Text cannot be parsed to a Period")
+    }
+    return try new_period(mut vm, got[0] * sign, got[1] * sign, got[2] * sign)
+}
+
+//@ java/time/Period.equals(Ljava/lang/Object;)Z
+pub fn period_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, PERIOD) and (try period(vm, this)) == (try period(vm, other))
+}
+
+//@ java/time/Period.hashCode()I
+pub fn period_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let (y, m, d) = try period(vm, this)
+    return i32.wrap(y) + i32.wrap(m).rotate_left(8) + i32.wrap(d).rotate_left(16)
+}

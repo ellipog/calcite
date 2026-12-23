@@ -1,0 +1,2103 @@
+module jrt.date_formats
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.calendar.{BILLION, DAY, civil, days_to, fraction_in_threes, iso_date, month_length, two, weeks_in}
+import jrt.classes.{DATE_TIME_EXCEPTION, DATE_TIME_FORMATTER, DATE_TIME_PARSE_EXCEPTION, FORMAT_STYLE, ILLEGAL_ARGUMENT_EXCEPTION, INSTANT, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, MONTH, MONTH_DAY, NO_SUCH_METHOD_ERROR, OFFSET_DATE_TIME, PARSED, RESOLVER_STYLE, SIGN_STYLE, TEXT_STYLE, UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, YEAR, YEAR_MONTH, ZONED_DATE_TIME, ZONE_OFFSET}
+import jrt.data.{Data}
+import jrt.locales.{country_of, default_locale, language_of}
+import jrt.lang.{library_enum}
+import jrt.moments.{AMPM_OF_DAY, CLOCK_HOUR_OF_AMPM, CLOCK_HOUR_OF_DAY, DAY_OF_MONTH, DAY_OF_WEEK_FIELD, DAY_OF_YEAR, EPOCH_DAY, ERA, HOUR_OF_AMPM, HOUR_OF_DAY, INSTANT_SECONDS, MICRO_OF_SECOND, MILLI_OF_DAY, MILLI_OF_SECOND, MINUTE_OF_DAY, MINUTE_OF_HOUR, MONTH_OF_YEAR, NANO_OF_DAY, NANO_OF_SECOND, OFFSET_SECONDS, PROLEPTIC_MONTH, Parts, SECOND_OF_DAY, SECOND_OF_MINUTE, YEAR_FIELD, YEAR_OF_ERA, check_date, check_part, converted, field_name, field_of, field_range, missing_name, offset_at, parts_of, rules_of, moment_text, value_in, zone_called, zone_id}
+import jrt.object.{text_of}
+import jrt.vm.{Vm}
+import jrt.weeks
+import jrt.weeks.{DAY_IN_QUARTER, DAY_IN_WEEK, ISO_WEEK, ISO_YEAR, QUARTER_FIELD, WEEK_IN_MONTH, WEEK_IN_YEAR, WEEK_OF_ITS_YEAR, YEAR_OF_WEEK, number_for, parts as field_parts}
+import jrt.words.{Width, between_date_and_time, date_pattern, is_known, time_pattern, words_in, zone_of_letters, zone_words}
+import jrt.zones
+
+// `java.time.format`. A formatter is a list of pieces, which its object keeps as text: a letter for the kind
+// of piece and what it needs, with a `SPLIT` between them.
+
+const SPLIT: str = "\u{1}"
+
+const PIECES: usize = 0
+const ZONE: usize = 1
+const LOCALE: usize = 2
+const RESOLVER: usize = 0
+
+const STRICT: i32 = 0
+const SMART: i32 = 1
+const LENIENT: i32 = 2
+
+// `SignStyle`, by its place in the enum.
+const NORMAL: i32 = 0
+const ALWAYS: i32 = 1
+const NEVER: i32 = 2
+const NOT_NEGATIVE: i32 = 3
+const EXCEEDS_PAD: i32 = 4
+
+/// The week fields of a `Locale`, which no `ChronoField` is.
+const WEEK_YEAR: i32 = 100
+const WEEK_OF_YEAR: i32 = 101
+const WEEK_OF_MONTH: i32 = 102
+const LOCAL_WEEKDAY: i32 = 103
+
+enum Piece {
+    Text(String)
+    /// The field, the least and the most digits, and the `SignStyle`.
+    Value(i32, i32, i32, i32)
+    /// A year with only its last digits: how many, and the first year they can mean.
+    Reduced(i32, i32, i32)
+    /// The field, 0 for short, 1 for whole or 2 for one letter, and whether it stands alone.
+    Word(i32, i32, bool)
+    /// The field, the least and the most digits, and whether there's a point before them.
+    Fraction(i32, i32, i32, bool)
+    /// How an offset is written, by its place in `OFFSETS`, and what stands for none.
+    Offset(i32, String)
+    /// `GMT+8`, and whether it's `GMT+08:00`.
+    LocalOffset(bool)
+    ZoneName(bool)
+    ZoneId
+    Open
+    Close
+    MatchCase(bool)
+    Strictly(bool)
+    /// An `Instant`: how many digits its fraction has, or -2 for as many as it takes by threes.
+    Moment(i32)
+    Default(i32, i64)
+    /// The width the next piece gets, and with what in front.
+    Pad(i32, String)
+    /// The styles of the date and the time, -1 for neither.
+    Styles(i32, i32)
+}
+
+const OFFSETS: [str; 22] = [
+    "+HH", "+HHmm", "+HH:mm", "+HHMM", "+HH:MM", "+HHMMss", "+HH:MM:ss", "+HHMMSS", "+HH:MM:SS", "+HHmmss", "+HH:mm:ss", "+H", "+Hmm",
+    "+H:mm", "+HMM", "+H:MM", "+HMMss", "+H:MM:ss", "+HMMSS", "+H:MM:SS", "+Hmmss", "+H:mm:ss",
+]
+
+fn number(text: String) -> i32 {
+    return i32.parse(text) ?? 0
+}
+
+fn read_piece(text: String) -> Piece {
+    let rest = if text.len() > 1 { text[1..].copy() } else { String() }
+    let ns = rest.split(",")
+    return match text.byte_at(0) {
+        b'v' => Piece.Value(number(ns[0]), number(ns[1]), number(ns[2]), number(ns[3])),
+        b'r' => Piece.Reduced(number(ns[0]), number(ns[1]), number(ns[2])),
+        b't' => Piece.Word(number(ns[0]), number(ns[1]), ns[2] == "1"),
+        b'f' => Piece.Fraction(number(ns[0]), number(ns[1]), number(ns[2]), ns[3] == "1"),
+        b'o' => {
+            let (at, none_text) = rest.split_once(",") ?? (rest.copy(), String())
+            Piece.Offset(number(at), none_text)
+        },
+        b'O' => Piece.LocalOffset(rest == "1"),
+        b'z' => Piece.ZoneName(rest == "1"),
+        b'Z' => Piece.ZoneId,
+        b'[' => Piece.Open,
+        b']' => Piece.Close,
+        b'c' => Piece.MatchCase(rest == "1"),
+        b's' => Piece.Strictly(rest == "1"),
+        b'I' => Piece.Moment(number(rest)),
+        b'd' => Piece.Default(number(ns[0]), i64.parse(ns[1]) ?? 0),
+        b'p' => {
+            let (width, with) = rest.split_once(",") ?? (rest.copy(), String(" "))
+            Piece.Pad(number(width), with)
+        },
+        b'S' => Piece.Styles(number(ns[0]), number(ns[1])),
+        _ => Piece.Text(rest),
+    }
+}
+
+fn read_pieces(text: String) -> List<Piece> {
+    var out: List<Piece> = []
+    for part in text.split(SPLIT) {
+        if not part.is_empty() {
+            out.push(read_piece(part))
+        }
+    }
+    return out
+}
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+fn wrong(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(DATE_TIME_EXCEPTION, message)
+}
+
+// Patterns.
+
+fn field_of_letter(letter: rune) -> i32 {
+    return match letter {
+        'G' => ERA,
+        'u' => YEAR_FIELD,
+        'y' => YEAR_OF_ERA,
+        'M' | 'L' => MONTH_OF_YEAR,
+        'D' => DAY_OF_YEAR,
+        'd' => DAY_OF_MONTH,
+        'E' => DAY_OF_WEEK_FIELD,
+        'F' => 21,
+        'a' => AMPM_OF_DAY,
+        'H' => HOUR_OF_DAY,
+        'k' => CLOCK_HOUR_OF_DAY,
+        'K' => HOUR_OF_AMPM,
+        'h' => CLOCK_HOUR_OF_AMPM,
+        'm' => MINUTE_OF_HOUR,
+        's' => SECOND_OF_MINUTE,
+        'S' | 'n' => NANO_OF_SECOND,
+        'A' => MILLI_OF_DAY,
+        'N' => NANO_OF_DAY,
+        'Y' => WEEK_YEAR,
+        'w' => WEEK_OF_YEAR,
+        'W' => WEEK_OF_MONTH,
+        'e' | 'c' => LOCAL_WEEKDAY,
+        'Q' | 'q' => QUARTER_FIELD,
+        _ => -1,
+    }
+}
+
+fn too_many(vm: mut Vm, letter: rune) -> Thrown {
+    return illegal(mut vm, "Too many pattern letters: {letter}")
+}
+
+// The piece for `count` of a letter.
+fn letter_piece(vm: mut Vm, letter: rune, count: i32) -> String ! Thrown {
+    let field = field_of_letter(letter)
+    return match letter {
+        'u' | 'y' | 'Y' => match count {
+            2 => "r{field},2,2000",
+            1 | 3 => "v{field},{count},19,{NORMAL}",
+            _ => "v{field},{count},19,{EXCEEDS_PAD}",
+        },
+        'M' | 'L' | 'Q' | 'q' | 'E' | 'e' | 'c' => {
+            let alone = if letter == 'L' or letter == 'q' or letter == 'c' { 1 } else { 0 }
+            if letter == 'c' and count == 2 {
+                fail illegal(mut vm, "Invalid pattern \"cc\"")
+            }
+            if count <= 2 and letter != 'E' {
+                if count == 1 { "v{field},1,19,{NORMAL}" } else { "v{field},2,2,{NOT_NEGATIVE}" }
+            } else {
+                let named = if field == LOCAL_WEEKDAY { DAY_OF_WEEK_FIELD } else { field }
+                match count {
+                    1 | 2 | 3 => "t{named},0,{alone}",
+                    4 => "t{named},1,{alone}",
+                    5 => "t{named},2,{alone}",
+                    _ => fail too_many(mut vm, letter),
+                }
+            }
+        },
+        'a' => if count == 1 { "t{field},0,0" } else { fail too_many(mut vm, letter) },
+        'G' => match count {
+            1 | 2 | 3 => "t{field},0,0",
+            4 => "t{field},1,0",
+            5 => "t{field},2,0",
+            _ => fail too_many(mut vm, letter),
+        },
+        'S' => "f{NANO_OF_SECOND},{count},{count},0",
+        'F' | 'W' => if count == 1 { "v{field},1,1,{NORMAL}" } else { fail too_many(mut vm, letter) },
+        'd' | 'h' | 'H' | 'k' | 'K' | 'm' | 's' | 'w' => match count {
+            1 => "v{field},1,19,{NORMAL}",
+            2 => "v{field},2,2,{NOT_NEGATIVE}",
+            _ => fail too_many(mut vm, letter),
+        },
+        'D' => match count {
+            1 => "v{field},1,19,{NORMAL}",
+            2 | 3 => "v{field},{count},3,{NOT_NEGATIVE}",
+            _ => fail too_many(mut vm, letter),
+        },
+        'n' | 'N' | 'A' => "v{field},{count},19,{NOT_NEGATIVE}",
+        'V' => if count == 2 { "Z" } else { fail illegal(mut vm, "Pattern letter count must be 2: V") },
+        'z' | 'v' => if count > 4 { fail too_many(mut vm, letter) } else if count == 4 { "z1" } else { "z0" },
+        'O' => match count {
+            1 => "O0",
+            4 => "O1",
+            _ => fail illegal(mut vm, "Pattern letter count must be 1 or 4: O"),
+        },
+        'X' | 'x' | 'Z' => {
+            if count > 5 {
+                fail too_many(mut vm, letter)
+            }
+            if letter == 'X' {
+                "o{count + (if count == 1 { 0 } else { 1 })},Z"
+            } else if letter == 'x' {
+                "o{count + (if count == 1 { 0 } else { 1 })},{if count == 1 { "+00" } else if count % 2 == 0 { "+0000" } else { "+00:00" }}"
+            } else if count < 4 {
+                "o3,+0000"
+            } else if count == 4 {
+                "O1"
+            } else {
+                "o6,Z"
+            }
+        },
+        _ => fail illegal(mut vm, "Unknown pattern letter: {letter}"),
+    }
+}
+
+/// The pieces of a pattern such as `yyyy-MM-dd HH:mm`.
+fn pattern_pieces(vm: mut Vm, pattern: String) -> String ! Thrown {
+    var rs: List<rune> = []
+    for r in pattern.runes() {
+        rs.push(r)
+    }
+    var out: List<String> = []
+    var depth = 0
+    var at: usize = 0
+    while at < rs.len() {
+        let r = rs[at]
+        if (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') {
+            var end = at
+            while end < rs.len() and rs[end] == r {
+                end += 1
+            }
+            var count = i32.wrap(end - at)
+            var letter = r
+            at = end
+            if r == 'p' {
+                // The width of what follows.
+                if at >= rs.len() or not ((rs[at] >= 'a' and rs[at] <= 'z') or (rs[at] >= 'A' and rs[at] <= 'Z')) {
+                    fail illegal(mut vm, "Pad letter 'p' must be followed by valid pad pattern: {pattern}")
+                }
+                out.push("p{count}, ")
+                letter = rs[at]
+                while end < rs.len() and rs[end] == letter {
+                    end += 1
+                }
+                count = i32.wrap(end - at)
+                at = end
+            }
+            out.push(try letter_piece(mut vm, letter, count))
+            continue
+        }
+        at += 1
+        match r {
+            '\'' => {
+                var literal = String()
+                var closed = false
+                while at < rs.len() {
+                    if rs[at] == '\'' {
+                        if at + 1 < rs.len() and rs[at + 1] == '\'' {
+                            at += 1
+                        } else {
+                            closed = true
+                            at += 1
+                            break
+                        }
+                    }
+                    literal.push(rs[at])
+                    at += 1
+                }
+                if not closed {
+                    fail illegal(mut vm, "Pattern ends with an incomplete string literal: {pattern}")
+                }
+                out.push(if literal.is_empty() { "''" } else { "'{literal}" })
+            },
+            '[' => {
+                depth += 1
+                out.push("[")
+            },
+            ']' => {
+                if depth == 0 {
+                    fail illegal(mut vm, "Pattern invalid as it contains ] without previous [")
+                }
+                depth -= 1
+                out.push("]")
+            },
+            '\{' | '\}' | '#' => fail illegal(mut vm, "Pattern includes reserved character: '{r}'"),
+            _ => out.push("'{r}"),
+        }
+    }
+    for _ in 0..depth {
+        out.push("]")
+    }
+    return out.join(SPLIT)
+}
+
+pub fn new_formatter(vm: mut Vm, pieces: String, zone: Ref, locale: Ref, style: i32) -> Ref {
+    let o = vm.new_object(DATE_TIME_FORMATTER)
+    let t = vm.new_text(pieces.copy())
+    vm.put_r(o, PIECES, t)
+    vm.put_r(o, ZONE, zone)
+    vm.put_r(o, LOCALE, locale)
+    vm.put_i(o, RESOLVER, style)
+    return o
+}
+
+//@ java/time/format/DateTimeFormatter.ofPattern(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;
+pub fn of_pattern(vm: mut Vm, pattern: Ref) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try of_pattern_in(mut vm, pattern, locale)
+}
+
+//@ java/time/format/DateTimeFormatter.ofPattern(Ljava/lang/String;Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;
+pub fn of_pattern_in(vm: mut Vm, pattern: Ref, locale: Ref) -> Ref ! Thrown {
+    let t = try vm.text(pattern)
+    try vm.not_null(locale)
+    let pieces = try pattern_pieces(mut vm, t)
+    try known_words(mut vm, pieces, locale)
+    return new_formatter(mut vm, pieces, NULL, locale, SMART)
+}
+
+// Words are only here in some languages, and the rest are said to be missing, not written in English.
+pub fn known_words(vm: mut Vm, pieces: String, locale: Ref) ! Thrown {
+    let language = try language_of(vm, locale)
+    if language.is_empty() or language == "en" {
+        return
+    }
+    let knows_words = is_known(language)
+    for p in read_pieces(pieces) {
+        if let Word(field, _, _) = p {
+            if knows_words and field != QUARTER_FIELD {
+                continue
+            }
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "the words of dates in the language `{language}`")
+        }
+    }
+}
+
+// Java's own formatters.
+
+const ISO_DATE_PIECES: str = "v26,4,10,4\u{1}'-\u{1}v23,2,2,3\u{1}'-\u{1}v18,2,2,3"
+const ISO_TIME_PIECES: str = "v12,2,2,3\u{1}':\u{1}v8,2,2,3\u{1}[\u{1}':\u{1}v6,2,2,3\u{1}[\u{1}f0,0,9,1\u{1}]\u{1}]"
+const ISO_OFFSET_PIECES: str = "o6,Z"
+const ISO_ZONE_PIECES: str = "[\u{1}'[\u{1}s0\u{1}c1\u{1}Z\u{1}']\u{1}]"
+
+fn own_pieces(name: String) -> String {
+    let date = ISO_DATE_PIECES
+    let time = ISO_TIME_PIECES
+    let offset = ISO_OFFSET_PIECES
+    return match name {
+        "ISO_LOCAL_DATE" => String(date),
+        "ISO_LOCAL_TIME" => String(time),
+        "ISO_LOCAL_DATE_TIME" => "c0\u{1}{date}\u{1}'T\u{1}{time}",
+        "ISO_OFFSET_DATE" => "c0\u{1}{date}\u{1}{offset}",
+        "ISO_OFFSET_TIME" => "c0\u{1}{time}\u{1}{offset}",
+        "ISO_OFFSET_DATE_TIME" => "c0\u{1}{date}\u{1}'T\u{1}{time}\u{1}s0\u{1}{offset}\u{1}s1",
+        "ISO_ZONED_DATE_TIME" => "c0\u{1}{date}\u{1}'T\u{1}{time}\u{1}s0\u{1}{offset}\u{1}s1\u{1}{ISO_ZONE_PIECES}",
+        "ISO_DATE_TIME" => "c0\u{1}{date}\u{1}'T\u{1}{time}\u{1}[\u{1}{offset}\u{1}{ISO_ZONE_PIECES}\u{1}]",
+        "ISO_DATE" => "c0\u{1}{date}\u{1}[\u{1}{offset}\u{1}]",
+        "ISO_TIME" => "c0\u{1}{time}\u{1}[\u{1}{offset}\u{1}]",
+        "ISO_INSTANT" => "c0\u{1}I-2",
+        "ISO_WEEK_DATE" => "c0\u{1}v9004,4,10,4\u{1}'-W\u{1}v8004,2,2,3\u{1}'-\u{1}v15,1,1,3\u{1}[\u{1}{offset}\u{1}]",
+        "ISO_ORDINAL_DATE" => "c0\u{1}v26,4,10,4\u{1}'-\u{1}v19,3,3,3\u{1}[\u{1}{offset}\u{1}]",
+        "BASIC_ISO_DATE" => "c0\u{1}v26,4,4,3\u{1}v23,2,2,3\u{1}v18,2,2,3\u{1}[\u{1}s0\u{1}o5,Z\u{1}s1\u{1}]",
+        // `Tue, 3 Jun 2008 11:05:30 GMT`, always in English.
+        _ => "c0\u{1}s0\u{1}[\u{1}t15,0,0\u{1}', \u{1}]\u{1}v18,1,2,3\u{1}' \u{1}t23,0,0\u{1}' \u{1}v26,4,4,3\u{1}' \u{1}v12,2,2,3\u{1}':\u{1}v8,2,2,3\u{1}[\u{1}':\u{1}v6,2,2,3\u{1}]\u{1}' \u{1}o3,GMT",
+    }
+}
+
+//@ java/time/format/DateTimeFormatter.*:Ljava/time/format/DateTimeFormatter;
+pub fn constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    // They're strict, but for the one mail uses. None has words from a Locale.
+    return new_formatter(mut vm, own_pieces(name), NULL, NULL, if name == "RFC_1123_DATE_TIME" { SMART } else { STRICT })
+}
+
+const STYLES: [str; 4] = ["FULL", "LONG", "MEDIUM", "SHORT"]
+
+//@ java/time/format/FormatStyle.*:Ljava/time/format/FormatStyle;
+pub fn format_style(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, FORMAT_STYLE, i32.wrap(STYLES.position(|s| name == s) ?? 0), name)
+}
+
+//@ java/time/format/TextStyle.*:Ljava/time/format/TextStyle;
+pub fn text_style(vm: mut Vm, name: String) -> Ref {
+    let names: [str; 6] = ["FULL", "FULL_STANDALONE", "SHORT", "SHORT_STANDALONE", "NARROW", "NARROW_STANDALONE"]
+    return library_enum(mut vm, TEXT_STYLE, i32.wrap(names.position(|s| name == s) ?? 0), name)
+}
+
+//@ java/time/format/ResolverStyle.*:Ljava/time/format/ResolverStyle;
+pub fn resolver_style(vm: mut Vm, name: String) -> Ref {
+    let names: [str; 3] = ["STRICT", "SMART", "LENIENT"]
+    return library_enum(mut vm, RESOLVER_STYLE, i32.wrap(names.position(|s| name == s) ?? 0), name)
+}
+
+//@ java/time/format/SignStyle.*:Ljava/time/format/SignStyle;
+pub fn sign_style(vm: mut Vm, name: String) -> Ref {
+    let names: [str; 5] = ["NORMAL", "ALWAYS", "NEVER", "NOT_NEGATIVE", "EXCEEDS_PAD"]
+    return library_enum(mut vm, SIGN_STYLE, i32.wrap(names.position(|s| name == s) ?? 0), name)
+}
+
+fn styled(vm: mut Vm, date: i32, time: i32) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return new_formatter(mut vm, "S{date},{time}", NULL, locale, SMART)
+}
+
+//@ java/time/format/DateTimeFormatter.ofLocalizedDate(Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;
+pub fn of_date_style(vm: mut Vm, date: Ref) -> Ref ! Thrown {
+    let d = try vm.get_i(date, 0)
+    return try styled(mut vm, d, -1)
+}
+
+//@ java/time/format/DateTimeFormatter.ofLocalizedTime(Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;
+pub fn of_time_style(vm: mut Vm, time: Ref) -> Ref ! Thrown {
+    let t = try vm.get_i(time, 0)
+    return try styled(mut vm, -1, t)
+}
+
+//@ java/time/format/DateTimeFormatter.ofLocalizedDateTime(Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;
+pub fn of_both_style(vm: mut Vm, both: Ref) -> Ref ! Thrown {
+    let s = try vm.get_i(both, 0)
+    return try styled(mut vm, s, s)
+}
+
+//@ java/time/format/DateTimeFormatter.ofLocalizedDateTime(Ljava/time/format/FormatStyle;Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;
+pub fn of_styles(vm: mut Vm, date: Ref, time: Ref) -> Ref ! Thrown {
+    let d = try vm.get_i(date, 0)
+    let t = try vm.get_i(time, 0)
+    return try styled(mut vm, d, t)
+}
+
+/// The pattern of a date and a time in the styles of a language, or a `NoSuchMethodError` for one that
+/// isn't here.
+pub fn style_pattern(vm: mut Vm, date: i32, time: i32, locale: Ref) -> String ! Thrown {
+    let language = try language_of(vm, locale)
+    let country = try country_of(vm, locale)
+    let d: str? = if date < 0 { some("") } else { date_pattern(language, country, date) }
+    let t: str? = if time < 0 { some("") } else { time_pattern(language, country, time) }
+    if d == none or t == none {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "the styles of dates in the language `{language}`")
+    }
+    let between = if date >= 0 and time >= 0 { between_date_and_time(language, date) } else { "" }
+    return "{d ?? ""}{between}{t ?? ""}"
+}
+
+//@ java/time/format/DateTimeFormatter.withZone(Ljava/time/ZoneId;)Ljava/time/format/DateTimeFormatter;
+pub fn with_zone(vm: mut Vm, this: Ref, zone: Ref) -> Ref ! Thrown {
+    let pieces = try vm.text(try vm.get_r(this, PIECES))
+    let locale = vm.peek_r(this, LOCALE)
+    let style = vm.peek_i(this, RESOLVER)
+    return new_formatter(mut vm, pieces, zone, locale, style)
+}
+
+//@ java/time/format/DateTimeFormatter.withLocale(Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;
+//@ java/time/format/DateTimeFormatter.localizedBy(Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;
+pub fn with_locale(vm: mut Vm, this: Ref, locale: Ref) -> Ref ! Thrown {
+    let pieces = try vm.text(try vm.get_r(this, PIECES))
+    try vm.not_null(locale)
+    try known_words(mut vm, pieces, locale)
+    let zone = vm.peek_r(this, ZONE)
+    let style = vm.peek_i(this, RESOLVER)
+    return new_formatter(mut vm, pieces, zone, locale, style)
+}
+
+//@ java/time/format/DateTimeFormatter.withResolverStyle(Ljava/time/format/ResolverStyle;)Ljava/time/format/DateTimeFormatter;
+pub fn with_resolver(vm: mut Vm, this: Ref, style: Ref) -> Ref ! Thrown {
+    let pieces = try vm.text(try vm.get_r(this, PIECES))
+    let to = try vm.get_i(style, 0)
+    let zone = vm.peek_r(this, ZONE)
+    let locale = vm.peek_r(this, LOCALE)
+    return new_formatter(mut vm, pieces, zone, locale, to)
+}
+
+//@ java/time/format/DateTimeFormatter.getZone()Ljava/time/ZoneId;
+pub fn get_zone(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ZONE)
+}
+
+//@ java/time/format/DateTimeFormatter.getLocale()Ljava/util/Locale;
+pub fn get_locale(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, LOCALE)
+    return if had == NULL { try default_locale(mut vm) } else { had }
+}
+
+// `DateTimeFormatterBuilder`.
+
+//@ java/time/format/DateTimeFormatterBuilder.<init>()V
+pub fn builder_init(vm: mut Vm, this: Ref) {
+    let t = vm.new_text("")
+    vm.put_r(this, PIECES, t)
+}
+
+fn add(vm: mut Vm, this: Ref, piece: String) -> Ref ! Thrown {
+    let had = try vm.text(try vm.get_r(this, PIECES))
+    let t = vm.new_text(if had.is_empty() { piece.copy() } else if piece.is_empty() { had } else { "{had}{SPLIT}{piece}" })
+    vm.put_r(this, PIECES, t)
+    return this
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendPattern(Ljava/lang/String;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_pattern(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    let t = try vm.text(pattern)
+    let pieces = try pattern_pieces(mut vm, t)
+    return try add(mut vm, this, pieces)
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendLiteral(C)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_char(vm: mut Vm, this: Ref, c: u16) -> Ref ! Thrown {
+    var out = String("'")
+    out.push(rune.try_from(c) ?? '?')
+    return try add(mut vm, this, out)
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendLiteral(Ljava/lang/String;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_literal(vm: mut Vm, this: Ref, literal: Ref) -> Ref ! Thrown {
+    let t = try vm.text(literal)
+    return try add(mut vm, this, if t.is_empty() { t } else { "'{t}" })
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.append(Ljava/time/format/DateTimeFormatter;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_formatter(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let pieces = try vm.text(try vm.get_r(other, PIECES))
+    return try add(mut vm, this, pieces)
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendOptional(Ljava/time/format/DateTimeFormatter;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_optional(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let pieces = try vm.text(try vm.get_r(other, PIECES))
+    return try add(mut vm, this, "[{SPLIT}{pieces}{SPLIT}]")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.optionalStart()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn optional_start(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "[")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.optionalEnd()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn optional_end(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "]")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendValue(Ljava/time/temporal/TemporalField;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_value(vm: mut Vm, this: Ref, field: Ref) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    return try add(mut vm, this, "v{at},1,19,{NORMAL}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendValue(Ljava/time/temporal/TemporalField;I)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_value_wide(vm: mut Vm, this: Ref, field: Ref, width: i32) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    if width < 1 or width > 19 {
+        fail illegal(mut vm, "The width must be from 1 to 19 inclusive but was {width}")
+    }
+    return try add(mut vm, this, "v{at},{width},{width},{NOT_NEGATIVE}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendValue(Ljava/time/temporal/TemporalField;IILjava/time/format/SignStyle;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_value_all(vm: mut Vm, this: Ref, field: Ref, least: i32, most: i32, sign: Ref) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    let style = try vm.get_i(sign, 0)
+    if least < 1 or least > 19 or most < 1 or most > 19 or most < least {
+        fail illegal(mut vm, if least < 1 or least > 19 { "The minimum width must be from 1 to 19 inclusive but was {least}" } else if most < 1 or most > 19 { "The maximum width must be from 1 to 19 inclusive but was {most}" } else { "The maximum width must exceed or equal the minimum width but {most} < {least}" })
+    }
+    return try add(mut vm, this, "v{at},{least},{most},{style}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendValueReduced(Ljava/time/temporal/TemporalField;III)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_reduced(vm: mut Vm, this: Ref, field: Ref, width: i32, _most: i32, base: i32) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    return try add(mut vm, this, "r{at},{width},{base}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendFraction(Ljava/time/temporal/TemporalField;IIZ)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_fraction(vm: mut Vm, this: Ref, field: Ref, least: i32, most: i32, point: bool) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    if least < 0 or least > 9 or most < 1 or most > 9 or most < least {
+        fail illegal(mut vm, if least < 0 or least > 9 { "Minimum width must be from 0 to 9 inclusive but was {least}" } else { "Maximum width must be from 1 to 9 inclusive but was {most}" })
+    }
+    return try add(mut vm, this, "f{at},{least},{most},{if point { 1 } else { 0 }}")
+}
+
+// A `TextStyle` as a width, and whether it's the form that stands alone.
+fn width_of(style: i32) -> (i32, i32) {
+    return (match style / 2 {
+        0 => 1,
+        1 => 0,
+        _ => 2,
+    }, style % 2)
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendText(Ljava/time/temporal/TemporalField;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_text(vm: mut Vm, this: Ref, field: Ref) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    return try add(mut vm, this, "t{at},1,0")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendText(Ljava/time/temporal/TemporalField;Ljava/time/format/TextStyle;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_text_style(vm: mut Vm, this: Ref, field: Ref, style: Ref) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    let (width, alone) = width_of(try vm.get_i(style, 0))
+    return try add(mut vm, this, "t{at},{width},{alone}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendInstant()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "I-2")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendInstant(I)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_instant_digits(vm: mut Vm, this: Ref, digits: i32) -> Ref ! Thrown {
+    if digits < -1 or digits > 9 {
+        fail illegal(mut vm, "The fractional digits must be from -1 to 9 inclusive but was {digits}")
+    }
+    return try add(mut vm, this, "I{digits}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendOffsetId()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_offset_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "o6,Z")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendOffset(Ljava/lang/String;Ljava/lang/String;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_offset(vm: mut Vm, this: Ref, pattern: Ref, none_text: Ref) -> Ref ! Thrown {
+    let p = try vm.text(pattern)
+    let t = try vm.text(none_text)
+    let at = OFFSETS.position(|o| p == o) else fail illegal(mut vm, "Invalid zone offset pattern: {p}")
+    return try add(mut vm, this, "o{at},{t}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendZoneId()Ljava/time/format/DateTimeFormatterBuilder;
+//@ java/time/format/DateTimeFormatterBuilder.appendZoneRegionId()Ljava/time/format/DateTimeFormatterBuilder;
+//@ java/time/format/DateTimeFormatterBuilder.appendZoneOrOffsetId()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_zone_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "Z")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendZoneText(Ljava/time/format/TextStyle;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_zone_text(vm: mut Vm, this: Ref, style: Ref) -> Ref ! Thrown {
+    let whole = (try vm.get_i(style, 0)) < 2
+    return try add(mut vm, this, if whole { "z1" } else { "z0" })
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.appendLocalized(Ljava/time/format/FormatStyle;Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn append_localized(vm: mut Vm, this: Ref, date: Ref, time: Ref) -> Ref ! Thrown {
+    let d = if date == NULL { -1 } else { vm.peek_i(date, 0) }
+    let t = if time == NULL { -1 } else { vm.peek_i(time, 0) }
+    if d < 0 and t < 0 {
+        fail illegal(mut vm, "Either the date or time style must be non-null")
+    }
+    return try add(mut vm, this, "S{d},{t}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.padNext(I)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn pad_next(vm: mut Vm, this: Ref, width: i32) -> Ref ! Thrown {
+    return try pad_next_with(mut vm, this, width, 0x20)
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.padNext(IC)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn pad_next_with(vm: mut Vm, this: Ref, width: i32, c: u16) -> Ref ! Thrown {
+    if width < 1 {
+        fail illegal(mut vm, "The pad width must be at least one but was {width}")
+    }
+    var with = String()
+    with.push(rune.try_from(c) ?? ' ')
+    return try add(mut vm, this, "p{width},{with}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.parseCaseInsensitive()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn any_case(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "c0")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.parseCaseSensitive()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn exact_case(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "c1")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.parseLenient()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn leniently(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "s0")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.parseStrict()Ljava/time/format/DateTimeFormatterBuilder;
+pub fn strictly(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, "s1")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.parseDefaulting(Ljava/time/temporal/TemporalField;J)Ljava/time/format/DateTimeFormatterBuilder;
+pub fn defaulting(vm: mut Vm, this: Ref, field: Ref, v: i64) -> Ref ! Thrown {
+    let at = try field_of(mut vm, field)
+    return try add(mut vm, this, "d{at},{v}")
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.toFormatter()Ljava/time/format/DateTimeFormatter;
+pub fn to_formatter(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try to_formatter_in(mut vm, this, locale)
+}
+
+//@ java/time/format/DateTimeFormatterBuilder.toFormatter(Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;
+pub fn to_formatter_in(vm: mut Vm, this: Ref, locale: Ref) -> Ref ! Thrown {
+    let pieces = try vm.text(try vm.get_r(this, PIECES))
+    try vm.not_null(locale)
+    var depth = 0
+    for part in pieces.split(SPLIT) {
+        depth += if part == "[" { 1 } else if part == "]" { -1 } else { 0 }
+    }
+    try known_words(mut vm, pieces, locale)
+    return new_formatter(mut vm, if depth > 0 { "{pieces}{"{SPLIT}]".repeat(usize.wrap(depth))}" } else { pieces }, NULL, locale, SMART)
+}
+
+// Writing.
+
+/// What's written, by whose words.
+struct Writer {
+    p: Parts
+    /// The zone it's in, or null.
+    zone: Ref
+    language: String
+    country: String
+}
+
+fn unsupported(vm: mut Vm, field: i32) -> Thrown {
+    let name = missing_name(by_country(field, "US"))
+    return vm.raise(UNSUPPORTED_TEMPORAL_TYPE_EXCEPTION, "Unsupported field: {name}")
+}
+
+// A field of the locale's weeks as the one it is in a country, and any other as it is.
+fn by_country(field: i32, country: String) -> i32 {
+    if field < WEEK_YEAR or field > LOCAL_WEEKDAY {
+        return field
+    }
+    let (first, least) = weeks_in(country)
+    return number_for(match field {
+        WEEK_YEAR => YEAR_OF_WEEK,
+        WEEK_OF_YEAR => WEEK_OF_ITS_YEAR,
+        WEEK_OF_MONTH => WEEK_IN_MONTH,
+        _ => DAY_IN_WEEK,
+    }, first, least)
+}
+
+impl Writer {
+    fn value(self, field: i32) -> i64? {
+        return value_in(self.p, by_country(field, self.country))
+    }
+
+    // Writes one piece, and gives false for one it hasn't got the field for when `optional`.
+    fn write(self, vm: mut Vm, piece: Piece, optional: bool, out: mut String) -> bool ! Thrown {
+        match piece {
+            Text(t) => out.push_str(t),
+            Value(field, least, most, sign) => {
+                let v = self.value(field) else {
+                    if optional {
+                        return false
+                    }
+                    fail unsupported(mut vm, field)
+                }
+                let digits = if v == i64.MIN { String("9223372036854775808") } else { "{v.abs()}" }
+                let name = field_name(by_country(field, self.country))
+                if i32.wrap(digits.len()) > most {
+                    fail wrong(mut vm, "Field {name} cannot be printed as the value {v} exceeds the maximum print width of {most}")
+                }
+                if v < 0 {
+                    if sign == NOT_NEGATIVE {
+                        fail wrong(mut vm, "Field {name} cannot be printed as the value {v} cannot be negative according to the SignStyle")
+                    }
+                    if sign != NEVER {
+                        out.push('-')
+                    }
+                } else if sign == ALWAYS or (sign == EXCEEDS_PAD and least < 19 and i32.wrap(digits.len()) > least) {
+                    out.push('+')
+                }
+                out.push_str(digits.pad_start(usize.wrap(least), '0'))
+            },
+            Reduced(field, width, base) => {
+                let v = self.value(field) else {
+                    if optional {
+                        return false
+                    }
+                    fail unsupported(mut vm, field)
+                }
+                let size = ten_to(width)
+                // One the digits can't stand for is written whole.
+                let near = v >= i64(base) and v < i64(base) + size
+                out.push_str("{if near or width == 2 { v.abs() % size } else { v.abs() }}".pad_start(usize.wrap(width), '0'))
+            },
+            Word(field, width, alone) => {
+                let v = self.value(field) else {
+                    if optional {
+                        return false
+                    }
+                    fail unsupported(mut vm, field)
+                }
+                out.push_str(word(self.language, field, v, width, alone) ?? "{v}")
+            },
+            Fraction(field, least, most, point) => {
+                let v = self.value(field) else {
+                    if optional {
+                        return false
+                    }
+                    fail unsupported(mut vm, field)
+                }
+                let (_, high) = field_range(field)
+                let size = "{high}".len()
+                // Only the fields of a second divide evenly, and they're the ones there are.
+                let whole = "{v}".pad_start(size, '0').pad_end(9, '0')
+                var count = usize.wrap(least)
+                for i in usize.wrap(least)..usize.wrap(most) {
+                    if whole.byte_at(i) != b'0' {
+                        count = i + 1
+                    }
+                }
+                if count > 0 {
+                    if point {
+                        out.push('.')
+                    }
+                    out.push_str(whole[..count])
+                }
+            },
+            Offset(how, none_text) => {
+                let v = self.value(OFFSET_SECONDS) else {
+                    if optional {
+                        return false
+                    }
+                    fail unsupported(mut vm, OFFSET_SECONDS)
+                }
+                out.push_str(offset_by(i32.wrap(v), OFFSETS[usize.wrap(how)], none_text))
+            },
+            LocalOffset(whole) => {
+                let v = self.value(OFFSET_SECONDS) else {
+                    if optional {
+                        return false
+                    }
+                    fail unsupported(mut vm, OFFSET_SECONDS)
+                }
+                out.push_str(gmt_offset(i32.wrap(v), whole))
+            },
+            ZoneName(whole) => {
+                if self.zone == NULL {
+                    if optional {
+                        return false
+                    }
+                    fail no_zone(mut vm, self.p)
+                }
+                out.push_str(try zone_name(vm, self.zone, self.p, whole))
+            },
+            ZoneId => {
+                if self.zone == NULL {
+                    if optional {
+                        return false
+                    }
+                    fail no_zone(mut vm, self.p)
+                }
+                out.push_str(try zone_id(vm, self.zone))
+            },
+            Moment(digits) => {
+                let v = self.value(INSTANT_SECONDS) else {
+                    if optional {
+                        return false
+                    }
+                    fail unsupported(mut vm, INSTANT_SECONDS)
+                }
+                let c = civil(v, self.p.nano)
+                out.push_str("{iso_date(c)}T{two(c.hour)}:{two(c.minute)}:{two(c.second)}")
+                if digits == -2 {
+                    out.push_str(fraction_in_threes(c.nano))
+                } else if digits != 0 and (digits > 0 or c.nano > 0) {
+                    let all = "{c.nano:09}"
+                    var count = if digits > 0 { usize.wrap(digits) } else { 9usize }
+                    while digits < 0 and all.byte_at(count - 1) == b'0' {
+                        count -= 1
+                    }
+                    out.push_str(".{all[..count]}")
+                }
+                out.push('Z')
+            },
+            _ => {},
+        }
+        return true
+    }
+}
+
+fn no_zone(vm: mut Vm, p: Parts) -> Thrown {
+    let shown = match moment_text(vm, p) {
+        ok(t) => t,
+        err(_) => String(),
+    }
+    return wrong(mut vm, "Unable to extract ZoneId from temporal {shown}")
+}
+
+// A field's value as a word, or none for a field without any.
+fn word(language: String, field: i32, v: i64, width: i32, alone: bool) -> String? {
+    let words = words_in(language)
+    let how = if width == 1 { Width.Whole } else if width == 0 { Width.Short } else { Width.Letter }
+    return match field {
+        MONTH_OF_YEAR => some(words.month(i32.wrap(v) - 1, how, alone)),
+        DAY_OF_WEEK_FIELD => some(words.day(i32.wrap(v) - 1, how)),
+        // Only in English: `known_words` refuses the others.
+        QUARTER_FIELD => some(if width == 2 { "{v}" } else if width == 0 { "Q{v}" } else { "{["1st", "2nd", "3rd", "4th"][usize.wrap(v - 1)]} quarter" }),
+        AMPM_OF_DAY => some(if width == 2 and language == "en" { if v == 0 { "a" } else { "p" } } else { String(if v == 0 { words.am } else { words.pm }) }),
+        ERA => some(if width == 1 and (language == "en" or language.is_empty()) { if v == 0 { "Before Christ" } else { "Anno Domini" } } else if width == 2 { if v == 0 { "B" } else { "A" } } else { String(if v == 0 { words.bc } else { words.ad }) }),
+        _ => none,
+    }
+}
+
+// An offset in a pattern such as `+HH:MM`. A capital part is always there and a small one if it isn't 0.
+fn offset_by(seconds: i32, pattern: str, none_text: String) -> String {
+    if seconds == 0 {
+        return none_text.copy()
+    }
+    let n = seconds.abs()
+    let colon = if pattern.contains(":") { ":" } else { "" }
+    let hours = if pattern.starts_with("+HH") { two(n / 3600) } else { "{n / 3600}" }
+    var out = "{if seconds < 0 { "-" } else { "+" }}{hours}"
+    let minute = n / 60 % 60
+    let second = n % 60
+    let has_minutes = pattern.contains("MM") or (pattern.contains("mm") and (minute > 0 or (pattern.contains("ss") and second > 0)))
+    if has_minutes {
+        out.push_str("{colon}{two(minute)}")
+        if pattern.contains("SS") or (pattern.contains("ss") and second > 0) {
+            out.push_str("{colon}{two(second)}")
+        }
+    }
+    return out
+}
+
+/// `GMT+8` or `GMT+08:00`.
+pub fn gmt_offset(seconds: i32, whole: bool) -> String {
+    if seconds == 0 {
+        return "GMT"
+    }
+    let n = seconds.abs()
+    let sign = if seconds < 0 { "-" } else { "+" }
+    let rest = if n % 60 == 0 { String() } else { ":{two(n % 60)}" }
+    if whole {
+        return "GMT{sign}{two(n / 3600)}:{two(n / 60 % 60)}{rest}"
+    }
+    return "GMT{sign}{n / 3600}{if n % 3600 == 0 { String() } else { ":{two(n / 60 % 60)}{rest}" }}"
+}
+
+fn zone_name(vm: Vm, zone: Ref, p: Parts, whole: bool) -> String ! Thrown {
+    let name = try zone_id(vm, zone)
+    if vm.is_a(zone, ZONE_OFFSET) {
+        return name
+    }
+    let rules = (try rules_of(vm, zone)) else return zone_words(name, name, false, whole) ?? name
+    if not p.has_moment() {
+        // Without a moment there's no telling whether it's summer.
+        return zone_words(name, rules.at(p.seconds).name, false, whole) ?? name
+    }
+    let k = rules.at(p.moment())
+    return zone_words(name, k.name, k.is_summer, whole) ?? gmt_offset(k.offset, true)
+}
+
+// The pieces with those of a language's own styles in place.
+fn spelled(vm: mut Vm, this: Ref) -> List<Piece> ! Thrown {
+    let given = try vm.text(try vm.get_r(this, PIECES))
+    var out: List<Piece> = []
+    for p in read_pieces(given) {
+        if let Styles(date, time) = p {
+            let locale = try get_locale(mut vm, this)
+            let pattern = try style_pattern(mut vm, date, time, locale)
+            out.extend(read_pieces(try pattern_pieces(mut vm, pattern)))
+            continue
+        }
+        out.push(p.copy())
+    }
+    return out
+}
+
+/// What a formatter makes of a time.
+pub fn format_text(vm: mut Vm, this: Ref, time: Ref) -> String ! Thrown {
+    let pieces = try spelled(mut vm, this)
+    var p = try parts_of(mut vm, time)
+    let own_zone = vm.peek_r(this, ZONE)
+    var zone = p.zone
+    if own_zone != NULL {
+        zone = own_zone
+        if p.has_moment() {
+            let moment = p.moment()
+            let offset = try offset_at(vm, own_zone, moment)
+            p = Parts { class: ZONED_DATE_TIME, seconds: moment + i64(offset), nano: p.nano, offset: offset, zone: own_zone }
+        }
+    }
+    let locale = vm.peek_r(this, LOCALE)
+    let w = Writer { p: p, zone: zone, language: if locale == NULL { "en" } else { try language_of(vm, locale) }, country: if locale == NULL { "US" } else { try country_of(vm, locale) } }
+    var out = String()
+    // Where each optional part that's open began.
+    var opened: List<usize> = []
+    var skipping = 0
+    var pad: (i32, String)? = none
+    for piece in pieces {
+        match piece {
+            Open => {
+                if skipping > 0 {
+                    skipping += 1
+                } else {
+                    opened.push(out.len())
+                }
+                continue
+            },
+            Close => {
+                if skipping > 0 {
+                    skipping -= 1
+                }
+                if skipping == 0 {
+                    _ = opened.pop()
+                }
+                continue
+            },
+            Pad(width, with) => {
+                pad = some((width, with.copy()))
+                continue
+            },
+            _ => {},
+        }
+        if skipping > 0 {
+            continue
+        }
+        let start = out.len()
+        if not (try w.write(mut vm, piece, not opened.is_empty(), mut out)) {
+            out.truncate(opened[opened.len() - 1])
+            skipping = 1
+            continue
+        }
+        if let (width, with) = pad.take() {
+            let written = out[start..].copy()
+            var count = 0
+            for _ in written.runes() {
+                count += 1
+            }
+            if count > width {
+                fail wrong(mut vm, "Cannot print as output of {count} characters exceeds pad width of {width}")
+            }
+            out.truncate(start)
+            out.push_str(with.repeat(usize.wrap(width - count)))
+            out.push_str(written)
+        }
+    }
+    return out
+}
+
+// What's to be written. A `Month` or a `DayOfWeek` is any date with it.
+
+//@ java/time/format/DateTimeFormatter.format(Ljava/time/temporal/TemporalAccessor;)Ljava/lang/String;
+pub fn format(vm: mut Vm, this: Ref, time: Ref) -> Ref ! Thrown {
+    let t = try format_text(mut vm, this, time)
+    return vm.new_text(t)
+}
+
+//@ java/time/LocalDate.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/LocalTime.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/OffsetTime.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/LocalDateTime.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/OffsetDateTime.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/ZonedDateTime.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/Year.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/YearMonth.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/MonthDay.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/chrono/ChronoLocalDate.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/chrono/ChronoLocalDateTime.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+//@ java/time/chrono/ChronoZonedDateTime.format(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;
+pub fn format_by(vm: mut Vm, this: Ref, by: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try format(mut vm, by, this)
+}
+
+//@ java/time/DayOfWeek.getDisplayName(Ljava/time/format/TextStyle;Ljava/util/Locale;)Ljava/lang/String;
+//@ java/time/Month.getDisplayName(Ljava/time/format/TextStyle;Ljava/util/Locale;)Ljava/lang/String;
+pub fn display_name(vm: mut Vm, this: Ref, style: Ref, locale: Ref) -> Ref ! Thrown {
+    let v = i64(try vm.get_i(this, 0)) + 1
+    let (width, alone) = width_of(try vm.get_i(style, 0))
+    let language = try language_of(vm, locale)
+    try known_words(mut vm, "t0,0,0", locale)
+    let field = if vm.is_a(this, MONTH) { MONTH_OF_YEAR } else { DAY_OF_WEEK_FIELD }
+    return vm.new_text(word(language, field, v, width, alone == 1) ?? "{v}")
+}
+
+//@ java/time/ZoneId.getDisplayName(Ljava/time/format/TextStyle;Ljava/util/Locale;)Ljava/lang/String;
+pub fn zone_display_name(vm: mut Vm, this: Ref, style: Ref, locale: Ref) -> Ref ! Thrown {
+    try vm.not_null(locale)
+    let whole = (try vm.get_i(style, 0)) < 2
+    let p = Parts { class: LOCAL_DATE, seconds: 0, nano: 0, offset: 0, zone: NULL }
+    let t = try zone_name(vm, this, p, whole)
+    // Java leaves out which half of the year it is.
+    return vm.new_text(if whole { t.replace(" Standard Time", " Time") } else { t })
+}
+
+// Reading.
+
+struct Reader {
+    text: String
+    at: usize
+    /// The place it's stuck at.
+    stuck: usize?
+    values: SortedMap<i32, i64>
+    zone: String?
+    match_case: bool
+    strict: bool
+    language: String
+}
+
+impl Reader {
+    fn fails(mut self, at: usize) -> bool {
+        self.stuck = some(at)
+        return false
+    }
+
+    fn put(mut self, field: i32, v: i64, at: usize) -> bool {
+        if let had = self.values.get(field) {
+            if had != v {
+                return self.fails(at)
+            }
+        }
+        self.values.insert(field, v)
+        return true
+    }
+
+    // Whether `t` is next, in any case unless it matters. `none` is a letter that isn't whole.
+    fn has(self, t: String) -> bool {
+        let end = self.at + t.len()
+        if end > self.text.len() {
+            // Another case can be shorter or longer, but not in what dates are written with.
+            return false
+        }
+        if self.text[self.at..].starts_with(t) {
+            return true
+        }
+        if self.match_case or (end < self.text.len() and self.text.byte_at(end) & 0xC0 == 0x80) {
+            return false
+        }
+        return self.text[self.at..end].to_lower_root() == t.to_lower_root()
+    }
+
+    fn digit(self, at: usize) -> i64 {
+        if at >= self.text.len() {
+            return -1
+        }
+        let b = self.text.byte_at(at)
+        return if b >= b'0' and b <= b'9' { i64(b - b'0') } else { -1 }
+    }
+
+    // A number of `least` to `most` digits, leaving `after` of them for what follows.
+    fn number(mut self, field: i32, least: i32, most: i32, sign: i32, after: i32) -> bool {
+        let from = self.at
+        var at = from
+        let fixed = least == most and sign == NOT_NEGATIVE
+        var is_negative = false
+        var is_positive = false
+        if at < self.text.len() {
+            let b = self.text.byte_at(at)
+            if b == b'+' or b == b'-' {
+                let good = match sign {
+                    NORMAL => b == b'-' or not self.strict,
+                    ALWAYS | EXCEEDS_PAD => true,
+                    _ => not self.strict and least != most,
+                }
+                if not good {
+                    return self.fails(from)
+                }
+                is_negative = b == b'-'
+                is_positive = b == b'+'
+                at += 1
+            } else if sign == ALWAYS and self.strict {
+                return self.fails(from)
+            }
+        }
+        if at >= self.text.len() {
+            return self.fails(from)
+        }
+        let start = at
+        let fewest = usize.wrap(if self.strict or fixed { least } else { 1 })
+        var room = usize.wrap(if self.strict or fixed { most } else { 9 }) + usize.wrap(after)
+        var count: usize = 0
+        while count < room and self.digit(start + count) >= 0 {
+            count += 1
+        }
+        if after > 0 {
+            room = fewest.max(count - count.min(usize.wrap(after)))
+            count = count.min(room)
+        }
+        if count < fewest or count > 18 {
+            return self.fails(start)
+        }
+        var v: i64 = 0
+        for i in 0..count {
+            v = v * 10 + self.digit(start + i)
+        }
+        if is_negative {
+            if v == 0 and self.strict {
+                return self.fails(start - 1)
+            }
+            v = -v
+        } else if sign == EXCEEDS_PAD and self.strict {
+            // A plus stands before a number that's longer than usual, and before no other.
+            if is_positive and count <= usize.wrap(least) {
+                return self.fails(start - 1)
+            }
+            if not is_positive and count > usize.wrap(least) {
+                return self.fails(start)
+            }
+        }
+        self.at = start + count
+        return self.put(field, v, from)
+    }
+
+    fn reduced(mut self, field: i32, width: i32, base: i32) -> bool {
+        let from = self.at
+        var v: i64 = 0
+        var count = 0
+        while count < (if self.strict { width } else { 9 }) and self.digit(self.at) >= 0 {
+            v = v * 10 + self.digit(self.at)
+            self.at += 1
+            count += 1
+        }
+        if count < width {
+            self.at = from
+            return self.fails(from)
+        }
+        if count == width {
+            let size = ten_to(width)
+            v = i64(base) + (v - i64(base)).floor_mod(size)
+        }
+        return self.put(field, v, from)
+    }
+
+    fn word(mut self, field: i32, width: i32, alone: bool) -> bool {
+        let from = self.at
+        let (low, high) = field_range(field)
+        var best: usize = 0
+        var found: i64 = 0
+        if field == MONTH_OF_YEAR or field == DAY_OF_WEEK_FIELD or field == AMPM_OF_DAY or field == ERA or field == QUARTER_FIELD {
+            for v in low..high + 1 {
+                for w in 0..2 {
+                    if self.strict and w != width.min(1) and field != AMPM_OF_DAY {
+                        continue
+                    }
+                    for lone in [alone, not alone] {
+                        if self.strict and lone != alone {
+                            continue
+                        }
+                        let t = word(self.language, field, v, w, lone) ?? String()
+                        if t.len() > best and self.has(t) {
+                            best = t.len()
+                            found = v
+                        }
+                    }
+                }
+            }
+        }
+        if best == 0 {
+            if self.strict {
+                return self.fails(from)
+            }
+            return self.number(field, 1, 19, NORMAL, 0)
+        }
+        self.at += best
+        return self.put(field, found, from)
+    }
+
+    fn fraction(mut self, field: i32, least: i32, most: i32, point: bool) -> bool {
+        let from = self.at
+        let fewest = if self.strict { least } else { 0 }
+        let room = if self.strict { most } else { 9 }
+        if point {
+            if self.at >= self.text.len() or self.text.byte_at(self.at) != b'.' {
+                return if fewest > 0 { self.fails(from) } else { true }
+            }
+            self.at += 1
+        }
+        var digits = String()
+        while i32.wrap(digits.len()) < room and self.digit(self.at) >= 0 {
+            digits.push(rune(self.text.byte_at(self.at)))
+            self.at += 1
+        }
+        if i32.wrap(digits.len()) < fewest or (point and digits.is_empty()) {
+            return self.fails(from)
+        }
+        if digits.is_empty() {
+            return true
+        }
+        let (_, high) = field_range(field)
+        let size = "{high}".len()
+        let v = i64.parse(digits.pad_end(9, '0')[..size.min(9)]) ?? 0
+        return self.put(field, v, from)
+    }
+
+    fn offset(mut self, pattern: str, none_text: String) -> bool {
+        let from = self.at
+        if none_text.is_empty() and self.at >= self.text.len() {
+            return self.put(OFFSET_SECONDS, 0, from)
+        }
+        if not none_text.is_empty() and self.has(none_text) {
+            self.at += none_text.len()
+            return self.put(OFFSET_SECONDS, 0, from)
+        }
+        let b = if self.at < self.text.len() { self.text.byte_at(self.at) } else { 0u8 }
+        if b != b'+' and b != b'-' {
+            return if none_text.is_empty() { self.put(OFFSET_SECONDS, 0, from) } else { self.fails(from) }
+        }
+        var at = self.at + 1
+        // Leniently, the parts can be with or without what's between them.
+        let colon = pattern.contains(":")
+        var parts: [i64; 3] = [0, 0, 0]
+        for k in 0..3usize {
+            let must = k == 0 or pattern.contains(if k == 1 { "MM" } else { "SS" })
+            let may = must or pattern.contains(if k == 1 { "mm" } else { "ss" }) or not self.strict
+            if not may {
+                break
+            }
+            var here = at
+            if k > 0 {
+                let is_colon = here < self.text.len() and self.text.byte_at(here) == b':'
+                if is_colon and (colon or not self.strict) {
+                    here += 1
+                } else if colon and self.strict {
+                    if must {
+                        return self.fails(from)
+                    }
+                    break
+                }
+            }
+            let a = self.digit(here)
+            let c = self.digit(here + 1)
+            if a >= 0 and c >= 0 {
+                parts[k] = a * 10 + c
+                at = here + 2
+            } else if k == 0 and a >= 0 and (not self.strict or not pattern.starts_with("+HH")) {
+                parts[k] = a
+                at = here + 1
+            } else if must and (self.strict or k == 0) {
+                return self.fails(from)
+            } else {
+                break
+            }
+            if k > 0 and parts[k] > 59 {
+                return self.fails(from)
+            }
+        }
+        let seconds = parts[0] * 3600 + parts[1] * 60 + parts[2]
+        if parts[0] > 18 {
+            return self.fails(from)
+        }
+        self.at = at
+        return self.put(OFFSET_SECONDS, if b == b'-' { -seconds } else { seconds }, from)
+    }
+
+    // A zone's name: an offset, a name from the database, or `UTC` and an offset.
+    fn zone_name(mut self) -> bool {
+        let from = self.at
+        var end = from
+        while end < self.text.len() {
+            let b = self.text.byte_at(end)
+            let good = ((b | 0x20) >= b'a' and (b | 0x20) <= b'z') or (b >= b'0' and b <= b'9') or b == b'/' or b == b'_' or b == b'+' or b == b'-' or (b == b':' and end > from)
+            if not good {
+                break
+            }
+            end += 1
+        }
+        while end > from {
+            let t = self.text[from..end].copy()
+            let is_offset = t == "Z" or ((t.starts_with("+") or t.starts_with("-")) and (t.len() == 3 or (t.len() == 6 and t.byte_at(3) == b':')))
+            let is_near = (t.starts_with("UTC") or t.starts_with("GMT")) and (t.len() == 3 or t.len() == 6 or t.len() == 9)
+            if is_offset or is_near or zones.is_zone(t) {
+                self.zone = some(t)
+                self.at = end
+                return true
+            }
+            end -= 1
+        }
+        return self.fails(from)
+    }
+
+    // The letters of a zone.
+    fn zone_letters(mut self) -> bool {
+        if let (length, name, _) = zone_of_letters(self.text[self.at..].copy()) {
+            self.at += length
+            self.zone = some(name.copy())
+            return true
+        }
+        return self.zone_name()
+    }
+
+    fn moment(mut self) -> bool {
+        let from = self.at
+        // `2024-03-05T12:30:15.5Z`, whose seconds and fraction may be missing.
+        var inside = Reader { text: self.text.copy(), at: self.at, stuck: none, values: SortedMap(), zone: none, match_case: false, strict: true, language: "en" }
+        let good = inside.run(read_pieces("{ISO_DATE_PIECES}\u{1}'T\u{1}v12,2,2,3\u{1}':\u{1}v8,2,2,3\u{1}':\u{1}v6,2,2,3\u{1}f0,0,9,1\u{1}s0\u{1}o6,Z"))
+        if not good {
+            return self.fails(from)
+        }
+        var hour = inside.values.get(HOUR_OF_DAY) ?? 0
+        let minute = inside.values.get(MINUTE_OF_HOUR) ?? 0
+        let second = inside.values.get(SECOND_OF_MINUTE) ?? 0
+        let nano = inside.values.get(NANO_OF_SECOND) ?? 0
+        var days: i64 = 0
+        if hour == 24 and minute == 0 and second == 0 and nano == 0 {
+            hour = 0
+            days = 1
+        }
+        let year = inside.values.get(YEAR_FIELD) ?? 0
+        let month = inside.values.get(MONTH_OF_YEAR) ?? 0
+        let day = inside.values.get(DAY_OF_MONTH) ?? 0
+        if month < 1 or month > 12 or day < 1 or day > i64(month_length(year, i32.wrap(month))) or hour > 23 or minute > 59 or second > 59 {
+            return self.fails(from)
+        }
+        self.at = inside.at
+        let clock = (days_to(year, i32.wrap(month), i32.wrap(day)) + days) * DAY + hour * 3600 + minute * 60 + second
+        return self.put(INSTANT_SECONDS, clock - (inside.values.get(OFFSET_SECONDS) ?? 0), from) and self.put(NANO_OF_SECOND, nano, from)
+    }
+
+    // Reads every piece, and says whether it could. An optional part that doesn't fit is left out.
+    fn run(mut self, pieces: List<Piece>) -> bool {
+        var i: usize = 0
+        var pad: (i32, String)? = none
+        while i < pieces.len() {
+            let piece = pieces[i].copy()
+            i += 1
+            let from = self.at
+            let good = match piece {
+                Text(t) => {
+                    if self.has(t) {
+                        self.at += t.len()
+                        true
+                    } else {
+                        self.fails(from)
+                    }
+                },
+                Value(field, least, most, sign) => {
+                    if let (width, with) = pad.take() {
+                        self.padded(width, with, field)
+                    } else {
+                        self.number(field, least, most, sign, if least == most and sign == NOT_NEGATIVE { 0 } else { digits_after(pieces, i) })
+                    }
+                },
+                Reduced(field, width, base) => self.reduced(field, width, base),
+                Word(field, width, alone) => self.word(field, width, alone),
+                Fraction(field, least, most, point) => self.fraction(field, least, most, point),
+                Offset(how, none_text) => self.offset(OFFSETS[usize.wrap(how)], none_text),
+                LocalOffset(_) => {
+                    if self.has("GMT") {
+                        self.at += 3
+                    }
+                    let was = self.strict
+                    self.strict = false
+                    let fits = self.offset("+H:mm", "")
+                    self.strict = was
+                    fits
+                },
+                ZoneName(_) => self.zone_letters(),
+                ZoneId => self.zone_name(),
+                Moment(_) => self.moment(),
+                Open => {
+                    let end = closing(pieces, i)
+                    var tried = self.copy()
+                    if tried.run(pieces[i..end]) {
+                        self.at = tried.at
+                        self.values = tried.values.copy()
+                        self.zone = tried.zone.copy()
+                        self.match_case = tried.match_case
+                        self.strict = tried.strict
+                    }
+                    i = end + 1
+                    true
+                },
+                MatchCase(on) => {
+                    self.match_case = on
+                    true
+                },
+                Strictly(on) => {
+                    self.strict = on
+                    true
+                },
+                Default(field, v) => {
+                    if not self.values.contains(field) {
+                        self.values.insert(field, v)
+                    }
+                    true
+                },
+                Pad(width, with) => {
+                    pad = some((width, with.copy()))
+                    true
+                },
+                Close | Styles(_, _) => true,
+            }
+            if not good {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn padded(mut self, width: i32, with: String, field: i32) -> bool {
+        let from = self.at
+        let end = from + usize.wrap(width)
+        if end > self.text.len() {
+            return self.fails(from)
+        }
+        var at = from
+        while at < end and self.text[at..].starts_with(with) {
+            at += with.len()
+        }
+        let v = i64.parse(self.text[at..end]) else return self.fails(from)
+        self.at = end
+        return self.put(field, v, from)
+    }
+}
+
+// How many digits the numbers of a fixed width right after a piece take.
+fn digits_after(pieces: List<Piece>, from: usize) -> i32 {
+    var n = 0
+    for i in from..pieces.len() {
+        match pieces[i] {
+            Value(_, least, most, sign) if least == most and sign == NOT_NEGATIVE => n += most,
+            Reduced(_, width, _) => n += width,
+            Fraction(_, least, most, false) if least == most => n += most,
+            _ => break,
+        }
+    }
+    return n
+}
+
+fn closing(pieces: List<Piece>, from: usize) -> usize {
+    var depth = 1
+    for i in from..pieces.len() {
+        match pieces[i] {
+            Open => depth += 1,
+            Close => {
+                depth -= 1
+                if depth == 0 {
+                    return i
+                }
+            },
+            _ => {},
+        }
+    }
+    return pieces.len()
+}
+
+/// What a text came to.
+struct Found {
+    /// In days since 1970.
+    date: i64?
+    /// Seconds of the day, and nanoseconds.
+    time: (i64, i64)?
+    offset: i32?
+    zone: Ref
+    left: SortedMap<i32, i64>
+}
+
+fn take(values: mut SortedMap<i32, i64>, field: i32) -> i64? {
+    return values.remove(field)
+}
+
+fn check_field(vm: mut Vm, field: i32, v: i64) ! Thrown {
+    let (low, high) = field_range(field)
+    try check_part(mut vm, field_name(field), v, low, high)
+}
+
+fn conflict(vm: mut Vm, field: i32, had: i64, v: i64) -> Thrown {
+    let name = field_name(field)
+    return wrong(mut vm, "Conflict found: {name} {had} differs from {name} {v}")
+}
+
+// The date some weeks or quarters say, with the day in them.
+fn resolve_weeks(vm: mut Vm, vs: mut SortedMap<i32, i64>, f: mut Found, style: i32) ! Thrown {
+    for (field, v) in vs.copy() {
+        let (kind, first, _) = field_parts(field)
+        if kind == DAY_IN_WEEK {
+            try check_field(mut vm, field, v)
+            let weekday = (v - 1 + i64(first)) % 7 + 1
+            _ = take(mut vs, field)
+            if let had = vs.get(DAY_OF_WEEK_FIELD) {
+                if had != weekday {
+                    fail conflict(mut vm, DAY_OF_WEEK_FIELD, had, weekday)
+                }
+            }
+            vs.insert(DAY_OF_WEEK_FIELD, weekday)
+        }
+    }
+    let day_in_quarter = number_for(DAY_IN_QUARTER, 0, 4)
+    if let (year, quarter, day) = three(vs, YEAR_FIELD, QUARTER_FIELD, day_in_quarter) {
+        if style != LENIENT {
+            try check_field(mut vm, QUARTER_FIELD, quarter)
+            try check_field(mut vm, day_in_quarter, day)
+        }
+        let start = days_to(year + (quarter - 1).floor_div(4), i32.wrap((quarter - 1).floor_mod(4)) * 3 + 1, 1)
+        if style == STRICT {
+            let high = weeks.most_on(day_in_quarter, start)
+            try check_part(mut vm, "DayOfQuarter", day, 1, high)
+        }
+        f.date = some(start + day - 1)
+        for field in [YEAR_FIELD, QUARTER_FIELD, day_in_quarter] {
+            _ = take(mut vs, field)
+        }
+        return
+    }
+    let weekday = vs.get(DAY_OF_WEEK_FIELD) else return
+    for (field, week) in vs.copy() {
+        let (kind, first, least) = field_parts(field)
+        let year_field = match kind {
+            WEEK_IN_MONTH | WEEK_IN_YEAR => YEAR_FIELD,
+            WEEK_OF_ITS_YEAR => number_for(YEAR_OF_WEEK, first, least),
+            ISO_WEEK => number_for(ISO_YEAR, first, least),
+            _ => continue,
+        }
+        let year = vs.get(year_field) else continue
+        let found = if kind == WEEK_IN_MONTH { vs.get(MONTH_OF_YEAR) } else { some(1i64) }
+        let month = found else continue
+        if style != LENIENT {
+            try check_field(mut vm, field, week)
+            try check_field(mut vm, DAY_OF_WEEK_FIELD, weekday)
+        }
+        let day = weeks.date_in(field, year, i32.wrap(month), week, i32.wrap(weekday - 1))
+        if style == STRICT and (weeks.value_for(field, day) != week or (year_field >= 1000 and weeks.value_for(year_field, day) != year) or (year_field == YEAR_FIELD and civil(day * DAY, 0).year != year)) {
+            fail wrong(mut vm, "Strict mode rejected resolved date as it is in a different {if kind == WEEK_IN_MONTH { "month" } else { "year" }}")
+        }
+        f.date = some(day)
+        for used in [field, year_field, DAY_OF_WEEK_FIELD] {
+            _ = take(mut vs, used)
+        }
+        if kind == WEEK_IN_MONTH {
+            _ = take(mut vs, MONTH_OF_YEAR)
+        }
+        return
+    }
+}
+
+fn three(vs: SortedMap<i32, i64>, a: i32, b: i32, c: i32) -> (i64, i64, i64)? {
+    let x = vs.get(a) else return none
+    let y = vs.get(b) else return none
+    let z = vs.get(c) else return none
+    return some((x, y, z))
+}
+
+// Puts the fields together, as `ResolverStyle` says how strictly.
+fn resolve(vm: mut Vm, r: Reader, zone: Ref, style: i32) -> Found ! Thrown {
+    var vs = r.values.copy()
+    var f = Found { date: none, time: none, offset: none, zone: zone, left: SortedMap() }
+    if let name = r.zone {
+        f.zone = try zone_called(mut vm, name)
+        if vm.is_a(f.zone, ZONE_OFFSET) and not vs.contains(OFFSET_SECONDS) {
+            f.offset = some(vm.peek_i(f.zone, 0))
+        }
+    }
+    if let v = take(mut vs, OFFSET_SECONDS) {
+        try check_field(mut vm, OFFSET_SECONDS, v)
+        f.offset = some(i32.wrap(v))
+    }
+    if let moment = vs.get(INSTANT_SECONDS) {
+        // Its clock is the zone's, or the offset's.
+        let ahead = if f.zone != NULL { some(try offset_at(vm, f.zone, moment)) } else { f.offset }
+        if let offset = ahead {
+            _ = take(mut vs, INSTANT_SECONDS)
+            let clock = moment + i64(offset)
+            f.date = some(clock.floor_div(DAY))
+            f.time = some((clock.floor_mod(DAY), take(mut vs, NANO_OF_SECOND) ?? 0))
+            f.offset = some(offset)
+        }
+        f.left = vs
+        return f
+    }
+    try resolve_date(mut vm, mut vs, mut f, style)
+    let extra = try resolve_time(mut vm, mut vs, mut f, style)
+    if let day = f.date {
+        f.date = some(day + extra)
+        // What else was read has to agree.
+        let p = Parts { class: LOCAL_DATE, seconds: day * DAY, nano: 0, offset: 0, zone: NULL }
+        for field in DAY_OF_WEEK_FIELD..INSTANT_SECONDS {
+            if let v = take(mut vs, field) {
+                let there = value_in(p, field) ?? v
+                if there != v {
+                    let name = field_name(field)
+                    fail wrong(mut vm, "Conflict found: Field {name} {there} differs from {name} {v} derived from {iso_date(civil(day * DAY, 0))}")
+                }
+            }
+        }
+    }
+    f.left = vs
+    return f
+}
+
+fn resolve_date(vm: mut Vm, vs: mut SortedMap<i32, i64>, f: mut Found, style: i32) ! Thrown {
+    if let v = take(mut vs, EPOCH_DAY) {
+        f.date = some(v)
+        return
+    }
+    if let v = take(mut vs, PROLEPTIC_MONTH) {
+        vs.insert(MONTH_OF_YEAR, v.floor_mod(12) + 1)
+        vs.insert(YEAR_FIELD, v.floor_div(12))
+    }
+    if let v = vs.get(YEAR_OF_ERA) {
+        if style != LENIENT {
+            try check_field(mut vm, YEAR_OF_ERA, v)
+        }
+        let era = take(mut vs, ERA)
+        if era != none or vs.contains(YEAR_FIELD) or style != STRICT {
+            _ = take(mut vs, YEAR_OF_ERA)
+            let year = if era == some(0i64) { 1 - v } else { v }
+            if let had = vs.get(YEAR_FIELD) {
+                if had != year {
+                    fail wrong(mut vm, "Conflict found: Year {had} differs from Year {year}")
+                }
+            }
+            vs.insert(YEAR_FIELD, year)
+        }
+    }
+    let has_month = vs.contains(MONTH_OF_YEAR) and vs.contains(DAY_OF_MONTH)
+    if not (vs.contains(YEAR_FIELD) and (has_month or vs.contains(DAY_OF_YEAR))) {
+        try resolve_weeks(mut vm, mut vs, mut f, style)
+        if f.date != none {
+            return
+        }
+    }
+    let year = vs.get(YEAR_FIELD) else return
+    if let month = vs.get(MONTH_OF_YEAR) {
+        let day = vs.get(DAY_OF_MONTH) else return
+        for field in [YEAR_FIELD, MONTH_OF_YEAR, DAY_OF_MONTH] {
+            _ = take(mut vs, field)
+        }
+        if style == LENIENT {
+            let total = year * 12 + month - 1
+            f.date = some(days_to(total.floor_div(12), i32.wrap(total.floor_mod(12)) + 1, 1) + day - 1)
+            return
+        }
+        try check_field(mut vm, YEAR_FIELD, year)
+        try check_field(mut vm, MONTH_OF_YEAR, month)
+        try check_field(mut vm, DAY_OF_MONTH, day)
+        // The 31st of a month without one is its last day, unless it's strict.
+        let kept = if style == SMART { day.min(i64(month_length(year, i32.wrap(month)))) } else { day }
+        try check_date(mut vm, year, month, kept)
+        f.date = some(days_to(year, i32.wrap(month), i32.wrap(kept)))
+        return
+    }
+    if let day = vs.get(DAY_OF_YEAR) {
+        _ = take(mut vs, YEAR_FIELD)
+        _ = take(mut vs, DAY_OF_YEAR)
+        if style != LENIENT {
+            try check_field(mut vm, DAY_OF_YEAR, day)
+            if day == 366 and month_length(year, 2) == 28 {
+                fail wrong(mut vm, "Invalid date 'DayOfYear 366' as '{year}' is not a leap year")
+            }
+        }
+        f.date = some(days_to(year, 1, 1) + day - 1)
+    }
+}
+
+// Gives the days a time of 24:00 adds.
+fn resolve_time(vm: mut Vm, vs: mut SortedMap<i32, i64>, f: mut Found, style: i32) -> i64 ! Thrown {
+    for field in [CLOCK_HOUR_OF_DAY, CLOCK_HOUR_OF_AMPM, HOUR_OF_AMPM, AMPM_OF_DAY, NANO_OF_DAY, MILLI_OF_DAY, SECOND_OF_DAY, MINUTE_OF_DAY, MINUTE_OF_HOUR, SECOND_OF_MINUTE, NANO_OF_SECOND, MILLI_OF_SECOND, MICRO_OF_SECOND] {
+        if let v = vs.get(field) {
+            if style != LENIENT and not (style == SMART and v == 0 and (field == CLOCK_HOUR_OF_DAY or field == CLOCK_HOUR_OF_AMPM)) {
+                try check_field(mut vm, field, v)
+            }
+        }
+    }
+    if let v = take(mut vs, CLOCK_HOUR_OF_DAY) {
+        vs.insert(HOUR_OF_DAY, if v == 24 { 0 } else { v })
+    }
+    if let v = take(mut vs, CLOCK_HOUR_OF_AMPM) {
+        vs.insert(HOUR_OF_AMPM, if v == 12 { 0 } else { v })
+    }
+    if let half = vs.get(AMPM_OF_DAY) {
+        if let hour = vs.get(HOUR_OF_AMPM) {
+            _ = take(mut vs, AMPM_OF_DAY)
+            _ = take(mut vs, HOUR_OF_AMPM)
+            vs.insert(HOUR_OF_DAY, half * 12 + hour)
+        }
+    }
+    for (field, size) in [(NANO_OF_DAY, BILLION), (MILLI_OF_DAY, 1000i64), (SECOND_OF_DAY, 1i64)] {
+        if let v = take(mut vs, field) {
+            f.time = some((v / size, v % size * (BILLION / size) + (if size == 1 { take(mut vs, NANO_OF_SECOND) ?? 0 } else { 0 })))
+            return 0
+        }
+    }
+    if let v = take(mut vs, MINUTE_OF_DAY) {
+        vs.insert(HOUR_OF_DAY, v / 60)
+        vs.insert(MINUTE_OF_HOUR, v % 60)
+    }
+    if let v = take(mut vs, MILLI_OF_SECOND) {
+        vs.insert(NANO_OF_SECOND, v * 1000000)
+    }
+    if let v = take(mut vs, MICRO_OF_SECOND) {
+        vs.insert(NANO_OF_SECOND, v * 1000)
+    }
+    let hour = vs.get(HOUR_OF_DAY) else return 0
+    let minute = vs.get(MINUTE_OF_HOUR)
+    let second = vs.get(SECOND_OF_MINUTE)
+    let nano = vs.get(NANO_OF_SECOND)
+    // A part that's missing with a smaller one there leaves no time.
+    if (minute == none and (second != none or nano != none)) or (second == none and nano != none) {
+        return 0
+    }
+    for field in [HOUR_OF_DAY, MINUTE_OF_HOUR, SECOND_OF_MINUTE, NANO_OF_SECOND] {
+        _ = take(mut vs, field)
+    }
+    let rest = (minute ?? 0) * 60 + (second ?? 0)
+    if style == LENIENT {
+        let all = hour * 3600 + rest
+        f.time = some((all.floor_mod(DAY), nano ?? 0))
+        return all.floor_div(DAY)
+    }
+    if style == SMART and hour == 24 and rest == 0 and (nano ?? 0) == 0 {
+        f.time = some((0i64, 0i64))
+        return 1
+    }
+    try check_field(mut vm, HOUR_OF_DAY, hour)
+    f.time = some((hour * 3600 + rest, nano ?? 0))
+    return 0
+}
+
+fn unparsed(vm: mut Vm, whole: String, why: String, at: i32) -> Thrown {
+    // Java cuts a long text short.
+    let shown = if whole.utf16_len() > 64 { "{first_units(whole, 64)}..." } else { whole.copy() }
+    let e = vm.new_throwable(DATE_TIME_PARSE_EXCEPTION, "Text '{shown}' could not be parsed{why}")
+    let t = vm.new_text(whole.copy())
+    vm.put_r(e, 3, t)
+    vm.put_i(e, 1, at)
+    return Thrown.Ex(e)
+}
+
+fn first_units(text: String, n: usize) -> String {
+    var out = String()
+    for r in text.runes() {
+        if out.utf16_len() >= n {
+            break
+        }
+        out.push(r)
+    }
+    return out
+}
+
+/// What a formatter reads out of a text, all of it unless `part`.
+fn read_text(vm: mut Vm, this: Ref, whole: String) -> Found ! Thrown {
+    let pieces = try spelled(mut vm, this)
+    let locale = vm.peek_r(this, LOCALE)
+    var r = Reader { text: whole.copy(), at: 0, stuck: none, values: SortedMap(), zone: none, match_case: true, strict: true, language: if locale == NULL { "en" } else { try language_of(vm, locale) } }
+    if not r.run(pieces) {
+        let at = i32.wrap(whole[..r.stuck ?? 0].utf16_len())
+        fail unparsed(mut vm, whole, " at index {at}", at)
+    }
+    if r.at < whole.len() {
+        let at = i32.wrap(whole[..r.at].utf16_len())
+        fail unparsed(mut vm, whole, ", unparsed text found at index {at}", at)
+    }
+    let country = if locale == NULL { String("US") } else { try country_of(vm, locale) }
+    for field in WEEK_YEAR..LOCAL_WEEKDAY + 1 {
+        if let v = r.values.remove(field) {
+            r.values.insert(by_country(field, country), v)
+        }
+    }
+    let zone = vm.peek_r(this, ZONE)
+    let style = vm.peek_i(this, RESOLVER)
+    match resolve(mut vm, r, zone, style) {
+        ok(f) => return f,
+        err(e) => {
+            let why = vm.caught(e)
+            let message = try vm.text(vm.peek_r(why, 0))
+            let made = unparsed(mut vm, whole, ": {message}", 0)
+            fail made
+        },
+    }
+}
+
+// Where a `Parsed` keeps what was found.
+const HAS_DATE: usize = 3
+const HAS_TIME: usize = 4
+const HAS_OFFSET: usize = 5
+
+fn new_parsed(vm: mut Vm, f: Found) -> Ref ! Thrown {
+    let o = vm.new_object(PARSED)
+    let (s, n) = f.time ?? (0i64, 0i64)
+    vm.put_l(o, 0, (f.date ?? 0) * DAY + s)
+    vm.put_l(o, 1, n)
+    vm.put_r(o, 0, f.zone)
+    vm.put_i(o, HAS_DATE, if f.date != none { 1 } else { 0 })
+    vm.put_i(o, HAS_TIME, if f.time != none { 1 } else { 0 })
+    if let offset = f.offset {
+        vm.put_i(o, 2, offset)
+        vm.put_i(o, HAS_OFFSET, 1)
+    }
+    var left: List<i64> = []
+    for (k, v) in f.left {
+        left.push(i64(k))
+        left.push(v)
+    }
+    vm.set_data(o, Data.Longs(left))
+    return o
+}
+
+/// Reads a text and gives it as a `class`, as `LocalDate.parse(text, formatter)` does.
+pub fn parse_as(vm: mut Vm, this: Ref, s: Ref, class: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let whole = try text_of(mut vm, s)
+    try vm.not_null(s)
+    let f = try read_text(mut vm, this, whole)
+    let parsed = try new_parsed(mut vm, f)
+    match converted(mut vm, parsed, class) {
+        ok(o) => return o,
+        err(e) => {
+            let why = vm.caught(e)
+            let message = try vm.text(vm.peek_r(why, 0))
+            let made = unparsed(mut vm, whole, ": {message}", 0)
+            fail made
+        },
+    }
+}
+
+pub fn parse_iso(vm: mut Vm, s: Ref, name: str, class: i32) -> Ref ! Thrown {
+    let by = try constant(mut vm, String(name))
+    return try parse_as(mut vm, by, s, class)
+}
+
+//@ java/time/Instant.parse(Ljava/lang/CharSequence;)Ljava/time/Instant;
+pub fn instant_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    return try parse_iso(mut vm, s, "ISO_INSTANT", INSTANT)
+}
+
+//@ java/time/LocalDate.parse(Ljava/lang/CharSequence;)Ljava/time/LocalDate;
+pub fn date_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    return try parse_iso(mut vm, s, "ISO_LOCAL_DATE", LOCAL_DATE)
+}
+
+//@ java/time/LocalTime.parse(Ljava/lang/CharSequence;)Ljava/time/LocalTime;
+pub fn time_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    return try parse_iso(mut vm, s, "ISO_LOCAL_TIME", LOCAL_TIME)
+}
+
+//@ java/time/LocalDateTime.parse(Ljava/lang/CharSequence;)Ljava/time/LocalDateTime;
+pub fn local_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    return try parse_iso(mut vm, s, "ISO_LOCAL_DATE_TIME", LOCAL_DATE_TIME)
+}
+
+//@ java/time/OffsetDateTime.parse(Ljava/lang/CharSequence;)Ljava/time/OffsetDateTime;
+pub fn offset_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    return try parse_iso(mut vm, s, "ISO_OFFSET_DATE_TIME", OFFSET_DATE_TIME)
+}
+
+//@ java/time/ZonedDateTime.parse(Ljava/lang/CharSequence;)Ljava/time/ZonedDateTime;
+pub fn zoned_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    return try parse_iso(mut vm, s, "ISO_ZONED_DATE_TIME", ZONED_DATE_TIME)
+}
+
+//@ java/time/LocalDate.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalDate;
+pub fn date_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, LOCAL_DATE)
+}
+
+//@ java/time/LocalTime.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalTime;
+pub fn time_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, LOCAL_TIME)
+}
+
+//@ java/time/LocalDateTime.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalDateTime;
+pub fn local_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, LOCAL_DATE_TIME)
+}
+
+//@ java/time/OffsetDateTime.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/OffsetDateTime;
+pub fn offset_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, OFFSET_DATE_TIME)
+}
+
+//@ java/time/ZonedDateTime.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/ZonedDateTime;
+pub fn zoned_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, ZONED_DATE_TIME)
+}
+
+//@ java/time/YearMonth.parse(Ljava/lang/CharSequence;)Ljava/time/YearMonth;
+pub fn year_month_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let by = new_formatter(mut vm, "v26,4,10,4\u{1}'-\u{1}v23,2,2,3", NULL, NULL, SMART)
+    return try parse_as(mut vm, by, s, YEAR_MONTH)
+}
+
+//@ java/time/YearMonth.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/YearMonth;
+pub fn year_month_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, YEAR_MONTH)
+}
+
+//@ java/time/Year.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/Year;
+pub fn year_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, YEAR)
+}
+
+//@ java/time/MonthDay.parse(Ljava/lang/CharSequence;)Ljava/time/MonthDay;
+pub fn month_day_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let by = new_formatter(mut vm, "'--\u{1}v23,2,2,3\u{1}'-\u{1}v18,2,2,3", NULL, NULL, SMART)
+    return try parse_as(mut vm, by, s, MONTH_DAY)
+}
+
+//@ java/time/MonthDay.parse(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/MonthDay;
+pub fn month_day_parse_by(vm: mut Vm, s: Ref, by: Ref) -> Ref ! Thrown {
+    return try parse_as(mut vm, by, s, MONTH_DAY)
+}
+
+//@ java/time/Year.parse(Ljava/lang/CharSequence;)Ljava/time/Year;
+pub fn year_parse(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let by = new_formatter(mut vm, "v26,4,10,4", NULL, NULL, SMART)
+    return try parse_as(mut vm, by, s, YEAR)
+}
+
+//@ java/time/format/DateTimeFormatter.parse(Ljava/lang/CharSequence;)Ljava/time/temporal/TemporalAccessor;
+pub fn parse(vm: mut Vm, this: Ref, s: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(s)
+    let whole = try text_of(mut vm, s)
+    let f = try read_text(mut vm, this, whole)
+    return try new_parsed(mut vm, f)
+}
+
+//@ java/time/format/DateTimeFormatter.parse(Ljava/lang/CharSequence;Ljava/time/temporal/TemporalQuery;)Ljava/lang/Object;
+pub fn parse_query(vm: mut Vm, this: Ref, s: Ref, query: Ref) -> Ref ! Thrown {
+    let parsed = try parse(mut vm, this, s)
+    try vm.not_null(query)
+    match (vm.hooks.query_from)(mut vm, query, parsed) {
+        ok(o) => return o,
+        err(e) => {
+            let why = try vm.landed(e)
+            if not vm.is_a(why, DATE_TIME_EXCEPTION) {
+                fail Thrown.Ex(why)
+            }
+            let whole = try text_of(mut vm, s)
+            let message = try vm.text(vm.peek_r(why, 0))
+            let made = unparsed(mut vm, whole, ": {message}", 0)
+            fail made
+        },
+    }
+}
+
+//@ java/time/format/DateTimeFormatter.parseBest(Ljava/lang/CharSequence;[Ljava/time/temporal/TemporalQuery;)Ljava/time/temporal/TemporalAccessor;
+pub fn parse_best(vm: mut Vm, this: Ref, s: Ref, queries: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(queries)
+    if n < 2 {
+        fail illegal(mut vm, "At least two queries must be specified")
+    }
+    let parsed = try parse(mut vm, this, s)
+    for i in 0..n {
+        let query = try vm.load_r(queries, i)
+        match (vm.hooks.query_from)(mut vm, query, parsed) {
+            ok(o) => return o,
+            err(e) => {
+                let why = try vm.landed(e)
+                if not vm.is_a(why, DATE_TIME_EXCEPTION) {
+                    fail Thrown.Ex(why)
+                }
+            },
+        }
+    }
+    let whole = try text_of(mut vm, s)
+    fail unparsed(mut vm, whole, ": Unable to convert parsed text using any of the specified queries", 0)
+}
+
+//@ java/time/temporal/TemporalAccessor.query(Ljava/time/temporal/TemporalQuery;)Ljava/lang/Object;
+pub fn run_query(vm: mut Vm, this: Ref, by: Ref) -> Ref ! Thrown {
+    try vm.not_null(by)
+    return try (vm.hooks.query_from)(mut vm, by, this)
+}
+
+//@ java/time/format/DateTimeParseException.getParsedString()Ljava/lang/String;
+pub fn parsed_string(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 3)
+}
+
+//@ java/time/format/DateTimeParseException.getErrorIndex()I
+pub fn error_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ java/time/format/DateTimeParseException.<init>(Ljava/lang/String;Ljava/lang/CharSequence;I)V
+pub fn parse_exception_init(vm: mut Vm, this: Ref, message: Ref, given: Ref, at: i32) ! Thrown {
+    let shown = try text_of(mut vm, given)
+    let t = vm.new_text(shown)
+    vm.put_r(this, 0, message)
+    vm.put_r(this, 3, t)
+    vm.put_i(this, 1, at)
+}
+
+fn ten_to(n: i32) -> i64 {
+    var v: i64 = 1
+    for _ in 0..n {
+        v *= 10
+    }
+    return v
+}

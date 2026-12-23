@@ -1,0 +1,345 @@
+// Hashes, HMACs, PBKDF2, AES and RSA against the published test vectors: RFC 1321, 2202, 4231 and 6070,
+// FIPS 180, 197 and 202, NIST SP 800-38A and the GCM paper's.
+import code.{start}
+import jrt.aes.{Aes, Mode, open as open_sealed, run as run_aes, seal}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.chars.{char_array}
+import jrt.classes.{GCMPARAMETER_SPEC, IV_PARAMETER_SPEC, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, X509_ENCODED_KEY_SPEC}
+import jrt.hashes.{hash_named}
+import jrt.ids.{next_int_below}
+import jrt.security
+import jrt.vm.{MESSAGE, Vm}
+import std.bytes.{from_hex, hex}
+
+fn main() {
+    var vm = start()
+    hashes_and_macs()
+    stretching()
+    blocks()
+    modes()
+    sealed()
+    digests(mut vm)
+    ciphers(mut vm)
+    cipher_mistakes(mut vm)
+    keys_from_passwords(mut vm)
+    pairs(mut vm)
+    randoms(mut vm)
+    println("security: all passed")
+}
+
+fn is(got: String, want: String, why: String) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn un(text: str) -> List<u8> {
+    return from_hex(text) ?? []
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_name(vm.class_of(o)!)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { class } else { "{class}: {vm.text(message)!}" }
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn hashes_and_macs() {
+    for (name, text, want) in [
+        ("MD5", "", "d41d8cd98f00b204e9800998ecf8427e"),
+        ("md5", "abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("SHA-1", "abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+        ("SHA-224", "", "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"),
+        ("SHA-224", "abc", "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"),
+        ("SHA-224", "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525"),
+        ("SHA-256", "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        ("SHA-384", "abc", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+        ("SHA-512", "abc", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+        ("SHA3-224", "abc", "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf"),
+        ("SHA3-256", "", "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"),
+        ("SHA3-256", "abc", "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"),
+        ("SHA3-512", "abc", "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"),
+    ] {
+        is(hex(hash_named(name)!.digest(text.to_bytes())), want, "{name} of `{text}`")
+    }
+    // RFC 2202 and 4231, test case 1.
+    for (name, size, want) in [
+        ("MD5", 16, "9294727a3638bb1c13f48ef8158bfc9d"),
+        ("SHA1", 20, "b617318655057264e28bc0b6fb378c8ef146be00"),
+        ("SHA224", 20, "896fb1128abbdf196832107cd49df33f47b4b1169912ba4f53684b22"),
+        ("SHA256", 20, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
+    ] {
+        let key: List<u8> = [0x0B; usize.wrap(size)]
+        is(hex(hash_named(name)!.hmac(key, "Hi There".to_bytes())), want, "HMAC with {name}")
+    }
+}
+
+fn stretching() {
+    for (name, rounds, len, want) in [
+        ("SHA1", 1u32, 20usize, "0c60c80f961f0e71f3a9b524af6012062fe037a6"),
+        ("SHA1", 2, 20, "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"),
+        ("SHA1", 4096, 20, "4b007901b765489abead49d926f721d065a429c1"),
+        ("SHA256", 1, 32, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"),
+        ("SHA256", 4096, 32, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"),
+    ] {
+        is(hex(hash_named(name)!.stretch("password".to_bytes(), "salt".to_bytes(), rounds, len)), want, "PBKDF2 with {name}, {rounds} times")
+    }
+}
+
+fn blocks() {
+    let plain = un("00112233445566778899aabbccddeeff")
+    for (key, want) in [
+        ("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"),
+        ("000102030405060708090a0b0c0d0e0f1011121314151617", "dda97ca4864cdfe06eaf70a0ec0d7191"),
+        ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089"),
+    ] {
+        let a = Aes.new(un(key))!
+        is(hex(a.encrypt(plain)), want, "AES with {key.len() * 4} bits")
+        assert(a.decrypt(un(want)) == plain, "and back")
+    }
+}
+
+const NIST_KEY: str = "2b7e151628aed2a6abf7158809cf4f3c"
+const NIST_TEXT: str = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+
+fn modes() {
+    let key = Aes.new(un(NIST_KEY))!
+    for (mode, iv, text, want) in [
+        (Mode.Ecb, "", NIST_TEXT, "3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf"),
+        (Mode.Cbc, "000102030405060708090a0b0c0d0e0f", NIST_TEXT, "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"),
+        (Mode.Ctr, "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", NIST_TEXT, "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff"),
+        (Mode.Cfb, "000102030405060708090a0b0c0d0e0f", NIST_TEXT, "3b3fd92eb72dad20333449f8e83cfb4ac8a64537a0b3a93fcde3cdad9f1ce58b"),
+        (Mode.Ofb, "000102030405060708090a0b0c0d0e0f", NIST_TEXT, "3b3fd92eb72dad20333449f8e83cfb4a7789508d16918f03f53c52dac54ed825"),
+        (Mode.Cfb8, "000102030405060708090a0b0c0d0e0f", "6bc1bee22e409f96e93d7e117393172aae2d", "3b79424c9c0dd436bace9e0ed4586a4f32b9"),
+    ] {
+        var there = un(iv)
+        var back = un(iv)
+        is(hex(run_aes(key, mode, true, mut there, un(text))), want, "a mode of AES")
+        is(hex(run_aes(key, mode, false, mut back, un(want))), text, "and back")
+    }
+}
+
+const GCM_TEXT: str = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+
+fn sealed() {
+    let key = Aes.new(un("feffe9928665731c6d6a8f9467308308"))!
+    let aad = un("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    for (iv, want) in [
+        ("cafebabefacedbaddecaf888", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"),
+        ("cafebabefacedbad", "61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c742373806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f45983612d2e79e3b0785561be14aaca2fccb"),
+    ] {
+        is(hex(seal(key, un(iv), aad, un(GCM_TEXT), 16)), want, "AES-GCM")
+        is(hex(open_sealed(key, un(iv), aad, un(want), 16) ?? []), GCM_TEXT, "and back")
+        var spoilt = un(want)
+        spoilt[3] ^= 1
+        assert(open_sealed(key, un(iv), aad, spoilt, 16) == none, "but not once it's changed")
+    }
+    let nothing = Aes.new(un("00000000000000000000000000000000"))!
+    is(hex(seal(nothing, un("000000000000000000000000"), [], [], 16)), "58e2fccefa7e3061367f1d57a4e7455a", "nothing at all")
+}
+
+fn digests(vm: mut Vm) {
+    let name = t(mut vm, "SHA-256")
+    let d = security.digest_named(mut vm, name)!
+    let ab = new_byte_array(mut vm, "ab".to_bytes())
+    security.digest_update(mut vm, d, ab)!
+    security.digest_update_byte(mut vm, d, 0x63)!
+    let made = security.digest_finish(mut vm, d)!
+    is(hex(byte_array(vm, made)!), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "in pieces")
+    let abc = new_byte_array(mut vm, "abc".to_bytes())
+    let again = security.digest_all(mut vm, d, abc)!
+    assert(security.digest_equal(vm, made, again)!, "it starts over after digest")
+    let bad = t(mut vm, "MD6")
+    if let err(e) = security.digest_named(mut vm, bad) {
+        is(told(mut vm, e), "java.security.NoSuchAlgorithmException: MD6 MessageDigest not available", "an algorithm there isn't")
+    } else {
+        panic("MD6 is there")
+    }
+    let mac = t(mut vm, "HmacSHA256")
+    let m = security.mac_named(mut vm, mac)!
+    if let err(e) = security.mac_finish(mut vm, m) {
+        is(told(mut vm, e), "java.lang.IllegalStateException: MAC not initialized", "a Mac without a key")
+    } else {
+        panic("a Mac without a key worked")
+    }
+    let key = secret(mut vm, hex([0x0Bu8; 20]))
+    security.mac_init(mut vm, m, key)!
+    let hi = new_byte_array(mut vm, "Hi There".to_bytes())
+    let signed = security.mac_all(mut vm, m, hi)!
+    is(hex(byte_array(vm, signed)!), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", "Mac")
+}
+
+fn secret(vm: mut Vm, key: String) -> Ref {
+    let o = vm.new_object(SECRET_KEY_SPEC)
+    let bytes = new_byte_array(mut vm, from_hex(key) ?? [])
+    let name = t(mut vm, "AES")
+    security.secret_init(mut vm, o, bytes, name)!
+    return o
+}
+
+fn cipher(vm: mut Vm, name: str, purpose: i32, key: str, iv: str) -> Ref {
+    let n = t(mut vm, name)
+    let c = security.cipher_named(mut vm, n)!
+    let k = secret(mut vm, String(key))
+    if iv.is_empty() {
+        security.cipher_init(mut vm, c, purpose, k)!
+        return c
+    }
+    let gcm = name.contains("GCM")
+    let spec = vm.new_object(if gcm { GCMPARAMETER_SPEC } else { IV_PARAMETER_SPEC })
+    let bytes = new_byte_array(mut vm, un(iv))
+    if gcm {
+        security.gcm_init(mut vm, spec, 128, bytes)!
+    } else {
+        security.iv_init(mut vm, spec, bytes)!
+    }
+    security.cipher_init_spec(mut vm, c, purpose, k, spec)!
+    return c
+}
+
+fn all_of(vm: mut Vm, c: Ref, text: List<u8>) -> List<u8> {
+    let bytes = new_byte_array(mut vm, text)
+    let out = security.cipher_all(mut vm, c, bytes)!
+    return byte_array(vm, out)!
+}
+
+// Each a piece at a time, whatever the pieces, gives what it gives at once.
+fn in_pieces(vm: mut Vm, c: Ref, text: List<u8>, size: usize) -> List<u8> {
+    var out: List<u8> = []
+    var at: usize = 0
+    while at < text.len() {
+        let bytes = new_byte_array(mut vm, text[at..(at + size).min(text.len())])
+        let made = security.cipher_update(mut vm, c, bytes)!
+        if made != NULL {
+            out.extend(byte_array(vm, made)!)
+        }
+        at += size
+    }
+    let last = security.cipher_finish(mut vm, c)!
+    out.extend(byte_array(vm, last)!)
+    return out
+}
+
+fn ciphers(vm: mut Vm) {
+    let iv = "000102030405060708090a0b0c0d0e0f"
+    let words = "a password that isn't a whole number of blocks".to_bytes()
+    for name in ["AES", "AES/ECB/PKCS5Padding", "AES/CBC/PKCS5Padding", "AES/CTR/NoPadding", "AES/GCM/NoPadding", "AES/CFB/PKCS5Padding", "AES/CFB8/NoPadding", "AES/OFB/NoPadding"] {
+        let with = if name == "AES" or name.contains("ECB") { "" } else { iv }
+        let there = cipher(mut vm, name, 1, NIST_KEY, with)
+        let made = all_of(mut vm, there, words)
+        let back = cipher(mut vm, name, 2, NIST_KEY, with)
+        assert(all_of(mut vm, back, made) == words, "{name} and back")
+        for size in [1usize, 7, 16, 33] {
+            let c = cipher(mut vm, name, 1, NIST_KEY, with)
+            assert(in_pieces(mut vm, c, words, size) == made, "{name} in pieces of {size}")
+            let d = cipher(mut vm, name, 2, NIST_KEY, with)
+            assert(in_pieces(mut vm, d, made, size) == words, "{name} back in pieces of {size}")
+        }
+    }
+    let c = cipher(mut vm, "AES/CBC/NoPadding", 1, NIST_KEY, iv)
+    is(hex(all_of(mut vm, c, un(NIST_TEXT))), "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2", "a Cipher")
+    is(hex(all_of(mut vm, c, un(NIST_TEXT))), "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2", "starts over after doFinal")
+}
+
+fn cipher_mistakes(vm: mut Vm) {
+    let c = cipher(mut vm, "AES/CBC/PKCS5Padding", 2, NIST_KEY, "000102030405060708090a0b0c0d0e0f")
+    for (text, want) in [
+        ("00112233445566778899aabbccddeeff", "javax.crypto.BadPaddingException: Given final block not properly padded. Such issues can arise if a bad key is used during decryption."),
+        ("0011", "javax.crypto.IllegalBlockSizeException: Input length must be multiple of 16 when decrypting with padded cipher"),
+    ] {
+        let bytes = new_byte_array(mut vm, un(text))
+        if let err(e) = security.cipher_all(mut vm, c, bytes) {
+            is(told(mut vm, e), want, String(text))
+        } else {
+            panic("{text} was decrypted")
+        }
+    }
+    let g = cipher(mut vm, "AES/GCM/NoPadding", 2, NIST_KEY, "cafebabefacedbaddecaf888")
+    let junk = new_byte_array(mut vm, [0u8; 32])
+    if let err(e) = security.cipher_all(mut vm, g, junk) {
+        is(told(mut vm, e), "javax.crypto.AEADBadTagException: Tag mismatch", "a wrong tag")
+    } else {
+        panic("a wrong tag was taken")
+    }
+    for (name, want) in [("AES/XYZ/NoPadding", "java.security.NoSuchAlgorithmException: Cannot find any provider supporting AES/XYZ/NoPadding"), ("DES/ECB/PKCS5Padding", "java.lang.NoSuchMethodError: javax.crypto.Cipher of DES/ECB/PKCS5Padding")] {
+        let n = t(mut vm, name)
+        if let err(e) = security.cipher_named(mut vm, n) {
+            is(told(mut vm, e), want, String(name))
+        } else {
+            panic("{name} is there")
+        }
+    }
+    let n = t(mut vm, "AES")
+    let short = security.cipher_named(mut vm, n)!
+    let key = secret(mut vm, "0011")
+    if let err(e) = security.cipher_init(mut vm, short, 1, key) {
+        is(told(mut vm, e), "java.security.InvalidKeyException: Invalid AES key length: 2 bytes", "a short key")
+    } else {
+        panic("a short key was taken")
+    }
+}
+
+fn keys_from_passwords(vm: mut Vm) {
+    let name = t(mut vm, "PBKDF2WithHmacSHA256")
+    let f = security.factory_named(mut vm, name)!
+    let spec = vm.new_object(PBEKEY_SPEC)
+    let password = char_array(mut vm, "password".to_bytes().map(|b| u16(b)))
+    let salt = new_byte_array(mut vm, "salt".to_bytes())
+    security.pbe_init_all(mut vm, spec, password, salt, 4096, 256)!
+    let key = security.factory_secret(mut vm, f, spec)!
+    let bytes = security.key_encoded(mut vm, key)!
+    is(hex(byte_array(vm, bytes)!), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a", "SecretKeyFactory")
+}
+
+fn pairs(vm: mut Vm) {
+    let rsa = t(mut vm, "RSA")
+    let g = security.pairs_named(mut vm, rsa)!
+    security.pairs_init(mut vm, g, 768)!
+    let pair = security.pairs_make(mut vm, g)!
+    let a = security.pair_public(vm, pair)!
+    let b = security.pair_private(vm, pair)!
+    // Both go through their files and come back the same.
+    let f = security.keys_named(mut vm, rsa)!
+    let public_bytes = security.key_encoded(mut vm, a)!
+    let private_bytes = security.key_encoded(mut vm, b)!
+    let x509 = vm.new_object(X509_ENCODED_KEY_SPEC)
+    let pkcs8 = vm.new_object(PKCS8_ENCODED_KEY_SPEC)
+    security.encoded_init(mut vm, x509, public_bytes)!
+    security.encoded_init(mut vm, pkcs8, private_bytes)!
+    let a2 = security.keys_public(mut vm, f, x509)!
+    let b2 = security.keys_private(mut vm, f, pkcs8)!
+    assert(security.key_equals(mut vm, a, a2)! and security.key_equals(mut vm, b, b2)!, "the keys come back")
+    for name in ["SHA256withRSA", "SHA1withRSA", "MD5withRSA", "SHA512withRSA"] {
+        let n = t(mut vm, name)
+        let s = security.signature_named(mut vm, n)!
+        let message = new_byte_array(mut vm, "vote".to_bytes())
+        security.signature_init_sign(mut vm, s, b2)!
+        security.signature_update(mut vm, s, message)!
+        let signed = security.signature_sign(mut vm, s)!
+        security.signature_init_verify(mut vm, s, a2)!
+        security.signature_update(mut vm, s, message)!
+        assert(security.signature_verify(mut vm, s, signed)!, "{name} is right")
+        security.signature_update(mut vm, s, signed)!
+        assert(not security.signature_verify(mut vm, s, signed)!, "and only for its message")
+    }
+    let n = t(mut vm, "RSA/ECB/PKCS1Padding")
+    let c = security.cipher_named(mut vm, n)!
+    security.cipher_init(mut vm, c, 1, a)!
+    let made = all_of(mut vm, c, "a vote".to_bytes())
+    assert(made.len() == 96, "as long as the key")
+    security.cipher_init(mut vm, c, 2, b)!
+    assert(all_of(mut vm, c, made) == "a vote".to_bytes(), "RSA and back")
+}
+
+fn randoms(vm: mut Vm) {
+    let r = vm.new_object(SECURE_RANDOM)
+    for bound in [1, 2, 10, 1000, 2147483647] {
+        for _ in 0..200 {
+            let v = next_int_below(mut vm, r, bound)!
+            assert(v >= 0 and v < bound, "nextInt({bound}) gave {v}")
+        }
+    }
+}

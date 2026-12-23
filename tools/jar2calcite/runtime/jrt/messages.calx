@@ -1,0 +1,619 @@
+module jrt.messages
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{append_to}
+import jrt.classes.{CHOICE_FORMAT, DATE, DATE_FORMAT, DECIMAL_FORMAT, DOUBLE_ARRAY, FORMAT_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, MESSAGE_FORMAT, NO_SUCH_METHOD_ERROR, NUMBER, NUMBER_FORMAT, NUMBER_FORMAT_EXCEPTION, OBJECT_ARRAY, PARSE_EXCEPTION, PARSE_POSITION, SIMPLE_DATE_FORMAT, STRING_ARRAY}
+import jrt.data.{Data, Str}
+import jrt.locales.{default_locale}
+import jrt.number_format
+import jrt.object.{text_of}
+import jrt.old_formats
+import jrt.vm.{Vm}
+
+// `java.text.MessageFormat` and `ChoiceFormat`.
+
+fn illegal(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+// `ChoiceFormat`: `0#none|1#one|1<{0} of them`. refs: the limits, a double[], and the texts, a String[].
+
+const LIMITS: usize = 0
+const CHOICES: usize = 1
+
+/// The next double up.
+fn after(v: f64) -> f64 {
+    if v.is_nan() or v == 1.0 / 0.0 {
+        return v
+    }
+    if v == 0.0 {
+        return f64.from_bits(1)
+    }
+    let bits = v.to_bits()
+    return f64.from_bits(if v > 0.0 { bits + 1 } else { bits - 1 })
+}
+
+fn read_choices(vm: mut Vm, pattern: String) -> (List<f64>, List<String>) ! Thrown {
+    var limits: List<f64> = []
+    var texts: List<String> = []
+    var number = String()
+    var text = String()
+    var in_text = false
+    var quoted = false
+    var rs: List<rune> = []
+    for r in pattern.runes() {
+        rs.push(r)
+    }
+    var i: usize = 0
+    while i < rs.len() {
+        let r = rs[i]
+        i += 1
+        if r == '\'' {
+            if i < rs.len() and rs[i] == '\'' {
+                i += 1
+                if in_text {
+                    text.push('\'')
+                } else {
+                    number.push('\'')
+                }
+            } else {
+                quoted = not quoted
+            }
+            continue
+        }
+        if quoted or (in_text and r != '|') {
+            text.push(r)
+            continue
+        }
+        if in_text {
+            texts.push(text.copy())
+            text.clear()
+            in_text = false
+            continue
+        }
+        if r == '<' or r == '#' or r == '\u{2264}' {
+            let t = number.trim()
+            if t.is_empty() {
+                fail illegal(mut vm, "Each interval must contain a number before a format")
+            }
+            let v = match t {
+                "\u{221E}" => 1.0 / 0.0,
+                "-\u{221E}" => -1.0 / 0.0,
+                _ => {
+                    let read = f64.parse(t) else fail vm.raise(NUMBER_FORMAT_EXCEPTION, "For input string: \"{t}\"")
+                    read
+                },
+            }
+            let limit = if r == '<' { after(v) } else { v }
+            if not limits.is_empty() and limit <= limits[limits.len() - 1] {
+                fail illegal(mut vm, "Incorrect order of intervals, must be in ascending order")
+            }
+            limits.push(limit)
+            number.clear()
+            in_text = true
+            continue
+        }
+        number.push(r)
+    }
+    if in_text {
+        texts.push(text)
+    }
+    return (limits, texts)
+}
+
+fn fill_choices(vm: mut Vm, this: Ref, limits: own List<f64>, texts: List<String>) {
+    let xs = vm.new_with(DOUBLE_ARRAY, Data.Doubles(limits))
+    var refs: List<Ref> = []
+    for t in texts {
+        refs.push(vm.new_text(t.copy()))
+    }
+    let ys = vm.new_array_of(STRING_ARRAY, refs)
+    // A NumberFormat's own come first, and it has none.
+    vm.put_r(this, LIMITS, xs)
+    vm.put_r(this, CHOICES, ys)
+}
+
+//@ java/text/ChoiceFormat.<init>(Ljava/lang/String;)V
+//@ java/text/ChoiceFormat.applyPattern(Ljava/lang/String;)V
+pub fn choice_init(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    let text = try vm.text(pattern)
+    try vm.not_null(this)
+    let (limits, texts) = try read_choices(mut vm, text)
+    fill_choices(mut vm, this, limits, texts)
+}
+
+//@ java/text/ChoiceFormat.<init>([D[Ljava/lang/String;)V
+//@ java/text/ChoiceFormat.setChoices([D[Ljava/lang/String;)V
+pub fn choice_init_arrays(vm: mut Vm, this: Ref, limits: Ref, texts: Ref) ! Thrown {
+    try vm.not_null(this)
+    if (try vm.array_length(limits)) != (try vm.array_length(texts)) {
+        fail illegal(mut vm, "Input arrays must be of the same length.")
+    }
+    let xs = vm.new_like(DOUBLE_ARRAY, limits)
+    let ys = vm.new_like(STRING_ARRAY, texts)
+    vm.put_r(this, LIMITS, xs)
+    vm.put_r(this, CHOICES, ys)
+}
+
+//@ java/text/ChoiceFormat.getLimits()[D
+pub fn choice_limits(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LIMITS)
+}
+
+//@ java/text/ChoiceFormat.getFormats()[Ljava/lang/Object;
+pub fn choice_formats(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CHOICES)
+}
+
+// The text of the last limit that isn't over `v`, or of the first.
+fn chosen(vm: Vm, this: Ref, v: f64) -> String ! Thrown {
+    let limits = try vm.get_r(this, LIMITS)
+    let n = try vm.array_length(limits)
+    if n == 0 {
+        fail Thrown.Bounds(0, 0)
+    }
+    var at = 0
+    for i in 0..n {
+        if not (v >= try vm.load_d(limits, i)) {
+            break
+        }
+        at = i
+    }
+    return try vm.text(try vm.load_r(vm.peek_r(this, CHOICES), at))
+}
+
+//@ java/text/ChoiceFormat.format(D)Ljava/lang/String;
+pub fn choice_double(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
+    let t = try chosen(vm, this, v)
+    return vm.new_text(t)
+}
+
+//@ java/text/ChoiceFormat.format(J)Ljava/lang/String;
+pub fn choice_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    return try choice_double(mut vm, this, f64.nearest(v))
+}
+
+//@ java/text/ChoiceFormat.format(Ljava/lang/Object;)Ljava/lang/String;
+pub fn choice_any(vm: mut Vm, this: Ref, o: Ref) -> Ref ! Thrown {
+    if not vm.is_a(o, NUMBER) {
+        fail illegal(mut vm, "Cannot format given Object as a Number")
+    }
+    let v = try number_format.number_as_double(mut vm, o)
+    return try choice_double(mut vm, this, v)
+}
+
+//@ java/text/ChoiceFormat.format(DLjava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+pub fn choice_double_to(vm: mut Vm, this: Ref, v: f64, out: Ref, _position: Ref) -> Ref ! Thrown {
+    let t = try chosen(vm, this, v)
+    try append_to(mut vm, out, Str.new(t))
+    return out
+}
+
+//@ java/text/ChoiceFormat.toPattern()Ljava/lang/String;
+pub fn choice_pattern(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let limits = try vm.get_r(this, LIMITS)
+    var out = String()
+    for i in 0..try vm.array_length(limits) {
+        if i > 0 {
+            out.push('|')
+        }
+        let v = try vm.load_d(limits, i)
+        // One that's just past a shorter number was written with `<`.
+        let before = f64.from_bits(if v > 0.0 { v.to_bits() - 1 } else { v.to_bits() + 1 })
+        let shorter = v.is_finite() and "{before}".len() < "{v}".len()
+        let shown = if shorter { before } else { v }
+        out.push_str(if v == 1.0 / 0.0 { String("\u{221E}") } else if v == -1.0 / 0.0 { "-\u{221E}" } else { "{shown}" })
+        out.push(if shorter { '<' } else { '#' })
+        let t = try vm.text(try vm.load_r(vm.peek_r(this, CHOICES), i))
+        let special = t.contains("<") or t.contains("#") or t.contains("\u{2264}") or t.contains("|")
+        out.push_str(if special { "'{t.replace("'", "''")}'" } else { t.replace("'", "''") })
+    }
+    return vm.new_text(out)
+}
+
+//@ java/text/ChoiceFormat.nextDouble(D)D
+pub fn choice_next(v: f64) -> f64 {
+    return after(v)
+}
+
+//@ java/text/ChoiceFormat.previousDouble(D)D
+pub fn choice_previous(v: f64) -> f64 {
+    return -after(-v)
+}
+
+// `MessageFormat`. refs: its Locale, its pattern, a String, the text around its arguments, a String[] with one
+// more than there are, and their Formats, a Format[], null where the pattern names none. Its payload is a
+// Data.Ints of the arguments' numbers.
+
+const LOCALE: usize = 0
+const PATTERN: usize = 1
+const TEXTS: usize = 2
+const FORMATS: usize = 3
+
+struct Slot {
+    number: i32
+    kind: String
+    style: String
+}
+
+// The text around the arguments, and the arguments.
+fn read_message(vm: mut Vm, pattern: String) -> (List<String>, List<Slot>) ! Thrown {
+    var texts: List<String> = [""]
+    var slots: List<Slot> = []
+    var parts: List<String> = []
+    var depth = 0
+    var quoted = false
+    var rs: List<rune> = []
+    for r in pattern.runes() {
+        rs.push(r)
+    }
+    var i: usize = 0
+    while i < rs.len() {
+        let r = rs[i]
+        i += 1
+        if depth == 0 {
+            if r == '\'' {
+                if i < rs.len() and rs[i] == '\'' {
+                    let last = texts.len() - 1
+                    texts[last].push('\'')
+                    i += 1
+                } else {
+                    quoted = not quoted
+                }
+                continue
+            }
+            if r == '\{' and not quoted {
+                depth = 1
+                parts = [""]
+                continue
+            }
+            let last = texts.len() - 1
+            texts[last].push(r)
+            continue
+        }
+        // In an argument quotes stay, for the format they're part of.
+        if quoted {
+            let last = parts.len() - 1
+            parts[last].push(r)
+            quoted = r != '\''
+            continue
+        }
+        match r {
+            ' ' if parts.len() == 1 => {},
+            ' ' if parts.len() == 2 and parts[1].is_empty() => {},
+            ',' if parts.len() < 3 and depth == 1 => {
+                parts.push("")
+                continue
+            },
+            '\{' => depth += 1,
+            '\}' => {
+                depth -= 1
+                if depth == 0 {
+                    let number = i32.parse(parts[0]) else fail illegal(mut vm, "can't parse argument number: {parts[0]}")
+                    if number < 0 {
+                        fail illegal(mut vm, "negative argument number: {parts[0]}")
+                    }
+                    if number >= 10000 {
+                        fail illegal(mut vm, "{number} exceeds the ArgumentIndex implementation limit")
+                    }
+                    slots.push(Slot { number: number, kind: if parts.len() > 1 { parts[1].copy() } else { "" }, style: if parts.len() > 2 { parts[2].copy() } else { "" } })
+                    texts.push("")
+                    continue
+                }
+            },
+            '\'' => quoted = true,
+            _ => {},
+        }
+        let last = parts.len() - 1
+        parts[last].push(r)
+    }
+    if depth > 0 {
+        fail illegal(mut vm, "Unmatched braces in the pattern.")
+    }
+    return (texts, slots)
+}
+
+// The `Format` an argument asks for, or null.
+fn format_of(vm: mut Vm, s: Slot, locale: Ref) -> Ref ! Thrown {
+    let kind = s.kind.trim().to_lower_root()
+    let style = s.style.trim().to_lower_root()
+    let date_style = match style {
+        "" => 2,
+        "short" => 3,
+        "medium" => 2,
+        "long" => 1,
+        "full" => 0,
+        _ => -1,
+    }
+    match kind {
+        "" => return NULL,
+        "number" => match style {
+            "" => return try number_format.number_instance_in(mut vm, locale),
+            "currency" => return try number_format.money_instance_in(mut vm, locale),
+            "percent" => return try number_format.percent_instance_in(mut vm, locale),
+            "integer" => return try number_format.integer_instance_in(mut vm, locale),
+            "compact_short" | "compact_long" => {
+                let how = number_format.style(mut vm, if style == "compact_short" { "SHORT" } else { "LONG" })
+                return try number_format.compact_instance_in(mut vm, locale, how)
+            },
+            _ => {
+                let o = vm.new_object(DECIMAL_FORMAT)
+                let with = try number_format.symbols_in(mut vm, locale)
+                let p = vm.new_text(s.style.copy())
+                try number_format.init_symbols(mut vm, o, p, with)
+                return o
+            },
+        },
+        "date" | "time" => {
+            if date_style >= 0 {
+                return if kind == "date" { try old_formats.date_instance_in(mut vm, date_style, locale) } else { try old_formats.time_instance_in(mut vm, date_style, locale) }
+            }
+            let o = vm.new_object(SIMPLE_DATE_FORMAT)
+            let p = vm.new_text(s.style.copy())
+            try old_formats.init_in(mut vm, o, p, locale)
+            return o
+        },
+        "choice" => {
+            let o = vm.new_object(CHOICE_FORMAT)
+            let p = vm.new_text(s.style.copy())
+            match choice_init(mut vm, o, p) {
+                ok => return o,
+                err(e) => {
+                    let why = vm.caught(e)
+                    let made = illegal(mut vm, "Choice Pattern incorrect: {s.style}")
+                    if let Ex(outer) = made {
+                        vm.put_r(outer, 1, why)
+                    }
+                    fail made
+                },
+            }
+        },
+        _ => fail illegal(mut vm, "unknown format type: {s.kind}"),
+    }
+}
+
+fn fill(vm: mut Vm, this: Ref, pattern: Ref, locale: Ref) ! Thrown {
+    let text = try vm.text(pattern)
+    let (texts, slots) = try read_message(mut vm, text)
+    var around: List<Ref> = []
+    for t in texts {
+        around.push(vm.new_text(t.copy()))
+    }
+    var formats: List<Ref> = []
+    var numbers: List<i32> = []
+    for s in slots {
+        formats.push(try format_of(mut vm, s, locale))
+        numbers.push(s.number)
+    }
+    let a = vm.new_array_of(STRING_ARRAY, around)
+    let b = vm.new_array_of(FORMAT_ARRAY, formats)
+    vm.put_r(this, LOCALE, locale)
+    vm.put_r(this, PATTERN, pattern)
+    vm.put_r(this, TEXTS, a)
+    vm.put_r(this, FORMATS, b)
+    vm.set_data(this, Data.Ints(numbers))
+}
+
+//@ java/text/MessageFormat.<init>(Ljava/lang/String;)V
+pub fn init(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    let locale = try default_locale(mut vm)
+    try fill(mut vm, this, pattern, locale)
+}
+
+//@ java/text/MessageFormat.<init>(Ljava/lang/String;Ljava/util/Locale;)V
+pub fn init_in(vm: mut Vm, this: Ref, pattern: Ref, locale: Ref) ! Thrown {
+    try vm.not_null(locale)
+    try fill(mut vm, this, pattern, locale)
+}
+
+//@ java/text/MessageFormat.applyPattern(Ljava/lang/String;)V
+pub fn apply_pattern(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    let locale = try vm.get_r(this, LOCALE)
+    try fill(mut vm, this, pattern, locale)
+}
+
+//@ java/text/MessageFormat.getLocale()Ljava/util/Locale;
+pub fn get_locale(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LOCALE)
+}
+
+// The next pattern is in it. What's formatted now stays.
+//@ java/text/MessageFormat.setLocale(Ljava/util/Locale;)V
+pub fn set_locale(vm: mut Vm, this: Ref, locale: Ref) ! Thrown {
+    try vm.set_r(this, LOCALE, locale)
+}
+
+//@ java/text/MessageFormat.toPattern()Ljava/lang/String;
+pub fn to_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATTERN)
+}
+
+//@ java/text/MessageFormat.getFormats()[Ljava/text/Format;
+pub fn get_formats(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, FORMATS)
+    return vm.new_like(FORMAT_ARRAY, had)
+}
+
+//@ java/text/MessageFormat.setFormat(ILjava/text/Format;)V
+pub fn set_format(vm: mut Vm, this: Ref, at: i32, by: Ref) ! Thrown {
+    let had = try vm.get_r(this, FORMATS)
+    try vm.store_r(had, at, by)
+}
+
+fn numbers_of(vm: Vm, this: Ref) -> List<i32> {
+    if let Ints(xs) = vm.objects[this.page()].value[this.slot()].data {
+        return xs.copy()
+    }
+    return []
+}
+
+//@ java/text/MessageFormat.setFormatByArgumentIndex(ILjava/text/Format;)V
+pub fn set_format_of(vm: mut Vm, this: Ref, argument: i32, by: Ref) ! Thrown {
+    let had = try vm.get_r(this, FORMATS)
+    for (i, n) in numbers_of(vm, this).enumerate() {
+        if n == argument {
+            try vm.store_r(had, i32.wrap(i), by)
+        }
+    }
+}
+
+// An argument by a `Format` of the library's.
+fn formatted(vm: mut Vm, by: Ref, o: Ref) -> String ! Thrown {
+    let made = if vm.is_a(by, MESSAGE_FORMAT) {
+        try format_any(mut vm, by, o)
+    } else if vm.is_a(by, CHOICE_FORMAT) {
+        try choice_any(mut vm, by, o)
+    } else if vm.is_a(by, NUMBER_FORMAT) {
+        try number_format.format_number(mut vm, by, o)
+    } else if vm.is_a(by, DATE_FORMAT) {
+        try old_formats.format_any(mut vm, by, o)
+    } else {
+        let name = vm.class_name(try vm.class_of(by))
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.text.MessageFormat with a {name}")
+    }
+    return try vm.text(made)
+}
+
+/// What a message is with these arguments, which can be null.
+pub fn message(vm: mut Vm, this: Ref, args: Ref) -> String ! Thrown {
+    let texts = try vm.get_r(this, TEXTS)
+    let formats = vm.peek_r(this, FORMATS)
+    let locale = vm.peek_r(this, LOCALE)
+    let count = if args == NULL { 0 } else { try vm.array_length(args) }
+    var out = try vm.text(try vm.load_r(texts, 0))
+    for (i, n) in numbers_of(vm, this).enumerate() {
+        let at = i32.wrap(i)
+        let by = try vm.load_r(formats, at)
+        if n >= count {
+            out.push_str("\{{n}\}")
+        } else {
+            let o = try vm.load_r(args, n)
+            if o == NULL {
+                out.push_str("null")
+            } else if by != NULL {
+                let t = try formatted(mut vm, by, o)
+                // A choice's text can have arguments of its own.
+                if vm.is_a(by, CHOICE_FORMAT) and t.contains("\{") {
+                    let inner = vm.new_object(MESSAGE_FORMAT)
+                    let p = vm.new_text(t)
+                    try fill(mut vm, inner, p, locale)
+                    out.push_str(try message(mut vm, inner, args))
+                } else {
+                    out.push_str(t)
+                }
+            } else if vm.is_a(o, NUMBER) {
+                let f = try number_format.number_instance_in(mut vm, locale)
+                out.push_str(try vm.text(try number_format.format_number(mut vm, f, o)))
+            } else if vm.is_a(o, DATE) {
+                let f = try old_formats.both_instance_in(mut vm, 3, 3, locale)
+                out.push_str(try vm.text(try old_formats.format_any(mut vm, f, o)))
+            } else {
+                out.push_str(try text_of(mut vm, o))
+            }
+        }
+        out.push_str(try vm.text(try vm.load_r(texts, at + 1)))
+    }
+    return out
+}
+
+//@ java/text/MessageFormat.format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;
+pub fn format(vm: mut Vm, pattern: Ref, args: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(MESSAGE_FORMAT)
+    try init(mut vm, o, pattern)
+    let t = try message(mut vm, o, args)
+    return vm.new_text(t)
+}
+
+//@ java/text/MessageFormat.format(Ljava/lang/Object;)Ljava/lang/String;
+pub fn format_any(vm: mut Vm, this: Ref, args: Ref) -> Ref ! Thrown {
+    if args != NULL {
+        _ = try vm.cast(args, OBJECT_ARRAY)
+    }
+    let t = try message(mut vm, this, args)
+    return vm.new_text(t)
+}
+
+//@ java/text/MessageFormat.format([Ljava/lang/Object;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+pub fn format_to(vm: mut Vm, this: Ref, args: Ref, out: Ref, _position: Ref) -> Ref ! Thrown {
+    let t = try message(mut vm, this, args)
+    try append_to(mut vm, out, Str.new(t))
+    return out
+}
+
+//@ java/text/MessageFormat.format(Ljava/lang/Object;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+pub fn format_any_to(vm: mut Vm, this: Ref, args: Ref, out: Ref, position: Ref) -> Ref ! Thrown {
+    if args != NULL {
+        _ = try vm.cast(args, OBJECT_ARRAY)
+    }
+    return try format_to(mut vm, this, args, out, position)
+}
+
+//@ java/text/MessageFormat.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    let made = vm.new_object(class)
+    let pattern = vm.peek_r(this, PATTERN)
+    let locale = vm.peek_r(this, LOCALE)
+    try fill(mut vm, made, pattern, locale)
+    let formats = try get_formats(mut vm, this)
+    vm.put_r(made, FORMATS, formats)
+    return made
+}
+
+//@ java/text/MessageFormat.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, MESSAGE_FORMAT) and (try vm.text(vm.peek_r(this, PATTERN))) == (try vm.text(vm.peek_r(other, PATTERN)))
+}
+
+//@ java/text/MessageFormat.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, PATTERN))).java_hash()
+}
+
+// Reading a text back by its pattern: each argument is what's between the texts around it.
+fn read_back(vm: mut Vm, this: Ref, text: String) -> List<Ref>? ! Thrown {
+    let texts = try vm.get_r(this, TEXTS)
+    let formats = vm.peek_r(this, FORMATS)
+    let numbers = numbers_of(vm, this)
+    var out: List<Ref> = []
+    let first = try vm.text(try vm.load_r(texts, 0))
+    if not text.starts_with(first) {
+        return none
+    }
+    var at = first.len()
+    for (i, n) in numbers.enumerate() {
+        let next = try vm.text(try vm.load_r(texts, i32.wrap(i) + 1))
+        let left = text[at..].copy()
+        let found_at = if next.is_empty() and i + 1 == numbers.len() { some(left.len()) } else { left.find(next) }
+        let end = found_at else return none
+        let part = left[..end].copy()
+        let by = try vm.load_r(formats, i32.wrap(i))
+        let t = vm.new_text(part.copy())
+        var found = t
+        if by != NULL {
+            let position = vm.new_object(PARSE_POSITION)
+            number_format.position_init(mut vm, position, 0)
+            found = if vm.is_a(by, DATE_FORMAT) { try old_formats.parse_at(mut vm, by, t, position) } else { try number_format.parse_at(mut vm, by, t, position) }
+            if found == NULL {
+                return none
+            }
+        }
+        while i32.wrap(out.len()) <= n {
+            out.push(NULL)
+        }
+        // `{0}` stands for one that wasn't given.
+        out[usize.wrap(n)] = if by == NULL and part == "\{{n}\}" { NULL } else { found }
+        at += end + next.len()
+    }
+    return some(out)
+}
+
+//@ java/text/MessageFormat.parse(Ljava/lang/String;)[Ljava/lang/Object;
+pub fn parse(vm: mut Vm, this: Ref, s: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(s)
+    let found = try read_back(mut vm, this, text)
+    let args = found else fail vm.raise(PARSE_EXCEPTION, "MessageFormat parse error!")
+    return vm.new_array_of(OBJECT_ARRAY, args)
+}

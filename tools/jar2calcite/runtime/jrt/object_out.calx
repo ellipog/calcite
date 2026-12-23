@@ -1,0 +1,972 @@
+module jrt.object_out
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal.{decimal_of as decimal_in}
+import jrt.big_integer.{new_big}
+import jrt.charsets.{Coding, encode_as, units_of}
+import jrt.classes.{BYTE_ARRAY, CLASS, CONFIGURATION_SERIALIZABLE, ENUM, ENUM_ARRAY, ENUM_SET, INDEX_OUT_OF_BOUNDS_EXCEPTION, EXTERNALIZABLE, LIST_N, MAP_N, NOT_ACTIVE_EXCEPTION, NOT_SERIALIZABLE_EXCEPTION, NO_SUCH_METHOD_ERROR, OBJECT_ARRAY, OBJECT_OUTPUT_STREAM, PUT_FIELD, SERIALIZABLE, SERIAL_PROXY, SET_N, STRING, UTFDATA_FORMAT_EXCEPTION}
+import jrt.config.{pairs_of, typed_pairs}
+import jrt.data.{Data}
+import jrt.lang.{enum_declaring}
+import jrt.mirrors.{STATIC}
+import jrt.object_fields.{held_at, new_values, number_at}
+import jrt.object.{box_int, identity_hash}
+import jrt.serial.{FIRST_HANDLE, Level, MAGIC, SC_BLOCK_DATA, SC_ENUM, SC_EXTERNALIZABLE, SC_SERIALIZABLE, SC_WRITE_METHOD, Slot, TC_ARRAY, TC_BLOCKDATA, TC_BLOCKDATALONG, TC_CLASS, TC_CLASSDESC, TC_ENDBLOCKDATA, TC_ENUM, TC_LONGSTRING, TC_NULL, TC_OBJECT, TC_REFERENCE, TC_RESET, TC_STRING, array_suid, class_description, known, new_proxy, proxy_name, proxy_values}
+import jrt.serial_time.{is_time, time_bytes}
+import jrt.streams_io.{put_bytes}
+import jrt.strings.{intern}
+import jrt.table.{Table}
+import jrt.trees.{set_comparator}
+import jrt.vm.{Vm}
+import std.text.mutf8.{encode as encode_mutf8}
+
+// `java.io.ObjectOutputStream`, and Bukkit's, which plugins save items with. `jrt.serial` has the format.
+
+// The stream's refs: the stream it writes to, what waits to be a block, its table of the objects it has
+// written, with each one's number, and those that were written as another. Its payload is what's ready to go to
+// the stream.
+const INNER: usize = 0
+const BLOCK: usize = 1
+const HANDLES: usize = 2
+const INSTEAD: usize = 3
+// The object a `writeObject` of the plugin's is at, and the values its `putFields` has.
+const CURRENT: usize = 4
+const FIELDS: usize = 5
+
+// Its numbers: whether it's writing a block, how many objects it has numbered, how deep it is in them, and
+// whether it asks `replaceObject`.
+const IN_BLOCK: usize = 0
+const COUNT: usize = 1
+const DEPTH: usize = 2
+const REPLACES: usize = 3
+/// `ACC_TRANSIENT`.
+const TRANSIENT: i32 = 0x80
+// The class whose `writeObject` that is.
+const LEVEL: usize = 4
+
+const MOST_IN_BLOCK: usize = 1024
+// What one object inside another takes of the stack, by a guess.
+const EACH: u32 = 1200
+
+// Bytes.
+
+fn hold(vm: mut Vm, at: Ref, bytes: List<u8>) {
+    if let Bytes(xs) = mut vm.objects[at.page()].value[at.slot()].data {
+        for b in bytes {
+            xs.push(i8.wrap(b))
+        }
+    }
+}
+
+fn taken(vm: mut Vm, at: Ref) -> List<i8> {
+    var out: List<i8> = []
+    if let Bytes(xs) = mut vm.objects[at.page()].value[at.slot()].data {
+        out = xs.copy()
+        xs.clear()
+    }
+    return out
+}
+
+fn held(vm: Vm, at: Ref) -> usize {
+    if let Bytes(xs) = vm.objects[at.page()].value[at.slot()].data {
+        return xs.len()
+    }
+    return 0
+}
+
+// Ends the block that's being written, if there's anything in it.
+fn end_block(vm: mut Vm, this: Ref) {
+    let block = vm.peek_r(this, BLOCK)
+    let bytes = taken(mut vm, block).map(|b| u8.wrap(b))
+    if bytes.is_empty() {
+        return
+    }
+    let n = bytes.len()
+    if n <= 0xFF {
+        hold(mut vm, this, [TC_BLOCKDATA, u8.wrap(n)])
+    } else {
+        hold(mut vm, this, [TC_BLOCKDATALONG, u8.wrap(n >> 24), u8.wrap(n >> 16), u8.wrap(n >> 8), u8.wrap(n)])
+    }
+    hold(mut vm, this, bytes)
+}
+
+// Whether it writes blocks, which data between objects is in. Gives what it was.
+fn set_blocks(vm: mut Vm, this: Ref, to: bool) -> bool {
+    let was = vm.peek_i(this, IN_BLOCK) != 0
+    if was != to {
+        end_block(mut vm, this)
+        vm.put_i(this, IN_BLOCK, if to { 1 } else { 0 })
+    }
+    return was
+}
+
+fn put(vm: mut Vm, this: Ref, bytes: List<u8>) {
+    if vm.peek_i(this, IN_BLOCK) == 0 {
+        hold(mut vm, this, bytes)
+        return
+    }
+    let block = vm.peek_r(this, BLOCK)
+    var from: usize = 0
+    while from < bytes.len() {
+        let had = held(vm, block)
+        if had >= MOST_IN_BLOCK {
+            end_block(mut vm, this)
+            continue
+        }
+        let n = (bytes.len() - from).min(MOST_IN_BLOCK - had)
+        hold(mut vm, block, bytes[from..from + n])
+        from += n
+    }
+}
+
+fn big_endian(v: i64, n: i32) -> List<u8> {
+    var out: List<u8> = []
+    for i in (0..n).rev() {
+        out.push(u8.wrap(v >> (i * 8)))
+    }
+    return out
+}
+
+fn put_number(vm: mut Vm, this: Ref, v: i64, n: i32) {
+    put(mut vm, this, big_endian(v, n))
+}
+
+fn put_utf(vm: mut Vm, this: Ref, text: String) ! Thrown {
+    var body: List<u8> = []
+    encode_mutf8(text, mut body)
+    if body.len() > 65535 {
+        fail Thrown.Ex(vm.new_object(UTFDATA_FORMAT_EXCEPTION))
+    }
+    put_number(mut vm, this, i64.wrap(body.len()), 2)
+    put(mut vm, this, body)
+}
+
+// Gives what's ready to the stream behind it.
+fn pass_on(vm: mut Vm, this: Ref) ! Thrown {
+    let bytes = taken(mut vm, this)
+    if not bytes.is_empty() {
+        let inner = vm.peek_r(this, INNER)
+        try put_bytes(mut vm, inner, bytes)
+    }
+}
+
+// The objects it has numbered.
+
+fn number_of(vm: Vm, this: Ref, o: Ref) -> i32 {
+    let handles = vm.peek_r(this, HANDLES)
+    if let Table(t) = vm.objects[handles.page()].value[handles.slot()].data {
+        var node = t.first(identity_hash(o))
+        while node >= 0 {
+            if t.key(node) == o {
+                return vm.peek_i(t.value(node), 0)
+            }
+            node = t.next_same(node)
+        }
+    }
+    return -1
+}
+
+fn give_number(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
+    let n = vm.peek_i(this, COUNT)
+    vm.put_i(this, COUNT, n + 1)
+    let boxed = box_int(mut vm, n)
+    let handles = vm.peek_r(this, HANDLES)
+    try vm.table_room(handles)
+    if let Table(t) = mut vm.objects[handles.page()].value[handles.slot()].data {
+        _ = t.insert(identity_hash(o), o, boxed, false)
+    }
+}
+
+// What an object was written as the first time, or the object.
+fn written_as(vm: Vm, this: Ref, o: Ref) -> Ref {
+    let instead = vm.peek_r(this, INSTEAD)
+    if let Table(t) = vm.objects[instead.page()].value[instead.slot()].data {
+        var node = t.first(identity_hash(o))
+        while node >= 0 {
+            if t.key(node) == o {
+                return t.value(node)
+            }
+            node = t.next_same(node)
+        }
+    }
+    return o
+}
+
+fn write_as(vm: mut Vm, this: Ref, o: Ref, other: Ref) ! Thrown {
+    let instead = vm.peek_r(this, INSTEAD)
+    try vm.table_room(instead)
+    if let Table(t) = mut vm.objects[instead.page()].value[instead.slot()].data {
+        _ = t.insert(identity_hash(o), o, other, false)
+    }
+}
+
+fn forget(vm: mut Vm, this: Ref) {
+    for at in [HANDLES, INSTEAD] {
+        let table = vm.new_with(OBJECT_OUTPUT_STREAM, Data.Table(Table.new(false, -1)))
+        vm.put_r(this, at, table)
+    }
+    vm.put_i(this, COUNT, 0)
+}
+
+// The stream.
+
+//@ java/io/ObjectOutputStream.<init>(Ljava/io/OutputStream;)V
+pub fn init(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    try vm.not_null(inner)
+    vm.put_r(this, INNER, inner)
+    let block = vm.new_with(BYTE_ARRAY, Data.Bytes([]))
+    vm.put_r(this, BLOCK, block)
+    vm.set_data(this, Data.Bytes([]))
+    forget(mut vm, this)
+    hold(mut vm, this, MAGIC.to_list())
+    vm.put_i(this, IN_BLOCK, 1)
+}
+
+//@ org/bukkit/util/io/BukkitObjectOutputStream.<init>(Ljava/io/OutputStream;)V
+pub fn init_bukkit(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    try init(mut vm, this, inner)
+    vm.put_i(this, REPLACES, 1)
+}
+
+//@ java/io/ObjectOutputStream.enableReplaceObject(Z)Z
+pub fn enable_replace(vm: mut Vm, this: Ref, to: bool) -> bool ! Thrown {
+    let was = (try vm.get_i(this, REPLACES)) != 0
+    vm.put_i(this, REPLACES, if to { 1 } else { 0 })
+    return was
+}
+
+//@ java/io/ObjectOutputStream.replaceObject(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn replace_object(_this: Ref, o: Ref) -> Ref {
+    return o
+}
+
+//@ org/bukkit/util/io/BukkitObjectOutputStream.replaceObject(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn replace_bukkit(vm: mut Vm, _this: Ref, o: Ref) -> Ref ! Thrown {
+    // An item, a place and the like are written as what a configuration would have for them.
+    if vm.is_a(o, SERIALIZABLE) or not vm.is_a(o, CONFIGURATION_SERIALIZABLE) {
+        return o
+    }
+    var keys: List<Ref> = []
+    var values: List<Ref> = []
+    for (k, v) in try typed_pairs(mut vm, o) {
+        keys.push(k)
+        values.push(v)
+    }
+    let all_keys = vm.new_array_of(OBJECT_ARRAY, keys)
+    let all_values = vm.new_array_of(OBJECT_ARRAY, values)
+    let map = new_proxy(mut vm, "com/google/common/collect/ImmutableMap$SerializedForm", [all_keys, all_values])
+    return new_proxy(mut vm, "org/bukkit/util/io/Wrapper", [map])
+}
+
+//@ java/io/ObjectOutputStream.annotateClass(Ljava/lang/Class;)V
+pub fn does_nothing(_this: Ref, _what: Ref) {
+}
+
+//@ java/io/ObjectOutputStream.writeObject(Ljava/lang/Object;)V
+//@ java/io/ObjectOutputStream.writeUnshared(Ljava/lang/Object;)V
+pub fn write_object(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
+    try vm.not_null(this)
+    try write_one(mut vm, this, o)
+    if vm.peek_i(this, DEPTH) == 0 {
+        try pass_on(mut vm, this)
+    }
+}
+
+//@ java/io/ObjectOutputStream.reset()V
+pub fn reset(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = set_blocks(mut vm, this, false)
+    hold(mut vm, this, [TC_RESET])
+    forget(mut vm, this)
+    _ = set_blocks(mut vm, this, true)
+}
+
+//@ java/io/ObjectOutputStream.flush()V
+pub fn flush(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    end_block(mut vm, this)
+    try pass_on(mut vm, this)
+    let inner = vm.peek_r(this, INNER)
+    try (vm.hooks.flush)(mut vm, inner)
+}
+
+//@ java/io/ObjectOutputStream.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try flush(mut vm, this)
+    let inner = vm.peek_r(this, INNER)
+    try (vm.hooks.close)(mut vm, inner)
+}
+
+// Writes one object, or its number if it's been written before.
+fn write_one(vm: mut Vm, this: Ref, given: Ref) ! Thrown {
+    let was = set_blocks(mut vm, this, false)
+    let depth = vm.peek_i(this, DEPTH)
+    vm.put_i(this, DEPTH, depth + 1)
+    let deep = (try vm.deeper(EACH)) - EACH
+    var problem: Thrown? = none
+    if let err(e) = write_any(mut vm, this, given) {
+        problem = some(e)
+    }
+    vm.back(deep)
+    vm.put_i(this, DEPTH, depth)
+    _ = set_blocks(mut vm, this, was)
+    if let e = problem {
+        fail e
+    }
+}
+
+fn class_name_of(vm: Vm, class: i32) -> String {
+    return vm.classes[usize.wrap(class)].name.copy()
+}
+
+fn is_written(vm: mut Vm, this: Ref, o: Ref) -> bool ! Thrown {
+    if o == NULL {
+        hold(mut vm, this, [TC_NULL])
+        return true
+    }
+    let n = number_of(vm, this, o)
+    if n >= 0 {
+        hold(mut vm, this, [TC_REFERENCE])
+        hold(mut vm, this, big_endian(i64(FIRST_HANDLE + n), 4))
+        return true
+    }
+    if vm.class_at(o) == CLASS {
+        hold(mut vm, this, [TC_CLASS])
+        let of = class_name_of(vm, vm.peek_i(o, 0))
+        try write_class(mut vm, this, of)
+        try give_number(mut vm, this, o)
+        return true
+    }
+    return false
+}
+
+fn write_any(vm: mut Vm, this: Ref, given: Ref) ! Thrown {
+    let first = if given == NULL { NULL } else { written_as(vm, this, given) }
+    if try is_written(mut vm, this, first) {
+        return
+    }
+    var o = try replaced(mut vm, first)
+    if vm.peek_i(this, REPLACES) != 0 {
+        o = try (vm.hooks.replace_object)(mut vm, this, o)
+    }
+    if o != first {
+        try write_as(mut vm, this, first, o)
+        if try is_written(mut vm, this, o) {
+            return
+        }
+    }
+    let class = vm.class_at(o)
+    let name = class_name_of(vm, class)
+    if class == STRING {
+        try write_text(mut vm, this, o)
+    } else if name.starts_with("[") {
+        try write_array(mut vm, this, o, name)
+    } else if vm.is_a(o, ENUM) {
+        try write_enum(mut vm, this, o)
+    } else if class == SERIAL_PROXY or vm.is_a(o, SERIALIZABLE) {
+        try write_ordinary(mut vm, this, o)
+    } else {
+        fail vm.raise(NOT_SERIALIZABLE_EXCEPTION, name.replace("/", "."))
+    }
+}
+
+fn write_text(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
+    try give_number(mut vm, this, o)
+    var body: List<u8> = []
+    encode_mutf8(try vm.text(o), mut body)
+    if body.len() <= 65535 {
+        hold(mut vm, this, [TC_STRING])
+        hold(mut vm, this, big_endian(i64.wrap(body.len()), 2))
+    } else {
+        hold(mut vm, this, [TC_LONGSTRING])
+        hold(mut vm, this, big_endian(i64.wrap(body.len()), 8))
+    }
+    hold(mut vm, this, body)
+}
+
+// A type's text, which is the same object wherever it's written.
+fn write_type(vm: mut Vm, this: Ref, desc: String) ! Thrown {
+    let made = vm.new_text(desc.copy())
+    let text = try intern(mut vm, made)
+    if not try is_written(mut vm, this, text) {
+        try write_text(mut vm, this, text)
+    }
+}
+
+/// What the format has for a class of this name, if it can be written.
+pub fn level_of(vm: mut Vm, name: String) -> Level ! Thrown {
+    if let l = known(name) {
+        return l
+    }
+    if name.starts_with("[") {
+        return Level { name: name.copy(), suid: array_suid(name, true), flags: SC_SERIALIZABLE, above: "", slots: [] }
+    }
+    let id = vm.find_class(name) else fail vm.raise(NOT_SERIALIZABLE_EXCEPTION, name.replace("/", "."))
+    if vm.extends(id, ENUM) {
+        return Level { name: name.copy(), suid: 0, flags: SC_SERIALIZABLE | SC_ENUM, above: "java/lang/Enum", slots: [] }
+    }
+    return try plugins_level(mut vm, id, name)
+}
+
+// One of the plugin's own classes, by what the converter wrote down of it.
+fn plugins_level(vm: mut Vm, class: i32, name: String) -> Level ! Thrown {
+    let notes = vm.meta.of(class)
+    let saved = notes.value.saved else {
+        // Java's own that can't be written yet, or one the converter didn't see go into a stream.
+        let message = "saving a {name.replace("/", ".")} in an object stream, whose fields the converter left out"
+        fail vm.raise(NO_SUCH_METHOD_ERROR, message)
+    }
+    let parent = vm.classes[usize.wrap(class)].parent
+    let above = if parent >= 0 and vm.extends(parent, SERIALIZABLE) { class_name_of(vm, parent) } else { String() }
+    if vm.extends(class, EXTERNALIZABLE) {
+        return Level { name: name.copy(), suid: saved.uid, flags: SC_EXTERNALIZABLE | SC_BLOCK_DATA, above, slots: [] }
+    }
+    var numbers: List<(String, String)> = []
+    var refs: List<(String, String)> = []
+    for f in notes.value.fields {
+        if f.flags & (STATIC | TRANSIENT) != 0 {
+            continue
+        }
+        if f.desc.starts_with("L") or f.desc.starts_with("[") {
+            refs.push((f.name.copy(), f.desc.copy()))
+        } else {
+            numbers.push((f.name.copy(), f.desc.copy()))
+        }
+    }
+    numbers.sort()
+    refs.sort()
+    numbers.extend(refs)
+    return Level {
+        name: name.copy(),
+        suid: saved.uid,
+        flags: if saved.writes >= 0 { SC_SERIALIZABLE | SC_WRITE_METHOD } else { SC_SERIALIZABLE },
+        above,
+        slots: numbers.map(|f| Slot { name: f.0.copy(), desc: f.1.copy() }),
+    }
+}
+
+/// Where a field of the plugin's is among its object's references or numbers, if the class has it.
+pub fn place_in(vm: mut Vm, class: i32, slot: String, desc: String) -> usize? {
+    let notes = vm.meta.of(class)
+    for f in notes.value.fields {
+        if f.name == slot and f.flags & STATIC == 0 and (f.desc == desc or (is_reference(f.desc) and is_reference(desc))) {
+            return some(usize.wrap(f.at))
+        }
+    }
+    return none
+}
+
+fn is_reference(desc: String) -> bool {
+    return desc.starts_with("L") or desc.starts_with("[")
+}
+
+fn write_class(vm: mut Vm, this: Ref, name: String) ! Thrown {
+    if name.is_empty() {
+        hold(mut vm, this, [TC_NULL])
+        return
+    }
+    let about = class_description(mut vm, name)
+    if try is_written(mut vm, this, about) {
+        return
+    }
+    let l = try level_of(mut vm, name)
+    hold(mut vm, this, [TC_CLASSDESC])
+    try give_number(mut vm, this, about)
+    try put_utf(mut vm, this, name.replace("/", "."))
+    hold(mut vm, this, big_endian(l.suid, 8))
+    hold(mut vm, this, [u8.wrap(l.flags)])
+    hold(mut vm, this, big_endian(i64.wrap(l.slots.len()), 2))
+    for s in l.slots {
+        hold(mut vm, this, s.desc[..1].to_bytes())
+        try put_utf(mut vm, this, s.name)
+        if not s.is_number() {
+            try write_type(mut vm, this, s.desc)
+        }
+    }
+    hold(mut vm, this, [TC_ENDBLOCKDATA])
+    try write_class(mut vm, this, l.above)
+}
+
+fn write_enum(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
+    hold(mut vm, this, [TC_ENUM])
+    let of = try enum_declaring(mut vm, o)
+    let its = class_name_of(vm, vm.peek_i(of, 0))
+    try write_class(mut vm, this, its)
+    try give_number(mut vm, this, o)
+    let name = vm.peek_r(o, 0)
+    if not try is_written(mut vm, this, name) {
+        try write_text(mut vm, this, name)
+    }
+}
+
+fn write_array(vm: mut Vm, this: Ref, o: Ref, name: String) ! Thrown {
+    hold(mut vm, this, [TC_ARRAY])
+    try write_class(mut vm, this, name)
+    try give_number(mut vm, this, o)
+    let n = try vm.array_length(o)
+    hold(mut vm, this, big_endian(i64(n), 4))
+    var out: List<u8> = []
+    var refs: List<Ref> = []
+    match vm.objects[o.page()].value[o.slot()].data {
+        Bytes(xs) => {
+            for x in xs {
+                out.push(u8.wrap(x))
+            }
+        },
+        Shorts(xs) => {
+            for x in xs {
+                out.extend(big_endian(i64(x), 2))
+            }
+        },
+        Chars(xs) => {
+            for x in xs {
+                out.extend(big_endian(i64(x), 2))
+            }
+        },
+        Ints(xs) => {
+            for x in xs {
+                out.extend(big_endian(i64(x), 4))
+            }
+        },
+        Longs(xs) => {
+            for x in xs {
+                out.extend(big_endian(x, 8))
+            }
+        },
+        Floats(xs) => {
+            for x in xs {
+                out.extend(big_endian(i64(x.to_bits()), 4))
+            }
+        },
+        Doubles(xs) => {
+            for x in xs {
+                out.extend(big_endian(i64.wrap(x.to_bits()), 8))
+            }
+        },
+        Refs(xs) => refs = xs.copy(),
+        _ => {},
+    }
+    hold(mut vm, this, out)
+    for r in refs {
+        try write_one(mut vm, this, r)
+    }
+}
+
+fn write_ordinary(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
+    let name = if vm.class_at(o) == SERIAL_PROXY { proxy_name(vm, o) } else { class_name_of(vm, vm.class_at(o)) }
+    hold(mut vm, this, [TC_OBJECT])
+    try write_class(mut vm, this, name)
+    try give_number(mut vm, this, o)
+    var levels: List<Level> = []
+    var next = name.copy()
+    while not next.is_empty() {
+        let l = try level_of(mut vm, next)
+        next = l.above.copy()
+        levels.push(l)
+    }
+    for i in (0..levels.len()).rev() {
+        if levels[i].flags & SC_EXTERNALIZABLE != 0 {
+            _ = set_blocks(mut vm, this, true)
+            if vm.class_at(o) == SERIAL_PROXY {
+                try write_more(mut vm, this, o, levels[i])
+            } else {
+                try (vm.hooks.write_external)(mut vm, o, this)
+            }
+            _ = set_blocks(mut vm, this, false)
+            hold(mut vm, this, [TC_ENDBLOCKDATA])
+            continue
+        }
+        let its_own = writer_of(mut vm, levels[i].name)
+        if its_own >= 0 {
+            // The plugin's `writeObject` asks for the fields itself, if it wants them there.
+            _ = set_blocks(mut vm, this, true)
+            let before = (vm.peek_r(this, CURRENT), vm.peek_i(this, LEVEL))
+            let class = vm.find_class(levels[i].name) ?? -1
+            vm.put_r(this, CURRENT, o)
+            vm.put_i(this, LEVEL, class)
+            let call = vm.call_member
+            _ = try call(mut vm, its_own, o, [this], [0])
+            vm.put_r(this, CURRENT, before.0)
+            vm.put_i(this, LEVEL, before.1)
+            _ = set_blocks(mut vm, this, false)
+            hold(mut vm, this, [TC_ENDBLOCKDATA])
+            continue
+        }
+        try write_fields(mut vm, this, o, levels[i])
+        if levels[i].flags & SC_WRITE_METHOD != 0 {
+            _ = set_blocks(mut vm, this, true)
+            try write_more(mut vm, this, o, levels[i])
+            _ = set_blocks(mut vm, this, false)
+            hold(mut vm, this, [TC_ENDBLOCKDATA])
+        }
+    }
+}
+
+// The number of a class's own `writeObject`, or -1.
+fn writer_of(vm: mut Vm, name: String) -> i32 {
+    if known(name) != none {
+        return -1
+    }
+    let class = vm.find_class(name) else return -1
+    let notes = vm.meta.of(class)
+    return if let s = notes.value.saved { s.writes } else { -1 }
+}
+
+//@ java/io/ObjectOutputStream.defaultWriteObject()V
+pub fn default_write(vm: mut Vm, this: Ref) ! Thrown {
+    let o = try vm.get_r(this, CURRENT)
+    if o == NULL {
+        fail vm.raise(NOT_ACTIVE_EXCEPTION, "not in call to writeObject")
+    }
+    let name = class_name_of(vm, vm.peek_i(this, LEVEL))
+    let l = try level_of(mut vm, name)
+    _ = set_blocks(mut vm, this, false)
+    try write_fields(mut vm, this, o, l)
+    _ = set_blocks(mut vm, this, true)
+}
+
+//@ java/io/ObjectOutputStream.putFields()Ljava/io/ObjectOutputStream$PutField;
+pub fn put_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let o = try vm.get_r(this, CURRENT)
+    if o == NULL {
+        fail vm.raise(NOT_ACTIVE_EXCEPTION, "not in call to writeObject")
+    }
+    let had = vm.peek_r(this, FIELDS)
+    if had != NULL {
+        return had
+    }
+    let name = class_name_of(vm, vm.peek_i(this, LEVEL))
+    let l = try level_of(mut vm, name)
+    let made = new_values(mut vm, PUT_FIELD, l.slots)
+    vm.put_r(this, FIELDS, made)
+    return made
+}
+
+//@ java/io/ObjectOutputStream.writeFields()V
+pub fn write_put_fields(vm: mut Vm, this: Ref) ! Thrown {
+    let values = try vm.get_r(this, FIELDS)
+    if values == NULL {
+        fail vm.raise(NOT_ACTIVE_EXCEPTION, "no current PutField object")
+    }
+    vm.put_r(this, FIELDS, NULL)
+    let name = class_name_of(vm, vm.peek_i(this, LEVEL))
+    let l = try level_of(mut vm, name)
+    _ = set_blocks(mut vm, this, false)
+    for (i, s) in l.slots.enumerate() {
+        if s.is_number() {
+            let v = number_at(vm, values, i)
+            hold(mut vm, this, big_endian(v, s.size()))
+        }
+    }
+    for (i, s) in l.slots.enumerate() {
+        if not s.is_number() {
+            let r = held_at(vm, values, i)
+            try write_one(mut vm, this, r)
+        }
+    }
+    _ = set_blocks(mut vm, this, true)
+}
+
+// What a field has.
+enum Value {
+    Number(i64)
+    Held(Ref)
+}
+
+fn write_fields(vm: mut Vm, this: Ref, o: Ref, l: Level) ! Thrown {
+    var refs: List<Ref> = []
+    for (i, s) in l.slots.enumerate() {
+        match try value_of(mut vm, o, l, s, i) {
+            Number(v) => hold(mut vm, this, big_endian(v, s.size())),
+            Held(r) => refs.push(r),
+        }
+    }
+    // Numbers come first, and the slots are in that order.
+    for r in refs {
+        try write_one(mut vm, this, r)
+    }
+}
+
+// How a table is, for a HashMap or the map in a HashSet: its bins, the size it grows at, and its load.
+fn shape_of(vm: Vm, o: Ref) -> (i32, i32, f32) {
+    if let Table(t) = vm.objects[o.page()].value[o.slot()].data {
+        let bins = i32.wrap(t.bin_count())
+        let grows_at = t.grows_at()
+        return (if bins > 0 { bins } else if grows_at > 0 { grows_at } else { 16 }, grows_at, t.load())
+    }
+    return (16, 0, 0.75)
+}
+
+fn value_of(vm: mut Vm, o: Ref, l: Level, s: Slot, at: usize) -> Value ! Thrown {
+    if vm.class_at(o) == SERIAL_PROXY {
+        let v = proxy_values(vm, o)[at]
+        return if s.is_number() { Value.Number(vm.peek_l(v, 0)) } else { Value.Held(v) }
+    }
+    return match l.name {
+        "java/lang/Float" => Value.Number(i64(vm.peek_f(o, 0).to_bits())),
+        "java/lang/Double" => Value.Number(i64.wrap(vm.peek_d(o, 0).to_bits())),
+        "java/util/UUID" => Value.Number(vm.peek_l(o, if s.name == "mostSigBits" { 0 } else { 1 })),
+        "java/sql/Timestamp" => Value.Number(vm.peek_l(o, 1)),
+        "java/math/BigInteger" => match s.name {
+            "signum" => Value.Number(vm.peek_l(o, 0)),
+            "magnitude" => {
+                var bytes: List<i8> = []
+                if let Bytes(xs) = vm.objects[o.page()].value[o.slot()].data {
+                    bytes = xs.copy()
+                }
+                if vm.peek_l(o, 0) == 0 {
+                    bytes.clear()
+                }
+                Value.Held(vm.new_with(BYTE_ARRAY, Data.Bytes(bytes)))
+            },
+            // What Java wrote before it worked these out when they're asked for.
+            "bitCount" | "bitLength" => Value.Number(-1),
+            _ => Value.Number(-2),
+        },
+        "java/math/BigDecimal" => {
+            let d = try decimal_in(vm, o)
+            if s.name == "scale" { Value.Number(i64(d.scale)) } else { Value.Held(new_big(mut vm, d.n)) }
+        },
+        "java/util/ArrayList" => Value.Number(i64(try (vm.hooks.size)(mut vm, o))),
+        "java/util/HashMap" => {
+            let (_, grows_at, load) = shape_of(vm, o)
+            Value.Number(if s.name == "threshold" { i64(grows_at) } else { i64(load.to_bits()) })
+        },
+        "java/util/LinkedHashMap" => {
+            var by_access = false
+            if let Table(t) = vm.objects[o.page()].value[o.slot()].data {
+                by_access = t.is_by_access()
+            }
+            Value.Number(if by_access { 1 } else { 0 })
+        },
+        "java/util/EnumMap" => {
+            let of = vm.peek_i(o, 0)
+            Value.Held(vm.class_object(of))
+        },
+        "java/util/Collections$SingletonList" | "java/util/Collections$SingletonSet" => Value.Held((try elements(mut vm, o))[0]),
+        "java/util/Collections$SingletonMap" => {
+            let (k, v) = (try pairs_of(mut vm, o))[0]
+            Value.Held(if s.name == "k" { k } else { v })
+        },
+        _ => {
+            if known(l.name) == none {
+                return try plugins_value(mut vm, o, l, s)
+            }
+            if s.is_number() { Value.Number(vm.peek_l(o, 0)) } else { Value.Held(vm.peek_r(o, 0)) }
+        },
+    }
+}
+
+fn plugins_value(vm: mut Vm, o: Ref, l: Level, s: Slot) -> Value ! Thrown {
+    let class = vm.find_class(l.name) ?? -1
+    let at = place_in(mut vm, class, s.name, s.desc) else return if s.is_number() { Value.Number(0) } else { Value.Held(NULL) }
+    return match s.desc {
+        "F" => Value.Number(i64(vm.peek_f(o, at).to_bits())),
+        "D" => Value.Number(i64.wrap(vm.peek_d(o, at).to_bits())),
+        _ => if s.is_number() { Value.Number(vm.peek_l(o, at)) } else { Value.Held(vm.peek_r(o, at)) },
+    }
+}
+
+fn elements(vm: mut Vm, o: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    let it = try (vm.hooks.iterator)(mut vm, o)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        out.push(try (vm.hooks.next)(mut vm, it))
+    }
+    return out
+}
+
+// What a library class's `writeObject` adds after its fields.
+fn write_more(vm: mut Vm, this: Ref, o: Ref, l: Level) ! Thrown {
+    match l.name {
+        "java/util/ArrayList" | "java/util/LinkedList" | "java/util/ArrayDeque" => {
+            let all = try elements(mut vm, o)
+            put_number(mut vm, this, i64.wrap(all.len()), 4)
+            for x in all {
+                try write_one(mut vm, this, x)
+            }
+        },
+        "java/util/HashMap" | "java/util/TreeMap" | "java/util/EnumMap" => {
+            let all = try pairs_of(mut vm, o)
+            if l.name == "java/util/HashMap" {
+                let (bins, _, _) = shape_of(vm, o)
+                put_number(mut vm, this, i64(bins), 4)
+            }
+            put_number(mut vm, this, i64.wrap(all.len()), 4)
+            for (k, v) in all {
+                try write_one(mut vm, this, k)
+                try write_one(mut vm, this, v)
+            }
+        },
+        "java/util/HashSet" => {
+            let (bins, _, load) = shape_of(vm, o)
+            let all = try elements(mut vm, o)
+            put_number(mut vm, this, i64(bins), 4)
+            put_number(mut vm, this, i64(load.to_bits()), 4)
+            put_number(mut vm, this, i64.wrap(all.len()), 4)
+            for x in all {
+                try write_one(mut vm, this, x)
+            }
+        },
+        "java/util/TreeSet" => {
+            let order = try set_comparator(mut vm, o)
+            try write_one(mut vm, this, order)
+            let all = try elements(mut vm, o)
+            put_number(mut vm, this, i64.wrap(all.len()), 4)
+            for x in all {
+                try write_one(mut vm, this, x)
+            }
+        },
+        "java/util/CollSer" => {
+            let all = proxy_values(vm, o)
+            put_number(mut vm, this, i64.wrap(all.len()) - 1, 4)
+            for x in all[1..] {
+                try write_one(mut vm, this, x)
+            }
+        },
+        "java/util/Date" => {
+            let time = vm.peek_l(o, 0)
+            put_number(mut vm, this, time, 8)
+        },
+        "java/io/File" => put_number(mut vm, this, 0x2F, 2),
+        "java/time/Ser" => {
+            let time = proxy_values(vm, o)[0]
+            let bytes = try time_bytes(mut vm, time)
+            put(mut vm, this, bytes)
+        },
+        _ => {},
+    }
+}
+
+// What Java writes in place of some of the library's objects.
+fn replaced(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let class = vm.class_at(o)
+    if class == LIST_N or class == SET_N or class == MAP_N {
+        var values: List<Ref> = [NULL]
+        if class == MAP_N {
+            for (k, v) in try pairs_of(mut vm, o) {
+                values.push(k)
+                values.push(v)
+            }
+        } else {
+            values.extend(try elements(mut vm, o))
+        }
+        // The one from `Stream.toList()` can have null in it.
+        let tag = if class == SET_N { 2 } else if class == MAP_N { 3 } else if vm.peek_i(o, 0) != 0 { 4 } else { 1 }
+        values[0] = box_int(mut vm, tag)
+        return new_proxy(mut vm, "java/util/CollSer", values)
+    }
+    if class == ENUM_SET {
+        let all = try elements(mut vm, o)
+        let keys = vm.peek_i(vm.peek_r(o, 0), 0)
+        let of = vm.class_object(keys)
+        let array = vm.new_array_of(ENUM_ARRAY, all)
+        return new_proxy(mut vm, "java/util/EnumSet$SerializationProxy", [of, array])
+    }
+    if is_time(class) {
+        return new_proxy(mut vm, "java/time/Ser", [o])
+    }
+    // The plugin's `writeReplace`, and that of what it gives, as long as it's of another class.
+    var now = o
+    for _ in 0..100 {
+        let its = vm.class_at(now)
+        let notes = vm.meta.of(its)
+        let saved = notes.value.saved else return now
+        if saved.replaces < 0 {
+            return now
+        }
+        let call = vm.call_member
+        let next = try call(mut vm, saved.replaces, now, [], [])
+        if next == NULL or vm.class_at(next) == its {
+            return next
+        }
+        now = next
+    }
+    return now
+}
+
+// Data between objects.
+
+//@ java/io/ObjectOutputStream.write(I)V
+//@ java/io/ObjectOutputStream.writeByte(I)V
+pub fn write_byte(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    try vm.not_null(this)
+    put_number(mut vm, this, i64(b), 1)
+}
+
+//@ java/io/ObjectOutputStream.write([B)V
+pub fn write_array_whole(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let n = try vm.array_length(from)
+    try write_part(mut vm, this, from, 0, n)
+}
+
+//@ java/io/ObjectOutputStream.write([BII)V
+pub fn write_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let size = try vm.array_length(from)
+    if off < 0 or len < 0 or off > size - len {
+        fail Thrown.Ex(vm.new_object(INDEX_OUT_OF_BOUNDS_EXCEPTION))
+    }
+    var part: List<u8> = []
+    if let Bytes(xs) = vm.objects[from.page()].value[from.slot()].data {
+        part = xs[usize.wrap(off)..usize.wrap(off + len)].map(|b| u8.wrap(b))
+    }
+    put(mut vm, this, part)
+}
+
+//@ java/io/ObjectOutputStream.writeBoolean(Z)V
+pub fn write_boolean(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try vm.not_null(this)
+    put_number(mut vm, this, if v { 1 } else { 0 }, 1)
+}
+
+//@ java/io/ObjectOutputStream.writeShort(I)V
+//@ java/io/ObjectOutputStream.writeChar(I)V
+pub fn write_short(vm: mut Vm, this: Ref, v: i32) ! Thrown {
+    try vm.not_null(this)
+    put_number(mut vm, this, i64(v), 2)
+}
+
+//@ java/io/ObjectOutputStream.writeInt(I)V
+pub fn write_int(vm: mut Vm, this: Ref, v: i32) ! Thrown {
+    try vm.not_null(this)
+    put_number(mut vm, this, i64(v), 4)
+}
+
+//@ java/io/ObjectOutputStream.writeLong(J)V
+pub fn write_long(vm: mut Vm, this: Ref, v: i64) ! Thrown {
+    try vm.not_null(this)
+    put_number(mut vm, this, v, 8)
+}
+
+//@ java/io/ObjectOutputStream.writeFloat(F)V
+pub fn write_float(vm: mut Vm, this: Ref, v: f32) ! Thrown {
+    try vm.not_null(this)
+    put_number(mut vm, this, i64(v.to_bits()), 4)
+}
+
+//@ java/io/ObjectOutputStream.writeDouble(D)V
+pub fn write_double(vm: mut Vm, this: Ref, v: f64) ! Thrown {
+    try vm.not_null(this)
+    put_number(mut vm, this, i64.wrap(v.to_bits()), 8)
+}
+
+//@ java/io/ObjectOutputStream.writeUTF(Ljava/lang/String;)V
+pub fn write_utf(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    let given = try vm.text(text)
+    try put_utf(mut vm, this, given)
+}
+
+//@ java/io/ObjectOutputStream.writeBytes(Ljava/lang/String;)V
+pub fn write_low_bytes(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    let units = units_of(try vm.text(text))
+    put(mut vm, this, units.map(|u| u8.wrap(u)))
+}
+
+//@ java/io/ObjectOutputStream.writeChars(Ljava/lang/String;)V
+pub fn write_wide(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    let bytes = encode_as(try vm.text(text), Coding.Utf16Big)
+    put(mut vm, this, bytes)
+}

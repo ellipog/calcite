@@ -1,0 +1,664 @@
+module jrt.file_trees
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.calendar.{civil}
+
+import jrt.classes.{BASIC_FILE_ATTRIBUTES, BASIC_FILE_ATTRIBUTE_VIEW, DIRECTORY_STREAM_IMPL, FILE_ATTRIBUTES_IMPL, BASIC_VIEW_IMPL, FILE_TIME, FILE_VISIT_OPTION, FILE_VISIT_RESULT, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INSTANT, IOEXCEPTION, NOT_LINK_EXCEPTION, NO_SUCH_FILE_EXCEPTION, POSIX_FILE_PERMISSION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.file_systems.{fits, glob_matcher}
+import jrt.files.{at_path, disk_make_folder, disk_write_file, failed, failure, file_path, host_path, listed, name_of, new_file, new_path, path_text, place_of, read_all_lines_in, read_file, resolved, why}
+import jrt.lang.{library_enum}
+import jrt.moments.{Parts, new_moment, parts_of}
+import jrt.object.{box_bool, box_long, new_table}
+import jrt.outside.{FileInfo}
+import jrt.vm.{Vm}
+
+// What's left of `java.nio.file.Files`: times and attributes, going over a tree of files, and temporary files.
+
+// `FileTime`. prims: seconds since 1970, and nanoseconds.
+
+fn new_time(vm: mut Vm, seconds: i64, nano: i64) -> Ref {
+    let o = vm.new_object(FILE_TIME)
+    vm.put_l(o, 0, seconds)
+    vm.put_l(o, 1, nano)
+    return o
+}
+
+pub fn time_at(vm: mut Vm, ms: i64) -> Ref {
+    let seconds = ms.floor_div(1000)
+    return new_time(mut vm, seconds, (ms - seconds * 1000) * 1000000)
+}
+
+//@ java/nio/file/attribute/FileTime.fromMillis(J)Ljava/nio/file/attribute/FileTime;
+pub fn time_from_millis(vm: mut Vm, ms: i64) -> Ref {
+    return time_at(mut vm, ms)
+}
+
+//@ java/nio/file/attribute/FileTime.from(Ljava/time/Instant;)Ljava/nio/file/attribute/FileTime;
+pub fn time_from_instant(vm: mut Vm, instant: Ref) -> Ref ! Thrown {
+    let p = try parts_of(mut vm, instant)
+    return new_time(mut vm, p.seconds, p.nano)
+}
+
+// How many of each `TimeUnit`'s are in a second, or below zero how many seconds are in one.
+const UNITS: [i64; 7] = [1000000000, 1000000, 1000, 1, -60, -3600, -86400]
+
+//@ java/nio/file/attribute/FileTime.from(JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/attribute/FileTime;
+pub fn time_from_unit(vm: mut Vm, n: i64, unit: Ref) -> Ref ! Thrown {
+    let each = UNITS[usize.wrap(try vm.get_i(unit, 0))]
+    if each < 0 {
+        return new_time(mut vm, n.saturating_mul(-each), 0)
+    }
+    let seconds = n.floor_div(each)
+    return new_time(mut vm, seconds, (n - seconds * each) * (1000000000 / each))
+}
+
+//@ java/nio/file/attribute/FileTime.to(Ljava/util/concurrent/TimeUnit;)J
+pub fn time_to_unit(vm: Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
+    let each = UNITS[usize.wrap(try vm.get_i(unit, 0))]
+    let seconds = try vm.get_l(this, 0)
+    if each < 0 {
+        return seconds.floor_div(-each)
+    }
+    return seconds.saturating_mul(each).saturating_add(vm.peek_l(this, 1) / (1000000000 / each))
+}
+
+//@ java/nio/file/attribute/FileTime.toMillis()J
+pub fn time_to_millis(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return (try vm.get_l(this, 0)).saturating_mul(1000).saturating_add(vm.peek_l(this, 1) / 1000000)
+}
+
+//@ java/nio/file/attribute/FileTime.toInstant()Ljava/time/Instant;
+pub fn time_to_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let seconds = try vm.get_l(this, 0)
+    let nano = vm.peek_l(this, 1)
+    return try new_moment(mut vm, Parts { class: INSTANT, seconds, nano, offset: 0, zone: NULL })
+}
+
+//@ java/nio/file/attribute/FileTime.hashCode()I
+pub fn time_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let s = try vm.get_l(this, 0)
+    return i32.wrap(s ^ (s >>> 32)) + 51 * i32.wrap(vm.peek_l(this, 1))
+}
+
+//@ java/nio/file/attribute/FileTime.equals(Ljava/lang/Object;)Z
+pub fn time_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, FILE_TIME) and (try time_compare(vm, this, other)) == 0
+}
+
+//@ java/nio/file/attribute/FileTime.compareTo(Ljava/nio/file/attribute/FileTime;)I
+//@ java/nio/file/attribute/FileTime.compareTo(Ljava/lang/Object;)I
+pub fn time_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let a = (try vm.get_l(this, 0), vm.peek_l(this, 1))
+    let b = (try vm.get_l(other, 0), vm.peek_l(other, 1))
+    return if a.0 != b.0 { if a.0 < b.0 { -1 } else { 1 } } else if a.1 != b.1 { if a.1 < b.1 { -1 } else { 1 } } else { 0 }
+}
+
+//@ java/nio/file/attribute/FileTime.toString()Ljava/lang/String;
+pub fn time_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = civil(try vm.get_l(this, 0), 0)
+    let nano = vm.peek_l(this, 1)
+    // Unlike an Instant's, the fraction has no zeros at its end.
+    var fraction = if nano == 0 { String() } else { ".{nano:09}" }
+    while fraction.ends_with("0") {
+        fraction.truncate(fraction.len() - 1)
+    }
+    return vm.new_text("{c.year:04}-{c.month:02}-{c.day:02}T{c.hour:02}:{c.minute:02}:{c.second:02}{fraction}Z")
+}
+
+// Attributes. The host knows a file's kind, size and time. The other times are the same as that one, as Java
+// has it where a file system doesn't keep them. prims: whether it's a folder, the size and the time.
+
+fn new_attributes(vm: mut Vm, i: FileInfo) -> Ref {
+    let o = vm.new_object(FILE_ATTRIBUTES_IMPL)
+    vm.put_i(o, 0, if i.is_folder { 1 } else { 0 })
+    vm.put_l(o, 1, i.size)
+    vm.put_l(o, 2, i.modified)
+    return o
+}
+
+fn info_of(vm: mut Vm, path: Ref) -> FileInfo ! Thrown {
+    let text = try path_text(vm, path)
+    if let i = at_path(vm, text) {
+        return i
+    }
+    fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, text, "", "")
+}
+
+//@ java/nio/file/Files.readAttributes(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/BasicFileAttributes;
+pub fn read_attributes(vm: mut Vm, path: Ref, kind: Ref, _options: Ref) -> Ref ! Thrown {
+    // As on Windows, there are no POSIX ones: the host doesn't say who may do what.
+    if (try vm.get_i(kind, 0)) != BASIC_FILE_ATTRIBUTES {
+        fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+    }
+    let i = try info_of(mut vm, path)
+    return new_attributes(mut vm, i)
+}
+
+//@ java/nio/file/attribute/BasicFileAttributes.lastModifiedTime()Ljava/nio/file/attribute/FileTime;
+//@ java/nio/file/attribute/BasicFileAttributes.lastAccessTime()Ljava/nio/file/attribute/FileTime;
+//@ java/nio/file/attribute/BasicFileAttributes.creationTime()Ljava/nio/file/attribute/FileTime;
+pub fn attribute_time(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let ms = try vm.get_l(this, 2)
+    return time_at(mut vm, ms)
+}
+
+//@ java/nio/file/attribute/BasicFileAttributes.isRegularFile()Z
+pub fn attribute_file(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == 0
+}
+
+//@ java/nio/file/attribute/BasicFileAttributes.isDirectory()Z
+pub fn attribute_folder(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+//@ java/nio/file/attribute/BasicFileAttributes.isSymbolicLink()Z
+//@ java/nio/file/attribute/BasicFileAttributes.isOther()Z
+pub fn attribute_no(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/nio/file/attribute/BasicFileAttributes.size()J
+pub fn attribute_size(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 1)
+}
+
+//@ java/nio/file/attribute/BasicFileAttributes.fileKey()Ljava/lang/Object;
+pub fn attribute_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ java/nio/file/Files.getFileAttributeView(Ljava/nio/file/Path;Ljava/lang/Class;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/FileAttributeView;
+pub fn attribute_view(vm: mut Vm, path: Ref, kind: Ref, _options: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    // Java gives null for a view the file system hasn't got.
+    if (try vm.get_i(kind, 0)) != BASIC_FILE_ATTRIBUTE_VIEW {
+        return NULL
+    }
+    let o = vm.new_object(BASIC_VIEW_IMPL)
+    vm.put_r(o, 0, path)
+    return o
+}
+
+//@ java/nio/file/attribute/BasicFileAttributeView.readAttributes()Ljava/nio/file/attribute/BasicFileAttributes;
+pub fn view_attributes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = try vm.get_r(this, 0)
+    let i = try info_of(mut vm, path)
+    return new_attributes(mut vm, i)
+}
+
+//@ java/nio/file/attribute/BasicFileAttributeView.name()Ljava/lang/String;
+pub fn view_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("basic")
+}
+
+fn attribute(vm: mut Vm, i: FileInfo, name: String) -> Ref? ! Thrown {
+    return some(match name {
+        "size" => box_long(mut vm, i.size),
+        "isDirectory" => box_bool(mut vm, i.is_folder),
+        "isRegularFile" => box_bool(mut vm, not i.is_folder),
+        "isSymbolicLink" | "isOther" => box_bool(mut vm, false),
+        "lastModifiedTime" | "lastAccessTime" | "creationTime" => time_at(mut vm, i.modified),
+        "fileKey" => NULL,
+        _ => return none,
+    })
+}
+
+const NAMES: [str; 9] = ["lastAccessTime", "lastModifiedTime", "size", "creationTime", "isSymbolicLink", "isRegularFile", "fileKey", "isOther", "isDirectory"]
+
+fn without_view(vm: mut Vm, given: String) -> String ! Thrown {
+    let at = given.find(":") else return given.copy()
+    if given[..at] != "basic" {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "View '{given[..at]}' not available")
+    }
+    return given[at + 1..].copy()
+}
+
+//@ java/nio/file/Files.readAttributes(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/util/Map;
+pub fn read_named(vm: mut Vm, path: Ref, names: Ref, _options: Ref) -> Ref ! Thrown {
+    let asked = try vm.text(names)
+    let given = try without_view(mut vm, asked)
+    let i = try info_of(mut vm, path)
+    let map = new_table(mut vm, HASH_MAP, false)
+    var wanted: List<String> = []
+    for n in given.split(",") {
+        if n == "*" {
+            wanted.extend(NAMES.map(|x| String(x)))
+        } else {
+            wanted.push(n.copy())
+        }
+    }
+    for n in wanted {
+        let v = (try attribute(mut vm, i, n)) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'{n}' not recognized")
+        let key = vm.new_text(n.copy())
+        _ = try (vm.hooks.map_put)(mut vm, map, key, v)
+    }
+    return map
+}
+
+//@ java/nio/file/Files.getAttribute(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/lang/Object;
+pub fn get_attribute(vm: mut Vm, path: Ref, name: Ref, _options: Ref) -> Ref ! Thrown {
+    let asked = try vm.text(name)
+    let given = try without_view(mut vm, asked)
+    let i = try info_of(mut vm, path)
+    let v = (try attribute(mut vm, i, given)) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'{given}' not recognized")
+    return v
+}
+
+//@ java/nio/file/Files.getLastModifiedTime(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/nio/file/attribute/FileTime;
+pub fn last_modified_time(vm: mut Vm, path: Ref, _options: Ref) -> Ref ! Thrown {
+    let i = try info_of(mut vm, path)
+    return time_at(mut vm, i.modified)
+}
+
+//@ java/nio/file/Files.isSymbolicLink(Ljava/nio/file/Path;)Z
+//@ java/nio/file/Files.isExecutable(Ljava/nio/file/Path;)Z
+pub fn never(vm: Vm, path: Ref) -> bool ! Thrown {
+    // The host follows a link before it says what a file is, so there's none to see. And a plugin can't run a file.
+    try vm.not_null(path)
+    return false
+}
+
+//@ java/nio/file/Files.readSymbolicLink(Ljava/nio/file/Path;)Ljava/nio/file/Path;
+pub fn read_link(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    _ = try info_of(mut vm, path)
+    let text = try path_text(vm, path)
+    fail failure(mut vm, NOT_LINK_EXCEPTION, text, "", "")
+}
+
+//@ java/nio/file/Files.isHidden(Ljava/nio/file/Path;)Z
+pub fn files_hidden(vm: Vm, path: Ref) -> bool ! Thrown {
+    return name_of(try path_text(vm, path)).starts_with(".")
+}
+
+//@ java/nio/file/Files.isSameFile(Ljava/nio/file/Path;Ljava/nio/file/Path;)Z
+pub fn same_file(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    let x = try path_text(vm, a)
+    let y = try path_text(vm, b)
+    if x == y {
+        return true
+    }
+    _ = try info_of(mut vm, a)
+    _ = try info_of(mut vm, b)
+    return host_path(vm, x) == host_path(vm, y)
+}
+
+//@ java/nio/file/Files.mismatch(Ljava/nio/file/Path;Ljava/nio/file/Path;)J
+pub fn mismatch(vm: mut Vm, a: Ref, b: Ref) -> i64 ! Thrown {
+    let first = try path_text(vm, a)
+    let second = try path_text(vm, b)
+    let xs = try read_file(mut vm, first)
+    let ys = try read_file(mut vm, second)
+    for (i, (x, y)) in xs.zip(ys).enumerate() {
+        if x != y {
+            return i64.wrap(i)
+        }
+    }
+    return if xs.len() == ys.len() { -1 } else { i64.wrap(xs.len().min(ys.len())) }
+}
+
+//@ java/nio/file/Files.probeContentType(Ljava/nio/file/Path;)Ljava/lang/String;
+pub fn probe_type(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let name = name_of(try path_text(vm, path))
+    let at = name.find_last(".") else return NULL
+    let kind = match name[at + 1..].to_lower_root() {
+        "txt" | "text" | "log" | "conf" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "md" | "markdown" => "text/markdown",
+        "js" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "yml" | "yaml" => "application/yaml",
+        "zip" => "application/zip",
+        "jar" => "application/java-archive",
+        "gz" => "application/gzip",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "ogg" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        _ => return NULL,
+    }
+    return vm.new_text(String(kind))
+}
+
+//@ java/nio/file/Files.lines(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/util/stream/Stream;
+pub fn lines_in(vm: mut Vm, path: Ref, charset: Ref) -> Ref ! Thrown {
+    let all = try read_all_lines_in(mut vm, path, charset)
+    return try (vm.hooks.stream)(mut vm, all)
+}
+
+// Temporary files, whose names have a random number.
+
+fn temp_name(vm: mut Vm, before: String, after: String) -> String {
+    let bits = vm.host.random_bits()
+    return "{before}{bits}{after}"
+}
+
+fn text_or(vm: Vm, o: Ref, other: str) -> String ! Thrown {
+    return if o == NULL { String(other) } else { try vm.text(o) }
+}
+
+fn make_temp(vm: mut Vm, folder: String, before: String, after: String, is_folder: bool) -> String ! Thrown {
+    if before.contains("/") or after.contains("/") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid prefix or suffix")
+    }
+    let name = temp_name(mut vm, before, after)
+    let path = resolved(folder, name)
+    let at = host_path(vm, path)
+    if is_folder {
+        if not disk_make_folder(mut vm, at) {
+            fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
+        }
+    } else if let err(e) = disk_write_file(mut vm, at, [], false) {
+        fail failed(mut vm, path, e)
+    }
+    return path
+}
+
+//@ java/nio/file/Files.createTempFile(Ljava/lang/String;Ljava/lang/String;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn create_temp(vm: mut Vm, before: Ref, after: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let start = try text_or(vm, before, "")
+    let end = try text_or(vm, after, ".tmp")
+    let made = try make_temp(mut vm, "/tmp", start, end, false)
+    return new_path(mut vm, made)
+}
+
+//@ java/nio/file/Files.createTempFile(Ljava/nio/file/Path;Ljava/lang/String;Ljava/lang/String;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn create_temp_in(vm: mut Vm, folder: Ref, before: Ref, after: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let place = try path_text(vm, folder)
+    let start = try text_or(vm, before, "")
+    let end = try text_or(vm, after, ".tmp")
+    let made = try make_temp(mut vm, place, start, end, false)
+    return new_path(mut vm, made)
+}
+
+//@ java/nio/file/Files.createTempDirectory(Ljava/lang/String;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn create_temp_folder(vm: mut Vm, before: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let start = try text_or(vm, before, "")
+    let made = try make_temp(mut vm, "/tmp", start, "", true)
+    return new_path(mut vm, made)
+}
+
+//@ java/nio/file/Files.createTempDirectory(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;
+pub fn create_temp_folder_in(vm: mut Vm, folder: Ref, before: Ref, _attributes: Ref) -> Ref ! Thrown {
+    let place = try path_text(vm, folder)
+    let start = try text_or(vm, before, "")
+    let made = try make_temp(mut vm, place, start, "", true)
+    return new_path(mut vm, made)
+}
+
+//@ java/io/File.createTempFile(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;
+pub fn file_temp(vm: mut Vm, before: Ref, after: Ref) -> Ref ! Thrown {
+    return try file_temp_in(mut vm, before, after, NULL)
+}
+
+//@ java/io/File.createTempFile(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;
+pub fn file_temp_in(vm: mut Vm, before: Ref, after: Ref, folder: Ref) -> Ref ! Thrown {
+    let start = try vm.text(before)
+    if start.len() < 3 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Prefix string \"{start}\" too short: length must be at least 3")
+    }
+    let place = if folder == NULL { String("/tmp") } else { try file_path(vm, folder) }
+    // Only the last name of each counts.
+    let end = name_of(try text_or(vm, after, ".tmp"))
+    let name = temp_name(mut vm, name_of(start), end)
+    let path = resolved(place, name)
+    let at = host_path(vm, path)
+    if let err(e) = disk_write_file(mut vm, at, [], false) {
+        fail vm.raise(IOEXCEPTION, why(e))
+    }
+    return new_file(mut vm, path)
+}
+
+// Going over a tree.
+
+//@ java/nio/file/FileVisitResult.*:Ljava/nio/file/FileVisitResult;
+pub fn visit_result(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, FILE_VISIT_RESULT, place_of("CONTINUE TERMINATE SKIP_SUBTREE SKIP_SIBLINGS", name), name)
+}
+
+//@ java/nio/file/FileVisitOption.*:Ljava/nio/file/FileVisitOption;
+pub fn visit_option(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, FILE_VISIT_OPTION, 0, name)
+}
+
+const CONTINUE: i32 = 0
+const TERMINATE: i32 = 1
+const SKIP_SIBLINGS: i32 = 3
+
+//@ java/nio/file/SimpleFileVisitor.<init>()V
+pub fn visitor_init(_this: Ref) {
+}
+
+//@ java/nio/file/SimpleFileVisitor.preVisitDirectory(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;
+//@ java/nio/file/SimpleFileVisitor.visitFile(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;
+pub fn visitor_goes_on(vm: mut Vm, _this: Ref, path: Ref, attributes: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    try vm.not_null(attributes)
+    return visit_result(mut vm, "CONTINUE")
+}
+
+//@ java/nio/file/SimpleFileVisitor.visitFileFailed(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;
+//@ java/nio/file/SimpleFileVisitor.postVisitDirectory(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;
+pub fn visitor_throws(vm: mut Vm, _this: Ref, path: Ref, problem: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    if problem != NULL {
+        fail Thrown.Ex(problem)
+    }
+    return visit_result(mut vm, "CONTINUE")
+}
+
+//@ java/nio/file/Files.walkFileTree(Ljava/nio/file/Path;Ljava/nio/file/FileVisitor;)Ljava/nio/file/Path;
+pub fn walk_tree(vm: mut Vm, start: Ref, visitor: Ref) -> Ref ! Thrown {
+    return try walk_tree_to(mut vm, start, NULL, i32.MAX, visitor)
+}
+
+// A folder that's being gone over: its names, and how many it has come past.
+struct Level {
+    path: String
+    names: List<String>
+    next: usize = 0
+}
+
+// What a visitor's method answers.
+fn answer(vm: Vm, result: Ref) -> i32 ! Thrown {
+    return try vm.get_i(result, 0)
+}
+
+//@ java/nio/file/Files.walkFileTree(Ljava/nio/file/Path;Ljava/util/Set;ILjava/nio/file/FileVisitor;)Ljava/nio/file/Path;
+pub fn walk_tree_to(vm: mut Vm, start: Ref, _options: Ref, depth: i32, visitor: Ref) -> Ref ! Thrown {
+    let first = try path_text(vm, start)
+    try vm.not_null(visitor)
+    if depth < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'maxDepth' is negative")
+    }
+    let since = vm.began()
+    var levels: List<Level> = []
+    var said = try visit(mut vm, first, visitor, depth, mut levels)
+    while said != TERMINATE and not levels.is_empty() {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        let top = levels.len() - 1
+        if said == SKIP_SIBLINGS {
+            levels[top].next = levels[top].names.len()
+        }
+        if levels[top].next < levels[top].names.len() {
+            let child = resolved(levels[top].path, levels[top].names[levels[top].next])
+            levels[top].next += 1
+            said = try visit(mut vm, child, visitor, depth, mut levels)
+        } else {
+            let path = new_path(mut vm, levels[top].path)
+            _ = levels.pop()
+            said = try answer(vm, try (vm.hooks.visit_after)(mut vm, visitor, path, NULL))
+        }
+    }
+    return start
+}
+
+// Comes to one file, or into a folder, which it adds to `levels`.
+fn visit(vm: mut Vm, at: String, visitor: Ref, depth: i32, levels: mut List<Level>) -> i32 ! Thrown {
+    let path = new_path(mut vm, at)
+    let i = at_path(vm, at) else {
+        let gone = failure(mut vm, NO_SUCH_FILE_EXCEPTION, at, "", "")
+        let problem = vm.caught(gone)
+        return try answer(vm, try (vm.hooks.visit_failed)(mut vm, visitor, path, problem))
+    }
+    let about = new_attributes(mut vm, i)
+    if not i.is_folder or i32.wrap(levels.len()) >= depth {
+        return try answer(vm, try (vm.hooks.visit_file)(mut vm, visitor, path, about))
+    }
+    match listed(mut vm, at) {
+        ok(names) => {
+            let said = try answer(vm, try (vm.hooks.visit_before)(mut vm, visitor, path, about))
+            if said == CONTINUE {
+                levels.push(Level { path: at.copy(), names })
+            }
+            return said
+        },
+        err(e) => {
+            let problem = vm.caught(e)
+            return try answer(vm, try (vm.hooks.visit_failed)(mut vm, visitor, path, problem))
+        },
+    }
+}
+
+//@ java/nio/file/Files.find(Ljava/nio/file/Path;ILjava/util/function/BiPredicate;[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;
+pub fn files_find(vm: mut Vm, start: Ref, depth: i32, test: Ref, _options: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, start)
+    if depth < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'maxDepth' is negative")
+    }
+    _ = try info_of(mut vm, start)
+    let found = vm.new_list([])
+    var waiting: List<(String, i32)> = [(from, 0)]
+    while let (at, level) = waiting.pop() {
+        let i = at_path(vm, at) else continue
+        let path = new_path(mut vm, at)
+        let about = new_attributes(mut vm, i)
+        if (try (vm.hooks.test_two)(mut vm, test, path, about)) != 0 {
+            _ = try (vm.hooks.add)(mut vm, found, path)
+        }
+        if i.is_folder and level < depth {
+            for n in (try listed(mut vm, at)).rev() {
+                waiting.push((resolved(at, n), level + 1))
+            }
+        }
+    }
+    return try (vm.hooks.stream)(mut vm, found)
+}
+
+// `DirectoryStream`. refs: a list of what's in it. prims: whether it has given its iterator, and whether it's closed.
+
+fn new_stream(vm: mut Vm, paths: own List<Ref>) -> Ref {
+    let o = vm.new_object(DIRECTORY_STREAM_IMPL)
+    let all = vm.new_list(paths)
+    vm.put_r(o, 0, all)
+    return o
+}
+
+//@ java/nio/file/Files.newDirectoryStream(Ljava/nio/file/Path;)Ljava/nio/file/DirectoryStream;
+pub fn directory_stream(vm: mut Vm, folder: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, folder)
+    var paths: List<Ref> = []
+    for n in try listed(mut vm, from) {
+        paths.push(new_path(mut vm, resolved(from, n)))
+    }
+    return new_stream(mut vm, paths)
+}
+
+//@ java/nio/file/Files.newDirectoryStream(Ljava/nio/file/Path;Ljava/lang/String;)Ljava/nio/file/DirectoryStream;
+pub fn directory_stream_glob(vm: mut Vm, folder: Ref, glob: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, folder)
+    let text = try vm.text(glob)
+    let matcher = try glob_matcher(mut vm, text)
+    var paths: List<Ref> = []
+    for n in try listed(mut vm, from) {
+        if try fits(mut vm, matcher, n) {
+            paths.push(new_path(mut vm, resolved(from, n)))
+        }
+    }
+    return new_stream(mut vm, paths)
+}
+
+//@ java/nio/file/Files.newDirectoryStream(Ljava/nio/file/Path;Ljava/nio/file/DirectoryStream$Filter;)Ljava/nio/file/DirectoryStream;
+pub fn directory_stream_by(vm: mut Vm, folder: Ref, filter: Ref) -> Ref ! Thrown {
+    let from = try path_text(vm, folder)
+    try vm.not_null(filter)
+    var paths: List<Ref> = []
+    for n in try listed(mut vm, from) {
+        let path = new_path(mut vm, resolved(from, n))
+        if (try (vm.hooks.accept_entry)(mut vm, filter, path)) != 0 {
+            paths.push(path)
+        }
+    }
+    return new_stream(mut vm, paths)
+}
+
+//@ java/nio/file/DirectoryStream.iterator()Ljava/util/Iterator;
+pub fn stream_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 1)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Directory stream is closed")
+    }
+    if vm.peek_i(this, 0) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Iterator already obtained")
+    }
+    vm.put_i(this, 0, 1)
+    let all = vm.peek_r(this, 0)
+    return try (vm.hooks.iterator)(mut vm, all)
+}
+
+//@ java/nio/file/DirectoryStream.close()V
+pub fn stream_close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, 1, 1)
+}
+
+// POSIX's permissions, which a plugin can name but not set, as on Windows.
+
+const PERMISSIONS: str = "OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_WRITE GROUP_EXECUTE OTHERS_READ OTHERS_WRITE OTHERS_EXECUTE"
+
+//@ java/nio/file/attribute/PosixFilePermission.*:Ljava/nio/file/attribute/PosixFilePermission;
+pub fn permission(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, POSIX_FILE_PERMISSION, place_of(PERMISSIONS, name), name)
+}
+
+//@ java/nio/file/attribute/PosixFilePermissions.fromString(Ljava/lang/String;)Ljava/util/Set;
+pub fn permissions_from(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let given = (try vm.text(text)).to_bytes()
+    let set = new_table(mut vm, HASH_SET, false)
+    var good = given.len() == 9
+    for (i, name) in PERMISSIONS.split(" ").enumerate() {
+        if good and given[i] == "rwx".to_bytes()[i % 3] {
+            let p = permission(mut vm, name.copy())
+            _ = try (vm.hooks.add)(mut vm, set, p)
+        } else if good and given[i] != b'-' {
+            good = false
+        }
+    }
+    if not good {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid mode")
+    }
+    return set
+}
+
+//@ java/nio/file/Files.setPosixFilePermissions(Ljava/nio/file/Path;Ljava/util/Set;)Ljava/nio/file/Path;
+pub fn set_permissions(vm: mut Vm, path: Ref, _permissions: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+}
+
+//@ java/nio/file/Files.getPosixFilePermissions(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/util/Set;
+pub fn get_permissions(vm: mut Vm, path: Ref, _options: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+}

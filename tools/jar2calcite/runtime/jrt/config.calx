@@ -3,10 +3,10 @@ module jrt.config
 import std.bigint.{BigInt}
 import std.bytes
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{held, low_bits, new_big}
 import jrt.classes.{BIG_INTEGER, BOOLEAN, BYTE, BYTE_ARRAY, CHARACTER, CLASS_CAST_EXCEPTION, COLOR, COMPOSER_EXCEPTION, CONFIGURATION_SERIALIZABLE, CONSTRUCTOR_EXCEPTION, CRAFT_SERVER, DOUBLE, FILE_CONFIGURATION, FILE_CONFIGURATION_OPTIONS, FILE_NOT_FOUND_EXCEPTION, FLOAT, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, INVALID_CONFIGURATION_EXCEPTION, IOEXCEPTION, ITEM_STACK, ITERATOR, LINKED_HASH_MAP, LINKED_HASH_SET, LIST, LOCATION, LONG, MAP, MEMORY_CONFIGURATION, MEMORY_CONFIGURATION_OPTIONS, MEMORY_SECTION, NO_SUCH_METHOD_ERROR, NUMBER, NUMBER_FORMAT_EXCEPTION, OBJECT_ARRAY, PARSER_EXCEPTION, READER_EXCEPTION, SCANNER_EXCEPTION, SECTION_PATH_DATA, SET, SHORT, STRING, UUID, YAML_CONFIGURATION, YAML_CONFIGURATION_OPTIONS, YAML_EXCEPTION}
 import jrt.boxes.{double_value}
 import jrt.data.{Data}
-
 import jrt.game.{log_thrown}
 import jrt.item_data.{alias_of, made_of}
 import jrt.outside.{FileError}
@@ -249,7 +249,7 @@ fn elements(vm: mut Vm, o: Ref) -> List<Ref> ! Thrown {
     return out
 }
 
-fn pairs_of(vm: mut Vm, map: Ref) -> List<(Ref, Ref)> ! Thrown {
+pub fn pairs_of(vm: mut Vm, map: Ref) -> List<(Ref, Ref)> ! Thrown {
     if let Table(_) = vm.objects[map.page()].value[map.slot()].data {
         return try table_entries(vm, map)
     }
@@ -493,7 +493,7 @@ fn amount(vm: mut Vm, o: Ref) -> Amount? ! Thrown {
         INTEGER | LONG | SHORT | BYTE => some(Amount.Whole(vm.peek_l(o, 0))),
         DOUBLE => some(Amount.Real(vm.peek_d(o, 0))),
         FLOAT => some(Amount.Real(f64(vm.peek_f(o, 0)))),
-        BIG_INTEGER => some(Amount.Whole(i64.wrap(low_bits(vm, o)))),
+        BIG_INTEGER => some(Amount.Whole(low_bits(try held(vm, o)))),
         _ => {
             // Another kind, such as an `AtomicInteger`, is what it shows.
             let text = try text_of(mut vm, o)
@@ -517,9 +517,9 @@ fn as_int(a: Amount) -> i32 {
     }
 }
 
-fn as_double(vm: Vm, o: Ref, a: Amount) -> f64 {
+fn as_double(vm: Vm, o: Ref, a: Amount) -> f64 ! Thrown {
     if vm.is_a(o, BIG_INTEGER) {
-        return big_double(vm, o)
+        return (try held(vm, o)).to_f64()
     }
     return match a {
         Whole(n) => f64.nearest(n),
@@ -556,14 +556,14 @@ pub fn get_double(vm: mut Vm, this: Ref, path: Ref) -> f64 ! Thrown {
     try vm.not_null(this)
     let text = try path_text(mut vm, path)
     let default = default_of(vm, this, text)
-    let other = if let a = try amount(mut vm, default) { as_double(vm, default, a) } else { 0.0 }
+    let other = if let a = try amount(mut vm, default) { try as_double(vm, default, a) } else { 0.0 }
     return try get_double_or(mut vm, this, path, other)
 }
 
 //@ org/bukkit/configuration/ConfigurationSection.getDouble(Ljava/lang/String;D)D
 pub fn get_double_or(vm: mut Vm, this: Ref, path: Ref, other: f64) -> f64 ! Thrown {
     let o = try get_or(mut vm, this, path, NULL)
-    return if let a = try amount(mut vm, o) { as_double(vm, o, a) } else { other }
+    return if let a = try amount(mut vm, o) { try as_double(vm, o, a) } else { other }
 }
 
 // The default for a number, or 0 if it isn't one.
@@ -787,7 +787,7 @@ pub fn get_long_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
 pub fn get_double_list(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
     var out: List<Ref> = []
     for (o, a) in try numbers_at(mut vm, this, path) {
-        let n = if vm.is_a(o, STRING) { f64.parse(own_text(vm, o)) } else { some(as_double(vm, o, a)) }
+        let n = if vm.is_a(o, STRING) { f64.parse(own_text(vm, o)) } else { some(try as_double(vm, o, a)) }
         if let v = n {
             out.push(box_double(mut vm, v))
         }
@@ -1510,10 +1510,8 @@ impl Builder {
             Long(v) => box_long(mut vm, v),
             Double(v) => box_double(mut vm, v),
             Big(digits) => {
-                let o = vm.new_object(BIG_INTEGER)
-                let text = vm.new_text(digits.copy())
-                vm.put_r(o, 0, text)
-                o
+                let whole = BigInt.parse(digits) ?? BigInt.zero()
+                new_big(mut vm, whole)
             },
             Empty => fail self.problem(mut vm, context, some(at), "found empty value", at),
             Bad(why) => fail vm.raise(NUMBER_FORMAT_EXCEPTION, why),
@@ -1759,6 +1757,23 @@ fn deserialize_typed(vm: mut Vm, map: Ref) -> Ref ! Thrown {
     }
 }
 
+/// What `serialize` gives for a `ConfigurationSerializable`, with its type first, which `deserialize_object`
+/// makes one of again. Configurations and Bukkit's object streams both keep this.
+pub fn typed_pairs(vm: mut Vm, o: Ref) -> List<(Ref, Ref)> ! Thrown {
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    let class = try vm.class_of(o)
+    // The first of the names it's registered with is the one a configuration has.
+    let name = if let known_as = alias_of(vm, class) { String(known_as) } else if let (known_by, _) = vm.saved_as.find(|s| s.1 == class) { known_by.copy() } else { vm.class_name(class) }
+    let alias = vm.new_text(name)
+    put_named(mut vm, map, "==", alias)
+    let kept = try (vm.hooks.serialize)(mut vm, o)
+    try vm.not_null(kept)
+    for (k, v) in try pairs_of(mut vm, kept) {
+        try put_key(mut vm, map, k, v)
+    }
+    return try table_entries(vm, map)
+}
+
 //@ org/bukkit/configuration/serialization/ConfigurationSerialization.deserializeObject(Ljava/util/Map;)Lorg/bukkit/configuration/serialization/ConfigurationSerializable;
 pub fn deserialize_object(vm: mut Vm, map: Ref) -> Ref ! Thrown {
     try vm.not_null(map)
@@ -1842,7 +1857,7 @@ fn loose_number(vm: mut Vm, o: Ref) -> f64 ! Thrown {
         return 0.0
     }
     if let a = try amount(mut vm, o) {
-        return as_double(vm, o, a)
+        return try as_double(vm, o, a)
     }
     return f64.parse(try shown(mut vm, o)) ?? 0.0
 }
@@ -2244,17 +2259,7 @@ impl Writer {
             return try self.mapping(mut vm, o, MAP_TAG, entries, depth)
         }
         if vm.is_a(o, CONFIGURATION_SERIALIZABLE) {
-            let map = new_table(mut vm, LINKED_HASH_MAP, true)
-            // The first of the names it's registered with is the one a configuration has.
-            let name = if let known_as = alias_of(vm, class) { String(known_as) } else if let (known_by, _) = vm.saved_as.find(|s| s.1 == class) { known_by.copy() } else { vm.class_name(class) }
-            let alias = vm.new_text(name)
-            put_named(mut vm, map, "==", alias)
-            let kept = try (vm.hooks.serialize)(mut vm, o)
-            try vm.not_null(kept)
-            for (k, v) in try pairs_of(mut vm, kept) {
-                try put_key(mut vm, map, k, v)
-            }
-            let entries = try table_entries(vm, map)
+            let entries = try typed_pairs(mut vm, o)
             return try self.mapping(mut vm, o, MAP_TAG, entries, depth)
         }
         // SnakeYAML would go through its getters, which takes reflection.
@@ -2386,65 +2391,4 @@ pub fn save_named(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
     }
     let path = try vm.text(file)
     try save_path(mut vm, this, path)
-}
-
-// `BigInteger`, only as far as a number in a file needs it.
-
-fn big(vm: Vm, o: Ref) -> BigInt {
-    return BigInt.parse(own_text(vm, vm.peek_r(o, 0))) ?? BigInt.zero()
-}
-
-// The lowest 64 bits, in two's complement.
-fn low_bits(vm: Vm, o: Ref) -> u64 {
-    return big(vm, o).floor_mod(BigInt.from(2).pow(64)).to_u64() ?? 0
-}
-
-fn big_double(vm: Vm, o: Ref) -> f64 {
-    return big(vm, o).to_f64()
-}
-
-//@ java/math/BigInteger.toString()Ljava/lang/String;
-pub fn big_text(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, 0)
-}
-
-//@ java/math/BigInteger.intValue()I
-pub fn big_int(vm: Vm, this: Ref) -> i32 ! Thrown {
-    try vm.not_null(this)
-    return i32.wrap(low_bits(vm, this))
-}
-
-//@ java/math/BigInteger.longValue()J
-pub fn big_long(vm: Vm, this: Ref) -> i64 ! Thrown {
-    try vm.not_null(this)
-    return i64.wrap(low_bits(vm, this))
-}
-
-//@ java/math/BigInteger.doubleValue()D
-pub fn big_double_value(vm: Vm, this: Ref) -> f64 ! Thrown {
-    try vm.not_null(this)
-    return big_double(vm, this)
-}
-
-//@ java/math/BigInteger.equals(Ljava/lang/Object;)Z
-pub fn big_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    return vm.is_a(other, BIG_INTEGER) and own_text(vm, vm.peek_r(this, 0)) == own_text(vm, vm.peek_r(other, 0))
-}
-
-//@ java/math/BigInteger.hashCode()I
-pub fn big_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
-    try vm.not_null(this)
-    let n = big(vm, this)
-    let digits = n.abs().to_bytes_be()
-    var hash = 0
-    var word = 0
-    for (i, b) in digits.enumerate() {
-        word = word << 8 | i32(b)
-        if (digits.len() - 1 - i) % 4 == 0 {
-            hash = hash * 31 + word
-            word = 0
-        }
-    }
-    return hash * n.sign()
 }

@@ -1,0 +1,1768 @@
+module jrt.number_format
+
+import java.decimal.{compare_exact, digits_of}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal.{CEILING, DOWN, Decimal, FLOOR, HALF_DOWN, HALF_EVEN, HALF_UP, UP, decimal_of, mode_at, mode_of, new_decimal, over}
+import jrt.big_integer.{held}
+import jrt.boxes.{decimal_digit, double_value}
+import jrt.chars.{append_to}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ATOMIC_INTEGER, ATOMIC_LONG, BIG_DECIMAL, BIG_INTEGER, BYTE, COMPACT_NUMBER_FORMAT, DECIMAL_FORMAT, DECIMAL_FORMAT_SYMBOLS, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, LONG, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, NUMBER, NUMBER_FORMAT_STYLE, PARSE_EXCEPTION, SHORT}
+import jrt.data.{Str}
+import jrt.format.{symbols}
+import jrt.locales.{country_of, default_locale, language_of}
+import jrt.lang.{library_enum}
+import jrt.money.{currency_of, places_of, symbol_in}
+import jrt.object.{box_double, box_long}
+import jrt.vm.{Vm}
+import std.bigint.{BigInt}
+
+// `java.text.DecimalFormat` with its symbols, `NumberFormat` and its short form. The digits of a
+// `double` and where it's rounded come from `java.decimal`, which was checked against a JDK.
+
+// Where each keeps what it has. A `NumberFormat`'s numbers come first in every one of them.
+const GROUPED: usize = 0
+const MOST_WHOLE: usize = 1
+const LEAST_WHOLE: usize = 2
+const MOST_PLACES: usize = 3
+const LEAST_PLACES: usize = 4
+const WHOLE_ONLY: usize = 5
+const MODE: usize = 6
+const GROUP_SIZE: usize = 7
+const MULTIPLIER: usize = 8
+const POINT_ALWAYS: usize = 9
+/// The fewest digits of the power of ten, or 0 without one.
+const POWER_DIGITS: usize = 10
+const AS_DECIMAL: usize = 11
+
+const SYMBOLS: usize = 0
+const PREFIX: usize = 1
+const SUFFIX: usize = 2
+const MINUS_PREFIX: usize = 3
+const MINUS_SUFFIX: usize = 4
+
+// The symbols' characters, in a `DecimalFormatSymbols`' numbers, and its texts.
+const ZERO: usize = 0
+const GROUP: usize = 1
+const POINT: usize = 2
+const PER_MILLE: usize = 3
+const PERCENT: usize = 4
+const DIGIT: usize = 5
+const BETWEEN: usize = 6
+const MINUS: usize = 7
+const MONEY_POINT: usize = 8
+const MONEY_GROUP: usize = 9
+const INFINITE: usize = 0
+const NOT_A_NUMBER: usize = 1
+const MONEY: usize = 2
+const MONEY_CODE: usize = 3
+const POWER: usize = 4
+
+// What stands for a symbol in a prefix or a suffix. Unicode promises no text has these.
+const MINUS_MARK: rune = '\u{FDD0}'
+const PERCENT_MARK: rune = '\u{FDD1}'
+const PER_MILLE_MARK: rune = '\u{FDD2}'
+const MONEY_MARK: rune = '\u{FDD3}'
+const CODE_MARK: rune = '\u{FDD4}'
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+// Symbols.
+
+/// The minus sign of the languages that don't use a hyphen for it.
+fn minus_of(language: String) -> u16 {
+    return match language {
+        "sv" | "no" | "nb" | "nn" | "fi" | "et" | "lt" | "sl" | "hr" | "eu" | "fo" | "se" => 0x2212,
+        _ => 0x2D,
+    }
+}
+
+fn unit(text: str) -> i32 {
+    for c in text.chars() {
+        return i32(u16(c))
+    }
+    return 0
+}
+
+/// The symbols of a `Locale`, in the object `o`.
+fn fill_symbols(vm: mut Vm, o: Ref, locale: Ref) ! Thrown {
+    let language = try language_of(vm, locale)
+    let country = try country_of(vm, locale)
+    let (point, group) = symbols(language, country)
+    vm.put_i(o, ZERO, 0x30)
+    vm.put_i(o, GROUP, unit(group))
+    vm.put_i(o, POINT, unit(point))
+    vm.put_i(o, PER_MILLE, 0x2030)
+    vm.put_i(o, PERCENT, 0x25)
+    vm.put_i(o, DIGIT, 0x23)
+    vm.put_i(o, BETWEEN, 0x3B)
+    vm.put_i(o, MINUS, i32(minus_of(language)))
+    // Austria writes money with a point between the thousands, and numbers with a space.
+    vm.put_i(o, MONEY_POINT, if language == "de" and country == "AT" { 0x2C } else { unit(point) })
+    vm.put_i(o, MONEY_GROUP, if language == "de" and country == "AT" { 0xA0 } else { unit(group) })
+    let code = currency_of(country)
+    for (at, text) in [(INFINITE, String("∞")), (NOT_A_NUMBER, String("NaN")), (MONEY, symbol_in(code, language, country)), (MONEY_CODE, String(code)), (POWER, String(if language == "sv" { "×10^" } else { "E" }))] {
+        let t = vm.new_text(text.copy())
+        vm.put_r(o, at, t)
+    }
+}
+
+//@ java/text/DecimalFormatSymbols.<init>()V
+pub fn symbols_init(vm: mut Vm, this: Ref) ! Thrown {
+    let locale = try default_locale(mut vm)
+    try fill_symbols(mut vm, this, locale)
+}
+
+//@ java/text/DecimalFormatSymbols.<init>(Ljava/util/Locale;)V
+pub fn symbols_init_in(vm: mut Vm, this: Ref, locale: Ref) ! Thrown {
+    try fill_symbols(mut vm, this, locale)
+}
+
+//@ java/text/DecimalFormatSymbols.getInstance()Ljava/text/DecimalFormatSymbols;
+pub fn symbols_default(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try symbols_in(mut vm, locale)
+}
+
+//@ java/text/DecimalFormatSymbols.getInstance(Ljava/util/Locale;)Ljava/text/DecimalFormatSymbols;
+pub fn symbols_in(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(DECIMAL_FORMAT_SYMBOLS)
+    try fill_symbols(mut vm, o, locale)
+    return o
+}
+
+// A copy of an object with nothing but its fields, which each format has of its symbols.
+fn same_again(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(o)
+    let made = vm.new_object(class)
+    for i in 0..vm.classes[usize.wrap(class)].refs {
+        let v = vm.peek_r(o, i)
+        vm.put_r(made, i, v)
+    }
+    for i in 0..vm.classes[usize.wrap(class)].prims {
+        let v = vm.peek_l(o, i)
+        vm.put_l(made, i, v)
+    }
+    return made
+}
+
+//@ java/text/DecimalFormatSymbols.clone()Ljava/lang/Object;
+pub fn symbols_clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try same_again(mut vm, this)
+}
+
+fn symbol(vm: Vm, this: Ref, at: usize) -> u16 ! Thrown {
+    return u16.wrap(try vm.get_i(this, at))
+}
+
+//@ java/text/DecimalFormatSymbols.getZeroDigit()C
+pub fn get_zero(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, ZERO)
+}
+
+//@ java/text/DecimalFormatSymbols.setZeroDigit(C)V
+pub fn set_zero(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, ZERO, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getGroupingSeparator()C
+pub fn get_group(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, GROUP)
+}
+
+//@ java/text/DecimalFormatSymbols.setGroupingSeparator(C)V
+pub fn set_group(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, GROUP, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getDecimalSeparator()C
+pub fn get_point(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, POINT)
+}
+
+//@ java/text/DecimalFormatSymbols.setDecimalSeparator(C)V
+pub fn set_point(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, POINT, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getPerMill()C
+pub fn get_per_mille(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, PER_MILLE)
+}
+
+//@ java/text/DecimalFormatSymbols.setPerMill(C)V
+pub fn set_per_mille(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, PER_MILLE, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getPercent()C
+pub fn get_percent(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, PERCENT)
+}
+
+//@ java/text/DecimalFormatSymbols.setPercent(C)V
+pub fn set_percent(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, PERCENT, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getDigit()C
+pub fn get_digit(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, DIGIT)
+}
+
+//@ java/text/DecimalFormatSymbols.setDigit(C)V
+pub fn set_digit(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, DIGIT, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getPatternSeparator()C
+pub fn get_between(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, BETWEEN)
+}
+
+//@ java/text/DecimalFormatSymbols.setPatternSeparator(C)V
+pub fn set_between(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, BETWEEN, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getMinusSign()C
+pub fn get_minus(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, MINUS)
+}
+
+//@ java/text/DecimalFormatSymbols.setMinusSign(C)V
+pub fn set_minus(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, MINUS, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getMonetaryDecimalSeparator()C
+pub fn get_money_point(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, MONEY_POINT)
+}
+
+//@ java/text/DecimalFormatSymbols.setMonetaryDecimalSeparator(C)V
+pub fn set_money_point(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, MONEY_POINT, i32(c))
+}
+
+//@ java/text/DecimalFormatSymbols.getMonetaryGroupingSeparator()C
+pub fn get_money_group(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return try symbol(vm, this, MONEY_GROUP)
+}
+
+//@ java/text/DecimalFormatSymbols.setMonetaryGroupingSeparator(C)V
+pub fn set_money_group(vm: mut Vm, this: Ref, c: u16) ! Thrown {
+    try vm.set_i(this, MONEY_GROUP, i32(c))
+}
+
+fn set_symbol_text(vm: mut Vm, this: Ref, at: usize, text: Ref) ! Thrown {
+    try vm.not_null(text)
+    try vm.set_r(this, at, text)
+}
+
+//@ java/text/DecimalFormatSymbols.getInfinity()Ljava/lang/String;
+pub fn get_infinity(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, INFINITE)
+}
+
+//@ java/text/DecimalFormatSymbols.setInfinity(Ljava/lang/String;)V
+pub fn set_infinity(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_symbol_text(mut vm, this, INFINITE, text)
+}
+
+//@ java/text/DecimalFormatSymbols.getNaN()Ljava/lang/String;
+pub fn get_nan(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NOT_A_NUMBER)
+}
+
+//@ java/text/DecimalFormatSymbols.setNaN(Ljava/lang/String;)V
+pub fn set_nan(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_symbol_text(mut vm, this, NOT_A_NUMBER, text)
+}
+
+//@ java/text/DecimalFormatSymbols.getCurrencySymbol()Ljava/lang/String;
+pub fn get_money(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MONEY)
+}
+
+//@ java/text/DecimalFormatSymbols.setCurrencySymbol(Ljava/lang/String;)V
+pub fn set_money(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_symbol_text(mut vm, this, MONEY, text)
+}
+
+//@ java/text/DecimalFormatSymbols.getInternationalCurrencySymbol()Ljava/lang/String;
+pub fn get_money_code(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MONEY_CODE)
+}
+
+//@ java/text/DecimalFormatSymbols.setInternationalCurrencySymbol(Ljava/lang/String;)V
+pub fn set_money_code(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_symbol_text(mut vm, this, MONEY_CODE, text)
+}
+
+//@ java/text/DecimalFormatSymbols.getExponentSeparator()Ljava/lang/String;
+pub fn get_power(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, POWER)
+}
+
+//@ java/text/DecimalFormatSymbols.setExponentSeparator(Ljava/lang/String;)V
+pub fn set_power(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_symbol_text(mut vm, this, POWER, text)
+}
+
+//@ java/text/DecimalFormatSymbols.equals(Ljava/lang/Object;)Z
+pub fn symbols_equal(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, DECIMAL_FORMAT_SYMBOLS) {
+        return false
+    }
+    for i in 0..10usize {
+        if vm.peek_i(this, i) != vm.peek_i(other, i) {
+            return false
+        }
+    }
+    for i in 0..5usize {
+        if (try vm.text(vm.peek_r(this, i))) != (try vm.text(vm.peek_r(other, i))) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ java/text/DecimalFormatSymbols.hashCode()I
+pub fn symbols_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return ((try vm.get_i(this, ZERO)) * 37 + vm.peek_i(this, GROUP)) * 37 + vm.peek_i(this, POINT)
+}
+
+// Patterns.
+
+struct Shape {
+    prefix: String = ""
+    suffix: String = ""
+    minus_prefix: String = ""
+    minus_suffix: String = ""
+    least_whole: i32 = 0
+    most_whole: i32 = 2147483647
+    least_places: i32 = 0
+    most_places: i32 = 2147483647
+    group_size: i32 = 0
+    multiplier: i32 = 1
+    point_always: bool = false
+    power_digits: i32 = 0
+}
+
+/// A prefix or a suffix, and how far it goes. `ends` says which characters end it.
+struct Affix {
+    text: String
+    multiplier: i32
+    end: usize
+}
+
+fn wrong_pattern(vm: mut Vm, what: String, pattern: String) -> Thrown {
+    return illegal(mut vm, "{what} pattern \"{pattern}\"")
+}
+
+fn read_affix(vm: mut Vm, rs: List<rune>, from: usize, pattern: String, is_prefix: bool, in_second: bool) -> Affix ! Thrown {
+    var out = Affix { text: String(), multiplier: 1, end: from }
+    var quoted = false
+    while out.end < rs.len() {
+        let r = rs[out.end]
+        let next = if out.end + 1 < rs.len() { rs[out.end + 1] } else { ' ' }
+        out.end += 1
+        if r == '\'' {
+            if next == '\'' {
+                out.text.push('\'')
+                out.end += 1
+            } else {
+                quoted = not quoted
+            }
+            continue
+        }
+        if quoted {
+            out.text.push(r)
+            continue
+        }
+        match r {
+            '#' | '0' | ',' | '.' => {
+                if is_prefix {
+                    out.end -= 1
+                    return out
+                }
+                fail wrong_pattern(mut vm, "Unquoted special character '{r}' in", pattern)
+            },
+            ';' => {
+                if in_second {
+                    fail wrong_pattern(mut vm, "Unquoted special character '{r}' in", pattern)
+                }
+                out.end -= 1
+                return out
+            },
+            '-' => out.text.push(MINUS_MARK),
+            '\u{A4}' => {
+                if next == '\u{A4}' {
+                    out.end += 1
+                    out.text.push(CODE_MARK)
+                } else {
+                    out.text.push(MONEY_MARK)
+                }
+            },
+            '%' | '\u{2030}' => {
+                if out.multiplier != 1 {
+                    fail wrong_pattern(mut vm, "Too many percent/per mille characters in", pattern)
+                }
+                out.multiplier = if r == '%' { 100 } else { 1000 }
+                out.text.push(if r == '%' { PERCENT_MARK } else { PER_MILLE_MARK })
+            },
+            _ => out.text.push(r),
+        }
+    }
+    if quoted {
+        fail wrong_pattern(mut vm, "Malformed", pattern)
+    }
+    return out
+}
+
+fn read_pattern(vm: mut Vm, pattern: String) -> Shape ! Thrown {
+    var rs: List<rune> = []
+    for r in pattern.runes() {
+        rs.push(r)
+    }
+    var s = Shape()
+    if rs.is_empty() {
+        s.minus_prefix.push(MINUS_MARK)
+        return s
+    }
+    let first = try read_affix(mut vm, rs, 0, pattern, true, false)
+    s.prefix = first.text.copy()
+    s.multiplier = first.multiplier
+    // The number: its hashes before the zeros, the zeros, and the hashes after them.
+    var before = 0
+    var zeros = 0
+    var after = 0
+    var point = -1
+    var group = -1
+    var at = first.end
+    while at < rs.len() {
+        let r = rs[at]
+        if r == '#' {
+            if zeros > 0 {
+                after += 1
+            } else {
+                before += 1
+            }
+        } else if r == '0' {
+            if after > 0 {
+                fail wrong_pattern(mut vm, "Unexpected '0' in", pattern)
+            }
+            zeros += 1
+        } else if r == ',' {
+            group = 0
+            at += 1
+            continue
+        } else if r == '.' {
+            if point >= 0 {
+                fail wrong_pattern(mut vm, "Multiple decimal separators in", pattern)
+            }
+            point = before + zeros + after
+            at += 1
+            continue
+        } else {
+            break
+        }
+        if group >= 0 and point < 0 {
+            group += 1
+        }
+        at += 1
+    }
+    if at < rs.len() and rs[at] == 'E' and before + zeros + after > 0 {
+        at += 1
+        while at < rs.len() and rs[at] == '0' {
+            s.power_digits += 1
+            at += 1
+        }
+        if before + zeros < 1 or s.power_digits < 1 {
+            fail wrong_pattern(mut vm, "Malformed exponential", pattern)
+        }
+    }
+    let last = try read_affix(mut vm, rs, at, pattern, false, false)
+    s.suffix = last.text.copy()
+    if last.multiplier != 1 {
+        if s.multiplier != 1 {
+            fail wrong_pattern(mut vm, "Too many percent/per mille characters in", pattern)
+        }
+        s.multiplier = last.multiplier
+    }
+    // Without a zero, the last hash before the point counts as one, or else the first after it.
+    if zeros == 0 and before > 0 and point >= 0 {
+        let whole = point.max(1)
+        after = before - whole
+        before = whole - 1
+        zeros = 1
+    }
+    if (point < 0 and after > 0) or (point >= 0 and (point < before or point > before + zeros)) or group == 0 {
+        fail wrong_pattern(mut vm, "Malformed", pattern)
+    }
+    let digits = before + zeros + after
+    if digits > 0 {
+        let whole = if point >= 0 { point } else { digits }
+        s.least_whole = whole - before
+        s.most_whole = if s.power_digits > 0 { before + s.least_whole } else { 2147483647 }
+        s.most_places = if point >= 0 { digits - point } else { 0 }
+        s.least_places = if point >= 0 { before + zeros - point } else { 0 }
+        s.point_always = point == 0 or point == digits
+    }
+    s.group_size = group.max(0)
+    // The other half only says how a negative number starts and ends.
+    if last.end < rs.len() {
+        let other = try read_affix(mut vm, rs, last.end + 1, pattern, true, true)
+        var skip = other.end
+        while skip < rs.len() and (rs[skip] == '#' or rs[skip] == '0' or rs[skip] == ',' or rs[skip] == '.') {
+            skip += 1
+        }
+        if s.power_digits > 0 and skip < rs.len() and rs[skip] == 'E' {
+            skip += 1
+            while skip < rs.len() and rs[skip] == '0' {
+                skip += 1
+            }
+        }
+        let end = try read_affix(mut vm, rs, skip, pattern, false, true)
+        s.minus_prefix = other.text.copy()
+        s.minus_suffix = end.text.copy()
+    }
+    if last.end >= rs.len() or (s.minus_prefix == s.prefix and s.minus_suffix == s.suffix) {
+        s.minus_prefix = String()
+        s.minus_prefix.push(MINUS_MARK)
+        let same = s.prefix.copy()
+        s.minus_prefix.push_str(same)
+        s.minus_suffix = s.suffix.copy()
+    }
+    return s
+}
+
+fn apply(vm: mut Vm, this: Ref, pattern: String) ! Thrown {
+    let s = try read_pattern(mut vm, pattern)
+    for (at, v) in [(GROUPED, if s.group_size > 0 { 1 } else { 0 }), (MOST_WHOLE, s.most_whole), (LEAST_WHOLE, s.least_whole), (MOST_PLACES, s.most_places), (LEAST_PLACES, s.least_places), (GROUP_SIZE, s.group_size), (MULTIPLIER, s.multiplier), (POINT_ALWAYS, if s.point_always { 1 } else { 0 }), (POWER_DIGITS, s.power_digits)] {
+        vm.put_i(this, at, v)
+    }
+    for (at, text) in [(PREFIX, s.prefix.copy()), (SUFFIX, s.suffix.copy()), (MINUS_PREFIX, s.minus_prefix.copy()), (MINUS_SUFFIX, s.minus_suffix.copy())] {
+        let t = vm.new_text(text.copy())
+        vm.put_r(this, at, t)
+    }
+}
+
+fn set_up(vm: mut Vm, this: Ref, pattern: String, with: Ref) ! Thrown {
+    let own_symbols = try same_again(mut vm, with)
+    vm.put_r(this, SYMBOLS, own_symbols)
+    vm.put_i(this, MODE, HALF_EVEN)
+    try apply(mut vm, this, pattern)
+}
+
+//@ java/text/DecimalFormat.<init>()V
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    let with = try symbols_default(mut vm)
+    try set_up(mut vm, this, "#,##0.###", with)
+}
+
+//@ java/text/DecimalFormat.<init>(Ljava/lang/String;)V
+pub fn init_pattern(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    let with = try symbols_default(mut vm)
+    let text = try vm.text(pattern)
+    try set_up(mut vm, this, text, with)
+}
+
+//@ java/text/DecimalFormat.<init>(Ljava/lang/String;Ljava/text/DecimalFormatSymbols;)V
+pub fn init_symbols(vm: mut Vm, this: Ref, pattern: Ref, with: Ref) ! Thrown {
+    try vm.not_null(with)
+    let text = try vm.text(pattern)
+    try set_up(mut vm, this, text, with)
+}
+
+//@ java/text/DecimalFormat.applyPattern(Ljava/lang/String;)V
+pub fn apply_pattern(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(pattern)
+    try apply(mut vm, this, text)
+}
+
+// `NumberFormat`'s own.
+
+fn made_in(vm: mut Vm, locale: Ref, pattern: String) -> Ref ! Thrown {
+    let with = try symbols_in(mut vm, locale)
+    let o = vm.new_object(DECIMAL_FORMAT)
+    try set_up(mut vm, o, pattern, with)
+    return o
+}
+
+//@ java/text/NumberFormat.<init>()V
+pub fn number_format_init(vm: mut Vm, this: Ref) {
+    for (at, v) in [(GROUPED, 1), (MOST_WHOLE, 40), (LEAST_WHOLE, 1), (MOST_PLACES, 3)] {
+        vm.put_i(this, at, v)
+    }
+}
+
+//@ java/text/NumberFormat.getInstance()Ljava/text/NumberFormat;
+//@ java/text/NumberFormat.getNumberInstance()Ljava/text/NumberFormat;
+pub fn number_instance(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try number_instance_in(mut vm, locale)
+}
+
+//@ java/text/NumberFormat.getInstance(Ljava/util/Locale;)Ljava/text/NumberFormat;
+//@ java/text/NumberFormat.getNumberInstance(Ljava/util/Locale;)Ljava/text/NumberFormat;
+pub fn number_instance_in(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    return try made_in(mut vm, locale, "#,##0.###")
+}
+
+//@ java/text/NumberFormat.getIntegerInstance()Ljava/text/NumberFormat;
+pub fn integer_instance(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try integer_instance_in(mut vm, locale)
+}
+
+//@ java/text/NumberFormat.getIntegerInstance(Ljava/util/Locale;)Ljava/text/NumberFormat;
+pub fn integer_instance_in(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let o = try made_in(mut vm, locale, "#,##0.###")
+    vm.put_i(o, MOST_PLACES, 0)
+    vm.put_i(o, POINT_ALWAYS, 0)
+    vm.put_i(o, WHOLE_ONLY, 1)
+    return o
+}
+
+//@ java/text/NumberFormat.getPercentInstance()Ljava/text/NumberFormat;
+pub fn percent_instance(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try percent_instance_in(mut vm, locale)
+}
+
+//@ java/text/NumberFormat.getPercentInstance(Ljava/util/Locale;)Ljava/text/NumberFormat;
+pub fn percent_instance_in(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let gap = match try language_of(vm, locale) {
+        "de" | "es" | "sv" | "nb" | "no" | "nn" | "da" | "fi" | "cs" | "sk" | "ru" | "uk" | "sl" | "lt" | "ro" | "be" => "\u{A0}",
+        "fr" => "\u{202F}",
+        _ => "",
+    }
+    if (try language_of(vm, locale)) == "tr" {
+        return try made_in(mut vm, locale, "%#,##0")
+    }
+    return try made_in(mut vm, locale, "#,##0{gap}%")
+}
+
+//@ java/text/NumberFormat.getCurrencyInstance()Ljava/text/NumberFormat;
+pub fn money_instance(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try money_instance_in(mut vm, locale)
+}
+
+//@ java/text/NumberFormat.getCurrencyInstance(Ljava/util/Locale;)Ljava/text/NumberFormat;
+pub fn money_instance_in(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let country = try country_of(vm, locale)
+    let places = places_of(currency_of(country))
+    let number = if places == 0 { "#,##0" } else { "#,##0.00" }
+    let pattern = match try language_of(vm, locale) {
+        "en" | "ja" | "ko" | "zh" | "th" | "tr" => "\u{A4}{number}",
+        "" => "\u{A4}\u{A0}{number}",
+        "pt" => if country == "PT" { "{number}\u{A0}\u{A4}" } else { "\u{A4}\u{A0}{number}" },
+        "nl" => "\u{A4}\u{A0}{number};\u{A4}\u{A0}-{number}",
+        "de" => if country == "AT" { "\u{A4}\u{A0}{number}" } else if country == "CH" { "\u{A4}\u{A0}{number};\u{A4}-{number}" } else { "{number}\u{A0}\u{A4}" },
+        "es" => if country == "MX" or country == "US" { "\u{A4}{number}" } else { "{number}\u{A0}\u{A4}" },
+        _ => "{number}\u{A0}\u{A4}",
+    }
+    return try made_in(mut vm, locale, pattern)
+}
+
+// Settings.
+
+fn setting(vm: Vm, this: Ref, at: usize) -> i32 ! Thrown {
+    return try vm.get_i(this, at)
+}
+
+//@ java/text/NumberFormat.isGroupingUsed()Z
+pub fn is_grouped(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try setting(vm, this, GROUPED)) != 0
+}
+
+//@ java/text/NumberFormat.setGroupingUsed(Z)V
+pub fn set_grouped(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try vm.set_i(this, GROUPED, if v { 1 } else { 0 })
+}
+
+//@ java/text/NumberFormat.isParseIntegerOnly()Z
+pub fn is_whole_only(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try setting(vm, this, WHOLE_ONLY)) != 0
+}
+
+//@ java/text/NumberFormat.setParseIntegerOnly(Z)V
+pub fn set_whole_only(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try vm.set_i(this, WHOLE_ONLY, if v { 1 } else { 0 })
+}
+
+//@ java/text/NumberFormat.getMaximumIntegerDigits()I
+pub fn get_most_whole(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try setting(vm, this, MOST_WHOLE)
+}
+
+//@ java/text/NumberFormat.getMinimumIntegerDigits()I
+pub fn get_least_whole(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try setting(vm, this, LEAST_WHOLE)
+}
+
+//@ java/text/NumberFormat.getMaximumFractionDigits()I
+pub fn get_most_places(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try setting(vm, this, MOST_PLACES)
+}
+
+//@ java/text/NumberFormat.getMinimumFractionDigits()I
+pub fn get_least_places(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try setting(vm, this, LEAST_PLACES)
+}
+
+// The least can't be over the most, so setting one can move the other.
+fn set_most(vm: mut Vm, this: Ref, most: usize, least: usize, n: i32) ! Thrown {
+    let to = n.max(0)
+    try vm.set_i(this, most, to)
+    if vm.peek_i(this, least) > to {
+        vm.put_i(this, least, to)
+    }
+}
+
+fn set_least(vm: mut Vm, this: Ref, most: usize, least: usize, n: i32) ! Thrown {
+    let to = n.max(0)
+    try vm.set_i(this, least, to)
+    if vm.peek_i(this, most) < to {
+        vm.put_i(this, most, to)
+    }
+}
+
+//@ java/text/NumberFormat.setMaximumIntegerDigits(I)V
+pub fn set_most_whole(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try set_most(mut vm, this, MOST_WHOLE, LEAST_WHOLE, n)
+}
+
+//@ java/text/NumberFormat.setMinimumIntegerDigits(I)V
+pub fn set_least_whole(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try set_least(mut vm, this, MOST_WHOLE, LEAST_WHOLE, n)
+}
+
+//@ java/text/NumberFormat.setMaximumFractionDigits(I)V
+pub fn set_most_places(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try set_most(mut vm, this, MOST_PLACES, LEAST_PLACES, n)
+}
+
+//@ java/text/NumberFormat.setMinimumFractionDigits(I)V
+pub fn set_least_places(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try set_least(mut vm, this, MOST_PLACES, LEAST_PLACES, n)
+}
+
+//@ java/text/NumberFormat.getRoundingMode()Ljava/math/RoundingMode;
+pub fn get_mode(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let mode = try setting(vm, this, MODE)
+    return mode_at(mut vm, mode)
+}
+
+//@ java/text/NumberFormat.setRoundingMode(Ljava/math/RoundingMode;)V
+pub fn set_mode(vm: mut Vm, this: Ref, mode: Ref) ! Thrown {
+    let to = try mode_of(vm, mode)
+    try vm.set_i(this, MODE, to)
+}
+
+//@ java/text/DecimalFormat.getGroupingSize()I
+pub fn get_group_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try setting(vm, this, GROUP_SIZE)
+}
+
+//@ java/text/DecimalFormat.setGroupingSize(I)V
+pub fn set_group_size(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    if n < 0 or n > 127 {
+        fail illegal(mut vm, "newValue is out of valid range. value: {n}")
+    }
+    try vm.set_i(this, GROUP_SIZE, n)
+}
+
+//@ java/text/DecimalFormat.getMultiplier()I
+pub fn get_multiplier(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try setting(vm, this, MULTIPLIER)
+}
+
+//@ java/text/DecimalFormat.setMultiplier(I)V
+pub fn set_multiplier(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try vm.set_i(this, MULTIPLIER, n)
+}
+
+//@ java/text/DecimalFormat.isDecimalSeparatorAlwaysShown()Z
+pub fn is_point_always(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try setting(vm, this, POINT_ALWAYS)) != 0
+}
+
+//@ java/text/DecimalFormat.setDecimalSeparatorAlwaysShown(Z)V
+pub fn set_point_always(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try vm.set_i(this, POINT_ALWAYS, if v { 1 } else { 0 })
+}
+
+//@ java/text/DecimalFormat.isParseBigDecimal()Z
+pub fn is_as_decimal(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try setting(vm, this, AS_DECIMAL)) != 0
+}
+
+//@ java/text/DecimalFormat.setParseBigDecimal(Z)V
+pub fn set_as_decimal(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try vm.set_i(this, AS_DECIMAL, if v { 1 } else { 0 })
+}
+
+//@ java/text/DecimalFormat.getDecimalFormatSymbols()Ljava/text/DecimalFormatSymbols;
+pub fn get_symbols(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let with = try vm.get_r(this, SYMBOLS)
+    return try same_again(mut vm, with)
+}
+
+//@ java/text/DecimalFormat.setDecimalFormatSymbols(Ljava/text/DecimalFormatSymbols;)V
+pub fn set_symbols(vm: mut Vm, this: Ref, with: Ref) ! Thrown {
+    try vm.not_null(this)
+    // Java ignores what a null does here.
+    if with == NULL {
+        return
+    }
+    let own_symbols = try same_again(mut vm, with)
+    vm.put_r(this, SYMBOLS, own_symbols)
+}
+
+fn affix_text(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
+    let given = try vm.text(try vm.get_r(this, at))
+    let signs = try signs_of(vm, this)
+    return vm.new_text(signs.expand(given))
+}
+
+//@ java/text/DecimalFormat.getPositivePrefix()Ljava/lang/String;
+pub fn get_prefix(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try affix_text(mut vm, this, PREFIX)
+}
+
+//@ java/text/DecimalFormat.getPositiveSuffix()Ljava/lang/String;
+pub fn get_suffix(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try affix_text(mut vm, this, SUFFIX)
+}
+
+//@ java/text/DecimalFormat.getNegativePrefix()Ljava/lang/String;
+pub fn get_minus_prefix(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try affix_text(mut vm, this, MINUS_PREFIX)
+}
+
+//@ java/text/DecimalFormat.getNegativeSuffix()Ljava/lang/String;
+pub fn get_minus_suffix(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try affix_text(mut vm, this, MINUS_SUFFIX)
+}
+
+fn set_affix(vm: mut Vm, this: Ref, at: usize, text: Ref) ! Thrown {
+    try vm.not_null(text)
+    try vm.set_r(this, at, text)
+}
+
+//@ java/text/DecimalFormat.setPositivePrefix(Ljava/lang/String;)V
+pub fn set_prefix(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_affix(mut vm, this, PREFIX, text)
+}
+
+//@ java/text/DecimalFormat.setPositiveSuffix(Ljava/lang/String;)V
+pub fn set_suffix(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_affix(mut vm, this, SUFFIX, text)
+}
+
+//@ java/text/DecimalFormat.setNegativePrefix(Ljava/lang/String;)V
+pub fn set_minus_prefix(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_affix(mut vm, this, MINUS_PREFIX, text)
+}
+
+//@ java/text/DecimalFormat.setNegativeSuffix(Ljava/lang/String;)V
+pub fn set_minus_suffix(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try set_affix(mut vm, this, MINUS_SUFFIX, text)
+}
+
+//@ java/text/NumberFormat.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let made = try same_again(mut vm, this)
+    if vm.is_a(this, DECIMAL_FORMAT) {
+        let own_symbols = try get_symbols(mut vm, this)
+        vm.put_r(made, SYMBOLS, own_symbols)
+    }
+    return made
+}
+
+// An affix as a pattern has it, with quotes around what would mean something there.
+fn as_pattern(affix: String) -> String {
+    var out = String()
+    for r in affix.runes() {
+        match r {
+            MINUS_MARK => out.push('-'),
+            PERCENT_MARK => out.push('%'),
+            PER_MILLE_MARK => out.push('\u{2030}'),
+            MONEY_MARK => out.push('\u{A4}'),
+            CODE_MARK => out.push_str("\u{A4}\u{A4}"),
+            '\'' => out.push_str("''"),
+            '#' | '0' | ',' | '.' | ';' | '-' | '%' | '\u{2030}' | '\u{A4}' => out.push_str("'{r}'"),
+            _ => out.push(r),
+        }
+    }
+    return out
+}
+
+//@ java/text/DecimalFormat.toPattern()Ljava/lang/String;
+pub fn to_pattern(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let prefix = try vm.text(try vm.get_r(this, PREFIX))
+    let suffix = try vm.text(vm.peek_r(this, SUFFIX))
+    let minus_prefix = try vm.text(vm.peek_r(this, MINUS_PREFIX))
+    let minus_suffix = try vm.text(vm.peek_r(this, MINUS_SUFFIX))
+    let least = vm.peek_i(this, LEAST_WHOLE)
+    let size = vm.peek_i(this, GROUP_SIZE)
+    let is_split = vm.peek_i(this, GROUPED) != 0 and size > 0
+    let power = vm.peek_i(this, POWER_DIGITS)
+    let whole = if power > 0 { vm.peek_i(this, MOST_WHOLE) } else { (if is_split { size } else { 0 }).max(least) + 1 }
+    var number = String()
+    for k in 0..whole {
+        let i = whole - k
+        if i != whole and is_split and i % size == 0 {
+            number.push(',')
+        }
+        number.push(if i <= least { '0' } else { '#' })
+    }
+    let most = vm.peek_i(this, MOST_PLACES)
+    if most > 0 or vm.peek_i(this, POINT_ALWAYS) != 0 {
+        number.push('.')
+    }
+    for i in 0..most.min(340) {
+        number.push(if i < vm.peek_i(this, LEAST_PLACES) { '0' } else { '#' })
+    }
+    if power > 0 {
+        number.push_str("E{"0".repeat(usize.wrap(power))}")
+    }
+    var out = "{as_pattern(prefix)}{number}{as_pattern(suffix)}"
+    var usual = String()
+    usual.push(MINUS_MARK)
+    usual.push_str(prefix)
+    if minus_prefix != usual or minus_suffix != suffix {
+        out.push_str(";{as_pattern(minus_prefix)}{number}{as_pattern(minus_suffix)}")
+    }
+    return vm.new_text(out)
+}
+
+// Writing.
+
+/// The symbols, ready to write with.
+struct Signs {
+    zero: u32
+    group: String
+    point: String
+    percent: String
+    per_mille: String
+    minus: String
+    money: String
+    code: String
+    infinite: String
+    not_a_number: String
+    power: String
+}
+
+fn letter(vm: Vm, o: Ref, at: usize) -> String {
+    var out = String()
+    out.push(rune.try_from(vm.peek_i(o, at)) ?? '?')
+    return out
+}
+
+fn signs_of(vm: Vm, this: Ref) -> Signs ! Thrown {
+    let s = try vm.get_r(this, SYMBOLS)
+    // A pattern with a currency has separators of its own.
+    var with_money = false
+    for at in [PREFIX, SUFFIX, MINUS_PREFIX, MINUS_SUFFIX] {
+        let t = try vm.text(vm.peek_r(this, at))
+        for r in t.runes() {
+            with_money = with_money or r == MONEY_MARK or r == CODE_MARK
+        }
+    }
+    return Signs {
+        zero: u32.wrap(vm.peek_i(s, ZERO)),
+        group: letter(vm, s, if with_money { MONEY_GROUP } else { GROUP }),
+        point: letter(vm, s, if with_money { MONEY_POINT } else { POINT }),
+        percent: letter(vm, s, PERCENT),
+        per_mille: letter(vm, s, PER_MILLE),
+        minus: letter(vm, s, MINUS),
+        money: try vm.text(vm.peek_r(s, MONEY)),
+        code: try vm.text(vm.peek_r(s, MONEY_CODE)),
+        infinite: try vm.text(vm.peek_r(s, INFINITE)),
+        not_a_number: try vm.text(vm.peek_r(s, NOT_A_NUMBER)),
+        power: try vm.text(vm.peek_r(s, POWER)),
+    }
+}
+
+impl Signs {
+    fn expand(self, affix: String) -> String {
+        var out = String()
+        for r in affix.runes() {
+            match r {
+                MINUS_MARK => out.push_str(self.minus),
+                PERCENT_MARK => out.push_str(self.percent),
+                PER_MILLE_MARK => out.push_str(self.per_mille),
+                MONEY_MARK => out.push_str(self.money),
+                CODE_MARK => out.push_str(self.code),
+                _ => out.push(r),
+            }
+        }
+        return out
+    }
+
+    fn digit(self, d: u8) -> rune {
+        return rune.try_from(self.zero + u32(d)) ?? '?'
+    }
+}
+
+/// What's written, in `digits` with the point after `point` of them, as `java.decimal` has it. A
+/// `double` says where it is against its digits, which decides a tie.
+struct Figures {
+    digits: List<u8>
+    point: i32
+    negative: bool
+    real: f64?
+}
+
+fn figures_of_whole(n: BigInt, scale: i32) -> Figures {
+    var digits = "{n.abs()}".to_bytes().map(|b| b - 48)
+    let point = i32.wrap(digits.len()) - scale
+    while not digits.is_empty() and digits[digits.len() - 1] == 0 {
+        _ = digits.pop()
+    }
+    let from = if digits.is_empty() { 0 } else { point }
+    return Figures { digits: digits, point: from, negative: n.is_negative(), real: none }
+}
+
+fn figures_of_real(v: f64, negative: bool) -> Figures {
+    let size = v.abs()
+    let (digits, point) = digits_of(size)
+    return Figures { digits: digits, point: point, negative: negative, real: some(size) }
+}
+
+impl Figures {
+    // Whether cutting the digits at `at` rounds them up.
+    fn goes_up(self, vm: mut Vm, at: usize, mode: i32) -> bool ! Thrown {
+        var rest = false
+        for i in at..self.digits.len() {
+            rest = rest or self.digits[i] != 0
+        }
+        if not rest {
+            return false
+        }
+        match mode {
+            UP => return true,
+            DOWN => return false,
+            CEILING => return not self.negative,
+            FLOOR => return self.negative,
+            HALF_UP | HALF_DOWN | HALF_EVEN => {},
+            _ => fail vm.raise(ARITHMETIC_EXCEPTION, "Rounding needed with the rounding mode being set to RoundingMode.UNNECESSARY"),
+        }
+        if self.digits[at] != 5 {
+            return self.digits[at] > 5
+        }
+        for i in at + 1..self.digits.len() {
+            if self.digits[i] != 0 {
+                return true
+            }
+        }
+        // Halfway by its digits. What the `double` is exactly may not be.
+        let against = if let v = self.real { compare_exact(v, self.digits, self.point) } else { 0 }
+        if against != 0 {
+            return against > 0
+        }
+        return mode == HALF_UP or (mode == HALF_EVEN and at > 0 and self.digits[at - 1] % 2 == 1)
+    }
+
+    fn cut(mut self, vm: mut Vm, to: i64, mode: i32) ! Thrown {
+        if to >= i64.wrap(self.digits.len()) {
+            return
+        }
+        // Less than a tenth of the last place is nothing, whichever way it's rounded.
+        if to < 0 {
+            self.digits.clear()
+            self.point = 0
+            return
+        }
+        let at = usize.wrap(to)
+        let up = try self.goes_up(mut vm, at, mode)
+        self.digits.truncate(at)
+        if up {
+            while let last = self.digits.pop() {
+                if last < 9 {
+                    self.digits.push(last + 1)
+                    return
+                }
+            }
+            self.digits.push(1)
+            self.point += 1
+            return
+        }
+        while not self.digits.is_empty() and self.digits[self.digits.len() - 1] == 0 {
+            _ = self.digits.pop()
+        }
+        if self.digits.is_empty() {
+            self.point = 0
+        }
+    }
+
+    fn at(self, i: i32) -> u8 {
+        return if i >= 0 and i < i32.wrap(self.digits.len()) { self.digits[usize.wrap(i)] } else { 0 }
+    }
+}
+
+/// The text of a number, and where its whole part ends.
+struct Line {
+    text: String
+    whole_end: usize
+    start: usize
+    end: usize
+}
+
+fn write_number(vm: mut Vm, this: Ref, given: own Figures) -> Line ! Thrown {
+    let signs = try signs_of(vm, this)
+    var f = given
+    let mode = vm.peek_i(this, MODE)
+    // Java writes no more than a double can have.
+    let most_whole = vm.peek_i(this, MOST_WHOLE).min(if f.real != none { 309 } else { 2147483647 })
+    let least_whole = vm.peek_i(this, LEAST_WHOLE).min(most_whole)
+    let most_places = vm.peek_i(this, MOST_PLACES).min(if f.real != none { 340 } else { 2147483647 })
+    let least_places = vm.peek_i(this, LEAST_PLACES).min(most_places)
+    let power = vm.peek_i(this, POWER_DIGITS)
+    var limit: i64 = 0
+    if power > 0 {
+        limit = i64(most_whole) + i64(most_places)
+    } else {
+        limit = i64(f.point) + i64(most_places)
+    }
+    try f.cut(mut vm, limit, mode)
+    let point_always = vm.peek_i(this, POINT_ALWAYS) != 0
+    var line = Line { text: signs.expand(try vm.text(vm.peek_r(this, if f.negative { MINUS_PREFIX } else { PREFIX }))), whole_end: 0, start: 0, end: 0 }
+    line.start = line.text.len()
+    if power > 0 {
+        write_power(f, signs, (least_whole, most_whole), least_places, point_always, power, mut line)
+    } else {
+        let size = if vm.peek_i(this, GROUPED) != 0 { vm.peek_i(this, GROUP_SIZE) } else { 0 }
+        // Digits past the most are left out from the front.
+        let whole = f.point.max(least_whole).min(most_whole)
+        for k in 0..whole {
+            let place = whole - 1 - k
+            line.text.push(signs.digit(f.at(f.point - 1 - place)))
+            if size > 0 and place > 0 and place % size == 0 {
+                line.text.push_str(signs.group)
+            }
+        }
+        let left = i32.wrap(f.digits.len()) - f.point
+        let has_places = least_places > 0 or (left > 0 and not f.digits.is_empty())
+        if whole <= 0 and not has_places {
+            line.text.push(signs.digit(0))
+        }
+        line.whole_end = line.text.len()
+        if point_always or has_places {
+            line.text.push_str(signs.point)
+        }
+        if has_places {
+            for i in 0..least_places.max(left.min(most_places)) {
+                line.text.push(signs.digit(f.at(f.point + i)))
+            }
+        }
+    }
+    line.end = line.text.len()
+    line.text.push_str(signs.expand(try vm.text(vm.peek_r(this, if f.negative { MINUS_SUFFIX } else { SUFFIX }))))
+    return line
+}
+
+// A number with a power of ten. When the pattern has more places for whole digits than it needs, the
+// power goes by that many.
+fn write_power(f: Figures, signs: Signs, whole: (i32, i32), least_places: i32, point_always: bool, power: i32, line: mut Line) {
+    let (least, most) = whole
+    let by_steps = most > 1 and most > least
+    let is_zero = f.digits.is_empty()
+    var e = 0
+    if not is_zero {
+        e = if by_steps { (f.point - 1).floor_div(most) * most } else { f.point - least }
+    }
+    let shown_whole = if is_zero { if by_steps { 1 } else { least } } else { f.point - e }
+    let count = i32.wrap(f.digits.len()).max((least + least_places).max(shown_whole))
+    line.whole_end = line.text.len()
+    for i in 0..count {
+        if i == shown_whole {
+            line.whole_end = line.text.len()
+            line.text.push_str(signs.point)
+        }
+        line.text.push(signs.digit(f.at(i)))
+    }
+    if count == shown_whole {
+        line.whole_end = line.text.len()
+        if point_always {
+            line.text.push_str(signs.point)
+        }
+    }
+    line.text.push_str(signs.power)
+    if e < 0 {
+        line.text.push_str(signs.minus)
+    }
+    let digits = "{e.abs()}"
+    for _ in i32.wrap(digits.len())..power {
+        line.text.push(signs.digit(0))
+    }
+    for b in digits.to_bytes() {
+        line.text.push(signs.digit(b - 48))
+    }
+}
+
+fn special(vm: Vm, this: Ref, v: f64) -> Line ! Thrown {
+    let signs = try signs_of(vm, this)
+    if v.is_nan() {
+        return Line { text: signs.not_a_number.copy(), whole_end: signs.not_a_number.len(), start: 0, end: signs.not_a_number.len() }
+    }
+    let negative = (v < 0.0) != (vm.peek_i(this, MULTIPLIER) < 0)
+    let prefix = signs.expand(try vm.text(vm.peek_r(this, if negative { MINUS_PREFIX } else { PREFIX })))
+    let suffix = signs.expand(try vm.text(vm.peek_r(this, if negative { MINUS_SUFFIX } else { SUFFIX })))
+    let end = prefix.len() + signs.infinite.len()
+    return Line { text: "{prefix}{signs.infinite}{suffix}", whole_end: end, start: prefix.len(), end: end }
+}
+
+fn line_of_double(vm: mut Vm, this: Ref, v: f64) -> Line ! Thrown {
+    try vm.not_null(this)
+    if not v.is_finite() {
+        return try special(vm, this, v)
+    }
+    let by = vm.peek_i(this, MULTIPLIER)
+    let is_negative = (v.to_bits() >> 63 != 0) != (by < 0)
+    let times = if by == 1 { v } else { v * f64(by) }
+    if not times.is_finite() {
+        return try special(vm, this, times)
+    }
+    return try write_number(mut vm, this, figures_of_real(times, is_negative))
+}
+
+fn line_of_long(vm: mut Vm, this: Ref, v: i64) -> Line ! Thrown {
+    try vm.not_null(this)
+    let n = BigInt.from(v) * vm.peek_i(this, MULTIPLIER)
+    return try write_number(mut vm, this, figures_of_whole(n, 0))
+}
+
+fn line_of_decimal(vm: mut Vm, this: Ref, d: Decimal) -> Line ! Thrown {
+    try vm.not_null(this)
+    let n = d.n * vm.peek_i(this, MULTIPLIER)
+    return try write_number(mut vm, this, figures_of_whole(n, d.scale))
+}
+
+// What a `Number` holds. A box that isn't whole is what its double is.
+fn number_in(vm: mut Vm, number: Ref) -> Found ! Thrown {
+    if not vm.is_a(number, NUMBER) {
+        fail illegal(mut vm, "Cannot format given Object as a Number")
+    }
+    return match vm.class_at(number) {
+        LONG | INTEGER | SHORT | BYTE | ATOMIC_INTEGER | ATOMIC_LONG => Found.Whole(vm.peek_l(number, 0)),
+        BIG_INTEGER => Found.Exact(Decimal { n: try held(vm, number), scale: 0 }),
+        BIG_DECIMAL => Found.Exact(try decimal_of(vm, number)),
+        _ => Found.Real(try double_value(vm, number)),
+    }
+}
+
+// The line for any `Number`.
+fn line_of(vm: mut Vm, this: Ref, number: Ref) -> Line ! Thrown {
+    let v = try number_in(mut vm, number)
+    if vm.is_a(this, COMPACT_NUMBER_FORMAT) {
+        let text = match v {
+            Whole(n) => try compact(mut vm, this, Decimal { n: BigInt.from(n), scale: 0 }),
+            Real(d) => try compact_double(mut vm, this, d),
+            Exact(d) => try compact(mut vm, this, d),
+        }
+        return Line { text: text, whole_end: 0, start: 0, end: 0 }
+    }
+    return match v {
+        Whole(n) => try line_of_long(mut vm, this, n),
+        Real(d) => try line_of_double(mut vm, this, d),
+        Exact(d) => try line_of_decimal(mut vm, this, d),
+    }
+}
+
+//@ java/text/NumberFormat.format(D)Ljava/lang/String;
+pub fn format_double(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
+    let line = try line_of_double(mut vm, this, v)
+    return vm.new_text(line.text)
+}
+
+//@ java/text/NumberFormat.format(J)Ljava/lang/String;
+pub fn format_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    let line = try line_of_long(mut vm, this, v)
+    return vm.new_text(line.text)
+}
+
+/// The text of a `Number` in a format.
+//@ java/text/NumberFormat.format(Ljava/lang/Object;)Ljava/lang/String;
+pub fn format_number(vm: mut Vm, this: Ref, number: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let line = try line_of(mut vm, this, number)
+    return vm.new_text(line.text)
+}
+
+// Adds a line to a `StringBuffer`, and tells a `FieldPosition` where the part it asks for is.
+fn add_line(vm: mut Vm, line: Line, out: Ref, position: Ref) -> Ref ! Thrown {
+    try vm.not_null(position)
+    let had = try units_in(vm, out)
+    let (from, to) = match vm.peek_i(position, FIELD) {
+        0 => (line.start, line.whole_end),
+        1 => (line.whole_end.max(line.start) + (if line.whole_end < line.end { 1usize } else { 0 }), line.end),
+        _ => (0usize, 0usize),
+    }
+    if to > from and line.text.len() >= to {
+        vm.put_i(position, BEGIN, had + i32.wrap(line.text[..from].utf16_len()))
+        vm.put_i(position, END, had + i32.wrap(line.text[..to].utf16_len()))
+    }
+    try append_to(mut vm, out, Str.new(line.text.copy()))
+    return out
+}
+
+fn units_in(vm: Vm, builder: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.text(builder)).utf16_len())
+}
+
+//@ java/text/NumberFormat.format(DLjava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+pub fn format_double_to(vm: mut Vm, this: Ref, v: f64, out: Ref, position: Ref) -> Ref ! Thrown {
+    let line = try line_of_double(mut vm, this, v)
+    return try add_line(mut vm, line, out, position)
+}
+
+//@ java/text/NumberFormat.format(JLjava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+pub fn format_long_to(vm: mut Vm, this: Ref, v: i64, out: Ref, position: Ref) -> Ref ! Thrown {
+    let line = try line_of_long(mut vm, this, v)
+    return try add_line(mut vm, line, out, position)
+}
+
+//@ java/text/NumberFormat.format(Ljava/lang/Object;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;
+pub fn format_number_to(vm: mut Vm, this: Ref, number: Ref, out: Ref, position: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let line = try line_of(mut vm, this, number)
+    return try add_line(mut vm, line, out, position)
+}
+
+// Where a parse is, and where it went wrong. A `FieldPosition` has the field and its range.
+
+const INDEX: usize = 0
+const ERROR_INDEX: usize = 1
+const FIELD: usize = 0
+const BEGIN: usize = 1
+const END: usize = 2
+
+//@ java/text/ParsePosition.<init>(I)V
+pub fn position_init(vm: mut Vm, this: Ref, at: i32) {
+    vm.put_i(this, INDEX, at)
+    vm.put_i(this, ERROR_INDEX, -1)
+}
+
+//@ java/text/ParsePosition.getIndex()I
+pub fn position_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, INDEX)
+}
+
+//@ java/text/ParsePosition.setIndex(I)V
+pub fn position_set(vm: mut Vm, this: Ref, at: i32) ! Thrown {
+    try vm.set_i(this, INDEX, at)
+}
+
+//@ java/text/ParsePosition.getErrorIndex()I
+pub fn position_error(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, ERROR_INDEX)
+}
+
+//@ java/text/ParsePosition.setErrorIndex(I)V
+pub fn position_set_error(vm: mut Vm, this: Ref, at: i32) ! Thrown {
+    try vm.set_i(this, ERROR_INDEX, at)
+}
+
+//@ java/text/ParsePosition.toString()Ljava/lang/String;
+pub fn position_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, INDEX)
+    let wrong = vm.peek_i(this, ERROR_INDEX)
+    return vm.new_text("java.text.ParsePosition[index={at},errorIndex={wrong}]")
+}
+
+//@ java/text/FieldPosition.<init>(I)V
+pub fn field_init(vm: mut Vm, this: Ref, field: i32) {
+    vm.put_i(this, FIELD, field)
+}
+
+//@ java/text/FieldPosition.getField()I
+pub fn field_field(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, FIELD)
+}
+
+//@ java/text/FieldPosition.getBeginIndex()I
+pub fn field_begin(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, BEGIN)
+}
+
+//@ java/text/FieldPosition.getEndIndex()I
+pub fn field_end(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, END)
+}
+
+// Reading.
+
+fn starts_at(rs: List<rune>, at: usize, part: String) -> usize? {
+    var i = at
+    for r in part.runes() {
+        if i >= rs.len() or rs[i] != r {
+            return none
+        }
+        i += 1
+    }
+    return some(i)
+}
+
+enum Found {
+    Whole(i64)
+    Real(f64)
+    Exact(Decimal)
+}
+
+// Reads a number from the place `from`, and gives where it ends, or where it went wrong.
+fn read_number(vm: mut Vm, this: Ref, rs: List<rune>, from: usize) -> (Found?, usize) ! Thrown {
+    let signs = try signs_of(vm, this)
+    if starts_at(rs, from, signs.not_a_number) != none {
+        return (some(Found.Real(0.0 / 0.0)), from + rune_count(signs.not_a_number))
+    }
+    let prefix = signs.expand(try vm.text(vm.peek_r(this, PREFIX)))
+    let minus_prefix = signs.expand(try vm.text(vm.peek_r(this, MINUS_PREFIX)))
+    var positive = starts_at(rs, from, prefix)
+    var negative = starts_at(rs, from, minus_prefix)
+    if positive != none and negative != none {
+        // The longer of them is the one.
+        if prefix.len() > minus_prefix.len() {
+            negative = none
+        } else if prefix.len() < minus_prefix.len() {
+            positive = none
+        }
+    }
+    var at = positive ?? (negative ?? 0)
+    if positive == none and negative == none {
+        return (none, from)
+    }
+    let whole_only = vm.peek_i(this, WHOLE_ONLY) != 0
+    let is_split = vm.peek_i(this, GROUPED) != 0
+    var digits = String()
+    var places: i64 = 0
+    var seen_point = false
+    var power: i64 = 0
+    var infinite = false
+    if let end = starts_at(rs, at, signs.infinite) {
+        at = end
+        infinite = true
+    } else {
+        var last_group: usize? = none
+        while at < rs.len() {
+            let d = digit_at(rs[at], signs.zero)
+            if d >= 0 {
+                digits.push(rune(u8.wrap(d + 48)))
+                last_group = none
+                if seen_point {
+                    places += 1
+                }
+                at += 1
+                continue
+            }
+            if not seen_point and starts_at(rs, at, signs.point) != none {
+                if whole_only {
+                    break
+                }
+                seen_point = true
+                last_group = none
+                at += 1
+                continue
+            }
+            if is_split and not seen_point and starts_at(rs, at, signs.group) != none {
+                // Two in a row end it, and one at the end isn't part of it.
+                if last_group != none {
+                    break
+                }
+                last_group = some(at)
+                at += 1
+                continue
+            }
+            if not digits.is_empty() {
+                if let after = starts_at(rs, at, signs.power) {
+                    let (e, end) = read_exponent(rs, after, signs)
+                    if end > after {
+                        power = e
+                        at = end
+                    }
+                }
+            }
+            break
+        }
+        if let back = last_group {
+            at = back
+        }
+        if digits.is_empty() {
+            return (none, from)
+        }
+    }
+    let suffix = signs.expand(try vm.text(vm.peek_r(this, SUFFIX)))
+    let minus_suffix = signs.expand(try vm.text(vm.peek_r(this, MINUS_SUFFIX)))
+    if positive != none {
+        positive = starts_at(rs, at, suffix)
+    }
+    if negative != none {
+        negative = starts_at(rs, at, minus_suffix)
+    }
+    if positive != none and negative != none {
+        if suffix.len() > minus_suffix.len() {
+            negative = none
+        } else if suffix.len() < minus_suffix.len() {
+            positive = none
+        }
+    }
+    if (positive == none) == (negative == none) {
+        return (none, at)
+    }
+    let end = positive ?? (negative ?? at)
+    let is_negative = positive == none
+    let by = vm.peek_i(this, MULTIPLIER)
+    if infinite {
+        return (some(Found.Real(if is_negative != (by < 0) { -1.0 / 0.0 } else { 1.0 / 0.0 })), end)
+    }
+    let size = BigInt.parse(digits) ?? BigInt.zero()
+    let n = if is_negative { -size } else { size }
+    let exact = Decimal { n: n, scale: i32.wrap((places - power).max(-2147483648).min(2147483647)) }
+    if vm.peek_i(this, AS_DECIMAL) != 0 {
+        if by == 1 or by == 0 {
+            return (some(Found.Exact(exact)), end)
+        }
+        let mode = vm.peek_i(this, MODE)
+        let divided = try over(mut vm, exact, by, mode)
+        return (some(Found.Exact(divided)), end)
+    }
+    // A `Long` if it's whole and fits, but for minus zero.
+    let is_minus_zero = is_negative and exact.n.is_zero()
+    var whole = whole_of(exact)
+    if is_minus_zero and not whole_only {
+        whole = none
+    }
+    if let v = whole {
+        if by == 1 or by == 0 {
+            return (some(Found.Whole(v)), end)
+        }
+        if v % i64(by) == 0 {
+            return (some(Found.Whole(v / i64(by))), end)
+        }
+        return (some(Found.Real(f64.nearest(v) / f64(by))), end)
+    }
+    let real = (if is_minus_zero { -0.0 } else { exact.to_double() }) / (if by == 0 { 1.0 } else { f64(by) })
+    if by != 1 and real.abs() < 9.0e18 and real == f64.nearest(i64.saturate(real)) and not (real == 0.0 and real.to_bits() >> 63 != 0) {
+        return (some(Found.Whole(i64.saturate(real))), end)
+    }
+    return (some(Found.Real(real)), end)
+}
+
+fn whole_of(d: Decimal) -> i64? {
+    if d.scale <= 0 {
+        return if d.n.is_zero() { some(0i64) } else if d.scale < -19 { none } else { (d.n * BigInt.from(10).pow(u32.wrap(-d.scale))).to_i64() }
+    }
+    if d.scale > 400 {
+        return if d.n.is_zero() { some(0i64) } else { none }
+    }
+    let (q, r) = d.n.div_rem(BigInt.from(10).pow(u32.wrap(d.scale)))
+    return if r.is_zero() { q.to_i64() } else { none }
+}
+
+fn rune_count(text: String) -> usize {
+    var n: usize = 0
+    for _ in text.runes() {
+        n += 1
+    }
+    return n
+}
+
+fn digit_at(r: rune, zero: u32) -> i32 {
+    let c = u32(r)
+    if c >= zero and c < zero + 10 {
+        return i32.wrap(c - zero)
+    }
+    return if c < 0x80 { if r >= '0' and r <= '9' { i32.wrap(c - 48) } else { -1 } } else { decimal_digit(c) }
+}
+
+fn read_exponent(rs: List<rune>, from: usize, signs: Signs) -> (i64, usize) {
+    var at = from
+    var is_negative = false
+    if let after = starts_at(rs, at, signs.minus) {
+        is_negative = true
+        at = after
+    }
+    let start = at
+    var v: i64 = 0
+    while at < rs.len() and digit_at(rs[at], signs.zero) >= 0 {
+        v = (v * 10 + i64(digit_at(rs[at], signs.zero))).min(1000000000)
+        at += 1
+    }
+    return if at == start { (0, from) } else { (if is_negative { -v } else { v }, at) }
+}
+
+// The text's characters, and the place of the unit `at` among them.
+fn spread(text: String, at: i32) -> (List<rune>, usize) {
+    var rs: List<rune> = []
+    var units = 0
+    var from: usize = 0
+    for r in text.runes() {
+        if units < at {
+            from += 1
+        }
+        units += if u32(r) > 0xFFFF { 2 } else { 1 }
+        rs.push(r)
+    }
+    return (rs, from)
+}
+
+fn units_before(rs: List<rune>, at: usize) -> i32 {
+    var n = 0
+    for r in rs[..at] {
+        n += if u32(r) > 0xFFFF { 2 } else { 1 }
+    }
+    return n
+}
+
+fn give_found(vm: mut Vm, found: Found) -> Ref {
+    return match found {
+        Whole(v) => box_long(mut vm, v),
+        Real(v) => box_double(mut vm, v),
+        Exact(d) => new_decimal(mut vm, d),
+    }
+}
+
+/// What's read from `text`, from the unit `at` on, and the unit where it ends or goes wrong.
+pub fn read_at(vm: mut Vm, this: Ref, text: String, at: i32) -> (Ref, i32) ! Thrown {
+    let (rs, from) = spread(text, at)
+    let (found, end) = try read_number(mut vm, this, rs, from)
+    let unit_end = units_before(rs, end)
+    let v = found else return (NULL, unit_end)
+    return (give_found(mut vm, v), unit_end)
+}
+
+//@ java/text/NumberFormat.parse(Ljava/lang/String;Ljava/text/ParsePosition;)Ljava/lang/Number;
+//@ java/text/NumberFormat.parseObject(Ljava/lang/String;Ljava/text/ParsePosition;)Ljava/lang/Object;
+pub fn parse_at(vm: mut Vm, this: Ref, text: Ref, position: Ref) -> Ref ! Thrown {
+    let t = try vm.text(text)
+    let at = try vm.get_i(position, INDEX)
+    if at < 0 or at > i32.wrap(t.utf16_len()) {
+        vm.put_i(position, ERROR_INDEX, at)
+        return NULL
+    }
+    let (found, end) = try read_at(mut vm, this, t, at)
+    vm.put_i(position, if found == NULL { ERROR_INDEX } else { INDEX }, end)
+    return found
+}
+
+//@ java/text/NumberFormat.parse(Ljava/lang/String;)Ljava/lang/Number;
+//@ java/text/NumberFormat.parseObject(Ljava/lang/String;)Ljava/lang/Object;
+pub fn parse(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let t = try vm.text(text)
+    let (found, end) = try read_at(mut vm, this, t, 0)
+    if found == NULL {
+        let e = vm.new_throwable(PARSE_EXCEPTION, "Unparseable number: \"{t}\"")
+        vm.put_i(e, 1, end)
+        fail Thrown.Ex(e)
+    }
+    return found
+}
+
+// The short form: 1K, 12M.
+
+// The `DecimalFormat` it writes with.
+const INSIDE: usize = 0
+const IS_LONG: usize = 7
+
+//@ java/text/NumberFormat$Style.*:Ljava/text/NumberFormat$Style;
+pub fn style(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, NUMBER_FORMAT_STYLE, if name == "SHORT" { 0 } else { 1 }, name)
+}
+
+//@ java/text/NumberFormat.getCompactNumberInstance()Ljava/text/NumberFormat;
+pub fn compact_instance(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    let short = style(mut vm, "SHORT")
+    return try compact_instance_in(mut vm, locale, short)
+}
+
+//@ java/text/NumberFormat.getCompactNumberInstance(Ljava/util/Locale;Ljava/text/NumberFormat$Style;)Ljava/text/NumberFormat;
+pub fn compact_instance_in(vm: mut Vm, locale: Ref, as_style: Ref) -> Ref ! Thrown {
+    if locale == NULL or as_style == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, if locale == NULL { "locale" } else { "formatStyle" })
+    }
+    let language = try language_of(vm, locale)
+    if language != "en" {
+        // Each language has words of its own for these.
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.text.CompactNumberFormat in the language `{language}`")
+    }
+    let o = vm.new_object(COMPACT_NUMBER_FORMAT)
+    vm.put_i(o, LEAST_WHOLE, 1)
+    vm.put_i(o, MOST_WHOLE, 309)
+    vm.put_i(o, MODE, HALF_EVEN)
+    let is_long = vm.peek_i(as_style, 0)
+    vm.put_i(o, IS_LONG, is_long)
+    let inside = try number_instance_in(mut vm, locale)
+    vm.put_r(o, INSIDE, inside)
+    return o
+}
+
+// `d` with the letter or word for its thousands.
+fn compact(vm: mut Vm, this: Ref, d: Decimal) -> String ! Thrown {
+    let mode = vm.peek_i(this, MODE)
+    let most = vm.peek_i(this, MOST_PLACES)
+    // Which one it gets goes by the number rounded to the places it's shown with.
+    let near = try d.with_scale(mut vm, i64(most), mode)
+    let whole = i32.wrap("{near.n.abs()}".len()) - most
+    let step = ((whole - 1) / 3).max(0).min(4)
+    let inside = vm.peek_r(this, INSIDE)
+    for at in [GROUPED, MOST_WHOLE, LEAST_WHOLE, MOST_PLACES, LEAST_PLACES, MODE] {
+        let v = vm.peek_l(this, at)
+        vm.put_l(inside, at, v)
+    }
+    let line = try line_of_decimal(mut vm, inside, Decimal { n: d.n.copy(), scale: d.scale.saturating_add(step * 3) })
+    let names: [str; 5] = if vm.peek_i(this, IS_LONG) != 0 { ["", " thousand", " million", " billion", " trillion"] } else { ["", "K", "M", "B", "T"] }
+    return "{line.text}{names[usize.wrap(step)]}"
+}
+
+fn compact_double(vm: mut Vm, this: Ref, v: f64) -> String ! Thrown {
+    if v.is_nan() {
+        return "NaN"
+    }
+    if not v.is_finite() {
+        return if v < 0.0 { "-∞" } else { "∞" }
+    }
+    return try compact(mut vm, this, as_shown(v))
+}
+
+// A `double` by the digits it shows.
+fn as_shown(v: f64) -> Decimal {
+    let (digits, point) = digits_of(v.abs())
+    var text = String()
+    for d in digits {
+        text.push(rune(d + 48))
+    }
+    let n = BigInt.parse(text) ?? BigInt.zero()
+    return Decimal { n: if v < 0.0 { -n } else { n }, scale: i32.wrap(digits.len()) - point }
+}
+
+//@ java/text/CompactNumberFormat.format(D)Ljava/lang/String;
+pub fn compact_format_double(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try compact_double(mut vm, this, v)
+    return vm.new_text(text)
+}
+
+//@ java/text/CompactNumberFormat.format(J)Ljava/lang/String;
+pub fn compact_format_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try compact(mut vm, this, Decimal { n: BigInt.from(v), scale: 0 })
+    return vm.new_text(text)
+}
+
+/// Any `Number` as a double.
+pub fn number_as_double(vm: mut Vm, number: Ref) -> f64 ! Thrown {
+    return match try number_in(mut vm, number) {
+        Whole(n) => f64.nearest(n),
+        Real(v) => v,
+        Exact(d) => d.to_double(),
+    }
+}

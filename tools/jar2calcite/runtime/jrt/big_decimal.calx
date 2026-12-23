@@ -1,0 +1,1230 @@
+module jrt.big_decimal
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{fill, hash_of_big, held, low_bits, new_big, order, product, raised, ten_to}
+import jrt.boxes.{decimal_digit}
+import jrt.chars.{chars_at, from_units}
+import jrt.classes.{ARITHMETIC_EXCEPTION, BIG_DECIMAL, BIG_DECIMAL_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, MATH_CONTEXT, NULL_POINTER_EXCEPTION, NUMBER_FORMAT_EXCEPTION, ROUNDING_MODE, ROUNDING_MODE_ARRAY}
+import jrt.data.{Data}
+import jrt.lang.{library_enum}
+import jrt.vm.{Vm, absent}
+import std.bigint.{BigInt}
+
+// `java.math.BigDecimal`, `RoundingMode` and `MathContext`.
+
+/// `n` divided by 10 to the power `scale`.
+pub struct Decimal {
+    pub n: BigInt
+    pub scale: i32
+}
+
+const SCALE: usize = 1
+
+// `RoundingMode`, by its place in the enum. `BigDecimal.ROUND_UP` and the rest are the same numbers.
+pub const UP: i32 = 0
+pub const DOWN: i32 = 1
+pub const CEILING: i32 = 2
+pub const FLOOR: i32 = 3
+pub const HALF_UP: i32 = 4
+pub const HALF_DOWN: i32 = 5
+pub const HALF_EVEN: i32 = 6
+pub const UNNECESSARY: i32 = 7
+const MODES: [str; 8] = ["UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN", "UNNECESSARY"]
+
+pub fn new_decimal(vm: mut Vm, d: Decimal) -> Ref {
+    let o = vm.new_object(BIG_DECIMAL)
+    fill(mut vm, o, d.n)
+    vm.put_i(o, SCALE, d.scale)
+    return o
+}
+
+pub fn decimal_of(vm: Vm, o: Ref) -> Decimal ! Thrown {
+    let n = try held(vm, o)
+    return Decimal { n: n, scale: vm.peek_i(o, SCALE) }
+}
+
+fn arithmetic(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ARITHMETIC_EXCEPTION, message)
+}
+
+fn bad(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(NUMBER_FORMAT_EXCEPTION, message)
+}
+
+/// How many decimal digits `n` has. 0 has one.
+pub fn digits_of(n: BigInt) -> i64 {
+    return i64.wrap("{n}".trim_prefix("-").len())
+}
+
+/// `a / b` as a whole number, rounded by `mode`. `b` isn't 0.
+pub fn rounded_quotient(vm: mut Vm, a: BigInt, b: BigInt, mode: i32) -> BigInt ! Thrown {
+    let (q, r) = a.div_rem(b)
+    if r.is_zero() {
+        return q
+    }
+    if mode == UNNECESSARY {
+        fail arithmetic(mut vm, "Rounding necessary")
+    }
+    let is_negative = a.is_negative() != b.is_negative()
+    let half = order(r.abs() * 2, b.abs())
+    let away = match mode {
+        UP => true,
+        DOWN => false,
+        CEILING => not is_negative,
+        FLOOR => is_negative,
+        HALF_UP => half >= 0,
+        HALF_DOWN => half > 0,
+        _ => half > 0 or (half == 0 and not q.is_even()),
+    }
+    if not away {
+        return q
+    }
+    return if is_negative { q - 1 } else { q + 1 }
+}
+
+// `v`, or the nearest `int`.
+fn as_int(v: i64) -> i32 {
+    return i32.wrap(v.max(-2147483648).min(2147483647))
+}
+
+// A scale that fits, which it has to unless the number is 0.
+fn fitting(vm: mut Vm, n: BigInt, scale: i64) -> i32 ! Thrown {
+    let v = as_int(scale)
+    if i64(v) != scale and not n.is_zero() {
+        fail arithmetic(mut vm, if scale > 0 { "Underflow" } else { "Overflow" })
+    }
+    return v
+}
+
+impl Decimal {
+    pub fn zero(scale: i64) -> Decimal {
+        return Decimal { n: BigInt.zero(), scale: as_int(scale) }
+    }
+
+    /// `setScale(scale, mode)`.
+    pub fn with_scale(self, vm: mut Vm, scale: i64, mode: i32) -> Decimal ! Thrown {
+        let to = try fitting(mut vm, self.n, scale)
+        if self.n.is_zero() {
+            return Decimal { n: BigInt.zero(), scale: to }
+        }
+        let more = i64(to) - i64(self.scale)
+        if more >= 0 {
+            let by = try ten_to(more)
+            let n = try product(self.n, by)
+            return Decimal { n: n, scale: to }
+        }
+        if -more > digits_of(self.n) + 1 {
+            // Less than half of the last place, so any larger divisor rounds the same.
+            let n = try rounded_quotient(mut vm, BigInt.from(self.n.sign()), BigInt.from(100), mode)
+            return Decimal { n: n, scale: to }
+        }
+        let by = try ten_to(-more)
+        let n = try rounded_quotient(mut vm, self.n, by, mode)
+        return Decimal { n: n, scale: to }
+    }
+
+    /// With at most `precision` digits, or as it is for 0.
+    pub fn round(self, vm: mut Vm, precision: i32, mode: i32) -> Decimal ! Thrown {
+        var d = self.copy()
+        if precision == 0 {
+            return d
+        }
+        // Rounding 99.9 up gives a digit more, so it can take two.
+        loop {
+            let more = digits_of(d.n) - i64(precision)
+            if more <= 0 {
+                return d
+            }
+            d = try d.with_scale(mut vm, i64(d.scale) - more, mode)
+        }
+    }
+
+    // Without zeros at the end, as long as the scale stays above `least`.
+    fn stripped(self, vm: mut Vm, least: i64) -> Decimal ! Thrown {
+        let text = "{self.n}"
+        var zeros: i64 = 0
+        while zeros < i64.wrap(text.len()) - 1 and text.byte_at(text.len() - 1 - usize.wrap(zeros)) == b'0' {
+            zeros += 1
+        }
+        let cut = zeros.min(i64(self.scale) - least)
+        if cut <= 0 {
+            return self.copy()
+        }
+        return try self.with_scale(mut vm, i64(self.scale) - cut, UNNECESSARY)
+    }
+
+    // The power of ten its first digit is worth.
+    fn adjusted(self) -> i64 {
+        return digits_of(self.n) - 1 - i64(self.scale)
+    }
+
+    pub fn compare(self, vm: mut Vm, other: Decimal) -> i32 ! Thrown {
+        let a = self.n.sign()
+        let b = other.n.sign()
+        if a != b {
+            return if a < b { -1 } else { 1 }
+        }
+        if a == 0 {
+            return 0
+        }
+        if self.scale == other.scale {
+            return order(self.n, other.n)
+        }
+        let x = self.adjusted()
+        let y = other.adjusted()
+        if x != y {
+            return if x > y { a } else { -a }
+        }
+        let to = i64(self.scale.max(other.scale))
+        let left = try self.with_scale(mut vm, to, UNNECESSARY)
+        let right = try other.with_scale(mut vm, to, UNNECESSARY)
+        return order(left.n, right.n)
+    }
+
+    /// `toPlainString()`.
+    pub fn plain(self) -> String {
+        let digits = "{self.n.abs()}"
+        let sign = if self.n.is_negative() { "-" } else { "" }
+        if self.scale <= 0 {
+            return if self.n.is_zero() { "0" } else { "{sign}{digits}{"0".repeat(usize.wrap(-i64(self.scale)))}" }
+        }
+        let places = usize.wrap(self.scale)
+        let all = if digits.len() <= places { "{"0".repeat(places - digits.len() + 1)}{digits}" } else { digits }
+        return "{sign}{all[..all.len() - places]}.{all[all.len() - places..]}"
+    }
+
+    /// `toString()`, or `toEngineeringString()`, whose powers of ten are by threes.
+    pub fn text(self, by_threes: bool) -> String {
+        let digits = "{self.n.abs()}"
+        let sign = if self.n.is_negative() { "-" } else { "" }
+        let tens = i64.wrap(digits.len()) - 1 - i64(self.scale)
+        if self.scale >= 0 and tens >= -6 {
+            return self.plain()
+        }
+        if not by_threes {
+            let rest = if digits.len() > 1 { ".{digits[1..]}" } else { String() }
+            return if tens == 0 { "{sign}{digits[..1]}{rest}" } else { "{sign}{digits[..1]}{rest}E{if tens > 0 { "+" } else { "" }}{tens}" }
+        }
+        var lead = tens.floor_mod(3) + 1
+        var e = tens - (lead - 1)
+        var shown = digits.copy()
+        if self.n.is_zero() {
+            // A zero keeps how many places it has: `0.00E+3`.
+            match lead {
+                2 => {
+                    shown = "0.00"
+                    e += 3
+                },
+                3 => {
+                    shown = "0.0"
+                    e += 3
+                },
+                _ => {},
+            }
+        } else if lead >= i64.wrap(digits.len()) {
+            shown.push_str("0".repeat(usize.wrap(lead) - digits.len()))
+        } else {
+            shown = "{digits[..usize.wrap(lead)]}.{digits[usize.wrap(lead)..]}"
+        }
+        lead = e
+        return if lead == 0 { "{sign}{shown}" } else { "{sign}{shown}E{if lead > 0 { "+" } else { "" }}{lead}" }
+    }
+
+    pub fn to_double(self) -> f64 {
+        return f64.parse("{self.n}E{-i64(self.scale)}") ?? 0.0
+    }
+}
+
+/// What a `double` is exactly. It's finite.
+pub fn exactly(v: f64) -> Decimal {
+    let bits = v.to_bits()
+    let biased = i32.wrap((bits >> 52) & 0x7FF)
+    let fraction = bits & 0xFFFFFFFFFFFFF
+    var m = if biased == 0 { fraction } else { fraction | (1u64 << 52) }
+    var e = if biased == 0 { -1074 } else { biased - 1075 }
+    if m == 0 {
+        return Decimal.zero(0)
+    }
+    while m & 1 == 0 {
+        m >>= 1
+        e += 1
+    }
+    let whole = BigInt.from(m)
+    let n = if e >= 0 { whole.shl(u64.wrap(e)) } else { whole * BigInt.from(5).pow(u32.wrap(-e)) }
+    return Decimal { n: if v < 0.0 { -n } else { n }, scale: (-e).max(0) }
+}
+
+// Reading one.
+
+fn neither(vm: mut Vm, r: rune) -> Thrown {
+    return bad(mut vm, "Character {r} is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark.")
+}
+
+/// What `new BigDecimal(text)` reads.
+pub fn read(vm: mut Vm, text: String) -> Decimal ! Thrown {
+    if text.is_empty() {
+        fail bad(mut vm, "Index 0 out of bounds for length 0")
+    }
+    var digits = String()
+    var places: i64 = -1
+    var tens: i64 = 0
+    var at: usize = 0
+    let is_negative = text.starts_with("-")
+    let body = if is_negative or text.starts_with("+") { text[1..].copy() } else { text.copy() }
+    for r in body.runes() {
+        at += "{r}".len()
+        if r == '.' {
+            if places >= 0 {
+                fail bad(mut vm, "Character array contains more than one decimal point.")
+            }
+            places = 0
+            continue
+        }
+        if r == 'e' or r == 'E' {
+            tens = try read_power(mut vm, body[at..].copy())
+            break
+        }
+        let d = if r >= '0' and r <= '9' { i32.wrap(u32(r) - 48) } else if u32(r) < 0x80 or u32(r) > 0xFFFF { -1 } else { decimal_digit(u32(r)) }
+        if d < 0 {
+            fail neither(mut vm, r)
+        }
+        digits.push(rune(u8.wrap(d + 48)))
+        if places >= 0 {
+            places += 1
+        }
+    }
+    if digits.is_empty() {
+        fail bad(mut vm, "No digits found.")
+    }
+    let n = BigInt.parse(digits) ?? BigInt.zero()
+    let scale = places.max(0) - tens
+    if i64(as_int(scale)) != scale {
+        fail bad(mut vm, "Scale out of range.")
+    }
+    return Decimal { n: if is_negative { -n } else { n }, scale: i32.wrap(scale) }
+}
+
+// The number after the `e`.
+fn read_power(vm: mut Vm, text: String) -> i64 ! Thrown {
+    let is_negative = text.starts_with("-")
+    let body = if is_negative or text.starts_with("+") { text[1..].copy() } else { text.copy() }
+    if body.is_empty() {
+        fail bad(mut vm, "No exponent digits.")
+    }
+    var v: i64 = 0
+    var count = 0
+    for r in body.runes() {
+        let d = if u32(r) > 0xFFFF { -1 } else { decimal_digit(u32(r)) }
+        if d < 0 {
+            fail bad(mut vm, "Not a digit.")
+        }
+        v = v * 10 + i64(d)
+        if v > 0 {
+            count += 1
+        }
+        if count > 10 {
+            fail bad(mut vm, "Too many nonzero exponent digits.")
+        }
+    }
+    return if is_negative { -v } else { v }
+}
+
+fn put(vm: mut Vm, this: Ref, d: Decimal) {
+    fill(mut vm, this, d.n)
+    vm.put_i(this, SCALE, d.scale)
+}
+
+fn put_rounded(vm: mut Vm, this: Ref, d: Decimal, context: Ref) ! Thrown {
+    let (precision, mode) = try context_of(vm, context)
+    let r = try d.round(mut vm, precision, mode)
+    put(mut vm, this, r)
+}
+
+//@ java/math/BigDecimal.<init>(Ljava/lang/String;)V
+pub fn init(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let t = try vm.text(text)
+    let d = try read(mut vm, t)
+    put(mut vm, this, d)
+}
+
+//@ java/math/BigDecimal.<init>(Ljava/lang/String;Ljava/math/MathContext;)V
+pub fn init_in(vm: mut Vm, this: Ref, text: Ref, context: Ref) ! Thrown {
+    let t = try vm.text(text)
+    let d = try read(mut vm, t)
+    try put_rounded(mut vm, this, d, context)
+}
+
+//@ java/math/BigDecimal.<init>([C)V
+pub fn init_chars(vm: mut Vm, this: Ref, chars: Ref) ! Thrown {
+    let t = from_units(try chars_at(vm, chars)).text
+    let d = try read(mut vm, t)
+    put(mut vm, this, d)
+}
+
+//@ java/math/BigDecimal.<init>([CII)V
+pub fn init_chars_part(vm: mut Vm, this: Ref, chars: Ref, from: i32, count: i32) ! Thrown {
+    let units = try chars_at(vm, chars)
+    if from < 0 or count < 0 or i64(from) + i64(count) > i64.wrap(units.len()) {
+        fail bad(mut vm, "Bad offset or len arguments for char[] input.")
+    }
+    let t = from_units(units[usize.wrap(from)..usize.wrap(from + count)]).text
+    let d = try read(mut vm, t)
+    put(mut vm, this, d)
+}
+
+fn finite(vm: mut Vm, v: f64) -> Decimal ! Thrown {
+    if not v.is_finite() {
+        fail bad(mut vm, "Infinite or NaN")
+    }
+    return exactly(v)
+}
+
+//@ java/math/BigDecimal.<init>(D)V
+pub fn init_double(vm: mut Vm, this: Ref, v: f64) ! Thrown {
+    let d = try finite(mut vm, v)
+    put(mut vm, this, d)
+}
+
+//@ java/math/BigDecimal.<init>(DLjava/math/MathContext;)V
+pub fn init_double_in(vm: mut Vm, this: Ref, v: f64, context: Ref) ! Thrown {
+    let d = try finite(mut vm, v)
+    try put_rounded(mut vm, this, d, context)
+}
+
+//@ java/math/BigDecimal.<init>(I)V
+pub fn init_int(vm: mut Vm, this: Ref, v: i32) {
+    vm.put_i(this, 0, v)
+}
+
+//@ java/math/BigDecimal.<init>(ILjava/math/MathContext;)V
+pub fn init_int_in(vm: mut Vm, this: Ref, v: i32, context: Ref) ! Thrown {
+    try put_rounded(mut vm, this, Decimal { n: BigInt.from(v), scale: 0 }, context)
+}
+
+//@ java/math/BigDecimal.<init>(J)V
+pub fn init_long(vm: mut Vm, this: Ref, v: i64) {
+    vm.put_l(this, 0, v)
+}
+
+//@ java/math/BigDecimal.<init>(JLjava/math/MathContext;)V
+pub fn init_long_in(vm: mut Vm, this: Ref, v: i64, context: Ref) ! Thrown {
+    try put_rounded(mut vm, this, Decimal { n: BigInt.from(v), scale: 0 }, context)
+}
+
+//@ java/math/BigDecimal.<init>(Ljava/math/BigInteger;)V
+pub fn init_big(vm: mut Vm, this: Ref, n: Ref) ! Thrown {
+    let v = try held(vm, n)
+    put(mut vm, this, Decimal { n: v, scale: 0 })
+}
+
+//@ java/math/BigDecimal.<init>(Ljava/math/BigInteger;Ljava/math/MathContext;)V
+pub fn init_big_in(vm: mut Vm, this: Ref, n: Ref, context: Ref) ! Thrown {
+    let v = try held(vm, n)
+    try put_rounded(mut vm, this, Decimal { n: v, scale: 0 }, context)
+}
+
+//@ java/math/BigDecimal.<init>(Ljava/math/BigInteger;I)V
+pub fn init_big_scale(vm: mut Vm, this: Ref, n: Ref, scale: i32) ! Thrown {
+    let v = try held(vm, n)
+    put(mut vm, this, Decimal { n: v, scale: scale })
+}
+
+//@ java/math/BigDecimal.<init>(Ljava/math/BigInteger;ILjava/math/MathContext;)V
+pub fn init_big_scale_in(vm: mut Vm, this: Ref, n: Ref, scale: i32, context: Ref) ! Thrown {
+    let v = try held(vm, n)
+    try put_rounded(mut vm, this, Decimal { n: v, scale: scale }, context)
+}
+
+//@ java/math/BigDecimal.valueOf(J)Ljava/math/BigDecimal;
+pub fn value_of(vm: mut Vm, v: i64) -> Ref {
+    if v == 0 or v == 1 or v == 2 or v == 10 {
+        return shared(mut vm, v)
+    }
+    return value_of_scale(mut vm, v, 0)
+}
+
+//@ java/math/BigDecimal.valueOf(JI)Ljava/math/BigDecimal;
+pub fn value_of_scale(vm: mut Vm, v: i64, scale: i32) -> Ref {
+    let o = vm.new_object(BIG_DECIMAL)
+    vm.put_l(o, 0, v)
+    vm.put_i(o, SCALE, scale)
+    return o
+}
+
+//@ java/math/BigDecimal.valueOf(D)Ljava/math/BigDecimal;
+pub fn value_of_double(vm: mut Vm, v: f64) -> Ref ! Thrown {
+    let d = try read(mut vm, "{v}")
+    return new_decimal(mut vm, d)
+}
+
+// `ZERO` and the like, one object each.
+fn shared(vm: mut Vm, v: i64) -> Ref {
+    let holder = vm.single(BIG_DECIMAL)
+    let at: usize = if v == 10 { 3 } else { usize.wrap(v) }
+    if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
+        return xs[at]
+    }
+    var all: List<Ref> = []
+    for n in [0i64, 1, 2, 10] {
+        all.push(value_of_scale(mut vm, n, 0))
+    }
+    let wanted = all[at]
+    vm.set_data(holder, Data.Refs(all))
+    return wanted
+}
+
+//@ java/math/BigDecimal.*:Ljava/math/BigDecimal;
+pub fn constant(vm: mut Vm, name: String) -> Ref {
+    return shared(mut vm, match name {
+        "ZERO" => 0,
+        "ONE" => 1,
+        "TWO" => 2,
+        _ => 10,
+    })
+}
+
+//@ java/math/BigDecimal.*:I
+pub fn rounding_constant(name: String) -> i32 {
+    return i32.wrap(MODES.position(|m| name == "ROUND_{m}") ?? 0)
+}
+
+// Rounding.
+
+//@ java/math/RoundingMode.*:Ljava/math/RoundingMode;
+pub fn mode_named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let at = MODES.position(|m| name == m) else return try absent<Ref>(mut vm, "that java/math/RoundingMode")
+    return library_enum(mut vm, ROUNDING_MODE, i32.wrap(at), name)
+}
+
+pub fn mode_at(vm: mut Vm, at: i32) -> Ref {
+    return library_enum(mut vm, ROUNDING_MODE, at, String(MODES[usize.wrap(at)]))
+}
+
+//@ java/math/RoundingMode.values()[Ljava/math/RoundingMode;
+pub fn modes(vm: mut Vm) -> Ref {
+    var all: List<Ref> = []
+    for i in 0..8 {
+        all.push(mode_at(mut vm, i))
+    }
+    return vm.new_array_of(ROUNDING_MODE_ARRAY, all)
+}
+
+//@ java/math/RoundingMode.valueOf(Ljava/lang/String;)Ljava/math/RoundingMode;
+pub fn mode_value_of(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Name is null")
+    }
+    let text = try vm.text(name)
+    if not MODES.any(|m| text == m) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No enum constant java.math.RoundingMode.{text}")
+    }
+    return try mode_named(mut vm, text)
+}
+
+//@ java/math/RoundingMode.valueOf(I)Ljava/math/RoundingMode;
+pub fn mode_of_int(vm: mut Vm, at: i32) -> Ref ! Thrown {
+    if at < 0 or at > 7 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "argument out of range")
+    }
+    return mode_at(mut vm, at)
+}
+
+/// The number of a `RoundingMode`. Throws for null.
+pub fn mode_of(vm: Vm, mode: Ref) -> i32 ! Thrown {
+    return try vm.get_i(mode, 0)
+}
+
+fn check_mode(vm: mut Vm, mode: i32) ! Thrown {
+    if mode < 0 or mode > 7 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid rounding mode")
+    }
+}
+
+// The precision and the mode of a `MathContext`.
+fn context_of(vm: Vm, context: Ref) -> (i32, i32) ! Thrown {
+    let precision = try vm.get_i(context, 0)
+    return (precision, try mode_of(vm, vm.peek_r(context, 0)))
+}
+
+//@ java/math/MathContext.<init>(I)V
+pub fn context_init(vm: mut Vm, this: Ref, precision: i32) ! Thrown {
+    let mode = mode_at(mut vm, HALF_UP)
+    try context_init_mode(mut vm, this, precision, mode)
+}
+
+//@ java/math/MathContext.<init>(ILjava/math/RoundingMode;)V
+pub fn context_init_mode(vm: mut Vm, this: Ref, precision: i32, mode: Ref) ! Thrown {
+    if precision < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Digits < 0")
+    }
+    if mode == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null RoundingMode")
+    }
+    vm.put_i(this, 0, precision)
+    vm.put_r(this, 0, mode)
+}
+
+//@ java/math/MathContext.<init>(Ljava/lang/String;)V
+pub fn context_init_text(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    if text == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null String")
+    }
+    let t = try vm.text(text)
+    if let (first, second) = t.split_once(" ") {
+        let precision = i32.parse(first.trim_prefix("precision=")) ?? -1
+        let mode = second.trim_prefix("roundingMode=")
+        if first.starts_with("precision=") and second.starts_with("roundingMode=") and precision >= 0 and MODES.any(|m| mode == m) {
+            let m = try mode_named(mut vm, mode.copy())
+            try context_init_mode(mut vm, this, precision, m)
+            return
+        }
+    }
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad string format")
+}
+
+//@ java/math/MathContext.*:Ljava/math/MathContext;
+pub fn context_constant(vm: mut Vm, name: String) -> Ref {
+    let (precision, mode) = match name {
+        "DECIMAL32" => (7, HALF_EVEN),
+        "DECIMAL64" => (16, HALF_EVEN),
+        "DECIMAL128" => (34, HALF_EVEN),
+        _ => (0, HALF_UP),
+    }
+    let o = vm.new_object(MATH_CONTEXT)
+    let m = mode_at(mut vm, mode)
+    vm.put_i(o, 0, precision)
+    vm.put_r(o, 0, m)
+    return o
+}
+
+//@ java/math/MathContext.getPrecision()I
+pub fn context_precision(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/math/MathContext.getRoundingMode()Ljava/math/RoundingMode;
+pub fn context_mode(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/math/MathContext.toString()Ljava/lang/String;
+pub fn context_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (precision, mode) = try context_of(vm, this)
+    return vm.new_text("precision={precision} roundingMode={MODES[usize.wrap(mode)]}")
+}
+
+//@ java/math/MathContext.equals(Ljava/lang/Object;)Z
+pub fn context_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, MATH_CONTEXT) and (try context_of(vm, this)) == (try context_of(vm, other))
+}
+
+//@ java/math/MathContext.hashCode()I
+pub fn context_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    // Java's own depends on where the RoundingMode is in memory, so there's none to match.
+    let mode = try vm.get_r(this, 0)
+    return vm.peek_i(this, 0) + (try (vm.hooks.hash_code)(mut vm, mode)) * 59
+}
+
+// Arithmetic. Each has a form with a `MathContext`, which rounds what the exact one gives.
+
+fn give_in(vm: mut Vm, d: Decimal, context: Ref) -> Ref ! Thrown {
+    let (precision, mode) = try context_of(vm, context)
+    let r = try d.round(mut vm, precision, mode)
+    return new_decimal(mut vm, r)
+}
+
+fn sum(vm: mut Vm, this: Ref, other: Ref, sign: i64) -> Decimal ! Thrown {
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    let scale = a.scale.max(b.scale)
+    let x = try a.with_scale(mut vm, i64(scale), UNNECESSARY)
+    let y = try b.with_scale(mut vm, i64(scale), UNNECESSARY)
+    return Decimal { n: x.n + y.n * sign, scale: scale }
+}
+
+//@ java/math/BigDecimal.add(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn add(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let d = try sum(mut vm, this, other, 1)
+    return new_decimal(mut vm, d)
+}
+
+//@ java/math/BigDecimal.add(Ljava/math/BigDecimal;Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn add_in(vm: mut Vm, this: Ref, other: Ref, context: Ref) -> Ref ! Thrown {
+    let d = try sum(mut vm, this, other, 1)
+    return try give_in(mut vm, d, context)
+}
+
+//@ java/math/BigDecimal.subtract(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn subtract(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let d = try sum(mut vm, this, other, -1)
+    return new_decimal(mut vm, d)
+}
+
+//@ java/math/BigDecimal.subtract(Ljava/math/BigDecimal;Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn subtract_in(vm: mut Vm, this: Ref, other: Ref, context: Ref) -> Ref ! Thrown {
+    let d = try sum(mut vm, this, other, -1)
+    return try give_in(mut vm, d, context)
+}
+
+fn multiplied(vm: mut Vm, a: Decimal, b: Decimal) -> Decimal ! Thrown {
+    let n = try product(a.n, b.n)
+    let scale = try fitting(mut vm, n, i64(a.scale) + i64(b.scale))
+    return Decimal { n: n, scale: scale }
+}
+
+//@ java/math/BigDecimal.multiply(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn multiply(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    let d = try multiplied(mut vm, a, b)
+    return new_decimal(mut vm, d)
+}
+
+//@ java/math/BigDecimal.multiply(Ljava/math/BigDecimal;Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn multiply_in(vm: mut Vm, this: Ref, other: Ref, context: Ref) -> Ref ! Thrown {
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    let d = try multiplied(mut vm, a, b)
+    return try give_in(mut vm, d, context)
+}
+
+fn by_zero(vm: mut Vm, a: Decimal) -> Thrown {
+    return arithmetic(mut vm, if a.n.is_zero() { "Division undefined" } else { "Division by zero" })
+}
+
+// `a / b` with `scale` places.
+fn divided(vm: mut Vm, a: Decimal, b: Decimal, scale: i64, mode: i32) -> Decimal ! Thrown {
+    let to = try fitting(mut vm, a.n, scale)
+    let tens = i64(to) - i64(a.scale) + i64(b.scale)
+    let ten = try ten_to(tens.abs())
+    var top = a.n.copy()
+    var bottom = b.n.copy()
+    if tens >= 0 {
+        top = try product(top, ten)
+    } else {
+        bottom = try product(bottom, ten)
+    }
+    let n = try rounded_quotient(mut vm, top, bottom, mode)
+    return Decimal { n: n, scale: to }
+}
+
+// `a / b` exactly, with as few places as it takes but no fewer than Java prefers.
+fn divided_exactly(vm: mut Vm, a: Decimal, b: Decimal) -> Decimal ! Thrown {
+    if b.n.is_zero() {
+        fail by_zero(mut vm, a)
+    }
+    let wanted = i64(a.scale) - i64(b.scale)
+    if a.n.is_zero() {
+        return Decimal.zero(wanted)
+    }
+    // It ends only if what's left below the line has no prime but 2 and 5, and takes as many places
+    // as the larger of their powers.
+    var bottom = b.n.abs() / a.n.gcd(b.n)
+    var twos: i64 = 0
+    var fives: i64 = 0
+    while bottom.is_even() {
+        bottom = bottom.shr(1u64)
+        twos += 1
+    }
+    loop {
+        let (q, r) = bottom.div_rem(BigInt.from(5))
+        if not r.is_zero() {
+            break
+        }
+        bottom = q
+        fives += 1
+    }
+    if bottom != BigInt.from(1) {
+        fail arithmetic(mut vm, "Non-terminating decimal expansion; no exact representable decimal result.")
+    }
+    return try divided(mut vm, a, b, wanted + twos.max(fives), UNNECESSARY)
+}
+
+// `a / b` with at most `precision` digits.
+fn divided_in(vm: mut Vm, a: Decimal, b: Decimal, precision: i32, mode: i32) -> Decimal ! Thrown {
+    if precision == 0 {
+        return try divided_exactly(mut vm, a, b)
+    }
+    if b.n.is_zero() {
+        fail by_zero(mut vm, a)
+    }
+    let wanted = i64(a.scale) - i64(b.scale)
+    if a.n.is_zero() {
+        return Decimal.zero(wanted)
+    }
+    // The quotient's first digit is where the numbers' lengths say, or one lower.
+    let x = digits_of(a.n)
+    let y = digits_of(b.n)
+    let width = x.max(y)
+    let left = a.n.abs() * try ten_to(width - x)
+    let right = b.n.abs() * try ten_to(width - y)
+    let first = x - y - (if left < right { 1i64 } else { 0 })
+    let scale = i64(precision) - 1 - first + wanted
+    let q = try divided(mut vm, a, b, scale, mode)
+    let d = try q.round(mut vm, precision, mode)
+    let back = try multiplied(mut vm, d, b)
+    // An exact one loses its zeros, down to the scale Java prefers.
+    return if (try back.compare(mut vm, a)) == 0 { try d.stripped(mut vm, wanted) } else { d }
+}
+
+//@ java/math/BigDecimal.divide(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn divide(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    let d = try divided_exactly(mut vm, a, b)
+    return new_decimal(mut vm, d)
+}
+
+fn divide_scaled(vm: mut Vm, this: Ref, other: Ref, scale: i32, mode: i32) -> Ref ! Thrown {
+    try check_mode(mut vm, mode)
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    if b.n.is_zero() {
+        // Which of the two Java says depends on whether both fit in a `long`.
+        fail arithmetic(mut vm, if a.n.to_i64() != none { "/ by zero" } else { "BigInteger divide by zero" })
+    }
+    let d = try divided(mut vm, a, b, i64(scale), mode)
+    return new_decimal(mut vm, d)
+}
+
+//@ java/math/BigDecimal.divide(Ljava/math/BigDecimal;ILjava/math/RoundingMode;)Ljava/math/BigDecimal;
+pub fn divide_scale(vm: mut Vm, this: Ref, other: Ref, scale: i32, mode: Ref) -> Ref ! Thrown {
+    let m = try mode_of(vm, mode)
+    return try divide_scaled(mut vm, this, other, scale, m)
+}
+
+//@ java/math/BigDecimal.divide(Ljava/math/BigDecimal;II)Ljava/math/BigDecimal;
+pub fn divide_scale_int(vm: mut Vm, this: Ref, other: Ref, scale: i32, mode: i32) -> Ref ! Thrown {
+    return try divide_scaled(mut vm, this, other, scale, mode)
+}
+
+//@ java/math/BigDecimal.divide(Ljava/math/BigDecimal;Ljava/math/RoundingMode;)Ljava/math/BigDecimal;
+pub fn divide_mode(vm: mut Vm, this: Ref, other: Ref, mode: Ref) -> Ref ! Thrown {
+    let m = try mode_of(vm, mode)
+    let scale = try vm.get_i(this, SCALE)
+    return try divide_scaled(mut vm, this, other, scale, m)
+}
+
+//@ java/math/BigDecimal.divide(Ljava/math/BigDecimal;I)Ljava/math/BigDecimal;
+pub fn divide_mode_int(vm: mut Vm, this: Ref, other: Ref, mode: i32) -> Ref ! Thrown {
+    let scale = try vm.get_i(this, SCALE)
+    return try divide_scaled(mut vm, this, other, scale, mode)
+}
+
+//@ java/math/BigDecimal.divide(Ljava/math/BigDecimal;Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn divide_in(vm: mut Vm, this: Ref, other: Ref, context: Ref) -> Ref ! Thrown {
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    let (precision, mode) = try context_of(vm, context)
+    let d = try divided_in(mut vm, a, b, precision, mode)
+    return new_decimal(mut vm, d)
+}
+
+// The whole part of `a / b`.
+fn whole_quotient(vm: mut Vm, a: Decimal, b: Decimal) -> Decimal ! Thrown {
+    if b.n.is_zero() {
+        fail by_zero(mut vm, a)
+    }
+    let wanted = i64(as_int(i64(a.scale) - i64(b.scale)))
+    if a.n.is_zero() {
+        return Decimal.zero(wanted)
+    }
+    let q = try divided(mut vm, a, b, 0, DOWN)
+    if q.n.is_zero() {
+        return Decimal.zero(wanted)
+    }
+    let d = try q.stripped(mut vm, wanted)
+    return if i64(d.scale) < wanted { try d.with_scale(mut vm, wanted, UNNECESSARY) } else { d }
+}
+
+//@ java/math/BigDecimal.divideToIntegralValue(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn divide_whole(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    let d = try whole_quotient(mut vm, a, b)
+    return new_decimal(mut vm, d)
+}
+
+//@ java/math/BigDecimal.divideAndRemainder(Ljava/math/BigDecimal;)[Ljava/math/BigDecimal;
+pub fn divide_and_remainder(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let q = try divide_whole(mut vm, this, other)
+    let times = try multiply(mut vm, q, other)
+    let rest = try subtract(mut vm, this, times)
+    return vm.new_array_of(BIG_DECIMAL_ARRAY, [q, rest])
+}
+
+//@ java/math/BigDecimal.remainder(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn remainder(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let both = try divide_and_remainder(mut vm, this, other)
+    return try vm.load_r(both, 1)
+}
+
+//@ java/math/BigDecimal.pow(I)Ljava/math/BigDecimal;
+pub fn pow(vm: mut Vm, this: Ref, e: i32) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    let p = try power(mut vm, d, e)
+    return new_decimal(mut vm, p)
+}
+
+fn power(vm: mut Vm, d: Decimal, e: i32) -> Decimal ! Thrown {
+    if e < 0 or e > 999999999 {
+        fail arithmetic(mut vm, "Invalid operation")
+    }
+    let n = try raised(d.n, e)
+    let scale = try fitting(mut vm, n, i64(d.scale) * i64(e))
+    return Decimal { n: n, scale: scale }
+}
+
+//@ java/math/BigDecimal.pow(ILjava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn pow_in(vm: mut Vm, this: Ref, e: i32, context: Ref) -> Ref ! Thrown {
+    let (precision, mode) = try context_of(vm, context)
+    let base = try decimal_of(vm, this)
+    if precision == 0 {
+        let p = try power(mut vm, base, e)
+        return new_decimal(mut vm, p)
+    }
+    if e < -999999999 or e > 999999999 {
+        fail arithmetic(mut vm, "Invalid operation")
+    }
+    if e == 0 {
+        return shared(mut vm, 1)
+    }
+    let count = i32.wrap("{e.abs()}".len())
+    if count > precision {
+        fail arithmetic(mut vm, "Invalid operation")
+    }
+    // ANSI X3.274's way, which `BigDecimal` is defined by: squares from the top bit down, each
+    // rounded to a few digits more than asked for.
+    let inner = precision + count + 1
+    var out = Decimal { n: BigInt.from(1), scale: 0 }
+    var started = false
+    for i in 0..31 {
+        if started {
+            let square = try multiplied(mut vm, out, out)
+            out = try square.round(mut vm, inner, mode)
+        }
+        if (e.abs() >> (30 - i)) & 1 == 1 {
+            started = true
+            let more = try multiplied(mut vm, out, base)
+            out = try more.round(mut vm, inner, mode)
+        }
+    }
+    if e < 0 {
+        out = try divided_in(mut vm, Decimal { n: BigInt.from(1), scale: 0 }, out, inner, mode)
+    }
+    let d = try out.round(mut vm, precision, mode)
+    return new_decimal(mut vm, d)
+}
+
+//@ java/math/BigDecimal.sqrt(Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn sqrt(vm: mut Vm, this: Ref, context: Ref) -> Ref ! Thrown {
+    let (precision, mode) = try context_of(vm, context)
+    let d = try decimal_of(vm, this)
+    if d.n.is_negative() {
+        fail arithmetic(mut vm, "Attempted square root of negative BigDecimal")
+    }
+    let wanted = i64(d.scale / 2)
+    if d.n.is_zero() {
+        return value_of_scale(mut vm, 0, i32.wrap(wanted))
+    }
+    // Twice the digits below the root give it one digit more than it needs, and what's left over says
+    // which way to round.
+    let digits = if precision == 0 { digits_of(d.n) / 2 + 1 } else { i64(precision) }
+    var places = digits + 1 - (d.adjusted().floor_div(2) + 1)
+    places = places.max(wanted)
+    let top = try d.with_scale(mut vm, places * 2, DOWN)
+    let root = top.n.isqrt()
+    let is_exact = root * root == top.n and (try top.compare(mut vm, d)) == 0
+    var out = Decimal { n: root.copy(), scale: as_int(places) }
+    if is_exact {
+        out = try out.stripped(mut vm, wanted)
+        out = try out.round(mut vm, precision, mode)
+    } else {
+        if precision == 0 {
+            fail arithmetic(mut vm, "Computed square root not exact.")
+        }
+        // One more digit that isn't 0 stands for the rest.
+        out = try (Decimal { n: root * 10 + 1, scale: as_int(places + 1) }).round(mut vm, precision, mode)
+    }
+    return new_decimal(mut vm, out)
+}
+
+//@ java/math/BigDecimal.abs()Ljava/math/BigDecimal;
+pub fn abs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    return if d.n.is_negative() { new_decimal(mut vm, Decimal { n: -d.n, scale: d.scale }) } else { this }
+}
+
+//@ java/math/BigDecimal.abs(Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn abs_in(vm: mut Vm, this: Ref, context: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    return try give_in(mut vm, Decimal { n: d.n.abs(), scale: d.scale }, context)
+}
+
+//@ java/math/BigDecimal.negate()Ljava/math/BigDecimal;
+pub fn negate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    return new_decimal(mut vm, Decimal { n: -d.n, scale: d.scale })
+}
+
+//@ java/math/BigDecimal.negate(Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn negate_in(vm: mut Vm, this: Ref, context: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    return try give_in(mut vm, Decimal { n: -d.n, scale: d.scale }, context)
+}
+
+//@ java/math/BigDecimal.plus()Ljava/math/BigDecimal;
+pub fn plus(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ java/math/BigDecimal.round(Ljava/math/MathContext;)Ljava/math/BigDecimal;
+//@ java/math/BigDecimal.plus(Ljava/math/MathContext;)Ljava/math/BigDecimal;
+pub fn round_in(vm: mut Vm, this: Ref, context: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    return try give_in(mut vm, d, context)
+}
+
+// Scale.
+
+fn rescaled(vm: mut Vm, this: Ref, scale: i32, mode: i32) -> Ref ! Thrown {
+    try check_mode(mut vm, mode)
+    let d = try decimal_of(vm, this)
+    if d.scale == scale {
+        return this
+    }
+    let r = try d.with_scale(mut vm, i64(scale), mode)
+    return new_decimal(mut vm, r)
+}
+
+//@ java/math/BigDecimal.setScale(ILjava/math/RoundingMode;)Ljava/math/BigDecimal;
+pub fn set_scale(vm: mut Vm, this: Ref, scale: i32, mode: Ref) -> Ref ! Thrown {
+    let m = try mode_of(vm, mode)
+    return try rescaled(mut vm, this, scale, m)
+}
+
+//@ java/math/BigDecimal.setScale(II)Ljava/math/BigDecimal;
+pub fn set_scale_int(vm: mut Vm, this: Ref, scale: i32, mode: i32) -> Ref ! Thrown {
+    return try rescaled(mut vm, this, scale, mode)
+}
+
+//@ java/math/BigDecimal.setScale(I)Ljava/math/BigDecimal;
+pub fn set_scale_exact(vm: mut Vm, this: Ref, scale: i32) -> Ref ! Thrown {
+    return try rescaled(mut vm, this, scale, UNNECESSARY)
+}
+
+// Moves the point `by` places to the left, and gives no scale below 0 when `is_plain`.
+fn moved(vm: mut Vm, this: Ref, by: i64, is_plain: bool) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    if by == 0 {
+        return this
+    }
+    let scale = try fitting(mut vm, d.n, i64(d.scale) + by)
+    var out = Decimal { n: d.n, scale: scale }
+    if is_plain and scale < 0 {
+        out = try out.with_scale(mut vm, 0, UNNECESSARY)
+    }
+    return new_decimal(mut vm, out)
+}
+
+//@ java/math/BigDecimal.movePointLeft(I)Ljava/math/BigDecimal;
+pub fn move_left(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    return try moved(mut vm, this, i64(n), true)
+}
+
+//@ java/math/BigDecimal.movePointRight(I)Ljava/math/BigDecimal;
+pub fn move_right(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    return try moved(mut vm, this, -i64(n), true)
+}
+
+//@ java/math/BigDecimal.scaleByPowerOfTen(I)Ljava/math/BigDecimal;
+pub fn scale_by_ten(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    return try moved(mut vm, this, -i64(n), false)
+}
+
+//@ java/math/BigDecimal.stripTrailingZeros()Ljava/math/BigDecimal;
+pub fn strip(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    if d.n.is_zero() {
+        return shared(mut vm, 0)
+    }
+    let r = try d.stripped(mut vm, -2147483648)
+    return new_decimal(mut vm, r)
+}
+
+//@ java/math/BigDecimal.scale()I
+pub fn get_scale(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, SCALE)
+}
+
+//@ java/math/BigDecimal.precision()I
+pub fn get_precision(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(digits_of(try held(vm, this)))
+}
+
+//@ java/math/BigDecimal.unscaledValue()Ljava/math/BigInteger;
+pub fn unscaled(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try held(vm, this)
+    return new_big(mut vm, n)
+}
+
+//@ java/math/BigDecimal.ulp()Ljava/math/BigDecimal;
+pub fn ulp(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try vm.get_i(this, SCALE)
+    return value_of_scale(mut vm, 1, s)
+}
+
+// What it is as something else.
+
+//@ java/math/BigDecimal.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    return vm.new_text(d.text(false))
+}
+
+//@ java/math/BigDecimal.toEngineeringString()Ljava/lang/String;
+pub fn to_engineering(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    return vm.new_text(d.text(true))
+}
+
+//@ java/math/BigDecimal.toPlainString()Ljava/lang/String;
+pub fn to_plain(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    // `1E+999999999` is a gigabyte of zeros.
+    _ = try ten_to((-i64(d.scale)).max(0) / 8)
+    return vm.new_text(d.plain())
+}
+
+//@ java/math/BigDecimal.toBigInteger()Ljava/math/BigInteger;
+pub fn to_big(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    let w = try d.with_scale(mut vm, 0, DOWN)
+    return new_big(mut vm, w.n)
+}
+
+//@ java/math/BigDecimal.toBigIntegerExact()Ljava/math/BigInteger;
+pub fn to_big_exact(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let d = try decimal_of(vm, this)
+    let w = try d.with_scale(mut vm, 0, UNNECESSARY)
+    return new_big(mut vm, w.n)
+}
+
+//@ java/math/BigDecimal.longValue()J
+pub fn long_value(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let d = try decimal_of(vm, this)
+    // 10 to the 64th is a multiple of 2 to the 64th, so its lowest 64 bits are 0.
+    if d.scale <= -64 {
+        return 0
+    }
+    return low_bits((try d.with_scale(mut vm, 0, DOWN)).n)
+}
+
+//@ java/math/BigDecimal.intValue()I
+pub fn int_value(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try long_value(mut vm, this))
+}
+
+//@ java/math/BigDecimal.shortValue()S
+pub fn short_value(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try long_value(mut vm, this))
+}
+
+//@ java/math/BigDecimal.byteValue()B
+pub fn byte_value(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try long_value(mut vm, this))
+}
+
+fn exact(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Thrown {
+    let d = try decimal_of(vm, this)
+    if d.n.is_zero() {
+        return 0
+    }
+    if d.adjusted() > 19 {
+        fail arithmetic(mut vm, "Overflow")
+    }
+    // Nothing but a fraction.
+    if d.adjusted() < 0 {
+        fail arithmetic(mut vm, "Rounding necessary")
+    }
+    let v = (try d.with_scale(mut vm, 0, UNNECESSARY)).n.to_i64() else fail arithmetic(mut vm, "Overflow")
+    if v < low or v > high {
+        fail arithmetic(mut vm, "Overflow")
+    }
+    return v
+}
+
+//@ java/math/BigDecimal.longValueExact()J
+pub fn long_exact(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try exact(mut vm, this, i64.MIN, i64.MAX)
+}
+
+//@ java/math/BigDecimal.intValueExact()I
+pub fn int_exact(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try exact(mut vm, this, -2147483648, 2147483647))
+}
+
+//@ java/math/BigDecimal.shortValueExact()S
+pub fn short_exact(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try exact(mut vm, this, -32768, 32767))
+}
+
+//@ java/math/BigDecimal.byteValueExact()B
+pub fn byte_exact(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try exact(mut vm, this, -128, 127))
+}
+
+//@ java/math/BigDecimal.doubleValue()D
+pub fn double_value(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try decimal_of(vm, this)).to_double()
+}
+
+//@ java/math/BigDecimal.floatValue()F
+pub fn float_value(vm: Vm, this: Ref) -> f32 ! Thrown {
+    let d = try decimal_of(vm, this)
+    return f32.parse("{d.n}E{-i64(d.scale)}") ?? 0.0
+}
+
+// Comparing.
+
+//@ java/math/BigDecimal.compareTo(Ljava/math/BigDecimal;)I
+//@ java/math/BigDecimal.compareTo(Ljava/lang/Object;)I
+pub fn compare(vm: mut Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    _ = try vm.cast(other, BIG_DECIMAL)
+    let a = try decimal_of(vm, this)
+    let b = try decimal_of(vm, other)
+    return try a.compare(mut vm, b)
+}
+
+//@ java/math/BigDecimal.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, BIG_DECIMAL) and vm.peek_i(this, SCALE) == vm.peek_i(other, SCALE) and (try held(vm, this)) == (try held(vm, other))
+}
+
+//@ java/math/BigDecimal.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let d = try decimal_of(vm, this)
+    return hash_of_big(d.n) * 31 + d.scale
+}
+
+//@ java/math/BigDecimal.min(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn min(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return if (try compare(mut vm, this, other)) <= 0 { this } else { other }
+}
+
+//@ java/math/BigDecimal.max(Ljava/math/BigDecimal;)Ljava/math/BigDecimal;
+pub fn max(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return if (try compare(mut vm, this, other)) >= 0 { this } else { other }
+}
+
+/// `d` divided by a whole number, exactly if that ends, or else with as many places as `d`.
+pub fn over(vm: mut Vm, d: Decimal, by: i32, mode: i32) -> Decimal ! Thrown {
+    let other = Decimal { n: BigInt.from(by), scale: 0 }
+    match divided_exactly(mut vm, d, other) {
+        ok(q) => return q,
+        err(_) => return try divided(mut vm, d, other, i64(d.scale), mode),
+    }
+}
