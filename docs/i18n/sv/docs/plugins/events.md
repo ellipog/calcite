@@ -283,7 +283,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"player_break_check"` | ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
 | `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | nej | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
-| `"block_place"` | ja | `player`, `pos`, `state`*, `against` |
+| `"block_place"` | ja | `player`, `pos`, `state`*, `against`, `hand` |
 | `"item_drop"` | ja | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | ja | `player`, `entity`, `item` |
 | `"block_break_check"` | ja | `player`, `record` |

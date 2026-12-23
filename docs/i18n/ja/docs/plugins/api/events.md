@@ -252,6 +252,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 設置した位置。 |
 | `state` | `u32` | はい | そのブロック状態の実行時 ID。 |
 | `against` | `block_pos` | いいえ | 設置面になったブロック。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。1.21 から。 |
 
 ## item_drop
 

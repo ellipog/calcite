@@ -252,6 +252,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 放置位置。 |
 | `state` | `u32` | 是 | 其运行时方块状态 ID。 |
 | `against` | `block_pos` | 否 | 放置时所依附的方块。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.21 起。 |
 
 ## item_drop
 

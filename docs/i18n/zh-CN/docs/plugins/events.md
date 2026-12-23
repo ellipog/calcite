@@ -283,7 +283,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_break_check"` | 是 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`input_flags`? |
 | `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`*、`input_flags`? |
 | `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
-| `"block_place"` | 是 | `player`、`pos`、`state`*、`against` |
+| `"block_place"` | 是 | `player`、`pos`、`state`*、`against`、`hand` |
 | `"item_drop"` | 是 | `player`、`item`*、`uuid`?、`nbt`*?、`spawns`*? |
 | `"item_pickup"` | 是 | `player`、`entity`、`item` |
 | `"block_break_check"` | 是 | `player`、`record` |

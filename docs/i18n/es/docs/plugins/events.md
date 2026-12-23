@@ -283,7 +283,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"player_break_check"` | sí | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
 | `"block_break"` | sí | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
-| `"block_place"` | sí | `player`, `pos`, `state`*, `against` |
+| `"block_place"` | sí | `player`, `pos`, `state`*, `against`, `hand` |
 | `"item_drop"` | sí | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | sí | `player`, `entity`, `item` |
 | `"block_break_check"` | sí | `player`, `record` |

@@ -252,6 +252,7 @@ En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren 
 | `pos` | `block_pos` | nei | Hvor blokken ble plassert. |
 | `state` | `u32` | ja | Blokktilstandens kjøretids-ID. |
 | `against` | `block_pos` | nei | Blokken den ble plassert mot. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.21. |
 
 ## item_drop
 

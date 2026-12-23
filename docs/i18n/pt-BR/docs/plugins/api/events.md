@@ -252,6 +252,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 | `pos` | `block_pos` | não | A posição onde foi colocado. |
 | `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
 | `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.21. |
 
 ## item_drop
 

@@ -252,6 +252,7 @@ A player is placing a block. It fires before the server writes the block or uses
 | `pos` | `block_pos` | no | Where it was placed. |
 | `state` | `u32` | yes | Its runtime block-state ID. |
 | `against` | `block_pos` | no | The block it was placed against. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. Since 1.21. |
 
 ## item_drop
 
