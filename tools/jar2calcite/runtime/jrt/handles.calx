@@ -53,6 +53,8 @@ const FOLDS: i32 = 21
 const THROWS: i32 = 22
 /// `CALLS`, but the class's own method whatever the object's has.
 const CALLS_OWN: i32 = 23
+/// Hands some of the arguments to a handle, and what that gives on in their place.
+const GATHERS: i32 = 24
 
 // `MethodType`.
 
@@ -584,6 +586,18 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
             }
             return try step(mut vm, mut s, target, all)
         },
+        GATHERS => {
+            let filter = extra[2]
+            let at = usize.wrap(vm.peek_i(extra[0], 0))
+            let end = at + usize.wrap(vm.peek_i(extra[1], 0))
+            let made = try step(mut vm, mut s, filter, args[at..end].copy())
+            var all = args[..at].copy()
+            if not try gives_nothing(vm, filter) {
+                all.push(made)
+            }
+            all.extend(args[end..])
+            return try step(mut vm, mut s, target, all)
+        },
         THROWS => fail Thrown.Ex(vm.thrown(args[0])),
         _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "an unknown method handle"),
     }
@@ -895,6 +909,30 @@ pub fn fold_arguments(vm: mut Vm, this: Ref, first: Ref) -> Ref ! Thrown {
     return new_handle(mut vm, FOLDS, this, of, [first])
 }
 
+fn gives_nothing(vm: Vm, handle: Ref) -> bool ! Thrown {
+    return slashed(vm, try number_of(vm, vm.peek_r(try vm.get_r(handle, HANDLE_TYPE), 0))) == "void"
+}
+
+//@ java/lang/invoke/MethodHandles.collectArguments(Ljava/lang/invoke/MethodHandle;ILjava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;
+pub fn collect_arguments(vm: mut Vm, this: Ref, at: i32, filter: Ref) -> Ref ! Thrown {
+    let its_type = try vm.get_r(this, HANDLE_TYPE)
+    let first = try vm.get_r(filter, HANDLE_TYPE)
+    let takes = try takes_of(vm, its_type)
+    let given = try takes_of(vm, first)
+    let nothing = try gives_nothing(vm, filter)
+    let places = if nothing { takes.len() + 1 } else { takes.len() }
+    if at < 0 or usize.wrap(at) >= places or (not nothing and takes[usize.wrap(at)] != vm.peek_r(first, 0)) {
+        let message = "MethodHandle{try type_text(vm, first)} can't give argument {at} of MethodHandle{try type_text(vm, its_type)}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    let left = if nothing { its_type } else { try type_drop(mut vm, its_type, at, at + 1) }
+    let more = try type_array(mut vm, first)
+    let of = try type_insert(mut vm, left, at, more)
+    let place = box_value(mut vm, b'I', i64(at))
+    let many = box_value(mut vm, b'I', i64.wrap(given.len()))
+    return new_handle(mut vm, GATHERS, this, of, [place, many, filter])
+}
+
 //@ java/lang/invoke/MethodHandles.permuteArguments(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;[I)Ljava/lang/invoke/MethodHandle;
 pub fn permute_arguments(vm: mut Vm, this: Ref, of: Ref, order: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -1075,6 +1113,40 @@ pub fn unreflect(vm: mut Vm, this: Ref, m: Ref) -> Ref ! Thrown {
     let class = try member_class(vm, m)
     let on = vm.class_object(class)
     return try method_handle(mut vm, m, on, CALLS)
+}
+
+// The class a method is called for as `super.name()` would, which has to be the lookup's own.
+fn check_special(vm: mut Vm, this: Ref, caller: Ref, flags: i32) ! Thrown {
+    let from = try vm.get_r(this, 0)
+    let class = try number_of(vm, caller)
+    if class != try number_of(vm, from) {
+        let message = "no private access for invokespecial: {vm.class_name(class)}, from class {vm.class_name(try number_of(vm, from))} (unnamed module @1b)"
+        fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, message)
+    }
+    if flags & STATIC != 0 {
+        fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, "a static method isn't called on an object")
+    }
+}
+
+//@ java/lang/invoke/MethodHandles$Lookup.unreflectSpecial(Ljava/lang/reflect/Method;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;
+pub fn unreflect_special(vm: mut Vm, this: Ref, m: Ref, caller: Ref) -> Ref ! Thrown {
+    try vm.not_null(m)
+    try vm.not_null(caller)
+    let flags = (try method_info(mut vm, m)).flags
+    try check_special(mut vm, this, caller, flags)
+    try check_lookup(mut vm, this, m, flags)
+    return try method_handle(mut vm, m, caller, CALLS_OWN)
+}
+
+//@ java/lang/invoke/MethodHandles$Lookup.findSpecial(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;
+pub fn find_special(vm: mut Vm, this: Ref, class: Ref, name: Ref, of: Ref, caller: Ref) -> Ref ! Thrown {
+    try vm.not_null(caller)
+    let wanted = try vm.text(name)
+    let desc = try desc_of(vm, of)
+    let its_class = try number_of(vm, class)
+    try check_special(mut vm, this, caller, 0)
+    let m = (try find_method(mut vm, its_class, wanted, desc)) else fail try no_method(mut vm, class, wanted, of)
+    return try unreflect_special(mut vm, this, m, caller)
 }
 
 //@ java/lang/invoke/MethodHandles$Lookup.unreflectConstructor(Ljava/lang/reflect/Constructor;)Ljava/lang/invoke/MethodHandle;
