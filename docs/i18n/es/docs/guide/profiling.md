@@ -37,7 +37,7 @@ Al detenerla:
 
 - El informe completo se guarda en local, en `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Salvo que uses `--local` o `profile-upload=false` en `calcite.properties`, Calcite sube una copia comprimida con gzip en segundo plano (sin bloquear nunca un tick) a `profile-url` (`https://calcitemc.com` por defecto) y muestra un enlace en el que se puede hacer clic.
-- Por defecto, los perfiles subidos son **efímeros**: cualquiera que tenga la URL aleatoria puede leer el enlace mientras está abierto (hasta 2 horas), y la primera pestaña del navegador que lo abre es la dueña de la sesión y elimina el perfil 15 segundos después de cerrarse. Un enlace que nadie abre se elimina a los 15 minutos. Haz clic en **Share for 24h** en el visor (o ejecuta `/profile stop --share`) para crear un enlace que cualquiera puede leer y que dura 24 horas.
+- Por defecto, los perfiles subidos son **efímeros**: cualquiera que tenga la URL aleatoria puede leer el enlace mientras está abierto (hasta 2 horas), y la primera pestaña del navegador que lo abre es la dueña de la sesión y elimina el perfil 15 segundos después de cerrarse. Un enlace que nadie abre se elimina a los 15 minutos. Haz clic en **Compartir 24 horas** en el visor (o ejecuta `/profile stop --share`) para crear un enlace que cualquiera puede leer y que dura 24 horas.
 - Los perfiles nunca incluyen nombres de jugadores, UUID ni direcciones IP. Sí incluyen las coordenadas de los chunks con más actividad, los ID de dimensiones y de funciones de datapacks, los datos de sistema operativo, CPU y RAM, y el commit del servidor.
 - También indican con qué se ejecutaba el servidor: su compilación, con el commit, la rama y si tenía cambios locales, el nombre del procesador, si detectó que estaba en un contenedor, cuántos hilos tiene cada grupo, y los ajustes y las reglas del juego que influyen en la velocidad. Nunca incluyen un ajuste que contenga texto libre, una ruta, una dirección o un puerto, ni el nombre del mundo. Los paquetes de datos de vanilla aparecen por su nombre, y los demás solo se cuentan.
 
@@ -55,6 +55,24 @@ Otros subcomandos de `/profile`:
 | `/profile monitor [ms\|stop]` | Muestra en el chat o la consola los ticks lentos por encima de `ms` (50 por defecto), como máximo una vez por segundo |
 
 `/perf start|stop` de vanilla usa el mismo profiler por secciones y escribe desgloses jerárquicos completos en `server/profiling.txt` y `server/profile.json`, dentro de `debug/profiling/*.zip` (que puedes arrastrar directamente a `calcitemc.com/profile`).
+
+## Un archivo para entregar {#a-file-to-hand-over}
+
+Cuando un servidor va con lag, se queda parado o ha fallado, `/diag` escribe un único archivo de texto para quien vaya a investigarlo. Requiere nivel de permisos 4 y también funciona desde la consola. Perfila el servidor durante 10 segundos, escribe `debug/diag/diag-<time>.txt` en la carpeta del servidor y dice qué parte de los ticks tardó más. No se sube nada.
+
+El archivo contiene:
+
+- la versión, la máquina, la memoria, los hilos, y los ajustes y reglas del juego que incluye un perfil
+- los tiempos de los ticks, los últimos picos de lag, las entidades y los chunks con más actividad con sus coordenadas, y el tiempo de cada plugin
+- los tres últimos informes de fallo de los últimos 30 días
+- los últimos avisos y errores del registro, hasta 500 líneas, y los del registro anterior si el servidor arrancó hace menos de media hora
+- el perfil, que se abre en el visor si guardas esa parte en un archivo aparte
+
+Si ya hay otro perfilado en curso, el archivo se escribe al momento, sin perfil.
+
+No incluye los nombres, UUID ni direcciones de los jugadores, el chat, los comandos, la semilla del mundo ni las rutas de fuera de la carpeta del servidor. Del registro solo muestra las líneas que Calcite sabe que se pueden compartir. Cualquier otro aviso, como el de un plugin, aparece con su hora y con `[left out]` en lugar del texto, para que puedas encontrarlo en el registro del servidor. Donde una línea repite un ajuste que no se comparte, como una contraseña, pone `[setting]`. Lee el archivo antes de compartirlo.
+
+`/diag full` conserva todas las líneas del registro, con los nombres, las direcciones, el chat, los comandos y las rutas que contengan. Sigue sin incluir la semilla ni lo que contienen los ajustes.
 
 ## Plugins {#plugins}
 
@@ -98,7 +116,7 @@ El modo de reproducción determinista de Calcite puede ejecutarse con el profile
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Arrastra `before.calcite-profile.json` a `calcitemc.com/profile` y haz clic en **Compare file** con `after.calcite-profile.json` para ver las diferencias exactas por fase y por entidad con las mismas entradas.
+Arrastra `before.calcite-profile.json` a `calcitemc.com/profile` y haz clic en **Comparar con un archivo** con `after.calcite-profile.json` para ver las diferencias exactas por fase y por entidad con las mismas entradas.
 
 ## Avisos de sobrecarga {#overload-warnings}
 

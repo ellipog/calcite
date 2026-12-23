@@ -90,7 +90,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 	const every = Math.max(1, Math.ceil(30 / pitch));
 
 	const fmtVal = (v: number) => (metric === 'time' ? number(v / 1e6 / tickDiv, v / 1e6 / tickDiv >= 10 ? 1 : 2) : number(v));
-	const unit = metric === 'time' ? 'ms / tick' : metric === 'entities' ? label.entities.toLowerCase() : label.blockEntities.toLowerCase();
+	const unit = metric === 'time' ? label.msColumn : metric === 'entities' ? label.entities.toLowerCase() : label.blockEntities.toLowerCase();
 
 	const move = (dx: number, dz: number) => {
 		if (!at) return;
@@ -193,7 +193,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 												key={k}
 												type="button"
 												tabIndex={-1}
-												aria-label={`Chunk ${coord(cx)}, ${coord(cz)}, ${fmtVal(v)} ${unit}`}
+												aria-label={`${label.chunk} ${coord(cx)}, ${coord(cz)}, ${fmtVal(v)} ${unit}`}
 												onClick={() => setCursor({ dim: activeDim, x: cx, z: cz })}
 												onPointerMove={(e) => {
 													const b = e.currentTarget.getBoundingClientRect();
@@ -233,7 +233,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 						<section aria-label={label.selected} className="grid min-w-0 grid-cols-1 gap-4 border border-ink p-4 sm:p-5">
 							<div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
 								<div className="flex items-baseline gap-3">
-									<span className="label">Chunk</span>
+									<span className="label">{label.chunk}</span>
 									<b className="font-display text-[28px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">
 										{coord(at.x)}, {coord(at.z)}
 									</b>
@@ -244,12 +244,12 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 							</div>
 							{active ? (
 								<div className="grid gap-1.5 font-mono text-[13px]">
-									<TipRow strong k={label.total} v={`${msTick(active.total_ns)} ms / tick`} />
+									<TipRow strong k={label.total} v={`${msTick(active.total_ns)} ${label.msColumn}`} />
 									{(
 										[
 											[label.entities, active.entities_ns, number(active.entities)],
 											[label.blockEntities, active.be_ns, number(active.block_entities)],
-											['Chunk', active.chunk_ns, ''],
+											[label.chunk, active.chunk_ns, ''],
 										] as const
 									).map(([k, ns, n]) => (
 										<div key={k} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-4">
@@ -276,7 +276,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 				</div>
 
 				<DataTable
-					cols={[{ label: 'Chunk' }, { label: 'ms / tick', num: true }, { label: label.entities, num: true }, { label: label.shortBlockEntities, num: true }, { label: '', num: true }]}
+					cols={[{ label: label.chunk }, { label: label.msColumn, num: true }, { label: label.entities, num: true }, { label: label.shortBlockEntities, num: true }, { label: '', num: true }]}
 					picked={active ? `${active.x},${active.z}` : null}
 					onRow={(key) => {
 						const [x, z] = key.split(',').map(Number);
@@ -310,7 +310,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 			{hover && (
 				<FloatTip x={hover.x} y={hover.y} yBelow={hover.yb}>
 					<b className="mb-1.5 block font-medium tabular-nums">
-						Chunk {coord(hover.c.x)}, {coord(hover.c.z)}
+						{label.chunk} {coord(hover.c.x)}, {coord(hover.c.z)}
 					</b>
 					<div className="grid gap-1">
 						<TipRow strong k={label.total} v={`${msTick(hover.c.total_ns)} ms`} />

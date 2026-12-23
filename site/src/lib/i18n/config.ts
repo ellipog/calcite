@@ -69,10 +69,6 @@ export function isLocale(value: string | undefined | null): value is Locale {
 	return value === 'en' || value === 'zh' || value === 'ja' || value === 'es' || value === 'pt' || value === 'nb' || value === 'sv';
 }
 
-/** Norwegian and Swedish put a space before `%` and short units, and write `min` for minutes. */
-export function spacesUnits(locale: Locale): boolean {
-	return locale === 'nb' || locale === 'sv';
-}
 
 // The card fonts cover Latin scripts. CJK cards use English while their metadata stays localized.
 export function openGraphLocale(locale: string): Locale {

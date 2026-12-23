@@ -213,7 +213,7 @@ import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGa
 import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BARRIER, STEP_BE_END, STEP_BE_START, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CONNECTIONS, STEP_CONSOLE, STEP_DEBUG_VIEWS, STEP_DRAGON, STEP_ENCODED, STEP_ENTITIES_WAIT, STEP_ENTITY_CHANGES, STEP_ENTITY_CHUNKS, STEP_ENTITY_END, STEP_ENTITY_LOOP, STEP_ENTITY_START, STEP_FISHING_HOOKS, STEP_FLUSH, STEP_FORWARD_TERRAIN, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LAY_OUT, STEP_LEVEL_EVENTS, STEP_LEVEL_SETUP, STEP_LISTENERS, STEP_LOCATES, STEP_PLAYER_LIST, STEP_PLAYER_TICKS, STEP_PLUGIN_BARRIER, STEP_PLUGIN_REQUESTS, STEP_PLUGIN_TURNS, STEP_PREGEN, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, STEP_TICK_START, ServerSnapshot, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
-import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, format_version_line_in, format_health_xray_in, format_mspt_xray_in, OverloadCause, format_xray_lines_in, parse_start_options_in, parse_stop_options_in}
+import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_overload_cause, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, format_version_line_in, format_health_xray_in, format_mspt_xray_in, OverloadCause, format_xray_lines_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, Owners, Regions, WholeTick}
 import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan, barrier_order}
@@ -225,7 +225,9 @@ import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, 
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
 import server.cpu_probe.{cpu_model, in_container}
-import server.profile_facts.{BuildFacts, Fact, RunFacts, is_on, live_settings, pack_facts, pool_facts, rule_facts}
+import server.diag.{DIAG_SECONDS, DIAG_STOP_NS, DiagDone, DiagJob, DiagRun}
+import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_late, cmd_diag_started}
+import server.profile_facts.{BuildFacts, Fact, RunFacts, fact_lines, is_on, live_settings, pack_facts, pool_facts, rule_facts, run_lines}
 import server.threads.{here as thread_plan}
 import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
@@ -9436,6 +9438,15 @@ struct PerfRun {
     times: List<u64> = List<u64>()
 }
 
+// A `diag` whose profile runs (CAL-2931): who asked, whether for all of it, and when it's over, on the
+// caller's clock.
+struct DiagAsk {
+    source: Source
+    owner: i32?
+    full: bool
+    due: u64
+}
+
 // How long a `perf` recording runs at most, `PROFILING_MAX_DURATION_SECONDS` (CAL-363).
 const PERF_LIMIT_NS: u64 = 10000000000
 
@@ -10462,6 +10473,11 @@ pub struct Network {
     monitor_source: (Source, i32?)? = none
     profile_uploads: List<(Source, i32?, ProfileUpload, String)> = List<(Source, i32?, ProfileUpload, String)>()
     perf_profile_owned: bool = false
+    // `diag` (CAL-2931): the one whose profile runs, whether that's still its own to end, and the files
+    // being written.
+    diag: DiagAsk? = none
+    diag_profile_owned: bool = false
+    diag_runs: List<(Source, i32?, bool, DiagRun)> = List<(Source, i32?, bool, DiagRun)>()
     cli_profile_path: String? = none
     // What plugins took between the last tick's close and this tick's start, which `tick_took`
     // keeps apart from the tick's own (CAL-1733).
@@ -12328,6 +12344,7 @@ impl Network {
     /// the players, each level's chunks, the generator's too, with their entities and points of
     /// interest, then the world's data and `level.dat`, with vanilla's lines.
     pub fn freeze_for_restart(mut self, now: u64) {
+        self.end_diags()
         self.restart_io_failed = false
         self.preflush_clear()
         // What the players sent since the last tick that waits for the next, as vanilla runs it
@@ -15770,6 +15787,7 @@ impl Network {
         if self.halted {
             return
         }
+        self.end_diags()
         self.halted = true
         if let c = self.supervisor {
             self.link.tell(c, "stopping\n")
@@ -17698,6 +17716,9 @@ impl Network {
         if not self.fetches.is_empty() or self.profiler.active or not self.profile_uploads.is_empty() {
             return false
         }
+        if self.diag != none or not self.diag_runs.is_empty() {
+            return false
+        }
         if let d = self.driver.value {
             if not d.host.plugins.is_empty() {
                 return false
@@ -19095,6 +19116,7 @@ impl Network {
             self.park_light(false)
             self.profilers_end()
             self.profile_uploads_in()
+            self.diags_in()
             self.fetches_in()
             self.filters_in()
             self.settle_between()
@@ -19207,6 +19229,7 @@ impl Network {
         // the tick among them, `read_arrived`, and the players' answers to its end, `answers_in`.
         self.profilers_end()
         self.profile_uploads_in()
+        self.diags_in()
         self.fetches_in()
         self.filters_in()
         self.profiler.part(STEP_TASKS_IN)
@@ -32011,6 +32034,18 @@ impl Network {
     pub fn check_mob_terrain(mut self, on: bool) {
         for d in 0..self.levels.len() {
             self.levels[d].check_terrain = on
+        }
+    }
+
+    /// Test-only: has the mobs with brains of each level gather everyone near them each tick, as the
+    /// reference for gathering them only on the ticks that's read (CAL-2865).
+    pub fn gather_everyone(mut self, on: bool) {
+        for d in 0..self.entities.len() {
+            if let eb = mut self.entities[d] {
+                if let es = mut eb.value {
+                    es.list.gather_everyone(on)
+                }
+            }
         }
     }
 
@@ -101942,18 +101977,7 @@ impl Network {
         }
         for dim in dims {
             let es = self.take_entities(dim)
-            var state = 0
-            if es.list.is_mob(id) {
-                let m = es.list.mob(id)
-                if not m.living.body.removed {
-                    state = if m.living.health() > 0.0f32 { 1 } else { -1 }
-                }
-            } else if es.list.is_stand(id) {
-                let a = es.list.stand(id)
-                if not a.living.body.removed {
-                    state = if a.living.health() > 0.0f32 { 1 } else { -1 }
-                }
-            }
+            let state = es.list.living_state(id)
             self.put_entities(dim, es)
             if state != 0 {
                 return state
@@ -123743,6 +123767,12 @@ impl Network {
             Parsed.Health => {
                 result = self.health_command(source)
             },
+            Parsed.Diag(full) => {
+                match self.diag_command(source, full) {
+                    ok(r) => result = r,
+                    err(f) => done = some(f),
+                }
+            },
             Parsed.Profile(action) => {
                 match self.profile_command(source, action) {
                     ok(r) => result = r,
@@ -126600,14 +126630,19 @@ impl Network {
     // `/mspt` command (CAL-1546).
     fn mspt_command(mut self, source: Source) -> i32 {
         let loc = self.source_locale(source)
+        for msg in self.mspt_lines(loc) {
+            self.success(source, msg.copy(), false, replay_check: false)
+        }
+        return 1
+    }
+
+    fn mspt_lines(self, loc: Locale) -> List<Component> {
         let target = f64(self.tick_rate.rate)
         let s10 = self.profiler.mspt(200)
         let s60 = self.profiler.mspt(1200)
         let s300 = self.profiler.mspt(6000)
         let phases = self.profiler.recent_phases(100)
-        for msg in format_mspt_lines_in(s10, s60, s300, phases, target, loc) {
-            self.success(source, msg.copy(), false, replay_check: false)
-        }
+        var out = format_mspt_lines_in(s10, s60, s300, phases, target, loc)
         var rows = self.plugin_rows()
         if not rows.is_empty() {
             rows.sort_by(|a, b| b.recent_ns.cmp(a.recent_ns))
@@ -126617,19 +126652,14 @@ impl Network {
                     top.push((r.id.copy(), r.recent_ns))
                 }
             }
-            for msg in format_mspt_plugins_in(self.profiler.plugin_share(200), self.profiler.plugin_share(1200), self.profiler.plugin_share(6000), top, loc) {
-                self.success(source, msg.copy(), false, replay_check: false)
-            }
+            out.extend(format_mspt_plugins_in(self.profiler.plugin_share(200), self.profiler.plugin_share(1200), self.profiler.plugin_share(6000), top, loc))
         }
         if self.world.settings.anti_xray.on {
             // Its share of the ticks, and what it took off the tick thread (D2490).
-            let msg = format_mspt_xray_in(self.profiler.xray_share(200), self.profiler.xray_share(1200), self.profiler.xray_share(6000), loc)
-            self.success(source, msg, false, replay_check: false)
+            out.push(format_mspt_xray_in(self.profiler.xray_share(200), self.profiler.xray_share(1200), self.profiler.xray_share(6000), loc))
         }
-        if let line = self.xray_line(loc) {
-            self.success(source, Component.literal(line), false, replay_check: false)
-        }
-        return 1
+        if let line = self.xray_line(loc) { out.push(Component.literal(line)) }
+        return out
     }
 
     // The tick's anti-xray work on the tick thread, its levels' with the network's, kept for
@@ -127089,6 +127119,13 @@ impl Network {
     // `/health` command (CAL-1546).
     fn health_command(mut self, source: Source) -> i32 {
         let loc = self.source_locale(source)
+        for msg in self.health_lines(loc) {
+            self.success(source, msg.copy(), false, replay_check: false)
+        }
+        return 1
+    }
+
+    fn health_lines(mut self, loc: Locale) -> List<Component> {
         let target = f64(self.tick_rate.rate)
         let t5 = self.profiler.tps(self.now, 5, target)
         let t60 = self.profiler.tps(self.now, 60, target)
@@ -127111,10 +127148,160 @@ impl Network {
             // Above the spikes line too (D2490).
             lines.insert(lines.len() - 1, format_health_xray_in(self.xray_report(loc), self.profiler.xray_share(1200), loc))
         }
-        for msg in lines {
-            self.success(source, msg.copy(), false, replay_check: false)
+        return lines
+    }
+
+    // `/diag` (CAL-2931): profiles the server for `DIAG_SECONDS`, where no profile runs, and then makes
+    // its file, `diags_in`.
+    fn diag_command(mut self, source: Source, full: bool) -> i32 ! Failure {
+        let loc = self.source_locale(source)
+        if self.diag != none {
+            fail Failure.alone(Component.literal(cmd_diag_already(loc)))
         }
+        var due = self.now
+        if not self.profiler.active {
+            _ = self.profiler.sample_cpu()
+            _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, ProfileOptions { local_only: true })
+            self.plugins_at_profile_start()
+            self.disown_profile()
+            self.diag_profile_owned = true
+            due += DIAG_SECONDS * 1000000000
+        }
+        self.diag = some(DiagAsk { source: source, owner: self.source_owner(source), full: full, due: due })
+        let secs: u64? = if self.diag_profile_owned { some(DIAG_SECONDS) } else { none }
+        self.success(source, Component.literal(cmd_diag_started(loc, secs)).colored(String("green")), false, replay_check: false)
         return 1
+    }
+
+    // The profile that runs, or is over, isn't `/perf`'s or `/diag`'s to end.
+    fn disown_profile(mut self) {
+        self.perf_profile_owned = false
+        self.diag_profile_owned = false
+    }
+
+    // Makes `/diag`'s file once its profile has run, or was ended by hand, and tells whoever asked for
+    // one that's written, between ticks.
+    fn diags_in(mut self) {
+        if let ask = self.diag {
+            if self.now >= ask.due or not self.diag_profile_owned { self.make_diag() }
+        }
+        if self.diag_runs.is_empty() {
+            return
+        }
+        var kept = List<(Source, i32?, bool, DiagRun)>()
+        while let (src, owner, full, given) = self.diag_runs.pop() {
+            var run = given
+            if let made = run.try_take() {
+                self.tell_diag(src, owner, full, some(made))
+            } else {
+                kept.push((src, owner, full, run))
+            }
+        }
+        self.diag_runs = kept
+    }
+
+    // As the server stops or restarts: makes the file `/diag` still profiles for, and waits for it, but
+    // not for long.
+    fn end_diags(mut self) {
+        self.make_diag()
+        let start = unsafe { Instant.now() }
+        while let (src, owner, full, run) = self.diag_runs.pop() {
+            let left = DIAG_STOP_NS.saturating_sub(unsafe { Instant.now() }.nanos_since(start))
+            self.tell_diag(src, owner, full, run.wait(left))
+        }
+    }
+
+    // Tells whoever asked for `/diag`'s file, or the console where that's a player who's gone or RCON,
+    // which has had its answer. There's none where a stop didn't wait for it.
+    fn tell_diag(mut self, asked: Source, owner: i32?, full: bool, given: DiagDone?) {
+        var source = asked
+        if asked.output == Output.Rcon or not self.source_alive(asked, owner) { source = self.console_source() }
+        let loc = self.source_locale(source)
+        let made = given else {
+            self.source_failure(source, Component.literal(cmd_diag_late(loc)), replay_check: false)
+            return
+        }
+        if let why = made.why {
+            self.source_failure(source, Component.literal(cmd_diag_failed(loc, why)), replay_check: false)
+            return
+        }
+        let cause = format_overload_cause(self.recent_cause(), loc)
+        self.success(source, Component.literal(cause), false, replay_check: false)
+        self.success(source, Component.literal(cmd_diag_done(loc, made.path, full)).colored(String("green")), false, replay_check: false)
+    }
+
+    // What took the time in the last 30 seconds, or since the server started.
+    fn recent_cause(self) -> OverloadCause {
+        return self.overload_cause(u64(self.profiler.timed_ticks().max(1).min(600)))
+    }
+
+    // Hands what `/diag`'s file has to the thread that writes it, if one's due. A replay writes none.
+    fn make_diag(mut self) {
+        let ask = self.diag.take() else return
+        if self.link.replaying() {
+            if self.diag_profile_owned { _ = self.profiler.cancel() }
+            self.diag_profile_owned = false
+            return
+        }
+        // It walks every entity, so once for all of the file.
+        let snap = self.profile_snapshot()
+        var profile: String? = none
+        if self.diag_profile_owned {
+            self.diag_profile_owned = false
+            if let res = self.profiler.finish(self.now, snap, some(false), some(true)) { profile = some(res.json.copy()) }
+        }
+        var names = self.player_names()
+        names.extend(self.access.op_names())
+        names.extend(self.access.whitelist_names())
+        names.extend(self.access.banned_names())
+        names.extend(self.users.names())
+        var shared = List<String>()
+        for f in snap.run.settings { shared.push(String(f.name)) }
+        let stamp = file_stamp(self.clock)
+        self.diag_runs.push((ask.source, ask.owner, ask.full, DiagRun.start(DiagJob {
+            folder: self.access.server_folder(),
+            full: ask.full,
+            parts: self.diag_parts(snap, stamp),
+            profile: profile,
+            names: names,
+            seeds: [self.world.seed],
+            shared: shared,
+            at: self.clock,
+            uptime_ms: self.now / 1000000,
+            stem: "diag-{stamp}",
+        })))
+    }
+
+    // What the server says itself in `/diag`'s file, in English, whatever language it speaks.
+    fn diag_parts(mut self, snap: ServerSnapshot, stamp: String) -> List<(String, List<String>)> {
+        let en = Locale.En
+        let facts = snap.run.copy()
+        var server: List<String> = [
+            format_version_line_in(String(BUILD_TAG), self.built_commit(), current_target() ?? "{os()}-{arch()}", en).get_string(self.lang),
+            "Minecraft: {game_version()}",
+            "Made: {stamp}, by the server's clock",
+        ]
+        server.extend(run_lines(facts))
+        server.push(format_overload_cause(self.recent_cause(), en))
+        let health = self.health_lines(en)
+        server.extend(self.plain_lines(health))
+        var ticks = self.plain_lines(self.mspt_lines(en))
+        ticks.extend(self.plain_lines(format_spikes_lines_in(self.profiler.spikes(), self.profiler.spike_threshold_ns, self.clock.unix_ms, en)))
+        var held = self.plain_lines(format_entities_lines_in(snap.entity_counts.copy(), snap.be_counts.copy(), en))
+        held.extend(self.plain_lines(format_chunks_lines_in(snap.chunk_entity_counts.copy(), snap.chunk_be_counts.copy(), en)))
+        var out: List<(String, List<String>)> = [(String("Server"), server), (String("Ticks"), ticks), (String("Entities and chunks"), held)]
+        if self.has_plugins() {
+            out.push((String("Plugins"), self.plain_lines(format_plugins_lines_in(snap.plugins.copy(), false, en))))
+        }
+        out.push((String("Settings"), fact_lines(facts.settings)))
+        out.push((String("Game rules"), fact_lines(facts.game_rules)))
+        return out
+    }
+
+    fn plain_lines(self, lines: List<Component>) -> List<String> {
+        var out = List<String>()
+        for c in lines { out.push(c.get_string(self.lang)) }
+        return out
     }
 
     // `/profile` command (CAL-1546).
@@ -127133,7 +127320,7 @@ impl Network {
                 _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, opts)
                 self.plugins_at_profile_start()
                 self.profile_source = some((source, self.source_owner(source)))
-                self.perf_profile_owned = false
+                self.disown_profile()
                 let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
                 return 1
@@ -127166,7 +127353,7 @@ impl Network {
                     fail Failure.alone(Component.literal(cmd_profile_not_running(loc)))
                 }
                 self.profile_source = none
-                self.perf_profile_owned = false
+                self.disown_profile()
                 self.success(source, Component.literal(cmd_profile_cancelled(loc)).colored(String("yellow")), false)
                 return 1
             },
@@ -127244,7 +127431,7 @@ impl Network {
     fn finish_user_profile(mut self, source: Source, override_share: bool?, override_local: bool?) {
         let loc = self.source_locale(source)
         self.profile_source = none
-        self.perf_profile_owned = false
+        self.disown_profile()
         let snap = self.profile_snapshot()
         let res = self.profiler.finish(self.now, snap, override_share, override_local) else return
         let saved = self.save_profile_json(res.json.copy())
@@ -133286,13 +133473,17 @@ impl Network {
         if not asks.related and not (asks.data and not body.passengers.is_empty()) {
             return base
         }
-        var players = if asks.related { self.players_looted(d, asks.copy()) } else { List<(i32, LootEntity)>() }
-        for p in extra {
-            players.push(p.copy())
+        // Only a passenger, vehicle or mob target can lead back to a player. Still let
+        // lent_related fill in the empty lists when those relationships were requested.
+        var players = List<(i32, LootEntity)>()
+        if asks.related and (not body.passengers.is_empty() or body.vehicle != none or (mob and target != none)) {
+            players = self.players_looted(d, asks.copy())
+            for p in extra {
+                players.push(p.copy())
+            }
+            // A related entity can point back to the one lent out of the level.
+            players.push((body.id, base.copy()))
         }
-        // It too, as it's read already, as the entities about it are about it in turn, and it
-        // isn't among them while it's lent.
-        players.push((body.id, base.copy()))
         return list.lent_related(base, body.x, body.z, body.passengers.copy(), body.vehicle, target, mob, asks, players)
     }
 
@@ -140825,6 +141016,17 @@ impl Network {
         return self.levels[d].full(ChunkPos { x: cx, z: cz })
     }
 
+    /// Whether the chunk at `cx`, `cz` in level `d` has the ticket the server's thread's block
+    /// reads add (CAL-2846).
+    pub fn read_ticket_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
+        for t in self.levels[d].dm.tickets.tickets_at(ChunkPos { x: cx, z: cz }.pack()) {
+            if t.kind == TicketType.Unknown {
+                return true
+            }
+        }
+        return false
+    }
+
     pub fn chunk_lifecycle_for_test(self, d: usize, cx: i32, cz: i32) -> (u32, bool, bool) {
         let k = ChunkPos { x: cx, z: cz }.pack()
         let held = self.levels[d].dm.holder(k) != none or self.levels[d].dm.unloading(k) != none
@@ -143870,19 +144072,19 @@ impl Network {
 
     // `CommandSourceStack.sendFailure` of `message`, which isn't thrown (D622): in red, to the
     // player, or logged by the console, unless the source is silent.
-    fn source_failure(mut self, source: Source, message: own Component) {
+    fn source_failure(mut self, source: Source, message: own Component, replay_check: bool = true) {
         if source.silent {
             return
         }
         match source.output {
-            Output.Console => self.tell_server(message, true),
+            Output.Console => self.tell_server(message, true, replay_check: replay_check),
             Output.Rcon => self.rcon_hears(message),
             Output.Trace => self.trace_message(message),
             Output.Block(_, _, _, _) => self.held_output(source.output, red(message)),
             Output.Cart(_, _) => self.held_output(source.output, red(message)),
             Output.Player(slot) => {
                 var con = self.take_conn(slot) else return
-                self.failure(mut con, message)
+                self.failure(mut con, message, replay_check: replay_check)
                 self.put_conn(slot, con)
             },
         }
@@ -144426,10 +144628,10 @@ impl Network {
 
     // A command's failure, as `CommandSourceStack.sendFailure` sends it: in red, as a system
     // message.
-    fn failure(mut self, con: mut Connection, message: own Component) {
+    fn failure(mut self, con: mut Connection, message: own Component, replay_check: bool = true) {
         var c = Component.empty().colored("red")
         c.extra.push(message)
-        self.system_message(mut con, c)
+        self.system_message(mut con, c, replay_check: replay_check)
     }
 
     // A message from the server to one player, as `ServerPlayer.sendSystemMessage`, which a
@@ -170234,6 +170436,7 @@ impl Network {
         if self.halted {
             return
         }
+        self.end_diags()
         self.link.restart_asked(reason, false)
         self.restart.restarting = true
         // This server stops listening first: an address that's its own, as one players reach it
