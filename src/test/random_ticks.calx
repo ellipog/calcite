@@ -30,6 +30,7 @@ import world.level_writer.{UPDATE_ALL, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
 import world.pos.{BlockPos, ChunkPos}
 import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks, TickPlace}
+import world.state_shapes.{StateRow}
 import world.tickets.{TicketType}
 import world.vibrations.{Carried}
 import worldgen.facts.{Facts}
@@ -288,6 +289,52 @@ fn roundtrip_disk_chunk(ctx: ChunkContext, chunk: Chunk) -> Chunk {
     return Chunk.of_with_empty(ctx.min_section * 16, secs, empty_biomes, ctx.table)
 }
 
+// A plugin can tick a block based on air. A non-air block placed later makes the
+// section tick. The second roll is in a different group from the first miss.
+fn custom_air_ticks(vanilla: BlockStates, grass: u32) {
+    let custom = vanilla.len()
+    let table = vanilla.with_states([custom], [vanilla.flags(AIR_STATE) | RANDOMLY_TICKING], [false], [StateRow { template: AIR_STATE, collision: none, outline: none }])
+    var section = Section.new(table, 0u32)
+    _ = section.set_block(table, 15, 14, 3, custom)
+    check_bool(section.only_air() and not section.only_uniform_air(), "expected a nonuniform air section")
+    var chunk = Chunk.of_with_empty(0, [some(section)], [0u32], table)
+    _ = chunk.set_block(table, 6, 11, 12, grass)
+    let (rv, _, roll, x, y, z, state, _) = chunk.scan_random_ticks(table, 0usize, 0, 3, 0)
+    check_bool(roll == 1 and state == custom and x == 15 and y == 14 and z == 3 and rv == -239350404, "the second roll should find the custom air state")
+    assert_scan_matches_unmasked(chunk, table, [0, 1, -1, i32.MIN, i32.MAX], [1, 2, 3, 16, 65])
+}
+
+// Seed 0 rolls (7,11,12), (15,14,3), (4,8,6). The first group may tick but
+// the roll misses, the second group cannot tick and the third roll finds lava.
+fn grouped_rolls(table: BlockStates, grass: u32, lava: u32, stone: u32) {
+    var chunk = Chunk.of_with_empty(0, [none], [0u32], table)
+    _ = chunk.set_block(table, 6, 11, 12, grass)
+    _ = chunk.set_block(table, 4, 8, 6, lava)
+    // These 30 groups and the two above leave exactly half the groups set.
+    // Adding the second roll's group after a hit crosses into the dense scan.
+    for g in 0..30 {
+        _ = chunk.set_block(table, 0, g >> 2, (g & 3) << 2, grass)
+    }
+    chunk.share_own()
+    let (rv, _, roll, _, _, _, state, flags) = chunk.scan_random_ticks(table, 0usize, 0, 3, 0)
+    check_bool(roll == 2 and state == lava and flags == table.flags(lava) and rv == 295853011, "a late fluid tick after two misses")
+    assert_scan_matches_unmasked(chunk, table, [0, -1, 42], [1, 3, 12])
+
+    // Change what the second group holds after a hit. Resuming must see the
+    // new block while a shared copy still sees the old section and groups.
+    let before = chunk.copy()
+    _ = chunk.set_block(table, 7, 11, 12, grass)
+    let (rv1, _, first_roll, _, _, _, first, _) = chunk.scan_random_ticks(table, 0usize, 0, 3, 0)
+    check_bool(first_roll == 0 and first == grass, "the first roll should hit")
+    _ = chunk.set_block(table, 7, 11, 12, stone)
+    _ = chunk.set_block(table, 15, 14, 3, grass)
+    let (rv2, _, second_roll, _, _, _, second, _) = chunk.scan_random_ticks(table, 0usize, 1, 3, rv1)
+    check_bool(second_roll == 1 and second == grass and rv2 == -239350404, "the new block should tick on the second roll")
+    let (old_rv, _, old_roll, _, _, _, old, _) = before.scan_random_ticks(table, 0usize, 1, 3, rv1)
+    check_bool(old_roll == 2 and old == lava and old_rv == rv, "the copy should still find lava")
+    assert_scan_matches_unmasked(chunk, table, [0, -1, 42], [1, 3, 12])
+}
+
 // Verifies `Chunk.scan_random_ticks` matches the unmasked 4,096-state-per-section reference across:
 // - direct single-entry zero-bit palettes (ticking, non-ticking, air), asserting bits == 0,
 // - a fluid-only ticking section (lava, FLUID_RANDOMLY_TICKING without RANDOMLY_TICKING),
@@ -308,6 +355,9 @@ fn scan_random_ticks_unmasked_parity() {
     let farmland_wet = with_int(f, named(f, "farmland"), "moisture", 7)
     let budding = named(f, "budding_amethyst")
     let amethyst = named(f, "amethyst_block")
+
+    custom_air_ticks(table, grass)
+    grouped_rolls(table, grass, lava, stone)
 
     check_bool((table.flags(grass) & RANDOMLY_TICKING) != 0u32, "grass_block must be RANDOMLY_TICKING")
     check_bool((table.flags(lava) & FLUID_RANDOMLY_TICKING) != 0u32, "lava must have FLUID_RANDOMLY_TICKING")
