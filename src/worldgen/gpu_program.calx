@@ -4,7 +4,9 @@
 /// every block. Where only the blocks can't be written, or a structure shapes the ground, the
 /// processor goes on from the corners. Every step is written as the samplers do it, in the same
 /// order and at the same widths, so the values are the same to the bit. What can't be is refused,
-/// with the reason, and the processor does that dimension.
+/// with the reason, and the processor does that dimension. So is whatever isn't known to be a
+/// number everywhere: the samplers have one rule for what's infinite or NaN at a point and another
+/// over a volume, and leave parts out by their bounds.
 module worldgen.gpu_program
 
 import gpu.plan.{Pass, Plan}
@@ -204,14 +206,16 @@ int fluid_at(int2 s,int y){ return y<s.x?s.y:0; }
 // `NoiseBasedAquifer`: where each cell's point is and its fluid, then a block between them.
 const AQUIFER: str = #"
 ulong place_seed(int x,int y,int z){ ulong s=(ulong)(long)(int)((uint)x*3129871u)^((ulong)(long)z*116129781UL)^(ulong)(long)y; s=s*s*42317861UL+s*11UL; return (ulong)((long)s>>16); }
+/* A height as `BlockPos.asLong` keeps it, in 12 bits: 2048 is -2048. */
+int packed(int y){ return (int)((uint)y<<20)>>20; }
 #if LEGACY
 int below(ulong*s,int n){ for(;;){ *s=(*s*0x5DEECE66DUL+11UL)&0xFFFFFFFFFFFFUL; int v=(int)(*s>>17),r=v%n; if((uint)v-(uint)r+(uint)(n-1)<0x80000000u) return r; } }
-int4 cell_place(global const ulong*seed,int gx,int gy,int gz){ ulong s=((place_seed(gx,gy,gz)^seed[0])^0x5DEECE66DUL)&0xFFFFFFFFFFFFUL; int a=below(&s,10),b=below(&s,9),c=below(&s,10); return (int4)(gx*16+a,gy*12+b,gz*16+c,0); }
+int4 cell_place(global const ulong*seed,int gx,int gy,int gz){ ulong s=((place_seed(gx,gy,gz)^seed[0])^0x5DEECE66DUL)&0xFFFFFFFFFFFFUL; int a=below(&s,10),b=below(&s,9),c=below(&s,10); return (int4)(gx*16+a,packed(gy*12+b),gz*16+c,0); }
 #else
 ulong step2(ulong*s){ ulong a=s[0],b=s[1],r=rotate(a+b,17UL)+a; b^=a; s[0]=rotate(a,49UL)^b^(b<<21); s[1]=rotate(b,28UL); return r; }
 int below(ulong*s,uint n){ ulong v=(ulong)(uint)step2(s)*n; uint l=(uint)v; if(l<n){ uint from=(0u-n)%n; while(l<from){ v=(ulong)(uint)step2(s)*n; l=(uint)v; } } return (int)(v>>32); }
 int4 cell_place(global const ulong*seed,int gx,int gy,int gz){ ulong s[2]={place_seed(gx,gy,gz)^seed[0],seed[1]}; if((s[0]|s[1])==0UL){ s[0]=0x9E3779B97F4A7C15UL; s[1]=0x6A09E667F3BCC909UL; }
-  int a=below(s,10u),b=below(s,9u),c=below(s,10u); return (int4)(gx*16+a,gy*12+b,gz*16+c,0); }
+  int a=below(s,10u),b=below(s,9u),c=below(s,10u); return (int4)(gx*16+a,packed(gy*12+b),gz*16+c,0); }
 #endif
 int is_lava(int c){ return c==LAVA||(FLUID_LAVA&&c==FLUID); }
 int is_water(int c){ return FLUID_WATER&&c==FLUID; }
@@ -314,6 +318,8 @@ struct Writer {
     named: List<usize> = List<usize>()
     flat: List<u8>
     noisy: List<u8>
+    /// How far from 0 each sampler's values are at most, or below 0 where that isn't known yet.
+    reaches: List<f64>
     /// The block Y it's at, as it's written.
     y: String
     lines: usize = 0
@@ -349,7 +355,7 @@ pub fn translate(p: Program, root: usize, low: i32, height: i32, facts: FillFact
     let top = low + height - 1
     let up = top.floor_div(ys) - low.floor_div(ys) + 1 + (if top.floor_mod(ys) == 0 { 0 } else { 1 })
     let ns = p.samplers.len()
-    var w = Writer { y: String("by"), tables: [-1; ns], known: blanks(ns), flat: [0u8; ns], noisy: [0u8; ns] }
+    var w = Writer { y: String("by"), tables: [-1; ns], known: blanks(ns), flat: [0u8; ns], noisy: [0u8; ns], reaches: [-1.0; ns] }
     var perms = List<u8>()
     var lx = List<f64>()
     var ly = List<f64>()
@@ -451,12 +457,13 @@ pub fn translate(p: Program, root: usize, low: i32, height: i32, facts: FillFact
     plan.doubles = true
     plan.constants.push(perms)
     var lay = List<u8>()
-    for i in 0..lx.len() {
-        for v in [lx[i], ly[i], lz[i], freq[i], f64(amp[i]), fudge[i]] {
+    // The aquifer's seeds are beside the first layer, as a driver keeps what it's compiled by its
+    // source: one that's the same for every world is compiled once. So there's always a first.
+    for i in 0..lx.len().max(1) {
+        let layer = if i < lx.len() { [lx[i], ly[i], lz[i], freq[i], f64(amp[i]), fudge[i]] } else { [0.0; 6] }
+        for v in layer {
             put_f64(mut lay, v)
         }
-        // The aquifer's seeds are among them, as a driver keeps what it's compiled by its source:
-        // one that's the same for every world is compiled once.
         put_f64(mut lay, f64.from_bits(if i == 0 { u64.wrap(seeds[0]) } else { 0 }))
         put_f64(mut lay, f64.from_bits(if i == 0 { u64.wrap(seeds[1]) } else { 0 }))
     }
@@ -513,30 +520,6 @@ const LEVELS_Z: usize = 19
 // The most bytes the chunks worked out together may come to.
 const MOST_TOGETHER: usize = 67108864
 
-// Whether a block's density is a number wherever the corners about it are.
-fn stays_a_number(p: Program, root: usize) -> bool {
-    var seen: List<bool> = [false; p.samplers.len()]
-    var next: List<usize> = [root]
-    while let s = next.pop() {
-        if seen[s] or p.always_finite(s) {
-            continue
-        }
-        seen[s] = true
-        let may_not = match p.samplers[s] {
-            Interpolated { .. } => continue,
-            Div { .. } => true,
-            Const { op, .. } => match op { Div => true, _ => false },
-            Unary { op, .. } => match op { Sqrt | Reciprocal | Log => true, _ => false },
-            _ => false,
-        }
-        if may_not {
-            return false
-        }
-        next.extend(p.inputs_of(s))
-    }
-    return true
-}
-
 // The kernels that fill a chunk's blocks from its corners, and where what they give goes.
 fn filler(p: Program, w: mut Writer, root: usize, ids: List<usize>, ys: i32, low: i32, height: i32, corner_words: usize, f: FillFacts) -> (List<String>, FillLayout) ! String {
     if ys < 2 {
@@ -544,11 +527,6 @@ fn filler(p: Program, w: mut Writer, root: usize, ids: List<usize>, ys: i32, low
     }
     if height > 65535 or f.sea_level.abs() > 1000000 {
         fail "its heights are out of reach"
-    }
-    // The processor proves whole boxes solid by their bounds, which NaN isn't in, so where there
-    // may be some it fills them itself. The corners are looked at as they come.
-    if not stays_a_number(p, root) {
-        fail "a block's density may not come to a number"
     }
     var y_inv: f32 = 0.0
     if let Interpolated { y_inv: q, .. } = p.samplers[ids[0]] {
@@ -837,6 +815,7 @@ impl Writer {
             Gradient { axis, .. } => match axis { Axis.Y => false, _ => true },
             Distance { .. } => false,
             ShiftedXz { ys, .. } => ys == 0.0 and self.all_flat(p, s),
+            ShiftedXyz { ys, .. } => ys == 0.0 and self.all_flat(p, s),
             _ => self.all_flat(p, s),
         }
         self.flat[s] = if r { 1u8 } else { 2u8 }
@@ -877,10 +856,99 @@ impl Writer {
         return r
     }
 
+    // How far from 0 `s` is at most, or infinite where it isn't known to be a number everywhere.
+    // What it reads is looked at for itself, so a choice says nothing of what it chooses by. The
+    // program's own ranges come first: they know no blender, nor a beard, which no chunk here has.
+    fn reach(mut self, p: Program, s: usize) -> f64 {
+        if self.reaches[s] >= 0.0 {
+            return self.reaches[s]
+        }
+        let (lo, hi) = p.range_of(s)
+        let far = if p.always_finite(s) and lo.is_finite() and hi.is_finite() {
+            f64(lo.abs().max(hi.abs()))
+        } else {
+            self.reach_of(p, s)
+        }
+        // Each step's rounding, and room for what's worked out on the way to a sum or a curve.
+        let r = if far < 1e30 { far * 1.00001 } else { f64.INFINITY }
+        self.reaches[s] = r
+        return r
+    }
+
+    fn reach_of(mut self, p: Program, s: usize) -> f64 {
+        return match p.samplers[s] {
+            BlendAlpha => 1.0,
+            BlendOffset | Beard => 0.0,
+            BlendDensity { input } => self.reach(p, input),
+            Caching { input, .. } => self.reach(p, input),
+            SliceY { input, .. } => self.reach(p, input),
+            Interpolated { input, .. } => self.reach(p, input),
+            // A place is 30 million blocks from the middle at most, and a point any whole number.
+            Distance { metric, .. } => match metric { Squared => 2e19, _ => 1e10 },
+            Gradient { span, from_value, factor, .. } => f64(from_value.abs()) + f64(span).abs() * f64(factor.abs()),
+            Unary { op, input } => {
+                let x = self.reach(p, input)
+                match op {
+                    Abs | Negate | HalfNegative | QuarterNegative => x,
+                    Square => x * x,
+                    Cube => x * x * x,
+                    Squeeze | Sign => if x.is_finite() { 1.0 } else { x },
+                    Sqrt => if p.always_finite(input) and p.range_of(input).0 >= 0.0f32 { x.max(1.0) } else { f64.INFINITY },
+                    Reciprocal => 1.0 / least(p, input),
+                    Log => 0.0,
+                }
+            },
+            // These aren't written, nor is a logarithm, and `work_out` says why for each.
+            ConstBasePow { .. } | ConstExponentPow { .. } | Pow { .. } | RoundInteger { .. } | Round { .. } | SliceX { .. } | SliceZ { .. } | SliceXz { .. } | FindTop { .. } | UpscaleNearest { .. } | Upscale { .. } | DomainWarpConst { .. } | DomainWarpFlatXz { .. } | DomainWarp { .. } => 0.0,
+            Add { left, right } => self.reach(p, left) + self.reach(p, right),
+            Sub { left, right } => self.reach(p, left) + self.reach(p, right),
+            Mul { left, right } => times(self.reach(p, left), self.reach(p, right)),
+            Div { left, right } => times(self.reach(p, left), 1.0 / least(p, right)),
+            Min { left, right, .. } => self.reach(p, left).max(self.reach(p, right)),
+            Max { left, right, .. } => self.reach(p, left).max(self.reach(p, right)),
+            Const { op, input, value } => {
+                let x = self.reach(p, input)
+                let c = f64(value.abs())
+                match op {
+                    Add | Sub => x + c,
+                    Mul => times(x, c),
+                    Div => c / least(p, input),
+                    Min | Max => x.max(c),
+                }
+            },
+            Clamp { input, low, high } => if self.reach(p, input).is_finite() { f64(low.abs().max(high.abs())) } else { f64.INFINITY },
+            Lerp { alpha, first, second } => {
+                let (f, l) = (self.reach(p, first), self.reach(p, second))
+                f + times(self.reach(p, alpha), f + l)
+            },
+            LerpConstFirst { alpha, first, second } => {
+                let f = f64(first.abs())
+                f + times(self.reach(p, alpha), f + self.reach(p, second))
+            },
+            LerpConstSecond { alpha, first, second } => {
+                let f = self.reach(p, first)
+                f + times(self.reach(p, alpha), f + f64(second.abs()))
+            },
+            Choice { inside, outside, .. } => self.reach(p, inside).max(self.reach(p, outside)),
+            SelectOne { below, above, .. } => self.reach(p, below).max(self.reach(p, above)),
+            Select { functions, .. } => {
+                var most = 0.0
+                for f in p.lists[functions] {
+                    most = most.max(self.reach(p, f))
+                }
+                most
+            },
+            _ => f64.INFINITY,
+        }
+    }
+
     /// The name of `s`'s value, writing what works it out where it isn't yet.
     fn value(mut self, p: Program, s: usize) -> String ! String {
         if not self.known[s].is_empty() {
             return self.known[s].copy()
+        }
+        if not self.reach(p, s).is_finite() {
+            fail "one of its functions may not come to a number"
         }
         if let Constant(c) = p.samplers[s] {
             return f32_text(c)
@@ -1181,7 +1249,8 @@ impl Writer {
         }
     }
 
-    // A product or quotient: 0 where the left side is, whatever the right one is.
+    // A product or quotient: 0 where the left side is, whatever the right one is. Over a volume the
+    // samplers give a 0 its sign, which nothing here's told by: nothing's divided by one.
     fn product(mut self, p: Program, left: usize, right: usize, op: str) -> String ! String {
         let a = try self.value(p, left)
         if not self.is_noisy(p, right) {
@@ -1280,13 +1349,27 @@ impl Writer {
             self.curves.push("  float y={first},d={f}d[0]; return d==0.0f?y:y+d*(x-{f}l[0]); \}")
             return f
         }
-        self.curves.push("  if(x<{f}l[0])\{ float y={first},d={f}d[0]; return d==0.0f?y:y+d*(x-{f}l[0]); \}")
+        self.curves.push("  if(x<={f}l[0])\{ float y={first},d={f}d[0]; return d==0.0f?y:y+d*(x-{f}l[0]); \}")
         self.curves.push("  if(!(x<{f}l[{n - 1}]))\{ float y={last},d={f}d[{n - 1}]; return d==0.0f?y:y+d*(x-{f}l[{n - 1}]); \}")
         self.curves.push("  int s=0; while(s<{n - 2}&&!(x<{f}l[s+1])) s++;")
         self.curves.push("  float x1={f}l[s],y1={value.replace("#", "s")},y2={value.replace("#", "s+1")},dx={f}l[s+1]-x1,dy=y2-y1,t=(x-x1)/dx,a={f}d[s]*dx-dy,b=-{f}d[s+1]*dx+dy,l1=y1+t*dy,l2=a+t*(b-a);")
         self.curves.push("  return l1+t*(1.0f-t)*l2; \}")
         return f
     }
+}
+
+// The least `s` is from 0, or 0 where it may be that or isn't known.
+fn least(p: Program, s: usize) -> f64 {
+    let (lo, hi) = p.range_of(s)
+    if not p.always_finite(s) or (lo <= 0.0f32 and hi >= 0.0f32) {
+        return 0.0
+    }
+    return f64(lo.abs().min(hi.abs()))
+}
+
+// A product where one side may be infinite and the other 0.
+fn times(a: f64, b: f64) -> f64 {
+    return if a.is_finite() and b.is_finite() { a * b } else { f64.INFINITY }
 }
 
 // The sampler of each coordinate a curve or one under it reads.
