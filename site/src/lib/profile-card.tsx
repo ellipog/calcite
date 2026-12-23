@@ -3,6 +3,7 @@ import { markBits } from '@/lib/dither/mark';
 import { INK, PAPER } from '@/lib/dither/math';
 import { CARD, cardFonts, world } from '@/lib/og-card';
 import { bitsToPNG } from '@/lib/png';
+import { profileText, unitsOf } from '@/lib/i18n/profile';
 import { profilePreview } from '@/lib/profile-preview';
 import type { Locale } from './i18n/config';
 import type { CalciteProfile } from '@/lib/profile-types';
@@ -18,6 +19,8 @@ const url = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 const PAD = 72;
 const INNER = CARD.width - PAD * 2;
 const LABEL = 24;
+/** The most letters a figure's label has room for beside the two others. */
+const LABEL_MAX = 20;
 
 /** A dotted rule, `px` long, a dot every other 2px, as the charts draw them. */
 function rule(px: number, across: boolean) {
@@ -49,16 +52,15 @@ function Tile({ label, value, unit, first }: { label: string; value: string; uni
 }
 
 export async function profileCard(profile: CalciteProfile, headers?: HeadersInit, locale: Locale = 'en') {
-	// Swedish shares Norwegian's `Snitt per tick`, `%` after a space and `av tiden`.
-	const nb = locale === 'nb' || locale === 'sv';
+	const ui = profileText(locale);
 	const v = profilePreview(profile, locale);
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
 	// the phases come largest first, so the first is the one that took the most time
 	const top = v.phases[0];
 	const tiles = [
-		{ label: nb ? 'Snitt per tick' : 'Mean tick', value: v.mean, unit: 'ms' },
-		{ label: locale === 'sv' ? 'Långsammaste tick' : nb ? 'Tregeste tick' : 'Slowest tick', value: v.slowest, unit: 'ms' },
-		...(top ? [{ label: nb ? top.short : top.label, value: `${Math.round(top.share * 100)}${nb ? ' %' : '%'}`, unit: nb ? 'av tiden' : 'of the time' }] : []),
+		{ label: ui.cardMean, value: v.mean, unit: 'ms' },
+		{ label: ui.slowTick, value: v.slowest, unit: 'ms' },
+		...(top ? [{ label: top.label.length > LABEL_MAX ? top.short : top.label, value: `${Math.round(top.share * 100)}${unitsOf(locale).percent}`, unit: ui.cardShare }] : []),
 	];
 
 	return new ImageResponse(
@@ -71,13 +73,13 @@ export async function profileCard(profile: CalciteProfile, headers?: HeadersInit
 					<img src={mark} width={64} height={64} alt="" />
 					<div style={{ fontFamily: 'Bricolage', fontSize: 64, lineHeight: 0.86, letterSpacing: '-0.05em' }}>calcite</div>
 					<div style={{ display: 'flex', marginLeft: 'auto' }}>
-						<Label>{nb ? 'Profil' : 'Profile'}</Label>
+						<Label>{ui.cardTitle}</Label>
 					</div>
 				</div>
 				<div style={{ display: 'flex', alignItems: 'flex-end', gap: 18, padding: `44px ${PAD}px 0` }}>
 					<div style={{ fontFamily: 'Bricolage', fontSize: 112, lineHeight: 0.92, letterSpacing: '-0.045em' }}>{`${v.tps} TPS`}</div>
 					{/* lifted onto the title's baseline, 10px above the foot of its line box */}
-					<div style={{ fontFamily: 'DM Mono', fontSize: 28, lineHeight: 1, marginBottom: 10 }}>{`${nb ? 'av' : 'of'} ${v.rate}`}</div>
+					<div style={{ fontFamily: 'DM Mono', fontSize: 28, lineHeight: 1, marginBottom: 10 }}>{`${ui.of} ${v.rate}`}</div>
 				</div>
 				<div style={{ display: 'flex', padding: `18px ${PAD + 4}px 0`, fontFamily: 'DM Mono', fontSize: 26, lineHeight: 1.4 }}>{v.facts}</div>
 				<div style={{ display: 'flex', padding: `26px ${PAD}px 0` }}>

@@ -737,6 +737,14 @@ impl SpikeEntry {
     }
 }
 
+/// One of the last ticks, as the always-on recorder has it (CAL-2930).
+pub struct RecentTick {
+    pub started_ns: u64
+    pub total_ns: u64
+    pub plugin_ns: u64
+    pub phases: List<u64>
+}
+
 /// One tick's full phase breakdown inside a profiling session.
 pub struct TickSample {
     pub tick: i32
@@ -760,6 +768,14 @@ pub struct TickCpu {
     pub wait_ns: u64 = 0
     pub throttled_us: u64 = 0
     pub stolen_us: u64? = none
+}
+
+/// What took the time over some ticks (CAL-2929): the phase that took most, `PHASE_*`, its share of
+/// their work in percent, and the longest of them.
+pub struct SlowestPart {
+    pub phase: usize
+    pub percent: u64
+    pub worst_ns: u64
 }
 
 /// What plugins took over some ticks, all the work in them, and how many there were.
@@ -1125,6 +1141,40 @@ impl TickRing {
             }
         }
         return totals
+    }
+
+    fn recent_ticks(self, most: usize) -> List<RecentTick> {
+        var out = List<RecentTick>()
+        let len = self.at.len()
+        let kept = self.detail_phases.len()
+        for k in 0..kept.min(most) {
+            let i = ring_back_idx(len, HISTORY_CAP, self.next, k)
+            let d = ring_back_idx(kept, DETAIL_CAP, self.detail_next, k)
+            out.push(RecentTick { started_ns: self.at[i], total_ns: self.busy[i], plugin_ns: self.plugin[i], phases: self.detail_phases[d].copy() })
+        }
+        return out
+    }
+
+    // What took the time over the last `ticks` ticks (CAL-2929), or over the last `DETAIL_CAP` of them,
+    // as no more have their phases kept. None where they weren't all timed, as while the spawn's
+    // prepared.
+    fn slowest_part(self, ticks: usize) -> SlowestPart? {
+        let len = self.at.len()
+        if len < ticks.min(HISTORY_CAP) { return none }
+        let take = ticks.min(DETAIL_CAP)
+        let phases = self.recent_phase_totals(take)
+        var total: u64 = 0
+        var most: usize = 0
+        for p in 0..PHASE_COUNT {
+            total += phases[p]
+            if phases[p] > phases[most] { most = p }
+        }
+        if total == 0 { return none }
+        var worst: u64 = 0
+        for k in 0..take {
+            worst = worst.max(self.busy[ring_back_idx(len, HISTORY_CAP, self.next, k)])
+        }
+        return some(SlowestPart { phase: most, percent: (phases[most] * 100 + total / 2) / total, worst_ns: worst })
     }
 
     fn recent_spikes(self) -> List<SpikeEntry> {
@@ -1842,6 +1892,25 @@ impl Profiler {
         }
     }
 
+    /// Whether a tick is being timed. One that only prepares the spawn isn't.
+    pub fn timing(self) -> bool {
+        return self.cur.started
+    }
+
+    /// The last timed tick, which took `total_ns`, as a spike's kept, whether it counts as one or not
+    /// (CAL-2930). What `plugin_ns` and `top` are, `end_tick_with` says.
+    pub fn last_tick(self, total_ns: u64, plugin_ns: u64, top: PluginTop?) -> SpikeEntry {
+        let xray = if self.cur.xray_on { xray_top(self.cur.xray) } else { XrayTop() }
+        return with_xray(with_plugins(SpikeEntry {
+            tick: self.cur.tick_num,
+            at_ms: self.cur.at_ms,
+            total_ns: total_ns,
+            flags: self.cur.flags,
+            dominant: dominant_phase(self.cur.phases),
+            phases: self.cur.phases.copy(),
+        }, plugin_ns, top), xray)
+    }
+
     /// Commits the completed tick with total wall duration `total_ns`.
     /// Returns `some((SpikeEntry, skipped))` when `/profile monitor` should emit an alert line
     /// (rate-limited to at most once per second).
@@ -1973,6 +2042,21 @@ impl Profiler {
     /// Coarse phase totals over the last `ticks` ticks (up to 600).
     pub fn recent_phases(self, ticks: usize) -> List<u64> {
         return self.ring.recent_phase_totals(ticks)
+    }
+
+    /// What took the time over the last `ticks` ticks, none where they weren't all timed (CAL-2929).
+    pub fn slowest_part(self, ticks: usize) -> SlowestPart? {
+        return self.ring.slowest_part(ticks)
+    }
+
+    /// The last `most` ticks, `DETAIL_CAP` at most, the newest first (CAL-2930).
+    pub fn recent_ticks(self, most: usize) -> List<RecentTick> {
+        return self.ring.recent_ticks(most)
+    }
+
+    /// How many of the last ticks were timed, `HISTORY_CAP` at most.
+    pub fn timed_ticks(self) -> usize {
+        return self.ring.at.len()
     }
 
     /// Recent automatic lag spikes from the always-on flight recorder, newest first.

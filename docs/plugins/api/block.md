@@ -233,7 +233,7 @@ Returns 0 on success.
 
 ## try_break_as_player
 
-Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block. With `mine_from_origin`, a target outside normal reach is also eligible at most 16 blocks from the original harvest in three dimensions. Follow-up breaks never move the center or renew the time limit.
+Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block. With `mine_from_origin`, a target outside normal reach is also eligible at most 16 blocks from the original harvest in three dimensions, or as far as the operator set for the plugin. Follow-up breaks never move the center or renew the time limit.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

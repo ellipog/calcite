@@ -65,7 +65,7 @@ module rig.lockstep
 // block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
 // may be disabled, and each has to have logged that it was called.
 //
-// --regroup runs one session on a flat world with live region actors, recorded on `--pool` workers
+// --regroup runs one session on a flat world with `parallel-regions` on, recorded on `--pool` workers
 // and replayed on one and on `--pool`, comparing raw packets (CAL-1585). The bots stand in three
 // groups 1,024 blocks apart, each beside an observer clock driving a piston, a lamp and a dispenser of
 // arrows, and beside mobs that hunt each other. Every second and a half the console sends two of the
@@ -1153,8 +1153,8 @@ fn free_port() -> i64 {
 
 /// Writes the server's settings in the world folder, for a session whose players see `view`
 /// chunks, the server on `port`, building and trusting the source of the plugins `loaded` says
-/// where there are any.
-fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, flat_world: bool) {
+/// where there are any, with `parallel-regions` on if `by_region`.
+fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, flat_world: bool, by_region: bool) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
     // as vanilla does (CAL-507).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
@@ -1178,7 +1178,7 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, 
             plugin.push_str("plugin-tick-budget-ms=1000\n")
         }
     }
-    put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\n{plugin}")
+    put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\nparallel-regions={by_region}\n{plugin}")
 }
 
 /// The lines of a program's output, without the blank ones at its ends, as Python's
@@ -1388,8 +1388,8 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     if args.raw {
         srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", if args.physics or args.trades or args.pathfinding { 1 } else { args.pool })
     }
-    if args.actors {
-        srv_cmd = srv_cmd.args(["--live-region-actors"])
+    if args.regroup {
+        srv_cmd = srv_cmd.env(String("CALCITE_REGION_REPORT"), String("1"))
     }
     if ci_role {
         srv_cmd = srv_cmd.env(String("CALCITE_CI_ROLE"), String("server"))
@@ -1723,14 +1723,11 @@ fn mob_lines(lines: List<String>, layers: List<String>) -> List<String> {
     return out
 }
 
-fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?, packet_dump: str = "", pool: i64 = 1, actors: bool = false, mob_layers: List<String> = []) -> (bool, List<String>, bool, List<String>) {
+fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?, packet_dump: str = "", pool: i64 = 1, mob_layers: List<String> = []) -> (bool, List<String>, bool, List<String>) {
     let name = path.file_name(log) ?? log.copy()
     var cmd = Command.new(server).args(["--replay", "recordings/{name}"]).dir(world)
     if not packet_dump.is_empty() {
         cmd = with_packet_dump(cmd, packet_dump, pool)
-    }
-    if actors {
-        cmd = cmd.args(["--live-region-actors"])
     }
     if ci_role {
         cmd = cmd.env(String("CALCITE_CI_ROLE"), String("server"))
@@ -1829,7 +1826,7 @@ struct Args {
     pool: i64 = 4
     /// Teleport a bot away from spawn to exercise a split logical layout.
     split: bool = false
-    /// Enable read-only live region actors in the recording and replays.
+    /// Record with `parallel-regions` on, which the replays take from the recording.
     actors: bool = false
     /// How many sessions are recorded and replayed, each carrying on in the world the last left.
     sessions: i64 = 2
@@ -2187,7 +2184,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning or args.regroup)
+    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning or args.regroup, args.actors)
     var began = unsafe { Instant.now() }
     let mob_layers = if args.mob_ai { layers.copy() } else { [] }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
@@ -2368,7 +2365,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         put(path.join(world, "world/uid.dat"), String("Another world ID"))
     }
     began = unsafe { Instant.now() }
-    let (same, tail, replay_disabled, replay_logs) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, actors: args.actors, mob_layers: mob_layers.copy())
+    let (same, tail, replay_disabled, replay_logs) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, mob_layers: mob_layers.copy())
     let replayed = unsafe { Instant.now() }.secs_since(began)
     let size = match metadata(log.copy()) {
         ok(m) => f64.nearest(m.size) / 1048576.0,
@@ -2415,7 +2412,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         check_topology(server_lines, if args.physics or args.trades or args.pathfinding { 1 } else { args.pool }, args.split, args.actors)
         check_topology(tail, 1, args.split, args.actors)
         let many_pool = if args.spawning { 4i64 } else { args.pool }
-        let (matched, many, _, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool, args.actors)
+        let (matched, many, _, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool)
         if not matched {
             die("lockstep: replay at pool={many_pool} diverged:\n{many.join("\n")}")
         }

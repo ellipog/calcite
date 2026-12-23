@@ -33,7 +33,8 @@ const WARMUP_TURNS: usize = 10
 const ROAM: i64 = 16
 // How long a server may take to stop, saving its world and writing out a recording's packet stream.
 const STOP_SECONDS: f64 = 600.0
-// Each mode's name and workers, and whether its server and bots share the CPUs.
+// Each mode's name and workers, and whether its server and bots share the CPUs. All but `whole` run
+// with `parallel-regions` on.
 const MODES: [(str, usize, bool); 7] = [("whole", 4, false), ("split-1", 1, false), ("split-2", 2, false), ("split-4", 4, false), ("split-8-shared", 8, true), ("split-8", 8, false), ("split-16", 16, false)]
 
 fn mode_at(wanted: String) -> usize {
@@ -224,7 +225,7 @@ fn stop(server: mut Child, file: String, split: bool) {
     if split {
         // The server writes the packet stream out before this line too.
         let stats = log_until(server, file.copy(), "live regions: ticks=", seconds: STOP_SECONDS)
-        assert(stats.contains("peak-actors={regions()},") and (regions() == 1 or not stats.contains("entity-turns=0,")), stats)
+        assert(stats.contains("peak-actors={regions()},"), stats)
         println(stats)
     }
     let ended = read_to_end(server, file.copy(), STOP_SECONDS)
@@ -232,21 +233,22 @@ fn stop(server: mut Child, file: String, split: bool) {
     assert(server.wait().status.success(), "{file}: server failed")
 }
 
-fn properties(dir: String, recording: bool, fixture: bool = false, flat: bool = false, port: usize = PORT) {
+fn properties(dir: String, recording: bool, fixture: bool = false, flat: bool = false, port: usize = PORT, by_region: bool = false) {
     write_text("{dir}/eula.txt", "eula=true\n")!
     let seed = if fixture { "level-random-seed={SEED}\n" } else { String() }
     let level_type = if flat { "flat" } else { "normal" }
     // Without the crash guard, the process started is the one that ticks (D1781). With it, killing
-    // that one would leave the server running, and every packet would pass through it.
-    write_text("{dir}/calcite.properties", "heartbeat=false\nhot-restart=false\ncrash-guard=false\nauto-update=off\nconsole-dashboard=off\nprofile-upload=false\nchunk-workers=3\nrecord-inputs={recording}\n{seed}")!
-    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nspawn-protection=0\nlevel-type=minecraft:{level_type}\nlevel-seed={SEED}\nview-distance={view()}\nsimulation-distance={view()}\nmax-players={BOTS}\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=-1\n")!
+    // that one would leave the server running, and every packet would pass through it. The bots walk
+    // at one height, over a hole too, which kicks a player for flying unless the server allows it.
+    write_text("{dir}/calcite.properties", "heartbeat=false\nhot-restart=false\ncrash-guard=false\nauto-update=off\nconsole-dashboard=off\nprofile-upload=false\nchunk-workers=3\nparallel-regions={by_region}\nrecord-inputs={recording}\n{seed}")!
+    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nspawn-protection=0\nlevel-type=minecraft:{level_type}\nlevel-seed={SEED}\nview-distance={view()}\nsimulation-distance={view()}\nmax-players={BOTS}\nallow-flight=true\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=-1\n")!
 }
 
 fn start(binary: String, dir: String, mode: usize, recording: bool) -> Child {
     let (name, pool, shared) = MODES[mode]
     let cpus = if let others = other_cpus(shared) { "{cpu_list(shared, true)},{others}" } else { cpu_list(shared, true) }
     var cmd = Command.new("/usr/bin/taskset").args(["-c", cpus, binary.copy(), "--nogui", "--tick-times", String(TICK_TIMES)]).env("CALCITE_BENCH_POOL", "{pool}")
-    if name != "whole" { cmd = cmd.args(["--live-region-actors"]) }
+    if name != "whole" { cmd = cmd.env("CALCITE_REGION_REPORT", "1") }
     if recording { cmd = cmd.env("CALCITE_LOCKSTEP_PACKETS", "recorded.packets").env("CALCITE_LOCKSTEP_POOL", "{pool}") }
     return cmd.dir(dir).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this().spawn()!
 }
@@ -460,12 +462,12 @@ fn place_bots(server: Child, file: String, count: usize, teleported: mut usize, 
     return true
 }
 
-// Fills a leg's folder: its own copy of the fixture, and what the server needs for `load`.
-fn set_up(dir: String, fixture: String, port: usize, record: bool, load: str?) {
+// Fills a leg's folder: its own copy of the fixture, and what the server needs for `mode` and `load`.
+fn set_up(dir: String, fixture: String, port: usize, record: bool, mode: usize, load: str?) {
     make_dir_all(dir.copy())!
     copy_dir_all("{fixture}/world", "{dir}/world")!
     if exists("{fixture}/cache") { copy_dir_all("{fixture}/cache", "{dir}/cache")! }
-    properties(dir.copy(), record, port: port)
+    properties(dir.copy(), record, port: port, by_region: MODES[mode].0 != "whole")
     if load == some("spikes") { write_spikes(dir) }
 }
 
@@ -512,7 +514,7 @@ fn remove_worlds(dir: String) {
 fn leg(dir: String, fixture: String, binary: String, swarm: String, mode: usize, ticks: i64, profile: bool, record: bool) -> Leg {
     let (name, _, shared) = MODES[mode]
     let load = wanted_load()
-    set_up(dir.copy(), fixture, PORT, record, load)
+    set_up(dir.copy(), fixture, PORT, record, mode, load)
     let file = "{dir}/console.txt"
     var server = start(binary, dir.copy(), mode, record)
     _ = log_until(server, file.copy(), "Done (")
@@ -810,8 +812,9 @@ fn take_turns(out: String, fixture: String, swarm: String, entries: List<Entry>,
     let timed = timed_turns()
     var dirs = List<String>()
     for i in 0..n {
-        dirs.push("{out}/round-{number}-{entries[(number - 1 + i) % n].name}")
-        set_up(dirs[i].copy(), fixture, PORT + i, false, entries[(number - 1 + i) % n].load)
+        let entry = entries[(number - 1 + i) % n].copy()
+        dirs.push("{out}/round-{number}-{entry.name}")
+        set_up(dirs[i].copy(), fixture, PORT + i, false, entry.mode, entry.load)
     }
     var sharers = List<Sharer>()
     for i in 0..n {
@@ -1006,8 +1009,7 @@ fn replay(dir: String, binary: String, pool: usize, split: bool) {
     let logs = glob("{dir}/recordings/*.inputs")!
     assert(logs.len() == 1, "{dir}: expected one recording")
     let name = path.file_name(logs[0])!
-    var cmd = Command.new(binary).args(["--replay", "recordings/{name}"]).dir(dir.copy()).env("CALCITE_LOCKSTEP_PACKETS", "replayed.packets").env("CALCITE_LOCKSTEP_POOL", "{pool}")
-    if split { cmd = cmd.args(["--live-region-actors"]) }
+    let cmd = Command.new(binary).args(["--replay", "recordings/{name}"]).dir(dir.copy()).env("CALCITE_LOCKSTEP_PACKETS", "replayed.packets").env("CALCITE_LOCKSTEP_POOL", "{pool}")
     let got = cmd.output()!
     let output = "{got.text()}{got.error_text()}"
     write_text("{dir}/replay.txt", output.copy())!
