@@ -46,7 +46,7 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 | `bug-report-link` | 游戏暂停菜单中“报告漏洞”按钮指向的链接 |
 | `region-file-compression`, `sync-chunk-writes` | 区域文件的压缩与写入同步方式 |
 | `entity-broadcast-range-percentage` | 玩家可见实体的距离百分比（相对于各类实体的默认广播距离） |
-| `max-tick-time` | 单个游戏刻延迟达到该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告。默认 60000，设为 `-1` 可关闭 |
+| `max-tick-time` | 单个游戏刻超时达到该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告。只是落后的服务端会继续运行。默认 60000，设为 `-1` 可关闭 |
 | `enable-rcon`, `rcon.port`, `rcon.password` | 远程控制台。默认关闭，密码为空时也保持关闭。端口为 25575 |
 | `enable-query`, `query.port` | 通过 UDP 响应 GameSpy 4 查询。默认关闭。端口为 25565。是否列出插件由 `calcite.properties` 中的 `query-plugins` 决定 |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | 管理服务器：监听地址（默认 `localhost`）、端口（0 表示自动选择空闲端口）、客户端登录用的 40 位字母和数字（首次写入该文件时生成）、允许的 Web 来源，以及发送状态通知的间隔秒数（0 表示不发送）。默认关闭 |
@@ -125,6 +125,17 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 - `/seed` 仍会向管理员显示种子。
 - 开销为每个区块几微秒，且只在生成区块时产生。
 
+## 大规模 TNT 爆炸 {#big-tnt-explosions}
+
+成千上万个 TNT 同时爆炸时，原版会在各自到期的那个 tick 内算完所有爆炸，期间服务端完全停住。在 `calcite.properties` 中设置 `tnt-max-tick-time=20` 可让服务端继续运行：一个 tick 用时达到 20 毫秒后，还没轮到的 TNT 会等到下一个 tick。
+
+- 所有 TNT 最终都会爆炸，爆炸也仍会推动等待中的 TNT。只是最后一个爆炸得更晚，玩家会看到等待中的 TNT 停在空中。
+- 每个 TNT 等待的 tick 数相同，并且每个 tick 至少留给 TNT 5 毫秒。
+- TNT 之后还有该 tick 的其他处理，所以 tick 的实际用时会比设置值长。因此多数服务器适合设为 20，而不是 50。
+- 只要所有 TNT 都能在限定时间内处理完，爆炸发生的 tick 就与原版一致。处理不完时，TNT 大炮可能会打偏。如果这比卡顿更重要，请保持关闭。
+
+默认关闭。服务端录制输入期间，此设置不起作用。
+
 ## 语言 {#language}
 
 Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、重连与升级通知、预生成进度）以及 Calcite 样式控制台和服务端日志支持英语（`en`）、简体中文（`zh`）、日语（`ja`）、西班牙语（`es`）、巴西葡萄牙语（`pt`）、挪威书面语（`nb`）和瑞典语（`sv`）。
@@ -153,7 +164,7 @@ Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、
 
 Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
-- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次变更包含插件，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`；如果只变更了插件，则不改动服务端程序（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 还会更新已安装的插件。它会先检查 `calcite.properties` 选定的插件目录（见[插件目录](#the-plugin-directory)），检查失败则停止更新。
+- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（Windows 上为 `wasmtime.dll.prev` 和 `calcite.pdb.prev`，macOS 上为 `libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次变更包含插件，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`；如果只变更了插件，则不改动服务端程序（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 还会更新已安装的插件。它会先检查 `calcite.properties` 选定的插件目录（见[插件目录](#the-plugin-directory)），检查失败则停止更新。
 - `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。在备份或下载任何内容之前，它会将 `plugins/` 中的每个插件与目标版本对照：`api_version` 中的插件 API 主版本、固定的 `mc_version` 以及固定的 `protocol` 编号。它会列出每个不兼容的插件及原因，并把因目标的插件 API 版本或协议未知而无法检查的插件单独列为一行，然后停止。在 `releases.json` 提供协议之前发布的版本没有协议，因此升级到这类版本时，固定了 `protocol` 的插件总会让升级停止。`upgrade <version> --force` 可强制继续；`--no-plugins` 不会跳过检查。如果有插件以 WASM 运行，它接着会下载要升级到的版本，并检查这些插件能否都用该版本的 Wasmtime 库编译。只要有一个不能，升级就会停止，`--force` 也不会跳过这项检查。之后默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`，有插件时还会将 `plugins/` 和 `plugins-data/` 备份至 `backups/pre-upgrade-<from>-<timestamp>-plugins/`（`--no-backup` 可同时跳过两者），随后向玩家发送新版本提示并启动升级后的二进制。插件更新目前还不包含在升级中。执行 `upgrade check` 可列出更新的 Minecraft 版本。
 
 Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)）只会更新或升级到 Legacy 构建。若要安装的版本没有 Legacy 归档，`update` 和 `upgrade` 会在备份或下载任何内容之前停止并给出提示，绝不会安装需要 AVX2 的 Standard x86-64-v3 构建。
@@ -197,7 +208,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 - `usize` 和 `isize` 是 32 位，而不是 64 位。
 - `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
 - 超出时间预算的调用会在当前位置被停止，大约超出 1 ms（Windows 上为 16 ms）。原生调用只有在带燃料构建时才会在燃料耗尽时被停止，返回过晚的调用计为一次故障。
-- 发生 panic、陷阱或调用因超出预算被停止后，在重新加载插件之前，之后的每次调用都会失败，但世界生成阶段会获得新的实例。原生插件的下一次调用照常运行。
+- 发生 panic、陷阱或调用因超出预算被停止后，插件的下一次调用会在新的实例中运行，因此它保留在自己内存中的内容会丢失。服务器替它保管的内容（例如数据和任务）会保留。请求 `hold_tick` 的插件不会得到新的实例：在它被重新加载或停用之前，之后的调用都会出现故障。
 
 回放会用当前的 `calcite.properties` 运行 `plugins/` 中的插件，而不管录制时运行的是什么。用不同的 `wasm-plugins` 回放录制，只有在两种构建行为相同时才会一致。
 

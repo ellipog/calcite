@@ -20,13 +20,14 @@ function Settings({ locale }: { locale: Locale }) {
 		<div className="mb-6 overflow-x-auto">
 			<Table
 				stack
-				className="text-[15px] leading-[1.45] sm:min-w-[560px] [&_tbody>tr>*]:align-top"
+				// set shares, since a default can be a whole sentence and would take the text's room
+				className="text-[15px] leading-[1.45] sm:min-w-[560px] sm:table-fixed [&_tbody>tr>*]:align-top sm:[&_thead_th:nth-child(1)]:w-[32%] sm:[&_thead_th:nth-child(2)]:w-[22%]"
 				columns={[{ label: dp.colSetting }, { label: dp.colDefault }, { label: dp.colWhatItDoes }]}
 				rows={calciteSettings().map((s) => [
-					<code key="n" className="font-mono text-[0.9em] font-medium text-ink whitespace-nowrap">
+					<code key="n" className="font-mono text-[0.9em] font-medium text-ink">
 						{s.name}
 					</code>,
-					<code key="v" className="font-mono text-[0.9em] text-sky whitespace-nowrap">
+					<code key="v" className="font-mono text-[0.9em] text-sky">
 						{s.value === '' ? dp.emptyVal : s.value}
 					</code>,
 					overrides?.[s.name] ?? s.about,

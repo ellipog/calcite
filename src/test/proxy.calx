@@ -17,9 +17,11 @@ import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
+import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
-import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, Records, Resume, ScratchBuf, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
+import server.i18n.{Locale, log_proxy_translated}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, Records, Resume, Said, ScratchBuf, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
 import server.supervisor.{ALLOC_CLOSE_MS, ALLOC_IDLE_MS, TrimAction, TrimDispatcher, TrimSchedule}
 import std.bytes.{put_u32_be}
 import std.crypto.{random_bytes}
@@ -423,6 +425,17 @@ fn inbound() {
         held = held.max(translated.decoder.waiting())
     }
     check("{held <= 65536} {translated.sound()} {translated.decoder.waiting()}", String("true false 0"), "a translated client in play")
+
+    // Once the server says that a plugin translates for it, nothing of it is kept (CAL-2754).
+    var told = Inbound.new()
+    told.push(stream[..key_end])
+    told.push([7u8, 7u8, 7u8])
+    check("{told.sound()} {told.decoder.waiting()}", String("false 3"), "what waits for the key")
+    told.translate()
+    told.push(most)
+    told.key(secret.copy(), iv.copy())
+    told.push(most)
+    check("{told.sound()} {told.broken} {told.decoder.waiting()}", String("false false 0"), "a client a plugin translates for")
 }
 
 // The register the gate keeps carries the server's stream on: the client reads what the server
@@ -637,6 +650,37 @@ impl Run {
         panic("{what}")
     }
 
+    // A server that takes the client the gate offers next.
+    fn taken(mut self) -> Server {
+        let (id, token) = match self.wait_offer(String("the gate offered no client")) {
+            Offer.Client { id: i, token: t, peer: _ } => (i, t),
+            _ => panic("the gate offered no client"),
+        }
+        let conn = self.other.connect_local(self.gate.local.copy())!
+        self.other.write(conn, gate_hello(id, token))
+        return Server { conn: conn, decoder: Decoder.new(), encoder: Encoder.new() }
+    }
+
+    fn wait_closed(mut self, what: String) {
+        let began = unsafe { Instant.now() }
+        while not self.closed {
+            assert(unsafe { Instant.now() }.secs_since(began) < 10.0, what)
+            self.step(5)
+        }
+    }
+
+    // What the gate has for the log.
+    fn said(self) -> String {
+        var out = List<String>()
+        for s in self.gate.said {
+            match s {
+                Said.Info(text) => out.push(text.copy()),
+                Said.Warn(text) => out.push(text.copy()),
+            }
+        }
+        return out.join("|")
+    }
+
     fn wait_got(mut self, want: usize, what: String) {
         let began = unsafe { Instant.now() }
         while self.got_bodies.len() < want and unsafe { Instant.now() }.nanos_since(began) / 1000000 < 5000 {
@@ -803,6 +847,105 @@ fn through() {
     check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}, {ClientboundKeepAlive.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client reads the new server")
     check("{server2.keep_alives}", String("[77, 5]"), "the new server reads the client, the half-sent frame finished")
     check("{run.gate.counts()}", String("(1, 0)"), "carried on")
+}
+
+// Clients a plugin translates for (CAL-2754), whose packets the gate doesn't know, through a crash:
+// - One in play is closed, and sent nothing: not a word, a request or a keep-alive.
+// - One that asked for the status is closed too, but was no player, so the log doesn't say so. What
+//   it was told is in its version's words, so nobody else is told that while no server's up.
+// - One of this version that asked isn't said to have been joining either (CAL-3079), and what it was
+//   told is what others are told.
+// - One in a hot restart whose new process dies is closed as well.
+// - One the server had sent nothing yet is kept, and the next server's offered it anew, with all it
+//   sent. No plugin claims it there, so it's held through that server's crash as anyone is.
+fn another_version() {
+    for case in ["play", "status", "this version's status", "restart", "unanswered"] {
+        let asks = case == "status" or case == "this version's status"
+        let native = case == "this version's status"
+        var codec = Codec.new()
+        let handshake = codec.encode(packet_bytes(ClientIntention { protocol_version: if native { PROTOCOL_VERSION } else { 47 }, host_name: "localhost", port: 25565, intention: if asks { ClientIntent.Status } else { ClientIntent.Login } }, State.Handshake))!
+        // What a client of another version sends in play is something else in this one's login.
+        let packet = match case {
+            "status" => packet_bytes(ServerboundStatusRequest {}, State.Status),
+            "this version's status" => packet_bytes(ServerboundStatusRequest {}, State.Status),
+            "unanswered" => packet_bytes(ServerboundHello { name: "Older", profile_id: Uuid.new(0, 0) }, State.Login),
+            _ => packet_bytes(ServerboundOptionsApplied {}, State.Login),
+        }
+        var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+        gate.held_message = some(String("Held"))
+        gate.up = true
+        let other = Net.new()!
+        let client = other.connect(String("127.0.0.1"), gate.port)!
+        var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
+        other.write(client, handshake)
+        var server = run.taken()
+        run.wait_server(mut server, State.Login, 1, String("the handshake"))
+        if not native {
+            server.record(other, TRANSLATED, [])
+        }
+        let answered = case != "unanswered"
+        if asks {
+            server.data(other, packet_bytes(ClientboundStatusResponse { json: "\{\"version\":\{\"protocol\":47\}\}" }, State.Status))
+        } else if answered {
+            server.record(other, PHASE, [phase_byte(State.Configuration)])
+            server.record(other, PHASE, [phase_byte(State.Play)])
+            server.data(other, [77u8, 1u8, 2u8])
+        }
+        if answered {
+            run.wait_got(1, "{case}: what the server sent")
+        }
+        other.write(client, codec.encode(packet)!)
+        run.wait_server(mut server, State.Play, 2, "{case}: what the client sent")
+        run.got.clear()
+        run.got_bodies.clear()
+        other.close(server.conn)
+        // In a restart, only the server's connection ends, and the server that's up doesn't take the
+        // client on.
+        if case != "restart" {
+            run.gate.server_died()
+        }
+        if answered {
+            run.wait_closed("{case}: the client is still there")
+        }
+        for _ in 0..20 {
+            run.step(5)
+        }
+        check("{run.got_bodies.len()} {run.closed}", "0 {answered}", "{case}: what the client got, and whether it's closed")
+        check("{run.gate.counts().1}", "0", "{case}: how many are held")
+        check(run.said(), if case == "play" or case == "restart" { log_proxy_translated(Locale.En, 1) } else { String() }, "{case}: what the gate says")
+        if asks {
+            // A client of this version that asks now is told what the last one like it was, or nothing.
+            run.client = other.connect(String("127.0.0.1"), run.gate.port)!
+            run.codec = Codec.new()
+            run.closed = false
+            var next = Codec.new()
+            other.write(run.client, next.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake))!)
+            other.write(run.client, next.encode(packet_bytes(ServerboundStatusRequest {}, State.Status))!)
+            if native {
+                run.wait_got(1, String("the last status"))
+            } else {
+                run.wait_closed(String("status: the second client is still there"))
+                check("{run.got_bodies.len()}", "0", "what a client of this version is told of the server")
+            }
+        }
+        if not answered {
+            run.gate.lines.clear()
+            run.gate.server_up()
+            var second = run.taken()
+            run.wait_server(mut second, State.Login, 2, String("all the client sent"))
+            check("{second.read}", "{server.read}", "what the next server's given")
+            second.record(other, PHASE, [phase_byte(State.Play)])
+            second.data(other, [77u8, 1u8, 2u8])
+            run.wait_got(1, String("the next server's packet"))
+            run.got.clear()
+            run.got_bodies.clear()
+            other.close(second.conn)
+            run.gate.server_died()
+            run.wait_got(2, String("the gate's own packets"))
+            check("{run.got}", "[{ClientboundSystemChat.id(State.Play)}, {ClientboundStartConfiguration.id(State.Play)}]", "what the client is sent as it's held")
+            check("{run.gate.counts().1}", "1", "how many are held then")
+        }
+    }
 }
 
 // A client that sends more than the gate keeps for a waiting server is closed, not buffered
@@ -1402,6 +1545,7 @@ pub fn main() {
     outbound()
     lines()
     through()
+    another_version()
     waiting_cap()
     unread_by_server()
     unread_end()

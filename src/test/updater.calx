@@ -122,6 +122,147 @@ fn check_boot_settle(root: String) {
     out.close()
 }
 
+// Settles `exe` as a cold start does.
+fn cold_start(exe: String) {
+    var out = Log.console()
+    out.hold()
+    check_bool(settle_update(exe, false, Locale.En, mut out), true, "a cold start")
+    out.discard()
+    out.close()
+}
+
+// A Windows release's PDB goes in at the start that runs its program, not before, as the server
+// running till then prints its traces from the one there. A rollback puts the old one back the same
+// way, and nothing about it stops either (CAL-2670). The files are named here as Windows looks for
+// them.
+fn check_symbols(root: String) {
+    let dir = path.join(root, "symbols")
+    make_dir_all(dir.copy())!
+    let exe = path.join(dir.copy(), if os() == "windows" { "calcite.exe" } else { "calcite" })
+    let lib = library_path(exe.copy())
+    let pdb = path.join(dir.copy(), "calcite.pdb")
+    let staged = "{pdb}.new"
+    let kept = "{pdb}.prev"
+
+    // Read from both kinds of archive, and one staged before is cleared by an archive without one.
+    var with_pdb = ZipWriter.new()
+    with_pdb.add(String("calcite/calcite.exe"), String("PROGRAM").to_bytes(), level: 6, mode: 0o755)
+    with_pdb.add(String("calcite/calcite.pdb"), String("ZIP_PDB").to_bytes(), level: 6, mode: 0o644)
+    check_bool(extract_release(with_pdb.finish(), true, exe.copy())!, false, "a zip without the library")
+    check_bool(is_file(staged.copy()), true, "the zip's PDB is staged")
+    check(text_of(staged.copy()), "ZIP_PDB")
+    var without = TarWriter.new()
+    without.add(String("calcite/calcite"), String("PROGRAM").to_bytes(), mode: 0o755)
+    check_bool(extract_release(without.finish_gz(6), false, exe.copy())!, false, "a tar.gz without the library")
+    check_bool(is_file(staged.copy()), false, "a PDB staged before is cleared")
+
+    // The next start after an update puts the new one in, and the next one after a rollback the old
+    // one, twice over.
+    write_text(exe.copy(), String("OLD"))!
+    write_text(lib.copy(), String("LIB_OLD"))!
+    write_text(pdb.copy(), String("PDB_OLD"))!
+    stage(exe.copy(), "NEW", some(String("LIB_NEW")))
+    write_text(staged.copy(), String("PDB_NEW"))!
+    _ = swap_in_release(exe.copy(), true)!
+    check(text_of(exe.copy()), "NEW")
+    check(text_of(pdb.copy()), "PDB_OLD")
+    check(text_of(staged.copy()), "PDB_NEW")
+    check_settled(exe.copy())
+    cold_start(exe.copy())
+    check(text_of(pdb.copy()), "PDB_NEW")
+    check(text_of(kept.copy()), "PDB_OLD")
+    check_bool(is_file(staged.copy()), false, "a start leaves the update's PDB staged")
+    for _ in 0..2 {
+        check_bool(rollback_binary(exe.copy())! == none, true, "a rollback that tidied up says so")
+        check(text_of(exe.copy()), "OLD")
+        check_settled(exe.copy())
+        cold_start(exe.copy())
+        check(text_of(pdb.copy()), "PDB_OLD")
+        check_bool(is_file(staged.copy()), false, "a start leaves the rollback's PDB staged")
+    }
+
+    // A rollback before the update's first start: the one of the program still running never leaves.
+    stage(exe.copy(), "NEW", none)
+    write_text(staged.copy(), String("PDB_NEW"))!
+    _ = swap_in_release(exe.copy(), false)!
+    _ = rollback_binary(exe.copy())!
+    check(text_of(pdb.copy()), "PDB_OLD")
+    cold_start(exe.copy())
+    check(text_of(exe.copy()), "OLD")
+    check(text_of(pdb.copy()), "PDB_OLD")
+
+    // Two updates with no start between them: a rollback goes back to the first one, with its PDB.
+    for build in ["ONE", "TWO"] {
+        var release = ZipWriter.new()
+        release.add(String("calcite/calcite.exe"), String(build).to_bytes(), level: 6, mode: 0o755)
+        release.add(String("calcite/calcite.pdb"), "PDB_{build}".to_bytes(), level: 6, mode: 0o644)
+        check_bool(extract_release(release.finish(), true, exe.copy())!, false, build)
+        _ = swap_in_release(exe.copy(), false)!
+    }
+    check(text_of(staged.copy()), "PDB_TWO")
+    check(text_of(kept.copy()), "PDB_ONE")
+    _ = rollback_binary(exe.copy())!
+    cold_start(exe.copy())
+    check(text_of(exe.copy()), "ONE")
+    check(text_of(pdb.copy()), "PDB_ONE")
+    write_text(exe.copy(), String("OLD"))!
+    write_text(pdb.copy(), String("PDB_OLD"))!
+
+    // A swap that fails leaves the old one, and nothing staged.
+    let blocker = path.join("{exe}.kept", "blocker")
+    make_dir_all(blocker)!
+    stage(exe.copy(), "NEW", some(String("LIB_NEW")))
+    write_text(staged.copy(), String("PDB_NEW"))!
+    if let ok(_) = swap_in_release(exe.copy(), true) { panic("a swap with its program blocked went through") }
+    check(text_of(exe.copy()), "OLD")
+    check(text_of(pdb.copy()), "PDB_OLD")
+    check_bool(is_file(staged.copy()), false, "a failed swap leaves its PDB staged")
+    remove_dir_all("{exe}.kept")!
+    check_settled(exe.copy())
+    cold_start(exe.copy())
+    check(text_of(pdb.copy()), "PDB_OLD")
+
+    // A release without one still goes in. The one there is the old program's, so a rollback leaves
+    // it too, and doesn't put back the one an earlier update kept.
+    write_text(kept.copy(), String("PDB_OLDER"))!
+    stage(exe.copy(), "NEW", none)
+    _ = swap_in_release(exe.copy(), false)!
+    cold_start(exe.copy())
+    check(text_of(exe.copy()), "NEW")
+    check(text_of(pdb.copy()), "PDB_OLD")
+    _ = rollback_binary(exe.copy())!
+    cold_start(exe.copy())
+    check(text_of(exe.copy()), "OLD")
+    check(text_of(pdb.copy()), "PDB_OLD")
+
+    // A swap cut short with its program in: the next start puts the PDB in too, and keeps the old one.
+    write_text(exe.copy(), String("NEW"))!
+    write_text("{exe}.kept", String("OLD"))!
+    write_text(staged.copy(), String("PDB_NEW"))!
+    write_text(swap_journal_path(exe.copy()), String("update leave\n"))!
+    cold_start(exe.copy())
+    check(text_of(pdb.copy()), "PDB_NEW")
+    check(text_of(kept.copy()), "PDB_OLD")
+    check_settled(exe.copy())
+
+    // One that can't be replaced now, as on Windows while a debugger has it open: the update and the
+    // start go through, and the start after that puts the new one in. Here a folder stands in its
+    // place.
+    remove_file(pdb.copy())!
+    make_dir_all(path.join(pdb.copy(), "blocker"))!
+    stage(exe.copy(), "NEWER", none)
+    write_text(staged.copy(), String("PDB_NEWER"))!
+    check_bool(swap_in_release(exe.copy(), false)!.unsettled == none, true, "an update whose PDB has to wait says nothing of it")
+    check(text_of(exe.copy()), "NEWER")
+    cold_start(exe.copy())
+    check(text_of(staged.copy()), "PDB_NEWER")
+    check_settled(exe.copy())
+    remove_dir_all(pdb.copy())!
+    cold_start(exe.copy())
+    check(text_of(pdb.copy()), "PDB_NEWER")
+    check_bool(is_file(staged), false, "the start after that leaves the PDB staged")
+}
+
 // Checks no swap is left under way beside `exe`.
 fn check_settled(exe: String) {
     check_bool(is_file(swap_journal_path(exe.copy())), false, "a swap left its journal")
@@ -675,6 +816,7 @@ pub fn main() {
         var zl = ZipWriter.new()
         zl.add(String("calcite/calcite.exe"), String("NEW_ZIP_BINARY").to_bytes(), level: 6, mode: 0o755)
         zl.add("calcite/{library_name()}", String("NEW_ZIP_LIBRARY").to_bytes(), level: 6, mode: 0o644)
+        zl.add(String("calcite/calcite.pdb"), String("NEW_ZIP_PDB").to_bytes(), level: 6, mode: 0o644)
         zl.finish()
     } else {
         var tl = TarWriter.new()
@@ -827,6 +969,7 @@ pub fn main() {
     let expected_lib = if arch_file.ends_with(".zip") { "NEW_ZIP_LIBRARY" } else { "NEW_TAR_LIBRARY" }
     check(text_of(lib.copy()), expected_lib)
     check(text_of(prev_library_path(fake_exe.copy())), "LIB_V1")
+    if arch_file.ends_with(".zip") { check(text_of(path.join(root.copy(), "calcite.pdb.new")), "NEW_ZIP_PDB") }
     check_bool(said_library, true, "the update says it put the library in")
     check_bool(update_undone(fake_exe.copy()), false, "the update that went in clears the undone mark")
 
@@ -981,6 +1124,7 @@ pub fn main() {
     updater.stop()
     srv.shutdown(1000)
     check_boot_settle(root.copy())
+    check_symbols(root.copy())
     remove_dir_all(root)!
     println("ok")
 }

@@ -19,7 +19,8 @@
 /// Where it isn't what the list says, a word where a number should be, the line isn't shown either.
 module server.diag_lines
 
-import server.diag_hider.{Hider, is_word}
+import server.diag_hider.{Hider, is_code, is_word}
+import server.stuck.{LINE_MOST}
 
 /// What stands where something was left out.
 pub const LEFT_OUT: str = "[left out]"
@@ -28,7 +29,7 @@ pub const LEFT_OUT: str = "[left out]"
 const LOG_BYTES: usize = 131072
 
 /// The log's lines at INFO: what the server does by itself. The others aren't in the file at all.
-pub const INFO: [str; 41] = [
+pub const INFO: [str; 43] = [
     "Starting minecraft server version <id>", "Loading properties", "Default game type: <id>",
     "No existing world data, creating new world", "Selecting global world spawn...",
     "Loading <n> persistent chunks...", "Preparing spawn area: <n>%", "Time elapsed: <n> ms",
@@ -45,6 +46,8 @@ pub const INFO: [str; 41] = [
     "Players connect through the supervisor on port <n>, so a crash doesn't disconnect them",
     "Holding <n> players through the crash, in configuration till the server's back",
     "The <n> players held through the crash are the new server's, <n> ms after it",
+    "Disconnected a player on another game version, who can't be held through a crash",
+    "Disconnected <n> players on other game versions, who can't be held through a crash",
     "Upgrading the world's chunks, as --forceUpgrade asks",
     "Upgraded the world's chunks in <n> seconds", "Pre-flushed <n> dirty chunks before freezing",
     "The new process (<n>) has the players, <n> ms after the freeze",
@@ -53,7 +56,7 @@ pub const INFO: [str; 41] = [
 
 /// The log's warnings and errors. One that starts with what's filled in may be anybody's, so what it
 /// ends with is the server's own words, and what's before them is shown for a player only by a number.
-pub const WARNINGS: [str; 256] = [
+pub const WARNINGS: [str; 257] = [
     // Falling behind, and ticks that take long.
     "Can't keep up! Is the server overloaded? Running <n>ms or <n> ticks behind",
     "Slowest part: <title>, <n>%. Worst tick: <n> ms. Loaded chunks: <n>. Memory: <n> <id>",
@@ -127,6 +130,7 @@ pub const WARNINGS: [str; 256] = [
     "Failed to read the console: <why>", "Failed to handle stop signals: <why>",
     "Recording every input to <path>, which holds what players send and the server's private key",
     "<title> isn't in Calcite yet, so it's left out",
+    "The system lets this server have only <n> files and connections open. Past that, saves and new connections fail. Raise the hard limit on open files (LimitNOFILE in systemd)",
     "**** FAILED TO BIND TO PORT!", "The exception was: <why>",
     "Perhaps a server is already running on that port?",
     "**** FAILED TO BIND TO PORT after the restart, so no one new can join: <why>. Restart the server.",
@@ -180,7 +184,7 @@ pub const WARNINGS: [str; 256] = [
     "Some changes to <id> in <any> can't be put in the rescue journal while its storage provider refuses saves. They're only kept in memory, so a crash would lose them",
     "No more changes to <id> in <any> can be kept while its storage provider refuses saves. New ones are lost unless the same records are saved again after it takes them",
     "A change to the <id> record at <at> in <id> in <any> couldn't be kept. It's lost unless the record is saved again",
-    "Something other than this server changed the <id> record at <at> in <id> in <any>. It isn't written over: this server's changes to it stay in the rescue journal",
+    "Something other than this server changed the <id> record at <at> in <id> in <any>. It isn't written over: this server's changes to it stay in the rescue journal, and the server can't start again while they do. Put the record back as it was to have them saved, or stop the server and move the rescue journal away to drop them",
     "The last changes to <id> in <any> are lost, as they could neither be saved nor put in the rescue journal. Records affected: <n>",
     "Failed to save <id> to its storage provider: <any>",
     "Couldn't save the plugin data file <path>: <why>",
@@ -534,6 +538,11 @@ fn detail_value(key: String, value: String, ours: bool, settings: List<String>, 
     // Which build a call's place in a file is of. It looks like a key.
     if key == "Build ID" and value.to_bytes().all(|b| is_hex(b) or b == b'-') { return value.copy() }
     if key == "Threads" and value.starts_with("\"") { return heads(value, mut hide) ?? String(LEFT_OUT) }
+    // The innermost call that's in each of the looks at a stuck server's thread.
+    if (key == "In every look" or key == "In each look it answered") and value.starts_with("at ") {
+        let end = value.find(", and the ") ?? value.len()
+        if let shown = trace(value[..end], ours, mut hide) { return "{shown}{hide.clean(value[end..].copy())}" }
+    }
     if key == "Settings" { return settings_in(value, settings, mut hide) }
     if key == "Players" and value != "none" {
         var out = List<String>()
@@ -567,8 +576,11 @@ fn trace(line: String, ours: bool, hide: mut Hider) -> String? {
     let indent = line[..line.len() - line.trim_start().len()]
     if let at = call_place(bare) {
         // C++'s and Rust's names may have spaces, so they can't be told from words.
-        let name = if bare[3..at].replace(", ", ",").contains(" ") { String(LEFT_OUT) } else { hide.clean(bare[3..at].copy()) }
+        let name = if bare[3..at].replace(", ", ",").contains(" ") { String(LEFT_OUT) } else { hide.call(bare[3..at].copy()) }
         return some("{indent}at {name}{hide.clean(bare[at..].copy())}")
+    }
+    if ours {
+        if let shown = cut_call(bare, mut hide) { return some("{indent}{shown}") }
     }
     for mark in ["while: ", "working on "] {
         if bare.starts_with(mark) { return some("{indent}{mark}{doing(bare[mark.len()..], mut hide)}") }
@@ -597,6 +609,23 @@ fn call_place(line: String) -> usize? {
     if not line.ends_with(")") { return none }
     let file = line[open + 1..line.len() - 1]
     return if is_offset(file) or is_source(file) { some(open) } else { none }
+}
+
+// The call `line` up to where the report on a stuck server cut it (`server.stuck.public_trace`), or none
+// where it isn't one that's cut.
+fn cut_call(line: String, hide: mut Hider) -> String? {
+    if not line.starts_with("at ") or not line.ends_with("...") { return none }
+    // The tab before it counts, and the last letter may be of four bytes.
+    let kept = line.len() - 3 + 1
+    if kept < LINE_MOST or kept > LINE_MOST + 3 { return none }
+    let call = line[3..line.len() - 3]
+    if call.replace(", ", ",").contains(" ") { return some("at {LEFT_OUT}...") }
+    // Its last word isn't all there, so it may be the start of a key. It's shown where it can be a name.
+    var last = call.len()
+    while last > 0 and (is_word(call.byte_at(last - 1)) or call.byte_at(last - 1) == b'-') { last -= 1 }
+    let end = if is_code(call[last..].copy()) { call.len() } else { last }
+    let open = call[..end].find_last("(") ?? end
+    return some("at {hide.call(call[..open].copy())}{hide.clean(call[open..end].copy())}{if end < call.len() { "[hidden]" } else { "" }}...")
 }
 
 // Whether `text` is a place in a file by its bytes, `libc.so.6+0x9b2d5`.

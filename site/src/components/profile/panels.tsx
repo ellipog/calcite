@@ -10,11 +10,11 @@ import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNumbers, profileText, unitsOf } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
-import { poolLabel, runText } from '@/lib/i18n/profile-run';
+import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 
 import { cn } from '@/lib/cn';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode, type ProfilePoolUse } from '@/lib/profile-types';
 import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, Search, Seg, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
@@ -625,6 +625,7 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 					const took = sp.ns / 1e6;
 					const cause = tickCause(sp, profile.cpu?.processors);
 					const steps = sp.steps?.slice(0, 3) ?? [];
+					const waits = sp.waits?.filter((w) => w.ns * 10 >= sp.ns) ?? [];
 					return {
 						key: `${sp.t}-${i}`,
 						cells: [
@@ -638,13 +639,18 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 ? (
+								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 || waits.length > 0 ? (
 									<span className="grid gap-0.5">
 										<span>{phaseLabel(sp.dominant)}</span>
 										{cause && <b className="text-[12px] font-medium">{stepText(locale)[cause]}</b>}
 										{steps.map((s) => (
 											<span key={s.id} className="text-[12px] tabular-nums">
 												{stepLabel(locale, s.id)}: {fmtMs(s.ns, locale)}
+											</span>
+										))}
+										{waits.map((w) => (
+											<span key={w.id} className="text-[12px] tabular-nums">
+												{tpl(runText(locale).waitedFor, { what: waitLabel(locale, w.id) })}: {fmtMs(w.ns, locale)}
 											</span>
 										))}
 										{sp.plugin && (
@@ -818,6 +824,7 @@ export function XrayPanel({ profile }: { profile: CalciteProfile }) {
 
 export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 	const { ui, locale, intl, fixed, percent } = usePanel();
+	const { dict } = useLocale();
 	const sv = profile.server, wg = profile.worldgen;
 	const stages = [
 		{ label: ui.rings, ns: wg.strongholds_ns },
@@ -855,6 +862,15 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		{ title: run.settings, name: run.setting, facts: Object.entries(sv.settings ?? {}) },
 		{ title: run.rules, name: run.rule, facts: Object.entries(sv.game_rules ?? {}) },
 	].filter((l) => l.facts.length > 0);
+	if (profile.chunks_away) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
+	// A pool's threads as the server is set up, and what they did.
+	const uses = profile.pools ?? [], waits = profile.waits ?? [];
+	const timed = uses.some((u) => u.run_ns !== undefined), queued = uses.some((u) => u.queue_mean !== undefined);
+	const pools = [...new Set([...(sv.pools ?? []), ...uses].map((p) => p.id))].map((id) => ({ id, size: sv.pools?.find((p) => p.id === id), use: uses.find((u) => u.id === id) }));
+	const share = (ns: number | undefined, use: ProfilePoolUse | undefined) => {
+		const all = (use?.run_ns ?? 0) + (use?.wait_ns ?? 0) + (use?.idle_ns ?? 0);
+		return all > 0 ? `${fixed(((ns ?? 0) / all) * 100, 1)}${percent}` : '–';
+	};
 	const cpu = profile.cpu, text = stepText(locale);
 	if (cpu) {
 		const { ticks: counted, tick_run_ns: ran, tick_wait_ns: waited, quota_cpus: quota, stolen_us: stolen } = cpu;
@@ -913,12 +929,36 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 				</dl>
 			</section>
 
-			{sv.pools && sv.pools.length > 0 && (
+			{pools.length > 0 && (
 				<section>
 					<Head level={3} title={run.threads} />
 					<DataTable
-						cols={[{ label: run.pool }, { label: run.count, num: true }]}
-						rows={sv.pools.map((p) => ({ key: p.id, cells: [poolLabel(locale, p.id), p.per_dimension ? tpl(run.perDimension, { count: fixed(p.threads) }) : fixed(p.threads)] }))}
+						cols={[{ label: run.pool }, { label: run.count, num: true }, ...(timed ? [{ label: run.busy, num: true }, { label: run.inLine, num: true }] : []), ...(queued ? [{ label: run.queue, num: true }] : [])]}
+						rows={pools.map(({ id, size, use }) => {
+							const threads = size?.threads ?? use?.threads;
+							return {
+								key: id,
+								cells: [
+									poolLabel(locale, id),
+									threads === undefined ? '–' : size?.per_dimension ? tpl(run.perDimension, { count: fixed(threads) }) : fixed(threads),
+									...(timed ? [share(use?.run_ns, use), share(use?.wait_ns, use)] : []),
+									...(queued ? [use?.queue_mean === undefined ? '–' : `${fixed(use.queue_mean, 1)} / ${fixed(use.queue_max ?? 0)}`] : []),
+								],
+							};
+						})}
+					/>
+				</section>
+			)}
+
+			{waits.length > 0 && (
+				<section>
+					<Head level={3} title={run.waits} />
+					<DataTable
+						cols={[{ label: '' }, { label: dict.profileXray.time, num: true }, { label: run.times, num: true }, { label: dict.profileXray.longestCol, num: true }]}
+						rows={[...waits].sort((a, b) => b.total_ns - a.total_ns).map((w) => ({
+							key: w.id,
+							cells: [waitLabel(locale, w.id), fmtMs(w.total_ns, locale), fixed(w.times), fmtMs(w.max_ns, locale)],
+						}))}
 					/>
 				</section>
 			)}
