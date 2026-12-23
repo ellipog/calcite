@@ -3,7 +3,7 @@ module tools.jar2calcite.jar
 import std.yaml.{Yaml, parse}
 import std.zip.{Zip}
 import tools.jar2calcite.bytecode.{INVOKESPECIAL, LDC, decode}
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ClassFile, read_class}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ClassFile, Const, read_class}
 
 // Reads a jar: what it's for, its classes, and the other files in it. A jar is somebody else's
 // data, so nothing in it runs and every broken part is an error or a note.
@@ -14,9 +14,9 @@ import tools.jar2calcite.classfile.{ACC_ABSTRACT, ClassFile, read_class}
 /// A jar's own bytes. The most: 51 MiB, Geyser.
 pub const MOST_JAR: usize = 268435456
 /// The files in it. The most: 20,984, Geyser.
-const MOST_FILES: usize = 100000
+pub const MOST_FILES: usize = 100000
 /// What it all unpacks to. The most: 120 MiB, Geyser.
-const MOST_UNPACKED: usize = 536870912
+pub const MOST_UNPACKED: usize = 536870912
 /// One file. The most: 9.7 MiB, a library in Simple Voice Chat's Discord bridge.
 const MOST_FILE: usize = 67108864
 /// The files a plugin can ask for as it runs, all together. A converted plugin holds them in its
@@ -35,6 +35,16 @@ pub fn is_javas_own(name: String) -> bool {
         return false
     }
     return name.starts_with("META-INF/versions/") or [".SF", ".DSA", ".RSA", ".EC", ".so", ".dll", ".dylib", ".jnilib"].any(|e| name.ends_with(e))
+}
+
+/// Whether a file in a jar is a jar itself, by its name.
+pub fn is_inner(name: String) -> bool {
+    return name.ends_with(".jar") or name.ends_with(".jarinjar")
+}
+
+/// Whether a jar in another is there for Fabric, Forge or NeoForge, which open those themselves.
+pub fn is_for_mods(name: String) -> bool {
+    return name.starts_with("META-INF/jars/") or name.starts_with("META-INF/jarjar/")
 }
 
 pub enum Platform { Bukkit, Paper, Folia, Bungee, Velocity, Sponge, Fabric, Quilt, Forge, NeoForge }
@@ -74,6 +84,9 @@ pub struct PluginInfo {
     pub differences: List<String>
     /// Why the plugin can't work on Calcite at all, or nothing.
     pub refused: String
+    /// The class Paper runs before the server is there, or nothing, and whether that's what makes the plugin.
+    pub bootstrapper: String = ""
+    pub is_made_by_bootstrapper: bool = false
 }
 
 pub struct Jar {
@@ -84,8 +97,9 @@ pub struct Jar {
     /// stay packed until they're asked for.
     files: List<(String, usize, usize)>
     archive: Zip
-    /// Jars inside it.
+    /// Jars inside it, and whether its code has a class loader that it could open one with.
     pub inner: List<String>
+    pub opens_jars: bool
     /// The oldest Java that runs it.
     pub java: i32
     /// What couldn't be read, which only matters if the plugin gets to it.
@@ -123,7 +137,7 @@ pub fn platform_name(p: Platform) -> str {
 }
 
 // A name from the jar, as a message shows it.
-fn short(name: String) -> String {
+pub fn short(name: String) -> String {
     var out = String()
     for r in name.runes() {
         if out.len() >= 100 {
@@ -140,7 +154,7 @@ fn mib(bytes: usize) -> String {
 
 // Whether the archive's own list of its files keeps to the limits. Nothing is unpacked before this,
 // and no file unpacks to more than the list says.
-fn check_sizes(z: Zip, jar_size: usize) ! String {
+pub fn check_sizes(z: Zip, jar_size: usize) ! String {
     if z.len() > MOST_FILES {
         fail "it has {z.len()} files, and the most is {MOST_FILES}"
     }
@@ -185,7 +199,7 @@ pub fn read_jar(bytes: own List<u8>) -> Jar ! String {
             continue
         }
         if not e.name.ends_with(".class") {
-            if e.name.ends_with(".jar") or e.name.ends_with(".jarinjar") {
+            if is_inner(e.name) {
                 inner.push(e.name.copy())
             }
             files.push((e.name.copy(), i, e.size))
@@ -212,7 +226,8 @@ pub fn read_jar(bytes: own List<u8>) -> Jar ! String {
             err(why) => notes.push("{short(e.name)}: {why}"),
         }
     }
-    var jar = Jar { platforms: [], info: none, classes: classes, files: files, archive: z, inner: inner, java: java, notes: notes }
+    let opens_jars = classes.any(|c| has_loader(c))
+    var jar = Jar { platforms: [], info: none, classes: classes, files: files, archive: z, inner: inner, opens_jars: opens_jars, java: java, notes: notes }
     for (file, platform) in markers() {
         if jar.files.any(|f| f.0 == file) {
             jar.platforms.push(platform)
@@ -222,16 +237,33 @@ pub fn read_jar(bytes: own List<u8>) -> Jar ! String {
     return jar
 }
 
+// Whether a class makes a class loader for jars, or adds one to a loader that's there, by reflection.
+fn has_loader(c: ClassFile) -> bool {
+    return c.consts.value.any(|k| is_loaders(k))
+}
+
+fn is_loaders(k: Const) -> bool {
+    return if let Utf8(s) = k { s == "java/net/URLClassLoader" or s == "addURL" or s == "ucp" } else { false }
+}
+
 impl Jar {
-    /// The files a plugin can ask for as it runs. A jar inside it is Java's.
+    /// The files a plugin can ask for as it runs. A jar inside it is Java's, unless the plugin opens it.
     pub fn kept_files(self) -> List<(String, List<u8>)> ! String {
-        let kept = self.files.filter(|f| not is_javas_own(f.0) and not self.inner.contains(f.0))
+        var kept = self.files.filter(|f| not is_javas_own(f.0) and not self.inner.contains(f.0))
         var size: usize = 0
         for f in kept {
             size += f.2
         }
         if size > MOST_KEPT {
             fail "the files in it that aren't classes come to {mib(size)}, and a converted plugin, which holds them in its memory, has room for {mib(MOST_KEPT)}"
+        }
+        if self.opens_jars {
+            for f in self.files {
+                if self.inner.contains(f.0) and not is_for_mods(f.0) and size + f.2 <= MOST_KEPT {
+                    size += f.2
+                    kept.push(f.copy())
+                }
+            }
         }
         var out: List<(String, List<u8>)> = []
         for f in kept {
@@ -241,6 +273,16 @@ impl Jar {
             }
         }
         return out
+    }
+
+    /// Every file that isn't a class.
+    pub fn names(self) -> List<String> {
+        return self.files.map(|f| f.0.copy())
+    }
+
+    pub fn unpacked(self, name: String) -> List<u8> ! String {
+        let f = self.files.find(|x| x.0 == name) else fail "it isn't there"
+        return try self.archive.read(f.1)
     }
 
     /// What the files in `META-INF/services` say: each service, and the classes that provide it.
@@ -329,16 +371,20 @@ impl Jar {
         if name.is_empty() {
             return
         }
-        let k = self.class(name.replace(".", "/")) else fail "paper-plugin.yml names the bootstrapper {name}, which isn't in the jar"
-        for m in self.classes[k].methods {
-            if m.name == "createPlugin" {
-                info.refused = "its bootstrapper {name} makes the plugin itself (`createPlugin`), with things only Paper has before a server starts"
-                return
-            }
+        let first = name.replace(".", "/")
+        let k = self.class(first) else fail "paper-plugin.yml names the bootstrapper {name}, which isn't in the jar"
+        if self.classes[k].find_method("<init>", "()V") == none {
+            info.refused = "its bootstrapper {name} has no constructor that takes nothing, so Paper can't make one either"
+            return
         }
-        if not self.does_nothing(k, "bootstrap") {
-            info.differences.push("its bootstrapper {name} doesn't run, so what it registers before the server starts, such as commands, enchantments or a datapack, isn't there")
+        // It can be one of its own above it that makes the plugin.
+        var at = first.copy()
+        for _ in 0..self.classes.len() {
+            let above = self.class(at) else break
+            info.is_made_by_bootstrapper = info.is_made_by_bootstrapper or self.classes[above].methods.any(|m| m.name == "createPlugin")
+            at = self.classes[above].super_name.copy()
         }
+        info.bootstrapper = first
     }
 
     // A loader only finds libraries for the plugin, and they aren't in the jar.
@@ -432,7 +478,7 @@ impl Jar {
             info.refused = "its main class {main} is abstract, so there's no making one"
             return
         }
-        if self.classes[k].find_method("<init>", "()V") == none {
+        if self.classes[k].find_method("<init>", "()V") == none and not info.is_made_by_bootstrapper {
             info.refused = "its main class {main} has no constructor that takes nothing, so Paper itself could only make one through a bootstrapper"
             return
         }

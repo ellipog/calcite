@@ -1,11 +1,13 @@
 module tools.jar2calcite.maven
 
-import std.bytes.{hex}
+import std.bytes.{base64, hex}
 import std.env.{os, variable}
 import std.fs.{is_file, make_dir_all, read, read_text, rename, write, write_text}
-import std.hash.{sha1, sha256}
+import std.hash.{md5, sha1, sha256}
 import std.http.{get}
+import std.net.{resolve as addresses_of}
 import std.path
+import std.url.{Url}
 import std.xml.{Element, parse as parse_xml}
 
 // Libraries as Java's world shares them: a library has a group, a name and a version, a repository
@@ -14,11 +16,15 @@ import std.xml.{Element, parse as parse_xml}
 //
 // What's downloaded is kept in a folder outside the repository, checked each time it's used, and
 // never downloaded again. Nothing in it is run.
+//
+// A plugin can also download libraries itself as it runs, from repositories it names. Those are
+// somebody else's addresses, and this runs on the user's computer, so a store for them is stricter:
+// `https` only, no address on the user's own network, and a most for everything together.
 
 /// Maven Central, the one place a plugin's own libraries come from.
 pub const CENTRAL: str = "https://repo1.maven.org/maven2"
 /// The most a library's jar may be. The most in Paper: 24 MB, fastutil.
-const MOST_JAR: usize = 134217728
+pub const MOST_JAR: usize = 134217728
 const MOST_POM: usize = 4194304
 /// The most libraries a plugin's own may come to, with all they need.
 const MOST_LIBRARIES: usize = 300
@@ -26,6 +32,14 @@ const MOST_LIBRARIES: usize = 300
 const MOST_ABOVE: i32 = 20
 /// The Java that Paper 26.4.1 runs on, for a POM that depends on it.
 const JAVA: i64 = 25
+/// The other name Maven Central has.
+const CENTRAL_TOO: str = "https://repo.maven.apache.org/maven2"
+/// The most that's asked for and that comes for the libraries plugins download themselves, for all of
+/// them together. LuckPerms has 39, each with a POM and what that builds on.
+const MOST_REQUESTS: usize = 1000
+const MOST_FETCHED: usize = 536870912
+/// How often a repository can send this on to another address.
+const MOST_MOVES: usize = 3
 
 /// One version of a library.
 pub struct Artifact {
@@ -50,6 +64,19 @@ pub struct Resolved {
     pub about: String
 }
 
+/// What a library's jar is packed from, by its POM: the libraries, and the packages it renames in them.
+pub struct Packed {
+    pub parts: List<Resolved>
+    pub moves: List<(String, String)>
+}
+
+/// A file, with the repository it's from and its SHA-256.
+pub struct Got {
+    pub bytes: List<u8>
+    pub host: String
+    pub sum: String
+}
+
 /// The library `text` names, as `libraries` in `plugin.yml` and Maven's own tools write it:
 /// `GROUP:NAME[:EXTENSION[:CLASSIFIER]]:VERSION`.
 pub fn artifact(text: String) -> Artifact ! String {
@@ -69,9 +96,14 @@ fn is_name(text: String) -> bool {
 }
 
 impl Artifact {
-    /// Where Maven Central has its source.
-    pub fn source(self) -> String {
-        return "{CENTRAL}/{self.folder()}/{self.name}-{self.version}-sources.jar"
+    /// Where its source is, in the repository `host` or on Maven Central if that's nothing.
+    pub fn source(self, host: String) -> String {
+        return "{if host.is_empty() { String(CENTRAL) } else { host.copy() }}/{self.folder()}/{self.name}-{self.version}-sources.jar"
+    }
+
+    /// Where its jar is in the repository `host`.
+    pub fn address(self, host: String) -> String {
+        return "{host}/{self.folder()}/{self.jar_name()}"
     }
 
     pub fn shown(self) -> String {
@@ -103,6 +135,14 @@ pub struct Store {
     instead: String
     /// The POMs read so far.
     poms: Map<String, Element> = Map()
+    /// The repositories a POM can be in, in order.
+    hosts: List<String>
+    /// Whether it's for what plugins download themselves, and if so, whether only what's here already
+    /// may be used, and how much was asked for and came so far.
+    is_plugins: bool = false
+    is_offline: bool = false
+    requests: usize = 0
+    fetched_so_far: usize = 0
 }
 
 /// `JAR2CALCITE_CACHE` if that's set, or the folder this system keeps what can be downloaded again in,
@@ -133,40 +173,143 @@ fn cache_folder() -> String {
 
 /// The store of whoever runs this.
 pub fn open_store() -> Store {
-    return Store { folder: cache_folder(), instead: variable("JAR2CALCITE_REPOSITORY") ?? "" }
+    return Store { folder: cache_folder(), instead: variable("JAR2CALCITE_REPOSITORY") ?? "", hosts: [CENTRAL] }
+}
+
+/// A store in `folder` that asks the real repositories, for tests.
+pub fn store_at(folder: String) -> Store {
+    return Store { folder: folder.copy(), instead: "", hosts: [CENTRAL] }
+}
+
+/// The repository's address as it's used here: Maven Central has two.
+fn same_host(host: String) -> String {
+    return if host == CENTRAL_TOO { String(CENTRAL) } else { host.copy() }
+}
+
+// The file at `at`, if it's the one it was or the one it should be.
+fn kept(at: String, sums: List<String>) -> List<u8>? {
+    if not is_file(at) {
+        return none
+    }
+    let ok(had) = read(at) else return none
+    // Somebody can have changed it, or a stop left half of it.
+    if sums.is_empty() {
+        let ok(note) = read_text("{at}.sha256") else return none
+        return if hex(sha256(had)) == (note ?? "").trim() { some(had) } else { none }
+    }
+    return if sums.any(|s| is_sum_of(s, had)) { some(had) } else { none }
+}
+
+/// Whether `sum` is the checksum of `bytes`: a SHA-256 in base 64 or in hexadecimal, a SHA-1, or an MD5.
+pub fn is_sum_of(sum: String, bytes: List<u8>) -> bool {
+    let low = sum.to_lower_root()
+    return match sum.len() {
+        44 => base64(sha256(bytes)) == sum,
+        64 => hex(sha256(bytes)) == low,
+        40 => hex(sha1(bytes)) == low,
+        32 => hex(md5(bytes)) == low,
+        _ => false,
+    }
 }
 
 impl Store {
+    /// The store for what a plugin downloads itself, from the `named` repositories.
+    pub fn for_downloads(self, named: List<String>, is_offline: bool) -> Store {
+        // What's on Maven Central under a name is the same for everybody, so it's asked first.
+        var hosts: List<String> = []
+        for h in named {
+            let host = same_host(h)
+            if not hosts.contains(host) {
+                hosts.push(host)
+            }
+        }
+        if let k = hosts.position(|h| h == CENTRAL) {
+            _ = hosts.remove(k)
+            hosts.insert(0, CENTRAL)
+        }
+        return Store { folder: self.folder.copy(), instead: self.instead.copy(), hosts: hosts, is_plugins: true, is_offline: is_offline, requests: self.requests, fetched_so_far: self.fetched_so_far }
+    }
+
+    /// The repositories it asks.
+    pub fn places(self) -> List<String> {
+        return self.hosts.copy()
+    }
+
+    /// Whether it may ask them.
+    pub fn may_download(self) -> bool {
+        return not self.is_offline
+    }
+
+    /// Counts what another store asked for, so that the limits are for all of a bundle.
+    pub fn count(mut self, other: Store) {
+        self.requests = other.requests
+        self.fetched_so_far = other.fetched_so_far
+    }
+
     /// The jar of `a` from `host`. Its SHA-256 must be `sum`, or, where that's nothing, its SHA-1 the
     /// one the repository gives.
-    pub fn jar(self, a: Artifact, host: String, sum: String) -> List<u8> ! Error {
-        return try self.file(a, a.jar_name(), host, sum, MOST_JAR)
+    pub fn jar(mut self, a: Artifact, host: String, sum: String) -> List<u8> ! Error {
+        return (try self.file(a, a.jar_name(), [host.copy()], if sum.is_empty() { [] } else { [sum.copy()] }, MOST_JAR)).bytes
     }
 
-    // Where a file is kept.
-    fn place(self, a: Artifact, name: String) -> String {
-        return path.join(path.join(self.folder, a.folder()), name)
+    /// The jar of `a` from the first of the repositories that has it. One of `sums` must be its
+    /// checksum, if there are any.
+    pub fn own_jar(mut self, a: Artifact, sums: List<String>) -> Got ! Error {
+        let hosts = self.hosts.copy()
+        return try self.file(a, a.jar_name(), hosts, sums, MOST_JAR)
     }
 
-    fn file(self, a: Artifact, name: String, host: String, sum: String, most: usize) -> List<u8> ! Error {
+    /// Whether the jar of `a` is here already.
+    pub fn has_jar(self, a: Artifact, sums: List<String>) -> bool {
+        return self.hosts.any(|h| kept(self.place(a, a.jar_name(), h), sums) != none)
+    }
+
+    // Where a file is kept. What another repository has under a name can be another file.
+    fn place(self, a: Artifact, name: String, host: String) -> String {
+        var folder = self.folder.copy()
+        if self.is_plugins and host != CENTRAL {
+            folder = path.join(path.join(folder, "from"), String.from_utf8(host.trim_prefix("https://").to_bytes().map(|b| if (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'-' or b == b'.' { b } else { b'_' })) ?? "other")
+        }
+        return path.join(path.join(folder, a.folder()), name)
+    }
+
+    fn file(mut self, a: Artifact, name: String, hosts: List<String>, sums: List<String>, most: usize) -> Got ! Error {
         if self.folder.is_empty() {
             fail "there's no folder to keep {a.shown()} in, which the plugin uses: set JAR2CALCITE_CACHE to one"
         }
-        let at = self.place(a, name)
-        let note = "{at}.sha256"
-        if is_file(at) {
-            let had = try read(at)
-            let wanted = if not sum.is_empty() { sum.copy() } else if is_file(note) { ((try read_text(note)) ?? "").trim().copy() } else { String() }
-            if hex(sha256(had)) == wanted {
-                return had
+        for host in hosts {
+            if let had = kept(self.place(a, name, host), sums) {
+                let sum = hex(sha256(had))
+                return Got { bytes: had, host: host.copy(), sum: sum }
             }
-            // Somebody changed it, or a stop left half of it.
         }
+        if self.is_offline {
+            fail "{a.shown()}: it isn't in {self.folder}, and nothing is downloaded with --no-downloads"
+        }
+        var why = String()
+        for host in hosts {
+            match self.download(a, name, host, sums, most) {
+                ok(got) => return got,
+                err(e) => {
+                    // Of several, one that has another file or doesn't answer says more than one that hasn't got it.
+                    if why.is_empty() or (is_not_there(why) and not is_not_there("{e}")) {
+                        why = "{e}"
+                    }
+                },
+            }
+        }
+        if why.is_empty() {
+            why = "{a.shown()}: {NOT_THERE}: the plugin names no repository"
+        }
+        fail why
+    }
+
+    fn download(mut self, a: Artifact, name: String, host: String, sums: List<String>, most: usize) -> Got ! Error {
         let bytes = try self.fetched("{host}/{a.folder().replace("+", "%2B")}/{name.replace("+", "%2B")}", "{a.folder()}/{name}", most).context("{a.shown()}")
         let got = hex(sha256(bytes))
-        if not sum.is_empty() {
-            if got != sum {
-                fail "{a.shown()}: {host} has another file than the one Paper has: its SHA-256 is {got}, not {sum}. It isn't used"
+        if not sums.is_empty() {
+            if not sums.any(|s| is_sum_of(s, bytes)) {
+                fail "{a.shown()}: {host} has another file than the one {if self.is_plugins { "the plugin wants" } else { "Paper has" }}: its SHA-256 is {got}, not {sums.join(" or ")}. It isn't used"
             }
         } else {
             let theirs = try self.fetched("{host}/{a.folder().replace("+", "%2B")}/{name.replace("+", "%2B")}.sha1", "{a.folder()}/{name}.sha1", 1024).context("{a.shown()}, its checksum")
@@ -175,21 +318,75 @@ impl Store {
                 fail "{a.shown()}: what came isn't what {host} says it is by its checksum. Try again"
             }
         }
+        let at = self.place(a, name, host)
         try make_dir_all(path.parent_dir(at) ?? self.folder.copy())
         try write(part_of(at), bytes)
         try rename(part_of(at), at)
-        try write_text(note, "{got}\n")
-        return bytes
+        try write_text("{at}.sha256", "{got}\n")
+        return Got { bytes: bytes, host: host.copy(), sum: got }
+    }
+
+    // What's at an address a plugin named, in a repository.
+    fn fetched_for_a_plugin(mut self, url: String, most: usize) -> List<u8> ! Error {
+        var at = url.copy()
+        for _ in 0..MOST_MOVES + 1 {
+            if self.requests >= MOST_REQUESTS or self.fetched_so_far >= MOST_FETCHED {
+                fail "the libraries it downloads come to more than the most that's got for a bundle, {MOST_REQUESTS} files and {MOST_FETCHED / 1048576} MiB"
+            }
+            self.requests += 1
+            let to = match Url.parse(at) {
+                ok(u) => u,
+                err(why) => fail "{at} isn't an address: {why}",
+            }
+            if to.scheme != "https" {
+                fail "{at} isn't a https:// address, and a plugin's libraries only come from those"
+            }
+            // The system's client on Windows can't look at the address itself.
+            let looks_itself = os() != "windows"
+            if not looks_itself {
+                let host = to.host.copy() else fail "{at} names no computer"
+                let all = try addresses_of(host).context("{host}")
+                if all.is_empty() or not all.all(|ip| ip.is_public()) {
+                    fail "{host} is on this computer or its network, and a plugin's libraries never come from there"
+                }
+            }
+            var request = get(at, [], 300000, most.min(MOST_FETCHED - self.fetched_so_far), redirects: 0, connect_timeout_ms: 15000, read_timeout_ms: 30000, public_only: looks_itself)
+            match request.wait() {
+                ok(resp) => {
+                    self.fetched_so_far += resp.body.len()
+                    if resp.status == 301 or resp.status == 302 or resp.status == 303 or resp.status == 307 or resp.status == 308 {
+                        let next = resp.header("location") else fail "{at} answered {resp.status} and not where to"
+                        match to.join(next) {
+                            ok(u) => at = "{u}",
+                            err(why) => fail "{at} sends this on to {next}, which isn't an address: {why}",
+                        }
+                        continue
+                    }
+                    if resp.status == 404 {
+                        fail "{NOT_THERE} ({at})"
+                    }
+                    if resp.status != 200 {
+                        fail "{at} answered {resp.status} {resp.reason}"
+                    }
+                    return resp.body.copy()
+                },
+                err(e) => fail "it isn't in {self.folder} yet and can't be downloaded: {e} ({at})",
+            }
+        }
+        fail "{url} sends this on more than {MOST_MOVES} times"
     }
 
     // What's at `url`, or at `below` in the folder that stands in for it.
-    fn fetched(self, url: String, below: String, most: usize) -> List<u8> ! Error {
+    fn fetched(mut self, url: String, below: String, most: usize) -> List<u8> ! Error {
         if not self.instead.is_empty() {
             let at = path.join(self.instead, below)
             if not is_file(at) {
                 fail "{NOT_THERE} ({at})"
             }
             return try read(at)
+        }
+        if self.is_plugins {
+            return try self.fetched_for_a_plugin(url, most)
         }
         var request = get(url, [], 300000, most, connect_timeout_ms: 15000, read_timeout_ms: 30000)
         match request.wait() {
@@ -213,7 +410,8 @@ impl Store {
         if let had = self.poms.find(key) {
             return had.copy()
         }
-        let bytes = try self.file(a, a.pom_name(), CENTRAL, "", MOST_POM)
+        let hosts = self.hosts.copy()
+        let bytes = (try self.file(a, a.pom_name(), hosts, [], MOST_POM)).bytes
         let text = String.from_utf8(bytes) else fail "{a.shown()}: its POM isn't UTF-8"
         let doc = match parse_xml(text) {
             ok(d) => d,
@@ -223,11 +421,51 @@ impl Store {
         return doc
     }
 
-    // What the POM of `a` says, with what it has from the POMs it builds on.
-    fn model(mut self, a: Artifact, depth: i32) -> Model ! Error {
-        if depth > MOST_ABOVE {
-            fail "{a.shown()}: its POM builds on more than {MOST_ABOVE} others"
+    /// `a` with the licences its POM names, and nothing of what it needs.
+    pub fn about(mut self, a: Artifact) -> Resolved ! Error {
+        let m = said_by(a, try self.chain(a))
+        return Resolved { artifact: a.copy(), licences: m.licences.copy(), about: m.about() }
+    }
+
+    /// The libraries that are packed into the jar of `a`, if its own POM says it's made like that, with Maven's
+    /// tool for it. What that POM builds on doesn't have to be anywhere: an author can have it only at home.
+    pub fn packed_from(mut self, a: Artifact) -> Packed? ! Error {
+        let doc = try self.pom(a)
+        let m = said_by(a, [doc.copy()])
+        var moves: List<(String, String)> = []
+        var is_packed = false
+        for plugin in doc.find_all("build/plugins/plugin") {
+            if text_of(plugin, "artifactId") != "maven-shade-plugin" {
+                continue
+            }
+            is_packed = true
+            for at in ["configuration/relocations/relocation", "executions/execution/configuration/relocations/relocation"] {
+                for r in plugin.find_all(at) {
+                    moves.push((m.filled(text_of(r, "pattern")), m.filled(text_of(r, "shadedPattern"))))
+                }
+            }
         }
+        if not is_packed {
+            return none
+        }
+        var direct: List<Artifact> = []
+        var without: List<String> = []
+        for d in doc.find_all("dependencies/dependency") {
+            let dep = m.dependency(d)
+            if dep.scope == "test" or dep.scope == "provided" or dep.scope == "system" {
+                continue
+            }
+            try check(dep.artifact, a)
+            direct.push(dep.artifact.copy())
+            without.extend(dep.without)
+        }
+        var lost: List<Artifact> = []
+        let all = try self.resolve(direct, mut lost)
+        return some(Packed { parts: all.filter(|r| not without.any(|w| is_excluded(r.artifact, w))), moves: moves })
+    }
+
+    // The POM of `a` and those it builds on, the nearest first.
+    fn chain(mut self, a: Artifact) -> List<Element> ! Error {
         // Not in the list's own brackets: a list made of a `try` that fails is never freed.
         let nearest = try self.pom(a)
         var chain: List<Element> = [nearest]
@@ -239,44 +477,17 @@ impl Store {
             try check(above, a)
             chain.push(try self.pom(above))
         }
-        var m = Model { artifact: a.copy() }
-        // The nearest POM's word counts, and a parent's value can use one its child has.
-        for doc in chain {
-            for (name, value) in own_values(doc) {
-                if not m.values.contains(name) {
-                    m.values.insert(name.copy(), value.copy())
-                }
-            }
+        return chain
+    }
+
+    // What the POM of `a` says, with what it has from the POMs it builds on.
+    fn model(mut self, a: Artifact, depth: i32) -> Model ! Error {
+        if depth > MOST_ABOVE {
+            fail "{a.shown()}: its POM builds on more than {MOST_ABOVE} others"
         }
+        let chain = try self.chain(a)
+        var m = said_by(a, chain)
         let first = chain[0].copy()
-        let up = first.find("parent") ?? Element.new("parent")
-        for (name, value) in [("groupId", a.group.copy()), ("artifactId", a.name.copy()), ("version", a.version.copy()), ("parent.groupId", text_of(up, "groupId")), ("parent.artifactId", text_of(up, "artifactId")), ("parent.version", text_of(up, "version"))] {
-            for start in ["project.", "pom.", ""] {
-                m.values.insert("{start}{name}", value.copy())
-            }
-        }
-        for doc in chain {
-            if m.licences.is_empty() {
-                for l in doc.find_all("licenses/license") {
-                    m.licences.push(Named { name: m.filled(text_of(l, "name")), url: m.filled(text_of(l, "url")) })
-                }
-            }
-            if m.url.is_empty() {
-                m.url = m.filled(text_of(doc, "url"))
-            }
-            if m.makers.is_empty() {
-                let of = text_of(doc, "organization/name")
-                if not of.is_empty() {
-                    m.makers.push(m.filled(of))
-                }
-                for d in doc.find_all("developers/developer") {
-                    let name = m.filled(text_of(d, "name"))
-                    if not name.is_empty() and not m.makers.contains(name) {
-                        m.makers.push(name)
-                    }
-                }
-            }
-        }
         if let moved = first.find("distributionManagement/relocation") {
             let to = Artifact { group: filled_or(m.filled(text_of(moved, "groupId")), a.group), name: filled_or(m.filled(text_of(moved, "artifactId")), a.name), version: filled_or(m.filled(text_of(moved, "version")), a.version), classifier: a.classifier.copy() }
             try check(to, a)
@@ -315,9 +526,9 @@ impl Store {
     }
 
     /// `wanted` and every library they need as they run, each in one version: the one nearest to what
-    /// was asked for, and of two as near the first, which is Maven's rule. One that isn't on Maven
-    /// Central is left out, and in `lost`.
-    pub fn resolve(mut self, wanted: List<Artifact>, lost: mut List<String>) -> List<Resolved> ! Error {
+    /// was asked for, and of two as near the first, which is Maven's rule. One that isn't in the
+    /// repositories is left out, and in `lost`.
+    pub fn resolve(mut self, wanted: List<Artifact>, lost: mut List<Artifact>) -> List<Resolved> ! Error {
         var out: List<Resolved> = []
         var seen = Set<String>()
         // Each library, and the ones it may not bring along, as `GROUP:NAME`.
@@ -343,7 +554,7 @@ impl Store {
                     if not is_not_there("{e}") {
                         fail e
                     }
-                    lost.push("{a.shown()} isn't on Maven Central")
+                    lost.push(a.copy())
                     continue
                 },
             }
@@ -380,6 +591,55 @@ impl Store {
         }
         return out
     }
+}
+
+// What a library's POM and those it builds on say of it, without what it needs.
+fn said_by(a: Artifact, chain: List<Element>) -> Model {
+    var m = Model { artifact: a.copy() }
+    // The nearest POM's word counts, and a parent's value can use one its child has.
+    for doc in chain {
+        for (name, value) in own_values(doc) {
+            if not m.values.contains(name) {
+                m.values.insert(name.copy(), value.copy())
+            }
+        }
+    }
+    let up = chain[0].find("parent") ?? Element.new("parent")
+    for (name, value) in [("groupId", a.group.copy()), ("artifactId", a.name.copy()), ("version", a.version.copy()), ("parent.groupId", text_of(up, "groupId")), ("parent.artifactId", text_of(up, "artifactId")), ("parent.version", text_of(up, "version"))] {
+        for start in ["project.", "pom.", ""] {
+            m.values.insert("{start}{name}", value.copy())
+        }
+    }
+    for doc in chain {
+        if m.licences.is_empty() {
+            for l in doc.find_all("licenses/license") {
+                m.licences.push(Named { name: m.filled(text_of(l, "name")), url: m.filled(text_of(l, "url")) })
+            }
+        }
+        if m.url.is_empty() {
+            m.url = m.filled(text_of(doc, "url"))
+        }
+        if m.makers.is_empty() {
+            let of = text_of(doc, "organization/name")
+            if not of.is_empty() {
+                m.makers.push(m.filled(of))
+            }
+            for d in doc.find_all("developers/developer") {
+                let name = m.filled(text_of(d, "name"))
+                if not name.is_empty() and not m.makers.contains(name) {
+                    m.makers.push(name)
+                }
+            }
+        }
+    }
+    return m
+}
+
+/// A library with the licences that the POM in its own jar names, where no repository could be asked.
+pub fn about_by_own_pom(a: Artifact, pom: String) -> Resolved {
+    let ok(doc) = parse_xml(pom) else return Resolved { artifact: a.copy(), licences: [], about: "" }
+    let m = said_by(a, [doc])
+    return Resolved { artifact: a.copy(), licences: m.licences.copy(), about: m.about() }
 }
 
 /// How the message starts where a repository hasn't got a file.
@@ -550,4 +810,40 @@ fn own_values(doc: Element) -> List<(String, String)> {
 // A tag's name without the namespace a parser may put before it.
 fn local(tag: String) -> String {
     return tag[if let end = tag.find_last("\}") { end + 1 } else { 0 }..].copy()
+}
+
+@test
+fn a_checksum_is_known_in_every_way_plugins_write_it() {
+    let bytes: List<u8> = [7, 8, 9]
+    for sum in [base64(sha256(bytes)), hex(sha256(bytes)), hex(sha256(bytes)).to_upper_root(), hex(sha1(bytes)), hex(md5(bytes))] {
+        assert(is_sum_of(sum, bytes), "{sum} is one of its checksums")
+        assert(not is_sum_of(sum, [7, 8]), "{sum} isn't another file's")
+    }
+    assert(not is_sum_of("", bytes) and not is_sum_of("abc", bytes), "a text that's no checksum fits nothing")
+}
+
+@test
+fn nothing_is_asked_on_the_users_own_network() {
+    let a = artifact("org.free:tool:1")!
+    // A folder that isn't there, so nothing is kept from before.
+    let nowhere = "build/no-such-library-cache"
+    for host in ["https://localhost:9/maven", "https://127.0.0.1:9/maven2", "https://10.0.0.1/repo", "https://192.168.1.1/repo", "https://[::1]:9/repo", "https://169.254.169.254/repo", "http://repo1.maven.org/maven2"] {
+        var store = store_at(nowhere).for_downloads([String(host)], false)
+        let err(e) = store.own_jar(a, []) else panic("{host} was asked")
+        assert(not "{e}".contains("refused"), "{host} was asked: {e}")
+    }
+    var none_named = store_at(nowhere).for_downloads([], false)
+    let err(e) = none_named.own_jar(a, []) else panic("it asks nobody")
+    assert("{e}".contains("the plugin names no repository"), "{e}")
+    var offline = store_at(nowhere).for_downloads([CENTRAL], true)
+    let err(why) = offline.own_jar(a, []) else panic("it asks nobody")
+    assert("{why}".contains("--no-downloads"), "{why}")
+}
+
+@test
+fn maven_central_is_asked_first_and_once() {
+    let store = store_at("build/no-such-library-cache").for_downloads(["https://repo.example.org/releases", "https://repo.maven.apache.org/maven2", "https://repo1.maven.org/maven2"], false)
+    assert(store.places() == ["https://repo1.maven.org/maven2", "https://repo.example.org/releases"], "{store.places()}")
+    let b = Artifact { group: "a.b", name: "c", version: "1", classifier: "natives" }
+    assert(b.address("https://repo.example.org/releases") == "https://repo.example.org/releases/a/b/c/1/c-1-natives.jar", "{b.address("https://repo.example.org/releases")}")
 }

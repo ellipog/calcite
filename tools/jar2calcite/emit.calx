@@ -5,9 +5,9 @@ import tools.jar2calcite.ir.{Block, Body, CallKind, End, Kind, Label, Stmt, Val,
 import tools.jar2calcite.parts.{Part, is_long, parts_of}
 import tools.jar2calcite.pausing.{SYNCHRONIZED, can_be_dynamic, call_waits, find_followed, find_pausable, name_waits, target_waits}
 import tools.jar2calcite.library.{LibFn, VmUse, word_parts}
-import tools.jar2calcite.loaders.{shown_text}
+import tools.jar2calcite.loaders.{Boot, shown_text}
 import tools.jar2calcite.mirror.{mirror_of, mirrored}
-import tools.jar2calcite.program.{Program, Target, Virtual, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by}
+import tools.jar2calcite.program.{BOOTSTRAP, CREATE_PLUGIN, Program, Target, Virtual, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
@@ -140,7 +140,13 @@ pub fn write(given: own Program, mains: List<String>, resources: List<(String, L
     }
     w.class_setup()
     w.method_names()
-    for main_class in mains {
+    var first = mains.copy()
+    for b in w.p.world.boots {
+        if not b.name.is_empty() {
+            first.push(b.name.copy())
+        }
+    }
+    for main_class in first {
         let main_id = w.p.class_id(main_class)
         if w.p.has_setup(main_id) {
             w.need_ready(main_id)
@@ -2370,9 +2376,18 @@ impl Writer {
         if self.p.makes_updaters {
             self.volatile_fields(mut rows)
         }
+        for (n, b) in self.p.world.boots.enumerate() {
+            if not b.name.is_empty() {
+                rows.push_str("    vm.boots.push(boot_{n})\n")
+            }
+        }
+        if self.p.world.boots.any(|b| b.creates) {
+            rows.push_str("    vm.make_main = some(make_main)\n")
+        }
         self.out.push_str("    \})\n    for t in TEXTS \{\n        vm.add_text(t)\n    \}\n    add_resources(mut vm)\n{constants}{rows}    return vm\n\}\n")
         // The library on its own, for its tests, has no plugin to make.
         var makers: List<String> = []
+        var main_arms = String()
         for (n, main_class) in mains.enumerate() {
             let main_id = self.p.class_id(main_class)
             let made = self.p.exact_target(main_class, "<init>", "()V")
@@ -2381,17 +2396,56 @@ impl Writer {
             let setup = if self.p.has_setup(main_id) { "    try ready_{main_id}(mut _vm)\n" } else { "" }
             _ = self.from_vm("Ref")
             let name = if mains.len() == 1 { String("make_plugin") } else { "make_plugin_{n}" }
-            self.out.push_str("\n/// Makes the main class of {escaped(main_class)}'s plugin.\npub fn {name}(_vm: mut Vm) -> Ref ! Thrown \{\n{setup}    let plugin = _vm.new_object({main_id})\n    {unused}try {c.text}\n    return plugin\n\}\n")
+            let boot = if n < self.p.world.boots.len() { self.p.world.boots[n].copy() } else { Boot {} }
+            let has_plain = self.p.has_plain_constructor(main_class)
+            if has_plain {
+                self.out.push_str("\n/// Makes the main class of {escaped(main_class)}'s plugin.\npub fn {if boot.name.is_empty() { name.copy() } else { "make_main_{n}" }}(_vm: mut Vm) -> Ref ! Thrown \{\n{setup}    let plugin = _vm.new_object({main_id})\n    {unused}try {c.text}\n    return plugin\n\}\n")
+            }
+            if not boot.name.is_empty() {
+                try self.bootstrapper(boot, n, name)
+                main_arms.push_str("        {n} => {if has_plain { "try make_main_{n}(mut vm)" } else { "try bootstrap.no_constructor(mut vm, {n})" }},\n")
+            }
             makers.push(name)
+        }
+        if self.p.world.boots.any(|b| b.creates) {
+            self.out.push_str("\n// The main class of a plugin whose bootstrapper has it made the usual way.\nfn make_main(vm: mut Vm, number: i32) -> Ref ! Thrown \{\n    return match number \{\n{main_arms}        _ => NULL,\n    \}\n\}\n")
+            _ = self.from_vm("NULL")
         }
         if not makers.is_empty() {
             self.out.push_str("\n/// What makes each plugin, in the order they load.\npub fn plugin_makers() -> List<fn(mut Vm) -> Ref ! Thrown> \{\n    return [{makers.join(", ")}]\n\}\n")
         }
     }
 
+    fn boot_call(mut self, owner: String, name: str, desc: str, args: List<String>) -> Call ! String {
+        let target = self.p.exact_target(owner, name, desc)
+        return self.target_call(target, try signature(desc), args, "{owner}.{name}{desc}")
+    }
+
+    // What runs plugin `n`'s bootstrapper, and has it make the plugin, or makes that if it doesn't.
+    fn bootstrapper(mut self, boot: Boot, n: usize, maker: String) ! String {
+        self.modules.insert("bootstrap", true)
+        for name in ["NULL", "Ref"] {
+            _ = self.from_vm(name)
+        }
+        let id = self.p.class_id(boot.name)
+        let setup = if self.p.has_setup(id) { "    try ready_{id}(mut _vm)\n" } else { "" }
+        let init = try self.boot_call(boot.name, "<init>", "()V", ["it"])
+        let run = try self.boot_call(boot.name, "bootstrap", BOOTSTRAP, ["it", "context"])
+        let about = escaped(boot.name)
+        self.out.push_str("\nfn run_boot_{n}(_vm: mut Vm) ! Thrown \{\n    let context = try bootstrap.begin(mut _vm, {n})\n{setup}    let it = _vm.new_object({id})\n    bootstrap.keep(mut _vm, context, it)\n    try {init.text}\n    try {run.text}\n\}\n")
+        self.out.push_str("\n// Runs {about}, a bootstrapper.\nfn boot_{n}(_vm: mut Vm) \{\n    if let err(e) = run_boot_{n}(mut _vm) \{\n        bootstrap.failed(mut _vm, {n}, e)\n    \}\n\}\n")
+        let makes = if boot.creates {
+            let create = try self.boot_call(boot.name, "createPlugin", CREATE_PLUGIN, ["it", "context"])
+            "    let it = bootstrap.bootstrapper(_vm, context)\n    return try {create.text}\n"
+        } else {
+            "    return try make_main_{n}(mut _vm)\n"
+        }
+        self.out.push_str("\n/// Has {about} make its plugin, if it ran.\npub fn {maker}(_vm: mut Vm) -> Ref ! Thrown \{\n    let context = bootstrap.context_of(mut _vm, {n})\n    if context == NULL \{\n        return NULL\n    \}\n{makes}\}\n")
+    }
+
     // Whose jar each class is from, where there's more than one: from which number on it's which jar.
     // Then the libraries, and which plugins' classes each plugin finds.
-    fn owners(self) -> String {
+    fn owners(mut self) -> String {
         var libraries: List<String> = []
         for (name, plugin) in self.p.world.jars() {
             libraries.push("({quoted(name)}, {plugin})")
@@ -2400,7 +2454,11 @@ impl Writer {
         for n in 0..self.p.world.plugin_count() {
             sees.push("[{self.p.world.seen_by(n).map(|p| "{p}").join(", ")}]")
         }
-        if sees.len() < 2 and not self.p.world.libraries.any(|l| l.is_used or l.gives_services) {
+        var held: List<String> = []
+        for (library, plugin, (mark, names)) in self.p.world.held() {
+            held.push("HeldJar \{ library: {library}, plugin: {plugin}, mark: {mark}, names: {names} \}")
+        }
+        if sees.len() < 2 and held.is_empty() and not self.p.world.libraries.any(|l| l.is_used or l.gives_services) {
             return ""
         }
         var runs: List<(usize, i32)> = []
@@ -2417,6 +2475,10 @@ impl Writer {
         var out = "    vm.owners = [{runs.map(|r| "({r.0}, {r.1})").join(", ")}]\n    vm.sees = [{sees.join(", ")}]\n"
         if not libraries.is_empty() {
             out.push_str("    vm.libraries = [{libraries.join(", ")}]\n")
+        }
+        if not held.is_empty() {
+            _ = self.from_vm("HeldJar")
+            out.push_str("    vm.held = [{held.join(", ")}]\n")
         }
         return out
     }

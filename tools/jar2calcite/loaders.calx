@@ -5,9 +5,11 @@ import std.fs.{read_text}
 import std.path
 import std.zip.{Zip}
 import tools.jar2calcite.classfile.{ClassFile, read_class}
-import tools.jar2calcite.jar.{is_javas_own, service_in}
+import tools.jar2calcite.jar.{check_sizes, is_javas_own, service_in}
 import tools.jar2calcite.licences.{notices}
+import tools.jar2calcite.marks.{marks}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact}
+import tools.jar2calcite.renames.{Rule, moved, moved_class, moved_text}
 import tools.repo.{root}
 
 // Java's class loaders: which class a name is, which depends on whose code says it. Paper has one
@@ -19,6 +21,12 @@ import tools.repo.{root}
 // was packed into both. The converter works with names, so each class has one that's its own: the
 // second `a/B` is `a/B.2`. No class in a class file has a `.` in its name, so nothing else is called
 // that, and `shown_class` gives the name Java has for it.
+//
+// A plugin can also open jars itself as it runs, ones in its own jar or ones it downloads. In Java it
+// makes a loader for them then. Here each has one of its own, after all the others, and which one the
+// plugin's is shows as it runs. Its code finds what the plugin's finds, then its own, and then what the
+// plugin's other jars have. The plugin's own code finds them last, since it can have them added to its
+// own loader.
 //
 // A library's jar is opened when a class in it is first named, and a class of it read when it's needed.
 // fastutil has 13,000.
@@ -65,16 +73,52 @@ pub struct LibraryJar {
     pub is_used: bool = false
     pub reads_files: bool = false
     pub gives_services: bool = false
+    /// Whether it was in the plugin's own jar, so it's as much the plugin as that is.
+    pub is_plugins: bool = false
+    /// Whether a plugin opens it itself, so its files are in the jar on the disk.
+    pub is_held: bool = false
+    /// What it's known by, if a plugin opens it itself: see `marks.calx`.
+    marks: (i64, i64) = (0, 0)
+    /// See `ClassFile.old_names`.
+    pub old_names: Shared<Map<String, String>>? = none
+    /// The packages the plugin renames in it before it opens it.
+    rules: List<Rule> = []
+    /// Where it was got from and its SHA-256, if the plugin downloads it, for the bundle's notes.
+    pub got_from: String = ""
 }
 
 /// The library `a` in a jar's bytes.
 pub fn open_library(a: Artifact, bytes: own List<u8>, licence: String, about: String, source: String) -> LibraryJar ! String {
+    match opened_jar(a.jar_name().trim_suffix(".jar").copy(), bytes, licence, about, source) {
+        ok(l) => return l,
+        err(why) => fail "{a.shown()}: {why}",
+    }
+}
+
+/// A jar that a plugin has in its own and opens itself.
+pub fn open_nested(name: String, bytes: own List<u8>) -> LibraryJar ! String {
+    var l = try opened_jar(name.trim_suffix(".jar").copy(), bytes, "", "", "")
+    l.is_plugins = true
+    l.hold([])
+    return l
+}
+
+/// A jar that a plugin downloads and opens itself. `from` says where it's from, for the bundle's notes.
+pub fn open_downloaded(name: String, bytes: own List<u8>, licence: String, about: String, source: String, from: String) -> LibraryJar ! String {
+    let size = bytes.len()
+    var l = try opened_jar(name, bytes, licence, about, source)
+    try check_sizes(l.archive, size)
+    l.got_from = from.copy()
+    return l
+}
+
+fn opened_jar(name: String, bytes: own List<u8>, licence: String, about: String, source: String) -> LibraryJar ! String {
     let z = match Zip.open(bytes) {
         ok(z) => z,
-        err(e) => fail "{a.shown()}: its jar isn't whole: {e}",
+        err(e) => fail "its jar isn't whole: {e}",
     }
     if z.len() > MOST_FILES {
-        fail "{a.shown()}: its jar has {z.len()} files, and the most is {MOST_FILES}"
+        fail "its jar has {z.len()} files, and the most is {MOST_FILES}"
     }
     var places = Map<String, usize>()
     var services: List<(String, List<String>)> = []
@@ -89,10 +133,51 @@ pub fn open_library(a: Artifact, bytes: own List<u8>, licence: String, about: St
             places.insert(e.name.trim_suffix(".class").copy(), i)
         }
     }
-    return LibraryJar { name: a.jar_name().trim_suffix(".jar").copy(), licence: licence.copy(), about: about.copy(), source: source.copy(), archive: z, places: places, services: services }
+    return LibraryJar { name: name.copy(), licence: licence.copy(), about: about.copy(), source: source.copy(), archive: z, places: places, services: services }
 }
 
 impl LibraryJar {
+    /// Makes it one that a plugin opens itself, once it has renamed its packages by `rules`.
+    pub fn hold(mut self, rules: List<Rule>) {
+        self.is_held = true
+        self.marks = marks(self.archive, rules)
+        self.rules = rules.copy()
+        if rules.is_empty() {
+            return
+        }
+        var places = Map<String, usize>()
+        for (name, at) in self.places {
+            places.insert(moved(rules, name), at)
+        }
+        self.places = places
+        self.services = self.services.map(|s| (moved(rules, s.0), s.1.map(|p| moved_text(rules, p))))
+    }
+
+    /// Whether it and `other` have the same classes, by their names once they're renamed.
+    pub fn has_same_names(self, other: LibraryJar) -> bool {
+        return self.marks.1 == other.marks.1
+    }
+
+    /// The names of its classes.
+    pub fn names(self) -> List<String> {
+        var out: List<String> = []
+        for (name, _) in self.places {
+            out.push(name.copy())
+        }
+        return out
+    }
+
+    /// Every class in it that can be read.
+    pub fn classes(self) -> List<ClassFile> {
+        var out: List<ClassFile> = []
+        for name in self.names() {
+            if let ok(some(c)) = self.read(name) {
+                out.push(c)
+            }
+        }
+        return out
+    }
+
     fn read(self, class: String) -> ClassFile? ! String {
         let at = self.places.get(class) else return none
         let bytes = match self.archive.read(at) {
@@ -100,7 +185,11 @@ impl LibraryJar {
             err(e) => fail "{class} in {self.name}: {e}",
         }
         match read_class(bytes) {
-            ok(c) => return some(c),
+            ok(c) => {
+                var made = if self.rules.is_empty() { c } else { moved_class(self.rules, c) }
+                made.old_names = self.old_names.copy()
+                return some(made)
+            },
             err(e) => fail "{class} in {self.name}: {e}",
         }
     }
@@ -133,8 +222,9 @@ impl LibraryJar {
 
 /// What a plugin's code can name.
 pub struct Loader {
-    /// The plugin's number, or -1 for one with a plugin's libraries.
+    /// The plugin's number, or -1 for one with a plugin's libraries, and the number of whose it is.
     plugin: i32
+    whose: usize
     classes: List<ClassFile> = []
     /// Its libraries, by their places in `World.libraries`.
     libraries: List<usize> = []
@@ -161,6 +251,8 @@ pub struct Found {
 pub struct Member {
     pub classes: List<ClassFile>
     pub libraries: List<LibraryJar>
+    /// The jars it opens itself as it runs.
+    pub held: List<LibraryJar>
     pub services: List<(String, List<String>)>
     /// The plugins it finds classes in, by their numbers, in order.
     pub sees: List<usize>
@@ -174,7 +266,9 @@ pub struct World {
     pub libraries: List<LibraryJar> = []
     /// The listed libraries that are open.
     open: Map<usize, usize> = Map()
+    /// Two for each plugin, and then one for each jar that one opens itself.
     loaders: List<Loader> = []
+    count: usize = 0
     /// The loaders that have each class, and its place in a plugin's own.
     homes: Map<String, List<usize>> = Map()
     own_places: Map<String, usize> = Map()
@@ -188,6 +282,14 @@ pub struct World {
     pub short_of: SortedMap<String, bool> = SortedMap()
     /// The library classes that couldn't be read, and why.
     pub notes: List<String> = []
+    /// Each plugin's bootstrapper, by the name the program has for it, or nothing.
+    pub boots: List<Boot> = []
+}
+
+/// A plugin's bootstrapper, and whether that makes the plugin (`createPlugin`).
+pub struct Boot {
+    pub name: String = ""
+    pub creates: bool = false
 }
 
 fn host_of(name: String) -> String {
@@ -244,6 +346,8 @@ impl World {
     /// Puts the plugins in, in the order of their numbers.
     pub fn add_plugins(mut self, all: own List<Member>) {
         // Plugin N's own loader is 2N, and the one with its libraries is after it.
+        self.count = all.len()
+        var held: List<Loader> = []
         for (n, m) in all.enumerate() {
             var libraries: List<usize> = []
             for l in m.libraries {
@@ -257,9 +361,25 @@ impl World {
                     sees.push(p * 2 + 1)
                 }
             }
-            self.loaders.push(Loader { plugin: i32.wrap(n), classes: m.classes.copy(), sees: sees, services: m.services.copy() })
-            self.loaders.push(Loader { plugin: -1, libraries: libraries, sees: [n * 2 + 1] })
+            let first = all.len() * 2 + held.len()
+            for (i, l) in m.held.enumerate() {
+                var its_sees = sees.copy()
+                its_sees.push(first + i)
+                for k in 0..m.held.len() {
+                    if k != i {
+                        its_sees.push(first + k)
+                    }
+                }
+                held.push(Loader { plugin: -1, whose: n, libraries: [self.libraries.len()], sees: its_sees })
+                self.libraries.push(l.copy())
+            }
+            for i in 0..m.held.len() {
+                sees.push(first + i)
+            }
+            self.loaders.push(Loader { plugin: i32.wrap(n), whose: n, classes: m.classes.copy(), sees: sees, services: m.services.copy() })
+            self.loaders.push(Loader { plugin: -1, whose: n, libraries: libraries, sees: [n * 2 + 1] })
         }
+        self.loaders.extend(held)
         for l in 0..self.loaders.len() {
             for k in 0..self.loaders[l].classes.len() {
                 let name = self.loaders[l].classes[k].name.copy()
@@ -355,12 +475,23 @@ impl World {
     /// Each library, in the order of their numbers, with the plugin that has it, or -1 for Paper's.
     pub fn jars(self) -> List<(String, i32)> {
         var out = self.libraries.map(|l| (l.name.copy(), -1))
-        for (n, l) in self.loaders.enumerate() {
+        for l in self.loaders {
             for b in l.libraries {
-                out[b].1 = i32.wrap(n / 2)
+                out[b].1 = i32.wrap(l.whose)
             }
         }
         return out
+    }
+
+    /// The jars the plugins open themselves, in the order of their loaders: the number of each among the
+    /// libraries, whose it is, and what it's known by.
+    pub fn held(self) -> List<(usize, usize, (i64, i64))> {
+        return self.loaders[self.count * 2..].map(|l| (l.libraries[0], l.whose, self.libraries[l.libraries[0]].marks))
+    }
+
+    /// Whether a class is of a library, Paper's or one that a plugin brings, and none of a plugin's own.
+    pub fn is_librarys(self, s: Source) -> bool {
+        return s.library >= 0 and not self.libraries[usize.wrap(s.library)].is_plugins
     }
 
     /// Whether code from the loader `loader` finds a class that's from the loader `from`.
@@ -383,7 +514,7 @@ impl World {
 
     /// The plugins whose classes the plugin `n` finds, in order.
     pub fn seen_by(self, n: usize) -> List<usize> {
-        return self.loaders[n * 2].sees.filter(|l| l % 2 == 0).map(|l| l / 2)
+        return self.loaders[n * 2].sees.filter(|l| l % 2 == 0 and l < self.count * 2).map(|l| l / 2)
     }
 
     /// The classes that provide `service`, by the jars there are, each with the loader that finds it, and
@@ -397,10 +528,16 @@ impl World {
                 }
             }
         }
-        for (i, plugin) in self.jars().map(|j| j.1).enumerate() {
-            for (name, all) in self.libraries[i].services {
+        var from = self.libraries.map(|_| -1)
+        for (n, l) in self.loaders.enumerate() {
+            for b in l.libraries {
+                from[b] = i32.wrap(n)
+            }
+        }
+        for (i, l) in self.libraries.enumerate() {
+            for (name, all) in l.services {
                 if name == service {
-                    out.extend(all.map(|p| (if plugin < 0 { -1 } else { plugin * 2 + 1 }, i32.wrap(i), p.copy())))
+                    out.extend(all.map(|p| (from[i], i32.wrap(i), p.copy())))
                 }
             }
         }
@@ -540,7 +677,7 @@ impl World {
     }
 
     pub fn plugin_count(self) -> usize {
-        return self.loaders.len() / 2
+        return self.count
     }
 
     /// The name here for the main class of the plugin numbered `plugin`.

@@ -1,0 +1,684 @@
+/// Jars that a converted plugin opens itself as it runs, with a class loader it makes (CAL-2835). Plugin
+/// A has one in its own jar and another in that, as LuckPerms does, and unpacks each to a temporary file.
+/// Plugin B downloads its libraries: one whose packages it renames before it opens it, and one it adds to
+/// its own loader through `Unsafe`. The converter has the first from a repository, by the name and the
+/// checksum in the plugin's code, and the second from the folder given with `--libraries`.
+///
+/// Java's rules decide what each loader finds: the one above it first, unless the plugin wrote another
+/// `loadClass`, then its jars in order. A jar that wasn't converted has no classes here, and the log says so.
+module test.plugin_java_held
+
+import std.bytes.{base64, hex}
+import std.fs.{make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha256}
+import std.path.{join}
+import std.process.{Command}
+import std.zip.{Writer, Zip}
+import test.support.java_class.{jar_of}
+import test.support.java_libraries.{DRIVER, World, library, plugin, said}
+import test.support.java_probes.{build_converter}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.wasm_program.{HOOKS, Runner}
+
+/// Has a loader load the class with a name, and calls the static `what` in it.
+const ASK: str = #"
+method ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String; static public
+label from
+aload_0
+aload_1
+invokevirtual java/lang/ClassLoader.loadClass (Ljava/lang/String;)Ljava/lang/Class;
+ldc text "what
+iconst_0
+anewarray java/lang/Class
+invokevirtual java/lang/Class.getMethod (Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+aconst_null
+iconst_0
+anewarray java/lang/Object
+invokevirtual java/lang/reflect/Method.invoke (Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+checkcast java/lang/String
+areturn
+label to
+invokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;
+areturn
+catch from to to java/lang/Exception
+end
+"#
+
+/// Says `TEXT` in the static `what` of the class `NAME`.
+const SAYS: str = #"
+class NAME
+method what ()Ljava/lang/String; static public
+ldc text "TEXT
+areturn
+end
+endclass
+
+"#
+
+const NESTING: str = #"
+class a/api/Door flags public interface abstract
+method open ()Ljava/lang/String; public abstract
+end
+endclass
+class a/Only
+method what ()Ljava/lang/String; static public
+ldc text "the plugin's own
+areturn
+end
+endclass
+# Unpacks a jar from the files a loader has, and is a loader of it.
+class a/Loader extends java/net/URLClassLoader
+method <init> (Ljava/lang/ClassLoader;Ljava/lang/String;)V public
+aload_0
+iconst_1
+anewarray java/net/URL
+dup
+iconst_0
+aload_1
+aload_2
+invokestatic a/Loader.unpacked (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/net/URL;
+aastore
+aload_1
+invokespecial java/net/URLClassLoader.<init> ([Ljava/net/URL;Ljava/lang/ClassLoader;)V
+return
+end
+method unpacked (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/net/URL; static public
+ldc text "inner
+ldc text ".jar.tmp
+invokestatic java/io/File.createTempFile (Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;
+astore_2
+aload_2
+invokevirtual java/io/File.deleteOnExit ()V
+aload_0
+aload_1
+invokevirtual java/lang/ClassLoader.getResourceAsStream (Ljava/lang/String;)Ljava/io/InputStream;
+aload_2
+invokevirtual java/io/File.toPath ()Ljava/nio/file/Path;
+iconst_1
+anewarray java/nio/file/CopyOption
+dup
+iconst_0
+getstatic java/nio/file/StandardCopyOption.REPLACE_EXISTING Ljava/nio/file/StandardCopyOption;
+aastore
+invokestatic java/nio/file/Files.copy (Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J
+pop2
+aload_2
+invokevirtual java/io/File.toURI ()Ljava/net/URI;
+invokevirtual java/net/URI.toURL ()Ljava/net/URL;
+areturn
+end
+endclass
+# One that looks in its own jar before it asks the one above it.
+class a/First extends a/Loader
+method <init> (Ljava/lang/ClassLoader;Ljava/lang/String;)V public
+aload_0
+aload_1
+aload_2
+invokespecial a/Loader.<init> (Ljava/lang/ClassLoader;Ljava/lang/String;)V
+return
+end
+method loadClass (Ljava/lang/String;Z)Ljava/lang/Class; protected
+aload_1
+ldc text "in.
+invokevirtual java/lang/String.startsWith (Ljava/lang/String;)Z
+ifeq usual
+aload_0
+aload_1
+invokevirtual a/First.findClass (Ljava/lang/String;)Ljava/lang/Class;
+areturn
+label usual
+aload_0
+aload_1
+iload_2
+invokespecial a/Loader.loadClass (Ljava/lang/String;Z)Ljava/lang/Class;
+areturn
+end
+endclass
+class a/Nest
+field loader La/Loader; static
+method own ()Ljava/lang/ClassLoader; static public
+ldc class a/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+areturn
+end
+method boot ()Ljava/lang/String; static public
+new a/Loader
+dup
+invokestatic a/Nest.own ()Ljava/lang/ClassLoader;
+ldc text "inner.jarinjar
+invokespecial a/Loader.<init> (Ljava/lang/ClassLoader;Ljava/lang/String;)V
+putstatic a/Nest.loader La/Loader;
+getstatic a/Nest.loader La/Loader;
+ldc text "in.Boot
+invokevirtual a/Loader.loadClass (Ljava/lang/String;)Ljava/lang/Class;
+ldc class a/api/Door
+invokevirtual java/lang/Class.asSubclass (Ljava/lang/Class;)Ljava/lang/Class;
+iconst_1
+anewarray java/lang/Class
+dup
+iconst_0
+ldc class java/lang/String
+aastore
+invokevirtual java/lang/Class.getConstructor ([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;
+iconst_1
+anewarray java/lang/Object
+dup
+iconst_0
+ldc text "the plugin
+aastore
+invokevirtual java/lang/reflect/Constructor.newInstance ([Ljava/lang/Object;)Ljava/lang/Object;
+checkcast a/api/Door
+invokeinterface a/api/Door.open ()Ljava/lang/String;
+areturn
+end
+# A file in the jar as its own loader finds it, and as the plugin's doesn't.
+method files ()Ljava/lang/String; static public
+getstatic a/Nest.loader La/Loader;
+ldc text "in/notes.txt
+invokevirtual a/Loader.getResource (Ljava/lang/String;)Ljava/net/URL;
+invokevirtual java/net/URL.toString ()Ljava/lang/String;
+astore_0
+aload_0
+ldc text "jar:file:/
+invokevirtual java/lang/String.startsWith (Ljava/lang/String;)Z
+aload_0
+ldc text ".jar.tmp!/in/notes.txt
+invokevirtual java/lang/String.endsWith (Ljava/lang/String;)Z
+getstatic a/Nest.loader La/Loader;
+ldc text "in/notes.txt
+invokevirtual a/Loader.getResource (Ljava/lang/String;)Ljava/net/URL;
+invokevirtual java/net/URL.openStream ()Ljava/io/InputStream;
+invokevirtual java/io/InputStream.read ()I
+invokestatic a/Nest.own ()Ljava/lang/ClassLoader;
+ldc text "in/notes.txt
+invokevirtual java/lang/ClassLoader.getResource (Ljava/lang/String;)Ljava/net/URL;
+concat (ZZILjava/lang/Object;)Ljava/lang/String; "@ @ @ @
+areturn
+end
+method services ()Ljava/lang/String; static public
+ldc class a/api/Door
+getstatic a/Nest.loader La/Loader;
+invokestatic java/util/ServiceLoader.load (Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;
+invokevirtual java/util/ServiceLoader.iterator ()Ljava/util/Iterator;
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+checkcast a/api/Door
+invokeinterface a/api/Door.open ()Ljava/lang/String;
+areturn
+end
+method loaders ()Ljava/lang/String; static public
+getstatic a/Nest.loader La/Loader;
+invokevirtual a/Loader.getURLs ()[Ljava/net/URL;
+arraylength
+getstatic a/Nest.loader La/Loader;
+invokevirtual a/Loader.getParent ()Ljava/lang/ClassLoader;
+invokestatic a/Nest.own ()Ljava/lang/ClassLoader;
+invokevirtual java/lang/Object.equals (Ljava/lang/Object;)Z
+getstatic a/Nest.loader La/Loader;
+ldc text "in.Boot
+invokevirtual a/Loader.loadClass (Ljava/lang/String;)Ljava/lang/Class;
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+getstatic a/Nest.loader La/Loader;
+invokevirtual java/lang/Object.equals (Ljava/lang/Object;)Z
+concat (IZZ)Ljava/lang/String; "@ @ @
+areturn
+end
+method missing ()Ljava/lang/String; static public
+invokestatic a/Nest.own ()Ljava/lang/ClassLoader;
+ldc text "in.Extra
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+getstatic a/Nest.loader La/Loader;
+ldc text "nobody.Here
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+# With no loader above it there's only the jar.
+method alone ()Ljava/lang/String; static public
+new java/net/URLClassLoader
+dup
+iconst_1
+anewarray java/net/URL
+dup
+iconst_0
+invokestatic a/Nest.own ()Ljava/lang/ClassLoader;
+ldc text "inner.jarinjar
+invokestatic a/Loader.unpacked (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/net/URL;
+aastore
+aconst_null
+invokespecial java/net/URLClassLoader.<init> ([Ljava/net/URL;Ljava/lang/ClassLoader;)V
+astore_0
+aload_0
+ldc text "in.Extra
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+aload_0
+ldc text "a.Only
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+method own_order ()Ljava/lang/String; static public
+new a/First
+dup
+invokestatic a/Nest.own ()Ljava/lang/ClassLoader;
+ldc text "inner.jarinjar
+invokespecial a/First.<init> (Ljava/lang/ClassLoader;Ljava/lang/String;)V
+astore_0
+aload_0
+ldc text "in.Extra
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+aload_0
+ldc text "in.Nobody
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+aload_0
+ldc text "a.Only
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @, @
+areturn
+end
+# The jar in the jar. A closed loader has the classes it had, and no files.
+method deeper ()Ljava/lang/String; static public
+new a/Loader
+dup
+getstatic a/Nest.loader La/Loader;
+ldc text "deep.jar
+invokespecial a/Loader.<init> (Ljava/lang/ClassLoader;Ljava/lang/String;)V
+astore_0
+aload_0
+ldc text "deep.Deep
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+aload_0
+invokevirtual a/Loader.close ()V
+aload_0
+ldc text "deep.Deep
+invokestatic a/Nest.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+aload_0
+ldc text "deep/deep.txt
+invokevirtual a/Loader.getResource (Ljava/lang/String;)Ljava/net/URL;
+concat (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String; "@, @, @
+areturn
+end
+ASK
+endclass
+
+"#
+
+/// The jar in the plugin's own. Its code uses the plugin's classes, as they're above it.
+const INNER: str = #"
+class in/Boot implements a/api/Door
+field by Ljava/lang/String; private
+method <init> (Ljava/lang/String;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+aload_1
+putfield in/Boot.by Ljava/lang/String;
+return
+end
+method open ()Ljava/lang/String; public
+aload_0
+getfield in/Boot.by Ljava/lang/String;
+invokestatic in/Extra.what ()Ljava/lang/String;
+invokestatic a/Only.what ()Ljava/lang/String;
+ldc class in/Boot
+ldc text "notes.txt
+invokevirtual java/lang/Class.getResourceAsStream (Ljava/lang/String;)Ljava/io/InputStream;
+invokevirtual java/io/InputStream.read ()I
+concat (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String; "opened by @ with @ and @, @
+areturn
+end
+endclass
+class in/Plain implements a/api/Door
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method open ()Ljava/lang/String; public
+ldc text "a door by its service
+areturn
+end
+endclass
+
+"#
+
+const LOADING: str = #"
+class b/Relocation
+method <init> (Ljava/lang/String;Ljava/lang/String;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method of (Ljava/lang/String;Ljava/lang/String;)Lb/Relocation; static public
+new b/Relocation
+dup
+aload_0
+aload_1
+invokespecial b/Relocation.<init> (Ljava/lang/String;Ljava/lang/String;)V
+areturn
+end
+endclass
+# What a plugin like LuckPerms has: each library with its checksum and what's renamed in it.
+class b/Dependency
+method <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lb/Relocation;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+method all ()V static public
+new b/Dependency
+dup
+ldc text "org{}free
+ldc text "tool
+ldc text "1
+ldc text "SUM
+ldc text "tool
+ldc text "org{}free{}tool
+invokestatic b/Relocation.of (Ljava/lang/String;Ljava/lang/String;)Lb/Relocation;
+invokespecial b/Dependency.<init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lb/Relocation;)V
+pop
+new b/Dependency
+dup
+ldc text "org{}other
+ldc text "local
+ldc text "2
+aconst_null
+aconst_null
+invokespecial b/Dependency.<init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lb/Relocation;)V
+pop
+ldc text "https://repo1.maven.org/maven2/
+invokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;
+pop
+return
+end
+endclass
+class b/Loading
+method address (Ljava/lang/String;)Ljava/net/URL; static
+new java/io/File
+dup
+aload_0
+invokespecial java/io/File.<init> (Ljava/lang/String;)V
+invokevirtual java/io/File.toURI ()Ljava/net/URI;
+invokevirtual java/net/URI.toURL ()Ljava/net/URL;
+areturn
+end
+method opened (Ljava/lang/String;)Ljava/lang/ClassLoader; static
+new java/net/URLClassLoader
+dup
+iconst_1
+anewarray java/net/URL
+dup
+iconst_0
+aload_0
+invokestatic b/Loading.address (Ljava/lang/String;)Ljava/net/URL;
+aastore
+ldc class b/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+invokespecial java/net/URLClassLoader.<init> ([Ljava/net/URL;Ljava/lang/ClassLoader;)V
+areturn
+end
+method renamed ()Ljava/lang/String; static public
+invokestatic b/Dependency.all ()V
+ldc text "plugins/B/libs/tool-1-remapped.jar
+invokestatic b/Loading.opened (Ljava/lang/String;)Ljava/lang/ClassLoader;
+ldc text "b.lib.tool.Tool
+invokestatic b/Loading.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+invokestatic b/lib/tool/Tool.what ()Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@, @
+areturn
+end
+# What the libraries that add a jar to the plugin's own loader do.
+method add (Ljava/net/URL;)V static
+ldc class sun/misc/Unsafe
+ldc text "theUnsafe
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+astore_1
+aload_1
+iconst_1
+invokevirtual java/lang/reflect/Field.setAccessible (Z)V
+aload_1
+aconst_null
+invokevirtual java/lang/reflect/Field.get (Ljava/lang/Object;)Ljava/lang/Object;
+checkcast sun/misc/Unsafe
+astore_1
+aload_1
+ldc class b/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+aload_1
+ldc class java/net/URLClassLoader
+ldc text "ucp
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+invokevirtual sun/misc/Unsafe.objectFieldOffset (Ljava/lang/reflect/Field;)J
+invokevirtual sun/misc/Unsafe.getObject (Ljava/lang/Object;J)Ljava/lang/Object;
+astore_2
+aload_1
+aload_2
+aload_1
+ldc text "jdk.internal.loader.URLClassPath
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+ldc text "unopenedUrls
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+invokevirtual sun/misc/Unsafe.objectFieldOffset (Ljava/lang/reflect/Field;)J
+invokevirtual sun/misc/Unsafe.getObject (Ljava/lang/Object;J)Ljava/lang/Object;
+checkcast java/util/ArrayDeque
+aload_0
+invokevirtual java/util/ArrayDeque.add (Ljava/lang/Object;)Z
+pop
+aload_1
+aload_2
+aload_1
+ldc text "jdk.internal.loader.URLClassPath
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+ldc text "path
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+invokevirtual sun/misc/Unsafe.objectFieldOffset (Ljava/lang/reflect/Field;)J
+invokevirtual sun/misc/Unsafe.getObject (Ljava/lang/Object;J)Ljava/lang/Object;
+checkcast java/util/List
+aload_0
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+return
+end
+method added ()Ljava/lang/String; static public
+ldc class b/Main
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+checkcast java/net/URLClassLoader
+astore_0
+aload_0
+ldc text "other.Local
+invokestatic b/Loading.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+ldc text "plugins/B/libs/local.jar
+invokestatic b/Loading.address (Ljava/lang/String;)Ljava/net/URL;
+invokestatic b/Loading.add (Ljava/net/URL;)V
+aload_0
+ldc text "other.Local
+invokestatic b/Loading.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+aload_0
+invokevirtual java/net/URLClassLoader.getURLs ()[Ljava/net/URL;
+arraylength
+concat (Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String; "@, @, @
+areturn
+end
+method unknown ()Ljava/lang/String; static public
+ldc text "plugins/B/libs/unknown.jar
+invokestatic b/Loading.opened (Ljava/lang/String;)Ljava/lang/ClassLoader;
+ldc text "un.Known
+invokestatic b/Loading.ask (Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+ASK
+endclass
+
+"#
+
+const WANTED: str = #"
+[A] opened by the plugin with an extra and the plugin's own, 78
+[A] true true 78 null
+[A] a door by its service
+[A] 1 true true
+[A] java.lang.ClassNotFoundException: in.Extra, java.lang.ClassNotFoundException: nobody.Here
+[A] an extra, java.lang.ClassNotFoundException: a.Only
+[A] an extra, java.lang.ClassNotFoundException: in.Nobody, the plugin's own
+[A] deep down, deep down, null
+[B] version 1, version 1
+[B] java.lang.ClassNotFoundException: other.Local, local 2, 2
+log WARN A plugin loads plugins/B/libs/unknown.jar, which wasn't converted with it, so the classes in it aren't there. Convert the plugin again with `--libraries` and the folder that file is in.
+[B] java.lang.ClassNotFoundException: un.Known
+"#
+
+/// The ways plugins write a library down: with a builder, in one text, in an enum with its checksum, and in a file.
+const NAMED: str = #"
+class d/Builders
+method all ()V static public
+invokestatic d/Library.builder ()Ld/Builder;
+ldc text "com{}zaxxer
+invokevirtual d/Builder.groupId (Ljava/lang/String;)Ld/Builder;
+ldc text "HikariCP
+invokevirtual d/Builder.artifactId (Ljava/lang/String;)Ld/Builder;
+ldc text "5.1.0
+invokevirtual d/Builder.version (Ljava/lang/String;)Ld/Builder;
+ldc text "com{}zaxxer{}hikari
+ldc text "d{}libs{}hikari
+invokevirtual d/Builder.relocate (Ljava/lang/String;Ljava/lang/String;)Ld/Builder;
+invokevirtual d/Builder.build ()Ld/Library;
+pop
+aload_0
+ldc text "org{}slf4j:slf4j-api:2.0.9
+invokevirtual d/Manager.dependency (Ljava/lang/String;)V
+aload_0
+ldc text "https://repo.example.org/releases/
+invokevirtual d/Manager.repository (Ljava/lang/String;)V
+aload_0
+ldc text "https://example.org/news.json
+invokevirtual d/Manager.news (Ljava/lang/String;)V
+return
+end
+endclass
+class d/Dependency
+method <clinit> ()V static
+new d/Dependency
+dup
+ldc text "GSON
+iconst_0
+ldc text "com{}google{}code{}gson
+ldc text "gson
+ldc text "2.10.1
+ldc text "SUM
+invokespecial d/Dependency.<init> (Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+return
+end
+endclass
+class d/Named
+method opens ()Ljava/lang/String; static public
+new java/net/URLClassLoader
+dup
+iconst_0
+anewarray java/net/URL
+invokespecial java/net/URLClassLoader.<init> ([Ljava/net/URL;)V
+invokevirtual java/lang/Object.toString ()Ljava/lang/String;
+areturn
+end
+endclass
+file libs.json
+{"dependencies": [{"groupId": "org.json", "artifactId": "json", "version": "20240303"}]}
+endfile
+
+"#
+
+fn says(name: String, text: String) -> String {
+    return "\n{SAYS}".replace("NAME", name).replace("TEXT", text)
+}
+
+/// `jar` with one more file in it.
+fn with_file(jar: List<u8>, name: str, bytes: List<u8>) -> List<u8> {
+    let z = Zip.open(jar.copy())!
+    var w = Writer.new()
+    for (i, e) in z.entries().enumerate() {
+        w.add(e.name, z.read(i)!)
+    }
+    w.add(name, bytes)
+    return w.finish()
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let w = World { dir: dir.copy(), converter: build_converter(calx, dir) }
+    write_text(w.at("libraries.txt"), "# none\n")!
+
+    let deep = jar_of("{says("deep/Deep", "deep down")}file deep/deep.txt\nD\nendfile\n")
+    let inner = with_file(jar_of("{INNER}{says("in/Extra", "an extra")}file in/notes.txt\nN\nendfile\nfile META-INF/services/a.api.Door\nin.Plain\nendfile\n"), "deep.jar", deep)
+    let shows_a = ["boot", "files", "services", "loaders", "missing", "alone", "own_order", "deeper"].to_list().map(|s| "a/Nest.{s}")
+    let a = w.jar("a", with_file(plugin("A", "", NESTING.replace("ASK", ASK), shows_a), "inner.jarinjar", inner))
+
+    let tool = says("org/free/tool/Tool", "version 1")
+    _ = library(dir, "org.free:tool:1", tool)
+    let tool_jar = read(w.at("repository/org/free/tool/1/tool-1.jar"))!
+    let sum = base64(sha256(tool_jar))
+    let b = w.jar("b", plugin("B", "depend: [A]", LOADING.replace("ASK", ASK).replace("SUM", sum), ["b/Loading.renamed", "b/Loading.added", "b/Loading.unknown"]))
+    let pom = "<project><groupId>org.other</groupId><artifactId>local</artifactId><version>2</version><licenses><license><name>MIT</name></license></licenses></project>"
+    let local = jar_of("{says("other/Local", "local 2")}file META-INF/maven/org.other/local/pom.properties\ngroupId=org.other\nartifactId=local\nversion=2\nendfile\nfile META-INF/maven/org.other/local/pom.xml\n{pom}\nendfile\n")
+    let given = w.at("given/libs")
+    make_dir_all(given)!
+    write(join(given, "anything.jar"), local)!
+
+    // What the plugin has in its folder once it has downloaded them.
+    let renamed = jar_of(says("b/lib/tool/Tool", "version 1"))
+    let unknown = jar_of(says("un/Known", "nobody has this one"))
+    var driver = DRIVER.replace("    plugins.enable_all", "    for (name, bytes) in jars() \{\n        vm.host.files.insert(\"plugins/B/libs/\{name\}\", bytes.copy())\n    \}\n    plugins.enable_all")
+    driver.push_str("\nfn jars() -> List<(String, List<u8>)> \{\n    return [{[("tool-1-remapped.jar", renamed), ("local.jar", local.copy()), ("unknown.jar", unknown)].to_list().map(|j| "(\"{j.0}\", from_hex(\"{hex(j.1)}\") ?? [])").join(", ")}]\n\}\n")
+    driver = "import std.bytes.\{from_hex\}\n{driver}"
+
+    let out = w.at("out")
+    let done = w.run(["--libraries", w.at("given"), "--calx", a.copy(), b.copy(), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    assert(said(done).contains("B downloads 1 library as it runs") and said(done).contains("org.free:tool:1") and not said(done).contains("org.other:local:2"), "it says what it downloads: {said(done)}")
+    write_text(join(out.copy(), "drive.calx"), driver)!
+    write_text(join(out.copy(), "drive_wasm.calx"), "{driver}{HOOKS}")!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out.copy()).output()!
+    assert(ran.status.success(), "it doesn't run: {said(ran)}")
+    assert(ran.text().trim() == WANTED.trim(), "it printed\n{ran.text()}and should print\n{WANTED}")
+    if has_wasm_ld() {
+        let built = Command.new(calx.copy()).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out.copy()).output()!
+        assert(built.status.success(), "it doesn't build for wasm32: {said(built)}")
+        let runner = Runner.open()
+        let got = runner.run(read(join(out.copy(), "drive.wasm"))!, ["main"])
+        assert(got[0].ok and got[0].text.trim() == WANTED.trim(), "as WebAssembly it printed\n{got[0].text}and should print\n{WANTED}")
+        runner.close()
+    }
+
+    // The bundle says what was downloaded, from where and which file it was.
+    let sdk = w.at("sdk")
+    let packed = w.run(["--libraries", w.at("given"), "--sdk", a.copy(), b.copy(), sdk.copy()]).output()!
+    assert(packed.status.success(), "{said(packed)}")
+    let notes = read_text(join(sdk, "licenses/DOWNLOADS.txt"))! ?? ""
+    assert(notes.contains("org.free:tool:1 from https://repo1.maven.org/maven2/org/free/tool/1/tool-1.jar, SHA-256 {hex(sha256(tool_jar))}"), "{notes}")
+    assert(notes.contains("org.other:local:2 from the folder given with --libraries, SHA-256 {hex(sha256(local))}"), "{notes}")
+
+    // What it can't get it says, with what to do about it.
+    let without = w.run(["--no-downloads", "--inspect", a.copy(), b.copy()]).env("JAR2CALCITE_CACHE", w.at("another-cache")).output()!
+    assert(without.status.success() and said(without).contains("org.free:tool:1") and said(without).contains("--no-downloads") and said(without).contains("--libraries plugins/B"), "{said(without)}")
+    assert(not said(without).contains("downloads 1 library as it runs, so"), "nothing is downloaded: {said(without)}")
+    let other_sum = base64(sha256([1]))
+    let c = w.jar("c", plugin("B", "", LOADING.replace("ASK", ASK).replace("SUM", other_sum), ["b/Loading.renamed"]))
+    let wrong = w.run(["--inspect", c]).output()!
+    assert(said(wrong).contains("another file than the one the plugin wants") and said(wrong).contains("It isn't used"), "a wrong checksum: {said(wrong)}")
+
+    // However they're written, and an address that's no repository's isn't one.
+    let d = w.jar("d", plugin("D", "", NAMED.replace("SUM", other_sum), ["d/Named.opens"]))
+    let named = w.run(["--no-downloads", "--inspect", d]).env("JAR2CALCITE_CACHE", w.at("another-cache")).output()!
+    for library_name in ["com.google.code.gson:gson:2.10.1", "com.zaxxer:HikariCP:5.1.0", "org.json:json:20240303", "org.slf4j:slf4j-api:2.0.9"] {
+        assert(said(named).contains(library_name), "{library_name} isn't found: {said(named)}")
+    }
+    assert(not said(named).contains("news"), "{said(named)}")
+
+    // What the converter's own tests of these parts say.
+    for part in ["maven", "renames"] {
+        let tested = Command.new(calx.copy()).args(["test", "tools/jar2calcite/{part}.calx"]).output()!
+        assert(tested.status.success(), "{part}: {said(tested)}")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

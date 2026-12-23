@@ -1,0 +1,99 @@
+module tools.jar2calcite.repacked
+
+import std.zip.{Zip}
+import tools.jar2calcite.classfile.{ClassFile, read_class}
+import tools.jar2calcite.licences.{judge}
+import tools.jar2calcite.maven.{Artifact, Named, Resolved, Store}
+import tools.jar2calcite.renames.{Rule, moved, moved_class}
+
+// A library that's others packed into one jar, whose own POM names no licence: LuckPerms has Kyori's Adventure
+// like that, in four jars. What's in such a jar is still its authors', under the licence they gave it. So where the
+// POM says what the jar is packed from, this gets those libraries too and looks whether there's anything else in it.
+// If there isn't, their licence is the jar's.
+
+/// What's looked at in a jar that's packed from others: at most this much of one file.
+const MOST_FILE: usize = 16777216
+
+/// The library with the licence of all it's packed from, or nothing if it isn't, or not only. `tell` says what's
+/// downloaded for that.
+pub fn licensed_by_parts(shop: mut Store, a: Artifact, bytes: List<u8>, tell: Fn(String)) -> Resolved? {
+    let ok(found) = shop.packed_from(a) else return none
+    let packed = found else return none
+    let ok(whole) = Zip.open(bytes.copy()) else return none
+    let rules = packed.moves.map(|m| Rule { from: m.0.replace(".", "/"), to: m.1.replace(".", "/") })
+    var left = Map<String, usize>()
+    for (i, e) in whole.entries().enumerate() {
+        if e.is_dir() or e.name.starts_with("META-INF/") {
+            continue
+        }
+        if e.size > MOST_FILE {
+            return none
+        }
+        left.insert(e.name.copy(), i)
+    }
+    let to_get = packed.parts.filter(|p| not shop.has_jar(p.artifact, []))
+    if not to_get.is_empty() and shop.may_download() {
+        tell("  {a.shown()} names no licence but is packed from others, so this gets those too, from {shop.places().join(" or ")}, to see whether it's only them: {to_get.map(|p| p.artifact.shown()).join(", ")}")
+    }
+    var licence = String()
+    var names: List<String> = []
+    var about = String()
+    for part in packed.parts {
+        if left.is_empty() {
+            break
+        }
+        let ok(got) = shop.own_jar(part.artifact, []) else continue
+        let ok(z) = Zip.open(got.bytes) else continue
+        var has_some = false
+        for (i, e) in z.entries().enumerate() {
+            let name = moved(rules, e.name)
+            let at = left.find(name) else continue
+            if e.size > MOST_FILE or not is_the_same(whole, at, z, i, rules) {
+                continue
+            }
+            _ = left.remove(name)
+            has_some = true
+        }
+        if not has_some {
+            continue
+        }
+        let Fine(id) = judge(part.licences) else return none
+        if not licence.is_empty() and licence != id {
+            return none
+        }
+        licence = id
+        names.push(part.artifact.shown())
+        if about.is_empty() {
+            about = part.about.copy()
+        }
+    }
+    if licence.is_empty() or not left.is_empty() {
+        return none
+    }
+    return some(Resolved { artifact: a.copy(), licences: [Named { name: licence, url: "" }], about: "Packed from {names.join(", ")}. {about}" })
+}
+
+// Whether a file of the jar is the part's. The tool that packs them writes each class anew, so its bytes are
+// others, but it has the same fields and methods.
+fn is_the_same(whole: Zip, at: usize, part: Zip, i: usize, rules: List<Rule>) -> bool {
+    let ok(here) = whole.read(at) else return false
+    let ok(there) = part.read(i) else return false
+    if here == there {
+        return true
+    }
+    let ok(now) = read_class(here) else return false
+    let ok(before) = read_class(there) else return false
+    return members(now) == members(moved_class(rules, before))
+}
+
+fn members(class: ClassFile) -> List<String> {
+    var out: List<String> = [class.name.copy(), class.super_name.copy()]
+    out.extend(class.interfaces)
+    for f in class.fields {
+        out.push("{f.name}:{f.desc}")
+    }
+    for m in class.methods {
+        out.push("{m.name}{m.desc}")
+    }
+    return out
+}
