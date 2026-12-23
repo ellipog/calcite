@@ -292,6 +292,7 @@ import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
+import storage.world_templates.{stage_new, write_settings}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
@@ -42022,44 +42023,41 @@ impl Network {
         }
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
+        var template: (String, String)? = none
         if let given = fields.find(String("source")) {
             if provider { fail String("Anvil templates cannot open in provider storage") }
             let Tag.Str(name) = given else fail String("invalid Anvil template name")
             let templates = job.templates else fail String("world-templates is not configured")
-            match fs_kind(folder.copy()) {
-                ok(none) => {
-                    let stage = try stage_template(root, templates, name, copy_gate)
-                    let meta = join_path(stage.copy(), "calcite-world.dat")
-                    if let err(e) = write_compressed(expected, meta.copy()) { fail "{meta}: {e}" }
-                    try mark_managed(stage.copy())
-                    try publish_template(stage, folder.copy())
-                    return (dim, folder, none)
-                },
-                ok(some(FsKind.Dir)) => {},
-                _ => fail "{folder} is not a directory",
-            }
+            template = some((templates.copy(), name.copy()))
         }
+        // What's new is made beside its place and moved in whole, so a server killed meanwhile leaves
+        // neither a world it doesn't know as its own nor one without settings, which never opens.
         let fresh = match fs_kind(folder.copy()) {
-            ok(none) => {
-                if let err(e) = make_dir(folder) { fail "{folder}: {e}" }
-                true
-            },
+            ok(none) => true,
             ok(some(FsKind.Dir)) => false,
             _ => fail "{folder} is not a directory",
         }
-        let pin = match pin_read(folder.copy()) {
+        let place = if not fresh {
+            folder.copy()
+        } else if let (templates, name) = template {
+            try stage_template(root, templates, name, copy_gate)
+        } else {
+            try stage_new(folder.copy())
+        }
+        let pin = match pin_read(place.copy()) {
             ok(found) => found,
             err(why) => fail why.words(job.locale),
         }
         if not provider and pin != none { fail String("the world is pinned to a storage provider") }
         if not provider {
             for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
-                try Network.world_directory(join_path(folder, String(kind.folder())))
+                try Network.world_directory(join_path(place, String(kind.folder())))
             }
+            if fresh { try mark_managed(place.copy()) }
         }
-        let metadata = join_path(folder, "calcite-world.dat")
+        let metadata = join_path(place, "calcite-world.dat")
         match fs_kind(metadata) {
-            ok(none) => if let err(e) = write_compressed(expected, metadata) { fail "{metadata}: {e}" },
+            ok(none) => try write_settings(metadata, expected),
             ok(some(FsKind.File)) => {
                 var meta_limit = Accounter.new(65536, 16)
                 let given = try read_compressed(metadata, mut meta_limit)
@@ -42067,7 +42065,7 @@ impl Network {
             },
             _ => fail "{metadata} is not a regular file",
         }
-        if fresh and not provider { try mark_managed(folder.copy()) }
+        if fresh { try publish_template(place, folder.copy()) }
         return (dim, folder, if provider { some(storage) } else { none })
     }
 
