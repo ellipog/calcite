@@ -441,6 +441,7 @@ Algunos pánicos solo afectan a la operación concreta en curso, y el servidor s
 | Al codificar paquetes para un jugador | Se cierra la conexión de ese jugador |
 | Al analizar un comando | Quien lo envió recibe "An unexpected error occurred while trying to execute that command" |
 | Al iluminar chunks | La iluminación de la dimensión se reinicia e ilumina de nuevo cada chunk cargado; mientras tanto los chunks conservan la luz que tenían. Los chunks guardados en ese intervalo se guardan sin iluminar y se iluminan al volver a cargarse. |
+| Consultar a los plugins sobre un golpe o una curación durante la [llamada live](plugins/live-instance.md) de un plugin | El golpe o la curación sigue como si no se hubiera consultado a ningún plugin |
 
 Cada caso escribe un informe en `crash-reports/contained-<time>-<where>.txt`, o en `debug/` para un chunk, y registra su ubicación. Más de 20 en un minuto en un mismo sitio cuentan como fallo completo, o más de 3 en iluminación. Un pánico en cualquier otro lugar es un fallo completo.
 

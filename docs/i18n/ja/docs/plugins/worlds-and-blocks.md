@@ -48,7 +48,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `world_create(name, settings)` | プラグインの名前空間にワールドを作成します。その名前で保存済みのワールドがあれば、それを開きます。返されるハンドルは、最初は保留状態です。 | ほかのプラグインの名前空間は `denied`。255 バイトを超える名前、フォルダー名にできない名前、キーが足りないか型の違う `settings` は `bad_argument`。読み込み済みか準備中のワールドは `conflict`。ほかの `storage` と一緒に指定した `source` は `unsupported`。読み込み中とサービスの呼び出しの中では `wrong_phase`。 |
+| `world_create(name, settings)` | プラグインの名前空間にワールドを作成します。その名前で保存済みのワールドがあれば、それを開きます。返されるハンドルは、最初は保留状態です。 | ほかのプラグインの名前空間は `denied`。255 バイトを超える名前、フォルダー名にできない名前、キーが足りないか型の違う `settings` は `bad_argument`。読み込み済みか準備中のワールドは `conflict`。ほかの `storage` と一緒に指定した `source` は `unsupported`。読み込み中、サービスの呼び出しの中、[live 呼び出し](live-instance.md)中に実行されるイベントハンドラーの中では `wrong_phase`。 |
 | `world_open_state(world)` | 直近のティック境界の時点での `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY`、`WORLD_OPEN_STATE_FAILED` のいずれか。失敗の理由はサーバーログにあります。準備ができていないワールドは、名前では見つかりません。 | これらのワールドのものでないハンドルと、なくなったワールドは `stale_handle`。 |
 | `world_unload(world, save)` | プラグインが作成したワールドを保存してアンロードします。`save` は true でなければなりません。完了するまでは `pending` で失敗するので、後のティックでもう一度呼び出してください。 | プレイヤーがワールドにいる間、またはチャンクの読み込みか保存がまだ続いている間は `conflict`。サーバーはプレイヤーを移動させないので、外にテレポートしてからもう一度呼び出してください。`save` が false なら `bad_argument`。ほかのプラグインのワールドは `denied`。保存できなかったときは `io_error`。 |
 | `world_snapshot(world)` | ワールドを保存してアンロードし、そのコピーを前回のものと置き換えて保持します。 | `world_unload` と同じ。下の説明も参照してください。 |

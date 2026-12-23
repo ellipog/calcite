@@ -441,6 +441,7 @@ calcite --check-world <folder>
 | 为玩家编码数据包 | 关闭该玩家连接 |
 | 解析命令 | 向发送者返回 `"An unexpected error occurred while trying to execute that command"` |
 | 计算区块光照 | 重置该维度的光照引擎并对所有已加载区块重新计算光照；在此之前区块保持原有光照。期间保存的区块按未光照状态落盘，下次加载时重新计算 |
+| 在插件的 [live 调用](plugins/live-instance.md)期间就伤害或治疗询问其他插件 | 伤害或治疗照常进行，如同没有询问任何插件 |
 
 上述每次受控异常都会将报告写入 `crash-reports/contained-<time>-<where>.txt`（区块问题写入 `debug/`）并在日志中指出路径。同一位置一分钟内触发超过 20 次（光照引擎超过 3 次）将升级为完整崩溃。其他任何位置的 panic 均直接视为崩溃。
 

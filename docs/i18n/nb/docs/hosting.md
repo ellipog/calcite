@@ -441,6 +441,7 @@ Noen panics stopper bare den ene tingen de skjedde i, og serveren fortsetter. De
 | Koding av pakker til en spiller | Tilkoblingen til spilleren lukkes |
 | Tolking av en kommando | Avsenderen får «An unexpected error occurred while trying to execute that command» |
 | Lysberegning for chunker | Lysberegningen for dimensjonen starter på nytt og lyser opp alle innlastede chunker på nytt. Fram til da beholder chunkene lyset de hadde. Chunker som lagres i mellomtiden, lagres uten lys og får lys igjen neste gang de lastes inn. |
+| Spørre pluginer om et treff eller en helbredelse under en plugins [live-kall](plugins/live-instance.md) | Treffet eller helbredelsen fortsetter som om ingen plugin var spurt |
 
 Hver av dem skriver en rapport til `crash-reports/contained-<time>-<where>.txt`, eller til `debug/` for en chunk, og logger hvor den ligger. Mer enn 20 av dem på ett minutt på samme sted regnes som et krasj, eller mer enn 3 i lysberegningen. En panic noe annet sted er et krasj.
 

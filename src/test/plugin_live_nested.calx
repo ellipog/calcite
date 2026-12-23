@@ -1,0 +1,213 @@
+/// Checks that no plugin a live instance's call is in the middle of is asked about what it hurts
+/// (CAL-2676): the live instance's own, one whose service it called and one that handles the plugin
+/// event it fired, each of which has memory that lasts and is in use then. Nobody else reaches them
+/// either, through a service or a vote. And where asking the others fails in the server itself, the
+/// call goes on as if nobody had been asked, with everything back in its place.
+module test.plugin_live_nested
+
+import std.env.{variable}
+import test.support.hostile.{answer, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, EVENT_ENTITY_DAMAGE, Entity, LIVE_ENTITIES_LIVING, LIVE_FIELD_DAMAGE_COOLDOWN, PERMISSION_DEFAULT_NOBODY, PRIORITY_NORMAL, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS"
+
+// It votes on permissions too, and fires an event of its own.
+const CODE: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+// The ID of the first event a plugin defines.
+const STRUCK: u32 = 65536
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    assert((try ctx.event_define("struck", nbt("\{entity:\{type:'long'\}\}"))) == STRUCK)
+    try ctx.permission_register("probe.node", PERMISSION_DEFAULT_NOBODY)
+    _ = try ctx.provider_claim(PROVIDER_PERMISSIONS, "", PROVIDER_MODE_REPLACE, 0)
+    _ = try ctx.event_subscribe(EVENT_ENTITY_DAMAGE, PRIORITY_NORMAL)
+}
+
+fn cow(ctx: LiveCtx, world: World) -> Entity ! AbiError {
+    let near = try ctx.live_entities(world, Aabb { min_x: 8.0, min_y: -61.0, min_z: 5.0, max_x: 12.0, max_y: -55.0, max_z: 8.0 }, LIVE_ENTITIES_LIVING)
+    return Entity { raw: near[0].entity }
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        if what == 2000 { say(ctx, "own handler") }
+        let node = String("probe.node").to_bytes()
+        if what == 4000 {
+            if input.len() > node.len() and input[input.len() - node.len()..] == node { say(ctx, "votes") }
+            return true
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.calls += 1
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        let who = if n == 3 { me } else { try cow(ctx, world) }
+        try ctx.live_entity_set(who, LIVE_FIELD_DAMAGE_COOLDOWN, 0.0)
+        var bytes = List<u8>()
+        abi_u64(who.raw, mut bytes)
+        if n == 0 {
+            say(ctx, "hurt {try ctx.live_entity_hurt(who, "generic", 1.0f32, none, none)}")
+        } else if n == 1 or n == 3 {
+            say(ctx, "served {try ctx.service_call(try ctx.service_lookup("twin", "strikes", "1"), 0, bytes)}")
+        } else if n == 2 {
+            say(ctx, "fired {(try ctx.event_fire(STRUCK, nbt("\{entity:{who.raw}L\}")))[0]}")
+        }
+        say(ctx, "health {(try ctx.live_entity(who)).health} calls {self.calls > 0}")
+    }
+}
+
+fn abi_u64(n: u64, out: mut List<u8>) {
+    put_u32_le(mut out, u32.wrap(n))
+    put_u32_le(mut out, u32.wrap(n >> 32))
+}
+"#
+
+const TWIN_IMPORTS: str = "AbiError, EVENT_ENTITY_DAMAGE, Entity, PRIORITY_NORMAL"
+
+// The other live instance: it hurts what its service, function 0, or the probe's event names. Its
+// service's function 1 only answers.
+const TWIN: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.service_export("strikes", "1.0.0")
+    _ = try ctx.event_subscribe(EVENT_ENTITY_DAMAGE, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(try ctx.event_lookup("probe", "struck"), PRIORITY_NORMAL)
+}
+
+fn u64_field(fields: LinkedMap<String, Tag>) -> u64? {
+    let field = fields.find("entity") else return none
+    let Tag.Long(n) = field else return none
+    return some(u64.wrap(n))
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        if what == 3000 {
+            let at = 5 + usize(input[4])
+            if u32_le(input, 0) == 1 {
+                say(ctx, "twin serves")
+                return true
+            }
+            let who = u64(u32_le(input, at)) | (u64(u32_le(input, at + 4)) << 32)
+            say(ctx, "twin strikes {try ctx.live_entity_hurt(Entity { raw: who }, "cactus", 1.0f32, none, none)}")
+            return true
+        }
+        if what == 2000 {
+            var at: usize = 0
+            let Tag.Compound(fields) = decode_any(input, mut at)! else return false
+            if fields.contains("source") {
+                say(ctx, "twin hears")
+                return false
+            }
+            if let who = u64_field(fields) {
+                say(ctx, "twin strikes {try ctx.live_entity_hurt(Entity { raw: who }, "cactus", 1.0f32, none, none)}")
+            }
+        }
+        return false
+    }
+
+    fn step(mut self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        self.calls += 1
+    }
+}
+"#
+
+// A plugin with no live instance, which as it's asked calls the twin's service and asks for a vote.
+const BYSTANDER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bystander", api: "1.10")
+pub struct Bystander {
+    hit: Hit
+}
+
+fn served(ctx: RegionCtx) -> bool ! AbiError {
+    return (try ctx.service_call(try ctx.service_lookup(String("twin"), String("strikes"), String("1")), 1, [])).len() == 1
+}
+
+@on("entity_damage")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let service = match served(ctx) {
+        ok(did) => "{did}",
+        err(why) => "{why.name()}",
+    }
+    let vote = match ctx.permission_check(Player { raw: (try ctx.server_players())[0].player }, String("probe.node")) {
+        ok(did) => "{did}",
+        err(why) => "{why.name()}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "bystander hears of {e.get<f32>("amount")!}: service {service}, vote {vote}")
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_NESTED") == none {
+        let caps = "\"live\", \"events\", \"messaging\", \"providers\""
+        let twin = probe(TWIN_IMPORTS, TWIN).replace("import std.nbt.\{decode_any", "import std.nbt.\{Tag, decode_any")
+        let built = live_fixture("nested", ID, probe(IMPORTS, CODE), caps, [("twin", twin, "\"live\", \"events\", \"messaging\""), ("bystander", String(BYSTANDER), "\"events\", \"messaging\"")], native: true) else return
+        run_child("plugin_live_nested", "CALCITE_LIVE_NESTED", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_NESTED")!, ID, beside: ["twin", "bystander"])
+    var got = List<String>()
+    let steve = joined(mut rig, "Steve")
+    rig.console("summon cow 10.5 -60 6.5 \{NoAI:1b,Silent:1b,Health:10f\}")
+    rig.console("gamemode survival Steve")
+    rig.console("gamerule natural_health_regeneration false")
+    // Past the time a player who's just joined can't be hurt.
+    rig.tick_n(80)
+    _ = lines(mut rig)
+    for n in 0..4 {
+        got.push("{n}: {step(mut rig, steve, n)}")
+        rig.tick_n(2)
+    }
+    rig.tick_n(20)
+    rig.console("damage @e[type=cow,limit=1] 1 generic")
+    rig.tick_n(1)
+    got.push("outside: {lines(mut rig)}")
+
+    // Each hit is as if nobody had been asked, and the next one is asked about again.
+    for n in [0, 2, 3] {
+        rig.tick_n(20)
+        _ = rig.server.take_logs()
+        if let d = mut rig.server.driver.value { d.host.ask_panics_for_test = true }
+        got.push("failing {n}: {step(mut rig, steve, n)}")
+        got.push("reported {rig.server.take_logs().filter(|l| l.message.contains("Contained a panic at plugin_ask")).len()}")
+        rig.tick_n(20)
+        got.push("again {n}: {step(mut rig, steve, n)}")
+    }
+    got.push("cow {answer(mut rig, "data get entity @e[type=cow,limit=1] Health")}")
+    stopped(mut rig)
+    went(got, [
+        "0: [twin serves, bystander hears of 1.0: service true, vote denied, twin hears, hurt true, health 9.0 calls true]",
+        "1: [bystander hears of 1.0: service denied, vote denied, twin strikes true, served [1], health 8.0 calls true]",
+        "2: [bystander hears of 1.0: service denied, vote denied, twin strikes true, fired 0, health 7.0 calls true]",
+        "3: [bystander hears of 1.0: service denied, vote denied, twin strikes true, served [1], health 19.0 calls true]",
+        "outside: [votes, twin serves, bystander hears of 1.0: service true, vote true, own handler, twin hears]",
+        "failing 0: [hurt true, health 5.0 calls true]",
+        "reported 1",
+        "again 0: [twin serves, bystander hears of 1.0: service true, vote denied, twin hears, hurt true, health 4.0 calls true]",
+        "failing 2: [twin strikes true, fired 0, health 3.0 calls true]",
+        "reported 1",
+        "again 2: [bystander hears of 1.0: service denied, vote denied, twin strikes true, fired 0, health 2.0 calls true]",
+        "failing 3: [twin strikes true, served [1], health 18.0 calls true]",
+        "reported 1",
+        "again 3: [bystander hears of 1.0: service denied, vote denied, twin strikes true, served [1], health 17.0 calls true]",
+        "cow Cow has the following entity data: 2.0f",
+    ])
+}
