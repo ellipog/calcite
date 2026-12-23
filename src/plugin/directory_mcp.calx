@@ -30,6 +30,23 @@ pub fn field(doc: Json, name: str) -> String {
     return (doc.get(String(name)) ?? Json.Null).as_str() ?? String()
 }
 
+/// The member `name` taken out of `doc`, which is freed. `Json.get` would copy it, and a request
+/// can carry a whole archive.
+pub fn take_member(doc: own Json, name: str) -> Json? {
+    var Json.Object(members) = doc else return none
+    return members.remove(String(name))
+}
+
+// Whether `doc` has text as its member `name`, and it isn't empty.
+fn has_text(doc: Json, name: str) -> bool {
+    if let Json.Object(members) = doc {
+        if let v = members.find(String(name)) {
+            if let Json.Str(s) = v { return not s.is_empty() }
+        }
+    }
+    return false
+}
+
 fn schema(name: str, description: str, properties: String, required: str = "[]") -> String {
     return #"{"name":"#{name}","description":"#{description}","inputSchema":{"type":"object","additionalProperties":false,"properties":{#{properties}},"required":#{required}}}"#
 }
@@ -59,65 +76,69 @@ pub fn tools() -> Json {
     return parse("[{definitions.join(",")}]")!
 }
 
-pub fn tool(name: String, args: Json) -> Tool? {
-    let Json.Object(values) = args else return none
+/// The call of the tool `name` with `args`, or none for a tool there isn't or arguments it doesn't
+/// take. An archive or media in them is moved, never copied.
+pub fn tool(name: String, args: own Json) -> Tool? {
+    if args.kind() != "an object" { return none }
+    let count = args.len()
     let project = field(args, "project")
     if args.get(String("project")) != none and id_problem(project.copy()) != none { return none }
     let revision = (args.get(String("revision")) ?? Json.Null).as_i64() ?? 0
     match name {
-        "list_projects" => if values.is_empty() { return some(Tool.Projects) },
-        "get_project" => if not project.is_empty() and values.len() == 1 { return some(Tool.Project(project)) },
-        "create_project" => if not project.is_empty() { return some(Tool.Create(project, args.copy())) },
-        "update_project" => if not project.is_empty() and revision > 0 and revision <= 2147483647 and values.len() > 2 {
-            return some(Tool.Update(project, revision, args.copy()))
+        "list_projects" => if count == 0 { return some(Tool.Projects) },
+        "get_project" => if not project.is_empty() and count == 1 { return some(Tool.Project(project)) },
+        "create_project" => if not project.is_empty() { return some(Tool.Create(project, args)) },
+        "update_project" => if not project.is_empty() and revision > 0 and revision <= 2147483647 and count > 2 {
+            return some(Tool.Update(project, revision, args))
         },
-        "delete_project" => if not project.is_empty() and values.len() == 1 { return some(Tool.Delete(project)) },
+        "delete_project" => if not project.is_empty() and count == 1 { return some(Tool.Delete(project)) },
         "list_media" | "upload_media" | "delete_media" | "order_media" | "focus_media" => {
             if project.is_empty() { return none }
             let valid = match name {
-                "list_media" => values.len() == 1,
-                "delete_media" => values.len() == 2 and digest_ok(field(args, "sha256")),
-                "focus_media" => values.len() == 3 and digest_ok(field(args, "sha256")) and args.get(String("focus")) != none,
-                "order_media" => values.len() == 2 and args.get(String("gallery")) != none,
+                "list_media" => count == 1,
+                "delete_media" => count == 2 and digest_ok(field(args, "sha256")),
+                "focus_media" => count == 3 and digest_ok(field(args, "sha256")) and args.get(String("focus")) != none,
+                "order_media" => count == 2 and args.get(String("gallery")) != none,
                 _ => {
+                    // The project, the kind, any alt text and one more, so never both base64 and a URL.
                     let has_alt = args.get(String("alt")) != none
-                    let raw = field(args, "base64")
-                    let url = field(args, "url")
-                    (raw.is_empty() != url.is_empty()) and (args.get(String("base64")) == none or args.get(String("url")) == none) and not field(args, "kind").is_empty() and
-                        values.len() == (if has_alt { 4 } else { 3 }) and (not has_alt or (args.get(String("alt")) ?? Json.Null).as_str() != none)
+                    has_text(args, "base64") != has_text(args, "url") and not field(args, "kind").is_empty() and
+                        count == (if has_alt { 4 } else { 3 }) and (not has_alt or (args.get(String("alt")) ?? Json.Null).as_str() != none)
                 },
             }
-            if valid { return some(Tool.Media(name.copy(), project, args.copy())) }
+            if valid { return some(Tool.Media(name.copy(), project, args)) }
         },
         "upload_release" => {
             if project.is_empty() or revision < 1 or revision > 2147483647 { return none }
-            for (key, value) in values {
-                match key {
-                    "project" => {},
-                    "revision" => {},
-                    "bundle" => if value.as_str() == none { return none },
-                    "notes" => if value.as_str() == none { return none },
-                    "tag" => if value.as_str() == none { return none },
-                    _ => return none,
+            if let Json.Object(values) = args {
+                for (key, value) in values {
+                    match key {
+                        "project" => {},
+                        "revision" => {},
+                        "bundle" => {},
+                        "notes" => if value.as_str() == none { return none },
+                        "tag" => if value.as_str() == none { return none },
+                        _ => return none,
+                    }
                 }
             }
-            let bundle = field(args, "bundle")
             let notes = field(args, "notes")
             let tag = field(args, "tag")
-            if bundle.is_empty() or not valid_said(notes.copy(), tag.copy()) { return none }
+            if not has_text(args, "bundle") or not valid_said(notes.copy(), tag.copy()) { return none }
+            let Json.Str(bundle) = take_member(args, "bundle") ?? Json.Null else return none
             return some(Tool.Upload(UploadDraft { project: project, revision: revision, notes: notes, tag: tag }, bundle))
         },
-        "list_releases" => if values.len() == (if project.is_empty() { 0 } else { 1 }) { return some(Tool.Releases(project)) },
+        "list_releases" => if count == (if project.is_empty() { 0 } else { 1 }) { return some(Tool.Releases(project)) },
         "get_release" => {
             let digest = field(args, "sha256")
-            if values.len() != 1 or not digest_ok(digest.copy()) { return none }
+            if count != 1 or not digest_ok(digest.copy()) { return none }
             return some(Tool.Release(digest))
         },
         "list_events" => {
             let cursor = args.get(String("after"))
             let after = if let x = cursor { x.as_i64() ?? -1 } else { 0 }
             let expected: usize = (if cursor == none { 0 } else { 1 }) + (if project.is_empty() { 0 } else { 1 })
-            if values.len() == expected and after >= 0 and after <= 9007199254740991 {
+            if count == expected and after >= 0 and after <= 9007199254740991 {
                 return some(Tool.Events(project, after))
             }
         },
