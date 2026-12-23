@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String) 和 `peer_port` (Int)。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -565,5 +565,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
 | `on` | `bool` | 在点击结束之前，是否略去排在被接受的使用之后的使用。 |
+
+成功时返回 0。
+
+## connection_resend
+
+将转译客户端已有的区块和物品再发送一次，用于从现在起要以不同方式看到它们的客户端，例如接受资源包之后。调用成功后，区块按由近到远的顺序、以客户端接收区块的速度发送，只占用尚未收到的区块留下的空位。其物品栏以及当前打开的菜单中的物品会立即发送。每个区块都是一个 `level_chunk_with_light`，内容为发送时区块中的内容，并像其他包一样作为帧到达插件。在此期间客户端保留其区块，因此其中的变化和移动照常发送。在任一轴上距玩家超过 33 的区块不会重新发送。在尚有区块未发送时再次调用会重新开始。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
 
 成功时返回 0。

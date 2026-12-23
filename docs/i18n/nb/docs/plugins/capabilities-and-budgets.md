@@ -79,7 +79,7 @@ Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjone
 
 ## Minne {#memory}
 
-`plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen.
+`plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen. Så lenge `plugin-heap-mb` er 256, har en plugin med `hold_tick` og uten egen `heap-mb` 512.
 
 - **Native.** Hvert kall kjører med en egen heap for pluginen. Den rommer opptil minnegrensen og nullstilles når kallet returnerer. Fylles den opp, får kallet panikk. Det teller som en feil. Mellom kall lagrer pluginen det den trenger hos hosten, som [data og konfigurasjon](data-and-config.md), og i registreringshandlene den setter i `on_load`.
 - **WebAssembly.** Grensen gjelder det lineære minnet til hver instans. Minnet beholdes mellom kall og krymper aldri. Pluginens kall deler én instans. En terrengplugin har opptil 16 til for trinnene i verdensgenereringen. Modulen kan ikke utvide minnet utover grensen. En Calx-plugin får da panikk, som teller som en feil.
@@ -96,7 +96,7 @@ Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<
 
 Når en protokolloversetter feiler på en ramme, sier linjen i loggen og rapporten også hva den holdt på med: pakken, spilleren og størrelsen på innholdet i pakken, for eksempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. En pakke fra en eldre klient oppgis med nummeret den har i den klientens protokoll.
 
-Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig.
+Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig. Mens pluginen som styrer tillatelsene er slått av, har bare operatører på nivå 4 tillatelsene fra plugins, med mindre `plugin-permission-fallback=true` er satt.
 
 Sett `plugin-fault-limit=0` for aldri å slå av en plugin på grunn av feil, for eksempel en oversetter som alle spillere på en eldre versjon er avhengige av. For én enkelt plugin setter du `fault-limit` (0 til 1 000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gjelder da i stedet for serverens grense.
 

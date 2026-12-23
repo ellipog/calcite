@@ -136,7 +136,7 @@ Alla inlästa världar med bygghöjd, Overworld först. `world_name` ger en vär
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 278 | 1.20 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -150,7 +150,7 @@ Om servern kontrollerar spelarnas konton hos Mojang, `online-mode`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 292 | 1.20 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ Hur många spelare servern tar emot, `max-players`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 293 | 1.20 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ Namnet på världens mapp, `level-name`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 294 | 1.20 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

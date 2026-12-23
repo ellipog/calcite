@@ -87,7 +87,7 @@ pub const NEVER: i64 = i64.MAX
 pub fn queue(vm: mut Vm) -> Ref {
     let q = vm.single(JOBS)
     if vm.peek_l(q, JOB_COUNT) == 0 {
-        vm.objects[usize(q.id)].data = Data.Items(Items { list: [] })
+        vm.set_data(q, Data.Items(Items { list: [] }))
         vm.put_l(q, JOB_COUNT, 1)
     }
     return q
@@ -108,7 +108,7 @@ pub fn next_turn(vm: mut Vm) -> i64 {
 
 fn jobs(vm: mut Vm) -> List<Ref> {
     let q = queue(mut vm)
-    if let Items(xs) = vm.objects[usize(q.id)].data {
+    if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
         return xs.list.copy()
     }
     return []
@@ -124,8 +124,8 @@ fn add_job(vm: mut Vm, work: Ref, thread: Ref, due: i64, every: i64, in_ticks: b
     vm.put_i(job, IN_TICKS, if in_ticks { 1 } else { 0 })
     vm.put_l(job, TURN, turn)
     vm.put_i(job, FROM_END, if from_end { 1 } else { 0 })
-    let q = usize(queue(mut vm).id)
-    if let Items(xs) = mut vm.objects[q].data {
+    let q = queue(mut vm)
+    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         xs.list.push(job)
     }
     return job
@@ -133,12 +133,21 @@ fn add_job(vm: mut Vm, work: Ref, thread: Ref, due: i64, every: i64, in_ticks: b
 
 fn drop_job(vm: mut Vm, job: Ref) {
     vm.put_i(job, STATE, OVER)
-    let q = usize(queue(mut vm).id)
-    if let Items(xs) = mut vm.objects[q].data {
+    let q = queue(mut vm)
+    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         if let at = xs.list.position(|j| j == job) {
             _ = xs.list.remove(at)
         }
     }
+}
+
+/// Asks for room for another job. Whatever a plugin can call as often as it likes does this before it
+/// adds one, so that Java's `OutOfMemoryError` comes before the memory's end.
+pub fn room(vm: mut Vm) ! Thrown {
+    let q = queue(mut vm)
+    try vm.list_room(q, 1)
+    // About what a job and its thread take, which counts once memory is short.
+    try vm.need(1, 200)
 }
 
 /// Runs `work` in `ticks` ticks, and then every `every` ticks unless that's 0. With 0 ticks it runs
@@ -294,6 +303,13 @@ fn can_run(vm: mut Vm, job: Ref, due: bool, at_first: bool) -> bool {
         if want.lazy and not at_first {
             return false
         }
+        // It goes on with as much of the stack as it had. On top of a call that's deep already there may
+        // not be that much left, and then it's for the queue's own turn.
+        if let s = vm.stopped.find(job.id) {
+            if vm.how_deep() + s.depth > vm.stack_limit {
+                return false
+            }
+        }
         if thread == NULL {
             let q = queue(mut vm)
             if vm.peek_i(q, IS_AT_IT) == 0 {
@@ -317,6 +333,7 @@ fn can_run(vm: mut Vm, job: Ref, due: bool, at_first: bool) -> bool {
 /// once a tick.
 pub fn run_due(vm: mut Vm, now: i64) {
     let q = queue(mut vm)
+    let since = vm.began()
     let tick = vm.peek_l(q, TICK) + 1
     vm.put_l(q, TICK, tick)
     let first_new = vm.peek_l(q, JOB_COUNT)
@@ -349,6 +366,9 @@ pub fn run_due(vm: mut Vm, now: i64) {
             if vm.waits.left > 0 and can_run(mut vm, d.3, true, at_first) {
                 vm.waits.left -= 1
                 run_job(mut vm, d.3)
+                if vm.is_full() {
+                    vm.clean(since, due.map(|x| x.3))
+                }
             }
         }
         at_first = false
@@ -403,9 +423,11 @@ fn run_job(vm: mut Vm, job: Ref) {
         }
         run.monitors = s.monitors.copy()
     }
-    // On another thread's stack, the methods below aren't what called it.
+    // On another thread's stack, the methods below aren't what called it. It does take of the same real
+    // stack as they do, so it's counted from where they are.
     let called = vm.calls.copy()
     vm.calls.clear()
+    let deep = vm.how_deep()
     vm.waits.pins = 0
     vm.waits.to_go = run.back.len()
     // It woke when its time came, and not when the tick did.
@@ -416,6 +438,8 @@ fn run_job(vm: mut Vm, job: Ref) {
     vm.wanted = none
     var has_stopped = false
     if let err(e) = (vm.pausable.run)(mut vm, work) {
+        // What throws or stops leaves it deeper. A handler of the plugin's may run next.
+        vm.back(deep)
         let want = vm.wanted.take()
         if e == Thrown.Waiting and want != none {
             has_stopped = true
@@ -437,7 +461,7 @@ fn run_job(vm: mut Vm, job: Ref) {
             vm.waits.stops += 1
             let turn = vm.waits.stops
             let tick = vm.peek_l(q, TICK)
-            vm.stopped.insert(job.id, Stopped { frames: last.out.copy(), monitors: last.monitors.copy(), want: want, turn: turn, tick: tick })
+            vm.stopped.insert(job.id, Stopped { frames: last.out.copy(), monitors: last.monitors.copy(), want: want, depth: last.deepest.saturating_sub(deep), turn: turn, tick: tick })
         }
         return
     }
@@ -525,6 +549,7 @@ pub fn until(vm: mut Vm, nanos: i64) -> i64 {
 pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
     let most = vm.now_nanos().saturating_add(MOST_AHEAD)
     var rests = want.rests
+    let since = vm.began()
     loop {
         if not rests {
             if want.breaks and take_interrupt(mut vm) {
@@ -545,6 +570,9 @@ pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
         }
         // It can't stop, so the others get their turn while it stands here.
         if run_other(mut vm) {
+            if vm.is_full() {
+                vm.clean(since, [])
+            }
             continue
         }
         let next = next_time(mut vm).min(want.until)
@@ -619,7 +647,7 @@ pub fn uncaught(vm: mut Vm, on: Ref, e: Thrown) {
     }
     let stack = match stack_text(mut vm, error) {
         ok(t) => t,
-        err(_) => vm.class_name(vm.objects[usize(error.id)].class),
+        err(_) => vm.class_name(vm.class_at(error)),
     }
     log_lines(mut vm, "WARN", "Exception in thread \"{name}\" {stack}")
 }

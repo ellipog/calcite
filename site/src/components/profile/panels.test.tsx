@@ -4,8 +4,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { LocaleProvider } from '@/components/locale-provider';
 import { getClientDict } from '@/lib/i18n/client';
 import { profilePhases } from '@/lib/i18n/profile-charts';
-import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile } from '@/lib/profile-types';
-import { Compare, EntitiesPanel, Findings, Overview, SpikesPanel, SystemPanel } from './panels';
+import { poolLabel, runText } from '@/lib/i18n/profile-run';
+import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
+import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
+import { Compare, EntitiesPanel, Findings, Overview, SpikesPanel, StepsPanel, SystemPanel } from './panels';
 import { phaseFills } from './parts';
 
 test('a Bokmål sample profile shows localized measurements, findings and controls', () => {
@@ -30,4 +32,123 @@ test('invalid profile files return a localized error', async () => {
 	const file = new File(['{'], 'invalid.json');
 	await assert.rejects(parseUploadedFile(file, 'nb'), /Filen inneholder ikke gyldig JSON/);
 	await assert.rejects(parseUploadedFile(file), /File is not valid JSON/);
+});
+
+const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
+
+function withReadings(ticks: { run_ns?: number; wait_ns?: number; throttled_us?: number }): CalciteProfile {
+	const p = makeSampleProfile();
+	p.revision = 2;
+	p.steps = [
+		{ id: 'settle', phase: 'between', total_ns: 40_000_000, max_ns: 9_000_000, ticks: 200 },
+		{ id: 'services', phase: 'other', total_ns: 2_000_000, max_ns: 1_000_000, ticks: 240 },
+		{ id: 'made_later', phase: 'other', total_ns: 1_000_000, max_ns: 500_000, ticks: 240 },
+	];
+	p.ticks = p.ticks.map((t) => ({ ...t, ...ticks, ns: 100_000_000 }));
+	p.spikes = p.spikes.map((s) => ({ ...s, ...ticks, ns: 100_000_000, steps: [{ id: 'settle', ns: 60_000_000 }] }));
+	return p;
+}
+
+test('a tick says what held it up only where its own readings settle it', () => {
+	const ns = 100e6;
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 70e6, throttled_us: 0 }, 4), 'short');
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 70e6 }, 4), 'short');
+	// The quota held each of four processors back for 40 ms, then for 10 ms, or an unknown number.
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 70e6, throttled_us: 160_000 }, 4), 'throttled');
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 70e6, throttled_us: 40_000 }, 4), 'short');
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 70e6, throttled_us: 160_000 }), 'short');
+	// It slept for 70 ms, less what the machine's host can have taken.
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 10e6, stolen_us: 0 }), 'waiting');
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 10e6, stolen_us: 10_000 }), 'waiting');
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 10e6, stolen_us: 30_000 }), null);
+	assert.equal(tickCause({ ns, run_ns: 20e6, wait_ns: 10e6 }), null);
+	assert.equal(tickCause({ ns, run_ns: 90e6, wait_ns: 5e6, stolen_us: 0 }), null);
+	assert.equal(tickCause({ ns, run_ns: 40e6, wait_ns: 30e6, stolen_us: 0 }), null);
+	assert.equal(tickCause({ ns, run_ns: 0, wait_ns: 0, stolen_us: 0 }), null);
+	assert.equal(tickCause({ ns, run_ns: 20e6 }), null);
+	assert.equal(tickCause({ ns, throttled_us: 900 }), null);
+});
+
+test('slow ticks show their cause and longest steps, in every language', () => {
+	const cases = [
+		['throttled', { run_ns: 10_000_000, wait_ns: 85_000_000, throttled_us: 336_000 }],
+		['short', { run_ns: 10_000_000, wait_ns: 85_000_000 }],
+		['waiting', { run_ns: 10_000_000, wait_ns: 5_000_000, stolen_us: 20_000 }],
+	] as const;
+	for (const locale of LOCALES) {
+		const text = stepText(locale);
+		for (const [cause, readings] of cases) {
+			const p = withReadings(readings);
+			p.cpu = { process_ns: 9e9, ticks: 240, tick_run_ns: 2.4e9, tick_wait_ns: 4.8e8, quota_cpus: 1.5, quota_period_us: 100_000, periods: 120, throttled_periods: 30, throttled_us: 4e6, processors: 4, stolen_us: 40_000 };
+			const findings = analyzeProfile(p, locale, profilePhases(locale));
+			const html = renderToStaticMarkup(
+				<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+					<Findings findings={findings} />
+					<SpikesPanel profile={p} fills={phaseFills(p)} onShow={() => {}} />
+					<StepsPanel profile={p} ticks={240} />
+					<SystemPanel profile={p} />
+				</LocaleProvider>,
+			);
+			assert.ok(html.includes(text[cause]), `${locale} ${cause}`);
+			for (const other of ['throttled', 'short', 'waiting'] as const) {
+				if (other !== cause) assert.ok(!html.includes(`>${text[other]}<`), `${locale} ${cause} also says ${other}`);
+			}
+			assert.equal(findings[0].title, text[`${cause}Ticks`].replace('{count}', '240').replace('{total}', '240'));
+			assert.equal(findings[0].detail.includes(text.quotaOut.replace('{count}', '30').replace('{total}', '120')), cause !== 'waiting');
+			for (const label of [stepLabel(locale, 'settle'), stepLabel(locale, 'services'), 'made_later', text.quota, text.usedUp, text.stolen]) assert.ok(html.includes(label.replaceAll("'", '&#x27;')), `${locale} ${label}`);
+			assert.doesNotMatch(html, /\{\w+\}/);
+		}
+	}
+});
+
+test('a profile without the CPU readings, or older than the steps, says nothing of them', () => {
+	const sample = makeSampleProfile();
+	const uncounted = withReadings({});
+	uncounted.cpu = { process_ns: 9e9 };
+	for (const p of [sample, withReadings({}), uncounted]) {
+		const text = stepText('en');
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale="en" dict={getClientDict('en')}>
+				<Findings findings={analyzeProfile(p)} />
+				<SpikesPanel profile={p} fills={phaseFills(p)} onShow={() => {}} />
+				<StepsPanel profile={p} ticks={240} />
+				<SystemPanel profile={p} />
+			</LocaleProvider>,
+		);
+		for (const word of [text.throttled, text.short, text.waiting, text.quota, text.ran, text.stolen.replace("'", '&#x27;'), 'Slow ticks']) assert.ok(!html.includes(word), word);
+	}
+});
+
+test('the system panel shows what the server ran with, in every language', () => {
+	for (const locale of LOCALES) {
+		const text = runText(locale);
+		const p = makeSampleProfile();
+		Object.assign(p.server, {
+			build: { mode: 'release', commit: '0123456789abcdef', branch: 'my-branch', changed: true, built_at: 1_766_000_000_000, calx_version: '0.1.0', calx_commit: 'fedcba9876' },
+			cpu_model: 'AMD EPYC 7763',
+			container: true,
+			pools: [{ id: 'generators', threads: 7, per_dimension: true }, { id: 'packets', threads: 6, per_dimension: false }, { id: 'made_later', threads: 5, per_dimension: false }],
+			settings: { 'max-tick-time': 60_000, 'sync-chunk-writes': true, 'region-file-compression': 'lz4' },
+			game_rules: { random_tick_speed: 3 },
+			packs: ['vanilla', 'trade_rebalance'],
+			other_packs: 2,
+		});
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SystemPanel profile={p} />
+			</LocaleProvider>,
+		);
+		const packs = `vanilla, trade_rebalance, ${text.otherPacks.replace('{count}', '2')}`;
+		for (const shown of [text.build, `${text.release} · `, text.localChanges.replace('{branch}', 'my-branch'), '0.1.0 (fedcba9)', 'AMD EPYC 7763', `>${text.yes}<`, packs, text.threads, poolLabel(locale, 'generators'), text.perDimension.replace('{count}', '7'), 'made_later', 'max-tick-time', 'lz4', '>true<', text.rules, 'random_tick_speed']) {
+			assert.ok(html.includes(shown), `${locale} ${shown}`);
+		}
+		assert.doesNotMatch(html, /\{\w+\}/);
+	}
+	const older = renderToStaticMarkup(
+		<LocaleProvider locale="en" dict={getClientDict('en')}>
+			<SystemPanel profile={makeSampleProfile()} />
+		</LocaleProvider>,
+	);
+	const text = runText('en');
+	for (const word of [text.build, text.processor, text.container, text.threads, text.settings, text.rules, text.packs]) assert.ok(!older.includes(`>${word}<`), word);
 });

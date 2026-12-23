@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | Hostens ABI-versjon, `major << 16 \| minor`. | |
 | `has_feature` | Om hosten støtter en funksjon, for eksempel `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Om pluginen har fått en rettighet, for eksempel `CAP_FILES`. | |
+| `plugin_limits` | Hvor mye minne pluginen kan ha, og hvor mye av stacken et kall kan bruke, begge i byte. Stacken er 0 for en native plugin. | |
 | `last_error` | En forklaring på hvorfor det siste mislykkede kallet i denne håndtereren gikk galt, eller en tom streng. | |
 | `log` | Skriver en linje i serverloggen med pluginens ID og loggnivået `LOG_LEVEL_*`. | `budget_exceeded` ved mer enn 128 linjer eller 64 KiB i én håndterer. |
 | `plugin_id` | Pluginens ID fra `plugin.toml`. | |
@@ -87,7 +88,7 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er 
 Kallene til en plugin kjører i én region, eller i den globale konteksten uten region, og når resten av serveren med [meldinger](tasks-and-messages.md#messages). Kode skrevet for en server med én tråd, for eksempel en konvertert Bukkit-plugin, må kunne nå alle spillere, blokker og entiteter fra alle kall. Da ber den om `whole_world` i `plugin.toml`:
 
 ```toml
-api_version = "1.16"
+api_version = "1.20"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -98,7 +99,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
 pub struct VisitPlugin {
     visit: Visit
 }
@@ -123,7 +124,7 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `entity_world` | Verdenen en entitet er i. Finnes også i regionkonteksten. | `stale_handle` |
 | `entity_by_uuid` | En innlastet entitet, eller entiteten til en pålogget spiller, slått opp etter UUID. Bare i serverkonteksten. | `not_found` |
 | `player_has_played` | Om en spiller har vært på serveren før. Bare i serverkonteksten. | |
-| `chunk_load` | Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes. Serveren venter på den, uten at det teller mot pluginens budsjetter. 0 når den ikke kan vente, for eksempel midt i ticken til en entitet. Krever `world_write`. Bare i serverkonteksten. | `stale_handle` for en verden som ikke er lastet inn. `bad_argument` utenfor verdens kant. `unsupported` i en native plugin, for en chunk som ikke er lastet inn. |
+| `chunk_load` | Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes. Serveren venter på den, uten at det teller mot pluginens budsjetter. 0 når den ikke kan vente, for eksempel midt i ticken til en entitet, eller når ticken har ventet 15 sekunder på [filene](data-and-config.md) og chunkene til pluginene. Chunken kan være der i en senere tick. Krever `world_write`. Bare i serverkonteksten. | `stale_handle` for en verden som ikke er lastet inn. `bad_argument` utenfor verdens kant. `unsupported` i en native plugin, for en chunk som ikke er lastet inn. |
 | `world_uuid` | UUID-en til en verden, den samme etter en omstart. Den kommer fra Bukkits `uid.dat` i verdensmappen når filen finnes. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. `stale_handle` |
 | `player_op_level` | Nivået til en operatør etter UUID, pålogget eller ikke, og 0 for alle andre. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 | `player_sound`, `world_sound` | Spiller en lyd med samme navn som i `/playsound`, under en `SOUND_CATEGORY_*`-glidebryter. Finnes også i regionkonteksten. | `bad_argument` for et navn som ikke er en ID, eller en ukjent glidebryter. |

@@ -451,7 +451,7 @@ Before a potion or consumable effect reaches one target. Cancelling skips this d
 
 ## projectile_hit
 
-A projectile hit an entity or a block. Cancelling lets it pass. The server doesn't fire this event yet.
+A projectile is about to hit an entity or a block. Cancelling an entity hit lets it fly on past that entity. Cancelling a block hit leaves the block alone and stops what the projectile would do there.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ A mob is choosing a new target. The server doesn't fire this event yet.
 
 ## portal_use
 
-A player is about to go through a portal, before the way out is built. Other entities don't fire it yet.
+A player or another entity is about to go through a portal, before the way out is built.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

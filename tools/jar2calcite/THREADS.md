@@ -58,6 +58,20 @@ Two differences remain. The plugin's clock can be ahead of the real one for as l
 
 Jobs go on once a tick. A loop that sleeps for 10 ms would do five times less than on Paper, so a sleep counts from when the thread should have woken, and not from the tick that woke it. It then does five turns in a tick.
 
+## Memory
+
+The machine collects between the server's calls, and also in a loop of a method that has made much. In a loop it frees only what's newer than the method: whatever the methods below it on the stack hold was there before it began, so they needn't say what that is. Two things about a stopped job have to fit in with that.
+
+**What it holds.** Nothing of it is on the stack, and another job can be collecting, on top of a call that was there first or on its own. So what stopped jobs have is reached as statics are: their frames, what they wait for, the monitors they have, and the frames a job on its way back hasn't come to yet. `waiting_roots` in `jrt.vm` has them all. Anything new that a job keeps outside an object and outside a frame has to go there too.
+
+**What's older than a method.** A frame doesn't keep that. A method that goes on works it out again before it takes its frame back, so all its frame holds counts as older. That can only keep something too long, until the loop's own call is over, and never frees anything it needs. A library function with a loop does the same: `vm.began()` first, then `vm.back_to`.
+
+The queue itself is such a loop, as are a pool's worker, a timer and a chain of futures: each collects between two tasks, so a thousand tasks in a tick need no more room than one.
+
+A weak map or a `WeakReference` lets go of what only it has in a loop's collection too, even if the map is older. A `SoftReference` does once memory runs out.
+
+**How deep it is.** Methods count how much of the stack they take, for Java's `StackOverflowError`. A job that goes on counts from where it's called now, each method again as it takes its frame back, and the job below has its own count again once it stops or ends. A stopped job knows how much it had. If the queue is asked to go on with it on top of a call that leaves less than that, it leaves it for its own turn, which starts with nothing on the stack.
+
 ## Locks
 
 As long as no job stops while it has a monitor, `synchronized` needs nothing, as until now. When a method that can wait has one, the converter turns monitors on for the whole plugin. Each thread then keeps a list of those it has. Entering one is a push on that list, and only looks further when a stopped thread has any. `Object.wait` gives its monitor back while it waits.

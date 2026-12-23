@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | ホストの ABI バージョン（`major << 16 \| minor`）。 | |
 | `has_feature` | ホストが `FEATURE_ASYNC_IO` などの機能を提供しているかどうか。 | |
 | `has_capability` | プラグインに `CAP_FILES` などの権限が付与されているかどうか。 | |
+| `plugin_limits` | プラグインが使えるメモリと、1 回の呼び出しで使えるスタックの量。どちらもバイト単位です。ネイティブプラグインではスタックは 0 です。 | |
 | `last_error` | このハンドラー内で最後に失敗した呼び出しの失敗理由を表す文章。なければ空文字列。 | |
 | `log` | `LOG_LEVEL_*` のレベルで、プラグインの ID の下にサーバーログへ 1 行書き込みます。 | 1 つのハンドラーで 128 行または 64 KiB を超えると `budget_exceeded`。 |
 | `plugin_id` | `plugin.toml` に書かれたプラグインの ID。 | |
@@ -87,7 +88,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 プラグインの呼び出しは 1 つのリージョン内か、リージョンのないグローバルスコープで実行され、サーバーのほかの部分には[メッセージ](tasks-and-messages.md#messages)で届きます。変換した Bukkit プラグインのように、単一スレッドのサーバー向けに書かれたコードは、どの呼び出しからでも任意のプレイヤー、ブロック、エンティティに届く必要があります。その場合は `plugin.toml` で `whole_world` を要求します。
 
 ```toml
-api_version = "1.16"
+api_version = "1.20"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -98,7 +99,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
 pub struct VisitPlugin {
     visit: Visit
 }
@@ -123,7 +124,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `entity_world` | エンティティがいるワールド。リージョンスコープでも使えます。 | `stale_handle` |
 | `entity_by_uuid` | ロード済みのエンティティ、またはオンラインプレイヤーのエンティティを UUID で取得します。サーバースコープ専用です。 | `not_found` |
 | `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。サーバースコープ専用です。 | |
-| `chunk_load` | 戻る前にチャンクをロードし、なければ生成します。サーバーは待ちますが、プラグインの予算には数えません。エンティティのティックの途中など、待てないときは 0 です。`world_write` が必要です。サーバースコープ専用です。 | ロードされていないワールドには `stale_handle`。ワールドの端を越えると `bad_argument`。 ネイティブプラグインでは、ロードされていないチャンクに `unsupported`。 |
+| `chunk_load` | 戻る前にチャンクをロードし、なければ生成します。サーバーは待ちますが、プラグインの予算には数えません。エンティティのティックの途中など待てないときと、このティックがプラグインの[ファイル](data-and-config.md)とチャンクをすでに 15 秒待ったときは 0 です。チャンクは後のティックでロードされていることがあります。`world_write` が必要です。サーバースコープ専用です。 | ロードされていないワールドには `stale_handle`。ワールドの端を越えると `bad_argument`。 ネイティブプラグインでは、ロードされていないチャンクに `unsupported`。 |
 | `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
 | `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |

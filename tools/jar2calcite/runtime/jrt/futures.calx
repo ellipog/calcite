@@ -2,7 +2,7 @@ module jrt.futures
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{CANCELLATION_EXCEPTION, COMPLETABLE_FUTURE, COMPLETION, COMPLETION_EXCEPTION, DELAYED_EXECUTOR, DELAYED_SUBMIT, DELAYER, EXECUTION_EXCEPTION, ILLEGAL_STATE_EXCEPTION, TIMEOUT_EXCEPTION}
-import jrt.jobs.{IS_DAEMON, NEVER, after_nanos, new_thread, pause, until}
+import jrt.jobs.{IS_DAEMON, NEVER, after_nanos, new_thread, pause, room, until}
 import jrt.object.{describe, text_of}
 import jrt.pools.{common_pool, execute, future_state_named}
 import jrt.throwable.{add_suppressed, caused_by}
@@ -101,17 +101,20 @@ fn relay(vm: mut Vm, from: Ref, to: Ref) ! Thrown {
     }
 }
 
-fn push_waiting(vm: mut Vm, f: Ref, c: Ref) {
-    let list = usize(vm.peek_r(f, WAITING).id)
-    if let Items(xs) = mut vm.objects[list].data {
+fn push_waiting(vm: mut Vm, f: Ref, c: Ref) ! Thrown {
+    let list = vm.peek_r(f, WAITING)
+    try vm.list_room(list, 1)
+    // About what it takes with its future, which counts once memory is short.
+    try vm.need(1, 200)
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
         xs.list.push(c)
     }
 }
 
 // The last one added, and whether there are more.
 fn pop_waiting(vm: mut Vm, f: Ref) -> (Ref, bool) {
-    let list = usize(vm.peek_r(f, WAITING).id)
-    if let Items(xs) = mut vm.objects[list].data {
+    let list = vm.peek_r(f, WAITING)
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
         let last = xs.list.pop() ?? NULL
         return (last, not xs.list.is_empty())
     }
@@ -125,10 +128,14 @@ fn pop_waiting(vm: mut Vm, f: Ref) -> (Ref, bool) {
 fn finish(vm: mut Vm, f: Ref) ! Thrown {
     var at = f
     var going_on = NULL
+    let since = vm.began()
     if let frame = vm.back_to(FINISH_FRAME) {
         going_on = frame.refs[0]
     }
     loop {
+        if vm.is_full() {
+            vm.clean(since, [at])
+        }
         var next = going_on
         going_on = NULL
         if next == NULL {
@@ -142,7 +149,7 @@ fn finish(vm: mut Vm, f: Ref) ! Thrown {
                 continue
             }
             if at != f and has_more {
-                push_waiting(mut vm, f, next)
+                try push_waiting(mut vm, f, next)
                 continue
             }
         }
@@ -306,7 +313,7 @@ fn step(vm: mut Vm, c: Ref) ! Thrown {
                     try relay(mut vm, given, target)
                 } else {
                     let after = new_completion(mut vm, RELAY, NULL, given, target)
-                    push_waiting(mut vm, given, after)
+                    try push_waiting(mut vm, given, after)
                 }
             },
             err(e) => {
@@ -384,7 +391,7 @@ fn then(vm: mut Vm, this: Ref, kind: i32, f: Ref, other: Ref, how: How) -> Ref !
     }
     for f_waits in [this, other] {
         if f_waits != NULL and not is_ready(vm, f_waits) {
-            push_waiting(mut vm, f_waits, c)
+            try push_waiting(mut vm, f_waits, c)
         }
     }
     return target
@@ -584,6 +591,7 @@ fn delayer(vm: mut Vm) -> Ref {
 fn complete_later(vm: mut Vm, this: Ref, kind: i32, value: Ref, n: i64, unit: Ref) ! Thrown {
     let nanos = try unit_nanos(vm, unit, n)
     if not try future_is_done(vm, this) {
+        try room(mut vm)
         let c = new_completion(mut vm, kind, value, NULL, this)
         let thread = delayer(mut vm)
         _ = after_nanos(mut vm, c, thread, nanos, 0, false)
@@ -620,7 +628,7 @@ fn of_many(vm: mut Vm, kind: i32, futures: Ref) -> Ref ! Thrown {
             if kind == ALL_OF {
                 vm.put_r(c, OTHER, futures)
             }
-            push_waiting(mut vm, each, c)
+            try push_waiting(mut vm, each, c)
         }
     }
     if kind == ALL_OF {
@@ -984,7 +992,7 @@ fn followed(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         return target
     }
     let c = new_completion(mut vm, RELAY, NULL, this, target)
-    push_waiting(mut vm, this, c)
+    try push_waiting(mut vm, this, c)
     return target
 }
 
@@ -1107,6 +1115,7 @@ pub fn delayed_executor_on(vm: mut Vm, n: i64, unit: Ref, executor: Ref) -> Ref 
 pub fn delayed_execute(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
     let executor = try vm.get_r(this, 0)
     let nanos = vm.peek_l(this, 0)
+    try room(mut vm)
     let later = vm.new_object(DELAYED_SUBMIT)
     vm.put_r(later, 0, executor)
     vm.put_r(later, 1, work)

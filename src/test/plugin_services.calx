@@ -16,7 +16,7 @@ import plugin.abi_v1.{
     AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
     FEATURES_ALL, FN_ASYNC_HTTP, FN_CONFIG_READ, FN_DATA_READ, FN_DATA_WRITE, FN_PERMISSION_REGISTER, FN_RANDOM_U64, HANDLE_CHUNK, HANDLE_COMMAND,
     HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
-    PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3,
+    PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3, PERMISSION_DEFAULT_OP_LEVEL_4,
     REGISTRY_COMMAND_ARGUMENT_TYPE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT,
     STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
@@ -27,7 +27,7 @@ import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
-import plugin.service_host.{Departures, ServiceHost, Snapshot, World, field_fits}
+import plugin.service_host.{Departures, OwnWorld, ServerFacts, ServiceHost, Snapshot, World, field_fits}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked}
@@ -38,9 +38,10 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.commands.{packet as vanilla_packet}
+import server.link.{PlayerFileTape}
 import server.saving.{Saving}
 import std.bytes
-import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write as write_bytes, write_text}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.net.{Net}
 import std.path
@@ -113,6 +114,21 @@ fn permissions() {
     check(valid_node(String("a.b-c_d.e2")) and not valid_node(String("a..b")) and not valid_node(String(".a")) and not valid_node(String("a b")), String("nodes"))
     check(default_allows(PERMISSION_DEFAULT_EVERYONE, 0) and not default_allows(PERMISSION_DEFAULT_OP_LEVEL_2, 1) and default_allows(PERMISSION_DEFAULT_OP_LEVEL_2, 4) and not default_allows(PERMISSION_DEFAULT_NOBODY, 4), String("defaults by op level"))
     check(p.default_of(String("unknown.node")) == 4, String("a node no plugin registered is level 4's"))
+
+    // Once the plugin that decided is gone, what's for everyone but operators is as closed as the
+    // rest, though its number is above level 4's, and so is the default a caller gives for a node of
+    // its own making (CAL-2799, CAL-2839).
+    var lost = Permissions.new()
+    same(lost.register(String("perks"), String("perks.newcomer"), PERMISSION_DEFAULT_NOT_OP), STATUS_OK, "a node for those who aren't operators")
+    check(lost.any_open() and lost.default_of(String("perks.newcomer")) == PERMISSION_DEFAULT_NOT_OP and lost.default_or(String("made.later"), PERMISSION_DEFAULT_EVERYONE) == PERMISSION_DEFAULT_EVERYONE, "open while plugins' own defaults count")
+    lost.lose_provider(true)
+    check(lost.default_of(String("perks.newcomer")) == PERMISSION_DEFAULT_OP_LEVEL_4, "not_op once the provider is lost")
+    for given in [PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_NOT_OP] {
+        check(lost.default_or(String("made.later"), given) == PERMISSION_DEFAULT_OP_LEVEL_4, "a caller's default of {given} once the provider is lost")
+    }
+    check(lost.default_or(String("made.later"), PERMISSION_DEFAULT_NOBODY) == PERMISSION_DEFAULT_NOBODY, "and no one's stays no one's")
+    lost.lose_provider(false)
+    check(lost.default_or(String("made.later"), PERMISSION_DEFAULT_NOT_OP) == PERMISSION_DEFAULT_NOT_OP, "until another decides")
 
     // By defaults alone.
     var cache = RegionCache.new()
@@ -2288,8 +2304,53 @@ fn message_argument_names() {
     check(wrong.is_empty(), "message argument names:\n{wrong.join("\n")}")
 }
 
+// Each world's own UUID (CAL-2839): the one Bukkit left in `uid.dat`, or the one made for it. What the
+// file says is recorded as a plugin first asks, and a replay takes it from there and never the disk.
+fn world_ids(dir: String) {
+    let file = path.join(dir, "uid.dat")
+    let left = Uuid.parse("3f2b8c1d-7a45-4e09-b6d2-90c1e5a7f348")!
+    var saved = List<u8>()
+    for half in [left.most, left.least] {
+        for i in 0..8 { saved.push(u8.wrap(u64.wrap(half) >> u64.wrap(56 - i * 8))) }
+    }
+    write_bytes(file, saved)!
+    let made = Uuid.name_based("made".to_bytes())
+    let worlds: List<OwnWorld> = [
+        OwnWorld { handle: 5, name: "minecraft:overworld", made: made, file: file.copy() },
+        OwnWorld { handle: 6, name: "minecraft:the_nether", made: made, file: path.join(dir, "none") },
+        OwnWorld { handle: 7, name: "minecraft:the_end", made: made, file: "" },
+    ]
+    let facts = Shared(ServerFacts { worlds: worlds })
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, Snapshot {})
+    check(h.own_world_uuid(5) == none, String("before the server said what worlds it has"))
+    h.facts = some(facts.copy())
+    h.player_files = PlayerFileTape { recording: true }
+    check(h.own_world_uuid(5) == some(left) and h.own_world_uuid(6) == some(made) and h.own_world_uuid(7) == some(made) and h.own_world_uuid(8) == none, "from the file, or made")
+    remove_file(file)!
+    check(h.own_world_uuid(5) == some(left), "asked again: it's the same while the server runs")
+    let kept = h.player_files.kept.copy()
+    check(kept.len() == 3, "each world's is recorded once: {kept.len()}")
+    h.stop()
+
+    // The file has gone, and the replay's plugin gets what the recording's did.
+    var again = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, true, Snapshot {})
+    again.facts = some(facts.copy())
+    again.player_files = PlayerFileTape { replay: some(kept.copy()) }
+    check(again.own_world_uuid(5) == some(left) and again.own_world_uuid(6) == some(made) and again.own_world_uuid(7) == some(made), "a replay's UUIDs are the recording's")
+    check(again.player_files.mismatch == none and again.player_files.next == 3, "it asked for what was recorded")
+    again.stop()
+    // One that asks in another order isn't doing what was recorded.
+    var other = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, true, Snapshot {})
+    other.facts = some(facts)
+    other.player_files = PlayerFileTape { replay: some(kept) }
+    _ = other.own_world_uuid(6)
+    check((other.player_files.mismatch.copy() ?? "").contains("minecraft:the_nether/uid.dat out of order"), "a replay that asks in another order says so")
+    other.stop()
+}
+
 pub fn main() {
     let dir = temp_dir()!
+    world_ids(dir)
     aborted(dir)
     permissions()
     config(dir.copy())

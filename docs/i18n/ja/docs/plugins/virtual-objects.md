@@ -45,11 +45,28 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 ## ダイアログ {#dialogs}
 
-`calcite.kit.Dialog.notice`、`Dialog.confirmation`、またはボタンとテキスト入力をそれぞれ最大 8 個持つ `Dialog` を使います。`dialog.spec()` を `virtual_create(VIRTUAL_KIND_DIALOG, ...)` に渡し、`virtual_show` で 1 人のプレイヤーに表示します。同じオブジェクトを別のプレイヤーに表示する前に `virtual_hide` を呼びます。更新は仕様全体を置き換えます。
+`calcite.kit.Dialog.notice`、`Dialog.confirmation`、またはボタンを最大 8 個持つ `Dialog` を使います。`dialog.spec()` を `virtual_create(VIRTUAL_KIND_DIALOG, ...)` に渡し、`virtual_show` で 1 人のプレイヤーに表示します。同じオブジェクトを別のプレイヤーに表示する前に `virtual_hide` を呼びます。更新は仕様全体を置き換えます。
 
-タイトルと各ラベルは 1 から 1024 バイトのプレーンテキストです。`kind` は `notice`（ボタン 1 個）、`confirmation`（2 個）、`multi_action` のいずれかです。`fields` は各入力欄の名前（小文字、数字、`_` で 1 から 32 文字）をそのラベルに対応づけます。1 つの入力欄の回答は最大 32 文字です。
+タイトルと各ラベルは 1 から 1024 バイトのプレーンテキストです。`kind` は `notice`（ボタン 1 個）、`confirmation`（2 個）、`multi_action` のいずれかです。
 
-`@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` を定義し、そのパートを `@plugin` に含めます。回答にはオブジェクト、プレイヤー、0 始まりのボタン番号、未信頼の入力値が含まれます。新しいダイアログは前のものを置き換え、1 回の表示につき回答は最大 1 回です。リロードは古い表示を無効にし、ホット再起動でダイアログは引き継がれません。
+ダイアログには入力欄を最大 16 個置けます。追加した順に表示されます。
+
+| メソッド | 入力欄 | 回答での値 |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | テキスト入力。 | そのテキスト。`fields` に入ります。 |
+| `checkbox(name, label, initial: false)` | チェックボックス。 | チェックされているかどうか。`flags` に入ります。 |
+| `choice(name, label, options, initial: "")` | 最大 64 個の選択肢を切り替えるボタン。`options` は各選択肢の ID をラベルに対応づけます。`initial`、または最初の選択肢から始まります。 | 選ばれた ID。`fields` に入ります。 |
+| `number(name, label, start, end, step: 0.0, initial: none)` | `start` から `end` までのスライダー。`initial`、または `start` から始まり、`step` があるとそこから `step` ごとの位置にだけ止まります。 | その数値。`numbers` に入ります。 |
+
+名前と選択肢の ID は小文字、数字、`_` で 1 から 32 文字です。2 つの入力欄に同じ名前は使えません。テキスト入力は最大 64 行で、1 つのダイアログのテキスト入力は合計 8192 文字までです。複数行の入力欄では、折り返した行も 1 行と数えます (1 行は約 32 文字)。`initial` のテキストが行数に収まらない場合、入力欄は空で表示されます。`fields` を使うと、32 文字のテキスト入力を最大 8 個まで短く書けます。各名前をラベルに対応づけ、ほかの入力欄より前に表示されます。
+
+スライダーの `start` は `end` より小さく、`initial` はその間、`step` はその差以下にします。`end` で止まるのは、`end` までがちょうど整数ステップになる場合だけです。
+
+`paragraph(text)` と `item(stack, description: "", tooltip: true, decorations: true)` は、メッセージの下にテキストとアイテムを合わせて最大 16 個追加します。`stack` は `item_make` が返す値、`description` はその横に表示されるテキスト、`decorations` は個数と耐久値バーです。
+
+仕様の NBT を自分で書くプラグインは `inputs` を使います。これは `kind`（`text`、`checkbox`、`choice`、`number`）、`name`、`label` と、上の引数を同じ名前で持つコンパウンドのリストで、`options` は `{id, label}` のリストです。`body` は `{text}` と `{item, description, tooltip, decorations}` のリストです。`max_length` と `lines` は int、スライダーの値は float、オンかオフかは byte です。`inputs` と `body` が追加される前のサーバーは、どちらかを含む仕様に `bad_argument` を返します。`abi_version` が 1.18 以降のサーバーは、すべて両方に対応しています。
+
+`@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` を定義し、そのパートを `@plugin` に含めます。回答にはオブジェクト、プレイヤー、0 始まりのボタン番号、入力欄の名前ごとの値が含まれます。値はクライアントから届くため、テキストの中身は信頼しないでください。`§` のように、入力欄では打てない文字が含まれることもあります。存在しない選択肢や長すぎるテキストなど、そのダイアログではありえない回答はプラグインに届きません。新しいダイアログは前のものを置き換え、1 回の表示につき回答は最大 1 回です。リロードは古い表示を無効にし、ホット再起動でダイアログは引き継がれません。
 
 次の `/nick` はニックネームを尋ね、プレイヤーの名前の前に表示します：
 
@@ -88,6 +105,20 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
     }
     try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
 }
+```
+
+次のフォームは色と数を尋ねます：
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
 ```
 
 ## カメラとボーダー {#camera-and-border}

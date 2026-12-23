@@ -385,7 +385,7 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -565,5 +565,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
 | `on` | `bool` | Whether the uses behind one that was taken are left out, till the click is over. |
+
+Returns 0 on success.
+
+## connection_resend
+
+Sends a translated client the chunks and items it has once more, for one that's shown them otherwise from now on, such as when it has taken a resource pack. After a successful call they go nearest first, at the pace the client takes chunks, in the room the chunks it's still to get leave. The items of its inventory, and of the menu it has open, go at once. Each chunk is a `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin as a frame like any other. The client keeps its chunks meanwhile, so what changes and moves in them is sent as before. Chunks more than 33 from the player on either axis aren't sent again. A call while some are still to go starts over. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
 
 Returns 0 on success.

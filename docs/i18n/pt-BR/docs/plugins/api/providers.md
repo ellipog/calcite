@@ -80,7 +80,7 @@ Geração natural e especial: o que surge, onde e quando.
 | `special` | 1 | Executa um gerador especial. | ID da operação, seguido de um composto NBT com `world` (long), `spawner` (string com namespace) e `origin` opcional (lista double XYZ). | Byte `0` para o comportamento original ou uma lista NBT de até 16 compostos com `type` (string), `pos` (lista double XYZ) e `nbt` (composto). Uma lista vazia suprime a tentativa. |
 | `spawner_block` | 2 | Executa uma vez por ciclo do bloco gerador, não do carrinho. O servidor mantém os atrasos, os limites de proximidade e os efeitos. Pular equivale a tentativas malsucedidas. | ID da operação em little-endian, seguido de um composto NBT sem nome: `world` (long), `pos` (array int XYZ) e `spawn_data` (composto). | Byte `0` para vanilla, byte `1` para pular ou um composto SpawnData NBT sem nome de até 16384 bytes, apenas para este ciclo. |
 | `trial_spawner` | 3 | Executa uma vez por tentativa do gerador de desafio. O servidor mantém os efeitos, os atrasos e o rastreamento de UUID. Pular equivale a uma tentativa malsucedida. | Igual a `spawner_block`, com `ominous` (byte). | Byte `0` para vanilla, byte `1` para pular ou um composto SpawnData NBT sem nome de até 16384 bytes, apenas para esta tentativa. |
-| `caps` | 4 | Define os limites da categoria uma vez por tick do nível, antes de filtrar chunks. O limite regional só se aplica a níveis divididos. Selecione esta operação com `provider_claim_ops`. | ID da operação em little-endian, seguido de um composto NBT sem nome: `world` (long), `category` (string com namespace), `count`, `global`, `region` e `local` (int) e `regional` (byte). | Byte `0` para vanilla ou um composto NBT sem nome com limites int opcionais `global`, `region` e `local` de 0 a 1024. Limites omitidos mantêm o valor vanilla. |
+| `caps` | 4 | Define os limites da categoria uma vez por tick do nível, antes de filtrar chunks. O limite regional só se aplica a níveis que `--live-region-actors` divide. Selecione esta operação com `provider_claim_ops`. | ID da operação em little-endian, seguido de um composto NBT sem nome: `world` (long), `category` (string com namespace), `count`, `global`, `region` e `local` (int) e `regional` (byte). | Byte `0` para vanilla ou um composto NBT sem nome com limites int opcionais `global`, `region` e `local` de 0 a 1024. Limites omitidos mantêm o valor vanilla. |
 | `raid_wave` | 5 | Reivindique `minecraft:raid`. A chamada ocorre uma vez por onda, antes de sortear a composição. Delegar retorna o marcador do vanilla. Pular conta uma onda e mantém a espera normal. O servidor valida a lista inteira, incluindo os cavaleiros que adiciona, e conserva o estado da invasão e os capitães. | ID da operação little-endian e composto NBT sem nome: `world` (long), `raid`, `wave` (a partir de um), `difficulty` e `omen` (int), `bonus` (byte), `pos` (array int XYZ) e `limits` (array int na ordem vindicador, evocador, saqueador, bruxa e devastador, incluindo cavaleiros). | Byte `0` para vanilla, `1` para pular ou `2` seguido de registros de nove bytes: índice do tipo e deslocamentos X e Z f32 little-endian em [0, 1) no bloco. A altura não muda. |
 
 ## combat
@@ -128,7 +128,7 @@ Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um �
 
 ## loot
 
-Sorteios de tabelas de saque.
+Sorteios da tabela de saque que a reivindicação nomeia.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Sorteios de tabelas de saque.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Sorteia uma tabela de saque. | ID da operação, seguido de um composto NBT com `table`, `seed` e o contexto do saque. | Uma lista NBT de pilhas de itens. |
+| `roll` | 0 | Chamada depois que a vanilla sorteia a tabela. Em caso de falha, usa as pilhas da vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `table` (texto), `seed` e `world` (longs), `luck` (float) e, quando o sorteio os tem, `origin`, `tool`, `state`, `damage_type` e as entidades do contexto do saque com seus nomes da vanilla. | Uma lista NBT sem campo de nome de pilhas de itens salvas. Uma lista vazia não solta nada. |
 
 ## recipes
 

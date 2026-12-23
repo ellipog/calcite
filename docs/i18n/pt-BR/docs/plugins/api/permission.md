@@ -72,7 +72,7 @@ Se um jogador tem um nó de permissão, como `permission_check` responde, mas co
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.16 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 299 | 1.20 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

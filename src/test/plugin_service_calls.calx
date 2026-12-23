@@ -36,6 +36,7 @@ import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.time.{Instant, ThreadClock}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_compiler.{has_wasm_ld}
 
 // Counters are session records {n: count}, whose int's four bytes, big-endian, are 5 to 8.
 const COUNTER: str = #"
@@ -67,6 +68,13 @@ fn ask(ctx: GlobalCtx, owner: String, name: String, input: List<u8>, function: u
     }
 }
 
+// Goes `n` calls down the stack before it goes on with the rest of a path.
+fn down(ctx: GlobalCtx, n: i32, rest: List<u8>) -> List<u8> {
+    if n == 0 { return hop(ctx, rest) }
+    let out = down(ctx, n - 1, rest)
+    return if out.len() > 100 { rest.copy() } else { out }
+}
+
 // A 1 for this plugin, then what the plugins named in `path`, between commas, answer as each
 // calls the next.
 fn hop(ctx: GlobalCtx, path: List<u8>) -> List<u8> {
@@ -81,6 +89,8 @@ fn hop(ctx: GlobalCtx, path: List<u8>) -> List<u8> {
     if next == "spin" {
         // The bank's work, as many turns as the rest says.
         out.extend(ask(ctx, String("bank"), String("bank"), rest, 13))
+    } else if next.starts_with("down") {
+        out.extend(down(ctx, i32.parse(next[4..]) ?? 0, rest))
     } else if next == "bank" {
         out.extend(ask(ctx, next.copy(), next.copy(), rest, 10))
     } else if next == "vault" {
@@ -1485,6 +1495,34 @@ fn fuel_reserve(dir: String) {
     host.shutdown()
 }
 
+// Each service in a chain may use a stack of its own, and they're all on the server's thread. So a
+// call isn't made where there may not be room for another: the chain is told so, and the server
+// lives (CAL-2839).
+fn nested_stacks(dir: String) {
+    let budgets: List<(str, i32)> = [("desk", 5000), ("hop1", 5000), ("hop2", 5000), ("hop3", 5000)]
+    // How far down one goes. One that went too far is stopped for good, so each try has a host.
+    var (goes, ends) = (4000, 256000)
+    var lines = List<String>()
+    while ends - goes > goes / 32 {
+        let half = (goes + ends) / 2
+        var tried = budgeted(dir.copy(), "stacks", budgets, 1000000000)
+        if task(mut tried, 22, "down{half}".to_bytes(), mut lines).is_empty() { goes = half } else { ends = half }
+        tried.shutdown()
+        remove_dir_all(join(dir.copy(), "stacks"))!
+    }
+    println("a call goes {goes} down")
+    lines.clear()
+    var host = budgeted(dir, "stacks", budgets, 1000000000)
+    let deep = "down{goes / 32 * 31}"
+    let faulted = task(mut host, 22, "{deep},hop1,{deep},hop2,{deep},hop3,{deep},vault".to_bytes(), mut lines)
+    // Two have gone as deep as they may, and a third hasn't the room. 10 is `denied`.
+    assert(lines == ["spun [1, 1, 1, 1, 10]"] and faulted.is_empty(), "deep: {lines}, faulted: {faulted}")
+    lines.clear()
+    let after = task(mut host, 22, "hop1,hop2,hop3".to_bytes(), mut lines)
+    assert(lines == ["spun [1, 1, 1, 1]"] and after.is_empty(), "shallow: {lines}, faulted: {after}")
+    host.shutdown()
+}
+
 // A service past its cap is at fault, and the report on its fault is its own time, not its
 // the caller's: the desk on three milliseconds, whose sleeper runs past its backstop,
 // still answers while only the sleeper records a fault and writes a report (CAL-1760).
@@ -1997,6 +2035,8 @@ fn run_part(dir: String, name: String, wasm: bool) {
         query_services(dir)
     } else if name == "service-undos" {
         service_undos(dir)
+    } else if name == "stacks" {
+        nested_stacks(dir)
     } else if name == "reserve" {
         fuel_reserve(dir)
     } else if name == "report" {
@@ -2067,7 +2107,7 @@ pub fn main() {
                 println("WASM service checks skipped: no prebuilt WASM fixtures")
                 continue
             }
-        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or not has_wasm_ld()) {
             println("WASM service checks skipped: need wasm-ld and Wasmtime")
             continue
         }
@@ -2105,6 +2145,7 @@ pub fn main() {
         if wasm {
             println("WASM sleeper checks skipped: waiting needs a native plugin")
             parts.push("reserve")
+            parts.push("stacks")
             parts.extend(WASM_ROUTE_PARTS)
             parts.push("wasm-route-stop")
             parts.push("wasm-route-fuel")

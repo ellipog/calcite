@@ -4,6 +4,11 @@
 /// `permissions` provider answers checks instead, granting, denying or leaving a node to its
 /// default. Each region caches answers until the next tick or a change to permissions.
 ///
+/// Once such a plugin is disabled for its faults, what it denied is unknown, so its going can't be
+/// taken for a grant: operators of level 4 keep what plugins let any player or operator have, and
+/// no one else has it, until another plugin claims the provider or the server restarts. With
+/// `plugin-permission-fallback` the defaults decide instead (CAL-2799).
+///
 /// `version` goes up whenever what a player may use could change, so the command tree each
 /// player was sent can be sent again (`plugin.commands`).
 module plugin.permissions
@@ -61,6 +66,12 @@ pub fn valid_node(node: String) -> bool {
     return true
 }
 
+// Whether a default gives a node to others than operators of level 4. `not_op` does, though its number
+// is above theirs.
+fn opens(granted_to: u32) -> bool {
+    return granted_to < PERMISSION_DEFAULT_OP_LEVEL_4 or granted_to == PERMISSION_DEFAULT_NOT_OP
+}
+
 /// Whether a player whose operator level is `op_level` (0 for none) has a node whose default is
 /// `granted_to`, a `PermissionDefault`.
 pub fn default_allows(granted_to: u32, op_level: i32) -> bool {
@@ -81,6 +92,8 @@ pub struct Permissions {
     nodes: SortedMap<String, Node>
     namespaces: SortedMap<String, Node>
     changes: u64
+    // Whether the plugin that answered checks was disabled, and nothing answers in its place.
+    lost: bool = false
 }
 
 impl Permissions {
@@ -93,6 +106,24 @@ impl Permissions {
     /// claimed, or `changed` called for an operator added or removed.
     pub fn version(self) -> u64 {
         return self.changes
+    }
+
+    /// Whether the plugin that answered checks was disabled and only operators of level 4 have
+    /// what plugins register. It counts as a change.
+    pub fn lose_provider(mut self, lost: bool) {
+        self.lost = lost
+        self.changes += 1
+    }
+
+    /// Whether a player who isn't an operator of level 4 has some node by default.
+    pub fn any_open(self) -> bool {
+        for n in self.nodes.values() {
+            if opens(n.granted_to) { return true }
+        }
+        for n in self.namespaces.values() {
+            if opens(n.granted_to) { return true }
+        }
+        return false
     }
 
     /// Notes that what players may use changed outside the nodes, such as an operator's level.
@@ -157,15 +188,23 @@ impl Permissions {
         self.changes += 1
     }
 
-    /// Who has `node` by default, a `PermissionDefault`: the plugin's choice, or for a node no
-    /// plugin registered, operators of level 4 alone.
+    /// Who has `node` while no provider says, a `PermissionDefault`: the plugin's choice, or for a
+    /// node no plugin registered, operators of level 4 alone. They alone have what the plugin
+    /// opens to more once the provider is lost.
     pub fn default_of(self, node: String) -> u32 {
-        return self.registered_default(node) ?? PERMISSION_DEFAULT_OP_LEVEL_4
+        return self.default_or(node, PERMISSION_DEFAULT_OP_LEVEL_4)
     }
 
-    /// Who has `node` by default as the plugin that registered it, or a prefix of it, chose, none
-    /// where no plugin did.
-    pub fn registered_default(self, node: String) -> u32? {
+    /// The same, but `otherwise` for a node no plugin registered, as the one that asks chose. Once the
+    /// provider is lost, that's no more open than what plugins registered (CAL-2839).
+    pub fn default_or(self, node: String, otherwise: u32) -> u32 {
+        let given = self.registered_default(node) ?? otherwise
+        return if self.lost and opens(given) { PERMISSION_DEFAULT_OP_LEVEL_4 } else { given }
+    }
+
+    // Who has `node` by default as the plugin that registered it, or a prefix of it, chose, none
+    // where no plugin did.
+    fn registered_default(self, node: String) -> u32? {
         if let n = self.nodes.find(node) {
             return some(n.granted_to)
         }

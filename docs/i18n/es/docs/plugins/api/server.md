@@ -136,7 +136,7 @@ Todos los mundos cargados con su altura de construcción, el Overworld primero. 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 278 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -150,7 +150,7 @@ Si el servidor comprueba las cuentas de los jugadores con Mojang, `online-mode`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 292 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ Cuántos jugadores admite el servidor, `max-players`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 293 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ El nombre de la carpeta del mundo, `level-name`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 294 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

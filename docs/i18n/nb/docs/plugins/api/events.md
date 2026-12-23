@@ -451,7 +451,7 @@ Før en effekt fra en eliksir eller et item som forbrukes, gis til én mottaker.
 
 ## projectile_hit
 
-Et prosjektil traff en entitet eller blokk. Avbryter du, fortsetter det gjennom. Serveren utløser ikke denne hendelsen ennå.
+Et prosjektil er i ferd med å treffe en entitet eller en blokk. Avbryter du et treff på en entitet, flyr det videre forbi den. Avbryter du et treff på en blokk, forblir blokken som den er, og prosjektilet gjør ikke det det ellers ville gjort der.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ En mob velger et nytt mål. Serveren utløser ikke denne hendelsen ennå.
 
 ## portal_use
 
-En spiller er på vei gjennom en portal, før utgangen bygges. Andre entiteter utløser den ikke ennå.
+En spiller eller en annen entitet er på vei gjennom en portal, før utgangen bygges.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -507,7 +507,7 @@ En spiller er på vei gjennom en portal, før utgangen bygges. Andre entiteter u
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | nei | Verdenen spilleren skal til. |
+| `to` | [`handle:world`](README.md#handles) | nei | Verdenen den skal til. |
 
 ## chunk_load
 

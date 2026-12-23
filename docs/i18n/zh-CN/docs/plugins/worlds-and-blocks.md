@@ -184,6 +184,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `block_get(world, pos)` | 某个位置的方块状态，取自调用运行时的世界。在 `mob_ai` 的 `sense` 中是本游戏刻任何实体移动之前的状态，在 `act` 中是该生物回合开始时的状态，包含之前的回合所做的更改；在 `combat` 调用中是攻击时的状态。世界上方和下方是 `minecraft:void_air`。 | 其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `block_set(world, pos, state, flags)` | 在调用成功之后设置某个位置的方块状态，与原版的 `setBlock` 使用 `flags` 时相同。参见[方块何时被设置](#when-blocks-are-set)。 | 位置在世界上方或下方、状态不存在或标志未知时返回 `bad_argument`。其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。一次调用（包括其服务）超过 32,768 个方块时返回 `budget_exceeded`。未加载的世界返回 `stale_handle`。在 `mob_ai`、`combat` 或 `block_rules` 调用或权限提供者的调用中返回 `wrong_phase`。 |
+| `block_decay_leaves(world, pos, state)` | 为距离为 7 的非持久树叶安排一次自然刻。检查、预算和顺序与 `block_set` 相同。成功仅表示请求入队。执行时跳过状态已变的位置、其他方块、有支撑或持久的树叶以及受保护的位置。遵循正常的刻和掉落规则。如果在区块进行随机刻期间请求，则在其结束后执行。 | 与 `block_set` 相同。 |
 | `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。最多 4,096 个方块，例如 16×16×16 的立方体。每个方块与 `block_get` 读取的相同。 | 超过 4,096 个方块或某条边方向颠倒时返回 `bad_argument`。其他世界或框延伸到调用区域之外的区块时返回 `out_of_region`。框内某个区块未完全加载时返回 `not_found`，不读取任何内容。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态，每个方块的设置方式与 `block_set` 相同。最多 4,096 个方块。 | 超过 4,096 个方块、某条边方向颠倒或状态不是每个方块 4 字节时返回 `bad_argument`。`block_set` 对其中任一方块会给出的拒绝都会拒绝整个框，什么都不会设置。 |
 | `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `out_of_region`、`not_found`。 |
@@ -396,9 +397,34 @@ pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
 | --- | --- | --- |
 | `world_play_sound(world, sound, at, volume, pitch)` | 向处于原版可听范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | 音量或音调为负数或非有限值，或者位置在世界之外时返回 `bad_argument`。不是声音事件时返回 `bad_handle`。`out_of_region`。 |
 | `world_particles(world, particle, at, spread, count, speed)` | 向 32 格以内的玩家显示粒子。 | 数量或速度为负，或者位置在世界之外时返回 `bad_argument`。不是粒子类型时返回 `bad_handle`。`out_of_region`。粒子需要选项时返回 `unsupported`。 |
+| `particle_show(world, particle, at, spread, count, speed, flags, player)` | 向 32 格以内的玩家或某一名 `player` 显示带选项的粒子。`flags` 中包含 `PARTICLE_FLAG_FORCE` 时，与 `/particle` 的 `force` 相同：最远 512 格都能看到，调低了粒子效果的玩家也能看到。不包含时，客户端不显示 32 格以外的粒子。 | 原版无法读取的类型或选项、无法发送的物品、超过 1 MiB 的粒子、未知的标志、数量或速度为负、位置在世界之外，或者 `world` 不是 `player` 所在的世界时返回 `bad_argument`。NBT 损坏时返回 `bad_layout`。`out_of_region`，`player` 在其他区域或世界时也是如此。`player` 已离开或已死亡时返回 `stale_handle`。插件注册的粒子类型返回 `unsupported`。 |
 
 `player_play_sound(player, sound, at, volume, pitch)` 和 `player_particles(player, particle, at, spread, count, speed)` 只向一名玩家发送，无论该位置有多远，失败情况也相同。位置位于该玩家所在的世界中。
 
-需要选项的粒子无法用上述任何调用指定，它们是 `block`、`block_marker`、`falling_dust`、`dust_pillar`、`block_crumble`、`dust`、`dust_color_transition`、`effect`、`instant_effect`、`entity_effect`、`tinted_leaves`、`flash`、`item`、`vibration`、`trail`、`shriek`、`sculk_charge`、`dragon_breath`、`current_down`、`bubble_column_up` 和四种 `geyser` 粒子。
+带选项的粒子是 `block`、`block_marker`、`falling_dust`、`dust_pillar`、`block_crumble`、`dust`、`dust_color_transition`、`effect`、`instant_effect`、`entity_effect`、`tinted_leaves`、`flash`、`item`、`vibration`、`trail`、`shriek`、`sculk_charge`、`dragon_breath`、`current_down`、`bubble_column_up` 和四种 `geyser` 粒子。只有 `particle_show` 能显示它们。`particle` 是一个 NBT 复合标签，包含 `type` 及其选项，名称与 `/particle` 相同，可用 `calcite.kit.Particle` 生成：
+
+| 方法 | 粒子 |
+| --- | --- |
+| `Particle.dust(color, scale: 1.0)` | 颜色为 `0xRRGGBB` 的粉尘，大小为 0.01 到 4。 |
+| `Particle.dust_transition(from, to, scale: 1.0)` | 从一种颜色渐变为另一种颜色的粉尘。 |
+| `Particle.block(state, name: "minecraft:block")` | 方块的碎屑，状态的写法与 `block_state_name` 返回的相同。`name` 用于选择其他由方块构成的粒子。 |
+| `Particle.item(stack)` | 物品的碎屑，物品为 `item_make` 返回的内容。 |
+| `Particle.of(name)` | 任意类型。`set(option, value)` 为它设置一个选项。 |
+
+下面的命令在玩家周围显示橙色粉尘，附近的所有人都能看到：
+
+```calx
+@command("glow")
+pub fn glow(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let here = try ctx.player_location(player)
+    let at = Vec3 { x: here.x, y: here.y + 1.0, z: here.z }
+    let spread = Vec3 { x: 0.3, y: 0.5, z: 0.3 }
+    let dust = Particle.dust(0xff8000)
+    try ctx.particle_show(World { raw: here.world }, dust.bytes(), at, spread, 20, 0.0, 0, none)
+}
+```
+
+`particle_show` 从 API 1.18 开始提供。更旧的服务器仍会加载插件，无论是原生插件还是 WASM 插件，但在那里该调用返回 `unsupported`，不显示任何粒子。插件自己注册的粒子类型也返回 `unsupported`，因此请先确认 `ctx.abi_version()` 不小于 `0x10012`，即 1.18。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

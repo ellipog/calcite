@@ -21,8 +21,10 @@
 ///   taken over, and dropped if it doesn't, as async I/O is held.
 /// - **Time and limits.** Time spent in here is kept off the plugin's budgets (`off_budget`), so
 ///   a slow disk holds the tick up, as on Paper, and faults nothing. What a plugin may ask for in a
-///   tick, or in a load or unload, is limited by calls, bytes and, in a tick, time instead. A call
-///   past a limit gets `budget_exceeded`.
+///   tick, or in a load or unload, is limited by calls and bytes instead, and how long a tick may
+///   wait is limited for all plugins together, with the chunks `chunk_load` waits for. A call past a
+///   limit gets `budget_exceeded`. One that has begun is waited for to its end, as the system can't
+///   be told to give up on a disk.
 module plugin.data_folder
 
 import plugin.abi_v1.{
@@ -47,10 +49,10 @@ pub const LOAD_CALLS: usize = 65536
 /// The most bytes a plugin may read and write in one tick, and in one load or unload.
 pub const TICK_BYTES: u64 = 67108864
 pub const LOAD_BYTES: u64 = 1073741824
-/// How long a plugin's calls may have held up one tick before the next is refused: well under the 25
-/// seconds without a tick after which `crash-hang-seconds` has the supervisor kill a server with
-/// players on it. A load has no such limit.
-pub const TICK_HOLD_NS: u64 = 15000000000
+/// How long a tick may wait for plugins' files and for chunks they load at once, all plugins' waits
+/// together, where the hang restart leaves room for it (`isolation.tick_wait_ns`). Once it has, the
+/// next such call isn't waited for.
+pub const TICK_WAIT_NS: u64 = 15000000000
 /// The most bytes of changes a plugin may have waiting for it to take over.
 pub const MAX_HELD: usize = 67108864
 
@@ -346,11 +348,20 @@ impl View {
 
     // Writes `data` beside the file at `path` and renames it over it, keeping its mode.
     fn replace(self, path: String, data: List<u8>) ! Failure {
+        let temp = try self.stage(path, data)
+        if let err(e) = rename(temp, self.at(path)) {
+            discard(temp)
+            fail failed(path, e)
+        }
+    }
+
+    // Writes `data` beside `path`, with the mode of the file there: where it is.
+    fn stage(self, path: String, data: List<u8>) -> String ! Failure {
         let file = self.at(path)
         let temp = join(self.at(parent_of(path)), TEMP)
-        let mode = match metadata(file) {
-            ok(m) => m.mode & 0o777,
-            err(_) => NEW_FILE,
+        var mode = NEW_FILE
+        if let ok(m) = metadata(file) {
+            if m.kind == Kind.File { mode = m.mode & 0o777 }
         }
         // One a stop left. A link there is removed, not followed.
         if let ok(some(_)) = kind(temp) {
@@ -367,10 +378,7 @@ impl View {
             discard(temp)
             fail failed(path, e)
         }
-        if let err(e) = rename(temp, file) {
-            discard(temp)
-            fail failed(path, e)
-        }
+        return temp
     }
 
     fn append(mut self, path: String, data: List<u8>) ! Failure {
@@ -523,30 +531,101 @@ impl View {
     }
 
     // Writes what was held to the disk, now that its plugin has taken over: what couldn't be.
+    //
+    // A file that was moved is held as its new place and a removal of the old one. So nothing's
+    // removed until everything that can be written without that is on the disk, and once one of those
+    // writes failed, nothing is: better a file too many than one that's nowhere. What needs something
+    // out of its way, a file where a folder is or the other way round, waits for the others too.
     fn settle(mut self) -> List<Failure> {
         let held = self.held.take() else return []
         var problems = List<Failure>()
         var gone = List<String>()
+        // In the order of the paths, so a folder comes before what's in it.
+        var blocked = List<String>()
         for (path, change) in held.changes {
-            if let Change.Gone = change { gone.push(path.copy()) }
+            if let Change.Gone = change {
+                gone.push(path.copy())
+                continue
+            }
+            if way_to(path).any(|step| blocked.contains(step)) or self.in_the_way(path, change) {
+                blocked.push(path.copy())
+                continue
+            }
+            if let err(e) = self.settle_one(path, change) { problems.push(e) }
         }
         // What's in a folder goes before it.
         gone.reverse()
-        for path in gone {
-            if let err(e) = self.clear(path) { problems.push(e) }
+        if not problems.is_empty() {
+            for path in blocked { problems.push(broken(path, String("not written, as another change couldn't be"))) }
+            for path in gone { problems.push(broken(path, String("still there, as another change couldn't be written"))) }
+            return problems
         }
-        for (path, change) in held.changes {
-            match change {
-                Change.Gone => {},
-                Change.Folder(_) => {
-                    if let err(e) = self.settle_folder(path) { problems.push(e) }
+        // A file goes in a folder's place in one step, once it's on the disk beside it.
+        var removed = List<String>()
+        for path in blocked {
+            let Change.File(bytes, _) = held.changes[path] else continue
+            if not self.in_the_way(path, held.changes[path]) { continue }
+            match self.stage(path, bytes) {
+                ok(temp) => {
+                    var why: Failure? = none
+                    for inside in gone {
+                        if inside.starts_with("{path}/") {
+                            removed.push(inside.copy())
+                            if let err(e) = self.clear(inside) { why = why ?? some(e) }
+                        }
+                    }
+                    if why == none {
+                        if let err(e) = self.clear(path) { why = some(e) }
+                    }
+                    if why == none {
+                        if let err(e) = rename(temp, self.at(path)) { why = some(failed(path, e)) }
+                    }
+                    if let e = why {
+                        discard(temp)
+                        problems.push(e)
+                    }
                 },
-                Change.File(bytes, _) => {
-                    if let err(e) = self.settle_file(path, bytes) { problems.push(e) }
-                },
+                err(e) => problems.push(e),
+            }
+            removed.push(path.copy())
+        }
+        for path in blocked {
+            if removed.contains(path) { continue }
+            if not problems.is_empty() {
+                problems.push(broken(path, String("not written, as another change couldn't be")))
+            } else if let err(e) = self.settle_one(path, held.changes[path]) {
+                problems.push(e)
+            }
+        }
+        let written = problems.is_empty()
+        for path in gone {
+            if removed.contains(path) { continue }
+            if not written {
+                problems.push(broken(path, String("still there, as another change couldn't be written")))
+            } else if let err(e) = self.clear(path) {
+                problems.push(e)
             }
         }
         return problems
+    }
+
+    // Whether what's on the disk at `path` has to go before `change` can be there.
+    fn in_the_way(self, path: String, change: Change) -> bool {
+        // One that can't be looked at fails as it's written.
+        let ok(there) = self.on_disk(path) else return false
+        return match there {
+            Look.Folder(_) => if let Change.File(_, _) = change { true } else { false },
+            Look.File(_, _, _) => if let Change.Folder(_) = change { true } else { false },
+            Look.Missing => false,
+        }
+    }
+
+    fn settle_one(self, path: String, change: Change) ! Failure {
+        match change {
+            Change.Gone => {},
+            Change.Folder(_) => try self.settle_folder(path),
+            Change.File(bytes, _) => try self.replace(path, bytes),
+        }
     }
 
     fn clear(self, path: String) ! Failure {
@@ -566,11 +645,6 @@ impl View {
         }
         if let err(e) = make_dir(self.at(path)) { fail failed(path, e) }
     }
-
-    fn settle_file(self, path: String, bytes: List<u8>) ! Failure {
-        if let Look.Folder(_) = try self.on_disk(path) { try self.clear(path) }
-        try self.replace(path, bytes)
-    }
 }
 
 fn discard(path: String) {
@@ -578,7 +652,7 @@ fn discard(path: String) {
 }
 
 fn spent(path: String) -> Failure {
-    return Failure { status: STATUS_BUDGET_EXCEEDED, path: path.copy(), why: String("the plugin has used up its data folder calls or bytes for now") }
+    return Failure { status: STATUS_BUDGET_EXCEEDED, path: path.copy(), why: String("the plugin has used up its data folder calls or bytes for now, or the tick its time to wait") }
 }
 
 // --- every plugin's folder --------------------------------------------------------------------------
@@ -586,9 +660,10 @@ fn spent(path: String) -> Failure {
 // What a plugin has used of its limits in this tick, or in this load or unload.
 struct Used {
     loading: bool = false
+    // Whether nobody waits for a tick meanwhile, as before the server's first and after its last.
+    untimed: bool = false
     calls: usize = 0
     bytes: u64 = 0
-    ns: u64 = 0
 }
 
 /// The plugins' data folders.
@@ -600,6 +675,12 @@ pub struct DataFolders {
     // Each plugin's folder, by its ID.
     folders: Map<String, String> = Map<String, String>()
     used: Map<String, Used> = Map<String, Used>()
+    /// How long a tick may wait for all plugins' files and chunks, `isolation.tick_wait_ns`, and how
+    /// long this one has, with what was waited between it and the last one the hang guard heard of.
+    pub wait_limit_ns: u64 = TICK_WAIT_NS
+    waited_ns: u64 = 0
+    heard_ns: u64? = none
+    ticking: bool = false
     holding: bool = false
     held: SortedMap<String, Held> = SortedMap<String, Held>()
     /// What the calls came to: kept in a recording, and taken from in a replay.
@@ -623,15 +704,29 @@ impl DataFolders {
         _ = self.held.remove(id.copy())
     }
 
-    /// Starts plugin `id`'s limits again for its load or unload, which has more room than a tick.
-    pub fn begin_load(mut self, id: String) {
-        if self.folders.contains(id.copy()) { self.used.insert(id.copy(), Used { loading: true }) }
+    /// Starts plugin `id`'s limits again for its load or unload, which has more calls and bytes than a
+    /// tick. On a server that's ticking it's in a tick, with players waiting, and has what's left of
+    /// the tick's time. Before the first tick, and as the server `stops`, it has all it takes.
+    pub fn begin_load(mut self, id: String, stops: bool = false) {
+        if self.folders.contains(id.copy()) { self.used.insert(id.copy(), Used { loading: true, untimed: stops or not self.ticking }) }
     }
 
     /// Starts every plugin's limits again, for a tick.
     pub fn begin_tick(mut self) {
+        self.ticking = true
+        self.waited_ns = if let before = self.heard_ns.take() { self.waited_ns.saturating_sub(before) } else { 0 }
         if not self.used.is_empty() { self.used.clear() }
     }
+
+    /// The hang guard hears from the server now, `PluginHost.tick_heard`: what's waited from here on
+    /// counts in the next tick.
+    pub fn heard(mut self) { self.heard_ns = some(self.waited_ns) }
+
+    /// How long this tick may still wait for plugins' files and chunks.
+    pub fn wait_left_ns(self) -> u64 { return self.wait_limit_ns.saturating_sub(self.waited_ns) }
+
+    /// Counts `ns` a plugin's call waited in this tick.
+    pub fn waited(mut self, ns: u64) { self.waited_ns += ns }
 
     /// Keeps changes in memory from now on, till `release` or `forget`.
     pub fn hold(mut self) { self.holding = true }
@@ -675,7 +770,7 @@ impl DataFolders {
         let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
         let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
-        if used.calls >= calls or u64(ask.written()) > room or (not used.loading and used.ns >= TICK_HOLD_NS) {
+        if used.calls >= calls or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
             return Answer { status: STATUS_BUDGET_EXCEEDED, why: said(folder, spent(String())) }
         }
         let began = unsafe { Instant.now() }
@@ -689,7 +784,7 @@ impl DataFolders {
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
         used.calls += 1
         used.bytes += u64(ask.written() + answer.data.len())
-        used.ns += unsafe { Instant.now() }.nanos_since(began)
+        if not used.untimed { self.waited(unsafe { Instant.now() }.nanos_since(began)) }
         self.used.insert(plugin.copy(), used)
         return answer
     }

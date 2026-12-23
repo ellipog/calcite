@@ -133,7 +133,8 @@ fn check_pool(vm: Vm, pool: Ref) ! Thrown {
 }
 
 fn workers_of(vm: Vm, pool: Ref) -> List<Ref> {
-    if let Items(xs) = vm.objects[usize(vm.peek_r(pool, WORKERS).id)].data {
+    let all = vm.peek_r(pool, WORKERS)
+    if let Items(xs) = vm.objects[all.page()].value[all.slot()].data {
         return xs.list.copy()
     }
     return []
@@ -180,9 +181,10 @@ fn add_worker(vm: mut Vm, pool: Ref, first: Ref) -> bool ! Thrown {
         return false
     }
     vm.put_r(worker, THREAD_OF, thread)
-    let list = usize(vm.peek_r(pool, WORKERS).id)
+    let list = vm.peek_r(pool, WORKERS)
+    try vm.list_room(list, 1)
     var count = 0
-    if let Items(xs) = mut vm.objects[list].data {
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
         xs.list.push(worker)
         count = i32.wrap(xs.list.len())
     }
@@ -200,7 +202,8 @@ fn has_queued(vm: mut Vm, pool: Ref) -> bool {
 // Whether the first of a scheduled pool's tasks is due. One added while the queue runs is only due in
 // the next tick, unless it's one that comes again.
 fn is_first_due(vm: Vm, pool: Ref) -> bool {
-    if let Items(xs) = vm.objects[usize(vm.peek_r(pool, QUEUE).id)].data {
+    let q = vm.peek_r(pool, QUEUE)
+    if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
         if xs.list.is_empty() {
             return false
         }
@@ -304,14 +307,14 @@ fn run_task(vm: mut Vm, worker: Ref, pool: Ref) ! Thrown {
 }
 
 fn is_a_plugins(vm: Vm, o: Ref) -> bool {
-    return vm.objects[usize(o.id)].class >= FIRST_PLUGIN_CLASS
+    return vm.class_at(o) >= FIRST_PLUGIN_CLASS
 }
 
 // Takes a worker out of its pool. One that ended by an exception gets another in its place.
 fn end_worker(vm: mut Vm, worker: Ref, pool: Ref, has_failed: bool) ! Thrown {
-    let list = usize(vm.peek_r(pool, WORKERS).id)
+    let list = vm.peek_r(pool, WORKERS)
     var left: usize = 0
-    if let Items(xs) = mut vm.objects[list].data {
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
         xs.list.retain(|w| w != worker)
         left = xs.list.len()
     }
@@ -328,7 +331,12 @@ fn end_worker(vm: mut Vm, worker: Ref, pool: Ref, has_failed: bool) ! Thrown {
 //~ pausable
 pub fn worker_run(vm: mut Vm, this: Ref) ! Thrown {
     let pool = try vm.get_r(this, OF)
+    let since = vm.began()
     loop {
+        // What its tasks so far have left behind.
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
         if vm.peek_r(this, TASK) == NULL or vm.peek_i(this, IS_IDLE) != 0 {
             if not try find_task(mut vm, this, pool) {
                 try end_worker(mut vm, this, pool, false)
@@ -513,7 +521,7 @@ fn submit_each(vm: mut Vm, pool: Ref, tasks: Ref) -> Ref ! Thrown {
 
 fn are_all_done(vm: mut Vm, list: Ref, _n: i64) -> bool {
     vm.touch()
-    if let Items(xs) = vm.objects[usize(list.id)].data {
+    if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
         return xs.list.all(|f| vm.peek_i(f, TASK_STATE) != TASK_WAITS)
     }
     return true
@@ -550,7 +558,7 @@ fn invoke_each(vm: mut Vm, pool: Ref, tasks: Ref, nanos: i64) -> Ref ! Thrown {
 // The first that worked, or the last once they've all failed.
 fn first_done(vm: Vm, list: Ref) -> Ref {
     var last = NULL
-    if let Items(xs) = vm.objects[usize(list.id)].data {
+    if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
         for f in xs.list {
             let state = vm.peek_i(f, TASK_STATE)
             if state == TASK_DONE {
@@ -951,7 +959,7 @@ pub fn pool_start_all(vm: mut Vm, this: Ref) -> i32 ! Thrown {
 pub fn pool_remove(vm: mut Vm, this: Ref, work: Ref) -> bool ! Thrown {
     try check_pool(vm, this)
     let q = vm.peek_r(this, QUEUE)
-    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         if let at = xs.list.position(|x| x == work) {
             _ = xs.list.remove(at)
             xs.changes += 1
@@ -1030,7 +1038,7 @@ fn drop_after_shutdown(vm: mut Vm, pool: Ref) {
             }
         }
     }
-    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         xs.list = kept
     }
 }
@@ -1136,23 +1144,24 @@ pub fn describe_pool(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 // Work that's due later. A scheduled pool's queue has its tasks by when they're due, and then as they
 // were added.
 
-fn queue_task(vm: mut Vm, q: Ref, task: Ref) {
+fn queue_task(vm: mut Vm, q: Ref, task: Ref) ! Thrown {
+    try vm.list_room(q, 1)
     let due = (vm.peek_l(task, TASK_DUE), vm.peek_l(task, TASK_TURN))
     var at: usize = 0
-    if let Items(xs) = vm.objects[usize(q.id)].data {
+    if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
         at = xs.list.len()
         while at > 0 and (vm.peek_l(xs.list[at - 1], TASK_DUE), vm.peek_l(xs.list[at - 1], TASK_TURN)) > due {
             at -= 1
         }
     }
-    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         xs.list.insert(at, task)
         xs.changes += 1
     }
 }
 
 fn take_first(vm: mut Vm, q: Ref) -> Ref {
-    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         if not xs.list.is_empty() {
             xs.changes += 1
             return xs.list.remove(0)
@@ -1179,7 +1188,7 @@ fn schedule_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, result: Re
         return task
     }
     let q = vm.peek_r(pool, QUEUE)
-    queue_task(mut vm, q, task)
+    try queue_task(mut vm, q, task)
     let count = i32.wrap(workers_of(vm, pool).len())
     if count < vm.peek_i(pool, CORE) or count == 0 {
         _ = try add_worker(mut vm, pool, NULL)
@@ -1440,7 +1449,7 @@ pub fn scheduled_task_run(vm: mut Vm, this: Ref) ! Thrown {
         vm.put_l(this, TASK_DUE, from.saturating_add(every))
         if vm.peek_i(pool, STATE) == 0 or (vm.peek_i(pool, STATE) == 1 and vm.peek_i(pool, KEEPS_REPEATED) != 0) {
             let q = vm.peek_r(pool, QUEUE)
-            queue_task(mut vm, q, this)
+            try queue_task(mut vm, q, this)
         } else {
             vm.put_i(this, TASK_STATE, TASK_CANCELLED)
         }
@@ -1484,7 +1493,7 @@ pub fn task_cancel(vm: mut Vm, this: Ref, interrupt: bool) -> bool ! Thrown {
     let pool = vm.peek_r(this, TASK_POOL)
     if pool != NULL {
         let q = vm.peek_r(pool, QUEUE)
-        if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
             xs.list.retain(|t| t != this)
         }
     }

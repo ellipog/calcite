@@ -72,7 +72,7 @@ Si un jugador tiene un nodo de permiso, como responde `permission_check`, pero c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 299 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
