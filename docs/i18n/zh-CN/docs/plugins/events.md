@@ -223,15 +223,15 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
 | `"unknown_command"` | 否 | `player`?, `command`, `message`*?, `rcon`? |
 | `"commands_sent"` | 否 | `player`, `commands`* |
-| `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
-| `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
+| `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`at`、`item`? |
+| `"player_interact_entity"` | 是 | `player`、`entity`、`hand`、`at` |
 | `"player_attack_entity"` | 是 | `player`、`entity` |
 | `"player_boxes_changed"` | 否 | `player`、`world`、`change` |
 | `"player_experience_gain"` | 是 | `player`、`amount`*、`reason` |
 | `"player_level_change"` | 否 | `player`、`old_level`、`new_level` |
 | `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `block`?, `face`?, `at`? |
 | `"bucket_use"` | 是 | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
-| `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking`、`block`?、`face`? |
+| `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking`、`block`?、`face`?、`entity`? |
 | `"player_hit_block"` | 是 | `player`、`pos`、`face`、`item`?、`instant`* |
 | `"player_dig_abort"` | 否 | `player`, `pos`, `item`? |
 | `"player_release_item"` | 否 | `player`, `hand`, `item`, `ticks` |
