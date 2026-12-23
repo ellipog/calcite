@@ -35,6 +35,56 @@ fn configure(db: Connection) ! SqliteError {
     _ = try db.set_limit(Limit.VariableNumber, i32.wrap(MAX_PARAMS))
 }
 
+fn connect(file: String, restricted: bool) -> Connection ! String {
+    let folder = path.parent_dir(file.copy()) else fail String("missing database folder")
+    if let err(e) = make_dir_all(folder.copy()) {
+        fail "{e}"
+    }
+    for name in [folder, file.copy(), "{file}-journal", "{file}-wal", "{file}-shm"] {
+        match kind(name.copy()) {
+            ok(some(Kind.Link)) => fail String("database link refused"),
+            err(e) => fail "{e}",
+            _ => {},
+        }
+    }
+    // SQLite's Windows VFS ignores NOFOLLOW. std.sqlite rejects that flag
+    // there, so Windows relies on the same link checks as before.
+    let db = match Connection.open(file, no_follow: os() != "windows", restricted: restricted) {
+        ok(c) => c,
+        err(_) => fail String("cannot open a confined database"),
+    }
+    if let err(_) = configure(db) {
+        if let err(_) = db.close() {}
+        fail String("cannot open a confined database")
+    }
+    return db
+}
+
+/// Whether `sql` is `PRAGMA journal_mode = WAL`, in any case and spacing: the one pragma a plugin
+/// may run, by `use_wal`.
+pub fn asks_wal(sql: String) -> bool {
+    // Any longer one is something else, and may be a megabyte of it.
+    if sql.len() > 128 { return false }
+    let words = sql.trim().trim_suffix(";").to_lower_root()
+    let rest = words.trim_prefix("pragma")
+    if rest == words or rest == rest.trim_start() { return false }
+    let (setting, mode) = rest.split_once("=") else return false
+    return setting.trim() == "journal_mode" and mode.trim() == "wal"
+}
+
+/// Gives the database at `file` a write-ahead log, which the file keeps from then on. A plugin's own
+/// connection can't run a pragma, so this has one to itself.
+pub fn use_wal(file: String) ! String {
+    let db = try connect(file, false)
+    // SQLite answers with the mode it's in, the old one where it can't change it.
+    let problem: String? = match db.query("PRAGMA journal_mode = WAL") {
+        ok(rows) => if not rows.is_empty() and rows[0] == [Value.Text(String("wal"))] { none } else { some(String("the database can't have a write-ahead log")) },
+        err(e) => some(e.message.copy()),
+    }
+    if let err(_) = db.close() {}
+    if let message = problem { fail message.copy() }
+}
+
 @handle
 pub struct Database {
     db: Connection
@@ -42,28 +92,11 @@ pub struct Database {
 
 impl Database {
     pub fn open(file: String) -> Database ! String {
-        let folder = path.parent_dir(file.copy()) else fail String("missing database folder")
-        if let err(e) = make_dir_all(folder.copy()) {
-            fail "{e}"
-        }
-        for name in [folder, file.copy(), "{file}-journal", "{file}-wal", "{file}-shm"] {
-            match kind(name.copy()) {
-                ok(some(Kind.Link)) => fail String("database link refused"),
-                err(e) => fail "{e}",
-                _ => {},
-            }
-        }
-        // SQLite's Windows VFS ignores NOFOLLOW. std.sqlite rejects that flag
-        // there, so Windows relies on the same link checks as before.
-        let db = match Connection.open(file, no_follow: os() != "windows", restricted: true) {
-            ok(c) => c,
-            err(_) => fail String("cannot open a confined database"),
-        }
-        if let err(_) = configure(db) {
-            if let err(_) = db.close() {}
-            fail String("cannot open a confined database")
-        }
-        return Database { db: db }
+        return Database { db: try connect(file, true) }
+    }
+
+    pub fn in_transaction(self) -> bool {
+        return self.db.in_transaction()
     }
 
     pub fn close(own self) {
