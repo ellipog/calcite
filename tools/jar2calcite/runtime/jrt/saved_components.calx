@@ -16,7 +16,8 @@ import std.nbt.{Tag}
 
 // The components of an item's meta in a configuration: `FoodComponent` and the like. Each has its
 // fields in the order Bukkit writes them: the name there and what kind of thing it is, then a `!` for one
-// that has to be there or a `=`, and what's written where nothing's said. The rest are left out.
+// that has to be there or a `=`, and what's written where nothing's said. The rest are left out. After a
+// `~` is what a component has that's read from a file without it.
 
 /// The name each has on the server is the same with `_` for `-`, but for this one.
 const MODEL: str = "asset_id"
@@ -27,20 +28,21 @@ fn fields(class: i32) -> str {
         CRAFT_TOOL_COMPONENT => "default-mining-speed float!1 damage-per-block int!1 rules rules=",
         CRAFT_TOOL_RULE => "blocks blocks! speed float correct-for-drops bool",
         CRAFT_CUSTOM_MODEL_DATA_COMPONENT => "floats floats= flags flags= strings strings= colors colors=",
-        CRAFT_EQUIPPABLE_COMPONENT => "slot slot! equip-sound sound=minecraft:item.armor.equip_generic model id camera-overlay id allowed-entities entities dispensable bool=1 swappable bool=1 damage-on-hurt bool=1 equip-on-interact bool=0 can-be-sheared bool=0 shearing-sound sound=minecraft:item.shears.snip",
+        CRAFT_EQUIPPABLE_COMPONENT => "slot slot! equip-sound sound~minecraft:item.armor.equip_generic model id camera-overlay id allowed-entities entities dispensable bool=1 swappable bool=1 damage-on-hurt bool=1 equip-on-interact bool=0 can-be-sheared bool=0 shearing-sound sound~minecraft:item.shears.snip",
         CRAFT_JUKEBOX_COMPONENT => "song song!",
         _ => "seconds float! cooldown-group id",
     }
 }
 
-/// A field: its name in a file and on the server, its kind, whether it has to be there, and what it is
-/// where nothing's said, if that's written.
+/// A field: its name in a file and on the server, its kind, whether it has to be there, what's written
+/// where nothing's said, and what one read without it has.
 struct Field {
     name: String
     on_server: String
     kind: String
     is_needed: bool
     otherwise: String?
+    unread: String?
 }
 
 fn all_fields(class: i32) -> List<Field> {
@@ -49,14 +51,15 @@ fn all_fields(class: i32) -> List<Field> {
     for i in 0..words.len() / 2 {
         let name = words[i * 2].copy()
         let said = words[i * 2 + 1].copy()
-        let is_needed = said.contains("!")
-        let (kind, otherwise) = said.split_once(if is_needed { "!" } else { "=" }) ?? (said.copy(), String())
+        let mark = ["!", "=", "~"][..].find(|m| said.contains(m)) ?? " "
+        let (kind, value) = said.split_once(mark) ?? (said.copy(), String())
         out.push(Field {
             on_server: if name == "model" { MODEL } else { name.replace("-", "_") },
             name: name,
             kind: kind,
-            is_needed: is_needed,
-            otherwise: if is_needed or said.contains("=") { some(otherwise) } else { none },
+            is_needed: mark == "!",
+            otherwise: if mark == "!" or mark == "=" { some(value.copy()) } else { none },
+            unread: if mark == "~" { some(value) } else { none },
         })
     }
     return out
@@ -164,11 +167,12 @@ pub fn deserialize_component(vm: mut Vm, class: str, map: Ref) -> Ref ! Thrown {
             if f.is_needed {
                 fail try lacks(mut vm, map, f.name)
             }
-            continue
         }
-        let t = try read_as(mut vm, f, held)
+        let t = if held == NULL { Tag.End } else { try read_as(mut vm, f, held) }
         if t != Tag.End {
             m.insert(f.on_server.copy(), t)
+        } else if let usual = f.unread {
+            m.insert(f.on_server.copy(), Tag.String(usual.copy()))
         }
     }
     return new_value(mut vm, kind, Tag.Compound(m))
@@ -195,9 +199,13 @@ fn read_as(vm: mut Vm, f: Field, held: Ref) -> Tag ! Thrown {
             let sound = find_constant(mut vm, CRAFT_SOUND, id.trim_prefix("minecraft:").replace(".", "_").to_upper_root())
             if sound == NULL { Tag.End } else { Tag.String(try sound_key(vm, sound)) }
         },
-        "id" => Tag.String(try id_in(mut vm, f, held)),
+        "id" => {
+            let text = try vm.text(try typed_in(mut vm, held, f.name, STRING))
+            Tag.String(try id_from(mut vm, text))
+        },
         "song" => {
-            let id = try id_in(mut vm, f, held)
+            let text = try vm.text(try typed_in(mut vm, held, f.name, STRING))
+            let id = try id_from(mut vm, text)
             // Each of Minecraft's songs has a sound by the same name. A data pack can add more.
             if id.starts_with("minecraft:") {
                 let name = id.trim_prefix("minecraft:").to_upper_root()
@@ -269,9 +277,8 @@ fn set_in(vm: mut Vm, are_blocks: bool, held: Ref) -> Tag ! Thrown {
     return Tag.List(all)
 }
 
-// A whole ID from a text, which Minecraft says no to where it has other than small letters.
-fn id_in(vm: mut Vm, f: Field, held: Ref) -> String ! Thrown {
-    let id = try vm.text(try typed_in(mut vm, held, f.name, STRING))
+/// A whole ID from a text, which Minecraft says no to where it has other than small letters.
+pub fn id_from(vm: mut Vm, id: String) -> String ! Thrown {
     let (namespace, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
     let space = if namespace == "" { String("minecraft") } else { namespace }
     if not space.to_bytes().all(|b| is_plain(b)) {
