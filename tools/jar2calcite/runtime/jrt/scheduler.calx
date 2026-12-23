@@ -3,19 +3,19 @@ module jrt.scheduler
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ASYNC_TURN, CRAFT_SCHEDULER, CRAFT_TASK, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.events.{full_name}
-import jrt.game.{ASYNC_THREAD, LAST_TASK, TASKS, add_to, all_plugins, game_number, keep_in, kept_in, list_in, listed, log_thrown, need, set_game_number, set_listed}
+import jrt.game.{ASYNC_THREADS, LAST_TASK, TASKS, add_to, game_number, list_in, listed, log_thrown, need, set_game_number, set_listed}
+import jrt.jobs
 import jrt.object.{same}
-import jrt.tasks.{goes_on}
-import jrt.threads
 import jrt.vm.{Vm, int}
 
-// Bukkit's scheduler, on the queue Java's own executors use, `jrt.threads`. That runs what's due by
-// the tick it's for, then as it was added, which is Bukkit's order. A task never runs in the tick that
-// schedules it, so a delay of 0 is one of 1.
+// Bukkit's scheduler, on the queue Java's own threads use, `jrt.jobs`. That runs what's due by the tick
+// it's for, then as it was added, which is Bukkit's order. A task never runs in the tick that schedules
+// it, so a delay of 0 is one of 1.
 //
 // The machine has one thread, so asynchronous tasks run on the server's too, after the tick's others:
 // when its turn comes, one goes to the back of the queue for the same tick. While it runs,
-// `Thread.currentThread()` is another thread, and it can wait for a task on the server's.
+// `Thread.currentThread()` is another thread, one that no other task has, so it can wait for a task on
+// the server's thread and for anything else.
 
 // A task's references and numbers.
 const OWNER: usize = 0
@@ -49,6 +49,7 @@ fn schedule(vm: mut Vm, plugin: Ref, work: Ref, plan: Plan) -> Ref ! Thrown {
     if vm.peek_i(plugin, 0) == 0 {
         fail vm.raise(ILLEGAL_PLUGIN_ACCESS_EXCEPTION, "Plugin attempted to register task while disabled")
     }
+    try jobs.room(mut vm)
     let number = game_number(mut vm, LAST_TASK) + 1
     set_game_number(mut vm, LAST_TASK, number)
     let period = if plan.period == 0 { 1i64 } else if plan.period < 0 { ONCE } else { plan.period }
@@ -61,27 +62,67 @@ fn schedule(vm: mut Vm, plugin: Ref, work: Ref, plan: Plan) -> Ref ! Thrown {
     vm.put_i(task, TAKES_TASK, int(plan.takes_task))
     let all = list_in(mut vm, TASKS)
     add_to(mut vm, all, task)
-    let thread = if plan.is_async { async_thread(mut vm, plugin) } else { NULL }
-    let job = threads.after_ticks(mut vm, task, thread, plan.delay.max(1), period.max(0))
+    let job = jobs.after_ticks(mut vm, task, NULL, plan.delay.max(1), period.max(0))
     vm.put_r(task, JOB, job)
     return task
 }
 
-// The thread asynchronous tasks say they're on.
+/// How many threads for asynchronous tasks a server has used itself by the time a plugin has one. In
+/// recordings of Paper 26.4.1 the first task gets thread 3 or 2, and three at once get 3, 2 and 1.
+const USED_BEFORE: usize = 3
+
+// A thread for an asynchronous task: of those with nothing to do the one that finished last, or a new
+// one. For as long as it has the task, its name has the task's plugin at the end. The list has each
+// thread and then the rest of its name, those that finished last at the end.
 fn async_thread(vm: mut Vm, plugin: Ref) -> Ref {
-    let had = kept_in(mut vm, ASYNC_THREAD)
-    if had != NULL {
-        return had
+    let all = list_in(mut vm, ASYNC_THREADS)
+    while listed(vm, all).len() < USED_BEFORE * 2 {
+        add_async_thread(mut vm, all)
     }
-    let name = plugin_name(vm, plugin)
-    let made = threads.new_thread(mut vm, thread_name(name))
-    keep_in(mut vm, ASYNC_THREAD, made)
-    return made
+    var at = idle_one(mut vm, all)
+    if at == none {
+        at = some(listed(vm, all).len())
+        add_async_thread(mut vm, all)
+    }
+    let i = at ?? 0
+    let its_thread = listed(vm, all)[i]
+    let first_part = if let ok(t) = vm.text(listed(vm, all)[i + 1]) { t } else { String() }
+    let shown = "{first_part} - {plugin_name(vm, plugin)}"
+    let name = vm.new_text(shown)
+    vm.put_r(its_thread, jobs.THREAD_NAME, name)
+    return its_thread
 }
 
-// A task's thread has the name of the plugin whose task it is.
-fn thread_name(plugin: String) -> String {
-    return "Craft Scheduler Thread - 1 - {plugin}"
+fn idle_one(vm: mut Vm, all: Ref) -> usize? {
+    let had = listed(vm, all)
+    var i = had.len()
+    while i >= 2 {
+        i -= 2
+        if not jobs.has_work(mut vm, had[i]) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+fn add_async_thread(vm: mut Vm, all: Ref) {
+    let first_part = "Craft Scheduler Thread - {listed(vm, all).len() / 2 + 1}"
+    let made = jobs.new_thread(mut vm, first_part)
+    let held = vm.new_text(first_part.copy())
+    add_to(mut vm, all, made)
+    add_to(mut vm, all, held)
+}
+
+// The thread of a task that's over is the next one to get another.
+fn has_finished(vm: mut Vm, thread: Ref) {
+    let all = list_in(mut vm, ASYNC_THREADS)
+    var now = listed(vm, all)
+    let at = now.position(|t| t == thread) else return
+    let first_part = now.remove(at + 1)
+    _ = now.remove(at)
+    now.push(thread)
+    now.push(first_part)
+    set_listed(mut vm, all, now)
 }
 
 fn plugin_name(vm: Vm, plugin: Ref) -> String {
@@ -90,37 +131,36 @@ fn plugin_name(vm: Vm, plugin: Ref) -> String {
 
 /// What the queue calls when it's a task's turn.
 //@ org/bukkit/craftbukkit/scheduler/CraftTask.run()V
+//~ pausable
 pub fn take_turn(vm: mut Vm, task: Ref) ! Thrown {
     if vm.peek_i(task, ASYNC) == 0 {
         try run_now(mut vm, task)
         return
     }
     if vm.peek_l(task, PERIOD) != CANCELLED {
-        // A job of its own, since a repeated task can come again while this one waits for the network.
+        // A job of its own, since a repeated task can come again while this one waits.
         let turn = vm.new_object(ASYNC_TURN)
         vm.put_r(turn, 0, task)
-        let thread = kept_in(mut vm, ASYNC_THREAD)
-        _ = threads.after_ticks(mut vm, turn, thread, 0, 0)
+        let plugin = vm.peek_r(task, OWNER)
+        let thread = async_thread(mut vm, plugin)
+        _ = jobs.after_ticks(mut vm, turn, thread, 0, 0)
     }
 }
 
 /// An asynchronous task's turn, after the tick's others.
 //@ calcite/AsyncTurn.run()V
+//~ pausable
 pub fn take_async_turn(vm: mut Vm, turn: Ref) ! Thrown {
     let task = vm.peek_r(turn, 0)
-    let thread = kept_in(mut vm, ASYNC_THREAD)
-    // They share one, which another plugin's task may have had.
-    if thread != NULL and all_plugins(mut vm).len() > 1 {
-        let shown = thread_name(plugin_name(vm, vm.peek_r(task, OWNER)))
-        let name = vm.new_text(shown)
-        try threads.thread_set_name(mut vm, thread, name)
-    }
     try run_now(mut vm, task)
+    let its_thread = jobs.current(mut vm)
+    has_finished(mut vm, its_thread)
 }
 
+//~ pausable
 fn run_now(vm: mut Vm, task: Ref) ! Thrown {
-    // One that's cancelled while it waits for the network has started, so it finishes.
-    if vm.peek_l(task, PERIOD) == CANCELLED and not goes_on(vm) {
+    // One that's cancelled while it waits has started, so it finishes.
+    if vm.peek_l(task, PERIOD) == CANCELLED and not vm.goes_on() {
         return
     }
     let is_async = vm.peek_i(task, ASYNC) != 0
@@ -140,12 +180,13 @@ fn run_now(vm: mut Vm, task: Ref) ! Thrown {
     }
 }
 
+//~ pausable
 fn run(vm: mut Vm, task: Ref) ! Thrown {
     let work = vm.peek_r(task, WORK)
     if vm.peek_i(task, TAKES_TASK) != 0 {
-        try (vm.hooks.accept)(mut vm, work, task)
+        try (vm.pausable.accept)(mut vm, work, task)
     } else {
-        try (vm.hooks.run)(mut vm, work)
+        try (vm.pausable.run)(mut vm, work)
     }
 }
 
@@ -159,7 +200,7 @@ fn stop(vm: mut Vm, task: Ref) {
     vm.put_l(task, PERIOD, CANCELLED)
     take_out(mut vm, task)
     let job = vm.peek_r(task, JOB)
-    _ = threads.cancel(mut vm, job)
+    _ = jobs.cancel(mut vm, job)
 }
 
 fn waiting(vm: mut Vm, number: i32) -> Ref {

@@ -1,0 +1,1163 @@
+module jrt.locks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BARRIER_ROUND, BROKEN_BARRIER_EXCEPTION, CONDITION_OBJECT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_MONITOR_STATE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTERRUPTED_EXCEPTION, READ_LOCK, SYNCHRONOUS_NODE, TIMEOUT_EXCEPTION, WRITE_LOCK}
+import jrt.iterators.{unsupported}
+import jrt.jobs.{NEVER, THREAD_NAME, current, pause, take_interrupt, until}
+import jrt.object.{describe}
+import jrt.times.{unit_nanos}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{AWAIT_FRAME, BARRIER_FRAME, HAND_OVER_FRAME}
+
+// `java.util.concurrent.locks`, and what else threads wait for each other with: latches, semaphores,
+// barriers, phasers and exchangers. A thread that has to wait stops in `pause`, and the first to stop
+// is the first to go on, so all of them are fair.
+
+// Locks. A `ReentrantLock` and a `WriteLock` have the thread that has them, and how many times over.
+// A `WriteLock` also has its `ReadLock`, and that has the `WriteLock` and a list of its threads, each
+// as often as it has the lock.
+
+const HELD_BY: usize = 0
+const HOLDS: usize = 0
+const OTHER_OF_WRITER: usize = 1
+const WRITER_OF: usize = 0
+const READERS: usize = 1
+
+//@ java/util/concurrent/locks/ReentrantLock.<init>()V
+pub fn lock_init(_this: Ref) {
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.<init>(Z)V
+pub fn lock_init_fair(vm: mut Vm, this: Ref, fair: bool) {
+    vm.put_i(this, 1, if fair { 1 } else { 0 })
+}
+
+fn readers(vm: Vm, reader: Ref) -> List<Ref> {
+    let list = vm.peek_r(reader, READERS)
+    if list != NULL {
+        if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
+            return xs.list.copy()
+        }
+    }
+    return []
+}
+
+// Whether the thread `me` can have a lock now.
+fn is_open(vm: mut Vm, this: Ref, me: i64) -> bool {
+    vm.touch()
+    if vm.is_a(this, READ_LOCK) {
+        let writer = vm.peek_r(this, WRITER_OF)
+        return writer == NULL or vm.peek_i(writer, HOLDS) == 0 or i64(vm.peek_r(writer, HELD_BY).id) == me
+    }
+    if vm.peek_i(this, HOLDS) > 0 {
+        return i64(vm.peek_r(this, HELD_BY).id) == me
+    }
+    if vm.is_a(this, WRITE_LOCK) {
+        let reader = vm.peek_r(this, OTHER_OF_WRITER)
+        return reader == NULL or readers(vm, reader).is_empty()
+    }
+    return true
+}
+
+fn take_now(vm: mut Vm, this: Ref, me: Ref, times: i32) {
+    if vm.is_a(this, READ_LOCK) {
+        if vm.peek_r(this, READERS) == NULL {
+            let made = vm.new_list([])
+            vm.put_r(this, READERS, made)
+        }
+        let list = vm.peek_r(this, READERS)
+        if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+            for _ in 0..times {
+                xs.list.push(me)
+            }
+        }
+        return
+    }
+    vm.put_r(this, HELD_BY, me)
+    let holds = vm.peek_i(this, HOLDS)
+    vm.put_i(this, HOLDS, holds + times)
+}
+
+//@ java/util/concurrent/locks/Lock.tryLock()Z
+pub fn lock_try(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let me = current(mut vm)
+    if not is_open(mut vm, this, i64(me.id)) {
+        return false
+    }
+    take_now(mut vm, this, me, 1)
+    return true
+}
+
+//~ pausable
+fn lock_waiting(vm: mut Vm, this: Ref, nanos: i64, breaks: bool) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    let me = current(mut vm)
+    if not try pause(mut vm, Want { what: "Lock.lock", check: is_open, on: this, n: i64(me.id), until: ends, breaks: breaks }) {
+        return false
+    }
+    take_now(mut vm, this, me, 1)
+    return true
+}
+
+//@ java/util/concurrent/locks/Lock.lock()V
+//~ pausable
+pub fn lock_take(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try lock_waiting(mut vm, this, NEVER, false)
+}
+
+//@ java/util/concurrent/locks/Lock.lockInterruptibly()V
+//~ pausable
+pub fn lock_take_or_break(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try lock_waiting(mut vm, this, NEVER, true)
+}
+
+//@ java/util/concurrent/locks/Lock.tryLock(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn lock_try_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try lock_waiting(mut vm, this, nanos, true)
+}
+
+//@ java/util/concurrent/locks/Lock.unlock()V
+pub fn lock_release(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let me = current(mut vm)
+    if vm.is_a(this, READ_LOCK) {
+        let list = vm.peek_r(this, READERS)
+        let at = readers(vm, this).position(|t| t == me)
+        if let i = at {
+            if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+                _ = xs.list.remove(i)
+            }
+            return
+        }
+        fail vm.raise(ILLEGAL_MONITOR_STATE_EXCEPTION, "attempt to unlock read lock, not locked by current thread")
+    }
+    let holds = vm.peek_i(this, HOLDS)
+    if holds == 0 or vm.peek_r(this, HELD_BY) != me {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_MONITOR_STATE_EXCEPTION))
+    }
+    vm.put_i(this, HOLDS, holds - 1)
+    if holds == 1 {
+        vm.put_r(this, HELD_BY, NULL)
+    }
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.isLocked()Z
+pub fn lock_is_locked(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, HOLDS)) > 0
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.isFair()Z
+pub fn lock_is_fair(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 1)) != 0
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.isHeldByCurrentThread()Z
+//@ java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock.isHeldByCurrentThread()Z
+pub fn lock_is_mine(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let me = current(mut vm)
+    return (try vm.get_i(this, HOLDS)) > 0 and vm.peek_r(this, HELD_BY) == me
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.getHoldCount()I
+//@ java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock.getHoldCount()I
+pub fn lock_holds(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return if try lock_is_mine(mut vm, this) { vm.peek_i(this, HOLDS) } else { 0 }
+}
+
+// How many threads wait for a lock.
+fn waiting_for(vm: Vm, lock: Ref) -> i32 {
+    var n = 0
+    for (_, s) in vm.stopped {
+        if s.want.on == lock and s.want.what == "Lock.lock" {
+            n += 1
+        }
+    }
+    return n
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.hasQueuedThreads()Z
+pub fn lock_has_waiting(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return waiting_for(vm, this) > 0
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.getQueueLength()I
+pub fn lock_waiting_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return waiting_for(vm, this)
+}
+
+//@ java/util/concurrent/locks/ReentrantLock.toString()Ljava/lang/String;
+pub fn describe_lock(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try describe(mut vm, this))
+    if vm.peek_i(this, HOLDS) == 0 {
+        return vm.new_text("{name}[Unlocked]")
+    }
+    let by = try vm.text(vm.peek_r(vm.peek_r(this, HELD_BY), THREAD_NAME))
+    return vm.new_text("{name}[Locked by thread {by}]")
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.<init>()V
+pub fn read_write_init(vm: mut Vm, this: Ref) {
+    let reader = vm.new_object(READ_LOCK)
+    let writer = vm.new_object(WRITE_LOCK)
+    vm.put_r(reader, WRITER_OF, writer)
+    vm.put_r(writer, OTHER_OF_WRITER, reader)
+    vm.put_r(this, 0, reader)
+    vm.put_r(this, 1, writer)
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.<init>(Z)V
+pub fn read_write_init_fair(vm: mut Vm, this: Ref, fair: bool) {
+    read_write_init(mut vm, this)
+    vm.put_i(this, 0, if fair { 1 } else { 0 })
+}
+
+//@ java/util/concurrent/locks/ReadWriteLock.readLock()Ljava/util/concurrent/locks/Lock;
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.readLock()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;
+pub fn read_lock(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/concurrent/locks/ReadWriteLock.writeLock()Ljava/util/concurrent/locks/Lock;
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.writeLock()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;
+pub fn write_lock(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.isFair()Z
+pub fn read_write_is_fair(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.getReadLockCount()I
+pub fn read_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(readers(vm, try vm.get_r(this, 0)).len())
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.getReadHoldCount()I
+pub fn read_holds(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let me = current(mut vm)
+    return i32.wrap(readers(vm, try vm.get_r(this, 0)).count(|t| t == me))
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.isWriteLocked()Z
+pub fn write_is_locked(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.peek_i(try vm.get_r(this, 1), HOLDS) > 0
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.isWriteLockedByCurrentThread()Z
+pub fn write_is_mine(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let writer = try vm.get_r(this, 1)
+    return try lock_is_mine(mut vm, writer)
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock.getWriteHoldCount()I
+pub fn write_holds(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let writer = try vm.get_r(this, 1)
+    return try lock_holds(mut vm, writer)
+}
+
+// `Condition`. Its references are its lock and a list of who waits, each a node that says whether it's
+// been told.
+
+//@ java/util/concurrent/locks/Lock.newCondition()Ljava/util/concurrent/locks/Condition;
+pub fn new_condition(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let c = vm.new_object(CONDITION_OBJECT)
+    let list = vm.new_list([])
+    vm.put_r(c, 0, this)
+    vm.put_r(c, 1, list)
+    return c
+}
+
+//@ java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock.newCondition()Ljava/util/concurrent/locks/Condition;
+pub fn no_condition(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail unsupported(mut vm)
+}
+
+fn check_owner(vm: mut Vm, condition: Ref) -> Ref ! Thrown {
+    let lock = try vm.get_r(condition, 0)
+    if not try lock_is_mine(mut vm, lock) {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_MONITOR_STATE_EXCEPTION))
+    }
+    return lock
+}
+
+fn was_told(vm: mut Vm, node: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(node, 0) != 0
+}
+
+fn forget(vm: mut Vm, condition: Ref, node: Ref) {
+    let list = vm.peek_r(condition, 1)
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+        xs.list.retain(|n| n != node)
+    }
+}
+
+// Gives the lock back, waits to be told and takes it again. False if its time was up first. Its frame
+// has the node, how many times over it had the lock, whether it's waiting for the lock again, whether
+// it was told in time, and whether an interrupt ended the wait.
+//~ pausable
+fn await_for(vm: mut Vm, this: Ref, nanos: i64, breaks: bool) -> bool ! Thrown {
+    var node = NULL
+    var holds = 0
+    var takes_again = false
+    var in_time = true
+    var broke = false
+    if let f = vm.back_to(AWAIT_FRAME) {
+        node = f.refs[0]
+        holds = i32.wrap(f.prims[0])
+        takes_again = f.prims[1] != 0
+        in_time = f.prims[2] != 0
+        broke = f.prims[3] != 0
+    } else {
+        if breaks and take_interrupt(mut vm) {
+            fail Thrown.Ex(vm.new_object(INTERRUPTED_EXCEPTION))
+        }
+        let held = try check_owner(mut vm, this)
+        holds = vm.peek_i(held, HOLDS)
+        vm.put_i(held, HOLDS, 0)
+        vm.put_r(held, HELD_BY, NULL)
+        node = vm.new_object(SYNCHRONOUS_NODE)
+        let list = vm.peek_r(this, 1)
+        if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+            xs.list.push(node)
+        }
+    }
+    let lock = try vm.get_r(this, 0)
+    if not takes_again {
+        let ends = until(mut vm, nanos)
+        match pause(mut vm, Want { what: "Condition.await", check: was_told, on: node, until: ends, breaks: breaks }) {
+            ok(came) => in_time = came,
+            err(e) => {
+                if e == Thrown.Waiting {
+                    fail vm.leave(e, AWAIT_FRAME, [node], [i64(holds), 0, 1, 0])
+                }
+                broke = true
+            },
+        }
+        forget(mut vm, this, node)
+    }
+    let ends = until(mut vm, NEVER)
+    let me = current(mut vm)
+    if let err(e) = pause(mut vm, Want { what: "Lock.lock", check: is_open, on: lock, n: i64(me.id), until: ends, breaks: false }) {
+        fail vm.leave(e, AWAIT_FRAME, [node], [i64(holds), 1, if in_time { 1i64 } else { 0 }, if broke { 1i64 } else { 0 }])
+    }
+    take_now(mut vm, lock, me, holds)
+    if broke {
+        fail Thrown.Ex(vm.new_object(INTERRUPTED_EXCEPTION))
+    }
+    return in_time
+}
+
+//@ java/util/concurrent/locks/Condition.await()V
+//~ pausable
+pub fn condition_await(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try await_for(mut vm, this, NEVER, true)
+}
+
+//@ java/util/concurrent/locks/Condition.awaitUninterruptibly()V
+//~ pausable
+pub fn condition_await_through(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try await_for(mut vm, this, NEVER, false)
+}
+
+//@ java/util/concurrent/locks/Condition.await(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn condition_await_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try await_for(mut vm, this, nanos, true)
+}
+
+/// What's left of the time once it's been told, and 0 or less if it wasn't in time.
+//@ java/util/concurrent/locks/Condition.awaitNanos(J)J
+//~ pausable
+pub fn condition_await_nanos(vm: mut Vm, this: Ref, nanos: i64) -> i64 ! Thrown {
+    // When it ends, which the wait itself keeps for its own part only.
+    var ends = vm.now_nanos().saturating_add(nanos.max(0))
+    if let f = vm.back_to(HAND_OVER_FRAME) {
+        ends = f.prims[0]
+    }
+    match await_for(mut vm, this, nanos, true) {
+        ok(_) => return ends - vm.now_nanos(),
+        err(e) => fail vm.leave(e, HAND_OVER_FRAME, [], [ends]),
+    }
+}
+
+//@ java/util/concurrent/locks/Condition.awaitUntil(Ljava/util/Date;)Z
+//~ pausable
+pub fn condition_await_until(vm: mut Vm, this: Ref, when: Ref) -> bool ! Thrown {
+    let millis = try vm.get_l(when, 0)
+    let left = millis.saturating_mul(1000000).saturating_sub(vm.now_nanos())
+    return try await_for(mut vm, this, left.max(0), true)
+}
+
+fn tell(vm: mut Vm, this: Ref, everyone: bool) ! Thrown {
+    _ = try check_owner(mut vm, this)
+    let list = vm.peek_r(this, 1)
+    for node in try vm.items(list) {
+        vm.put_i(node, 0, 1)
+        forget(mut vm, this, node)
+        if not everyone {
+            return
+        }
+    }
+}
+
+//@ java/util/concurrent/locks/Condition.signal()V
+pub fn condition_signal(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, false)
+}
+
+//@ java/util/concurrent/locks/Condition.signalAll()V
+pub fn condition_signal_all(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, true)
+}
+
+// `StampedLock`. Its number is Java's own state, which its stamps come from: the readers in the low
+// seven bits, whether somebody writes in the next, and a count of writes above.
+
+const WRITES: i64 = 128
+const READ_BITS: i64 = 127
+const ORIGIN: i64 = 256
+
+//@ java/util/concurrent/locks/StampedLock.<init>()V
+pub fn stamped_init(vm: mut Vm, this: Ref) {
+    vm.put_l(this, 0, ORIGIN)
+}
+
+fn can_write(vm: mut Vm, this: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_l(this, 0) & (WRITES | READ_BITS) == 0
+}
+
+fn can_read(vm: mut Vm, this: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_l(this, 0) & WRITES == 0
+}
+
+fn stamp(vm: mut Vm, this: Ref, writes: bool) -> i64 {
+    let now = vm.peek_l(this, 0) + (if writes { WRITES } else { 1 })
+    vm.put_l(this, 0, now)
+    return now
+}
+
+// A stamp for writing or reading, or 0 once its time is up.
+//~ pausable
+fn stamped_take(vm: mut Vm, this: Ref, writes: bool, nanos: i64, breaks: bool) -> i64 ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    if not try pause(mut vm, Want { what: "StampedLock", check: if writes { can_write } else { can_read }, on: this, until: ends, breaks: breaks }) {
+        return 0
+    }
+    return stamp(mut vm, this, writes)
+}
+
+//@ java/util/concurrent/locks/StampedLock.writeLock()J
+//~ pausable
+pub fn stamped_write(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try stamped_take(mut vm, this, true, NEVER, false)
+}
+
+//@ java/util/concurrent/locks/StampedLock.writeLockInterruptibly()J
+//~ pausable
+pub fn stamped_write_or_break(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try stamped_take(mut vm, this, true, NEVER, true)
+}
+
+//@ java/util/concurrent/locks/StampedLock.readLock()J
+//~ pausable
+pub fn stamped_read(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try stamped_take(mut vm, this, false, NEVER, false)
+}
+
+//@ java/util/concurrent/locks/StampedLock.readLockInterruptibly()J
+//~ pausable
+pub fn stamped_read_or_break(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try stamped_take(mut vm, this, false, NEVER, true)
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryWriteLock(JLjava/util/concurrent/TimeUnit;)J
+//~ pausable
+pub fn stamped_write_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> i64 ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try stamped_take(mut vm, this, true, nanos, true)
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryReadLock(JLjava/util/concurrent/TimeUnit;)J
+//~ pausable
+pub fn stamped_read_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> i64 ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try stamped_take(mut vm, this, false, nanos, true)
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryWriteLock()J
+pub fn stamped_try_write(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return if can_write(mut vm, this, 0) { stamp(mut vm, this, true) } else { 0 }
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryReadLock()J
+pub fn stamped_try_read(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return if can_read(mut vm, this, 0) { stamp(mut vm, this, false) } else { 0 }
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryOptimisticRead()J
+pub fn stamped_look(vm: Vm, this: Ref) -> i64 ! Thrown {
+    let now = try vm.get_l(this, 0)
+    return if now & WRITES == 0 { now & ~READ_BITS } else { 0 }
+}
+
+//@ java/util/concurrent/locks/StampedLock.validate(J)Z
+pub fn stamped_is_valid(vm: Vm, this: Ref, given: i64) -> bool ! Thrown {
+    return (given & ~READ_BITS) == ((try vm.get_l(this, 0)) & ~READ_BITS)
+}
+
+fn stamped_release_write(vm: mut Vm, this: Ref, given: i64) ! Thrown {
+    let now = try vm.get_l(this, 0)
+    if now != given or given & WRITES == 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_MONITOR_STATE_EXCEPTION))
+    }
+    // It starts over once the count is through.
+    let next = now + WRITES
+    vm.put_l(this, 0, if next == 0 { ORIGIN } else { next })
+}
+
+fn stamped_release_read(vm: mut Vm, this: Ref, given: i64) ! Thrown {
+    let now = try vm.get_l(this, 0)
+    if given & READ_BITS == 0 or (given & ~READ_BITS) != (now & ~READ_BITS) or now & READ_BITS == 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_MONITOR_STATE_EXCEPTION))
+    }
+    vm.put_l(this, 0, now - 1)
+}
+
+//@ java/util/concurrent/locks/StampedLock.unlockWrite(J)V
+pub fn stamped_unlock_write(vm: mut Vm, this: Ref, given: i64) ! Thrown {
+    try stamped_release_write(mut vm, this, given)
+}
+
+//@ java/util/concurrent/locks/StampedLock.unlockRead(J)V
+pub fn stamped_unlock_read(vm: mut Vm, this: Ref, given: i64) ! Thrown {
+    try stamped_release_read(mut vm, this, given)
+}
+
+//@ java/util/concurrent/locks/StampedLock.unlock(J)V
+pub fn stamped_unlock(vm: mut Vm, this: Ref, given: i64) ! Thrown {
+    if given & WRITES != 0 {
+        try stamped_release_write(mut vm, this, given)
+    } else {
+        try stamped_release_read(mut vm, this, given)
+    }
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryConvertToWriteLock(J)J
+pub fn stamped_to_write(vm: mut Vm, this: Ref, given: i64) -> i64 ! Thrown {
+    let now = try vm.get_l(this, 0)
+    if (given & ~READ_BITS) != (now & ~READ_BITS) {
+        return 0
+    }
+    if given & WRITES != 0 {
+        return if given == now { given } else { 0 }
+    }
+    if now & READ_BITS == 0 {
+        return if given & READ_BITS == 0 { stamp(mut vm, this, true) } else { 0 }
+    }
+    if now & READ_BITS == 1 and given & READ_BITS != 0 {
+        vm.put_l(this, 0, now - 1)
+        return stamp(mut vm, this, true)
+    }
+    return 0
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryConvertToReadLock(J)J
+pub fn stamped_to_read(vm: mut Vm, this: Ref, given: i64) -> i64 ! Thrown {
+    let now = try vm.get_l(this, 0)
+    if (given & ~READ_BITS) != (now & ~READ_BITS) {
+        return 0
+    }
+    if given & WRITES != 0 {
+        if given != now {
+            return 0
+        }
+        try stamped_release_write(mut vm, this, given)
+        return stamp(mut vm, this, false)
+    }
+    return if given & READ_BITS != 0 { given } else { stamp(mut vm, this, false) }
+}
+
+//@ java/util/concurrent/locks/StampedLock.tryConvertToOptimisticRead(J)J
+pub fn stamped_to_look(vm: mut Vm, this: Ref, given: i64) -> i64 ! Thrown {
+    let now = try vm.get_l(this, 0)
+    if (given & ~READ_BITS) != (now & ~READ_BITS) {
+        return 0
+    }
+    if given & WRITES != 0 {
+        try stamped_release_write(mut vm, this, given)
+    } else if given & READ_BITS != 0 {
+        try stamped_release_read(mut vm, this, given)
+    }
+    return vm.peek_l(this, 0) & ~READ_BITS
+}
+
+//@ java/util/concurrent/locks/StampedLock.isWriteLocked()Z
+pub fn stamped_is_written(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, 0)) & WRITES != 0
+}
+
+//@ java/util/concurrent/locks/StampedLock.isReadLocked()Z
+pub fn stamped_is_read(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, 0)) & READ_BITS != 0
+}
+
+//@ java/util/concurrent/locks/StampedLock.getReadLockCount()I
+pub fn stamped_readers(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.get_l(this, 0)) & READ_BITS)
+}
+
+// `CountDownLatch`.
+
+//@ java/util/concurrent/CountDownLatch.<init>(I)V
+pub fn latch_init(vm: mut Vm, this: Ref, count: i32) ! Thrown {
+    if count < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "count < 0")
+    }
+    vm.put_i(this, 0, count)
+}
+
+//@ java/util/concurrent/CountDownLatch.countDown()V
+pub fn latch_count_down(vm: mut Vm, this: Ref) ! Thrown {
+    let n = try vm.get_i(this, 0)
+    vm.put_i(this, 0, (n - 1).max(0))
+}
+
+//@ java/util/concurrent/CountDownLatch.getCount()J
+pub fn latch_count(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+fn is_down(vm: mut Vm, latch: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(latch, 0) == 0
+}
+
+//~ pausable
+fn latch_wait(vm: mut Vm, this: Ref, nanos: i64) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    return try pause(mut vm, Want { what: "CountDownLatch.await", check: is_down, on: this, until: ends })
+}
+
+//@ java/util/concurrent/CountDownLatch.await()V
+//~ pausable
+pub fn latch_await(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try latch_wait(mut vm, this, NEVER)
+}
+
+//@ java/util/concurrent/CountDownLatch.await(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn latch_await_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try latch_wait(mut vm, this, nanos)
+}
+
+//@ java/util/concurrent/CountDownLatch.toString()Ljava/lang/String;
+pub fn describe_latch(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try describe(mut vm, this))
+    let count = vm.peek_i(this, 0)
+    return vm.new_text("{name}[Count = {count}]")
+}
+
+// `Semaphore`. Its number is how many permits are left.
+
+//@ java/util/concurrent/Semaphore.<init>(I)V
+pub fn semaphore_init(vm: mut Vm, this: Ref, permits: i32) {
+    vm.put_i(this, 0, permits)
+}
+
+//@ java/util/concurrent/Semaphore.<init>(IZ)V
+pub fn semaphore_init_fair(vm: mut Vm, this: Ref, permits: i32, fair: bool) {
+    vm.put_i(this, 0, permits)
+    vm.put_i(this, 1, if fair { 1 } else { 0 })
+}
+
+fn has_permits(vm: mut Vm, this: Ref, n: i64) -> bool {
+    vm.touch()
+    return i64(vm.peek_i(this, 0)) >= n
+}
+
+fn check_permits(vm: mut Vm, n: i32) ! Thrown {
+    if n < 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+}
+
+//~ pausable
+fn acquire(vm: mut Vm, this: Ref, n: i32, nanos: i64, breaks: bool) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    try check_permits(mut vm, n)
+    if not try pause(mut vm, Want { what: "Semaphore.acquire", check: has_permits, on: this, n: i64(n), until: ends, breaks: breaks }) {
+        return false
+    }
+    let left = vm.peek_i(this, 0)
+    vm.put_i(this, 0, left - n)
+    return true
+}
+
+//@ java/util/concurrent/Semaphore.acquire()V
+//~ pausable
+pub fn semaphore_acquire(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try acquire(mut vm, this, 1, NEVER, true)
+}
+
+//@ java/util/concurrent/Semaphore.acquire(I)V
+//~ pausable
+pub fn semaphore_acquire_many(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    _ = try acquire(mut vm, this, n, NEVER, true)
+}
+
+//@ java/util/concurrent/Semaphore.acquireUninterruptibly()V
+//~ pausable
+pub fn semaphore_acquire_through(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try acquire(mut vm, this, 1, NEVER, false)
+}
+
+//@ java/util/concurrent/Semaphore.acquireUninterruptibly(I)V
+//~ pausable
+pub fn semaphore_acquire_many_through(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    _ = try acquire(mut vm, this, n, NEVER, false)
+}
+
+//@ java/util/concurrent/Semaphore.tryAcquire(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn semaphore_try_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try acquire(mut vm, this, 1, nanos, true)
+}
+
+//@ java/util/concurrent/Semaphore.tryAcquire(IJLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn semaphore_try_many_for(vm: mut Vm, this: Ref, count: i32, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try acquire(mut vm, this, count, nanos, true)
+}
+
+//@ java/util/concurrent/Semaphore.tryAcquire()Z
+pub fn semaphore_try(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try semaphore_try_many(mut vm, this, 1)
+}
+
+//@ java/util/concurrent/Semaphore.tryAcquire(I)Z
+pub fn semaphore_try_many(vm: mut Vm, this: Ref, n: i32) -> bool ! Thrown {
+    try check_permits(mut vm, n)
+    let left = try vm.get_i(this, 0)
+    if left < n {
+        return false
+    }
+    vm.put_i(this, 0, left - n)
+    return true
+}
+
+//@ java/util/concurrent/Semaphore.release()V
+pub fn semaphore_release(vm: mut Vm, this: Ref) ! Thrown {
+    try semaphore_release_many(mut vm, this, 1)
+}
+
+//@ java/util/concurrent/Semaphore.release(I)V
+pub fn semaphore_release_many(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try check_permits(mut vm, n)
+    let left = try vm.get_i(this, 0)
+    vm.put_i(this, 0, left + n)
+}
+
+//@ java/util/concurrent/Semaphore.availablePermits()I
+pub fn semaphore_left(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/util/concurrent/Semaphore.drainPermits()I
+pub fn semaphore_drain(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let left = try vm.get_i(this, 0)
+    vm.put_i(this, 0, 0)
+    return left
+}
+
+//@ java/util/concurrent/Semaphore.isFair()Z
+pub fn semaphore_is_fair(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 1)) != 0
+}
+
+//@ java/util/concurrent/Semaphore.toString()Ljava/lang/String;
+pub fn describe_semaphore(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try describe(mut vm, this))
+    let left = vm.peek_i(this, 0)
+    return vm.new_text("{name}[Permits = {left}]")
+}
+
+// `CyclicBarrier`. Its references are what to run when all are there and the round that's on, and its
+// numbers how many it takes and how many are still to come. A round says whether all came, and whether
+// it broke.
+
+const ACTION: usize = 0
+const ROUND: usize = 1
+const PARTIES: usize = 0
+const TO_COME: usize = 1
+const ALL_CAME: usize = 0
+const IS_BROKEN: usize = 1
+
+//@ java/util/concurrent/CyclicBarrier.<init>(I)V
+pub fn barrier_init(vm: mut Vm, this: Ref, parties: i32) ! Thrown {
+    try barrier_init_action(mut vm, this, parties, NULL)
+}
+
+//@ java/util/concurrent/CyclicBarrier.<init>(ILjava/lang/Runnable;)V
+pub fn barrier_init_action(vm: mut Vm, this: Ref, parties: i32, action: Ref) ! Thrown {
+    if parties <= 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    vm.put_r(this, ACTION, action)
+    vm.put_i(this, PARTIES, parties)
+    new_round(mut vm, this)
+}
+
+fn new_round(vm: mut Vm, this: Ref) {
+    let round = vm.new_object(BARRIER_ROUND)
+    let parties = vm.peek_i(this, PARTIES)
+    vm.put_r(this, ROUND, round)
+    vm.put_i(this, TO_COME, parties)
+}
+
+fn break_round(vm: mut Vm, this: Ref, round: Ref) {
+    vm.put_i(round, IS_BROKEN, 1)
+    if vm.peek_r(this, ROUND) == round {
+        let parties = vm.peek_i(this, PARTIES)
+        vm.put_i(this, TO_COME, parties)
+    }
+}
+
+fn is_round_over(vm: mut Vm, round: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(round, ALL_CAME) != 0 or vm.peek_i(round, IS_BROKEN) != 0
+}
+
+// How many were still to come when this one did. Its frame has the round and that.
+//~ pausable
+fn barrier_wait(vm: mut Vm, this: Ref, nanos: i64) -> i32 ! Thrown {
+    var round = NULL
+    var place = 0
+    if let f = vm.back_to(BARRIER_FRAME) {
+        round = f.refs[0]
+        place = i32.wrap(f.prims[0])
+    } else {
+        round = try vm.get_r(this, ROUND)
+        if vm.peek_i(round, IS_BROKEN) != 0 {
+            fail Thrown.Ex(vm.new_object(BROKEN_BARRIER_EXCEPTION))
+        }
+        if take_interrupt(mut vm) {
+            break_round(mut vm, this, round)
+            fail Thrown.Ex(vm.new_object(INTERRUPTED_EXCEPTION))
+        }
+        place = vm.peek_i(this, TO_COME) - 1
+        vm.put_i(this, TO_COME, place)
+        if place == 0 {
+            let action = vm.peek_r(this, ACTION)
+            if action != NULL {
+                if let err(e) = (vm.hooks.run)(mut vm, action) {
+                    break_round(mut vm, this, round)
+                    fail e
+                }
+            }
+            vm.put_i(round, ALL_CAME, 1)
+            new_round(mut vm, this)
+            return 0
+        }
+    }
+    let ends = until(mut vm, nanos)
+    match pause(mut vm, Want { what: "CyclicBarrier.await", check: is_round_over, on: round, until: ends }) {
+        ok(true) => {},
+        ok(false) => {
+            break_round(mut vm, this, round)
+            fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+        },
+        err(e) => {
+            if e != Thrown.Waiting {
+                break_round(mut vm, this, round)
+            }
+            fail vm.leave(e, BARRIER_FRAME, [round], [i64(place)])
+        },
+    }
+    if vm.peek_i(round, ALL_CAME) == 0 {
+        fail Thrown.Ex(vm.new_object(BROKEN_BARRIER_EXCEPTION))
+    }
+    return place
+}
+
+//@ java/util/concurrent/CyclicBarrier.await()I
+//~ pausable
+pub fn barrier_await(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return try barrier_wait(mut vm, this, NEVER)
+}
+
+//@ java/util/concurrent/CyclicBarrier.await(JLjava/util/concurrent/TimeUnit;)I
+//~ pausable
+pub fn barrier_await_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> i32 ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try barrier_wait(mut vm, this, nanos)
+}
+
+//@ java/util/concurrent/CyclicBarrier.getParties()I
+pub fn barrier_parties(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, PARTIES)
+}
+
+//@ java/util/concurrent/CyclicBarrier.getNumberWaiting()I
+pub fn barrier_waiting(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, PARTIES)) - vm.peek_i(this, TO_COME)
+}
+
+//@ java/util/concurrent/CyclicBarrier.isBroken()Z
+pub fn barrier_is_broken(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.peek_i(try vm.get_r(this, ROUND), IS_BROKEN) != 0
+}
+
+//@ java/util/concurrent/CyclicBarrier.reset()V
+pub fn barrier_reset(vm: mut Vm, this: Ref) ! Thrown {
+    let round = try vm.get_r(this, ROUND)
+    break_round(mut vm, this, round)
+    new_round(mut vm, this)
+}
+
+// `Phaser`, without those in a tree. Its numbers are the phase, how many take part, how many of them
+// are still to come in this phase, and whether it has ended.
+
+const PHASE: usize = 0
+const TAKE_PART: usize = 1
+const NOT_YET: usize = 2
+const HAS_ENDED: usize = 3
+
+//@ java/util/concurrent/Phaser.<init>()V
+pub fn phaser_init(_this: Ref) {
+}
+
+//@ java/util/concurrent/Phaser.<init>(I)V
+pub fn phaser_init_parties(vm: mut Vm, this: Ref, parties: i32) ! Thrown {
+    if parties < 0 or parties > 65535 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal number of parties")
+    }
+    vm.put_i(this, TAKE_PART, parties)
+    vm.put_i(this, NOT_YET, parties)
+}
+
+fn phase_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let phase = try vm.get_i(this, PHASE)
+    return if vm.peek_i(this, HAS_ENDED) != 0 { phase | i32.MIN } else { phase }
+}
+
+//@ java/util/concurrent/Phaser.register()I
+pub fn phaser_register(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return try phaser_register_many(mut vm, this, 1)
+}
+
+//@ java/util/concurrent/Phaser.bulkRegister(I)I
+pub fn phaser_register_many(vm: mut Vm, this: Ref, n: i32) -> i32 ! Thrown {
+    if n < 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let phase = try phase_of(vm, this)
+    if phase >= 0 {
+        let (parties, left) = (vm.peek_i(this, TAKE_PART), vm.peek_i(this, NOT_YET))
+        vm.put_i(this, TAKE_PART, parties + n)
+        vm.put_i(this, NOT_YET, left + n)
+    }
+    return phase
+}
+
+/// Whether the phaser ends with a phase, for a plugin's own to say.
+//@ java/util/concurrent/Phaser.onAdvance(II)Z
+pub fn phaser_on_advance(_this: Ref, _phase: i32, parties: i32) -> bool {
+    return parties == 0
+}
+
+// One comes, and the last to come starts the next phase. Gives the phase it came in.
+fn arrive(vm: mut Vm, this: Ref, leaves: bool) -> i32 ! Thrown {
+    let phase = try phase_of(vm, this)
+    if phase < 0 {
+        return phase
+    }
+    let left = vm.peek_i(this, NOT_YET)
+    if left <= 0 {
+        let name = try vm.text(try describe(mut vm, this))
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Attempted arrival of unregistered party for {name}")
+    }
+    if leaves {
+        let parties = vm.peek_i(this, TAKE_PART)
+        vm.put_i(this, TAKE_PART, parties - 1)
+    }
+    vm.put_i(this, NOT_YET, left - 1)
+    if left == 1 {
+        let parties = vm.peek_i(this, TAKE_PART)
+        let ends = (try (vm.hooks.on_advance)(mut vm, this, phase, parties)) != 0
+        vm.put_i(this, PHASE, (phase + 1) & i32.MAX)
+        vm.put_i(this, NOT_YET, parties)
+        if ends {
+            vm.put_i(this, HAS_ENDED, 1)
+        }
+    }
+    return phase
+}
+
+//@ java/util/concurrent/Phaser.arrive()I
+pub fn phaser_arrive(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return try arrive(mut vm, this, false)
+}
+
+//@ java/util/concurrent/Phaser.arriveAndDeregister()I
+pub fn phaser_leave(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return try arrive(mut vm, this, true)
+}
+
+fn is_past(vm: mut Vm, this: Ref, phase: i64) -> bool {
+    vm.touch()
+    return i64(vm.peek_i(this, PHASE)) != phase or vm.peek_i(this, HAS_ENDED) != 0
+}
+
+//~ pausable
+fn phaser_wait(vm: mut Vm, this: Ref, phase: i32, nanos: i64, breaks: bool) -> i32 ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    if phase < 0 {
+        return phase
+    }
+    if not try pause(mut vm, Want { what: "Phaser.awaitAdvance", check: is_past, on: this, n: i64(phase), until: ends, breaks: breaks }) {
+        fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+    }
+    return try phase_of(vm, this)
+}
+
+//@ java/util/concurrent/Phaser.awaitAdvance(I)I
+//~ pausable
+pub fn phaser_await(vm: mut Vm, this: Ref, phase: i32) -> i32 ! Thrown {
+    return try phaser_wait(mut vm, this, phase, NEVER, false)
+}
+
+//@ java/util/concurrent/Phaser.awaitAdvanceInterruptibly(I)I
+//~ pausable
+pub fn phaser_await_or_break(vm: mut Vm, this: Ref, phase: i32) -> i32 ! Thrown {
+    return try phaser_wait(mut vm, this, phase, NEVER, true)
+}
+
+//@ java/util/concurrent/Phaser.awaitAdvanceInterruptibly(IJLjava/util/concurrent/TimeUnit;)I
+//~ pausable
+pub fn phaser_await_for(vm: mut Vm, this: Ref, phase: i32, n: i64, unit: Ref) -> i32 ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try phaser_wait(mut vm, this, phase, nanos, true)
+}
+
+//@ java/util/concurrent/Phaser.arriveAndAwaitAdvance()I
+//~ pausable
+pub fn phaser_arrive_await(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var phase = 0
+    if let f = vm.back_to(BARRIER_FRAME) {
+        phase = i32.wrap(f.prims[0])
+    } else {
+        phase = try arrive(mut vm, this, false)
+    }
+    match phaser_wait(mut vm, this, phase, NEVER, false) {
+        ok(now) => return now,
+        err(e) => fail vm.leave(e, BARRIER_FRAME, [], [i64(phase)]),
+    }
+}
+
+//@ java/util/concurrent/Phaser.forceTermination()V
+pub fn phaser_end(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, HAS_ENDED, 1)
+}
+
+//@ java/util/concurrent/Phaser.isTerminated()Z
+pub fn phaser_has_ended(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, HAS_ENDED)) != 0
+}
+
+//@ java/util/concurrent/Phaser.getPhase()I
+pub fn phaser_phase(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try phase_of(vm, this)
+}
+
+//@ java/util/concurrent/Phaser.getRegisteredParties()I
+pub fn phaser_parties(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, TAKE_PART)
+}
+
+//@ java/util/concurrent/Phaser.getUnarrivedParties()I
+pub fn phaser_to_come(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, NOT_YET)
+}
+
+//@ java/util/concurrent/Phaser.getArrivedParties()I
+pub fn phaser_arrived(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, TAKE_PART)) - vm.peek_i(this, NOT_YET)
+}
+
+// `Exchanger`. Its reference is who waits for another, a node with what they gave and then what they get.
+
+//@ java/util/concurrent/Exchanger.<init>()V
+pub fn exchanger_init(_this: Ref) {
+}
+
+fn has_met(vm: mut Vm, node: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(node, 0) != 0
+}
+
+//~ pausable
+fn swap(vm: mut Vm, this: Ref, x: Ref, nanos: i64) -> Ref ! Thrown {
+    var node = NULL
+    if let f = vm.back_to(HAND_OVER_FRAME) {
+        node = f.refs[0]
+    } else {
+        let other = try vm.get_r(this, 0)
+        if other != NULL {
+            vm.put_r(this, 0, NULL)
+            vm.put_r(other, 1, x)
+            vm.put_i(other, 0, 1)
+            return vm.peek_r(other, 0)
+        }
+        node = vm.new_object(SYNCHRONOUS_NODE)
+        vm.put_r(node, 0, x)
+        vm.put_r(this, 0, node)
+    }
+    let ends = until(mut vm, nanos)
+    match pause(mut vm, Want { what: "Exchanger.exchange", check: has_met, on: node, until: ends }) {
+        ok(true) => return vm.peek_r(node, 1),
+        ok(false) => {
+            vm.put_r(this, 0, NULL)
+            fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+        },
+        err(e) => {
+            if e != Thrown.Waiting {
+                vm.put_r(this, 0, NULL)
+            }
+            fail vm.leave(e, HAND_OVER_FRAME, [node], [])
+        },
+    }
+}
+
+//@ java/util/concurrent/Exchanger.exchange(Ljava/lang/Object;)Ljava/lang/Object;
+//~ pausable
+pub fn exchange(vm: mut Vm, this: Ref, x: Ref) -> Ref ! Thrown {
+    return try swap(mut vm, this, x, NEVER)
+}
+
+//@ java/util/concurrent/Exchanger.exchange(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn exchange_for(vm: mut Vm, this: Ref, x: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try swap(mut vm, this, x, nanos)
+}

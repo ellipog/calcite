@@ -1,10 +1,11 @@
 module jrt.iterators
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_LIST, CONCURRENT_MODIFICATION_EXCEPTION, EMPTY_LIST, FIRST_PLUGIN_CLASS, FIXED_COLLECTION, FIXED_LIST, ILLEGAL_STATE_EXCEPTION, ITERATOR_SPLITERATOR, KEY_VALUE_HOLDER, LINKED_LIST, LIST_ITR, LIST_N, MAP_N, NO_SUCH_ELEMENT_EXCEPTION, OBJECT_ARRAY, PART_ITR, REVERSED_LIST, SET_N, SHOWN_ENTRY, SINGLETON_MAP, SINGLETON_SET, SUB_LIST, TABLE_ENTRY, TABLE_ITR, UNSUPPORTED_OPERATION_EXCEPTION, WEAK_ENTRY, WEAK_ITR}
+import jrt.classes.{CONCURRENT_MODIFICATION_EXCEPTION, EMPTY_LIST, FIRST_PLUGIN_CLASS, FIXED_COLLECTION, FIXED_LIST, HELD_LIST, ILLEGAL_STATE_EXCEPTION, KEY_VALUE_HOLDER, LINKED_LIST, LIST_ITR, LIST_N, MAP_N, NO_SUCH_ELEMENT_EXCEPTION, OBJECT_ARRAY, PART_ITR, REVERSED_LIST, SET_N, SHOWN_ENTRY, SINGLETON_MAP, SINGLETON_SET, SUB_LIST, TABLE_ENTRY, TABLE_ITR, UNSUPPORTED_OPERATION_EXCEPTION, WEAK_ENTRY, WEAK_ITR}
 import jrt.data.{Data, Items}
 import jrt.object.{ENTRY_KEY, ENTRY_VALUE, table_remove}
 import jrt.vm.{Vm}
+import jrt.waits.{FOR_EACH_FRAME, REMAINING_FRAME}
 
 // `Iterator` over the library's lists and hash tables, and what goes over any collection, whoever's
 // class it is. Java's iterators find out that the collection changed only when they're asked for
@@ -110,16 +111,40 @@ pub fn cannot_remove(vm: mut Vm, _this: Ref) ! Thrown {
 }
 
 //@ java/util/Iterator.forEachRemaining(Ljava/util/function/Consumer;)V
+//~ pausable
 pub fn for_each_remaining(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
+    try give_rest(mut vm, this, f)
+}
+
+/// Gives a `Consumer` each element an iterator still has. After a wait it goes on with the iterator and
+/// the element it was at, which its frame has, whatever `given` is then.
+//~ pausable
+pub fn give_rest(vm: mut Vm, given: Ref, f: Ref) ! Thrown {
+    var it = given
+    var x = NULL
+    var has_one = false
+    if let frame = vm.back_to(FOR_EACH_FRAME) {
+        it = frame.refs[0]
+        x = frame.refs[1]
+        has_one = true
+    }
     let since = vm.began()
-    while (try (vm.hooks.has_next)(mut vm, this)) != 0 {
+    loop {
         if vm.is_full() {
             vm.clean(since, [])
         }
-        let x = try (vm.hooks.next)(mut vm, this)
-        try (vm.hooks.accept)(mut vm, f, x)
+        if not has_one {
+            if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
+                return
+            }
+            x = try (vm.hooks.next)(mut vm, it)
+        }
+        has_one = false
+        if let err(e) = (vm.pausable.accept)(mut vm, f, x) {
+            fail vm.leave(e, FOR_EACH_FRAME, [it, x], [])
+        }
     }
 }
 
@@ -267,25 +292,36 @@ pub fn list_add(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
 }
 
 //@ java/util/ArrayList$ListItr.forEachRemaining(Ljava/util/function/Consumer;)V
+//~ pausable
 pub fn list_for_each_remaining(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(f)
     let list = vm.peek_r(this, 0)
-    if not (vm.is_a(list, ARRAY_LIST) or vm.is_a(list, LINKED_LIST)) {
+    var x = NULL
+    var has_one = false
+    if let frame = vm.back_to(REMAINING_FRAME) {
+        x = frame.refs[0]
+        has_one = true
+    } else if not (vm.is_a(list, HELD_LIST) or vm.is_a(list, LINKED_LIST)) {
         try for_each_remaining(mut vm, this, f)
         return
     }
     // These two look for a change after each call, the last one too.
     let expected = vm.peek_i(this, LIST_CHANGES)
     var at = vm.peek_i(this, LIST_NEXT)
-    if at >= held(vm, list) {
+    if at >= held(vm, list) and not has_one {
         return
     }
-    while at < held(vm, list) and changes_of(vm, list) == expected {
-        let x = held_at(vm, list, at)
-        at += 1
-        vm.put_i(this, LIST_NEXT, at)
-        vm.put_i(this, LIST_LAST, at - 1)
-        try (vm.hooks.accept)(mut vm, f, x)
+    while has_one or (at < held(vm, list) and changes_of(vm, list) == expected) {
+        if not has_one {
+            x = held_at(vm, list, at)
+            at += 1
+            vm.put_i(this, LIST_NEXT, at)
+            vm.put_i(this, LIST_LAST, at - 1)
+        }
+        has_one = false
+        if let err(e) = (vm.pausable.accept)(mut vm, f, x) {
+            fail vm.leave(e, REMAINING_FRAME, [x], [])
+        }
     }
     try check_list(mut vm, this)
 }
@@ -304,15 +340,30 @@ const TABLE_NEXT: usize = 1
 const TABLE_LAST: usize = 2
 const TABLE_CHANGES: usize = 3
 
+// What a WeakHashMap's iterator keeps for itself, so the key it gives next, and the one it gave, stay.
+const TABLE_NEXT_KEY: usize = 1
+const TABLE_LAST_KEY: usize = 2
+
+fn keep_key(vm: mut Vm, this: Ref, at: usize, node: i32) {
+    var key = NULL
+    let map = vm.peek_r(this, 0)
+    if let Table(t) = vm.objects[map.page()].value[map.slot()].data {
+        if t.is_weak() {
+            key = t.key(node)
+        }
+    }
+    vm.put_r(this, at, key)
+}
+
 /// Goes over the keys, values or entries of the hash table that `map` holds.
 pub fn table_iterator(vm: mut Vm, map: Ref, what: i32) -> Ref {
     var start = -1
-    var weak = false
+    var is_shared = false
     if let Table(t) = vm.objects[map.page()].value[map.slot()].data {
         start = t.start()
-        weak = t.is_concurrent()
+        is_shared = t.is_concurrent()
     }
-    if weak {
+    if is_shared {
         return weak_iterator(mut vm, map, what)
     }
     let o = vm.new_object(TABLE_ITR)
@@ -322,6 +373,7 @@ pub fn table_iterator(vm: mut Vm, map: Ref, what: i32) -> Ref {
     vm.put_i(o, TABLE_LAST, -1)
     let now = changes_of(vm, map)
     vm.put_i(o, TABLE_CHANGES, now)
+    keep_key(mut vm, o, TABLE_NEXT_KEY, start)
     return o
 }
 
@@ -395,6 +447,8 @@ pub fn table_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     }
     vm.put_i(this, TABLE_NEXT, after)
     vm.put_i(this, TABLE_LAST, node)
+    keep_key(mut vm, this, TABLE_NEXT_KEY, after)
+    keep_key(mut vm, this, TABLE_LAST_KEY, node)
     let what = vm.peek_i(this, TABLE_WHAT)
     return table_part(mut vm, map, node, what)
 }
@@ -620,51 +674,4 @@ pub fn list_of_enumeration(vm: mut Vm, e: Ref) -> Ref ! Thrown {
         out.push(try (vm.hooks.next_element)(mut vm, e))
     }
     return vm.new_list(out)
-}
-
-// `Spliterator`, for what `StreamSupport.stream(xs.spliterator(), false)` needs.
-
-//@ java/lang/Iterable.spliterator()Ljava/util/Spliterator;
-pub fn spliterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
-    let o = vm.new_object(ITERATOR_SPLITERATOR)
-    vm.put_r(o, 0, this)
-    return o
-}
-
-//@ java/util/Spliterators.spliteratorUnknownSize(Ljava/util/Iterator;I)Ljava/util/Spliterator;
-pub fn spliterator_of(vm: mut Vm, it: Ref, _characteristics: i32) -> Ref ! Thrown {
-    try vm.not_null(it)
-    let o = vm.new_object(ITERATOR_SPLITERATOR)
-    vm.put_r(o, 1, it)
-    return o
-}
-
-/// The iterator of a `Spliterator`, which starts it.
-pub fn spliterator_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    if vm.peek_r(this, 1) == NULL {
-        let over = vm.peek_r(this, 0)
-        let it = try (vm.hooks.iterator)(mut vm, over)
-        vm.put_r(this, 1, it)
-    }
-    return vm.peek_r(this, 1)
-}
-
-//@ java/util/Spliterators$IteratorSpliterator.tryAdvance(Ljava/util/function/Consumer;)Z
-pub fn spliterator_advance(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
-    try vm.not_null(f)
-    let it = try spliterator_iterator(mut vm, this)
-    if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
-        return false
-    }
-    let x = try (vm.hooks.next)(mut vm, it)
-    try (vm.hooks.accept)(mut vm, f, x)
-    return true
-}
-
-//@ java/util/Spliterators$IteratorSpliterator.forEachRemaining(Ljava/util/function/Consumer;)V
-pub fn spliterator_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
-    try vm.not_null(f)
-    let it = try spliterator_iterator(mut vm, this)
-    try for_each_remaining(mut vm, it, f)
 }

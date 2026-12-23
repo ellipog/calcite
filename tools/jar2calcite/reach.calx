@@ -1,0 +1,255 @@
+module tools.jar2calcite.reach
+
+import tools.jar2calcite.waiting.{MEMBERS, is_name_byte, read_import}
+
+// What each of the library's functions leads to, from their text: the functions it names, the plugin's
+// methods it calls through `Hooks`, and the library's classes it names, which are the ones it can make.
+// With that a converted plugin has only the parts of the library that it can get to. `iterator` in
+// `Hooks`, say, is a call to every class with an `iterator()`, so without this one loop over a list would
+// bring in every collection there is.
+//
+// It takes too much rather than too little. A name in a comment doesn't count, but one in a string does.
+// What's outside a module's functions, such as the methods of its types, counts for anything that uses
+// the module, since nothing here knows whose method a call is.
+
+/// The modules the server starts from, so all of what's in them counts.
+const ROOTS: [str; 6] = ["plugins", "server", "wire", "host", "jobs", "vm"]
+
+/// The modules the converter writes that list classes for others to look them up in. What makes an
+/// object of one of those names it as well.
+const LISTS: [str; 2] = ["enum_lines", "event_lists"]
+
+struct Node {
+    /// The nodes it leads to.
+    calls: List<usize> = []
+    /// Fields of `Hooks`.
+    hooks: List<String> = []
+    /// Classes, by their names in Java.
+    classes: List<String> = []
+}
+
+pub struct Reach {
+    nodes: List<Node> = []
+    /// Functions, as `module.function`, and the rest of each module, as `module.`.
+    places: Map<String, usize> = Map()
+}
+
+/// What using something brings in.
+pub struct Brought {
+    pub hooks: List<String> = []
+    pub classes: List<String> = []
+}
+
+// A module as it's read: its text in parts, each a function's or what's between them.
+struct Part {
+    node: usize
+    text: String
+}
+
+/// Reads the runtime's modules, by name with their text. `constants` has the class each constant of
+/// `jrt.classes` is, and `names` every class there is.
+pub fn read_reach(files: List<(String, String)>, constants: Map<String, String>, names: Set<String>) -> Reach {
+    var r = Reach()
+    var parts: List<List<Part>> = []
+    // Every function has to have its number before any text is looked through.
+    for (name, text) in files {
+        parts.push(r.split(name, text))
+    }
+    for (i, (name, text)) in files.enumerate() {
+        r.read(parts[i], text, names_in(name, text), constants, names)
+    }
+    return r
+}
+
+impl Reach {
+    fn node(mut self, name: String) -> usize {
+        if let had = self.places.get(name) {
+            return had
+        }
+        self.places.insert(name.copy(), self.nodes.len())
+        self.nodes.push(Node())
+        return self.nodes.len() - 1
+    }
+
+    // Finds a module's functions.
+    fn split(mut self, name: String, text: String) -> List<Part> {
+        let rest = self.node("{name}.")
+        var out: List<Part> = [Part { node: rest, text: String() }]
+        var at: usize = 0
+        for line in text.lines() {
+            if line.starts_with("import ") {
+                continue
+            }
+            if at == 0 and (line.starts_with("fn ") or line.starts_with("pub fn ")) {
+                let after = line[(line.find("fn ") ?? 0) + 3..].copy()
+                var end: usize = 0
+                while end < after.len() and is_name_byte(after.byte_at(end)) {
+                    end += 1
+                }
+                let node = self.node("{name}.{after[..end]}")
+                self.nodes[node].calls.push(rest)
+                at = out.len()
+                out.push(Part { node: node, text: String() })
+            }
+            out[at].text.push_str(line)
+            out[at].text.push('\n')
+            if at > 0 and line == "\}" {
+                at = 0
+            }
+        }
+        return out
+    }
+
+    fn read(mut self, parts: List<Part>, text: String, around: Names, constants: Map<String, String>, names: Set<String>) {
+        // What's in a module can have come from any it imports.
+        let rest = self.node("{around.module_name}.")
+        for line in text.lines() {
+            if line.starts_with("import jrt.") {
+                let what = line[11..].copy()
+                let from = what[..what.find(".\{") ?? what.find(" as ") ?? what.len()].copy()
+                if let to = self.places.get("{from}.") {
+                    if not self.nodes[rest].calls.contains(to) {
+                        self.nodes[rest].calls.push(to)
+                    }
+                }
+            }
+        }
+        for p in parts {
+            var found = Node()
+            self.scan(p.text, around, constants, names, mut found)
+            let n = p.node
+            for c in found.calls {
+                if c != n and not self.nodes[n].calls.contains(c) {
+                    self.nodes[n].calls.push(c)
+                }
+            }
+            self.nodes[n].hooks.extend(found.hooks)
+            self.nodes[n].classes.extend(found.classes)
+        }
+    }
+
+    // Goes through the names in a piece of text.
+    fn scan(self, text: String, around: Names, constants: Map<String, String>, names: Set<String>, found: mut Node) {
+        var i: usize = 0
+        while i < text.len() {
+            let b = text.byte_at(i)
+            if b == b'/' and i + 1 < text.len() and text.byte_at(i + 1) == b'/' and (i == 0 or text.byte_at(i - 1) != b':') {
+                // The rest of the line is a comment.
+                while i < text.len() and text.byte_at(i) != b'\n' {
+                    i += 1
+                }
+                continue
+            }
+            if b == b'"' {
+                // A class can be named in a string. What a string has in braces is code, so it's read on.
+                let end = text[i + 1..].find("\"") ?? 0
+                let said = text[i + 1..i + 1 + end].copy()
+                if said.contains("/") and names.contains(said) and not found.classes.contains(said) {
+                    found.classes.push(said)
+                }
+                i += 1
+                continue
+            }
+            if not is_name_byte(b) {
+                i += 1
+                continue
+            }
+            let from = i
+            while i < text.len() and is_name_byte(text.byte_at(i)) {
+                i += 1
+            }
+            let name = text[from..i].copy()
+            if from > 0 and text.byte_at(from - 1) == b'.' {
+                var start = from - 1
+                while start > 0 and is_name_byte(text.byte_at(start - 1)) {
+                    start -= 1
+                }
+                let whose = text[start..from - 1].copy()
+                if whose == "hooks" or whose == "pausable" {
+                    if not found.hooks.contains(name) {
+                        found.hooks.push(name)
+                    }
+                } else if whose == "vm" and (name == MEMBERS or name == "pausable_member") {
+                    if not found.hooks.contains(MEMBERS) {
+                        found.hooks.push(String(MEMBERS))
+                    }
+                } else if let m = around.modules.find(whose) {
+                    self.add_call("{m}.{name}", mut found)
+                }
+                continue
+            }
+            if let class = constants.find(name) {
+                if not LISTS.any(|m| m == around.module_name) and not found.classes.contains(class) {
+                    found.classes.push(class.copy())
+                }
+            } else if let whole = around.names.find(name) {
+                self.add_call(whole.copy(), mut found)
+            } else {
+                self.add_call("{around.module_name}.{name}", mut found)
+            }
+        }
+    }
+
+    fn add_call(self, name: String, found: mut Node) {
+        if let to = self.places.get(name) {
+            if not found.calls.contains(to) {
+                found.calls.push(to)
+            }
+        }
+    }
+
+    /// Where the server starts, by its nodes.
+    pub fn roots(self) -> List<usize> {
+        var out: List<usize> = []
+        for (name, node) in self.places {
+            if ROOTS.any(|r| name.starts_with("{r}.")) {
+                out.push(node)
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// The node of a function, as `module.function`.
+    pub fn place(self, name: String) -> usize? {
+        return self.places.get(name)
+    }
+
+    /// What using `from` brings in that nothing used before did. `used` has those, and gets the new ones.
+    pub fn follow(self, from: List<usize>, used: mut List<bool>) -> Brought {
+        while used.len() < self.nodes.len() {
+            used.push(false)
+        }
+        var out = Brought()
+        var waiting = from.copy()
+        while let n = waiting.pop() {
+            if used[n] {
+                continue
+            }
+            used[n] = true
+            waiting.extend(self.nodes[n].calls)
+            out.hooks.extend(self.nodes[n].hooks)
+            out.classes.extend(self.nodes[n].classes)
+        }
+        return out
+    }
+}
+
+// What the names in a module's text mean.
+struct Names {
+    module_name: String
+    /// Modules it imports whole, by what it calls them.
+    modules: Map<String, String>
+    /// What it imports from others, by what it calls each, as `module.name`.
+    names: Map<String, String>
+}
+
+fn names_in(module_name: String, text: String) -> Names {
+    var out = Names { module_name: module_name.copy(), modules: Map(), names: Map() }
+    for line in text.lines() {
+        if line.starts_with("import jrt.") {
+            read_import(line[11..].copy(), mut out.names, mut out.modules)
+        }
+    }
+    return out
+}

@@ -1,0 +1,368 @@
+module jrt.log_records
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{double_value, long_value}
+import jrt.bundles.{contains_key, get_string}
+import jrt.classes.{DATE, DOUBLE, FLOAT, ILLEGAL_ARGUMENT_EXCEPTION, LEVEL, LOG_RECORD, NUMBER}
+import jrt.lang.{library_enum}
+import jrt.log_filters.{is_denied}
+import jrt.object.{text_of}
+import jrt.threads.{current_thread, thread_id}
+import jrt.times.{instant_millis, millis_of}
+import jrt.vm.{Vm, absent}
+
+// `java.util.logging`'s levels and records, and how a line gets to the server's log: as `[Name] text`, at
+// `ERROR`, `WARN` or `INFO`. The loggers are in `jrt.logging`, and what a plugin can hang on them in
+// `jrt.log_handlers`.
+
+pub const LEVELS: [(str, i32); 9] = [
+    ("OFF", 2147483647), ("SEVERE", 1000), ("WARNING", 900), ("INFO", 800), ("CONFIG", 700), ("FINE", 500),
+    ("FINER", 400), ("FINEST", 300), ("ALL", -2147483648),
+]
+pub const SEVERE: i32 = 1000
+pub const WARNING: i32 = 900
+pub const INFO: i32 = 800
+
+// `Level`.
+
+//@ java/util/logging/Level.*:Ljava/util/logging/Level;
+pub fn level(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let found = LEVELS.find(|l| name == l.0) else return try absent<Ref>(mut vm, "that java/util/logging/Level")
+    return library_enum(mut vm, LEVEL, found.1, name)
+}
+
+//@ java/util/logging/Level.parse(Ljava/lang/String;)Ljava/util/logging/Level;
+pub fn level_parse(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    if LEVELS.any(|l| text == l.0) {
+        return try level(mut vm, text)
+    }
+    let n = i32.parse(text) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Bad level \"{text}\"")
+    let known = LEVELS.find(|l| l.1 == n)
+    return library_enum(mut vm, LEVEL, n, if let k = known { String(k.0) } else { text })
+}
+
+//@ java/util/logging/Level.<init>(Ljava/lang/String;I)V
+pub fn level_init(vm: mut Vm, this: Ref, name: Ref, value: i32) ! Thrown {
+    try vm.not_null(name)
+    vm.put_r(this, 0, name)
+    vm.put_i(this, 0, value)
+}
+
+//@ java/util/logging/Level.getName()Ljava/lang/String;
+//@ java/util/logging/Level.getLocalizedName()Ljava/lang/String;
+//@ java/util/logging/Level.toString()Ljava/lang/String;
+pub fn level_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/logging/Level.intValue()I
+//@ java/util/logging/Level.hashCode()I
+pub fn level_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/util/logging/Level.equals(Ljava/lang/Object;)Z
+pub fn level_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let value = try vm.get_i(this, 0)
+    return vm.is_a(other, LEVEL) and vm.peek_i(other, 0) == value
+}
+
+/// Sends a line to the server's log, from the logger with this name. Paper's knows only three levels,
+/// and drops the rest.
+pub fn forward(vm: mut Vm, name: String, value: i32, text: String) ! Thrown {
+    let kind = match value {
+        SEVERE => "ERROR",
+        WARNING => "WARN",
+        INFO => "INFO",
+        _ => return,
+    }
+    try log_as(mut vm, kind, name, text)
+}
+
+/// Logs `text` for the logger called `name`, whatever kind of logger it is. The server's own have no name
+/// in front.
+pub fn log_as(vm: mut Vm, kind: str, name: String, text: String) ! Thrown {
+    if try is_denied(mut vm, kind, name, text) {
+        return
+    }
+    let is_servers = name.is_empty() or name == "Minecraft" or name.starts_with("net.minecraft.") or name.starts_with("com.mojang.")
+    vm.host.log(kind, if is_servers { text.copy() } else { "[{name}] {text}" })
+}
+
+// `LogRecord`. prims: when it was made, its number and its thread's.
+
+pub const RECORD_LEVEL: usize = 0
+pub const RECORD_MESSAGE: usize = 1
+pub const RECORD_LOGGER: usize = 2
+pub const RECORD_VALUES: usize = 3
+pub const RECORD_THROWN: usize = 4
+/// The class and the method it comes from, where the plugin said so. Java finds out from the stack.
+pub const RECORD_CLASS: usize = 5
+pub const RECORD_METHOD: usize = 6
+pub const RECORD_BUNDLE: usize = 7
+pub const RECORD_BUNDLE_NAME: usize = 8
+pub const MILLIS: usize = 0
+pub const SEQUENCE: usize = 1
+pub const THREAD_NUMBER: usize = 2
+
+//@ java/util/logging/LogRecord.<init>(Ljava/util/logging/Level;Ljava/lang/String;)V
+pub fn record_init(vm: mut Vm, this: Ref, at: Ref, message: Ref) ! Thrown {
+    try vm.not_null(at)
+    vm.put_r(this, RECORD_LEVEL, at)
+    vm.put_r(this, RECORD_MESSAGE, message)
+    let now = vm.now_millis()
+    vm.put_l(this, MILLIS, now)
+    let holder = vm.single(LOG_RECORD)
+    let number = vm.peek_l(holder, SEQUENCE)
+    vm.put_l(holder, SEQUENCE, number + 1)
+    vm.put_l(this, SEQUENCE, number)
+    let id = try thread_id(vm, current_thread(mut vm))
+    vm.put_l(this, THREAD_NUMBER, id)
+}
+
+/// A record of a line at the level `at`, which isn't null.
+pub fn new_record(vm: mut Vm, at: Ref, message: Ref) -> Ref {
+    let o = vm.new_object(LOG_RECORD)
+    if let err(_) = record_init(mut vm, o, at, message) {}
+    return o
+}
+
+//@ java/util/logging/LogRecord.getLevel()Ljava/util/logging/Level;
+pub fn record_level(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_LEVEL)
+}
+
+//@ java/util/logging/LogRecord.setLevel(Ljava/util/logging/Level;)V
+pub fn set_record_level(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    try vm.set_r(this, RECORD_LEVEL, to)
+}
+
+//@ java/util/logging/LogRecord.getMessage()Ljava/lang/String;
+pub fn record_message(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_MESSAGE)
+}
+
+//@ java/util/logging/LogRecord.setMessage(Ljava/lang/String;)V
+pub fn set_record_message(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_MESSAGE, to)
+}
+
+//@ java/util/logging/LogRecord.getLoggerName()Ljava/lang/String;
+pub fn record_logger(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_LOGGER)
+}
+
+//@ java/util/logging/LogRecord.setLoggerName(Ljava/lang/String;)V
+pub fn set_record_logger(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_LOGGER, to)
+}
+
+//@ java/util/logging/LogRecord.getParameters()[Ljava/lang/Object;
+pub fn record_values(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_VALUES)
+}
+
+//@ java/util/logging/LogRecord.setParameters([Ljava/lang/Object;)V
+pub fn set_record_values(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_VALUES, to)
+}
+
+//@ java/util/logging/LogRecord.getThrown()Ljava/lang/Throwable;
+pub fn record_thrown(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_THROWN)
+}
+
+//@ java/util/logging/LogRecord.setThrown(Ljava/lang/Throwable;)V
+pub fn set_record_thrown(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_THROWN, to)
+}
+
+//@ java/util/logging/LogRecord.getSourceClassName()Ljava/lang/String;
+pub fn record_class(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_CLASS)
+}
+
+//@ java/util/logging/LogRecord.setSourceClassName(Ljava/lang/String;)V
+pub fn set_record_class(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_CLASS, to)
+}
+
+//@ java/util/logging/LogRecord.getSourceMethodName()Ljava/lang/String;
+pub fn record_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_METHOD)
+}
+
+//@ java/util/logging/LogRecord.setSourceMethodName(Ljava/lang/String;)V
+pub fn set_record_method(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_METHOD, to)
+}
+
+//@ java/util/logging/LogRecord.getResourceBundle()Ljava/util/ResourceBundle;
+pub fn record_bundle(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_BUNDLE)
+}
+
+//@ java/util/logging/LogRecord.setResourceBundle(Ljava/util/ResourceBundle;)V
+pub fn set_record_bundle(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_BUNDLE, to)
+}
+
+//@ java/util/logging/LogRecord.getResourceBundleName()Ljava/lang/String;
+pub fn record_bundle_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, RECORD_BUNDLE_NAME)
+}
+
+//@ java/util/logging/LogRecord.setResourceBundleName(Ljava/lang/String;)V
+pub fn set_record_bundle_name(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, RECORD_BUNDLE_NAME, to)
+}
+
+//@ java/util/logging/LogRecord.getMillis()J
+pub fn record_millis(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, MILLIS)
+}
+
+//@ java/util/logging/LogRecord.setMillis(J)V
+pub fn set_record_millis(vm: mut Vm, this: Ref, to: i64) ! Thrown {
+    try vm.set_l(this, MILLIS, to)
+}
+
+//@ java/util/logging/LogRecord.getInstant()Ljava/time/Instant;
+pub fn record_instant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let millis = try vm.get_l(this, MILLIS)
+    return instant_millis(mut vm, millis)
+}
+
+//@ java/util/logging/LogRecord.setInstant(Ljava/time/Instant;)V
+pub fn set_record_instant(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let millis = try millis_of(mut vm, to)
+    try vm.set_l(this, MILLIS, millis)
+}
+
+//@ java/util/logging/LogRecord.getSequenceNumber()J
+pub fn record_number(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, SEQUENCE)
+}
+
+//@ java/util/logging/LogRecord.setSequenceNumber(J)V
+pub fn set_record_number(vm: mut Vm, this: Ref, to: i64) ! Thrown {
+    try vm.set_l(this, SEQUENCE, to)
+}
+
+//@ java/util/logging/LogRecord.getLongThreadID()J
+pub fn record_long_thread(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, THREAD_NUMBER)
+}
+
+//@ java/util/logging/LogRecord.setLongThreadID(J)Ljava/util/logging/LogRecord;
+pub fn set_record_long_thread(vm: mut Vm, this: Ref, to: i64) -> Ref ! Thrown {
+    try vm.set_l(this, THREAD_NUMBER, to)
+    return this
+}
+
+//@ java/util/logging/LogRecord.getThreadID()I
+pub fn record_thread(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try vm.get_l(this, THREAD_NUMBER))
+}
+
+//@ java/util/logging/LogRecord.setThreadID(I)V
+pub fn set_record_thread(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try vm.set_l(this, THREAD_NUMBER, i64(to))
+}
+
+/// What a message says once its values are in it, and once `bundle` has been asked for it.
+pub fn message_text(vm: mut Vm, message: Ref, values: Ref, bundle: Ref) -> String ! Thrown {
+    if message == NULL {
+        return "null"
+    }
+    var pattern = try vm.text(message)
+    if bundle != NULL {
+        if try contains_key(mut vm, bundle, message) {
+            pattern = try vm.text(try get_string(mut vm, bundle, message))
+        }
+    }
+    if values == NULL {
+        return pattern
+    }
+    var all: List<Ref> = []
+    for i in 0..try vm.array_length(values) {
+        all.push(try vm.load_r(values, i))
+    }
+    return if all.is_empty() { pattern } else { try filled(mut vm, pattern, all) }
+}
+
+// `MessageFormat`'s `{0}`, which only a message that has one goes through. A broken one is logged
+// as it is.
+fn filled(vm: mut Vm, pattern: String, values: List<Ref>) -> String ! Thrown {
+    if not ["\{0", "\{1", "\{2", "\{3", "\{4", "\{5", "\{6", "\{7", "\{8", "\{9"].any(|h| pattern.contains(h)) {
+        return pattern.copy()
+    }
+    var out = String()
+    var name = String()
+    var is_inside = false
+    var is_quoted = false
+    var was_quote = false
+    for r in pattern.runes() {
+        if is_inside {
+            if r == '\}' {
+                if name.contains(",") {
+                    return try absent<String>(mut vm, "a format such as \{0,number\} in a log message")
+                }
+                let n = usize.parse(name.trim()) else return pattern.copy()
+                if n < values.len() {
+                    out.push_str(try value_text(mut vm, values[n]))
+                } else {
+                    out.push_str("\{{n}\}")
+                }
+                is_inside = false
+            } else {
+                name.push(r)
+            }
+            continue
+        }
+        if r == '\'' {
+            if was_quote {
+                out.push('\'')
+            }
+            was_quote = not was_quote
+            is_quoted = not is_quoted
+            continue
+        }
+        was_quote = false
+        if r == '\{' and not is_quoted {
+            is_inside = true
+            name.clear()
+        } else {
+            out.push(r)
+        }
+    }
+    return if is_inside { pattern.copy() } else { out }
+}
+
+// A number has commas between its thousands and at most three digits after the point.
+fn value_text(vm: mut Vm, o: Ref) -> String ! Thrown {
+    if vm.is_a(o, DATE) {
+        return try absent<String>(mut vm, "a java/util/Date in a log message's \{0\}")
+    }
+    if not vm.is_a(o, NUMBER) {
+        return try text_of(mut vm, o)
+    }
+    let class = try vm.class_of(o)
+    if class != DOUBLE and class != FLOAT {
+        return "{try long_value(vm, o):,}"
+    }
+    let v = try double_value(vm, o)
+    if v.is_nan() {
+        return "NaN"
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "\u{221E}" } else { "-\u{221E}" }
+    }
+    var text = "{v:,.3}"
+    while text.ends_with("0") {
+        text.truncate(text.len() - 1)
+    }
+    return text.trim_suffix(".").copy()
+}

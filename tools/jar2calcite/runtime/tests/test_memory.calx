@@ -3,26 +3,38 @@
 // the start of each pass `clean` with the references in its locals.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.bitsets
+import jrt.blocking
 import jrt.builder.{joiner_length, joiner_to_string}
-import jrt.classes.{ARRAY_LIST, BYTE_ARRAY, HASH_MAP, OBJECT, OBJECT_ARRAY, OUT_OF_MEMORY_ERROR, STACK_OVERFLOW_ERROR}
+import jrt.classes.{ARRAY_LIST, BIT_SET, BYTE_ARRAY, COMPLETABLE_FUTURE, HASH_MAP, LINKED_BLOCKING_QUEUE, OBJECT, OBJECT_ARRAY, OLD_VECTOR, OUT_OF_MEMORY_ERROR, PACKAGE, REFERENCE_QUEUE, SOFT_REFERENCE, STACK_OVERFLOW_ERROR, THREAD, WEAK_HASH_MAP, WEAK_REFERENCE}
+import jrt.futures
+import jrt.hashtables
+import jrt.jobs
 import jrt.lists
 import jrt.maps
 import jrt.net
 import jrt.object.{box_int, hash_of, new_table, table_get, table_put, table_remove, text_of}
 import jrt.queues
+import jrt.references
 import jrt.sets
+import jrt.threads
 import jrt.trees
+import jrt.vectors
 import jrt.vm.{Vm}
 
 const MIB: usize = 1048576
 
 fn main() {
-    // These two have a limit, so they come before anything else has made WebAssembly's memory grow.
+    // These have a limit, so they come before anything else has made WebAssembly's memory grow.
     no_more_memory()
     too_much_at_once()
+    what_grows_without_end()
     one_call()
     what_a_loop_keeps()
-    a_task_that_starts_again()
+    stopped_jobs()
+    a_job_on_top()
+    how_deep_a_job_is()
+    weak_in_a_loop()
     many_calls()
     large_arrays()
     sizes_that_differ()
@@ -97,31 +109,291 @@ fn what_a_loop_keeps() {
     vm.release(box)
 }
 
-fn a_task_that_starts_again() {
+// Threads that stop in the middle. Each function below is what the converter writes for a method of
+// the plugin's that can: it counts how deep it is and what's older than it, then takes its frame back,
+// and each reference it has is in its frame while it waits.
+
+fn with_threads() -> Vm {
     var vm = start()
-    let kept = vm.new_refs(OBJECT_ARRAY, 1)!
-    let word = vm.new_text("before")
-    vm.store_r(kept, 0, word)!
-    vm.keep(kept)
-    for i in 0..5000 {
-        _ = box_int(mut vm, i + 1000)
+    // A `Package` has its name, and here what it made as well.
+    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.hooks.run = run
+    vm.pausable.run = run
+    return vm
+}
+
+fn run(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try threads.thread_run(mut vm, o)
+        return
     }
-    vm.collect()
-    let there = vm.live_count()
-    let was = vm.save()
+    let name = try vm.text(vm.peek_r(o, 0))
+    if name == "gather" {
+        try gather(mut vm, o)
+    } else {
+        try dig(mut vm, o, i32.parse(name)!)
+    }
+}
+
+// Starts a thread on one of them. Gives what it runs, which stays until it's let go, and the thread.
+fn begin(vm: mut Vm, what: str) -> (Ref, Ref) {
+    let o = vm.new_object(PACKAGE)
+    let name = vm.new_text(String(what))
+    vm.put_r(o, 0, name)
+    vm.keep(o)
+    let t = vm.new_object(THREAD)
+    threads.thread_init_both(mut vm, t, o, name)!
+    threads.thread_start(mut vm, t)!
+    return (o, t)
+}
+
+fn next_tick(vm: mut Vm) {
+    vm.host.clock += 50
+    let now = vm.host.now_millis()
+    jobs.run_due(mut vm, now)
+}
+
+const PASSES: i32 = 12
+const GATHER: i32 = 1
+
+// for (int i = 0; i < 12; i++) { String word = "word " + i; Thread.sleep(50); all.add(word); }
+// with some garbage in each pass, in a `synchronized` block whose object nothing else has.
+fn gather(vm: mut Vm, o: Ref) ! Thrown {
     let since = vm.began()
-    for i in 0..300000 {
-        if vm.is_full() {
-            vm.clean(since, [])
-        }
-        let list = new_list_of(mut vm, i)!
-        vm.store_r(kept, 0, list)!
+    var this = o
+    var all = NULL
+    var word = NULL
+    var lock = NULL
+    var i: i32 = 0
+    var waits = false
+    if vm.goes_on() {
+        let f = try vm.frame(GATHER)
+        this = f.refs[0]
+        all = f.refs[1]
+        word = f.refs[2]
+        i = i32.wrap(f.prims[0])
+        // Not where the collector looks: it has to find this one among the job's monitors.
+        lock = Ref { id: u32.wrap(f.prims[1]) }
+        waits = true
+    } else {
+        all = try vm.create(ARRAY_LIST)
+        lists.init(mut vm, all)
+        lock = try vm.new_refs(OBJECT_ARRAY, 1)
+        let text = vm.new_text("locked")
+        try vm.store_r(lock, 0, text)
+        try jobs.enter(mut vm, lock)
     }
-    vm.restore(was)
-    assert(vm.live_count() == there and vm.load_r(kept, 0)! == word and vm.text(word)! == "before", "it finds what it began with")
-    let list = new_list_of(mut vm, 12345)!
+    while i < PASSES {
+        if not waits {
+            let there = vm.live_count()
+            for n in 0..50 {
+                _ = try new_list_of(mut vm, 1000 + n)
+            }
+            vm.clean(since, [this, all, word])
+            assert(vm.live_count() <= there, "what a pass made is gone after it")
+            word = try vm.join("word {i}")
+            // So much that what runs the thread collects as soon as it stops.
+            for _ in 0..3 {
+                _ = try vm.new_bytes(BYTE_ARRAY, 6291456)
+            }
+        }
+        waits = false
+        if let err(e) = threads.thread_sleep(mut vm, 50) {
+            fail vm.leave(e, GATHER, [this, all, word], [i64(i), i64(lock.id)])
+        }
+        // It's behind a wait now, so what it has counts as older.
+        for n in 0..50 {
+            _ = try new_list_of(mut vm, 1000 + n)
+        }
+        vm.clean(since, [this, all, word])
+        _ = try lists.add(mut vm, all, word)
+        i += 1
+    }
+    let text = try vm.load_r(lock, 0)
+    assert((try vm.text(text)) == "locked", "its monitor's object is still that")
+    try jobs.exit(mut vm, lock)
+    vm.put_r(this, 1, all)
+}
+
+fn check_gathered(vm: mut Vm, o: Ref) {
+    var want: List<String> = []
+    for i in 0..PASSES {
+        want.push("word {i}")
+    }
+    let all = vm.peek_r(o, 1)
+    let got = text_of(mut vm, all)!
+    assert(got == "[{want.join(", ")}]", "it has {got}")
+}
+
+fn stopped_jobs() {
+    var vm = with_threads()
+    var before: usize = 0
+    for round in 0..3i32 {
+        var all: List<Ref> = []
+        for _ in 0..3 {
+            let (o, _) = begin(mut vm, "gather")
+            all.push(o)
+        }
+        for n in 0..PASSES + 2 {
+            next_tick(mut vm)
+            // The first tick is 50 ms after they started.
+            assert(vm.stopped.len() == (if n < PASSES - 1 { 3 } else { 0 }), "{vm.stopped.len()} threads wait after tick {n}")
+            assert(not vm.is_full(), "the queue has collected")
+            // A listener's loop, while the threads stand still.
+            let since = vm.began()
+            let mine = vm.new_text("mine")
+            for i in 0..100 {
+                _ = new_list_of(mut vm, 1000 + i)!
+            }
+            let there = vm.live_count()
+            vm.clean(since, [mine])
+            assert(vm.live_count() == there - 200 and vm.text(mine)! == "mine", "it frees what it made and no more")
+            // Nor does the end of the call free what they have.
+            if n % 2 == round % 2 {
+                vm.collect()
+            } else {
+                vm.tidy()
+            }
+        }
+        for o in all {
+            check_gathered(mut vm, o)
+            vm.release(o)
+        }
+        vm.collect()
+        if round == 1 {
+            before = vm.live_count()
+        }
+    }
+    assert(vm.live_count() == before and vm.waits.taken.is_empty(), "nothing's left of them: {before} objects, then {vm.live_count()}")
+}
+
+// The server's thread can't stop, so a thread it waits for runs on top of it, collecting too.
+fn a_job_on_top() {
+    var vm = with_threads()
+    let since = vm.began()
+    let mine = vm.new_text("the server's")
+    let (first, one) = begin(mut vm, "gather")
+    let (second, other) = begin(mut vm, "gather")
+    next_tick(mut vm)
+    let newer = vm.new_text("and since")
+    threads.thread_join(mut vm, one)!
+    assert(vm.text(mine)! == "the server's" and vm.text(newer)! == "and since", "what the server's thread has is still there")
+    check_gathered(mut vm, first)
+    vm.clean(since, [mine, one, other])
+    threads.thread_join(mut vm, other)!
+    check_gathered(mut vm, second)
+    assert(vm.text(mine)! == "the server's", "also when both collect")
+}
+
+const DIG: i32 = 2
+const DEEP: u32 = 1000
+
+// Calls itself until `n` is 0, where it sleeps. On its way out it tells how deep it is.
+fn dig(vm: mut Vm, o: Ref, many: i32) ! Thrown {
+    let deep = try vm.deeper(DEEP)
+    var this = o
+    var n = many
+    if vm.goes_on() {
+        let f = try vm.frame(DIG)
+        this = f.refs[0]
+        n = i32.wrap(f.prims[0])
+    }
+    var how: Thrown? = none
+    if n > 0 {
+        if let err(e) = dig(mut vm, this, n - 1) {
+            how = some(e)
+        }
+    } else if let err(e) = threads.thread_sleep(mut vm, 100) {
+        how = some(e)
+    }
+    if let e = how {
+        fail vm.leave(e, DIG, [this], [i64(n)])
+    }
+    assert(vm.how_deep() == deep, "a call leaves it as deep as it was")
+    vm.host.done.push("{deep}")
+    vm.back(deep - DEEP)
+}
+
+fn how_deep_a_job_is() {
+    var vm = with_threads()
+    vm.host.done.clear()
+    // It begins on top of a call that's 20,000 deep, and goes on by itself.
+    _ = vm.deeper(20000)!
+    let (_, t) = begin(mut vm, "3")
+    threads.thread_join_for(mut vm, t, 10)!
+    assert(vm.how_deep() == 20000 and vm.stopped.len() == 1, "the call is as deep as before it")
+    vm.back(0)
+    vm.host.clock += 100
+    next_tick(mut vm)
+    assert(vm.host.done.join(" ") == "4000 3000 2000 1000", "each method is as deep as it is now: {vm.host.done}")
+    assert(vm.how_deep() == 0 and not threads.thread_is_alive(vm, t)!, "and all the way back at the end")
+
+    // One that needs 41,000 doesn't go on where there are only 35,536 left.
+    vm.stack_limit = 65536
+    vm.host.done.clear()
+    let (_, big) = begin(mut vm, "40")
+    next_tick(mut vm)
+    assert(vm.stopped.len() == 1 and vm.how_deep() == 0, "it waits")
+    _ = vm.deeper(30000)!
+    threads.thread_join_for(mut vm, big, 1000)!
+    assert(threads.thread_is_alive(vm, big)! and vm.how_deep() == 30000, "it still does when its time has come")
+    vm.back(20000)
+    threads.thread_join_for(mut vm, big, 1000)!
+    assert(not threads.thread_is_alive(vm, big)! and vm.how_deep() == 20000, "and goes on where there's room")
+    assert(vm.host.done.len() == 41 and vm.host.done[0] == "61000", "from there: {vm.host.done}")
+
+    // One that goes too deep gets Java's error, and the next has all of the stack again.
+    vm.back(0)
+    vm.host.done.clear()
+    let (_, deeper) = begin(mut vm, "70")
+    let (_, small) = begin(mut vm, "1")
+    next_tick(mut vm)
+    vm.host.clock += 3000
+    next_tick(mut vm)
+    assert(not threads.thread_is_alive(vm, deeper)! and not threads.thread_is_alive(vm, small)!, "both are over")
+    let told = vm.host.done.copy()
+    assert(told.len() == 3 and told[0].contains("Exception in thread \"70\" java.lang.StackOverflowError") and told[1..] == ["2000", "1000"], "{told}")
+}
+
+// What only a weak map or reference has goes in a loop's collection too, but not if it's older.
+fn weak_in_a_loop() {
+    var vm = start()
+    let seen = vm.new_object(WEAK_HASH_MAP)
+    hashtables.weak_init(mut vm, seen)
+    vm.keep(seen)
+    let queue = vm.new_object(REFERENCE_QUEUE)
+    references.queue_init(mut vm, queue)
+    vm.keep(queue)
+    let one = box_int(mut vm, 1)
+    let older = vm.new_text("older")
+    _ = (vm.hooks.map_put)(mut vm, seen, older, one)!
+    let since = vm.began()
+    let held = vm.new_text("held")
+    _ = (vm.hooks.map_put)(mut vm, seen, held, one)!
+    for i in 0..10 {
+        let lost = vm.new_text("lost {i}")
+        _ = (vm.hooks.map_put)(mut vm, seen, lost, one)!
+    }
+    let lone = vm.new_text("lone")
+    let weak = vm.new_object(WEAK_REFERENCE)
+    references.init_queue(mut vm, weak, lone, queue)
+    let also = vm.new_text("also")
+    let soft = vm.new_object(SOFT_REFERENCE)
+    references.init(mut vm, soft, also)
+    vm.keep(weak)
+    vm.keep(soft)
+    vm.clean(since, [held])
+    assert((vm.hooks.map_size)(mut vm, seen)! == 2 and (vm.hooks.has_key)(mut vm, seen, older)! != 0 and (vm.hooks.has_key)(mut vm, seen, held)! != 0, "ten keys are gone from it")
+    assert(references.get(vm, weak)! == NULL and references.poll(mut vm, queue)! == weak, "and so is what the reference had")
+    assert(references.get(vm, soft)! == also and vm.text(also)! == "also", "a soft one keeps what it has")
     vm.collect()
-    assert(vm.live_count() == there and vm.class_at(list) != ARRAY_LIST, "and goes on as before")
+    assert((vm.hooks.map_size)(mut vm, seen)! == 0 and references.get(vm, soft)! == also, "the others go when the call is over")
+    // Until there's no memory left, which it finds out as it collects.
+    vm.memory_limit = 1
+    vm.collect()
+    assert(references.get(vm, soft)! == also, "until memory runs out")
+    vm.collect()
+    assert(references.get(vm, soft)! == NULL, "and then it lets go")
 }
 
 // 200,000 objects that stay, 1,000 a tick, among five times as many that don't.
@@ -286,6 +558,69 @@ fn too_much_at_once() {
     }
     assert(why == some(Thrown.OutOfMemory), "and a list that does")
     _ = vm.new_text("it goes on")
+}
+
+fn check_out(vm: mut Vm, what: str, why: Thrown?) {
+    let e = why ?? panic("{what} has room")
+    assert(thrown_by(mut vm, e) == OUT_OF_MEMORY_ERROR, "{what} throws Java's error")
+}
+
+// Sets of bits, vectors, queues between threads and what waits for a future.
+fn what_grows_without_end() {
+    var vm = start()
+    vm.memory_limit = 32 * MIB
+    let bits = vm.new_object(BIT_SET)
+    bitsets.init(mut vm, bits)
+    var why: Thrown? = none
+    if let err(e) = bitsets.set(mut vm, bits, 2147483646) {
+        why = some(e)
+    }
+    check_out(mut vm, "a bit past 256 MiB", why)
+    why = none
+    if let err(e) = bitsets.init_sized(mut vm, bits, 2147483647) {
+        why = some(e)
+    }
+    check_out(mut vm, "a set as large", why)
+    let v = vm.new_object(OLD_VECTOR)
+    vectors.init(mut vm, v)
+    why = none
+    if let err(e) = vectors.set_size(mut vm, v, 2147483647) {
+        why = some(e)
+    }
+    check_out(mut vm, "a vector of 8 GiB", why)
+    assert(lists.size(mut vm, v)! == 0, "which is as it was")
+
+    let q = vm.new_object(LINKED_BLOCKING_QUEUE)
+    blocking.init(mut vm, q)!
+    why = none
+    while why == none {
+        if let err(e) = blocking.offer(mut vm, q, v) {
+            why = some(e)
+        }
+    }
+    check_out(mut vm, "a queue", why)
+    vm.collect()
+
+    // Each of these is a few objects, which the queue's array has made way for.
+    let f = vm.new_object(COMPLETABLE_FUTURE)
+    futures.future_init(mut vm, f)
+    vm.keep(f)
+    let work = vm.new_object(PACKAGE)
+    vm.keep(work)
+    let since = vm.began()
+    why = none
+    while why == none {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        if let err(e) = futures.then_run(mut vm, f, work) {
+            why = some(e)
+        }
+    }
+    check_out(mut vm, "a future that never comes", why)
+    vm.release(f)
+    vm.collect()
+    _ = new_list_of(mut vm, 1)!
 }
 
 // Java's lists don't look for one that's in itself by way of another.

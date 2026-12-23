@@ -2,7 +2,7 @@ module jrt.lang
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{box_text}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_STORE_EXCEPTION, CLASS_CAST_EXCEPTION, CLONEABLE, CLONE_NOT_SUPPORTED_EXCEPTION, ENUM, FIRST_PLUGIN_CLASS, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOG_STREAM, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, NUMBER, RUNTIME, SYSTEM}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_STORE_EXCEPTION, CLASS_CAST_EXCEPTION, CLONEABLE, CLONE_NOT_SUPPORTED_EXCEPTION, ENUM, FIRST_PLUGIN_CLASS, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOG_STREAM, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, NUMBER}
 import jrt.data.{Data}
 import jrt.mirrors.{elements}
 import jrt.object.{hash_of, identity_hash, is_same, same, text_of}
@@ -38,13 +38,6 @@ pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return made
 }
 
-/// Nothing can be waiting, since a plugin has one thread and `wait` isn't there.
-//@ java/lang/Object.notify()V
-//@ java/lang/Object.notifyAll()V
-pub fn wake(vm: Vm, this: Ref) ! Thrown {
-    try vm.not_null(this)
-}
-
 // `Objects`.
 
 //@ java/util/Objects.requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;
@@ -64,9 +57,10 @@ pub fn require_or(vm: mut Vm, o: Ref, message: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/Objects.requireNonNull(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;
+//~ pausable
 pub fn require_or_supply(vm: mut Vm, o: Ref, message: Ref) -> Ref ! Thrown {
     if o == NULL {
-        let text = if message == NULL { NULL } else { try (vm.hooks.supply)(mut vm, message) }
+        let text = if message == NULL { NULL } else { try (vm.pausable.supply)(mut vm, message) }
         return try require_or(mut vm, o, text)
     }
     return o
@@ -82,13 +76,14 @@ pub fn require_else(vm: mut Vm, o: Ref, other: Ref) -> Ref ! Thrown {
 }
 
 //@ java/util/Objects.requireNonNullElseGet(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;
+//~ pausable
 pub fn require_else_get(vm: mut Vm, o: Ref, supplier: Ref) -> Ref ! Thrown {
     if o != NULL {
         return o
     }
     let name = vm.new_text("supplier")
     _ = try require_or(mut vm, supplier, name)
-    let made = try (vm.hooks.supply)(mut vm, supplier)
+    let made = try (vm.pausable.supply)(mut vm, supplier)
     let what = vm.new_text("supplier.get()")
     return try require_or(mut vm, made, what)
 }
@@ -211,7 +206,7 @@ pub fn enum_hash(this: Ref) -> i32 {
 
 // The enum itself, for a constant with a body of its own, whose class extends it. `above` has no
 // order, so this goes by which of the two is what.
-fn enum_class(vm: Vm, o: Ref) -> i32 ! Thrown {
+pub fn enum_class(vm: Vm, o: Ref) -> i32 ! Thrown {
     let class = try vm.class_of(o)
     let name = vm.classes[usize.wrap(class)].name.copy()
     let dollar = name.find_last("$") else return class
@@ -254,7 +249,7 @@ pub fn all_constants(vm: mut Vm, class: i32) -> List<Ref>? ! Thrown {
         return some(try elements(vm, array))
     }
     let made = enum_constants(vm, class)
-    if not made.is_empty() {
+    if not made.is_empty() and not is_made_singly(vm, class, vm.peek_i(made[0], 0)) {
         return some(made)
     }
     let set_up = vm.set_up
@@ -262,6 +257,15 @@ pub fn all_constants(vm: mut Vm, class: i32) -> List<Ref>? ! Thrown {
         return none
     }
     return some(enum_constants(vm, class))
+}
+
+// Whether `library_enum` made this constant, so others of its enum may not be there yet.
+fn is_made_singly(vm: Vm, class: i32, ordinal: i32) -> bool {
+    let holder = vm.singles.get(ENUM) ?? NULL
+    if let Table(t) = vm.objects[holder.page()].value[holder.slot()].data {
+        return t.first(class * 4099 + ordinal) >= 0
+    }
+    return false
 }
 
 /// The constants a class has made, in their order. Nothing else can make one, so every object of
@@ -721,12 +725,12 @@ pub fn e() -> f64 {
 
 //@ java/lang/System.currentTimeMillis()J
 pub fn now_millis(vm: Vm) -> i64 {
-    return vm.host.now_millis()
+    return vm.now_millis()
 }
 
 //@ java/lang/System.nanoTime()J
 pub fn now_nanos(vm: Vm) -> i64 {
-    return vm.host.now_millis() * 1000000
+    return vm.now_nanos()
 }
 
 //@ java/lang/System.identityHashCode(Ljava/lang/Object;)I
@@ -742,98 +746,6 @@ pub fn line_separator(vm: mut Vm) -> Ref {
 /// A hint, which the machine follows by itself between calls.
 //@ java/lang/System.gc()V
 pub fn gc() {
-}
-
-/// A plugin can't see the server's environment, so nothing is set.
-//@ java/lang/System.getenv(Ljava/lang/String;)Ljava/lang/String;
-pub fn get_env(vm: Vm, name: Ref) -> Ref ! Thrown {
-    try vm.not_null(name)
-    return NULL
-}
-
-// What a plugin's Java 25 says it is on a Linux server.
-fn property(name: String) -> str? {
-    let value = match name {
-        "java.version" => "25.0.1",
-        "java.specification.version" | "java.vm.specification.version" => "25",
-        "java.class.version" => "69.0",
-        "java.vendor" | "java.vm.vendor" => "Calcite",
-        "java.vm.name" => "Calcite",
-        "java.io.tmpdir" => "/tmp",
-        "os.name" => "Linux",
-        "os.arch" => "amd64",
-        "os.version" => "unknown",
-        "file.separator" => "/",
-        "path.separator" => ":",
-        "line.separator" => "\n",
-        "user.dir" => ".",
-        "file.encoding" | "native.encoding" | "sun.jnu.encoding" | "stdout.encoding" => "UTF-8",
-        "user.language" => "en",
-        _ => return none,
-    }
-    return some(value)
-}
-
-fn check_property_name(vm: mut Vm, name: Ref) -> String ! Thrown {
-    if name == NULL {
-        fail vm.raise(NULL_POINTER_EXCEPTION, "key can't be null")
-    }
-    let text = try vm.text(name)
-    if text.is_empty() {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "key can't be empty")
-    }
-    return text
-}
-
-// The ones the plugin set, as a name and then its value.
-fn set_properties(vm: mut Vm) -> List<Ref> {
-    let holder = vm.single(SYSTEM)
-    if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
-        return xs.copy()
-    }
-    return []
-}
-
-//@ java/lang/System.getProperty(Ljava/lang/String;)Ljava/lang/String;
-pub fn get_property(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    let text = try check_property_name(mut vm, name)
-    let given = set_properties(mut vm)
-    var i: usize = 0
-    while i < given.len() {
-        if (try vm.text(given[i])) == text {
-            return given[i + 1]
-        }
-        i += 2
-    }
-    let value = property(text) else return NULL
-    return vm.new_text(String(value))
-}
-
-//@ java/lang/System.getProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
-pub fn get_property_or(vm: mut Vm, name: Ref, other: Ref) -> Ref ! Thrown {
-    let had = try get_property(mut vm, name)
-    return if had == NULL { other } else { had }
-}
-
-//@ java/lang/System.setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
-pub fn set_property(vm: mut Vm, name: Ref, value: Ref) -> Ref ! Thrown {
-    let before = try get_property(mut vm, name)
-    try vm.not_null(value)
-    let text = try vm.text(name)
-    var given = set_properties(mut vm)
-    var i: usize = 0
-    while i < given.len() and (try vm.text(given[i])) != text {
-        i += 2
-    }
-    if i < given.len() {
-        given[i + 1] = value
-    } else {
-        given.push(name)
-        given.push(value)
-    }
-    let holder = vm.single(SYSTEM)
-    vm.set_data(holder, Data.Refs(given))
-    return before
 }
 
 // `System.arraycopy`.
@@ -1096,36 +1008,33 @@ pub fn flush(vm: Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
 }
 
-// `Runtime`.
-
-//@ java/lang/Runtime.getRuntime()Ljava/lang/Runtime;
-pub fn get_runtime(vm: mut Vm) -> Ref {
-    return vm.single(RUNTIME)
-}
-
-/// A plugin runs on one thread, however many the server has.
-//@ java/lang/Runtime.availableProcessors()I
-pub fn processors(vm: Vm, this: Ref) -> i32 ! Thrown {
-    try vm.not_null(this)
-    return 1
-}
-
-/// The most memory a plugin can have.
-//@ java/lang/Runtime.maxMemory()J
-pub fn max_memory(vm: Vm, this: Ref) -> i64 ! Thrown {
-    try vm.not_null(this)
-    return 268435456
-}
-
-//@ java/lang/Runtime.gc()V
-pub fn runtime_gc(vm: Vm, this: Ref) ! Thrown {
-    try vm.not_null(this)
-}
-
 /// A box's text, or any other object's, for what formats a number in its own way first.
 pub fn plain_text(vm: mut Vm, o: Ref) -> String ! Thrown {
     if vm.is_a(o, NUMBER) {
         return try box_text(vm, o)
     }
     return try text_of(mut vm, o)
+}
+
+// `EventObject`, which a plugin's own events outside the server's extend.
+
+//@ java/util/EventObject.<init>(Ljava/lang/Object;)V
+pub fn event_init(vm: mut Vm, this: Ref, source: Ref) ! Thrown {
+    if source == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "null source")
+    }
+    vm.put_r(this, 0, source)
+}
+
+//@ java/util/EventObject.getSource()Ljava/lang/Object;
+pub fn event_source(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/EventObject.toString()Ljava/lang/String;
+pub fn describe_event(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = vm.class_name(try vm.class_of(this))
+    let from = vm.peek_r(this, 0)
+    let source = try text_of(mut vm, from)
+    return vm.new_text("{name}[source={source}]")
 }

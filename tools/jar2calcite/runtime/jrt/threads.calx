@@ -1,388 +1,36 @@
 module jrt.threads
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_LIST, CANCELLATION_EXCEPTION, COMPLETABLE_FUTURE, COMPLETION, COMPLETION_EXCEPTION, EXECUTION_EXCEPTION, FUTURE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_MONITOR_STATE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ILLEGAL_THREAD_STATE_EXCEPTION, JOB, JOBS, NULL_POINTER_EXCEPTION, POOL_WORKER, READ_LOCK, REJECTED_EXECUTION_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, STACK_TRACE_ARRAY, THREAD, THREAD_LOCAL, THREAD_POOL_EXECUTOR, TIMEOUT_EXCEPTION, WRITE_LOCK}
-import jrt.data.{Data, Items}
-import jrt.object.{describe, identity_hash, text_of}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_THREAD_STATE_EXCEPTION, INTERRUPTED_EXCEPTION, MONITOR_WAITER, NULL_POINTER_EXCEPTION, STACK_TRACE_ARRAY, THREAD, THREAD_BUILDER, THREAD_FACTORY_MADE, THREAD_GROUP, THREAD_LOCAL, THREAD_STATE}
+import jrt.data.{Data}
+import jrt.jobs.{HANDLER, IS_DAEMON, IS_DONE, IS_INTERRUPTED, IS_STARTED, IS_VIRTUAL, NEVER, PERMIT, PRIORITY, THREAD_GROUP as GROUP, THREAD_HANDLER, THREAD_LOADER, THREAD_NAME, THREAD_NUMBER, THREAD_WORK, UNNAMED_COUNT, after_nanos, current, give_way, has_work, holds_monitor, let_go, next_of, not_the_owner, pause, queue, room, set_up_thread, sleep, take_again, take_interrupt, uncaught, until, wanted_by}
+import jrt.lang.{library_enum}
+import jrt.object.{identity_hash}
 import jrt.table.{Table}
-import jrt.tasks.{goes_on, is_parked, is_ready as has_answer, run_waiting}
-import jrt.throwable.{add_suppressed, caused_by, log_lines, stack_text}
-import jrt.times.{time_unit, unit_convert, unit_nanos}
-import jrt.vm.{CAUSE, Vm}
+import jrt.throwable.{log_lines, stack_now}
+import jrt.times.{unit_nanos}
+import jrt.vm.{Vm, Want, absent}
+import jrt.waits.{OBJECT_WAIT_FRAME}
 
-// Threads, for a plugin that has only one.
-//
-// Work for another thread is a `Job` in a queue, and the generated main module calls `run_due` each
-// tick to run the ones whose time has come, one after another. Nothing stops halfway, so what Java
-// leaves to chance, such as whether a task starts before `execute` returns, always goes one way
-// here: it doesn't.
-//
-// The queue is for the rest of the library too, such as Bukkit's scheduler:
-//
-//     let job = after_ticks(mut vm, work, thread, 20, 0)    // in 20 ticks, once
-//     let job = after_ticks(mut vm, work, thread, 1, 5)     // next tick, then every 5
-//     let job = after_nanos(mut vm, work, thread, owner, 0, 0, false)
-//     cancel(mut vm, job)
-//
-// `work` is any `Runnable`, the library's or the plugin's, and `thread` the `Thread` that
-// `Thread.currentThread()` gives while it runs, or `NULL` for the server's own. The queue keeps the
-// job, so a caller only needs it to cancel it or to ask about it.
-//
-// Code that waits, such as `Future.get`, runs other threads' due jobs until what it waits for is
-// done. If none of them does it, the wait could never end, and it throws `IllegalStateException`.
-// `Thread.sleep` and `Object.wait` aren't here for the same reason.
-//
-// A job that waits for the network is the exception: `jrt.tasks` ends it, and `run_due` runs it
-// again from its beginning once the answer is there. Until then it counts as running, and in a
-// pool, the other jobs of its thread wait behind it.
-
-// A job's references and numbers.
-const WORK: usize = 0
-const ON: usize = 1
-const OWNER: usize = 2
-const DUE: usize = 0
-const EVERY: usize = 1
-const IN_TICKS: usize = 2
-const STATE: usize = 3
-const TURN: usize = 4
-const FROM_END: usize = 5
-
-// A job's states.
-const WAITS: i32 = 0
-const RUNS: i32 = 1
-const OVER: i32 = 2
-
-// The queue's.
-const CURRENT: usize = 0
-const SERVER: usize = 1
-const HANDLER: usize = 2
-const JOB_COUNT: usize = 0
-const TICK: usize = 1
-const THREAD_COUNT: usize = 2
-const UNNAMED_COUNT: usize = 3
-const POOL_COUNT: usize = 4
-
-// The most jobs one call of `run_due` runs. The rest wait for the next.
-const MOST_RUNS: i32 = 10000
-
-fn queue(vm: mut Vm) -> Ref {
-    let q = vm.single(JOBS)
-    if vm.peek_l(q, JOB_COUNT) == 0 {
-        vm.set_data(q, Data.Items(Items { list: [] }))
-        vm.put_l(q, JOB_COUNT, 1)
-    }
-    return q
-}
-
-// The next number of one of the queue's counts, from 0.
-fn next_of(vm: mut Vm, count: usize) -> i64 {
-    let q = queue(mut vm)
-    let n = vm.peek_l(q, count)
-    vm.put_l(q, count, n + 1)
-    return n
-}
-
-fn jobs(vm: mut Vm) -> List<Ref> {
-    let q = queue(mut vm)
-    if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
-        return xs.list.copy()
-    }
-    return []
-}
-
-fn add_job(vm: mut Vm, work: Ref, thread: Ref, owner: Ref, due: i64, every: i64, in_ticks: bool, from_end: bool) -> Ref {
-    let job = vm.new_object(JOB)
-    let turn = next_of(mut vm, JOB_COUNT)
-    vm.put_r(job, WORK, work)
-    vm.put_r(job, ON, thread)
-    vm.put_r(job, OWNER, owner)
-    vm.put_l(job, DUE, due)
-    vm.put_l(job, EVERY, every)
-    vm.put_i(job, IN_TICKS, if in_ticks { 1 } else { 0 })
-    vm.put_l(job, TURN, turn)
-    vm.put_i(job, FROM_END, if from_end { 1 } else { 0 })
-    let q = queue(mut vm)
-    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
-        xs.list.push(job)
-    }
-    return job
-}
-
-fn drop_job(vm: mut Vm, job: Ref) {
-    vm.put_i(job, STATE, OVER)
-    let q = queue(mut vm)
-    if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
-        if let at = xs.list.position(|j| j == job) {
-            _ = xs.list.remove(at)
-        }
-    }
-}
-
-/// Runs `work` in `ticks` ticks, and then every `every` ticks unless that's 0. With 0 ticks it runs
-/// in the next `run_due`, or in this one if a job adds it.
-pub fn after_ticks(vm: mut Vm, work: Ref, thread: Ref, ticks: i64, every: i64) -> Ref {
-    let now = current_tick(mut vm)
-    return add_job(mut vm, work, thread, NULL, now.saturating_add(ticks.max(0)), every.max(0), true, false)
-}
-
-/// Runs `work` in `delay` nanoseconds, and then every `every` unless that's 0, counted from when it
-/// was due, or with `from_end` from when it finished. A job added while `run_due` works waits for
-/// the next one, so a job that adds itself again can't hold the server up.
-pub fn after_nanos(vm: mut Vm, work: Ref, thread: Ref, owner: Ref, delay: i64, every: i64, from_end: bool) -> Ref {
-    let now = now_nanos(vm)
-    return add_job(mut vm, work, thread, owner, now.saturating_add(delay.max(0)), every.max(0), false, from_end)
-}
-
-/// Takes a job out of the queue. False if it's over already. One that's running finishes, and
-/// doesn't come again.
-pub fn cancel(vm: mut Vm, job: Ref) -> bool {
-    let state = vm.peek_i(job, STATE)
-    if state == OVER {
-        return false
-    }
-    if is_parked(vm, job) {
-        let repeats = vm.peek_l(job, EVERY) > 0
-        vm.put_l(job, EVERY, 0)
-        return repeats
-    }
-    drop_job(mut vm, job)
-    return state == WAITS or vm.peek_l(job, EVERY) > 0
-}
-
-/// Whether a job is still to run, now or again later.
-pub fn is_waiting(vm: Vm, job: Ref) -> bool {
-    let state = vm.peek_i(job, STATE)
-    return state == WAITS or (state == RUNS and vm.peek_l(job, EVERY) > 0)
-}
-
-pub fn is_running(vm: Vm, job: Ref) -> bool {
-    return vm.peek_i(job, STATE) == RUNS
-}
-
-/// How many times `run_due` has been called.
-pub fn current_tick(vm: mut Vm) -> i64 {
-    let q = queue(mut vm)
-    return vm.peek_l(q, TICK)
-}
-
-/// Whether the server's own thread is the one running, as `Bukkit.isPrimaryThread` asks.
-pub fn is_server_thread(vm: mut Vm) -> bool {
-    let q = queue(mut vm)
-    return vm.peek_r(q, CURRENT) == NULL
-}
-
-// The jobs that have started and wait for the network.
-fn parked(vm: mut Vm) -> List<Ref> {
-    return jobs(mut vm).filter(|j| is_parked(vm, j))
-}
-
-// Whether a job can go on now or, if it hasn't started and it's `due`, start.
-fn can_run(vm: mut Vm, job: Ref, due: bool, waiting: List<Ref>) -> bool {
-    if is_parked(vm, job) {
-        return has_answer(mut vm, job)
-    }
-    // A pool's thread does one job after another. Bukkit's asynchronous tasks share a `Thread` here,
-    // and have one each on a server.
-    let is_pooled = vm.peek_r(job, OWNER) != NULL
-    let thread = vm.peek_r(job, ON)
-    return due and vm.peek_i(job, STATE) == WAITS and not (is_pooled and waiting.any(|j| vm.peek_r(j, ON) == thread))
-}
-
-fn now_nanos(vm: Vm) -> i64 {
-    return vm.host.now_millis() * 1000000
-}
-
-/// Runs every job that's due, given the time in milliseconds since 1970. The main module calls this
-/// once a tick.
-pub fn run_due(vm: mut Vm, now: i64) {
-    let q = queue(mut vm)
-    let tick = vm.peek_l(q, TICK) + 1
-    vm.put_l(q, TICK, tick)
-    let first_new = vm.peek_l(q, JOB_COUNT)
-    var left = MOST_RUNS
-    loop {
-        var due: List<(i64, i64, i64, Ref)> = []
-        let waiting = parked(mut vm)
-        for job in jobs(mut vm) {
-            let by_tick = vm.peek_i(job, IN_TICKS) == 1
-            let is_new = not by_tick and vm.peek_l(job, TURN) >= first_new
-            let is_due = not is_new and vm.peek_l(job, DUE) <= (if by_tick { tick } else { now * 1000000 })
-            if can_run(mut vm, job, is_due, waiting) {
-                due.push((if by_tick { 0 } else { 1 }, vm.peek_l(job, DUE), vm.peek_l(job, TURN), job))
-            }
-        }
-        if due.is_empty() {
-            return
-        }
-        due.sort_by_key(|d| (d.0, d.1, d.2))
-        for d in due {
-            if left == 0 {
-                return
-            }
-            // An earlier one can have cancelled it, or have its thread and wait.
-            let waiting_now = parked(mut vm)
-            if can_run(mut vm, d.3, true, waiting_now) {
-                left -= 1
-                // Only a job inside another one can fail, and these aren't.
-                if let err(_) = run_job(mut vm, d.3) {}
-            }
-        }
-    }
-}
-
-fn run_work(vm: mut Vm, job: Ref) ! Thrown {
-    let work = vm.peek_r(job, WORK)
-    try (vm.hooks.run)(mut vm, work)
-}
-
-// Runs a job, or runs it again now that its answer is there. It only fails, with `Waiting`, inside
-// another job, which then waits with it.
-fn run_job(vm: mut Vm, job: Ref) ! Thrown {
-    let q = queue(mut vm)
-    let before = vm.peek_r(q, CURRENT)
-    let thread = vm.peek_r(job, ON)
-    let work = vm.peek_r(job, WORK)
-    vm.put_i(job, STATE, RUNS)
-    vm.put_r(q, CURRENT, thread)
-    var is_over = true
-    match run_waiting(mut vm, job, run_work) {
-        ok(over) => is_over = over,
-        err(e) => {
-            if e == Thrown.Waiting {
-                fail e
-            }
-            uncaught(mut vm, thread, e)
-        },
-    }
-    vm.put_r(q, CURRENT, before)
-    if not is_over {
-        return
-    }
-    if thread != NULL and thread == work {
-        vm.put_i(thread, IS_DONE, 1)
-    }
-    let owner = vm.peek_r(job, OWNER)
-    if vm.is_a(owner, THREAD_POOL_EXECUTOR) {
-        let done = vm.peek_l(owner, DONE_COUNT)
-        vm.put_l(owner, DONE_COUNT, done + 1)
-    }
-    let every = vm.peek_l(job, EVERY)
-    if vm.peek_i(job, STATE) != RUNS {
-        return
-    }
-    if every == 0 {
-        drop_job(mut vm, job)
-        return
-    }
-    let from = if vm.peek_i(job, IN_TICKS) == 1 { current_tick(mut vm) } else if vm.peek_i(job, FROM_END) == 1 { now_nanos(vm) } else { vm.peek_l(job, DUE) }
-    vm.put_l(job, DUE, from.saturating_add(every))
-    vm.put_i(job, STATE, WAITS)
-}
-
-// Runs the first due job of another thread while this one waits. False if there's none. The server's
-// jobs can only run while it isn't the one that waits, and then the ones for its next tick can too.
-fn run_other(vm: mut Vm) -> bool ! Thrown {
-    let waits = is_server_thread(mut vm)
-    let tick = current_tick(mut vm) + (if waits { 0i64 } else { 1 })
-    let now = now_nanos(vm)
-    var best = NULL
-    let waiting = parked(mut vm)
-    for job in jobs(mut vm) {
-        let is_due = vm.peek_l(job, DUE) <= (if vm.peek_i(job, IN_TICKS) == 1 { tick } else { now })
-        if (waits and vm.peek_r(job, ON) == NULL) or not can_run(mut vm, job, is_due, waiting) {
-            continue
-        }
-        if best == NULL or (vm.peek_i(job, IN_TICKS) == vm.peek_i(best, IN_TICKS) and vm.peek_l(job, DUE) < vm.peek_l(best, DUE)) {
-            best = job
-        }
-    }
-    if best == NULL {
-        return false
-    }
-    try run_job(mut vm, best)
-    return true
-}
-
-fn cannot_wait(vm: mut Vm, what: str) -> Thrown {
-    return vm.raise(ILLEGAL_STATE_EXCEPTION, "{what} would wait for ever: a converted plugin has one thread, and nothing that's due now ends the wait")
-}
-
-// Prints an exception nothing caught as Java does, or gives it to the thread's handler.
-fn uncaught(vm: mut Vm, thread: Ref, e: Thrown) {
-    let error = vm.caught(e)
-    let q = queue(mut vm)
-    let on = if thread == NULL { server_thread(mut vm) } else { thread }
-    var handler = vm.peek_r(on, THREAD_HANDLER)
-    if handler == NULL {
-        handler = vm.peek_r(q, HANDLER)
-    }
-    if handler != NULL {
-        // Java ignores what a handler throws.
-        if let err(_) = (vm.hooks.uncaught)(mut vm, handler, on, error) {}
-        return
-    }
-    let name = match vm.text(vm.peek_r(on, THREAD_NAME)) {
-        ok(t) => t,
-        err(_) => String(),
-    }
-    let stack = match stack_text(mut vm, error) {
-        ok(t) => t,
-        err(_) => vm.class_name(vm.class_at(error)),
-    }
-    log_lines(mut vm, "WARN", "Exception in thread \"{name}\" {stack}")
-}
+// `java.lang.Thread` and what goes with it: groups, builders, `ThreadLocal`, `Object.wait` and
+// `LockSupport`. `jrt.jobs` has the queue that runs them.
 
 // `Thread`.
-
-const THREAD_WORK: usize = 0
-const THREAD_NAME: usize = 1
-const THREAD_HANDLER: usize = 2
-/// The place of the class loader it was given, or null for the one `jrt.loaders` has for all of them.
-pub const THREAD_LOADER: usize = 3
-const IS_STARTED: usize = 0
-const IS_DONE: usize = 1
-const IS_DAEMON: usize = 2
-const PRIORITY: usize = 3
-const THREAD_NUMBER: usize = 4
-const IS_INTERRUPTED: usize = 5
-
-fn set_up_thread(vm: mut Vm, this: Ref, work: Ref, name: Ref) {
-    let number = next_of(mut vm, THREAD_COUNT)
-    // The class loader it's given is that of the thread that makes it.
-    let maker = vm.peek_r(queue(mut vm), CURRENT)
-    if maker != NULL {
-        let loader = vm.peek_r(maker, THREAD_LOADER)
-        vm.put_r(this, THREAD_LOADER, loader)
-    }
-    vm.put_r(this, THREAD_WORK, work)
-    vm.put_r(this, THREAD_NAME, name)
-    vm.put_i(this, PRIORITY, 5)
-    vm.put_l(this, THREAD_NUMBER, number + 1)
-}
-
-/// A thread of the library's own, such as one of a scheduler's, that counts as started.
-pub fn new_thread(vm: mut Vm, name: String) -> Ref {
-    let t = vm.new_object(THREAD)
-    let text = vm.new_text(name.copy())
-    set_up_thread(mut vm, t, NULL, text)
-    vm.put_i(t, IS_STARTED, 1)
-    return t
-}
-
-fn server_thread(vm: mut Vm) -> Ref {
-    let q = queue(mut vm)
-    let had = vm.peek_r(q, SERVER)
-    if had != NULL {
-        return had
-    }
-    let made = new_thread(mut vm, "Server thread")
-    vm.put_r(q, SERVER, made)
-    return made
-}
 
 fn unnamed(vm: mut Vm) -> Ref {
     let n = next_of(mut vm, UNNAMED_COUNT)
     return vm.new_text("Thread-{n}")
+}
+
+// Every thread is in the group of the one that makes it, which is the server's.
+fn main_group(vm: mut Vm) -> Ref {
+    let group = vm.single(THREAD_GROUP)
+    if vm.peek_r(group, 0) == NULL {
+        let name = vm.new_text("main")
+        vm.put_r(group, 0, name)
+        vm.put_i(group, 0, 10)
+    }
+    return group
 }
 
 //@ java/lang/Thread.<init>()V
@@ -408,13 +56,43 @@ pub fn thread_init_both(vm: mut Vm, this: Ref, work: Ref, name: Ref) ! Thrown {
         fail vm.raise(NULL_POINTER_EXCEPTION, "'name' is null")
     }
     set_up_thread(mut vm, this, work, name)
+    // A thread is a daemon if the one that makes it is.
+    let by = current(mut vm)
+    let daemon = vm.peek_i(by, IS_DAEMON)
+    vm.put_i(this, IS_DAEMON, daemon)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;)V
+pub fn thread_init_group_work(vm: mut Vm, this: Ref, group: Ref, work: Ref) {
+    thread_init_work(mut vm, this, work)
+    vm.put_r(this, GROUP, group)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/String;)V
+pub fn thread_init_group_name(vm: mut Vm, this: Ref, group: Ref, name: Ref) ! Thrown {
+    try thread_init_both(mut vm, this, NULL, name)
+    vm.put_r(this, GROUP, group)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;)V
+pub fn thread_init_group(vm: mut Vm, this: Ref, group: Ref, work: Ref, name: Ref) ! Thrown {
+    try thread_init_both(mut vm, this, work, name)
+    vm.put_r(this, GROUP, group)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V
+pub fn thread_init_stack(vm: mut Vm, this: Ref, group: Ref, work: Ref, name: Ref, _stack: i64) ! Thrown {
+    try thread_init_group(mut vm, this, group, work, name)
+}
+
+//@ java/lang/Thread.<init>(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;JZ)V
+pub fn thread_init_locals(vm: mut Vm, this: Ref, group: Ref, work: Ref, name: Ref, _stack: i64, _inherits: bool) ! Thrown {
+    try thread_init_group(mut vm, this, group, work, name)
 }
 
 //@ java/lang/Thread.currentThread()Ljava/lang/Thread;
 pub fn current_thread(vm: mut Vm) -> Ref {
-    let q = queue(mut vm)
-    let current = vm.peek_r(q, CURRENT)
-    return if current == NULL { server_thread(mut vm) } else { current }
+    return current(mut vm)
 }
 
 //@ java/lang/Thread.start()V
@@ -422,45 +100,148 @@ pub fn thread_start(vm: mut Vm, this: Ref) ! Thrown {
     if (try vm.get_i(this, IS_STARTED)) != 0 {
         fail Thrown.Ex(vm.new_object(ILLEGAL_THREAD_STATE_EXCEPTION))
     }
+    try room(mut vm)
     vm.put_i(this, IS_STARTED, 1)
-    _ = after_nanos(mut vm, this, this, NULL, 0, 0, false)
+    _ = after_nanos(mut vm, this, this, 0, 0, false)
 }
 
 //@ java/lang/Thread.run()V
+//~ pausable
 pub fn thread_run(vm: mut Vm, this: Ref) ! Thrown {
     let work = try vm.get_r(this, THREAD_WORK)
     if work != NULL {
-        try (vm.hooks.run)(mut vm, work)
+        try (vm.pausable.run)(mut vm, work)
     }
+}
+
+fn is_alive(vm: Vm, t: Ref) -> bool {
+    return vm.peek_i(t, IS_STARTED) != 0 and vm.peek_i(t, IS_DONE) == 0
 }
 
 //@ java/lang/Thread.isAlive()Z
 pub fn thread_is_alive(vm: Vm, this: Ref) -> bool ! Thrown {
-    return (try vm.get_i(this, IS_STARTED)) != 0 and vm.peek_i(this, IS_DONE) == 0
+    try vm.not_null(this)
+    return is_alive(vm, this)
+}
+
+fn has_ended(vm: mut Vm, t: Ref, _n: i64) -> bool {
+    vm.touch()
+    return not is_alive(vm, t)
+}
+
+//~ pausable
+fn join(vm: mut Vm, this: Ref, nanos: i64) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(this)
+    return try pause(mut vm, Want { what: "Thread.join", check: has_ended, on: this, until: ends })
 }
 
 //@ java/lang/Thread.join()V
+//~ pausable
 pub fn thread_join(vm: mut Vm, this: Ref) ! Thrown {
-    while try thread_is_alive(vm, this) {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "Thread.join")
-        }
-    }
+    _ = try join(mut vm, this, NEVER)
 }
 
 //@ java/lang/Thread.join(J)V
+//~ pausable
 pub fn thread_join_for(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
     if millis < 0 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
     }
-    if millis == 0 {
-        try thread_join(mut vm, this)
+    _ = try join(mut vm, this, if millis == 0 { NEVER } else { millis.saturating_mul(1000000) })
+}
+
+//@ java/lang/Thread.join(JI)V
+//~ pausable
+pub fn thread_join_nanos(vm: mut Vm, this: Ref, millis: i64, nanos: i32) ! Thrown {
+    try check_nanos(mut vm, nanos)
+    try thread_join_for(mut vm, this, if nanos > 0 and millis >= 0 { millis.saturating_add(1) } else { millis })
+}
+
+//@ java/lang/Thread.join(Ljava/time/Duration;)Z
+//~ pausable
+pub fn thread_join_duration(vm: mut Vm, this: Ref, time: Ref) -> bool ! Thrown {
+    let nanos = try duration_nanos(vm, time)
+    if (try vm.get_i(this, IS_STARTED)) == 0 {
+        fail vm.raise(ILLEGAL_THREAD_STATE_EXCEPTION, "Thread not started")
     }
-    while try thread_is_alive(vm, this) {
-        if not try run_other(mut vm) {
-            return
-        }
+    return try join(mut vm, this, nanos.max(0))
+}
+
+// A `Duration`'s seconds and nanoseconds as one number.
+fn duration_nanos(vm: Vm, time: Ref) -> i64 ! Thrown {
+    let seconds = try vm.get_l(time, 0)
+    let nanos = vm.peek_l(time, 1)
+    return seconds.saturating_mul(1000000000).saturating_add(nanos)
+}
+
+fn check_nanos(vm: mut Vm, nanos: i32) ! Thrown {
+    if nanos < 0 or nanos > 999999 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "nanosecond timeout value out of range")
     }
+}
+
+//@ java/lang/Thread.sleep(J)V
+//~ pausable
+pub fn thread_sleep(vm: mut Vm, millis: i64) ! Thrown {
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
+    }
+    try sleep(mut vm, millis.saturating_mul(1000000))
+}
+
+//@ java/lang/Thread.sleep(JI)V
+//~ pausable
+pub fn thread_sleep_nanos(vm: mut Vm, millis: i64, nanos: i32) ! Thrown {
+    try check_nanos(mut vm, nanos)
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
+    }
+    try sleep(mut vm, millis.saturating_mul(1000000).saturating_add(i64(nanos)))
+}
+
+//@ java/lang/Thread.sleep(Ljava/time/Duration;)V
+//~ pausable
+pub fn thread_sleep_duration(vm: mut Vm, time: Ref) ! Thrown {
+    let nanos = try duration_nanos(vm, time)
+    if nanos >= 0 {
+        try sleep(mut vm, nanos)
+    }
+}
+
+//@ java/util/concurrent/TimeUnit.sleep(J)V
+//~ pausable
+pub fn unit_sleep(vm: mut Vm, this: Ref, n: i64) ! Thrown {
+    let nanos = try unit_nanos(vm, this, n)
+    if n > 0 {
+        try sleep(mut vm, nanos)
+    }
+}
+
+//@ java/util/concurrent/TimeUnit.timedJoin(Ljava/lang/Thread;J)V
+//~ pausable
+pub fn unit_join(vm: mut Vm, this: Ref, thread: Ref, n: i64) ! Thrown {
+    let nanos = try unit_nanos(vm, this, n)
+    if n > 0 {
+        _ = try join(mut vm, thread, nanos)
+    }
+}
+
+//@ java/util/concurrent/TimeUnit.timedWait(Ljava/lang/Object;J)V
+//~ pausable
+pub fn unit_wait(vm: mut Vm, this: Ref, o: Ref, n: i64) ! Thrown {
+    let nanos = try unit_nanos(vm, this, n)
+    if n > 0 {
+        try wait_on(mut vm, o, nanos)
+    }
+}
+
+/// Hints, and here also what lets another thread run.
+//@ java/lang/Thread.yield()V
+//@ java/lang/Thread.onSpinWait()V
+//~ pausable
+pub fn thread_yield(vm: mut Vm) ! Thrown {
+    try give_way(mut vm)
 }
 
 //@ java/lang/Thread.getName()Ljava/lang/String;
@@ -483,10 +264,21 @@ pub fn thread_is_daemon(vm: Vm, this: Ref) -> bool ! Thrown {
 
 //@ java/lang/Thread.setDaemon(Z)V
 pub fn thread_set_daemon(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    if (try vm.get_i(this, IS_VIRTUAL)) != 0 {
+        if not on {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'false' not legal for virtual threads")
+        }
+        return
+    }
     if try thread_is_alive(vm, this) {
         fail Thrown.Ex(vm.new_object(ILLEGAL_THREAD_STATE_EXCEPTION))
     }
     vm.put_i(this, IS_DAEMON, if on { 1 } else { 0 })
+}
+
+//@ java/lang/Thread.isVirtual()Z
+pub fn thread_is_virtual(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_VIRTUAL)) != 0
 }
 
 //@ java/lang/Thread.getPriority()I
@@ -499,7 +291,24 @@ pub fn thread_set_priority(vm: mut Vm, this: Ref, to: i32) ! Thrown {
     if to < 1 or to > 10 {
         fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
     }
-    try vm.set_i(this, PRIORITY, to)
+    if (try vm.get_i(this, IS_VIRTUAL)) == 0 {
+        vm.put_i(this, PRIORITY, to)
+    }
+}
+
+//@ java/lang/Thread.MIN_PRIORITY:I
+pub fn min_priority() -> i32 {
+    return 1
+}
+
+//@ java/lang/Thread.NORM_PRIORITY:I
+pub fn normal_priority() -> i32 {
+    return 5
+}
+
+//@ java/lang/Thread.MAX_PRIORITY:I
+pub fn max_priority() -> i32 {
+    return 10
 }
 
 //@ java/lang/Thread.getId()J
@@ -508,6 +317,7 @@ pub fn thread_id(vm: Vm, this: Ref) -> i64 ! Thrown {
     return try vm.get_l(this, THREAD_NUMBER)
 }
 
+/// What the thread waits for ends with this, if it's something that can.
 //@ java/lang/Thread.interrupt()V
 pub fn thread_interrupt(vm: mut Vm, this: Ref) ! Thrown {
     try vm.set_i(this, IS_INTERRUPTED, 1)
@@ -520,16 +330,7 @@ pub fn thread_is_interrupted(vm: Vm, this: Ref) -> bool ! Thrown {
 
 //@ java/lang/Thread.interrupted()Z
 pub fn thread_take_interrupt(vm: mut Vm) -> bool {
-    let t = current_thread(mut vm)
-    let was = vm.peek_i(t, IS_INTERRUPTED) != 0
-    vm.put_i(t, IS_INTERRUPTED, 0)
-    return was
-}
-
-/// Only hints, and there's no other thread to let run.
-//@ java/lang/Thread.yield()V
-//@ java/lang/Thread.onSpinWait()V
-pub fn thread_yield() {
+    return take_interrupt(mut vm)
 }
 
 //@ java/lang/Thread.setContextClassLoader(Ljava/lang/ClassLoader;)V
@@ -538,8 +339,9 @@ pub fn thread_set_loader(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
 }
 
 //@ java/lang/Thread.getUncaughtExceptionHandler()Ljava/lang/Thread$UncaughtExceptionHandler;
-pub fn thread_handler(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, THREAD_HANDLER)
+pub fn thread_handler(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, THREAD_HANDLER)
+    return if given == NULL { try thread_group(mut vm, this) } else { given }
 }
 
 //@ java/lang/Thread.setUncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)V
@@ -559,10 +361,24 @@ pub fn set_default_handler(vm: mut Vm, to: Ref) {
     vm.put_r(q, HANDLER, to)
 }
 
+/// Only the thread that asks has any: what the others are in the middle of isn't kept by name.
 //@ java/lang/Thread.getStackTrace()[Ljava/lang/StackTraceElement;
 pub fn thread_stack(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    return vm.new_array_of(STACK_TRACE_ARRAY, [])
+    let frames = if current(mut vm) == this { stack_now(mut vm) } else { [] }
+    return vm.new_array_of(STACK_TRACE_ARRAY, frames)
+}
+
+/// The first line of what Java prints. A converted plugin has no stack's frames to go below it.
+//@ java/lang/Thread.dumpStack()V
+pub fn dump_stack(vm: mut Vm) {
+    log_lines(mut vm, "WARN", "java.lang.Exception: Stack trace")
+}
+
+//@ java/lang/Thread.holdsLock(Ljava/lang/Object;)Z
+pub fn holds_lock(vm: mut Vm, o: Ref) -> bool ! Thrown {
+    try vm.not_null(o)
+    return holds_monitor(mut vm, o)
 }
 
 //@ java/lang/Thread.toString()Ljava/lang/String;
@@ -570,7 +386,431 @@ pub fn describe_thread(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let name = try vm.text(try vm.get_r(this, THREAD_NAME))
     let number = vm.peek_l(this, THREAD_NUMBER)
     let priority = vm.peek_i(this, PRIORITY)
-    return vm.new_text("Thread[#{number},{name},{priority},main]")
+    if vm.peek_i(this, IS_VIRTUAL) != 0 {
+        let state = try vm.text(vm.peek_r(try thread_state(mut vm, this), 0))
+        return vm.new_text("VirtualThread[#{number}{if name.is_empty() { String() } else { ",{name}" }}]/{state.to_lower_root()}")
+    }
+    let group = try thread_group(mut vm, this)
+    let of = if group == NULL { String() } else { try vm.text(vm.peek_r(group, 0)) }
+    return vm.new_text("Thread[#{number},{name},{priority},{of}]")
+}
+
+// `Thread.State`.
+
+const STATES: [str; 6] = ["NEW", "RUNNABLE", "BLOCKED", "WAITING", "TIMED_WAITING", "TERMINATED"]
+
+//@ java/lang/Thread$State.*:Ljava/lang/Thread$State;
+pub fn state_named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let at = STATES.position(|s| name == s) else return try absent<Ref>(mut vm, "that java/lang/Thread$State")
+    return library_enum(mut vm, THREAD_STATE, i32.wrap(at), name)
+}
+
+//@ java/lang/Thread.getState()Ljava/lang/Thread$State;
+pub fn thread_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var name = if vm.peek_i(this, IS_STARTED) == 0 { "NEW" } else if vm.peek_i(this, IS_DONE) != 0 { "TERMINATED" } else { "RUNNABLE" }
+    if let want = wanted_by(mut vm, this) {
+        name = if want.what == "synchronized" { "BLOCKED" } else if want.outside { "RUNNABLE" } else if want.until == NEVER { "WAITING" } else { "TIMED_WAITING" }
+    } else if name == "RUNNABLE" and this != current(mut vm) and not has_work(mut vm, this) {
+        // One of a pool's or the scheduler's, which waits for work.
+        name = "WAITING"
+    }
+    return try state_named(mut vm, name)
+}
+
+// `ThreadGroup`. It only has a name, and the threads made in it say so.
+
+//@ java/lang/ThreadGroup.<init>(Ljava/lang/String;)V
+pub fn group_init(vm: mut Vm, this: Ref, name: Ref) {
+    let up = main_group(mut vm)
+    vm.put_r(this, 0, name)
+    vm.put_r(this, 1, up)
+    vm.put_i(this, 0, 10)
+}
+
+//@ java/lang/ThreadGroup.<init>(Ljava/lang/ThreadGroup;Ljava/lang/String;)V
+pub fn group_init_in(vm: mut Vm, this: Ref, up: Ref, name: Ref) ! Thrown {
+    try vm.not_null(up)
+    vm.put_r(this, 0, name)
+    vm.put_r(this, 1, up)
+    vm.put_i(this, 0, 10)
+}
+
+//@ java/lang/Thread.getThreadGroup()Ljava/lang/ThreadGroup;
+pub fn thread_group(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, GROUP)
+    if vm.peek_i(this, IS_DONE) != 0 {
+        return NULL
+    }
+    return if given == NULL { main_group(mut vm) } else { given }
+}
+
+//@ java/lang/ThreadGroup.getName()Ljava/lang/String;
+pub fn group_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/lang/ThreadGroup.getParent()Ljava/lang/ThreadGroup;
+pub fn group_parent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/lang/ThreadGroup.getMaxPriority()I
+pub fn group_priority(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/lang/ThreadGroup.setMaxPriority(I)V
+pub fn group_set_priority(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to >= 1 and to <= 10 {
+        try vm.set_i(this, 0, to)
+    }
+}
+
+/// What a thread without a handler of its own does with an exception.
+//@ java/lang/ThreadGroup.uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V
+pub fn group_uncaught(vm: mut Vm, this: Ref, thread: Ref, e: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(thread)
+    // Its handler is this group, so without it the exception goes where all do.
+    let had = vm.peek_r(thread, THREAD_HANDLER)
+    vm.put_r(thread, THREAD_HANDLER, NULL)
+    uncaught(mut vm, thread, Thrown.Ex(e))
+    vm.put_r(thread, THREAD_HANDLER, had)
+}
+
+// `Thread.ofPlatform`, `Thread.ofVirtual` and the factories they give. A builder's references are the
+// name it starts with, its handler and its group. Its numbers are the count it puts after the name or
+// -1, whether they're daemons, their priority, and whether they're virtual.
+
+fn new_builder(vm: mut Vm, virtual_ones: i32) -> Ref {
+    let b = vm.new_object(THREAD_BUILDER)
+    vm.put_l(b, 0, -1)
+    vm.put_i(b, 1, virtual_ones)
+    vm.put_i(b, 2, 5)
+    vm.put_i(b, 3, virtual_ones)
+    return b
+}
+
+//@ java/lang/Thread.ofPlatform()Ljava/lang/Thread$Builder$OfPlatform;
+pub fn of_platform(vm: mut Vm) -> Ref {
+    return new_builder(mut vm, 0)
+}
+
+//@ java/lang/Thread.ofVirtual()Ljava/lang/Thread$Builder$OfVirtual;
+pub fn of_virtual(vm: mut Vm) -> Ref {
+    return new_builder(mut vm, 1)
+}
+
+//@ java/lang/Thread$Builder.name(Ljava/lang/String;)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.name(Ljava/lang/String;)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.name(Ljava/lang/String;)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_name(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(name)
+    try vm.set_r(this, 0, name)
+    vm.put_l(this, 0, -1)
+    return this
+}
+
+//@ java/lang/Thread$Builder.name(Ljava/lang/String;J)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.name(Ljava/lang/String;J)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.name(Ljava/lang/String;J)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_name_from(vm: mut Vm, this: Ref, name: Ref, from: i64) -> Ref ! Thrown {
+    try vm.not_null(name)
+    if from < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "'start' is negative")
+    }
+    try vm.set_r(this, 0, name)
+    vm.put_l(this, 0, from)
+    return this
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.daemon()Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_daemon(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try builder_set_daemon(mut vm, this, true)
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.daemon(Z)Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_set_daemon(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.set_i(this, 1, if on { 1 } else { 0 })
+    return this
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.priority(I)Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_priority(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    if to < 1 or to > 10 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    try vm.set_i(this, 2, to)
+    return this
+}
+
+//@ java/lang/Thread$Builder$OfPlatform.group(Ljava/lang/ThreadGroup;)Ljava/lang/Thread$Builder$OfPlatform;
+pub fn builder_group(vm: mut Vm, this: Ref, group: Ref) -> Ref ! Thrown {
+    try vm.not_null(group)
+    try vm.set_r(this, 2, group)
+    return this
+}
+
+//@ java/lang/Thread$Builder.uncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.uncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.uncaughtExceptionHandler(Ljava/lang/Thread$UncaughtExceptionHandler;)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_handler(vm: mut Vm, this: Ref, handler: Ref) -> Ref ! Thrown {
+    try vm.not_null(handler)
+    try vm.set_r(this, 1, handler)
+    return this
+}
+
+//@ java/lang/Thread$Builder.inheritInheritableThreadLocals(Z)Ljava/lang/Thread$Builder;
+//@ java/lang/Thread$Builder$OfPlatform.inheritInheritableThreadLocals(Z)Ljava/lang/Thread$Builder$OfPlatform;
+//@ java/lang/Thread$Builder$OfVirtual.inheritInheritableThreadLocals(Z)Ljava/lang/Thread$Builder$OfVirtual;
+pub fn builder_locals(vm: Vm, this: Ref, _on: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ java/lang/Thread$Builder.unstarted(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfPlatform.unstarted(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfVirtual.unstarted(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn builder_unstarted(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    let base = try vm.get_r(this, 0)
+    let count = vm.peek_l(this, 0)
+    let is_virtual = vm.peek_i(this, 3)
+    var name = base
+    if base == NULL {
+        name = if is_virtual != 0 { vm.new_text("") } else { unnamed(mut vm) }
+    } else if count >= 0 {
+        let text = try vm.text(base)
+        name = vm.new_text("{text}{count}")
+        vm.put_l(this, 0, count + 1)
+    }
+    let t = vm.new_object(THREAD)
+    set_up_thread(mut vm, t, work, name)
+    let (handler, group, daemon, priority) = (vm.peek_r(this, 1), vm.peek_r(this, 2), vm.peek_i(this, 1), vm.peek_i(this, 2))
+    vm.put_r(t, THREAD_HANDLER, handler)
+    vm.put_r(t, GROUP, group)
+    vm.put_i(t, IS_DAEMON, daemon)
+    vm.put_i(t, PRIORITY, priority)
+    vm.put_i(t, IS_VIRTUAL, is_virtual)
+    return t
+}
+
+//@ java/lang/Thread$Builder.start(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfPlatform.start(Ljava/lang/Runnable;)Ljava/lang/Thread;
+//@ java/lang/Thread$Builder$OfVirtual.start(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn builder_start(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    let t = try builder_unstarted(mut vm, this, work)
+    try thread_start(mut vm, t)
+    return t
+}
+
+//@ java/lang/Thread.startVirtualThread(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn start_virtual(vm: mut Vm, work: Ref) -> Ref ! Thrown {
+    let b = new_builder(mut vm, 1)
+    return try builder_start(mut vm, b, work)
+}
+
+/// A factory goes on from where the builder is, and what's done to the builder later isn't its concern.
+//@ java/lang/Thread$Builder.factory()Ljava/util/concurrent/ThreadFactory;
+//@ java/lang/Thread$Builder$OfPlatform.factory()Ljava/util/concurrent/ThreadFactory;
+//@ java/lang/Thread$Builder$OfVirtual.factory()Ljava/util/concurrent/ThreadFactory;
+pub fn builder_factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let own_builder = vm.new_object(THREAD_BUILDER)
+    for i in 0usize..3 {
+        let given = vm.peek_r(this, i)
+        vm.put_r(own_builder, i, given)
+    }
+    for i in 0usize..4 {
+        let given = vm.peek_l(this, i)
+        vm.put_l(own_builder, i, given)
+    }
+    let made = vm.new_object(THREAD_FACTORY_MADE)
+    vm.put_r(made, 0, own_builder)
+    return made
+}
+
+//@ java/lang/ThreadBuilders$ThreadFactory.newThread(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn made_factory_thread(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    let builder = try vm.get_r(this, 0)
+    return try builder_unstarted(mut vm, builder, work)
+}
+
+// `Object.wait` and `notify`. Who waits is a list in `Waits`, and each has an object that says whether
+// it's been told. `THREADS.md` says when a plugin has monitors at all.
+
+fn was_told(vm: mut Vm, waiter: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(waiter, 0) != 0
+}
+
+fn is_mine_to_take(vm: mut Vm, o: Ref, me: i64) -> bool {
+    vm.touch()
+    let (thread, _) = vm.waits.taken.get(o.id) else return true
+    return i64(thread.id) == me
+}
+
+// Its frame has the waiter, how many times over it had the monitor, whether it's been waiting for that
+// again already, and whether an interrupt ended the wait.
+//~ pausable
+fn wait_on(vm: mut Vm, o: Ref, nanos: i64) ! Thrown {
+    var waiter = NULL
+    var times: i64 = 0
+    var takes_again = false
+    var broke = false
+    if let f = vm.back_to(OBJECT_WAIT_FRAME) {
+        waiter = f.refs[0]
+        times = f.prims[0]
+        takes_again = f.prims[1] != 0
+        broke = f.prims[2] != 0
+    } else {
+        try vm.not_null(o)
+        if not holds_monitor(mut vm, o) {
+            fail not_the_owner(mut vm)
+        }
+        waiter = vm.new_object(MONITOR_WAITER)
+        times = let_go(mut vm, o)
+        vm.waits.waiters.push((o, waiter))
+    }
+    if not takes_again {
+        let ends = until(mut vm, nanos)
+        if let err(e) = pause(mut vm, Want { what: "Object.wait", check: was_told, on: waiter, until: ends }) {
+            if e == Thrown.Waiting {
+                fail vm.leave(e, OBJECT_WAIT_FRAME, [waiter], [times, 0, 0])
+            }
+            if not vm.is_a(vm.caught(e), INTERRUPTED_EXCEPTION) {
+                take_again(mut vm, o, times)
+                fail e
+            }
+            broke = true
+        }
+        vm.waits.waiters.retain(|w| w.1 != waiter)
+    }
+    let ends = until(mut vm, NEVER)
+    let me = current(mut vm)
+    if let err(e) = pause(mut vm, Want { what: "synchronized", check: is_mine_to_take, on: o, n: i64(me.id), until: ends, breaks: false }) {
+        fail vm.leave(e, OBJECT_WAIT_FRAME, [waiter], [times, 1, if broke { 1i64 } else { 0 }])
+    }
+    take_again(mut vm, o, times)
+    if broke {
+        fail Thrown.Ex(vm.new_object(INTERRUPTED_EXCEPTION))
+    }
+}
+
+//@ java/lang/Object.wait()V
+//~ pausable
+pub fn object_wait(vm: mut Vm, this: Ref) ! Thrown {
+    try wait_on(mut vm, this, NEVER)
+}
+
+//@ java/lang/Object.wait(J)V
+//~ pausable
+pub fn object_wait_for(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout value is negative")
+    }
+    try wait_on(mut vm, this, if millis == 0 { NEVER } else { millis.saturating_mul(1000000) })
+}
+
+//@ java/lang/Object.wait(JI)V
+//~ pausable
+pub fn object_wait_nanos(vm: mut Vm, this: Ref, millis: i64, nanos: i32) ! Thrown {
+    try check_nanos(mut vm, nanos)
+    try object_wait_for(mut vm, this, if nanos > 0 and millis >= 0 { millis.saturating_add(1) } else { millis })
+}
+
+fn tell(vm: mut Vm, o: Ref, everyone: bool) ! Thrown {
+    try vm.not_null(o)
+    if not vm.waits.has_monitors {
+        // Nothing in the plugin can be waiting.
+        return
+    }
+    if not holds_monitor(mut vm, o) {
+        fail not_the_owner(mut vm)
+    }
+    var told: List<Ref> = []
+    for w in vm.waits.waiters {
+        if w.0 == o and (everyone or told.is_empty()) {
+            told.push(w.1)
+        }
+    }
+    for w in told {
+        vm.put_i(w, 0, 1)
+    }
+    vm.waits.waiters.retain(|w| not told.contains(w.1))
+}
+
+//@ java/lang/Object.notify()V
+pub fn object_notify(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, false)
+}
+
+//@ java/lang/Object.notifyAll()V
+pub fn object_notify_all(vm: mut Vm, this: Ref) ! Thrown {
+    try tell(mut vm, this, true)
+}
+
+// `LockSupport`.
+
+fn may_go(vm: mut Vm, thread: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(thread, PERMIT) != 0 or vm.peek_i(thread, IS_INTERRUPTED) != 0
+}
+
+// An interrupt ends it too, and stays for the caller to see.
+//~ pausable
+fn park_for(vm: mut Vm, nanos: i64) ! Thrown {
+    let ends = until(mut vm, nanos)
+    let me = current(mut vm)
+    _ = try pause(mut vm, Want { what: "LockSupport.park", check: may_go, on: me, until: ends, breaks: false })
+    vm.put_i(me, PERMIT, 0)
+}
+
+//@ java/util/concurrent/locks/LockSupport.park()V
+//~ pausable
+pub fn park(vm: mut Vm) ! Thrown {
+    try park_for(mut vm, NEVER)
+}
+
+//@ java/util/concurrent/locks/LockSupport.park(Ljava/lang/Object;)V
+//~ pausable
+pub fn park_on(vm: mut Vm, _blocker: Ref) ! Thrown {
+    try park_for(mut vm, NEVER)
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkNanos(J)V
+//~ pausable
+pub fn park_nanos(vm: mut Vm, nanos: i64) ! Thrown {
+    if nanos > 0 {
+        try park_for(mut vm, nanos)
+    }
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkNanos(Ljava/lang/Object;J)V
+//~ pausable
+pub fn park_nanos_on(vm: mut Vm, _blocker: Ref, nanos: i64) ! Thrown {
+    try park_nanos(mut vm, nanos)
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkUntil(J)V
+//~ pausable
+pub fn park_until(vm: mut Vm, millis: i64) ! Thrown {
+    let left = millis.saturating_mul(1000000).saturating_sub(vm.now_nanos())
+    try park_for(mut vm, left.max(0))
+}
+
+//@ java/util/concurrent/locks/LockSupport.parkUntil(Ljava/lang/Object;J)V
+//~ pausable
+pub fn park_until_on(vm: mut Vm, _blocker: Ref, millis: i64) ! Thrown {
+    try park_until(mut vm, millis)
+}
+
+//@ java/util/concurrent/locks/LockSupport.unpark(Ljava/lang/Thread;)V
+pub fn unpark(vm: mut Vm, thread: Ref) {
+    if thread != NULL {
+        vm.put_i(thread, PERMIT, 1)
+    }
 }
 
 // `ThreadLocal`. A table from each thread to its value.
@@ -646,1880 +886,4 @@ pub fn thread_local_remove(vm: mut Vm, this: Ref) ! Thrown {
             t.remove(node)
         }
     }
-}
-
-// Pools of threads. A pool's threads only have names here, and a job is given one as Java would
-// pick it: a new one until the pool is full, and then one that's free.
-
-const FACTORY: usize = 0
-const THREADS: usize = 1
-const SIZE: usize = 0
-const IS_SHUT: usize = 1
-const POOL_NUMBER: usize = 2
-const KEEPS_DELAYED: usize = 3
-const KEEPS_REPEATED: usize = 4
-const DONE_COUNT: usize = 5
-
-// The number of the pool that `CompletableFuture` uses, which every plugin shares in Java.
-const COMMON: i64 = 0
-
-fn set_up_pool(vm: mut Vm, pool: Ref, size: i32, factory: Ref) {
-    let number = next_of(mut vm, POOL_COUNT) + 1
-    let threads = vm.new_list([])
-    vm.put_r(pool, FACTORY, factory)
-    vm.put_r(pool, THREADS, threads)
-    vm.put_i(pool, SIZE, size)
-    vm.put_l(pool, POOL_NUMBER, number)
-    vm.put_i(pool, KEEPS_DELAYED, 1)
-}
-
-fn new_pool(vm: mut Vm, class: i32, size: i32, factory: Ref) -> Ref {
-    let pool = vm.new_object(class)
-    set_up_pool(mut vm, pool, size, factory)
-    return pool
-}
-
-fn common_pool(vm: mut Vm) -> Ref {
-    let pool = vm.single(THREAD_POOL_EXECUTOR)
-    if vm.peek_r(pool, THREADS) == NULL {
-        let threads = vm.new_list([])
-        vm.put_r(pool, THREADS, threads)
-        vm.put_i(pool, SIZE, -1)
-        vm.put_l(pool, POOL_NUMBER, COMMON)
-    }
-    return pool
-}
-
-// A pool made by one of the functions here, and not a plugin's own `Executor`.
-fn check_pool(vm: Vm, pool: Ref) ! Thrown {
-    try vm.not_null(pool)
-    _ = try vm.cast(pool, THREAD_POOL_EXECUTOR)
-    try vm.not_null(vm.peek_r(pool, THREADS))
-}
-
-// The pool's jobs that wait or run.
-fn jobs_of(vm: mut Vm, pool: Ref) -> List<Ref> {
-    return jobs(mut vm).filter(|j| vm.peek_r(j, OWNER) == pool)
-}
-
-fn pool_thread(vm: mut Vm, pool: Ref) -> Ref ! Thrown {
-    let list = vm.peek_r(pool, THREADS)
-    let threads = try vm.items(list)
-    let size = vm.peek_i(pool, SIZE)
-    let busy = jobs_of(mut vm, pool).map(|j| vm.peek_r(j, ON))
-    let is_full = size >= 0 and threads.len() >= usize.wrap(size.max(1))
-    if size < 0 or is_full {
-        for t in threads {
-            if not busy.contains(t) {
-                return t
-            }
-        }
-    }
-    if is_full {
-        // The one with the least to do.
-        var best = threads[0]
-        for t in threads {
-            if busy.count(|b| b == t) < busy.count(|b| b == best) {
-                best = t
-            }
-        }
-        return best
-    }
-    let factory = vm.peek_r(pool, FACTORY)
-    var made = NULL
-    if factory != NULL {
-        // Java starts the thread, which then takes jobs until the pool ends. Here `run_due` does.
-        let worker = vm.new_object(POOL_WORKER)
-        made = try (vm.hooks.new_thread)(mut vm, factory, worker)
-        if made != NULL {
-            vm.put_i(made, IS_STARTED, 1)
-        }
-    }
-    if made == NULL {
-        let number = vm.peek_l(pool, POOL_NUMBER)
-        let name = if number == COMMON { "ForkJoinPool.commonPool-worker-{threads.len() + 1}" } else { "pool-{number}-thread-{threads.len() + 1}" }
-        made = new_thread(mut vm, name)
-    }
-    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
-        xs.list.push(made)
-    }
-    return made
-}
-
-/// What a `ThreadFactory` gets to run. The queue has the pool's work, so there's none in it.
-//@ java/util/concurrent/ThreadPoolExecutor$Worker.run()V
-pub fn worker_run(vm: Vm, this: Ref) ! Thrown {
-    try vm.not_null(this)
-}
-
-fn check_open(vm: mut Vm, pool: Ref, work: Ref) ! Thrown {
-    if vm.peek_i(pool, IS_SHUT) != 0 {
-        let task = try text_of(mut vm, work)
-        let shown = try text_of(mut vm, pool)
-        fail vm.raise(REJECTED_EXECUTION_EXCEPTION, "Task {task} rejected from {shown}")
-    }
-}
-
-fn add_to_pool(vm: mut Vm, pool: Ref, work: Ref, delay: i64, every: i64, from_end: bool) -> Ref ! Thrown {
-    try check_open(mut vm, pool, work)
-    let thread = try pool_thread(mut vm, pool)
-    return after_nanos(mut vm, work, thread, pool, delay, every, from_end)
-}
-
-//@ java/util/concurrent/Executors.newSingleThreadExecutor()Ljava/util/concurrent/ExecutorService;
-pub fn pool_single(vm: mut Vm) -> Ref {
-    return new_pool(mut vm, THREAD_POOL_EXECUTOR, 1, NULL)
-}
-
-//@ java/util/concurrent/Executors.newSingleThreadExecutor(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
-pub fn pool_single_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
-    try vm.not_null(factory)
-    return new_pool(mut vm, THREAD_POOL_EXECUTOR, 1, factory)
-}
-
-fn check_size(vm: mut Vm, size: i32, least: i32) ! Thrown {
-    if size < least {
-        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
-    }
-}
-
-//@ java/util/concurrent/Executors.newFixedThreadPool(I)Ljava/util/concurrent/ExecutorService;
-pub fn pool_fixed(vm: mut Vm, size: i32) -> Ref ! Thrown {
-    try check_size(mut vm, size, 1)
-    return new_pool(mut vm, THREAD_POOL_EXECUTOR, size, NULL)
-}
-
-//@ java/util/concurrent/Executors.newFixedThreadPool(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
-pub fn pool_fixed_with(vm: mut Vm, size: i32, factory: Ref) -> Ref ! Thrown {
-    try check_size(mut vm, size, 1)
-    try vm.not_null(factory)
-    return new_pool(mut vm, THREAD_POOL_EXECUTOR, size, factory)
-}
-
-//@ java/util/concurrent/Executors.newCachedThreadPool()Ljava/util/concurrent/ExecutorService;
-pub fn pool_cached(vm: mut Vm) -> Ref {
-    return new_pool(mut vm, THREAD_POOL_EXECUTOR, -1, NULL)
-}
-
-//@ java/util/concurrent/Executors.newCachedThreadPool(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
-pub fn pool_cached_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
-    try vm.not_null(factory)
-    return new_pool(mut vm, THREAD_POOL_EXECUTOR, -1, factory)
-}
-
-//@ java/util/concurrent/Executors.newSingleThreadScheduledExecutor()Ljava/util/concurrent/ScheduledExecutorService;
-pub fn pool_scheduled_single(vm: mut Vm) -> Ref {
-    return new_pool(mut vm, SCHEDULED_THREAD_POOL_EXECUTOR, 1, NULL)
-}
-
-//@ java/util/concurrent/Executors.newSingleThreadScheduledExecutor(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;
-pub fn pool_scheduled_single_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
-    try vm.not_null(factory)
-    return new_pool(mut vm, SCHEDULED_THREAD_POOL_EXECUTOR, 1, factory)
-}
-
-//@ java/util/concurrent/Executors.newScheduledThreadPool(I)Ljava/util/concurrent/ScheduledExecutorService;
-pub fn pool_scheduled(vm: mut Vm, size: i32) -> Ref ! Thrown {
-    try check_size(mut vm, size, 0)
-    return new_pool(mut vm, SCHEDULED_THREAD_POOL_EXECUTOR, size, NULL)
-}
-
-//@ java/util/concurrent/Executors.newScheduledThreadPool(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;
-pub fn pool_scheduled_with(vm: mut Vm, size: i32, factory: Ref) -> Ref ! Thrown {
-    try check_size(mut vm, size, 0)
-    try vm.not_null(factory)
-    return new_pool(mut vm, SCHEDULED_THREAD_POOL_EXECUTOR, size, factory)
-}
-
-//@ java/util/concurrent/ScheduledThreadPoolExecutor.<init>(I)V
-pub fn scheduled_init(vm: mut Vm, this: Ref, size: i32) ! Thrown {
-    try check_size(mut vm, size, 0)
-    set_up_pool(mut vm, this, size, NULL)
-}
-
-//@ java/util/concurrent/ScheduledThreadPoolExecutor.<init>(ILjava/util/concurrent/ThreadFactory;)V
-pub fn scheduled_init_with(vm: mut Vm, this: Ref, size: i32, factory: Ref) ! Thrown {
-    try check_size(mut vm, size, 0)
-    try vm.not_null(factory)
-    set_up_pool(mut vm, this, size, factory)
-}
-
-//@ java/util/concurrent/ScheduledThreadPoolExecutor.setExecuteExistingDelayedTasksAfterShutdownPolicy(Z)V
-pub fn scheduled_keep_delayed(vm: mut Vm, this: Ref, on: bool) ! Thrown {
-    try vm.set_i(this, KEEPS_DELAYED, if on { 1 } else { 0 })
-    if not on and vm.peek_i(this, IS_SHUT) != 0 {
-        drop_after_shutdown(mut vm, this)
-    }
-}
-
-//@ java/util/concurrent/ScheduledThreadPoolExecutor.setContinueExistingPeriodicTasksAfterShutdownPolicy(Z)V
-pub fn scheduled_keep_repeated(vm: mut Vm, this: Ref, on: bool) ! Thrown {
-    try vm.set_i(this, KEEPS_REPEATED, if on { 1 } else { 0 })
-    if not on and vm.peek_i(this, IS_SHUT) != 0 {
-        drop_after_shutdown(mut vm, this)
-    }
-}
-
-/// A cancelled job always leaves the queue at once here.
-//@ java/util/concurrent/ScheduledThreadPoolExecutor.setRemoveOnCancelPolicy(Z)V
-pub fn scheduled_remove_cancelled(vm: Vm, this: Ref, _on: bool) ! Thrown {
-    try vm.not_null(this)
-}
-
-// What a scheduled pool gives up when it's shut down: repeated jobs, and the delayed ones if it's
-// been told to.
-fn drop_after_shutdown(vm: mut Vm, pool: Ref) {
-    let now = now_nanos(vm)
-    for job in jobs_of(mut vm, pool) {
-        let is_repeated = vm.peek_l(job, EVERY) > 0
-        let is_kept = if is_repeated { vm.peek_i(pool, KEEPS_REPEATED) != 0 } else { vm.peek_i(pool, KEEPS_DELAYED) != 0 or vm.peek_l(job, DUE) <= now }
-        if not is_kept {
-            let task = vm.peek_r(job, WORK)
-            if vm.is_a(task, FUTURE_TASK) and vm.peek_i(task, TASK_STATE) == TASK_WAITS {
-                vm.put_i(task, TASK_STATE, TASK_CANCELLED)
-            }
-            _ = cancel(mut vm, job)
-        }
-    }
-}
-
-//@ java/util/concurrent/Executor.execute(Ljava/lang/Runnable;)V
-pub fn execute(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
-    try check_pool(vm, this)
-    try vm.not_null(work)
-    if vm.is_a(this, SCHEDULED_THREAD_POOL_EXECUTOR) {
-        // This kind keeps what a job throws in a future nobody has, so it's never printed.
-        _ = try schedule_task(mut vm, this, work, false, 0, 0, false)
-        return
-    }
-    _ = try add_to_pool(mut vm, this, work, 0, 0, false)
-}
-
-fn new_task(vm: mut Vm, class: i32, work: Ref, is_callable: bool, result: Ref) -> Ref {
-    let task = vm.new_object(class)
-    vm.put_r(task, TASK_WORK, work)
-    vm.put_r(task, TASK_RESULT, result)
-    vm.put_i(task, TASK_CALLS, if is_callable { 1 } else { 0 })
-    return task
-}
-
-fn submit_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, result: Ref) -> Ref ! Thrown {
-    try vm.not_null(pool)
-    try vm.not_null(work)
-    let class = if vm.is_a(pool, SCHEDULED_THREAD_POOL_EXECUTOR) { SCHEDULED_FUTURE_TASK } else { FUTURE_TASK }
-    try check_pool(vm, pool)
-    let task = new_task(mut vm, class, work, is_callable, result)
-    let job = try add_to_pool(mut vm, pool, task, 0, 0, false)
-    vm.put_r(task, TASK_JOB, job)
-    return task
-}
-
-//@ java/util/concurrent/ExecutorService.submit(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;
-pub fn submit(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
-    return try submit_task(mut vm, this, work, false, NULL)
-}
-
-//@ java/util/concurrent/ExecutorService.submit(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;
-pub fn submit_with(vm: mut Vm, this: Ref, work: Ref, result: Ref) -> Ref ! Thrown {
-    return try submit_task(mut vm, this, work, false, result)
-}
-
-//@ java/util/concurrent/ExecutorService.submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;
-pub fn submit_call(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
-    return try submit_task(mut vm, this, work, true, NULL)
-}
-
-fn schedule_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, delay: i64, every: i64, from_end: bool) -> Ref ! Thrown {
-    try check_pool(vm, pool)
-    try vm.not_null(work)
-    let task = new_task(mut vm, SCHEDULED_FUTURE_TASK, work, is_callable, NULL)
-    vm.put_i(task, TASK_REPEATS, if every > 0 { 1 } else { 0 })
-    let job = try add_to_pool(mut vm, pool, task, delay, every, from_end)
-    vm.put_r(task, TASK_JOB, job)
-    return task
-}
-
-//@ java/util/concurrent/ScheduledExecutorService.schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
-pub fn schedule(vm: mut Vm, this: Ref, work: Ref, delay: i64, unit: Ref) -> Ref ! Thrown {
-    let nanos = try unit_nanos(vm, unit, delay)
-    return try schedule_task(mut vm, this, work, false, nanos, 0, false)
-}
-
-//@ java/util/concurrent/ScheduledExecutorService.schedule(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
-pub fn schedule_call(vm: mut Vm, this: Ref, work: Ref, delay: i64, unit: Ref) -> Ref ! Thrown {
-    let nanos = try unit_nanos(vm, unit, delay)
-    return try schedule_task(mut vm, this, work, true, nanos, 0, false)
-}
-
-fn schedule_repeated(vm: mut Vm, pool: Ref, work: Ref, delay: i64, every: i64, unit: Ref, from_end: bool) -> Ref ! Thrown {
-    try vm.not_null(work)
-    let first = try unit_nanos(vm, unit, delay)
-    let nanos = try unit_nanos(vm, unit, every)
-    try check_size(mut vm, if every > 0 { 1 } else { 0 }, 1)
-    return try schedule_task(mut vm, pool, work, false, first, nanos, from_end)
-}
-
-//@ java/util/concurrent/ScheduledExecutorService.scheduleAtFixedRate(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
-pub fn schedule_rate(vm: mut Vm, this: Ref, work: Ref, delay: i64, every: i64, unit: Ref) -> Ref ! Thrown {
-    return try schedule_repeated(mut vm, this, work, delay, every, unit, false)
-}
-
-//@ java/util/concurrent/ScheduledExecutorService.scheduleWithFixedDelay(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
-pub fn schedule_delay(vm: mut Vm, this: Ref, work: Ref, delay: i64, every: i64, unit: Ref) -> Ref ! Thrown {
-    return try schedule_repeated(mut vm, this, work, delay, every, unit, true)
-}
-
-//@ java/util/concurrent/ExecutorService.shutdown()V
-pub fn shutdown(vm: mut Vm, this: Ref) ! Thrown {
-    try check_pool(vm, this)
-    vm.put_i(this, IS_SHUT, 1)
-    if vm.is_a(this, SCHEDULED_THREAD_POOL_EXECUTOR) {
-        drop_after_shutdown(mut vm, this)
-    }
-}
-
-//@ java/util/concurrent/ExecutorService.shutdownNow()Ljava/util/List;
-pub fn shutdown_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try check_pool(vm, this)
-    vm.put_i(this, IS_SHUT, 1)
-    var never_ran: List<Ref> = []
-    for job in jobs_of(mut vm, this) {
-        if vm.peek_i(job, STATE) == WAITS {
-            never_ran.push(vm.peek_r(job, WORK))
-        } else {
-            let t = vm.peek_r(job, ON)
-            vm.put_i(t, IS_INTERRUPTED, 1)
-        }
-        _ = cancel(mut vm, job)
-    }
-    return vm.new_with(ARRAY_LIST, Data.Items(Items { list: never_ran }))
-}
-
-//@ java/util/concurrent/ExecutorService.isShutdown()Z
-pub fn is_shutdown(vm: Vm, this: Ref) -> bool ! Thrown {
-    try check_pool(vm, this)
-    return vm.peek_i(this, IS_SHUT) != 0
-}
-
-//@ java/util/concurrent/ExecutorService.isTerminated()Z
-pub fn is_terminated(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    return (try is_shutdown(vm, this)) and jobs_of(mut vm, this).is_empty()
-}
-
-/// Runs what the pool still has to do, unless it's not due yet.
-//@ java/util/concurrent/ExecutorService.awaitTermination(JLjava/util/concurrent/TimeUnit;)Z
-pub fn await_termination(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
-    let nanos = try unit_nanos(vm, unit, n)
-    while not try is_terminated(mut vm, this) {
-        if nanos <= 0 or not try run_other(mut vm) {
-            return false
-        }
-    }
-    return true
-}
-
-//@ java/util/concurrent/ExecutorService.close()V
-pub fn pool_close(vm: mut Vm, this: Ref) ! Thrown {
-    try shutdown(mut vm, this)
-    while not try is_terminated(mut vm, this) {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "ExecutorService.close")
-        }
-    }
-}
-
-/// Each task's future, all of them done.
-//@ java/util/concurrent/ExecutorService.invokeAll(Ljava/util/Collection;)Ljava/util/List;
-pub fn invoke_all(vm: mut Vm, this: Ref, tasks: Ref) -> Ref ! Thrown {
-    var futures: List<Ref> = []
-    let it = try (vm.hooks.iterator)(mut vm, tasks)
-    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
-        let task = try (vm.hooks.next)(mut vm, it)
-        futures.push(try submit_call(mut vm, this, task))
-    }
-    for f in futures {
-        while vm.peek_i(f, TASK_STATE) == TASK_WAITS {
-            if not try run_other(mut vm) {
-                fail cannot_wait(mut vm, "ExecutorService.invokeAll")
-            }
-        }
-    }
-    return vm.new_list(futures)
-}
-
-//@ java/util/concurrent/ThreadPoolExecutor.toString()Ljava/lang/String;
-pub fn describe_pool(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let name = try vm.text(try describe(mut vm, this))
-    let all = jobs_of(mut vm, this)
-    let active = all.count(|j| vm.peek_i(j, STATE) == RUNS)
-    let size = (try vm.items(vm.peek_r(this, THREADS))).len()
-    let state = if vm.peek_i(this, IS_SHUT) == 0 { "Running" } else if all.is_empty() { "Terminated" } else { "Shutting down" }
-    let done = vm.peek_l(this, DONE_COUNT)
-    // The threads of one that has ended are gone.
-    let shown_size = if state == "Terminated" { 0usize } else { size }
-    return vm.new_text("{name}[{state}, pool size = {shown_size}, active threads = {active}, queued tasks = {all.len() - active}, completed tasks = {done}]")
-}
-
-// `FutureTask`, which `submit` and `schedule` give.
-
-const TASK_WORK: usize = 0
-const TASK_RESULT: usize = 1
-const TASK_ERROR: usize = 2
-const TASK_JOB: usize = 3
-const TASK_STATE: usize = 0
-const TASK_REPEATS: usize = 1
-const TASK_CALLS: usize = 2
-const TASK_WAITS: i32 = 0
-const TASK_DONE: i32 = 1
-const TASK_FAILED: i32 = 2
-const TASK_CANCELLED: i32 = 3
-
-//@ java/util/concurrent/FutureTask.<init>(Ljava/util/concurrent/Callable;)V
-pub fn task_init_call(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
-    try vm.not_null(work)
-    vm.put_r(this, TASK_WORK, work)
-    vm.put_i(this, TASK_CALLS, 1)
-}
-
-//@ java/util/concurrent/FutureTask.<init>(Ljava/lang/Runnable;Ljava/lang/Object;)V
-pub fn task_init(vm: mut Vm, this: Ref, work: Ref, result: Ref) ! Thrown {
-    try vm.not_null(work)
-    vm.put_r(this, TASK_WORK, work)
-    vm.put_r(this, TASK_RESULT, result)
-}
-
-//@ java/util/concurrent/FutureTask.run()V
-pub fn task_run(vm: mut Vm, this: Ref) ! Thrown {
-    if (try vm.get_i(this, TASK_STATE)) != TASK_WAITS and not goes_on(vm) {
-        return
-    }
-    let work = vm.peek_r(this, TASK_WORK)
-    var result = vm.peek_r(this, TASK_RESULT)
-    var error = NULL
-    if vm.peek_i(this, TASK_CALLS) == 1 {
-        match (vm.hooks.callable)(mut vm, work) {
-            ok(v) => result = v,
-            err(e) => error = try vm.landed(e),
-        }
-    } else if let err(e) = (vm.hooks.run)(mut vm, work) {
-        error = try vm.landed(e)
-    }
-    // It can have cancelled itself.
-    if vm.peek_i(this, TASK_STATE) != TASK_WAITS {
-        return
-    }
-    if error != NULL {
-        vm.put_r(this, TASK_ERROR, error)
-        vm.put_i(this, TASK_STATE, TASK_FAILED)
-        // One that throws doesn't come again.
-        let job = vm.peek_r(this, TASK_JOB)
-        if vm.peek_i(this, TASK_REPEATS) == 1 and job != NULL {
-            _ = cancel(mut vm, job)
-        }
-    } else if vm.peek_i(this, TASK_REPEATS) == 0 {
-        vm.put_r(this, TASK_RESULT, result)
-        vm.put_i(this, TASK_STATE, TASK_DONE)
-    }
-}
-
-fn check_task(vm: Vm, this: Ref) ! Thrown {
-    try vm.not_null(this)
-    _ = try vm.cast(this, FUTURE_TASK)
-}
-
-//@ java/util/concurrent/Future.cancel(Z)Z
-pub fn task_cancel(vm: mut Vm, this: Ref, interrupt: bool) -> bool ! Thrown {
-    try check_task(vm, this)
-    if vm.peek_i(this, TASK_STATE) != TASK_WAITS {
-        return false
-    }
-    vm.put_i(this, TASK_STATE, TASK_CANCELLED)
-    let job = vm.peek_r(this, TASK_JOB)
-    if job != NULL {
-        let thread = vm.peek_r(job, ON)
-        if interrupt and is_running(vm, job) and thread != NULL {
-            vm.put_i(thread, IS_INTERRUPTED, 1)
-        }
-        _ = cancel(mut vm, job)
-    }
-    return true
-}
-
-//@ java/util/concurrent/Future.isDone()Z
-pub fn task_is_done(vm: Vm, this: Ref) -> bool ! Thrown {
-    try check_task(vm, this)
-    return vm.peek_i(this, TASK_STATE) != TASK_WAITS
-}
-
-//@ java/util/concurrent/Future.isCancelled()Z
-pub fn task_is_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
-    try check_task(vm, this)
-    return vm.peek_i(this, TASK_STATE) == TASK_CANCELLED
-}
-
-fn task_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let state = vm.peek_i(this, TASK_STATE)
-    if state == TASK_CANCELLED {
-        fail Thrown.Ex(vm.new_object(CANCELLATION_EXCEPTION))
-    }
-    if state == TASK_FAILED {
-        let error = vm.peek_r(this, TASK_ERROR)
-        fail Thrown.Ex(try caused_by(mut vm, EXECUTION_EXCEPTION, error))
-    }
-    return vm.peek_r(this, TASK_RESULT)
-}
-
-//@ java/util/concurrent/Future.get()Ljava/lang/Object;
-pub fn task_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    while not try task_is_done(vm, this) {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "Future.get")
-        }
-    }
-    return try task_result(mut vm, this)
-}
-
-//@ java/util/concurrent/Future.get(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
-pub fn task_get_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
-    let nanos = try unit_nanos(vm, unit, n)
-    while not try task_is_done(vm, this) {
-        if nanos <= 0 or not try run_other(mut vm) {
-            fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
-        }
-    }
-    return try task_result(mut vm, this)
-}
-
-//@ java/util/concurrent/Delayed.getDelay(Ljava/util/concurrent/TimeUnit;)J
-pub fn task_delay(vm: mut Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
-    try check_task(vm, this)
-    let job = vm.peek_r(this, TASK_JOB)
-    try vm.not_null(job)
-    let left = vm.peek_l(job, DUE) - now_nanos(vm)
-    let nanos = try time_unit(mut vm, "NANOSECONDS")
-    return try unit_convert(vm, unit, left, nanos)
-}
-
-// `CompletableFuture`. What waits for one is a list of `Completion`s, the last added first, which is
-// the order Java runs them in.
-
-const VALUE: usize = 0
-const ERROR: usize = 1
-const WAITING: usize = 2
-const NOT_YET: i32 = 0
-const COMPLETED: i32 = 1
-const FAILED: i32 = 2
-
-const FUNCTION: usize = 0
-const SOURCE: usize = 1
-const TARGET: usize = 2
-const OTHER: usize = 3
-const EXECUTOR: usize = 4
-const KIND: usize = 0
-const IS_ASYNC: usize = 1
-const HAS_STARTED: usize = 2
-
-const APPLY: i32 = 0
-const ACCEPT: i32 = 1
-const RUN: i32 = 2
-const COMPOSE: i32 = 3
-const COMBINE: i32 = 4
-const ACCEPT_BOTH: i32 = 5
-const RUN_BOTH: i32 = 6
-const HANDLE: i32 = 7
-const WHEN: i32 = 8
-const RESCUE: i32 = 9
-const RELAY: i32 = 10
-const ALL_OF: i32 = 11
-const ANY_OF: i32 = 12
-const SUPPLY: i32 = 13
-const RUN_NEW: i32 = 14
-const TIME_OUT: i32 = 15
-const FALL_BACK: i32 = 16
-
-/// One that isn't completed, for the rest of the library to complete with `complete` or
-/// `complete_with_error`.
-pub fn new_future(vm: mut Vm) -> Ref {
-    let f = vm.new_object(COMPLETABLE_FUTURE)
-    future_init(mut vm, f)
-    return f
-}
-
-//@ java/util/concurrent/CompletableFuture.<init>()V
-pub fn future_init(vm: mut Vm, this: Ref) {
-    let waiting = vm.new_list([])
-    vm.put_r(this, WAITING, waiting)
-}
-
-fn is_ready(vm: Vm, f: Ref) -> bool {
-    return vm.peek_i(f, 0) != NOT_YET
-}
-
-fn set_value(vm: mut Vm, f: Ref, value: Ref) {
-    if not is_ready(vm, f) {
-        vm.put_r(f, VALUE, value)
-        vm.put_i(f, 0, COMPLETED)
-    }
-}
-
-fn set_error(vm: mut Vm, f: Ref, error: Ref) {
-    if not is_ready(vm, f) {
-        vm.put_r(f, ERROR, error)
-        vm.put_i(f, 0, FAILED)
-    }
-}
-
-// A failure that comes from another future or a function is wrapped, once.
-fn set_wrapped(vm: mut Vm, f: Ref, error: Ref) ! Thrown {
-    let wrapped = if vm.is_a(error, COMPLETION_EXCEPTION) { error } else { try caused_by(mut vm, COMPLETION_EXCEPTION, error) }
-    set_error(mut vm, f, wrapped)
-}
-
-fn relay(vm: mut Vm, from: Ref, to: Ref) ! Thrown {
-    let value = vm.peek_r(from, VALUE)
-    let error = vm.peek_r(from, ERROR)
-    if vm.peek_i(from, 0) == FAILED {
-        try set_wrapped(mut vm, to, error)
-    } else {
-        set_value(mut vm, to, value)
-    }
-}
-
-fn push_waiting(vm: mut Vm, f: Ref, c: Ref) {
-    let list = vm.peek_r(f, WAITING)
-    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
-        xs.list.push(c)
-    }
-}
-
-// The last one added, and whether there are more.
-fn pop_waiting(vm: mut Vm, f: Ref) -> (Ref, bool) {
-    let list = vm.peek_r(f, WAITING)
-    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
-        let last = xs.list.pop() ?? NULL
-        return (last, not xs.list.is_empty())
-    }
-    return (NULL, false)
-}
-
-// Runs what waits for `f`, and what waits for that. What waits for a later future moves to the list
-// of the first, all but the last of it, so a long chain doesn't call itself deeper and deeper.
-fn finish(vm: mut Vm, f: Ref) ! Thrown {
-    var at = f
-    loop {
-        let (next, has_more) = pop_waiting(mut vm, at)
-        if next == NULL {
-            if at == f {
-                return
-            }
-            at = f
-            continue
-        }
-        if at != f and has_more {
-            push_waiting(mut vm, f, next)
-            continue
-        }
-        let done = try fire(mut vm, next)
-        at = if done == NULL { f } else { done }
-    }
-}
-
-fn is_all_ready(vm: Vm, c: Ref) -> bool ! Thrown {
-    match vm.peek_i(c, KIND) {
-        SUPPLY | RUN_NEW | TIME_OUT | FALL_BACK => return true,
-        ALL_OF => {
-            let all = vm.peek_r(c, OTHER)
-            for i in 0..try vm.array_length(all) {
-                if not is_ready(vm, try vm.load_r(all, i)) {
-                    return false
-                }
-            }
-            return true
-        },
-        _ => {
-            let other = vm.peek_r(c, OTHER)
-            return is_ready(vm, vm.peek_r(c, SOURCE)) and (other == NULL or is_ready(vm, other))
-        },
-    }
-}
-
-// Does what `c` waits to do, if it can. The future it completed, or null if there's none yet.
-fn fire(vm: mut Vm, c: Ref) -> Ref ! Thrown {
-    if vm.peek_i(c, HAS_STARTED) == 1 or not try is_all_ready(vm, c) {
-        return NULL
-    }
-    vm.put_i(c, HAS_STARTED, 1)
-    if vm.peek_i(c, IS_ASYNC) == 1 and not skips(vm, c) {
-        let executor = vm.peek_r(c, EXECUTOR)
-        try launch(mut vm, executor, c)
-        return NULL
-    }
-    try step(mut vm, c)
-    let target = vm.peek_r(c, TARGET)
-    return if is_ready(vm, target) { target } else { NULL }
-}
-
-// Whether the function isn't called, since a future it needs failed, or it's for a failure and there's none.
-fn skips(vm: Vm, c: Ref) -> bool {
-    let source = vm.peek_r(c, SOURCE)
-    let has_failed = source != NULL and vm.peek_i(source, 0) == FAILED
-    let other = vm.peek_r(c, OTHER)
-    return match vm.peek_i(c, KIND) {
-        APPLY | ACCEPT | RUN | COMPOSE => has_failed,
-        COMBINE | ACCEPT_BOTH | RUN_BOTH => has_failed or vm.peek_i(other, 0) == FAILED,
-        RESCUE => not has_failed,
-        _ => false,
-    }
-}
-
-fn launch(vm: mut Vm, executor: Ref, c: Ref) ! Thrown {
-    if executor == NULL {
-        let pool = common_pool(mut vm)
-        try execute(mut vm, pool, c)
-    } else {
-        try (vm.hooks.execute)(mut vm, executor, c)
-    }
-}
-
-/// What a `Completion` runs on another thread.
-//@ java/util/concurrent/CompletableFuture$Completion.run()V
-pub fn completion_run(vm: mut Vm, this: Ref) ! Thrown {
-    try step(mut vm, this)
-    let target = try vm.get_r(this, TARGET)
-    if is_ready(vm, target) {
-        try finish(mut vm, target)
-    }
-}
-
-fn step(vm: mut Vm, c: Ref) ! Thrown {
-    let f = vm.peek_r(c, FUNCTION)
-    let source = vm.peek_r(c, SOURCE)
-    let target = vm.peek_r(c, TARGET)
-    let other = vm.peek_r(c, OTHER)
-    let kind = vm.peek_i(c, KIND)
-    if is_ready(vm, target) {
-        return
-    }
-    if skips(vm, c) {
-        let has_failed = vm.peek_i(source, 0) == FAILED
-        try relay(mut vm, if kind == RESCUE or has_failed { source } else { other }, target)
-        return
-    }
-    let value = if source == NULL { NULL } else { vm.peek_r(source, VALUE) }
-    let error = if source == NULL { NULL } else { vm.peek_r(source, ERROR) }
-    let second = if other == NULL or kind == ALL_OF { NULL } else { vm.peek_r(other, VALUE) }
-    match kind {
-        RELAY | ANY_OF => try relay(mut vm, source, target),
-        ALL_OF => {
-            for i in 0..try vm.array_length(other) {
-                let each = try vm.load_r(other, i)
-                if vm.peek_i(each, 0) == FAILED {
-                    try relay(mut vm, each, target)
-                    return
-                }
-            }
-            set_value(mut vm, target, NULL)
-        },
-        TIME_OUT => {
-            let late = vm.new_object(TIMEOUT_EXCEPTION)
-            set_error(mut vm, target, late)
-        },
-        FALL_BACK => set_value(mut vm, target, f),
-        WHEN => {
-            if let err(e) = (vm.hooks.accept_two)(mut vm, f, value, error) {
-                let thrown = try vm.landed(e)
-                if error == NULL {
-                    try set_wrapped(mut vm, target, thrown)
-                    return
-                }
-                if error != thrown {
-                    try add_suppressed(mut vm, error, thrown)
-                }
-            }
-            try relay(mut vm, source, target)
-        },
-        _ => match call(mut vm, kind, f, value, error, second) {
-            ok(given) => {
-                if kind != COMPOSE {
-                    set_value(mut vm, target, given)
-                } else if given == NULL {
-                    let none_given = vm.caught(Thrown.NullPointer)
-                    try set_wrapped(mut vm, target, none_given)
-                } else if is_ready(vm, given) {
-                    try relay(mut vm, given, target)
-                } else {
-                    let after = new_completion(mut vm, RELAY, NULL, given, target)
-                    push_waiting(mut vm, given, after)
-                }
-            },
-            err(e) => {
-                let thrown = try vm.landed(e)
-                try set_wrapped(mut vm, target, thrown)
-            },
-        },
-    }
-}
-
-fn call(vm: mut Vm, kind: i32, f: Ref, value: Ref, error: Ref, second: Ref) -> Ref ! Thrown {
-    match kind {
-        APPLY | COMPOSE => return try (vm.hooks.apply)(mut vm, f, value),
-        RESCUE => return try (vm.hooks.apply)(mut vm, f, error),
-        HANDLE => return try (vm.hooks.apply_two)(mut vm, f, value, error),
-        COMBINE => return try (vm.hooks.apply_two)(mut vm, f, value, second),
-        SUPPLY => return try (vm.hooks.supply)(mut vm, f),
-        ACCEPT => try (vm.hooks.accept)(mut vm, f, value),
-        ACCEPT_BOTH => try (vm.hooks.accept_two)(mut vm, f, value, second),
-        _ => try (vm.hooks.run)(mut vm, f),
-    }
-    return NULL
-}
-
-fn new_completion(vm: mut Vm, kind: i32, f: Ref, source: Ref, target: Ref) -> Ref {
-    let c = vm.new_object(COMPLETION)
-    vm.put_i(c, KIND, kind)
-    vm.put_r(c, FUNCTION, f)
-    vm.put_r(c, SOURCE, source)
-    vm.put_r(c, TARGET, target)
-    return c
-}
-
-enum How {
-    Now
-    Async
-    On(Ref)
-}
-
-fn set_how(vm: mut Vm, c: Ref, how: How) ! Thrown {
-    match how {
-        Now => {},
-        Async => vm.put_i(c, IS_ASYNC, 1),
-        On(executor) => {
-            try vm.not_null(executor)
-            vm.put_i(c, IS_ASYNC, 1)
-            vm.put_r(c, EXECUTOR, executor)
-        },
-    }
-}
-
-fn then(vm: mut Vm, this: Ref, kind: i32, f: Ref, other: Ref, how: How) -> Ref ! Thrown {
-    try vm.not_null(this)
-    try vm.not_null(f)
-    let target = new_future(mut vm)
-    let c = new_completion(mut vm, kind, f, this, target)
-    vm.put_r(c, OTHER, other)
-    try set_how(mut vm, c, how)
-    if try is_all_ready(vm, c) {
-        _ = try fire(mut vm, c)
-        return target
-    }
-    for f_waits in [this, other] {
-        if f_waits != NULL and not is_ready(vm, f_waits) {
-            push_waiting(mut vm, f_waits, c)
-        }
-    }
-    return target
-}
-
-fn begin(vm: mut Vm, kind: i32, f: Ref, how: How) -> Ref ! Thrown {
-    try vm.not_null(f)
-    let target = new_future(mut vm)
-    let c = new_completion(mut vm, kind, f, NULL, target)
-    try set_how(mut vm, c, how)
-    _ = try fire(mut vm, c)
-    return target
-}
-
-//@ java/util/concurrent/CompletableFuture.supplyAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;
-pub fn supply_async(vm: mut Vm, f: Ref) -> Ref ! Thrown {
-    return try begin(mut vm, SUPPLY, f, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.supplyAsync(Ljava/util/function/Supplier;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-pub fn supply_async_on(vm: mut Vm, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try begin(mut vm, SUPPLY, f, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.runAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
-pub fn run_async(vm: mut Vm, f: Ref) -> Ref ! Thrown {
-    return try begin(mut vm, RUN_NEW, f, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-pub fn run_async_on(vm: mut Vm, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try begin(mut vm, RUN_NEW, f, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.completedFuture(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;
-pub fn completed_future(vm: mut Vm, value: Ref) -> Ref {
-    let f = new_future(mut vm)
-    set_value(mut vm, f, value)
-    return f
-}
-
-//@ java/util/concurrent/CompletableFuture.failedFuture(Ljava/lang/Throwable;)Ljava/util/concurrent/CompletableFuture;
-pub fn failed_future(vm: mut Vm, error: Ref) -> Ref ! Thrown {
-    try vm.not_null(error)
-    let f = new_future(mut vm)
-    set_error(mut vm, f, error)
-    return f
-}
-
-/// Completes `this` with `value` and runs what waits for it. False if it was completed already.
-//@ java/util/concurrent/CompletableFuture.complete(Ljava/lang/Object;)Z
-pub fn complete(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    if is_ready(vm, this) {
-        return false
-    }
-    set_value(mut vm, this, value)
-    try finish(mut vm, this)
-    return true
-}
-
-//@ java/util/concurrent/CompletableFuture.completeExceptionally(Ljava/lang/Throwable;)Z
-pub fn complete_with_error(vm: mut Vm, this: Ref, error: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    try vm.not_null(error)
-    if is_ready(vm, this) {
-        return false
-    }
-    set_error(mut vm, this, error)
-    try finish(mut vm, this)
-    return true
-}
-
-//@ java/util/concurrent/CompletableFuture.cancel(Z)Z
-pub fn future_cancel(vm: mut Vm, this: Ref, _interrupt: bool) -> bool ! Thrown {
-    if not try future_is_done(vm, this) {
-        let error = vm.new_object(CANCELLATION_EXCEPTION)
-        _ = try complete_with_error(mut vm, this, error)
-    }
-    return try future_is_cancelled(vm, this)
-}
-
-//@ java/util/concurrent/CompletableFuture.isDone()Z
-pub fn future_is_done(vm: Vm, this: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    return is_ready(vm, this)
-}
-
-//@ java/util/concurrent/CompletableFuture.isCompletedExceptionally()Z
-pub fn future_has_failed(vm: Vm, this: Ref) -> bool ! Thrown {
-    return (try vm.get_i(this, 0)) == FAILED
-}
-
-//@ java/util/concurrent/CompletableFuture.isCancelled()Z
-pub fn future_is_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
-    return vm.is_a(try vm.get_r(this, ERROR), CANCELLATION_EXCEPTION)
-}
-
-//@ java/util/concurrent/CompletableFuture.getNow(Ljava/lang/Object;)Ljava/lang/Object;
-pub fn future_get_now(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
-    return if try future_is_done(vm, this) { try future_join(mut vm, this) } else { other }
-}
-
-//@ java/util/concurrent/CompletableFuture.join()Ljava/lang/Object;
-pub fn future_join(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    while not try future_is_done(vm, this) {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "CompletableFuture.join")
-        }
-    }
-    let error = vm.peek_r(this, ERROR)
-    if error == NULL {
-        return vm.peek_r(this, VALUE)
-    }
-    if vm.is_a(error, CANCELLATION_EXCEPTION) or vm.is_a(error, COMPLETION_EXCEPTION) {
-        fail Thrown.Ex(error)
-    }
-    fail Thrown.Ex(try caused_by(mut vm, COMPLETION_EXCEPTION, error))
-}
-
-fn future_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    var error = vm.peek_r(this, ERROR)
-    if error == NULL {
-        return vm.peek_r(this, VALUE)
-    }
-    if vm.is_a(error, CANCELLATION_EXCEPTION) {
-        fail Thrown.Ex(error)
-    }
-    let cause = vm.peek_r(error, CAUSE)
-    if vm.is_a(error, COMPLETION_EXCEPTION) and cause != NULL {
-        error = cause
-    }
-    fail Thrown.Ex(try caused_by(mut vm, EXECUTION_EXCEPTION, error))
-}
-
-//@ java/util/concurrent/CompletableFuture.get()Ljava/lang/Object;
-pub fn future_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    while not try future_is_done(vm, this) {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "CompletableFuture.get")
-        }
-    }
-    return try future_result(mut vm, this)
-}
-
-//@ java/util/concurrent/CompletableFuture.get(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
-pub fn future_get_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
-    let nanos = try unit_nanos(vm, unit, n)
-    while not try future_is_done(vm, this) {
-        if nanos <= 0 or not try run_other(mut vm) {
-            fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
-        }
-    }
-    return try future_result(mut vm, this)
-}
-
-fn complete_later(vm: mut Vm, this: Ref, kind: i32, value: Ref, n: i64, unit: Ref) ! Thrown {
-    let nanos = try unit_nanos(vm, unit, n)
-    if not try future_is_done(vm, this) {
-        let c = new_completion(mut vm, kind, value, NULL, this)
-        let pool = common_pool(mut vm)
-        let thread = try pool_thread(mut vm, pool)
-        _ = after_nanos(mut vm, c, thread, NULL, nanos, 0, false)
-    }
-}
-
-//@ java/util/concurrent/CompletableFuture.orTimeout(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/CompletableFuture;
-pub fn future_or_timeout(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
-    try complete_later(mut vm, this, TIME_OUT, NULL, n, unit)
-    return this
-}
-
-//@ java/util/concurrent/CompletableFuture.completeOnTimeout(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/CompletableFuture;
-pub fn future_complete_on_timeout(vm: mut Vm, this: Ref, value: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
-    try complete_later(mut vm, this, FALL_BACK, value, n, unit)
-    return this
-}
-
-fn of_many(vm: mut Vm, kind: i32, futures: Ref) -> Ref ! Thrown {
-    let target = new_future(mut vm)
-    let n = try vm.array_length(futures)
-    for i in 0..n {
-        let each = try vm.load_r(futures, i)
-        try vm.not_null(each)
-        if kind == ANY_OF and is_ready(vm, each) {
-            try relay(mut vm, each, target)
-            return target
-        }
-    }
-    for i in 0..n {
-        let each = try vm.load_r(futures, i)
-        if not is_ready(vm, each) {
-            let c = new_completion(mut vm, kind, NULL, each, target)
-            if kind == ALL_OF {
-                vm.put_r(c, OTHER, futures)
-            }
-            push_waiting(mut vm, each, c)
-        }
-    }
-    if kind == ALL_OF {
-        let c = new_completion(mut vm, kind, NULL, NULL, target)
-        vm.put_r(c, OTHER, futures)
-        _ = try fire(mut vm, c)
-    }
-    return target
-}
-
-//@ java/util/concurrent/CompletableFuture.allOf([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;
-pub fn future_all_of(vm: mut Vm, futures: Ref) -> Ref ! Thrown {
-    return try of_many(mut vm, ALL_OF, futures)
-}
-
-//@ java/util/concurrent/CompletableFuture.anyOf([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;
-pub fn future_any_of(vm: mut Vm, futures: Ref) -> Ref ! Thrown {
-    return try of_many(mut vm, ANY_OF, futures)
-}
-
-//@ java/util/concurrent/CompletionStage.toCompletableFuture()Ljava/util/concurrent/CompletableFuture;
-pub fn to_future(vm: Vm, this: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
-    return this
-}
-
-//@ java/util/concurrent/CompletableFuture.toString()Ljava/lang/String;
-pub fn describe_future(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let name = try vm.text(try describe(mut vm, this))
-    let waiting = (try vm.items(vm.peek_r(this, WAITING))).len()
-    let error = vm.peek_r(this, ERROR)
-    var state = String("Completed normally")
-    if error != NULL {
-        state = "Completed exceptionally: {try text_of(mut vm, error)}"
-    } else if not is_ready(vm, this) {
-        state = if waiting == 0 { String("Not completed") } else { "Not completed, {waiting} dependents" }
-    }
-    return vm.new_text("{name}[{state}]")
-}
-
-//@ java/util/concurrent/CompletableFuture.thenApply(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenApply(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
-pub fn then_apply(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, APPLY, f, NULL, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenApplyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenApplyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
-pub fn then_apply_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, APPLY, f, NULL, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenApplyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenApplyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn then_apply_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, APPLY, f, NULL, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.thenAccept(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenAccept(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletionStage;
-pub fn then_accept(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, ACCEPT, f, NULL, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenAcceptAsync(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenAcceptAsync(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletionStage;
-pub fn then_accept_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, ACCEPT, f, NULL, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenAcceptAsync(Ljava/util/function/Consumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenAcceptAsync(Ljava/util/function/Consumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn then_accept_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, ACCEPT, f, NULL, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.thenRun(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenRun(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
-pub fn then_run(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, RUN, f, NULL, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenRunAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenRunAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
-pub fn then_run_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, RUN, f, NULL, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenRunAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenRunAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn then_run_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, RUN, f, NULL, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.thenCompose(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenCompose(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
-pub fn then_compose(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, COMPOSE, f, NULL, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenComposeAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenComposeAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
-pub fn then_compose_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, COMPOSE, f, NULL, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenComposeAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenComposeAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn then_compose_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, COMPOSE, f, NULL, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.thenCombine(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenCombine(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
-pub fn then_combine(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, COMBINE, f, other, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
-pub fn then_combine_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, COMBINE, f, other, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn then_combine_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, COMBINE, f, other, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.thenAcceptBoth(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenAcceptBoth(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
-pub fn then_accept_both(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, ACCEPT_BOTH, f, other, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
-pub fn then_accept_both_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, ACCEPT_BOTH, f, other, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn then_accept_both_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, ACCEPT_BOTH, f, other, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.runAfterBoth(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.runAfterBoth(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
-pub fn run_after_both(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, RUN_BOTH, f, other, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
-pub fn run_after_both_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, RUN_BOTH, f, other, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn run_after_both_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    try vm.not_null(other)
-    return try then(mut vm, this, RUN_BOTH, f, other, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.handle(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.handle(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
-pub fn handle(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, HANDLE, f, NULL, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.handleAsync(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.handleAsync(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
-pub fn handle_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, HANDLE, f, NULL, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.handleAsync(Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.handleAsync(Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn handle_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, HANDLE, f, NULL, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.whenComplete(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.whenComplete(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
-pub fn when_complete(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, WHEN, f, NULL, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.whenCompleteAsync(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.whenCompleteAsync(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
-pub fn when_complete_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, WHEN, f, NULL, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.whenCompleteAsync(Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.whenCompleteAsync(Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn when_complete_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, WHEN, f, NULL, How.On(executor))
-}
-
-//@ java/util/concurrent/CompletableFuture.exceptionally(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.exceptionally(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
-pub fn exceptionally(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, RESCUE, f, NULL, How.Now)
-}
-
-//@ java/util/concurrent/CompletableFuture.exceptionallyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.exceptionallyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
-pub fn exceptionally_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, RESCUE, f, NULL, How.Async)
-}
-
-//@ java/util/concurrent/CompletableFuture.exceptionallyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
-//@ java/util/concurrent/CompletionStage.exceptionallyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
-pub fn exceptionally_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
-    return try then(mut vm, this, RESCUE, f, NULL, How.On(executor))
-}
-
-// Locks. A lock that another thread has can only be let go if that thread's job is still running,
-// further up, so waiting for it could never end.
-
-const HELD_BY: usize = 0
-const HOLDS: usize = 0
-
-//@ java/util/concurrent/locks/ReentrantLock.<init>()V
-pub fn lock_init(_this: Ref) {
-}
-
-//@ java/util/concurrent/locks/ReentrantLock.<init>(Z)V
-pub fn lock_init_fair(_this: Ref, _fair: bool) {
-}
-
-// Whether a `WriteLock` has to wait for readers, or a `ReadLock` for a writer. Each keeps the other.
-fn is_blocked(vm: mut Vm, this: Ref) -> bool {
-    let me = current_thread(mut vm)
-    if vm.is_a(this, READ_LOCK) {
-        let writer = vm.peek_r(this, 0)
-        return writer != NULL and vm.peek_i(writer, HOLDS) > 0 and vm.peek_r(writer, HELD_BY) != me
-    }
-    if vm.is_a(this, WRITE_LOCK) {
-        let reader = vm.peek_r(this, 1)
-        if reader != NULL and vm.peek_i(reader, HOLDS) > 0 {
-            return true
-        }
-    }
-    return vm.peek_i(this, HOLDS) > 0 and vm.peek_r(this, HELD_BY) != me
-}
-
-//@ java/util/concurrent/locks/Lock.tryLock()Z
-pub fn lock_try(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    if is_blocked(mut vm, this) {
-        return false
-    }
-    if not vm.is_a(this, READ_LOCK) {
-        let me = current_thread(mut vm)
-        vm.put_r(this, HELD_BY, me)
-    }
-    let holds = vm.peek_i(this, HOLDS)
-    vm.put_i(this, HOLDS, holds + 1)
-    return true
-}
-
-//@ java/util/concurrent/locks/Lock.lock()V
-//@ java/util/concurrent/locks/Lock.lockInterruptibly()V
-pub fn lock_take(vm: mut Vm, this: Ref) ! Thrown {
-    while not try lock_try(mut vm, this) {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "Lock.lock")
-        }
-    }
-}
-
-//@ java/util/concurrent/locks/Lock.tryLock(JLjava/util/concurrent/TimeUnit;)Z
-pub fn lock_try_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
-    let nanos = try unit_nanos(vm, unit, n)
-    while not try lock_try(mut vm, this) {
-        if nanos <= 0 or not try run_other(mut vm) {
-            return false
-        }
-    }
-    return true
-}
-
-//@ java/util/concurrent/locks/Lock.unlock()V
-pub fn lock_release(vm: mut Vm, this: Ref) ! Thrown {
-    let holds = try vm.get_i(this, HOLDS)
-    let is_read = vm.is_a(this, READ_LOCK)
-    let me = current_thread(mut vm)
-    if holds == 0 or (not is_read and vm.peek_r(this, HELD_BY) != me) {
-        if is_read {
-            fail vm.raise(ILLEGAL_MONITOR_STATE_EXCEPTION, "attempt to unlock read lock, not locked by current thread")
-        }
-        fail Thrown.Ex(vm.new_object(ILLEGAL_MONITOR_STATE_EXCEPTION))
-    }
-    vm.put_i(this, HOLDS, holds - 1)
-    if holds == 1 and not is_read {
-        vm.put_r(this, HELD_BY, NULL)
-    }
-}
-
-//@ java/util/concurrent/locks/ReentrantLock.isLocked()Z
-pub fn lock_is_locked(vm: Vm, this: Ref) -> bool ! Thrown {
-    return (try vm.get_i(this, HOLDS)) > 0
-}
-
-//@ java/util/concurrent/locks/ReentrantLock.isHeldByCurrentThread()Z
-//@ java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock.isHeldByCurrentThread()Z
-pub fn lock_is_mine(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    let me = current_thread(mut vm)
-    return (try vm.get_i(this, HOLDS)) > 0 and vm.peek_r(this, HELD_BY) == me
-}
-
-//@ java/util/concurrent/locks/ReentrantLock.getHoldCount()I
-//@ java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock.getHoldCount()I
-pub fn lock_holds(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    return if try lock_is_mine(mut vm, this) { vm.peek_i(this, HOLDS) } else { 0 }
-}
-
-//@ java/util/concurrent/locks/ReentrantReadWriteLock.<init>()V
-pub fn read_write_init(vm: mut Vm, this: Ref) {
-    let reader = vm.new_object(READ_LOCK)
-    let writer = vm.new_object(WRITE_LOCK)
-    vm.put_r(reader, 0, writer)
-    vm.put_r(writer, 1, reader)
-    vm.put_r(this, 0, reader)
-    vm.put_r(this, 1, writer)
-}
-
-//@ java/util/concurrent/locks/ReentrantReadWriteLock.<init>(Z)V
-pub fn read_write_init_fair(vm: mut Vm, this: Ref, _fair: bool) {
-    read_write_init(mut vm, this)
-}
-
-//@ java/util/concurrent/locks/ReadWriteLock.readLock()Ljava/util/concurrent/locks/Lock;
-//@ java/util/concurrent/locks/ReentrantReadWriteLock.readLock()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;
-pub fn read_lock(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, 0)
-}
-
-//@ java/util/concurrent/locks/ReadWriteLock.writeLock()Ljava/util/concurrent/locks/Lock;
-//@ java/util/concurrent/locks/ReentrantReadWriteLock.writeLock()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;
-pub fn write_lock(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, 1)
-}
-
-// `CountDownLatch` and `Semaphore`.
-
-//@ java/util/concurrent/CountDownLatch.<init>(I)V
-pub fn latch_init(vm: mut Vm, this: Ref, count: i32) ! Thrown {
-    if count < 0 {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "count < 0")
-    }
-    vm.put_i(this, 0, count)
-}
-
-//@ java/util/concurrent/CountDownLatch.countDown()V
-pub fn latch_count_down(vm: mut Vm, this: Ref) ! Thrown {
-    let n = try vm.get_i(this, 0)
-    vm.put_i(this, 0, (n - 1).max(0))
-}
-
-//@ java/util/concurrent/CountDownLatch.getCount()J
-pub fn latch_count(vm: Vm, this: Ref) -> i64 ! Thrown {
-    return try vm.get_l(this, 0)
-}
-
-//@ java/util/concurrent/CountDownLatch.await()V
-pub fn latch_await(vm: mut Vm, this: Ref) ! Thrown {
-    while (try vm.get_i(this, 0)) > 0 {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "CountDownLatch.await")
-        }
-    }
-}
-
-//@ java/util/concurrent/CountDownLatch.await(JLjava/util/concurrent/TimeUnit;)Z
-pub fn latch_await_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
-    let nanos = try unit_nanos(vm, unit, n)
-    while (try vm.get_i(this, 0)) > 0 {
-        if nanos <= 0 or not try run_other(mut vm) {
-            return false
-        }
-    }
-    return true
-}
-
-//@ java/util/concurrent/Semaphore.<init>(I)V
-pub fn semaphore_init(vm: mut Vm, this: Ref, permits: i32) {
-    vm.put_i(this, 0, permits)
-}
-
-//@ java/util/concurrent/Semaphore.<init>(IZ)V
-pub fn semaphore_init_fair(vm: mut Vm, this: Ref, permits: i32, _fair: bool) {
-    vm.put_i(this, 0, permits)
-}
-
-//@ java/util/concurrent/Semaphore.tryAcquire()Z
-pub fn semaphore_try(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    let n = try vm.get_i(this, 0)
-    if n < 1 {
-        return false
-    }
-    vm.put_i(this, 0, n - 1)
-    return true
-}
-
-//@ java/util/concurrent/Semaphore.acquire()V
-pub fn semaphore_acquire(vm: mut Vm, this: Ref) ! Thrown {
-    while not try semaphore_try(mut vm, this) {
-        if not try run_other(mut vm) {
-            fail cannot_wait(mut vm, "Semaphore.acquire")
-        }
-    }
-}
-
-//@ java/util/concurrent/Semaphore.release()V
-pub fn semaphore_release(vm: mut Vm, this: Ref) ! Thrown {
-    let n = try vm.get_i(this, 0)
-    vm.put_i(this, 0, n + 1)
-}
-
-//@ java/util/concurrent/Semaphore.availablePermits()I
-pub fn semaphore_left(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return try vm.get_i(this, 0)
-}
-
-// Atomics, which are only fields when there's one thread. `Number`'s methods work on the numbers.
-
-//@ java/util/concurrent/atomic/AtomicInteger.<init>()V
-pub fn atomic_int_init_zero(_this: Ref) {
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.<init>(I)V
-pub fn atomic_int_init(vm: mut Vm, this: Ref, v: i32) {
-    vm.put_i(this, 0, v)
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.get()I
-//@ java/util/concurrent/atomic/AtomicInteger.getPlain()I
-//@ java/util/concurrent/atomic/AtomicInteger.getAcquire()I
-pub fn atomic_int_get(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return try vm.get_i(this, 0)
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.set(I)V
-//@ java/util/concurrent/atomic/AtomicInteger.lazySet(I)V
-//@ java/util/concurrent/atomic/AtomicInteger.setRelease(I)V
-pub fn atomic_int_set(vm: mut Vm, this: Ref, v: i32) ! Thrown {
-    try vm.set_i(this, 0, v)
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.incrementAndGet()I
-pub fn atomic_int_increment(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    vm.put_i(this, 0, before + 1)
-    return before + 1
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.decrementAndGet()I
-pub fn atomic_int_decrement(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    vm.put_i(this, 0, before - 1)
-    return before - 1
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.addAndGet(I)I
-pub fn atomic_int_add(vm: mut Vm, this: Ref, v: i32) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    vm.put_i(this, 0, before + v)
-    return before + v
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.getAndIncrement()I
-pub fn atomic_int_then_increment(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    vm.put_i(this, 0, before + 1)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.getAndDecrement()I
-pub fn atomic_int_then_decrement(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    vm.put_i(this, 0, before - 1)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.getAndAdd(I)I
-pub fn atomic_int_then_add(vm: mut Vm, this: Ref, v: i32) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    vm.put_i(this, 0, before + v)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.getAndSet(I)I
-pub fn atomic_int_swap(vm: mut Vm, this: Ref, v: i32) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    vm.put_i(this, 0, v)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.compareAndSet(II)Z
-pub fn atomic_int_change(vm: mut Vm, this: Ref, from: i32, to: i32) -> bool ! Thrown {
-    if (try vm.get_i(this, 0)) != from {
-        return false
-    }
-    vm.put_i(this, 0, to)
-    return true
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.updateAndGet(Ljava/util/function/IntUnaryOperator;)I
-pub fn atomic_int_update(vm: mut Vm, this: Ref, f: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    let made = try (vm.hooks.int_to_int)(mut vm, f, before)
-    vm.put_i(this, 0, made)
-    return made
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.getAndUpdate(Ljava/util/function/IntUnaryOperator;)I
-pub fn atomic_int_then_update(vm: mut Vm, this: Ref, f: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    let made = try (vm.hooks.int_to_int)(mut vm, f, before)
-    vm.put_i(this, 0, made)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.accumulateAndGet(ILjava/util/function/IntBinaryOperator;)I
-pub fn atomic_int_accumulate(vm: mut Vm, this: Ref, v: i32, f: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    let made = try (vm.hooks.ints_to_int)(mut vm, f, before, v)
-    vm.put_i(this, 0, made)
-    return made
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.getAndAccumulate(ILjava/util/function/IntBinaryOperator;)I
-pub fn atomic_int_then_accumulate(vm: mut Vm, this: Ref, v: i32, f: Ref) -> i32 ! Thrown {
-    let before = try vm.get_i(this, 0)
-    let made = try (vm.hooks.ints_to_int)(mut vm, f, before, v)
-    vm.put_i(this, 0, made)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.<init>()V
-pub fn atomic_long_init_zero(_this: Ref) {
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.<init>(J)V
-pub fn atomic_long_init(vm: mut Vm, this: Ref, v: i64) {
-    vm.put_l(this, 0, v)
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.get()J
-//@ java/util/concurrent/atomic/AtomicLong.getPlain()J
-//@ java/util/concurrent/atomic/AtomicLong.getAcquire()J
-pub fn atomic_long_get(vm: Vm, this: Ref) -> i64 ! Thrown {
-    return try vm.get_l(this, 0)
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.set(J)V
-//@ java/util/concurrent/atomic/AtomicLong.lazySet(J)V
-//@ java/util/concurrent/atomic/AtomicLong.setRelease(J)V
-pub fn atomic_long_set(vm: mut Vm, this: Ref, v: i64) ! Thrown {
-    try vm.set_l(this, 0, v)
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.incrementAndGet()J
-pub fn atomic_long_increment(vm: mut Vm, this: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    vm.put_l(this, 0, before + 1)
-    return before + 1
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.decrementAndGet()J
-pub fn atomic_long_decrement(vm: mut Vm, this: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    vm.put_l(this, 0, before - 1)
-    return before - 1
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.addAndGet(J)J
-pub fn atomic_long_add(vm: mut Vm, this: Ref, v: i64) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    vm.put_l(this, 0, before + v)
-    return before + v
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.getAndIncrement()J
-pub fn atomic_long_then_increment(vm: mut Vm, this: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    vm.put_l(this, 0, before + 1)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.getAndDecrement()J
-pub fn atomic_long_then_decrement(vm: mut Vm, this: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    vm.put_l(this, 0, before - 1)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.getAndAdd(J)J
-pub fn atomic_long_then_add(vm: mut Vm, this: Ref, v: i64) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    vm.put_l(this, 0, before + v)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.getAndSet(J)J
-pub fn atomic_long_swap(vm: mut Vm, this: Ref, v: i64) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    vm.put_l(this, 0, v)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.compareAndSet(JJ)Z
-pub fn atomic_long_change(vm: mut Vm, this: Ref, from: i64, to: i64) -> bool ! Thrown {
-    if (try vm.get_l(this, 0)) != from {
-        return false
-    }
-    vm.put_l(this, 0, to)
-    return true
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.updateAndGet(Ljava/util/function/LongUnaryOperator;)J
-pub fn atomic_long_update(vm: mut Vm, this: Ref, f: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    let made = try (vm.hooks.long_to_long)(mut vm, f, before)
-    vm.put_l(this, 0, made)
-    return made
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.getAndUpdate(Ljava/util/function/LongUnaryOperator;)J
-pub fn atomic_long_then_update(vm: mut Vm, this: Ref, f: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    let made = try (vm.hooks.long_to_long)(mut vm, f, before)
-    vm.put_l(this, 0, made)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.accumulateAndGet(JLjava/util/function/LongBinaryOperator;)J
-pub fn atomic_long_accumulate(vm: mut Vm, this: Ref, v: i64, f: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    let made = try (vm.hooks.longs_to_long)(mut vm, f, before, v)
-    vm.put_l(this, 0, made)
-    return made
-}
-
-//@ java/util/concurrent/atomic/AtomicLong.getAndAccumulate(JLjava/util/function/LongBinaryOperator;)J
-pub fn atomic_long_then_accumulate(vm: mut Vm, this: Ref, v: i64, f: Ref) -> i64 ! Thrown {
-    let before = try vm.get_l(this, 0)
-    let made = try (vm.hooks.longs_to_long)(mut vm, f, before, v)
-    vm.put_l(this, 0, made)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicBoolean.<init>()V
-//@ java/util/concurrent/atomic/AtomicReference.<init>()V
-//@ java/util/concurrent/atomic/LongAdder.<init>()V
-pub fn atomic_init(_this: Ref) {
-}
-
-//@ java/util/concurrent/atomic/AtomicBoolean.<init>(Z)V
-pub fn atomic_bool_init(vm: mut Vm, this: Ref, v: bool) {
-    vm.put_i(this, 0, if v { 1 } else { 0 })
-}
-
-//@ java/util/concurrent/atomic/AtomicBoolean.get()Z
-//@ java/util/concurrent/atomic/AtomicBoolean.getPlain()Z
-//@ java/util/concurrent/atomic/AtomicBoolean.getAcquire()Z
-pub fn atomic_bool_get(vm: Vm, this: Ref) -> bool ! Thrown {
-    return (try vm.get_i(this, 0)) != 0
-}
-
-//@ java/util/concurrent/atomic/AtomicBoolean.set(Z)V
-//@ java/util/concurrent/atomic/AtomicBoolean.lazySet(Z)V
-//@ java/util/concurrent/atomic/AtomicBoolean.setRelease(Z)V
-pub fn atomic_bool_set(vm: mut Vm, this: Ref, v: bool) ! Thrown {
-    try vm.set_i(this, 0, if v { 1 } else { 0 })
-}
-
-//@ java/util/concurrent/atomic/AtomicBoolean.getAndSet(Z)Z
-pub fn atomic_bool_swap(vm: mut Vm, this: Ref, v: bool) -> bool ! Thrown {
-    let before = try atomic_bool_get(vm, this)
-    try atomic_bool_set(mut vm, this, v)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicBoolean.compareAndSet(ZZ)Z
-pub fn atomic_bool_change(vm: mut Vm, this: Ref, from: bool, to: bool) -> bool ! Thrown {
-    if (try atomic_bool_get(vm, this)) != from {
-        return false
-    }
-    try atomic_bool_set(mut vm, this, to)
-    return true
-}
-
-//@ java/util/concurrent/atomic/AtomicBoolean.toString()Ljava/lang/String;
-pub fn describe_atomic_bool(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let v = try atomic_bool_get(vm, this)
-    return vm.new_text("{v}")
-}
-
-//@ java/util/concurrent/atomic/AtomicInteger.toString()Ljava/lang/String;
-//@ java/util/concurrent/atomic/AtomicLong.toString()Ljava/lang/String;
-//@ java/util/concurrent/atomic/LongAdder.toString()Ljava/lang/String;
-pub fn describe_atomic(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let v = try vm.get_l(this, 0)
-    return vm.new_text("{v}")
-}
-
-//@ java/util/concurrent/atomic/LongAdder.sum()J
-pub fn adder_sum(vm: Vm, this: Ref) -> i64 ! Thrown {
-    return try vm.get_l(this, 0)
-}
-
-//@ java/util/concurrent/atomic/LongAdder.add(J)V
-pub fn adder_add(vm: mut Vm, this: Ref, n: i64) ! Thrown {
-    let v = try vm.get_l(this, 0)
-    vm.put_l(this, 0, v + n)
-}
-
-//@ java/util/concurrent/atomic/LongAdder.increment()V
-pub fn adder_increment(vm: mut Vm, this: Ref) ! Thrown {
-    try adder_add(mut vm, this, 1)
-}
-
-//@ java/util/concurrent/atomic/LongAdder.decrement()V
-pub fn adder_decrement(vm: mut Vm, this: Ref) ! Thrown {
-    try adder_add(mut vm, this, -1)
-}
-
-//@ java/util/concurrent/atomic/LongAdder.reset()V
-pub fn adder_reset(vm: mut Vm, this: Ref) ! Thrown {
-    try vm.set_l(this, 0, 0)
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.<init>(Ljava/lang/Object;)V
-pub fn atomic_ref_init(vm: mut Vm, this: Ref, v: Ref) {
-    vm.put_r(this, 0, v)
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.get()Ljava/lang/Object;
-//@ java/util/concurrent/atomic/AtomicReference.getPlain()Ljava/lang/Object;
-//@ java/util/concurrent/atomic/AtomicReference.getAcquire()Ljava/lang/Object;
-pub fn atomic_ref_get(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, 0)
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.set(Ljava/lang/Object;)V
-//@ java/util/concurrent/atomic/AtomicReference.lazySet(Ljava/lang/Object;)V
-//@ java/util/concurrent/atomic/AtomicReference.setRelease(Ljava/lang/Object;)V
-pub fn atomic_ref_set(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
-    try vm.set_r(this, 0, v)
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.getAndSet(Ljava/lang/Object;)Ljava/lang/Object;
-pub fn atomic_ref_swap(vm: mut Vm, this: Ref, v: Ref) -> Ref ! Thrown {
-    let before = try vm.get_r(this, 0)
-    vm.put_r(this, 0, v)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.compareAndSet(Ljava/lang/Object;Ljava/lang/Object;)Z
-pub fn atomic_ref_change(vm: mut Vm, this: Ref, from: Ref, to: Ref) -> bool ! Thrown {
-    if (try vm.get_r(this, 0)) != from {
-        return false
-    }
-    vm.put_r(this, 0, to)
-    return true
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.updateAndGet(Ljava/util/function/UnaryOperator;)Ljava/lang/Object;
-pub fn atomic_ref_update(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    let before = try vm.get_r(this, 0)
-    let made = try (vm.hooks.apply)(mut vm, f, before)
-    vm.put_r(this, 0, made)
-    return made
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.getAndUpdate(Ljava/util/function/UnaryOperator;)Ljava/lang/Object;
-pub fn atomic_ref_then_update(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
-    let before = try vm.get_r(this, 0)
-    _ = try atomic_ref_update(mut vm, this, f)
-    return before
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.accumulateAndGet(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;
-pub fn atomic_ref_accumulate(vm: mut Vm, this: Ref, v: Ref, f: Ref) -> Ref ! Thrown {
-    let before = try vm.get_r(this, 0)
-    let made = try (vm.hooks.apply_two)(mut vm, f, before, v)
-    vm.put_r(this, 0, made)
-    return made
-}
-
-//@ java/util/concurrent/atomic/AtomicReference.toString()Ljava/lang/String;
-pub fn describe_atomic_ref(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let value = try vm.get_r(this, 0)
-    let text = try text_of(mut vm, value)
-    return vm.new_text(text)
 }

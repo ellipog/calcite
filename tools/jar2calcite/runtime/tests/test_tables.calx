@@ -1,0 +1,549 @@
+// The less common collections: hash tables with rules of their own, lists that are copied or old,
+// skip lists, sets of enums, properties, and references that don't keep what they point to.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY_OUTPUT_STREAM, CONCURRENT_SKIP_LIST_MAP, CONCURRENT_SKIP_LIST_SET, COPY_ON_WRITE_ARRAY_LIST, COPY_ON_WRITE_ARRAY_SET, HASHTABLE, HASH_MAP, IDENTITY_HASH_MAP, LINKED_HASH_MAP, LINKED_HASH_SET, OLD_VECTOR, PROPERTIES, REFERENCE_QUEUE, SOFT_REFERENCE, STACK, STRING_READER, STRING_WRITER, TIME_UNIT, WEAK_HASH_MAP, WEAK_REFERENCE}
+import jrt.copied
+import jrt.data.{Data}
+import jrt.hashtables
+import jrt.lists
+import jrt.maps
+import jrt.object.{box_int, text_of}
+import jrt.properties
+import jrt.references
+import jrt.sequenced
+import jrt.sets
+import jrt.streams_io
+import jrt.times.{time_unit, time_units}
+import jrt.trees
+import jrt.vectors
+import jrt.vm.{Vm}
+
+fn main() {
+    var vm = start()
+    vm.hooks.accept = accept
+    vm.hooks.accept_two = accept_two
+    vm.pausable = vm.hooks
+    old_tables(mut vm)
+    identity_maps(mut vm)
+    weak_maps(mut vm)
+    weak_references(mut vm)
+    copied_lists(mut vm)
+    copied_sets(mut vm)
+    old_vectors(mut vm)
+    stacks(mut vm)
+    skip_maps(mut vm)
+    skip_sets(mut vm)
+    enum_sets(mut vm)
+    other_ways_round(mut vm)
+    reading_properties(mut vm)
+    writing_properties(mut vm)
+    falling_back(mut vm)
+    println("tables: all passed")
+}
+
+// The plugin's lambdas: an object with a map or list it changes for every element it gets.
+
+const TAKE_OUT: i64 = 1
+const ADD_AGAIN: i64 = 2
+
+fn lambda(vm: mut Vm, which: i64, about: Ref) -> Ref {
+    let class = vm.class_named("test/Lambda")
+    return vm.new_with(class, Data.Longs([which, i64(about.id)]))
+}
+
+fn captured(vm: Vm, f: Ref) -> (i64, Ref) {
+    if let Longs(xs) = vm.objects[f.page()].value[f.slot()].data {
+        return (xs[0], Ref { id: u32.wrap(xs[1]) })
+    }
+    return (0, NULL)
+}
+
+fn accept(vm: mut Vm, f: Ref, x: Ref) ! Thrown {
+    let (which, about) = captured(vm, f)
+    let text = try text_of(mut vm, x)
+    vm.host.done.push(text)
+    if which == TAKE_OUT {
+        _ = try (vm.hooks.remove)(mut vm, about, x)
+    } else if which == ADD_AGAIN {
+        _ = try (vm.hooks.add)(mut vm, about, x)
+    }
+}
+
+fn accept_two(vm: mut Vm, f: Ref, x: Ref, y: Ref) ! Thrown {
+    let (which, about) = captured(vm, f)
+    let a = try text_of(mut vm, x)
+    let b = try text_of(mut vm, y)
+    vm.host.done.push("{a}={b}")
+    if which == TAKE_OUT {
+        _ = try (vm.hooks.map_remove)(mut vm, about, x)
+    }
+}
+
+fn done(vm: mut Vm) -> String {
+    let all = vm.host.done.join(" ")
+    vm.host.done = []
+    return all
+}
+
+fn s(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn is(vm: mut Vm, o: Ref, want: str, what: str) {
+    let got = text_of(mut vm, o)!
+    assert(got == want, "{what}: {got}, not {want}")
+}
+
+fn threw(vm: mut Vm, e: Thrown, want: str, what: str) {
+    let o = vm.caught(e)
+    let got = text_of(mut vm, o)!
+    assert(got == want, "{what}: {got}, not {want}")
+}
+
+fn put_all(vm: mut Vm, map: Ref, keys: List<str>) {
+    for (i, k) in keys.enumerate() {
+        let key = s(mut vm, k)
+        let n = box_int(mut vm, i32.wrap(i) + 1)
+        _ = (vm.hooks.map_put)(mut vm, map, key, n)!
+    }
+}
+
+fn walk(vm: mut Vm, it: Ref) -> String {
+    var out: List<String> = []
+    while (vm.hooks.has_next)(mut vm, it)! != 0 {
+        let x = (vm.hooks.next)(mut vm, it)!
+        out.push(text_of(mut vm, x)!)
+    }
+    return out.join(" ")
+}
+
+fn old_tables(vm: mut Vm) {
+    let h = vm.new_object(HASHTABLE)
+    hashtables.old_init(mut vm, h)
+    put_all(mut vm, h, ["one", "two", "three"])
+    is(mut vm, h, "\{two=2, one=1, three=3\}", "a Hashtable goes from its last bin to its first")
+    let f = lambda(mut vm, 0, NULL)
+    maps.table_for_each(mut vm, h, f)!
+    assert(done(mut vm) == "three=3 one=1 two=2", "its forEach goes the other way")
+    let keys = hashtables.old_keys(mut vm, h)!
+    let first = (vm.hooks.next_element)(mut vm, keys)!
+    is(mut vm, first, "two", "its keys")
+    let one = s(mut vm, "one")
+    _ = (vm.hooks.map_remove)(mut vm, h, one)!
+    let second = (vm.hooks.next_element)(mut vm, keys)!
+    is(mut vm, second, "one", "an Enumeration never throws for a change")
+    if let err(e) = (vm.hooks.map_put)(mut vm, h, one, NULL) {
+        threw(mut vm, e, "java.lang.NullPointerException", "a null value")
+    } else {
+        panic("a Hashtable took null")
+    }
+    // 8 keys in 11 bins are as many as fit: the ninth makes 23, and what was there is put in anew.
+    let grown = vm.new_object(HASHTABLE)
+    hashtables.old_init(mut vm, grown)
+    for i in 0..12 {
+        let n = box_int(mut vm, i * 11)
+        _ = (vm.hooks.map_put)(mut vm, grown, n, n)!
+    }
+    let set = (vm.hooks.key_set)(mut vm, grown)!
+    is(mut vm, set, "[22, 44, 66, 88, 110, 11, 33, 55, 77, 99, 121, 0]", "after it has grown")
+    let taking = lambda(mut vm, TAKE_OUT, h)
+    if let err(e) = maps.table_for_each(mut vm, h, taking) {
+        threw(mut vm, e, "java.util.ConcurrentModificationException", "a change in its forEach")
+    } else {
+        panic("a Hashtable's forEach didn't notice a change")
+    }
+    assert(done(mut vm) == "three=3", "it notices after the first one")
+}
+
+fn identity_maps(vm: mut Vm) {
+    let m = vm.new_object(IDENTITY_HASH_MAP)
+    hashtables.identity_init(mut vm, m)
+    let a = s(mut vm, "same")
+    let b = s(mut vm, "same")
+    let one = box_int(mut vm, 1)
+    let two = box_int(mut vm, 2)
+    _ = (vm.hooks.map_put)(mut vm, m, a, one)!
+    _ = (vm.hooks.map_put)(mut vm, m, b, two)!
+    assert((vm.hooks.map_size)(mut vm, m)! == 2, "two texts that are equal are two keys")
+    let got = (vm.hooks.map_get)(mut vm, m, a)!
+    is(mut vm, got, "1", "each has its own value")
+    let third = s(mut vm, "same")
+    assert((vm.hooks.map_get)(mut vm, m, third)! == NULL, "a third isn't there")
+    let copy = vm.new_object(IDENTITY_HASH_MAP)
+    hashtables.identity_init_copy(mut vm, copy, m)!
+    assert(hashtables.identity_map_equals(mut vm, m, copy)!, "a copy is equal")
+    assert(hashtables.identity_map_hash(mut vm, m)! == hashtables.identity_map_hash(mut vm, copy)!, "and has the same hash")
+    _ = (vm.hooks.map_put)(mut vm, copy, a, two)!
+    assert(not hashtables.identity_map_equals(mut vm, m, copy)!, "until it has another value")
+    _ = (vm.hooks.map_put)(mut vm, m, NULL, NULL)!
+    assert((vm.hooks.has_key)(mut vm, m, NULL)! != 0, "null is a key")
+}
+
+fn weak_maps(vm: mut Vm) {
+    let m = vm.new_object(WEAK_HASH_MAP)
+    hashtables.weak_init(mut vm, m)
+    vm.keep(m)
+    let kept = s(mut vm, "kept")
+    vm.keep(kept)
+    let one = box_int(mut vm, 1)
+    let two = box_int(mut vm, 2)
+    _ = (vm.hooks.map_put)(mut vm, m, kept, one)!
+    _ = (vm.hooks.map_put)(mut vm, m, NULL, two)!
+    let lost = s(mut vm, "lost")
+    _ = (vm.hooks.map_put)(mut vm, m, lost, two)!
+    assert((vm.hooks.map_size)(mut vm, m)! == 3, "all three are there")
+    // Asking for the entries doesn't keep their keys once nothing has the entries.
+    let set = (vm.hooks.entry_set)(mut vm, m)!
+    let it = (vm.hooks.iterator)(mut vm, set)!
+    _ = walk(mut vm, it)
+    vm.collect()
+    assert((vm.hooks.map_size)(mut vm, m)! == 2, "a key that nothing else has is gone")
+    let value = (vm.hooks.map_get)(mut vm, m, kept)!
+    is(mut vm, value, "1", "one that something has is there")
+    assert((vm.hooks.has_key)(mut vm, m, NULL)! != 0, "and null stays")
+    // An iterator that's halfway keeps the key it gives next.
+    let more = s(mut vm, "more")
+    _ = (vm.hooks.map_put)(mut vm, m, more, two)!
+    let keys = (vm.hooks.key_set)(mut vm, m)!
+    let going = (vm.hooks.iterator)(mut vm, keys)!
+    vm.keep(going)
+    vm.collect()
+    let left = walk(mut vm, going)
+    assert(left.split(" ").len() >= 2, "what's left to give is still there: {left}")
+    vm.release(going)
+    vm.release(kept)
+    vm.collect()
+    is(mut vm, m, "\{null=2\}", "with nothing left but null")
+    vm.release(m)
+}
+
+fn weak_references(vm: mut Vm) {
+    let queue = vm.new_object(REFERENCE_QUEUE)
+    references.queue_init(mut vm, queue)
+    vm.keep(queue)
+    let there = s(mut vm, "there")
+    let r = vm.new_object(WEAK_REFERENCE)
+    references.init_queue(mut vm, r, there, queue)
+    let soft = vm.new_object(SOFT_REFERENCE)
+    let also = s(mut vm, "soft")
+    references.init(mut vm, soft, also)
+    vm.keep(r)
+    vm.keep(soft)
+    vm.keep(there)
+    vm.collect()
+    let got = references.get(vm, r)!
+    is(mut vm, got, "there", "while something has it")
+    assert(references.poll(mut vm, queue)! == NULL, "so it isn't on its queue")
+    vm.release(there)
+    vm.collect()
+    assert(references.get(vm, r)! == NULL, "once nothing has it")
+    assert(references.poll(mut vm, queue)! == r, "it's on its queue")
+    assert(references.poll(mut vm, queue)! == NULL, "just once")
+    let still = references.get(vm, soft)!
+    is(mut vm, still, "soft", "a soft one keeps what it has")
+    references.clear(mut vm, soft)!
+    assert(references.get(vm, soft)! == NULL, "until it's cleared")
+    let again = vm.new_object(WEAK_REFERENCE)
+    references.init_queue(mut vm, again, queue, queue)
+    assert(references.enqueue(mut vm, again)!, "it can be put on its queue")
+    assert(not references.enqueue(mut vm, again)!, "but not twice")
+    assert(references.poll(mut vm, queue)! == again, "and then it's there")
+    vm.release(queue)
+    vm.release(r)
+    vm.release(soft)
+}
+
+fn copied_lists(vm: mut Vm) {
+    let list = vm.new_object(COPY_ON_WRITE_ARRAY_LIST)
+    copied.init(mut vm, list)
+    for k in ["a", "b", "c"] {
+        let x = s(mut vm, k)
+        _ = (vm.hooks.add)(mut vm, list, x)!
+    }
+    let it = (vm.hooks.iterator)(mut vm, list)!
+    let taking = lambda(mut vm, TAKE_OUT, list)
+    copied.for_each(mut vm, list, taking)!
+    assert(done(mut vm) == "a b c", "it goes over the list as it was")
+    assert((vm.hooks.size)(mut vm, list)! == 0, "which is empty now")
+    assert(walk(mut vm, it) == "a b c", "and so does an iterator from before")
+    if let err(e) = (vm.hooks.drop_last)(mut vm, it) {
+        threw(mut vm, e, "java.lang.UnsupportedOperationException", "its iterator's remove")
+    } else {
+        panic("a copied list's iterator removed something")
+    }
+    let a = s(mut vm, "a")
+    assert(copied.add_if_absent(mut vm, list, a)!, "it's not there yet")
+    assert(not copied.add_if_absent(mut vm, list, a)!, "now it is")
+    let again = lambda(mut vm, ADD_AGAIN, list)
+    copied.for_each(mut vm, list, again)!
+    is(mut vm, list, "[a, a]", "adding as it goes over it ends")
+    vm.host.done = []
+    if let err(e) = (vm.hooks.get_at)(mut vm, list, 5) {
+        threw(mut vm, e, "java.lang.ArrayIndexOutOfBoundsException: Index 5 out of bounds for length 2", "a place past the end")
+    } else {
+        panic("a place past the end gave something")
+    }
+}
+
+fn copied_sets(vm: mut Vm) {
+    let set = vm.new_object(COPY_ON_WRITE_ARRAY_SET)
+    copied.init(mut vm, set)
+    for k in ["b", "a", "b", "c"] {
+        let x = s(mut vm, k)
+        _ = (vm.hooks.add)(mut vm, set, x)!
+    }
+    is(mut vm, set, "[b, a, c]", "in the order they came")
+    let a = s(mut vm, "a")
+    assert((vm.hooks.contains)(mut vm, set, a)! != 0, "it has a")
+    assert((vm.hooks.remove)(mut vm, set, a)! != 0, "and takes it out")
+    is(mut vm, set, "[b, c]", "so it's gone")
+}
+
+fn old_vectors(vm: mut Vm) {
+    let v = vm.new_object(OLD_VECTOR)
+    vectors.init_step(mut vm, v, 2, 3)!
+    for i in 0..3 {
+        let n = box_int(mut vm, i)
+        vectors.add_element(mut vm, v, n)!
+    }
+    assert(vectors.room_for(vm, v)! == 5, "it grows by its step")
+    is(mut vm, v, "[0, 1, 2]", "what's in it")
+    if let err(e) = (vm.hooks.get_at)(mut vm, v, 3) {
+        threw(mut vm, e, "java.lang.ArrayIndexOutOfBoundsException: Array index out of range: 3", "get past the end")
+    } else {
+        panic("get past the end gave something")
+    }
+    if let err(e) = vectors.element_at(mut vm, v, 3) {
+        threw(mut vm, e, "java.lang.ArrayIndexOutOfBoundsException: 3 >= 3", "elementAt past the end")
+    } else {
+        panic("elementAt past the end gave something")
+    }
+    vectors.set_size(mut vm, v, 5)!
+    is(mut vm, v, "[0, 1, 2, null, null]", "a bigger size adds null")
+    let two = box_int(mut vm, 2)
+    assert(copied.index_from(mut vm, v, two, 1)! == 2, "looking from a place")
+    assert(copied.index_from(mut vm, v, two, 3)! == -1, "and past it")
+    assert(copied.last_index_from(mut vm, v, two, 4)! == 2, "looking back from a place")
+}
+
+fn stacks(vm: mut Vm) {
+    let v = vm.new_object(STACK)
+    vectors.init(mut vm, v)
+    if let err(e) = vectors.pop(mut vm, v) {
+        threw(mut vm, e, "java.util.EmptyStackException", "pop with nothing there")
+    } else {
+        panic("an empty stack gave something")
+    }
+    for k in ["a", "b", "c"] {
+        let x = s(mut vm, k)
+        assert(vectors.push(mut vm, v, x)! == x, "push gives what it got")
+    }
+    let a = s(mut vm, "a")
+    assert(vectors.search(mut vm, v, a)! == 3, "how far down it is")
+    let top = vectors.pop(mut vm, v)!
+    is(mut vm, top, "c", "the last one in")
+    let next = vectors.peek(mut vm, v)!
+    is(mut vm, next, "b", "and the one under it")
+}
+
+fn skip_maps(vm: mut Vm) {
+    let m = vm.new_object(CONCURRENT_SKIP_LIST_MAP)
+    trees.skip_init(mut vm, m)
+    put_all(mut vm, m, ["b", "d", "a"])
+    is(mut vm, m, "\{a=3, b=1, d=2\}", "in the order of its keys")
+    let keys = (vm.hooks.key_set)(mut vm, m)!
+    let it = (vm.hooks.iterator)(mut vm, keys)!
+    let first = (vm.hooks.next)(mut vm, it)!
+    is(mut vm, first, "a", "the first")
+    let c = s(mut vm, "c")
+    let d = s(mut vm, "d")
+    _ = (vm.hooks.map_put)(mut vm, m, c, c)!
+    _ = (vm.hooks.map_remove)(mut vm, m, d)!
+    assert(walk(mut vm, it) == "b c", "what comes later is seen, and what's gone isn't")
+    let taking = lambda(mut vm, TAKE_OUT, m)
+    maps.for_each(mut vm, m, taking)!
+    assert(done(mut vm) == "a=3 b=1 c=c", "forEach takes a change too")
+    assert((vm.hooks.map_size)(mut vm, m)! == 0, "all gone")
+    if let err(e) = (vm.hooks.map_put)(mut vm, m, c, NULL) {
+        threw(mut vm, e, "java.lang.NullPointerException", "a null value")
+    } else {
+        panic("a skip list took null")
+    }
+    put_all(mut vm, m, ["a", "b", "c", "d"])
+    let back = trees.descending_map(mut vm, m)!
+    is(mut vm, back, "\{d=4, c=3, b=2, a=1\}", "the other way round")
+    let part = trees.head_map(mut vm, m, c)!
+    is(mut vm, part, "\{a=1, b=2\}", "a part of it")
+}
+
+fn skip_sets(vm: mut Vm) {
+    let set = vm.new_object(CONCURRENT_SKIP_LIST_SET)
+    trees.skip_set_init(mut vm, set)
+    for k in ["b", "c", "a", "b"] {
+        let x = s(mut vm, k)
+        _ = (vm.hooks.add)(mut vm, set, x)!
+    }
+    let taking = lambda(mut vm, TAKE_OUT, set)
+    lists.for_each(mut vm, set, taking)!
+    assert(done(mut vm) == "a b c", "in order, with each gone after it")
+    assert((vm.hooks.size)(mut vm, set)! == 0, "none left")
+}
+
+// What the converter writes for an enum of the library's whose constants the program asks for.
+fn call_member(vm: mut Vm, code: i32, _on: Ref, _refs: List<Ref>, _numbers: List<i64>) -> Ref ! Thrown {
+    assert(code == 3, "by its number")
+    return time_units(mut vm)
+}
+
+fn other_ways_round(vm: mut Vm) {
+    let m = vm.new_object(LINKED_HASH_MAP)
+    maps.init_linked(mut vm, m)
+    put_all(mut vm, m, ["a", "b", "c"])
+    let back = sequenced.map_reversed(mut vm, m)!
+    is(mut vm, back, "\{c=3, b=2, a=1\}", "a map from its end")
+    let d = s(mut vm, "d")
+    _ = (vm.hooks.map_put)(mut vm, back, d, d)!
+    is(mut vm, m, "\{a=1, b=2, c=3, d=d\}", "put through it, it's last in the map")
+    _ = sequenced.map_put_first(mut vm, back, d, NULL)!
+    let z = s(mut vm, "z")
+    _ = sequenced.map_put_last(mut vm, back, z, z)!
+    is(mut vm, back, "\{d=null, c=3, b=2, a=1, z=z\}", "and at either end")
+    let keys = sequenced.keys_in_order(mut vm, m)!
+    let turned = sequenced.part_reversed(mut vm, keys)!
+    is(mut vm, turned, "[d, c, b, a, z]", "its keys from the end")
+    let last = sequenced.part_take_last(mut vm, turned)!
+    is(mut vm, last, "z", "taken from there")
+    let values = sequenced.values_in_order(mut vm, m)!
+    let first = sequenced.part_first(mut vm, values)!
+    is(mut vm, first, "1", "and the first value")
+    let set = vm.new_object(LINKED_HASH_SET)
+    sets.init_linked(mut vm, set)
+    for k in ["x", "y", "z"] {
+        let x = s(mut vm, k)
+        _ = (vm.hooks.add)(mut vm, set, x)!
+    }
+    let other = sequenced.set_reversed(mut vm, set)!
+    let it = (vm.hooks.iterator)(mut vm, other)!
+    _ = (vm.hooks.next)(mut vm, it)!
+    (vm.hooks.drop_last)(mut vm, it)!
+    is(mut vm, set, "[x, y]", "its iterator takes the last one out")
+    is(mut vm, other, "[y, x]", "a set from its end")
+    assert(sequenced.turned_back(vm, other)! == set, "and back again")
+}
+
+fn enum_sets(vm: mut Vm) {
+    vm.meta.add(TIME_UNIT, "c\t16401\t2\tt\t-1\nm\t9\t3\tvalues\t()[Ljava/util/concurrent/TimeUnit;")
+    vm.call_member = call_member
+    let class = vm.class_object(TIME_UNIT)
+    let seconds = time_unit(mut vm, "SECONDS")!
+    let some_of = trees.enum_set_1(mut vm, seconds)!
+    let rest = trees.enum_set_rest(mut vm, some_of)!
+    is(mut vm, rest, "[NANOSECONDS, MICROSECONDS, MILLISECONDS, MINUTES, HOURS, DAYS]", "all but seconds")
+    let all = trees.enum_set_all(mut vm, class)!
+    is(mut vm, all, "[NANOSECONDS, MICROSECONDS, MILLISECONDS, SECONDS, MINUTES, HOURS, DAYS]", "all of them")
+    let hours = time_unit(mut vm, "HOURS")!
+    let between = trees.enum_set_range(mut vm, seconds, hours)!
+    is(mut vm, between, "[SECONDS, MINUTES, HOURS]", "from one to another")
+    let nothing = trees.enum_set_rest(mut vm, all)!
+    is(mut vm, nothing, "[]", "all but all")
+    if let err(e) = trees.enum_set_range(mut vm, hours, seconds) {
+        threw(mut vm, e, "java.lang.IllegalArgumentException: HOURS > SECONDS", "the wrong way round")
+    } else {
+        panic("a range the wrong way round")
+    }
+    let other = vm.class_object(HASH_MAP)
+    if let err(e) = trees.enum_set_all(mut vm, other) {
+        threw(mut vm, e, "java.lang.ClassCastException: class java.util.HashMap not an enum", "a class that isn't an enum")
+    } else {
+        panic("a class that isn't an enum")
+    }
+}
+
+fn loaded(vm: mut Vm, text: str) -> Ref {
+    let p = vm.new_object(PROPERTIES)
+    properties.init(mut vm, p)!
+    let reader = vm.new_object(STRING_READER)
+    let given = s(mut vm, text)
+    streams_io.string_reader_init(mut vm, reader, given)!
+    properties.load_reader(mut vm, p, reader)!
+    return p
+}
+
+fn property(vm: mut Vm, p: Ref, key: str) -> String {
+    let k = s(mut vm, key)
+    let v = properties.get_property(mut vm, p, k)!
+    return if v == NULL { "(none)" } else { "<{vm.text(v)!}>" }
+}
+
+fn reading_properties(vm: mut Vm) {
+    let p = loaded(mut vm, "# a comment\n  ! another \\\nfruits = apple, \\\r\n    banana\\\n\nkey\\ with\\=signs:value \\ \nempty\nalso.empty=\ntab\tto\\tthis\nunicode=\\u00e6\\u00F8\nodd=\\q\\\\\n  =nameless\nend=\\")
+    assert(property(mut vm, p, "fruits") == "<apple, banana>", "lines that go on")
+    assert(property(mut vm, p, "key with=signs") == "<value  >", "escapes in a key")
+    assert(property(mut vm, p, "empty") == "<>", "a key alone")
+    assert(property(mut vm, p, "also.empty") == "<>", "a key with no value")
+    assert(property(mut vm, p, "tab") == "<to\tthis>", "a tab can end a key")
+    assert(property(mut vm, p, "unicode") == "<æø>", "characters by their number")
+    assert(property(mut vm, p, "odd") == "<q\\>", "a backslash that means nothing goes")
+    assert(property(mut vm, p, "") == "<nameless>", "a key can be empty")
+    assert(property(mut vm, p, "end") == "<>", "a backslash at the end of the file")
+    assert(property(mut vm, p, "#") == "(none)", "comments aren't keys")
+    let bad = vm.new_object(PROPERTIES)
+    properties.init(mut vm, bad)!
+    let reader = vm.new_object(STRING_READER)
+    let text = s(mut vm, "a=\\u12g4")
+    streams_io.string_reader_init(mut vm, reader, text)!
+    if let err(e) = properties.load_reader(mut vm, bad, reader) {
+        threw(mut vm, e, "java.lang.IllegalArgumentException: Malformed \\uxxxx encoding.", "a number that isn't one")
+    } else {
+        panic("a bad number was read")
+    }
+    // From bytes, each is a character.
+    let stream = streams_io.new_input(mut vm, [0x61, 0x3D, 0xE6])
+    let q = vm.new_object(PROPERTIES)
+    properties.init(mut vm, q)!
+    properties.load_stream(mut vm, q, stream)!
+    assert(property(mut vm, q, "a") == "<æ>", "a file is Latin-1")
+}
+
+fn writing_properties(vm: mut Vm) {
+    let p = vm.new_object(PROPERTIES)
+    properties.init(mut vm, p)!
+    for (key, value) in [("b", " two  words"), ("a key", "x=1"), ("c", "æ\n"), ("a", "#")] {
+        let k = s(mut vm, key)
+        let v = s(mut vm, value)
+        _ = properties.set_property(mut vm, p, k, v)!
+    }
+    let writer = vm.new_object(STRING_WRITER)
+    streams_io.string_writer_init(mut vm, writer)
+    let comment = s(mut vm, "one\ntwo\r\n#three")
+    properties.store_writer(mut vm, p, writer, comment)!
+    let written = vm.text(streams_io.string_writer_text(mut vm, writer)!)!
+    let lines = written.lines()
+    assert(lines[..3].join("|") == "#one|#two|#three", "the comment: {written}")
+    assert(lines[3] == "#Tue Nov 14 22:13:20 UTC 2023", "then when it was: {lines[3]}")
+    assert(lines[4..].join("|") == "a=\\#|a\\ key=x\\=1|b=\\ two  words|c=æ\\n", "then each, in order: {written}")
+    let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    streams_io.bytes_out_init(mut vm, out)
+    properties.store_stream(mut vm, p, out, NULL)!
+    let bytes = String.from_utf8(streams_io.written(vm, out)!) ?? "not text"
+    assert(bytes.lines()[4] == "c=\\u00E6\\n", "to bytes, only ASCII: {bytes}")
+}
+
+fn falling_back(vm: mut Vm) {
+    let first = loaded(mut vm, "a=1\nb=2")
+    let p = vm.new_object(PROPERTIES)
+    properties.init_defaults(mut vm, p, first)!
+    let b = s(mut vm, "b")
+    let three = s(mut vm, "3")
+    _ = properties.set_property(mut vm, p, b, three)!
+    assert(property(mut vm, p, "a") == "<1>", "one it falls back on")
+    assert(property(mut vm, p, "b") == "<3>", "one of its own")
+    is(mut vm, p, "\{b=3\}", "only its own are in it")
+    let names = properties.string_names(mut vm, p)!
+    is(mut vm, names, "[a, b]", "but its names are all of them")
+    let linked = vm.new_object(LINKED_HASH_MAP)
+    maps.init_linked(mut vm, linked)
+    maps.table_put_all(mut vm, linked, p)!
+    is(mut vm, linked, "\{b=3\}", "and a copy has its own")
+}

@@ -3,6 +3,8 @@ module tools.jar2calcite.library
 import std.fs.{is_file, list, read_text}
 import std.path
 import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.reach.{Reach, read_reach}
+import tools.jar2calcite.waiting.{MEMBERS, Waits, find_waits}
 import tools.repo.{root}
 
 // Finds what the runtime in `tools/jar2calcite/runtime` has for Java and Bukkit.
@@ -51,9 +53,16 @@ import tools.repo.{root}
 //
 // The runtime can import Calcite's own `java.*` modules, from `src/java`, and those it uses are
 // written beside it. They import each other and `std`, nothing else.
+//
+// A plugin gets only what it can reach of all this, which `reach.calx` finds from the functions' text. A
+// class of the library's counts once a function that's reached names its constant, so a function that
+// makes an object has to name the class it's of, and not work it out from a number or a text.
 
 /// Where Calcite's `java.*` modules are, from the repository's root.
 const JAVA: str = "src/java"
+
+/// Where the files are that make the runtime the server's, over the stand-in's or beside them.
+pub const REAL: str = "tools/jar2calcite/runtime/real"
 
 /// What a function there does with `vm`.
 pub enum VmUse { Unused, Reads, Changes }
@@ -63,6 +72,8 @@ pub struct LibFn {
     pub name: String
     pub vm: VmUse
     pub fails: bool
+    /// What it can wait for, by its place in `Lib.waits`, or -1 if it can't.
+    pub waits: i32 = -1
     /// The word its `//@` line gives it, if it takes one.
     pub word: String?
     /// How many values it takes besides `vm`, its object included.
@@ -120,6 +131,12 @@ pub struct Lib {
     parts: List<(String, String, String, String)> = []
     /// The runtime's own files, by their path in it, with their text.
     pub files: List<(String, String)>
+    /// What functions that can wait wait for, and the place of each by `module.function`, also of those
+    /// that are no method of Java's.
+    pub waits: List<Waits> = []
+    pub waits_by_name: Map<String, i32> = Map()
+    /// What each function leads to.
+    pub reach: Reach = Reach()
 }
 
 /// The runtime in the folder `dir`.
@@ -137,6 +154,8 @@ pub fn read_library(dir: String) -> Lib ! Error {
         lib.files.push(("jrt/{name}", text))
     }
     try lib.add_parts()
+    try lib.read_waits()
+    try lib.read_uses()
     // The list grows as each file adds what it imports.
     var at: usize = 0
     while at < lib.files.len() {
@@ -205,6 +224,41 @@ fn constant_name(class: String) -> String {
 }
 
 impl Lib {
+    fn read_waits(mut self) ! Error {
+        let texts = self.files.map(|f| (f.0[4..].trim_suffix(".calx").copy(), f.1.copy()))
+        var places: Map<String, i32> = Map()
+        for (name, waits) in try find_waits(texts) {
+            for h in waits.hooks {
+                if h != MEMBERS and not self.hooks.any(|k| k.field == h) {
+                    fail "{name} calls `vm.pausable.{h}`, which isn't in `Hooks`"
+                }
+            }
+            places.insert(name.copy(), i32.wrap(self.waits.len()))
+            self.waits.push(waits.copy())
+        }
+        for f in mut self.functions.values() {
+            f.waits = places.get("{f.module_name}.{f.name}") ?? -1
+        }
+        self.waits_by_name = places
+    }
+
+    // The server's own modules lead to the library too, and they aren't among the files yet.
+    fn read_uses(mut self) ! Error {
+        var texts = self.files.map(|f| (f.0[4..].trim_suffix(".calx").copy(), f.1.copy()))
+        let folder = path.join(root(), REAL)
+        for name in try files_in(folder, ".calx") {
+            // The host is there twice, for the server and in its stand-in, and each counts.
+            texts.push((name.trim_suffix(".calx").copy(), try text_of(path.join(folder.copy(), name))))
+        }
+        var constants: Map<String, String> = Map()
+        var names = Set<String>()
+        for c in self.classes {
+            constants.insert(c.constant.copy(), c.name.copy())
+            names.insert(c.name.copy())
+        }
+        self.reach = read_reach(texts, constants, names)
+    }
+
     // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [list] [refs N] [prims N] [words ...]`, or
     // `interface` or `array`.
     fn read_classes(mut self, file: String, text: String) ! Error {

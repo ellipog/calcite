@@ -1,12 +1,13 @@
 module jrt.lists
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_LIST, COPIES_LIST, EMPTY_LIST, FIXED_COLLECTION, FIXED_LIST, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LINKED_LIST, LIST, LIST_N, OBJECT_ARRAY, REVERSED_LIST, SINGLETON_LIST, SUB_LIST}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, COPIES_LIST, COPY_ON_WRITE_ARRAY_LIST, EMPTY_LIST, FIXED_COLLECTION, FIXED_LIST, HELD_LIST, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LINKED_LIST, LIST, LIST_N, OBJECT_ARRAY, REVERSED_LIST, SINGLETON_LIST, SUB_LIST, OLD_VECTOR}
 import jrt.data.{Data, Items}
 import jrt.functions.{compare, hash_in_order, sorted, test}
-import jrt.iterators.{AS_IS, array_items, changes_of, elements, gathered, held, held_at, list_iterator, no_element, part_iterator, unsupported, was_changed}
+import jrt.iterators.{AS_IS, array_items, changes_of, elements, gathered, give_rest, held, held_at, list_iterator, no_element, part_iterator, unsupported, was_changed}
 import jrt.object.{hash_of, same, text_of}
 import jrt.vm.{Vm, absent}
+import jrt.waits.{HELD_EACH_FRAME}
 
 // `Collection`, `List` and what `Collections` does with them. A method written for an interface
 // here works on any class through `vm.hooks`, as Java's default methods and `AbstractList` do, and
@@ -29,6 +30,14 @@ fn outside(vm: mut Vm, this: Ref, i: i32, n: i32) -> Thrown {
     }
     if vm.is_a(this, LINKED_LIST) or vm.is_a(this, SINGLETON_LIST) or vm.is_a(this, COPIES_LIST) {
         return bounds(mut vm, "Index: {i}, Size: {n}")
+    }
+    if vm.is_a(this, COPY_ON_WRITE_ARRAY_LIST) {
+        return vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {i} out of bounds for length {n}")
+    }
+    if vm.is_a(this, OLD_VECTOR) {
+        // Java asks the array itself about one below 0, which has more room than elements.
+        let message = if i >= n { "Array index out of range: {i}" } else { "Index {i} out of bounds for length {vm.peek_i(this, 0)}" }
+        return vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, message)
     }
     return bounds(mut vm, "Index {i} out of bounds for length {n}")
 }
@@ -160,8 +169,8 @@ pub fn get(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
     return held_at(vm, this, i)
 }
 
-// Where `x` first is, or last, or -1.
-fn place_of(vm: mut Vm, this: Ref, x: Ref, from_end: bool) -> i32 ! Thrown {
+/// Where `x` first is, or last, or -1.
+pub fn place_of(vm: mut Vm, this: Ref, x: Ref, from_end: bool) -> i32 ! Thrown {
     try vm.not_null(this)
     if x == NULL and vm.is_a(this, LIST_N) and vm.peek_i(this, 0) == 0 {
         fail Thrown.NullPointer
@@ -332,34 +341,44 @@ pub fn iterator_from(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
 }
 
 //@ java/lang/Iterable.forEach(Ljava/util/function/Consumer;)V
+//~ pausable
 pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    let it = try (vm.hooks.iterator)(mut vm, this)
-    let since = vm.began()
-    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
-        if vm.is_full() {
-            vm.clean(since, [])
-        }
-        let x = try (vm.hooks.next)(mut vm, it)
-        try (vm.hooks.accept)(mut vm, f, x)
-    }
+    let it = if vm.goes_on() { NULL } else { try (vm.hooks.iterator)(mut vm, this) }
+    try give_rest(mut vm, it, f)
 }
 
-//@ java/util/ArrayList.forEach(Ljava/util/function/Consumer;)V
+// Its frame has the element it was at, its place, and what the list was like when this began.
+//@ calcite/HeldList.forEach(Ljava/util/function/Consumer;)V
+//~ pausable
 pub fn for_each_held(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
-    let expected = changes_of(vm, this)
-    let n = held(vm, this)
+    var expected = changes_of(vm, this)
+    var n = held(vm, this)
     var i = 0
+    var x = NULL
+    var has_one = false
+    if let frame = vm.back_to(HELD_EACH_FRAME) {
+        x = frame.refs[0]
+        i = i32.wrap(frame.prims[0])
+        n = i32.wrap(frame.prims[1])
+        expected = i32.wrap(frame.prims[2])
+        has_one = true
+    }
     let since = vm.began()
-    while i < n and changes_of(vm, this) == expected {
+    while has_one or (i < n and changes_of(vm, this) == expected) {
         if vm.is_full() {
             vm.clean(since, [])
         }
-        let x = held_at(vm, this, i)
-        try (vm.hooks.accept)(mut vm, f, x)
+        if not has_one {
+            x = held_at(vm, this, i)
+        }
+        has_one = false
+        if let err(e) = (vm.pausable.accept)(mut vm, f, x) {
+            fail vm.leave(e, HELD_EACH_FRAME, [x], [i64(i), i64(n), i64(expected)])
+        }
         i += 1
     }
     if changes_of(vm, this) != expected {
@@ -517,7 +536,7 @@ fn remove_range(vm: mut Vm, list: Ref, from: i32, to: i32) ! Thrown {
         resized(mut vm, list, n - (to - from))
         return
     }
-    if vm.is_a(list, ARRAY_LIST) or vm.is_a(list, LINKED_LIST) {
+    if vm.is_a(list, HELD_LIST) or vm.is_a(list, LINKED_LIST) {
         if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
             var left = xs.list[..usize.wrap(from)]
             left.extend(xs.list[usize.wrap(to)..])
@@ -608,6 +627,7 @@ pub fn add_at_end(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
 }
 
 //@ java/util/List.reversed()Ljava/util/List;
+//@ java/util/List.reversed()Ljava/util/SequencedCollection;
 pub fn reversed(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     if vm.is_a(this, REVERSED_LIST) {
@@ -662,7 +682,7 @@ pub fn reversed_remove(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
 
 // `ArrayList` and `LinkedList`.
 
-//@ java/util/ArrayList.add(Ljava/lang/Object;)Z
+//@ calcite/HeldList.add(Ljava/lang/Object;)Z
 //@ java/util/LinkedList.add(Ljava/lang/Object;)Z
 pub fn add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
     try vm.not_null(this)
@@ -674,7 +694,7 @@ pub fn add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
     return true
 }
 
-//@ java/util/ArrayList.add(ILjava/lang/Object;)V
+//@ calcite/HeldList.add(ILjava/lang/Object;)V
 //@ java/util/LinkedList.add(ILjava/lang/Object;)V
 pub fn insert(vm: mut Vm, this: Ref, i: i32, x: Ref) ! Thrown {
     try vm.not_null(this)
@@ -684,7 +704,7 @@ pub fn insert(vm: mut Vm, this: Ref, i: i32, x: Ref) ! Thrown {
     put_in(mut vm, this, i, x)
 }
 
-//@ java/util/ArrayList.set(ILjava/lang/Object;)Ljava/lang/Object;
+//@ calcite/HeldList.set(ILjava/lang/Object;)Ljava/lang/Object;
 //@ java/util/LinkedList.set(ILjava/lang/Object;)Ljava/lang/Object;
 pub fn set(vm: mut Vm, this: Ref, i: i32, x: Ref) -> Ref ! Thrown {
     let before = try get(mut vm, this, i)
@@ -694,14 +714,15 @@ pub fn set(vm: mut Vm, this: Ref, i: i32, x: Ref) -> Ref ! Thrown {
     return before
 }
 
-//@ java/util/ArrayList.remove(I)Ljava/lang/Object;
+//@ calcite/HeldList.remove(I)Ljava/lang/Object;
 //@ java/util/LinkedList.remove(I)Ljava/lang/Object;
 pub fn remove_at(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
     _ = try get(mut vm, this, i)
     return take_out(mut vm, this, i)
 }
 
-//@ java/util/ArrayList.remove(Ljava/lang/Object;)Z
+//@ calcite/HeldList.remove(Ljava/lang/Object;)Z
+//@ java/util/concurrent/CopyOnWriteArraySet.remove(Ljava/lang/Object;)Z
 //@ java/util/LinkedList.remove(Ljava/lang/Object;)Z
 //@ java/util/LinkedList.removeFirstOccurrence(Ljava/lang/Object;)Z
 pub fn remove_held(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
@@ -713,21 +734,22 @@ pub fn remove_held(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
     return true
 }
 
-//@ java/util/ArrayList.clear()V
+//@ calcite/HeldList.clear()V
+//@ java/util/concurrent/CopyOnWriteArraySet.clear()V
 //@ java/util/LinkedList.clear()V
 pub fn clear_held(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     replace_all_with(mut vm, this, [], 1)
 }
 
-//@ java/util/ArrayList.addAll(Ljava/util/Collection;)Z
+//@ calcite/HeldList.addAll(Ljava/util/Collection;)Z
 //@ java/util/LinkedList.addAll(Ljava/util/Collection;)Z
 pub fn add_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     let more = try elements(mut vm, c)
     // An ArrayList counts it as a change even if there was nothing to add.
     try vm.list_room(this, more.len())
-    let counts = not more.is_empty() or vm.is_a(this, ARRAY_LIST)
+    let counts = not more.is_empty() or vm.is_a(this, HELD_LIST)
     if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
         xs.list.extend(more)
         if counts {
@@ -737,7 +759,7 @@ pub fn add_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
     return not more.is_empty()
 }
 
-//@ java/util/ArrayList.addAll(ILjava/util/Collection;)Z
+//@ calcite/HeldList.addAll(ILjava/util/Collection;)Z
 //@ java/util/LinkedList.addAll(ILjava/util/Collection;)Z
 pub fn insert_all_held(vm: mut Vm, this: Ref, at: i32, c: Ref) -> bool ! Thrown {
     try vm.not_null(this)
@@ -745,7 +767,7 @@ pub fn insert_all_held(vm: mut Vm, this: Ref, at: i32, c: Ref) -> bool ! Thrown 
     try check_insert(mut vm, at, n)
     let more = try elements(mut vm, c)
     try vm.list_room(this, more.len())
-    let counts = not more.is_empty() or vm.is_a(this, ARRAY_LIST)
+    let counts = not more.is_empty() or vm.is_a(this, HELD_LIST)
     if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
         let after = xs.list[usize.wrap(at)..]
         xs.list.truncate(usize.wrap(at))
@@ -775,17 +797,20 @@ fn keep_only_held(vm: mut Vm, this: Ref, c: Ref, wanted: bool) -> bool ! Thrown 
     return gone > 0
 }
 
-//@ java/util/ArrayList.removeAll(Ljava/util/Collection;)Z
+//@ calcite/HeldList.removeAll(Ljava/util/Collection;)Z
+//@ java/util/concurrent/CopyOnWriteArraySet.removeAll(Ljava/util/Collection;)Z
 pub fn remove_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
     return try keep_only_held(mut vm, this, c, false)
 }
 
-//@ java/util/ArrayList.retainAll(Ljava/util/Collection;)Z
+//@ calcite/HeldList.retainAll(Ljava/util/Collection;)Z
+//@ java/util/concurrent/CopyOnWriteArraySet.retainAll(Ljava/util/Collection;)Z
 pub fn retain_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
     return try keep_only_held(mut vm, this, c, true)
 }
 
-//@ java/util/ArrayList.removeIf(Ljava/util/function/Predicate;)Z
+//@ calcite/HeldList.removeIf(Ljava/util/function/Predicate;)Z
+//@ java/util/concurrent/CopyOnWriteArraySet.removeIf(Ljava/util/function/Predicate;)Z
 pub fn remove_if_held(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
@@ -808,7 +833,7 @@ pub fn remove_if_held(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
     return true
 }
 
-//@ java/util/ArrayList.replaceAll(Ljava/util/function/UnaryOperator;)V
+//@ calcite/HeldList.replaceAll(Ljava/util/function/UnaryOperator;)V
 pub fn replace_all_held(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(f)
@@ -829,7 +854,7 @@ pub fn replace_all_held(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     }
 }
 
-//@ java/util/ArrayList.sort(Ljava/util/Comparator;)V
+//@ calcite/HeldList.sort(Ljava/util/Comparator;)V
 pub fn sort_held(vm: mut Vm, this: Ref, order: Ref) ! Thrown {
     try vm.not_null(this)
     let expected = changes_of(vm, this)
@@ -1337,7 +1362,7 @@ pub fn sort_natural(vm: mut Vm, list: Ref) ! Thrown {
 //@ java/util/Collections.sort(Ljava/util/List;Ljava/util/Comparator;)V
 pub fn sort_with(vm: mut Vm, list: Ref, order: Ref) ! Thrown {
     try vm.not_null(list)
-    if vm.is_a(list, ARRAY_LIST) {
+    if vm.is_a(list, HELD_LIST) {
         try sort_held(mut vm, list, order)
     } else if vm.is_a(list, LIST_N) or vm.is_a(list, FIXED_LIST) {
         fail unsupported(mut vm)

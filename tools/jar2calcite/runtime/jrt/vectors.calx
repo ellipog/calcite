@@ -1,0 +1,293 @@
+module jrt.vectors
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, EMPTY_STACK_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, OLD_VECTOR}
+import jrt.data.{Data, Items}
+import jrt.iterators.{elements, enumeration, held, held_at, no_element}
+import jrt.lists.{add, add_all_held, clear_held, insert, insert_all_held, place_of, remove_at, remove_held, set, shallow}
+import jrt.vm.{Vm}
+
+// `Vector` and `Stack`, which are `calcite/HeldList` with more names for what it does, and a capacity
+// that a plugin can ask for.
+
+const ROOM: usize = 0
+const STEP: usize = 1
+
+fn hold(vm: mut Vm, this: Ref, xs: own List<Ref>, room: i32, step: i32) {
+    vm.set_data(this, Data.Items(Items { list: xs }))
+    vm.put_i(this, ROOM, room)
+    vm.put_i(this, STEP, step)
+}
+
+fn out_of_range(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, message)
+}
+
+// Makes room for `n`, as much as Java does.
+fn make_room(vm: mut Vm, this: Ref, n: i32) {
+    let room = vm.peek_i(this, ROOM)
+    if n <= room {
+        return
+    }
+    let step = vm.peek_i(this, STEP)
+    let more = if step > 0 { step } else { room }
+    let now = i64(room) + i64(if more > n - room { more } else { n - room })
+    vm.put_i(this, ROOM, if now > i64(i32.MAX) { i32.MAX } else { i32.wrap(now) })
+}
+
+fn has_more(vm: mut Vm, this: Ref) {
+    let n = held(vm, this)
+    make_room(mut vm, this, n)
+}
+
+//@ java/util/Vector.<init>()V
+//@ java/util/Stack.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    hold(mut vm, this, [], 10, 0)
+}
+
+//@ java/util/Vector.<init>(I)V
+pub fn init_capacity(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try init_step(mut vm, this, capacity, 0)
+}
+
+//@ java/util/Vector.<init>(II)V
+pub fn init_step(vm: mut Vm, this: Ref, capacity: i32, step: i32) ! Thrown {
+    if capacity < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal Capacity: {capacity}")
+    }
+    hold(mut vm, this, [], capacity, step)
+}
+
+//@ java/util/Vector.<init>(Ljava/util/Collection;)V
+pub fn init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    let xs = try elements(mut vm, c)
+    let n = i32.wrap(xs.len())
+    hold(mut vm, this, xs, n, 0)
+}
+
+//@ java/util/Vector.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try vm.items(this)
+    let step = vm.peek_i(this, STEP)
+    let made = shallow(mut vm, this)
+    let n = i32.wrap(xs.len())
+    hold(mut vm, made, xs, n, step)
+    return made
+}
+
+//@ java/util/Vector.capacity()I
+pub fn room_for(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, ROOM)
+}
+
+fn count_change(vm: mut Vm, this: Ref) {
+    if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        xs.changes += 1
+    }
+}
+
+//@ java/util/Vector.ensureCapacity(I)V
+pub fn ensure_capacity(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try vm.not_null(this)
+    if n > 0 {
+        count_change(mut vm, this)
+        make_room(mut vm, this, n)
+    }
+}
+
+//@ java/util/Vector.trimToSize()V
+pub fn trim_to_size(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    count_change(mut vm, this)
+    let n = held(vm, this)
+    vm.put_i(this, ROOM, n)
+}
+
+//@ java/util/Vector.setSize(I)V
+pub fn set_size(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try vm.not_null(this)
+    if n < 0 {
+        fail out_of_range(mut vm, "Array index out of range: {n}")
+    }
+    let want = usize.wrap(n)
+    let has = usize.wrap(held(vm, this))
+    try vm.list_room(this, want.saturating_sub(has))
+    make_room(mut vm, this, n)
+    if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        xs.list.truncate(want)
+        while xs.list.len() < want {
+            xs.list.push(NULL)
+        }
+        xs.changes += 1
+    }
+}
+
+//@ java/util/Vector.add(Ljava/lang/Object;)Z
+pub fn append(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    _ = try add(mut vm, this, x)
+    has_more(mut vm, this)
+    return true
+}
+
+//@ java/util/Vector.addElement(Ljava/lang/Object;)V
+pub fn add_element(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    _ = try append(mut vm, this, x)
+}
+
+//@ java/util/Stack.push(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn push(vm: mut Vm, this: Ref, x: Ref) -> Ref ! Thrown {
+    _ = try append(mut vm, this, x)
+    return x
+}
+
+//@ java/util/Vector.addAll(Ljava/util/Collection;)Z
+pub fn append_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    let is_changed = try add_all_held(mut vm, this, c)
+    has_more(mut vm, this)
+    return is_changed
+}
+
+fn check_place(vm: mut Vm, this: Ref, at: i32) ! Thrown {
+    try vm.not_null(this)
+    let n = held(vm, this)
+    if at > n {
+        fail out_of_range(mut vm, "{at} > {n}")
+    }
+    if at < 0 {
+        fail out_of_range(mut vm, "Array index out of range: {at}")
+    }
+}
+
+//@ java/util/Vector.addAll(ILjava/util/Collection;)Z
+pub fn insert_all(vm: mut Vm, this: Ref, at: i32, c: Ref) -> bool ! Thrown {
+    try check_place(mut vm, this, at)
+    let is_changed = try insert_all_held(mut vm, this, at, c)
+    has_more(mut vm, this)
+    return is_changed
+}
+
+//@ java/util/Vector.add(ILjava/lang/Object;)V
+pub fn insert_at(vm: mut Vm, this: Ref, at: i32, x: Ref) ! Thrown {
+    try check_place(mut vm, this, at)
+    try insert(mut vm, this, at, x)
+    has_more(mut vm, this)
+}
+
+//@ java/util/Vector.insertElementAt(Ljava/lang/Object;I)V
+pub fn insert_element_at(vm: mut Vm, this: Ref, x: Ref, at: i32) ! Thrown {
+    try insert_at(mut vm, this, at, x)
+}
+
+// The older methods have a message of their own for a place past the end.
+fn check_element(vm: mut Vm, this: Ref, at: i32) ! Thrown {
+    try vm.not_null(this)
+    let n = held(vm, this)
+    if at >= n {
+        fail out_of_range(mut vm, "{at} >= {n}")
+    }
+    if at < 0 {
+        let room = vm.peek_i(this, ROOM)
+        fail out_of_range(mut vm, "Index {at} out of bounds for length {room}")
+    }
+}
+
+//@ java/util/Vector.elementAt(I)Ljava/lang/Object;
+pub fn element_at(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    try check_element(mut vm, this, at)
+    return held_at(vm, this, at)
+}
+
+//@ java/util/Vector.setElementAt(Ljava/lang/Object;I)V
+pub fn set_element_at(vm: mut Vm, this: Ref, x: Ref, at: i32) ! Thrown {
+    try check_element(mut vm, this, at)
+    _ = try set(mut vm, this, at, x)
+}
+
+//@ java/util/Vector.removeElementAt(I)V
+pub fn remove_element_at(vm: mut Vm, this: Ref, at: i32) ! Thrown {
+    try check_element(mut vm, this, at)
+    _ = try remove_at(mut vm, this, at)
+}
+
+//@ java/util/Vector.removeElement(Ljava/lang/Object;)Z
+pub fn remove_element(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try remove_held(mut vm, this, x)
+}
+
+//@ java/util/Vector.removeAllElements()V
+pub fn remove_all_elements(vm: mut Vm, this: Ref) ! Thrown {
+    try clear_held(mut vm, this)
+}
+
+// The first or last, or null if it's empty.
+fn end(vm: mut Vm, this: Ref, last: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let n = held(vm, this)
+    if n <= 0 {
+        fail no_element(mut vm)
+    }
+    return held_at(vm, this, if last { n - 1 } else { 0 })
+}
+
+//@ java/util/Vector.firstElement()Ljava/lang/Object;
+pub fn first_element(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end(mut vm, this, false)
+}
+
+//@ java/util/Vector.lastElement()Ljava/lang/Object;
+pub fn last_element(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end(mut vm, this, true)
+}
+
+//@ java/util/Vector.elements()Ljava/util/Enumeration;
+pub fn elements_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    // Java's never looks for a change. This one goes over the elements it had at the start.
+    let xs = try vm.items(this)
+    let list = vm.new_list(xs)
+    return try enumeration(mut vm, list)
+}
+
+//@ java/util/Vector.copyInto([Ljava/lang/Object;)V
+pub fn copy_into(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let xs = try vm.items(this)
+    try vm.not_null(to)
+    for (i, x) in xs.enumerate() {
+        try vm.store_r(to, i32.wrap(i), x)
+    }
+}
+
+// `Stack`.
+
+fn top(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let n = held(vm, this)
+    if n <= 0 or not vm.is_a(this, OLD_VECTOR) {
+        fail Thrown.Ex(vm.new_object(EMPTY_STACK_EXCEPTION))
+    }
+    return n - 1
+}
+
+//@ java/util/Stack.pop()Ljava/lang/Object;
+pub fn pop(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try top(mut vm, this)
+    return try remove_at(mut vm, this, at)
+}
+
+//@ java/util/Stack.peek()Ljava/lang/Object;
+pub fn peek(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try top(mut vm, this)
+    return held_at(vm, this, at)
+}
+
+//@ java/util/Stack.empty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return held(vm, this) <= 0
+}
+
+//@ java/util/Stack.search(Ljava/lang/Object;)I
+pub fn search(vm: mut Vm, this: Ref, x: Ref) -> i32 ! Thrown {
+    let at = try place_of(mut vm, this, x, true)
+    return if at < 0 { -1 } else { held(vm, this) - at }
+}

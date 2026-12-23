@@ -13,6 +13,7 @@ module test.plugin_java_libraries
 import std.fs.{is_file, read_text, remove_dir_all, rename, temp_dir, write_text}
 import std.path.{join}
 import std.process.{Command, output_all}
+import test.support.java_class.{jar_of}
 import test.support.java_libraries.{DRIVER, World, library, plugin, said}
 import test.support.java_probes.{build_converter, read_plugins, run_plugins}
 import test.support.plugin_compiler.{test_calx}
@@ -79,6 +80,124 @@ want a secret
 want not one
 "#
 
+/// A library that starts threads of its own, and lets one in at a time in two ways.
+const POOL: str = #"
+class worker/Pool
+field LOCK Ljava/util/concurrent/locks/ReentrantLock; static final
+method <clinit> ()V static
+new java/util/concurrent/locks/ReentrantLock
+dup
+invokespecial java/util/concurrent/locks/ReentrantLock.<init> ()V
+putstatic worker/Pool.LOCK Ljava/util/concurrent/locks/ReentrantLock;
+return
+end
+method start (Ljava/lang/Runnable;Ljava/lang/String;)V static public
+new java/lang/Thread
+dup
+aload_0
+aload_1
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;Ljava/lang/String;)V
+invokevirtual java/lang/Thread.start ()V
+return
+end
+method alone ()V static public
+getstatic worker/Pool.LOCK Ljava/util/concurrent/locks/ReentrantLock;
+invokevirtual java/util/concurrent/locks/ReentrantLock.lock ()V
+ldc2_w long 100
+invokestatic java/lang/Thread.sleep (J)V
+getstatic worker/Pool.LOCK Ljava/util/concurrent/locks/ReentrantLock;
+invokevirtual java/util/concurrent/locks/ReentrantLock.unlock ()V
+return
+end
+method also_alone ()V static public synchronized
+ldc2_w long 100
+invokestatic java/lang/Thread.sleep (J)V
+return
+end
+endclass
+"#
+
+const WAITER: str = #"
+file plugin.yml
+name: W
+version: 1
+main: w.Main
+api-version: '1.21'
+libraries: ['org.free:worker:1']
+endfile
+class w/Main extends org/bukkit/plugin/java/JavaPlugin
+field me Lw/Main; static
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+aload_0
+putstatic w/Main.me Lw/Main;
+return
+end
+method say (Ljava/lang/String;)V static
+getstatic w/Main.me Lw/Main;
+invokevirtual w/Main.getLogger ()Ljava/util/logging/Logger;
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+invokevirtual java/lang/Thread.getName ()Ljava/lang/String;
+aload_0
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method work ()V static
+invokestatic worker/Pool.alone ()V
+ldc text " was alone
+invokestatic w/Main.say (Ljava/lang/String;)V
+invokestatic worker/Pool.also_alone ()V
+ldc text " is done
+invokestatic w/Main.say (Ljava/lang/String;)V
+return
+end
+method onEnable ()V public
+lambda java/lang/Runnable.run () ()V static w/Main.work ()V ()V
+ldc text "x
+invokestatic worker/Pool.start (Ljava/lang/Runnable;Ljava/lang/String;)V
+lambda java/lang/Runnable.run () ()V static w/Main.work ()V ()V
+ldc text "y
+invokestatic worker/Pool.start (Ljava/lang/Runnable;Ljava/lang/String;)V
+return
+end
+endclass
+"#
+
+/// Runs the server for eight ticks, and prints what's logged in each.
+const TICKS: str = #"
+import code.{make_plugin, start}
+import jrt.plugins
+
+fn main() {
+    var vm = start()
+    let p = make_plugin(mut vm)!
+    plugins.load(mut vm, p)
+    _ = plugins.enable(mut vm, p)
+    for n in 1..=8 {
+        vm.host.done.clear()
+        vm.host.clock += 50
+        plugins.tick(mut vm)
+        for line in vm.host.done {
+            println("{n}: {line}")
+        }
+    }
+}
+"#
+
+// The threads and locks a library has of its own stop and go on as a plugin's do.
+fn waits_in_a_library(calx: String, w: World) {
+    _ = library(w.dir, "org.free:worker:1", String(POOL))
+    let out = w.at("waits")
+    let done = w.run(["--calx", w.jar("w", jar_of(WAITER)), out.copy()]).output()!
+    assert(done.status.success(), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), TICKS)!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    let want = "2: log INFO [W] x was alone\n4: log INFO [W] x is done\n4: log INFO [W] y was alone\n6: log INFO [W] y is done\n"
+    assert(ran.text() == want, "it printed\n{said(ran)}and should print\n{want}")
+}
+
 pub fn main() {
     let calx = test_calx() else {
         println("ok")
@@ -113,6 +232,8 @@ pub fn main() {
     assert(ran.status.success(), "it doesn't run: {said(ran)}")
     let want = "[A] Paper's\n[A] only the plugin has it\n[A] Paper's deep\n[A] version 1 with base 5\n[A] what the loader asked for\n[A] the jar's own parser\n[A] more than Calx has\n[B] version 2\n[B] Paper's\n"
     assert(ran.text() == want, "it printed\n{ran.text()}and should print\n{want}")
+
+    waits_in_a_library(calx, w)
 
     // With what's there to download gone, what was downloaded is used, and the licences go along.
     rename(w.at("repository"), w.at("gone"))!

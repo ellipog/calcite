@@ -1,0 +1,141 @@
+module jrt.copied
+
+import jrt.base.{Ref, Thrown}
+import jrt.blocking.{snapshot_iterator}
+import jrt.classes.{INDEX_OUT_OF_BOUNDS_EXCEPTION}
+import jrt.data.{Data, Items}
+import jrt.iterators.{array_items, elements, held}
+import jrt.lists.{add, place_of}
+import jrt.vm.{Vm}
+import jrt.waits.{HELD_EACH_FRAME}
+
+// `CopyOnWriteArrayList` and `CopyOnWriteArraySet`. Both change in place here, through the methods of
+// `calcite/HeldList`: Java makes a new array for every change so that what goes over the old one never
+// notices, and here it's what goes over them that takes a copy.
+
+fn hold(vm: mut Vm, this: Ref, xs: own List<Ref>) {
+    vm.set_data(this, Data.Items(Items { list: xs }))
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.<init>()V
+//@ java/util/concurrent/CopyOnWriteArraySet.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    hold(mut vm, this, [])
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.<init>(Ljava/util/Collection;)V
+pub fn init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    let xs = try elements(mut vm, c)
+    hold(mut vm, this, xs)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.<init>([Ljava/lang/Object;)V
+pub fn init_array(vm: mut Vm, this: Ref, a: Ref) ! Thrown {
+    let xs = try array_items(vm, a)
+    hold(mut vm, this, xs)
+}
+
+//@ java/util/concurrent/CopyOnWriteArraySet.<init>(Ljava/util/Collection;)V
+pub fn set_init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    init(mut vm, this)
+    _ = try add_all_absent(mut vm, this, c)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try vm.items(this)
+    let class = try vm.class_of(this)
+    return vm.new_with(class, Data.Items(Items { list: xs }))
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.addIfAbsent(Ljava/lang/Object;)Z
+//@ java/util/concurrent/CopyOnWriteArraySet.add(Ljava/lang/Object;)Z
+pub fn add_if_absent(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    if (try place_of(mut vm, this, x, false)) >= 0 {
+        return false
+    }
+    return try add(mut vm, this, x)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.addAllAbsent(Ljava/util/Collection;)I
+pub fn add_all_absent(vm: mut Vm, this: Ref, c: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    var added = 0
+    for x in try elements(mut vm, c) {
+        if try add_if_absent(mut vm, this, x) {
+            added += 1
+        }
+    }
+    return added
+}
+
+//@ java/util/concurrent/CopyOnWriteArraySet.addAll(Ljava/util/Collection;)Z
+pub fn set_add_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return (try add_all_absent(mut vm, this, c)) > 0
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.iterator()Ljava/util/Iterator;
+//@ java/util/concurrent/CopyOnWriteArrayList.listIterator()Ljava/util/ListIterator;
+//@ java/util/concurrent/CopyOnWriteArraySet.iterator()Ljava/util/Iterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try vm.items(this)
+    return snapshot_iterator(mut vm, this, xs, 0, false)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.listIterator(I)Ljava/util/ListIterator;
+pub fn iterator_at(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let xs = try vm.items(this)
+    let n = held(vm, this)
+    if at < 0 or at > n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index: {at}, Size: {n}")
+    }
+    return snapshot_iterator(mut vm, this, xs, at, false)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.forEach(Ljava/util/function/Consumer;)V
+//@ java/util/concurrent/CopyOnWriteArraySet.forEach(Ljava/util/function/Consumer;)V
+//~ pausable
+pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    // Its frame has what's left of the list as it was, from the one it was at.
+    let xs = if let frame = vm.back_to(HELD_EACH_FRAME) { frame.refs.copy() } else { try vm.items(this) }
+    let since = vm.began()
+    for (i, x) in xs.enumerate() {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        if let err(e) = (vm.pausable.accept)(mut vm, f, x) {
+            fail vm.leave(e, HELD_EACH_FRAME, xs[i..], [])
+        }
+    }
+}
+
+// From `at` on, or back from there.
+fn place_from(vm: mut Vm, this: Ref, x: Ref, at: i32, back: bool) -> i32 ! Thrown {
+    let xs = try vm.items(this)
+    let n = i32.wrap(xs.len())
+    if at < 0 or (back and at >= n) {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {at} out of bounds for length {n}")
+    }
+    let part = if back { xs[..usize.wrap(at) + 1] } else if at < n { xs[usize.wrap(at)..] } else { [] }
+    let list = vm.new_list(part)
+    let found = try place_of(mut vm, list, x, back)
+    return if found < 0 or back { found } else { found + at }
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.indexOf(Ljava/lang/Object;I)I
+//@ java/util/Vector.indexOf(Ljava/lang/Object;I)I
+pub fn index_from(vm: mut Vm, this: Ref, x: Ref, at: i32) -> i32 ! Thrown {
+    return try place_from(mut vm, this, x, at, false)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList.lastIndexOf(Ljava/lang/Object;I)I
+//@ java/util/Vector.lastIndexOf(Ljava/lang/Object;I)I
+pub fn last_index_from(vm: mut Vm, this: Ref, x: Ref, at: i32) -> i32 ! Thrown {
+    if at < 0 {
+        try vm.not_null(this)
+        return -1
+    }
+    return try place_from(mut vm, this, x, at, true)
+}

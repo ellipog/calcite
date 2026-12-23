@@ -1,25 +1,102 @@
 module jrt.waits
 
-// How a task waits for the network with only one thread.
-//
-// Java's `HttpClient.send` holds its thread until the answer is there. Here the answer comes in a
-// later tick, and a call can't stop halfway. So a task that has to wait ends with `Thrown.Waiting`,
-// which no Java handler sees, its memory goes back to what it was before the task ran, and once the
-// answer is there the task runs again from the beginning and gets it at once. To the plugin it's as
-// if the thread started late and the network took no time, which Java allows too.
-//
-// What that can't do: a line the task logged before it waited isn't logged again, but any other
-// change outside, such as a file or a message to a player, would happen twice. A request after one
-// fails with an `IOException` that says so. A host function that asks `Journal.again` first, as
-// `log` does, can come before a request too.
-//
-// It costs a copy of the plugin's memory before each job, in plugins that use the network. The
-// other ways were to have the converter split every method that can reach a request into one that
-// can go on from the middle, which needs no copy and has no such limit, but not below a library
-// call such as `forEach`, and is much more work, or to only check for changes in memory, which
-// would miss those the library makes in lists and maps.
-//
-// `jrt.tasks` does it, and `jrt.threads` runs every job through that.
+import jrt.base.{Ref}
+
+// What a job keeps while it waits, and what the web gives. `tools/jar2calcite/THREADS.md` says how
+// waiting works, and `jrt.jobs` does it.
+
+/// Where a function was when its job stopped, with what it needs to go on. A list of these is a
+/// stopped job, the innermost first.
+pub struct Frame {
+    /// The function: a method of the plugin's by its number, or one of the library's by the constants
+    /// below.
+    pub who: i32
+    pub refs: List<Ref> = []
+    pub prims: List<i64> = []
+}
+
+// The library's functions that have a frame. Each has a number of its own, below zero.
+
+/// `jrt.jobs.until`: a wait, with when it ends.
+pub const WAIT_FRAME: i32 = -1
+pub const AWAIT_FRAME: i32 = -2
+/// `jrt.jobs.exchange`: a request, with its number at the host.
+pub const EXCHANGE_FRAME: i32 = -23
+pub const INVOKE_ALL_FRAME: i32 = -3
+pub const FINISH_FRAME: i32 = -4
+pub const FIRE_FRAME: i32 = -5
+pub const THEN_FRAME: i32 = -6
+pub const FOR_EACH_FRAME: i32 = -7
+pub const MAP_EACH_FRAME: i32 = -8
+pub const COMPUTE_FRAME: i32 = -9
+pub const COMPOSE_FRAME: i32 = -10
+pub const HAND_OVER_FRAME: i32 = -11
+pub const BARRIER_FRAME: i32 = -12
+pub const REMAINING_FRAME: i32 = -13
+pub const HELD_EACH_FRAME: i32 = -14
+pub const TABLE_EACH_FRAME: i32 = -15
+pub const STREAM_FRAME: i32 = -16
+pub const PUSH_FRAME: i32 = -17
+pub const FLATTEN_FRAME: i32 = -18
+pub const COMPLETION_FRAME: i32 = -19
+pub const BEGIN_FRAME: i32 = -20
+pub const OPTIONAL_FRAME: i32 = -21
+pub const OBJECT_WAIT_FRAME: i32 = -22
+pub const TIMER_FRAME: i32 = -24
+pub const FORKED_FRAME: i32 = -25
+pub const MEMBER_FRAME: i32 = -26
+pub const MAKE_FRAME: i32 = -27
+pub const HANDLE_FRAME: i32 = -28
+pub const HANDLE_LIST_FRAME: i32 = -29
+
+/// What the job that runs has of its own. Jobs run on top of each other when one that can't stop
+/// waits for another.
+pub struct Run {
+    /// The frames it has still to go back to, and those it has put aside to stop.
+    pub back: List<Frame> = []
+    pub out: List<Frame> = []
+    /// The monitors it has, the last one entered last. One entered twice is there twice.
+    pub monitors: List<Ref> = []
+    /// How deep the stack was where it stopped, as `Vm.deeper` counts.
+    pub deepest: u32 = 0
+}
+
+pub struct Waits {
+    /// The jobs that run now, the one on top last. The first is what the server calls directly.
+    pub runs: List<Run> = [Run()]
+    /// How many of the calls under way can't stop halfway. The server's own calls never can.
+    pub pins: i32 = 1
+    /// How many frames the job that runs still has to go back to, but for those a pinned call hides.
+    pub to_go: usize = 0
+    /// When the job that runs woke, in nanoseconds. A sleep counts from there.
+    pub woke: i64 = 0
+    /// The plugin's own clock, where waiting on the server's thread has moved it past the server's.
+    pub ahead: i64 = 0
+    /// When the queue last ran, or runs, and when it did before that.
+    pub at: i64 = 0
+    pub before: i64 = 0
+    /// The first job number that's too new to run in this tick, while the queue runs.
+    pub newest: i64 = i64.MAX
+    /// How many more jobs may run in this tick.
+    pub left: i32 = 0
+    /// Counts the jobs that stop, so the first to wait is the first to go on.
+    pub stops: i64 = 0
+    /// Who is in `Object.wait`, the first to come first: what they wait on, and an object that says
+    /// whether they've been told.
+    pub waiters: List<(Ref, Ref)> = []
+    /// Whether the plugin's code keeps note of its monitors. It does if a thread can wait with one.
+    pub has_monitors: bool = false
+    /// The monitors that jobs which don't run now have, by the object: whose it is, and how many
+    /// times over.
+    pub taken: Map<u32, (Ref, i32)> = Map()
+    /// The answers that have come from outside, by the request's number at the host.
+    pub answers: Map<i64, HttpResult> = Map()
+    /// The keys whose value a job that has stopped is working out for a ConcurrentHashMap: the map, and the
+    /// key's hash.
+    pub computing: List<(Ref, i32)> = []
+}
+
+// The web.
 
 pub struct HttpHeader {
     pub name: String
@@ -58,76 +135,4 @@ pub enum HttpResult {
     Waiting
     Answered(HttpAnswer)
     Failed(HttpFailure)
-}
-
-/// A request a task has made, its number at the host, and what came back.
-pub struct Exchange {
-    pub ask: HttpAsk
-    pub id: i64
-    pub result: HttpResult
-}
-
-/// A task that waits, by what it has asked and said so far.
-pub struct Parked {
-    pub exchanges: List<Exchange> = []
-    pub said: List<String> = []
-    /// How often it asked for something else than in the run before.
-    pub strays: i32 = 0
-}
-
-pub struct Waits {
-    /// Whether a task is running that can start again.
-    pub running: bool = false
-    /// The running task's requests, those of its earlier runs first.
-    pub exchanges: List<Exchange> = []
-    /// How many of them this run has come to.
-    pub at: usize = 0
-    pub strays: i32 = 0
-    /// The host's `changes` when this run started.
-    pub changes: usize = 0
-    /// The tasks that wait, by their object.
-    pub parked: Map<u32, Parked> = Map()
-}
-
-/// What a task says to the outside, so a task that starts again doesn't say it twice. Both hosts
-/// have one.
-pub struct Journal {
-    running: bool = false
-    before: List<String> = []
-    now: List<String> = []
-    /// How many changes have gone through `again` in all.
-    pub count: usize = 0
-}
-
-impl Journal {
-    /// Starts a run of a task whose earlier runs did `before`.
-    pub fn begin(mut self, before: own List<String>) {
-        self.running = true
-        self.before = before
-        self.now = []
-    }
-
-    /// Ends the run, and gives everything the task has done so far.
-    pub fn end(mut self) -> List<String> {
-        self.running = false
-        self.before = []
-        let all = self.now.copy()
-        self.now = []
-        return all
-    }
-
-    /// Whether the running task did this already before it waited. If not, it's to be done now. A
-    /// task that does something else this time has left its old path, so the rest is new.
-    pub fn again(mut self, what: String) -> bool {
-        if self.running {
-            let at = self.now.len()
-            self.now.push(what.copy())
-            if at < self.before.len() and self.before[at] == what {
-                return true
-            }
-            self.before = []
-        }
-        self.count += 1
-        return false
-    }
 }

@@ -21,10 +21,18 @@
 /// interfaces, and `missing TEXT` is something the converter has to list as missing. With `wasm` it runs
 /// as WebAssembly too, which takes a few seconds more, so it's for plugins with many probes.
 ///
+/// `ticks N` before the probes runs the server for so many ticks of 50 ms after the plugin is enabled,
+/// with a garbage collection after each. What's printed in tick 3 comes after a line `-- 3`, and all of
+/// it belongs to the last probe. `web URL TEXT` is a page for the plugin to read, which comes in the
+/// tick after it's asked for. With `log` a probe's lines are all that reaches the server's log after it
+/// began, and not only what the plugin's logger says at `INFO`. Those others are as `jrt.host` writes
+/// them for a test: `log WARN` and the text, whose own further lines are as they are.
+///
 /// `waits WHY` after a probe's or a plugin's name marks one that's known to fail until something is
 /// fixed. The test then fails once it's right, so the mark goes with the fix.
 module test.support.java_probes
 
+import std.env.{variable}
 import std.fs.{read, write, write_text}
 import std.path.{join}
 import std.process.{Command, Output, output_all}
@@ -47,15 +55,27 @@ pub struct Plugin {
     probes: List<Probe> = []
     missing: List<String> = []
     wasm: bool = false
+    ticks: String = "0"
+    web: List<String> = []
+    whole_log: bool = false
 }
 
 /// The main program of a converted plugin: it makes the plugin, enables it and prints what it logged.
 const DRIVER: str = #"
 import code.{make_plugin, start}
-import jrt.plugins.{enable, load}
+import jrt.plugins.{enable, load, tick}
+import jrt.waits.{HttpAnswer, HttpResult}
+
+const TICKS: i32 = @TICKS@
+const WEB: str = "@WEB@"
 
 fn main() {
     var vm = start()
+    for page in WEB.split("|") {
+        if let (url, text) = page.split_once(" ") {
+            vm.host.web.insert(url, HttpResult.Answered(HttpAnswer { status: 200, headers: [], body: text.to_bytes() }))
+        }
+    }
     match make_plugin(mut vm) {
         ok(plugin) => {
             load(mut vm, plugin)
@@ -65,6 +85,18 @@ fn main() {
     }
     for line in vm.host.done {
         println(line)
+    }
+    for n in 1..=TICKS {
+        vm.host.done.clear()
+        vm.host.clock += 50
+        tick(mut vm)
+        vm.collect()
+        if not vm.host.done.is_empty() {
+            println("log INFO [Probe] -- {n}")
+        }
+        for line in vm.host.done {
+            println(line)
+        }
     }
 }
 "#
@@ -120,6 +152,12 @@ pub fn read_plugins(text: String) -> List<Plugin> {
             inside = "main"
         } else if word == "wasm" {
             out[p].wasm = true
+        } else if word == "log" {
+            out[p].whole_log = true
+        } else if word == "ticks" {
+            out[p].ticks = line[6..].copy()
+        } else if word == "web" {
+            out[p].web.push(line[4..].copy())
         } else if word == "listens" {
             out[p].interfaces = line[7..].copy()
         } else if word == "missing" {
@@ -198,6 +236,8 @@ impl Plugin {
                 got.insert(now.copy(), [])
             } else if line.starts_with(LOG) and not now.is_empty() {
                 got[now].push(line[LOG.len()..].copy())
+            } else if self.whole_log and not now.is_empty() {
+                got[now].push(line.copy())
             } else if not line.starts_with(LOG) {
                 other.push(line.copy())
             }
@@ -271,6 +311,11 @@ pub fn build_converter(calx: String, dir: String) -> String {
     return converter
 }
 
+// How many programs to have going at once: one if `CALX_JOBS` says to leave the machine some room.
+fn at_once(most: usize) -> usize {
+    return if variable("CALX_JOBS") == none { most } else { 1 }
+}
+
 /// Converts each plugin and runs it natively, and those that ask for it as WebAssembly if there's a
 /// linker for that, `with_wasm`.
 pub fn run_plugins(calx: String, converter: String, dir: String, plugins: List<Plugin>, with_wasm: bool) -> Report {
@@ -284,7 +329,7 @@ pub fn run_plugins(calx: String, converter: String, dir: String, plugins: List<P
     // Each build's plugin, and whether it's the WebAssembly one.
     var ready: List<(usize, bool)> = []
     var builds: List<Command> = []
-    for (i, out) in output_all(conversions, 4)!.enumerate() {
+    for (i, out) in output_all(conversions, at_once(4))!.enumerate() {
         let p = plugins[i].copy()
         let text = said(out)
 
@@ -298,8 +343,9 @@ pub fn run_plugins(calx: String, converter: String, dir: String, plugins: List<P
             continue
         }
         let out_dir = join(dir.copy(), p.name)
-        write_text(join(out_dir.copy(), "drive.calx"), DRIVER)!
-        write_text(join(out_dir.copy(), "drive_wasm.calx"), "{DRIVER}{HOOKS}")!
+        let driver = String(DRIVER).replace("@TICKS@", p.ticks).replace("@WEB@", p.web.join("|"))
+        write_text(join(out_dir.copy(), "drive.calx"), driver)!
+        write_text(join(out_dir.copy(), "drive_wasm.calx"), "{driver}{HOOKS}")!
         ready.push((i, false))
         builds.push(Command.new(calx.copy()).args(["build", "drive.calx", "-o", "drive"]).dir(out_dir.copy()))
         if with_wasm and p.wasm {
@@ -310,7 +356,7 @@ pub fn run_plugins(calx: String, converter: String, dir: String, plugins: List<P
     var runs: List<Command> = []
     var built: List<usize> = []
     var modules: List<(usize, List<u8>)> = []
-    for (n, out) in output_all(builds, 2)!.enumerate() {
+    for (n, out) in output_all(builds, at_once(2))!.enumerate() {
         let (i, as_wasm) = ready[n]
         if not out.status.success() {
             report.judge(plugins[i], if as_wasm { " as WebAssembly" } else { "" }, "", "its program doesn't build: {said(out)}")
@@ -321,7 +367,7 @@ pub fn run_plugins(calx: String, converter: String, dir: String, plugins: List<P
             runs.push(Command.new(join(join(dir.copy(), plugins[i].name), "drive")).timeout(120000))
         }
     }
-    for (n, out) in output_all(runs, 4)!.enumerate() {
+    for (n, out) in output_all(runs, at_once(4))!.enumerate() {
         let p = plugins[built[n]].copy()
         report.judge(p, "", said(out), if out.status.success() { String() } else { "its program {out.status}: {said(out)}" })
     }

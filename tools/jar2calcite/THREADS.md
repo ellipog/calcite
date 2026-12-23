@@ -1,0 +1,115 @@
+# Threads that wait, in a plugin with one thread
+
+A converted plugin has one real thread. Its Java threads are jobs in a queue, and each runs until it's done. Java code also stops in the middle: `Thread.sleep`, `Object.wait`, `Future.get`, `BlockingQueue.take`, a lock another thread has, an HTTP answer. This is how a job does that here.
+
+## What was looked at
+
+| Way | Why or why not |
+| --- | --- |
+| Run the job again from its beginning (what the converter did first) | Needs a copy of the plugin's memory before each job, and can't wait once the job has changed something outside. An endless worker loop never comes back to where it was. |
+| Wasmtime's stack switching | Wasmtime 48 says "not supported on this compiler configuration" on an ARM Mac. The server runs there and on Windows too. |
+| Wasmtime's async calls (a host fiber for each call) | A call that's waiting holds the whole store, so nothing else in the plugin could run, not even its tick. A store for each Java thread would need shared memory, which Calx doesn't build and the server turns off. |
+| Rewrite the finished WebAssembly so every function can unwind and come back (Binaryen's Asyncify) | Gets through library code without changing it. But the objects that suspended native code holds are in its locals and in `List`s only it knows of, so the garbage collector can't find them. The machine also moves between calls. It wouldn't work in the native tests. |
+| **The converter makes the methods that can wait able to stop and go on** | It has every method as numbered blocks with its locals in variables. What a stopped method keeps is a list of references and numbers, which the collector can follow. It works natively and as WebAssembly, and other methods aren't touched. |
+
+## How a method stops and goes on
+
+A wait that can't end now fails with `Thrown.Waiting`. No Java handler sees it. On its way out, every method that can wait puts a frame aside: which block it's in, its locals, its stack places, and the temporaries it still needs. The job then has a list of frames, the innermost first.
+
+To go on, the queue calls the job's work again. The same methods are called in the same order: each takes its frame back first, and goes straight to the block with the call it was in. The innermost one calls the library's wait again, which looks at what it waits for.
+
+A call that can wait therefore starts a block of its own, so that nothing before it runs twice. Each frame has the number of its method, so if another one ever asks for it, that's an exception and not a wrong result.
+
+What it costs: a method that can wait looks at one length when it starts. The path for a call that returns is the same as before. Nothing is copied until something really waits.
+
+## Which methods can wait
+
+By reachability, once the program is known. A method can wait if something it calls can: a library function that waits, another method that can, or a library function that calls back into the plugin when what it calls back can. All others are written as before. A plugin that never waits pays nothing at all.
+
+The library says which of its functions can wait, and the converter checks it:
+
+- `pause` in `jrt.jobs` is the one place that waits. What calls it can wait.
+- `(vm.pausable.run)(...)` calls the plugin like `(vm.hooks.run)(...)`, for a caller that can go on after a wait. So the caller can wait if that method of the plugin's can.
+- Each such function has the line `//~ pausable` above it. It's a promise: called again after a wait, it gets to the same place, with nothing done twice. A function with nothing to remember just does the same again. One that has puts a frame aside with `vm.leave` and takes it back with `vm.back_to`. If a function can wait and doesn't have the line, the library isn't put together.
+- `//~ boundary` above a function says that no wait gets past it, because it pins what it calls or is the queue itself.
+
+`tools/jar2calcite/waiting.calx` finds all this from the library's text, and `pausing.calx` works out which of the plugin's methods it reaches.
+
+A callback through `vm.hooks` can't stop, since the library function above it couldn't go on. Such a callback is *pinned*, and so is everything the server calls directly. This is safe by default: a new library function works, and only waits less well until somebody makes it pausable.
+
+### Reflection
+
+Reflection runs a method or a constructor by its number, through `vm.call_member`, which pins it, or `(vm.pausable_member)(...)` in a `//~ pausable` function. The converter knows which members that can be, and takes them as one thing: if one can wait, all that runs one can. `Method.invoke`, both kinds of `newInstance`, `AccessController.doPrivileged`, a proxy's handler and a method handle go on after a wait. Gson's and `ServiceLoader`'s own constructor calls are pinned.
+
+A method handle can be made of others, such as one with a filter on its result. What it does between them changes nothing, so its frame only has its arguments and what the others gave so far. To go on it begins again, and takes those from there.
+
+### Several plugins, and libraries
+
+A library's bytecode is translated as a plugin's is, so its threads and locks stop and go on in the same way. All plugins in a bundle share one queue. `Vm.caller`, the class whose code called the library, is each job's own: the queue puts it aside with a job that stops, and gives it back to the one below.
+
+A plugin that's disabled loses its scheduler's tasks, and nothing else ends: its threads, pools and timers go on, as on Paper. The threads given to `Runtime.addShutdownHook` run once every plugin is disabled, as the server stops or puts them away.
+
+## What a wait does
+
+In this order:
+
+1. What it waits for is there: it goes on.
+2. The job may stop: it does, and others run. The queue looks at what a stopped job waits for, without running any of its code.
+3. It's pinned or the server's: other jobs run now, on top of it, until it's there.
+4. None can run and only time is missing, such as a sleep: the plugin's clock moves on to then. The server isn't held up. To the plugin the time has passed, and what other threads had due in it has run.
+5. It needs an answer from outside, which comes in a later tick: a task of the server's own stops as other jobs do, and the plugin's other tasks on that thread wait behind it. Something pinned with a time limit runs into the limit.
+6. Nothing can ever end it: `IllegalStateException`, which says so.
+
+### The server's own thread
+
+On Paper a wait there holds up the tick, for everybody. If only the server's thread could end it, such as `callSyncMethod(...).get()` on that thread, Paper hangs until its watchdog kills it. Here the tick is never held up: 3 and 4 give the same results in the same order without the lag, 5 lets a task finish in a later tick, and what would hang Paper is an exception with a message.
+
+Two differences remain. The plugin's clock can be ahead of the real one for as long as it slept on the server's thread. And events and commands still reach a plugin whose task has stopped, since the server needs their answers now.
+
+### Sleeping for less than a tick
+
+Jobs go on once a tick. A loop that sleeps for 10 ms would do five times less than on Paper, so a sleep counts from when the thread should have woken, and not from the tick that woke it. It then does five turns in a tick.
+
+## Memory
+
+The machine collects between the server's calls, and also in a loop of a method that has made much. In a loop it frees only what's newer than the method: whatever the methods below it on the stack hold was there before it began, so they needn't say what that is. Two things about a stopped job have to fit in with that.
+
+**What it holds.** Nothing of it is on the stack, and another job can be collecting, on top of a call that was there first or on its own. So what stopped jobs have is reached as statics are: their frames, what they wait for, the monitors they have, and the frames a job on its way back hasn't come to yet. `waiting_roots` in `jrt.vm` has them all. Anything new that a job keeps outside an object and outside a frame has to go there too.
+
+**What's older than a method.** A frame doesn't keep that. A method that goes on works it out again before it takes its frame back, so all its frame holds counts as older. That can only keep something too long, until the loop's own call is over, and never frees anything it needs. A library function with a loop does the same: `vm.began()` first, then `vm.back_to`.
+
+The queue itself is such a loop, as are a pool's worker, a timer and a chain of futures: each collects between two tasks, so a thousand tasks in a tick need no more room than one.
+
+A weak map or a `WeakReference` lets go of what only it has in a loop's collection too, even if the map is older. A `SoftReference` does once memory runs out.
+
+**How deep it is.** Methods count how much of the stack they take, for Java's `StackOverflowError`. A job that goes on counts from where it's called now, each method again as it takes its frame back, and the job below has its own count again once it stops or ends. A stopped job knows how much it had. If the queue is asked to go on with it on top of a call that leaves less than that, it leaves it for its own turn, which starts with nothing on the stack.
+
+## Locks
+
+As long as no job stops while it has a monitor, `synchronized` needs nothing, as until now. When a method that can wait has one, the converter turns monitors on for the whole plugin. Each thread then keeps a list of those it has. Entering one is a push on that list, and only looks further when a stopped thread has any. `Object.wait` gives its monitor back while it waits.
+
+A place that takes a monitor can itself wait only if it can be one of those a stopped job may have, by the class or field it comes from. Otherwise most methods in a large plugin would be ones that can wait. If another place still meets a taken one, it waits as something pinned does, so two threads are never in there at once.
+
+## Pools
+
+A pool's thread is a real worker now: a job that takes work from the pool's queue, and stops when it's empty. So a pool has Java's sizes, names, queue, rejections, `beforeExecute` and `ThreadFactory` without anything special, and a task that waits keeps its thread busy and no other.
+
+A task added while the queue runs starts in the next tick, so one that adds itself again can't hold the server up.
+
+A `ForkJoinTask` that waits for another runs it itself if nobody has begun, as Java's does. What nobody waits for runs on the common pool. A `Timer` is a thread with a loop, and runs one task at a time.
+
+## Who called whom
+
+A converted plugin has no Java stack to look at. If it asks for one (`Thread.getStackTrace`, `StackWalker`, `SecurityManager.getClassContext`, or an exception it makes only for that), the converter finds the methods that can get to where it asks, as it does for waits. Each of those is on a list in the machine while it runs, so the answer has every method of the plugin's between the thread's start and the question, by class and name. What's missing is the library's own methods in between, and files and lines. An exception keeps those of these methods that were running when it was made, and in a plugin that never asks its stack is empty. `printStackTrace` prints only frames the plugin set itself.
+
+## What can't wait yet
+
+What these call is pinned, so a wait in it lets the other threads run on top (3 above) and never lasts into a later tick:
+
+- A static initialiser, also where `Class.forName`, reflection or a service sets a class up in the middle of a job.
+- A method with more than 1,000 calls that can wait. Each of them starts a block of its own, so a method like that can't be cut into parts, and clang spends minutes on one of tens of thousands of lines. `pausing.calx` has the limit.
+- `hashCode`, `equals`, `toString`, comparators, `Collector`s, `replaceAll` and `removeIf`, called by the library.
+- A plugin's own stream, reader or class loader, called by the library.
+- Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away.
+
+A blocking HTTP call in one of them is an `IOException` that says to use a scheduled task or a thread, as the server has no call that waits for an answer.

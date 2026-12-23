@@ -1,0 +1,411 @@
+module jrt.properties
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{from_units, give, str_at, units_of}
+import jrt.charsets.{compare_texts}
+import jrt.classes.{DATE, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, NULL_POINTER_EXCEPTION, STRING}
+import jrt.hashtables.{old_init, old_keys}
+import jrt.maps.{init_concurrent_capacity, pairs_of}
+import jrt.object.{new_table, table_get, table_put}
+import jrt.sets.{unmodifiable_set}
+import jrt.streams_io.{drain, println_object, put_bytes, put_units, read_text}
+import jrt.times.{date_init, describe_date}
+import jrt.vm.{Vm}
+
+// `Properties`. Java 25's is a `Hashtable` in name and a `ConcurrentHashMap` in what it does, so its
+// keys come in that one's order. Its one reference is the properties it falls back on.
+
+const DEFAULTS: usize = 0
+
+//@ java/util/Properties.<init>()V
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    try init_concurrent_capacity(mut vm, this, 8)
+}
+
+//@ java/util/Properties.<init>(I)V
+pub fn init_sized(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try init_concurrent_capacity(mut vm, this, capacity)
+}
+
+//@ java/util/Properties.<init>(Ljava/util/Properties;)V
+pub fn init_defaults(vm: mut Vm, this: Ref, defaults: Ref) ! Thrown {
+    try init(mut vm, this)
+    vm.put_r(this, DEFAULTS, defaults)
+}
+
+//@ java/util/Properties.getProperty(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_property(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(key)
+    var at = this
+    while at != NULL {
+        let value = try table_get(mut vm, at, key)
+        if vm.is_a(value, STRING) {
+            return value
+        }
+        at = vm.peek_r(at, DEFAULTS)
+    }
+    return NULL
+}
+
+//@ java/util/Properties.getProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn get_property_or(vm: mut Vm, this: Ref, key: Ref, other: Ref) -> Ref ! Thrown {
+    let value = try get_property(mut vm, this, key)
+    return if value == NULL { other } else { value }
+}
+
+//@ java/util/Properties.setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;
+pub fn set_property(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    // Through the plugin's own `put`, if it has one, as some keep the order things were put in.
+    return try (vm.hooks.map_put)(mut vm, this, key, value)
+}
+
+// Puts everything in `map`, the ones it falls back on first. With `texts`, only what has a text for its
+// key and its value, and without it a key that isn't one is an exception.
+fn gather(vm: mut Vm, this: Ref, map: Ref, texts: bool) ! Thrown {
+    let defaults = try vm.get_r(this, DEFAULTS)
+    if defaults != NULL {
+        try gather(mut vm, defaults, map, texts)
+    }
+    for (key, value) in try pairs_of(mut vm, this) {
+        if texts and not (vm.is_a(key, STRING) and vm.is_a(value, STRING)) {
+            continue
+        }
+        _ = try vm.cast(key, STRING)
+        _ = try table_put(mut vm, map, key, value)
+    }
+}
+
+//@ java/util/Properties.stringPropertyNames()Ljava/util/Set;
+pub fn string_names(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let map = new_table(mut vm, HASH_MAP, false)
+    try gather(mut vm, this, map, true)
+    let keys = try (vm.hooks.key_set)(mut vm, map)
+    return try unmodifiable_set(mut vm, keys)
+}
+
+//@ java/util/Properties.propertyNames()Ljava/util/Enumeration;
+pub fn names(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let map = new_table(mut vm, HASH_MAP, false)
+    old_init(mut vm, map)
+    try gather(mut vm, this, map, false)
+    return try old_keys(mut vm, map)
+}
+
+//@ java/util/Properties.list(Ljava/io/PrintStream;)V
+//@ java/util/Properties.list(Ljava/io/PrintWriter;)V
+pub fn list(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    let title = vm.new_text("-- listing properties --")
+    try println_object(mut vm, to, title)
+    let map = new_table(mut vm, HASH_MAP, false)
+    try gather(mut vm, this, map, false)
+    for (key, value) in try pairs_of(mut vm, map) {
+        var line = units_of(try str_at(vm, key))
+        line.push(0x3D)
+        var shown = units_of(try str_at(vm, value))
+        if shown.len() > 40 {
+            shown.truncate(37)
+            shown.extend([0x2E, 0x2E, 0x2E])
+        }
+        line.extend(shown)
+        let text = give(mut vm, from_units(line))
+        try println_object(mut vm, to, text)
+    }
+}
+
+// Reading a file of them.
+
+const TAB: u16 = 9
+const LINE_FEED: u16 = 10
+const FORM_FEED: u16 = 12
+const CARRIAGE_RETURN: u16 = 13
+const SPACE: u16 = 0x20
+const EXCLAMATION: u16 = 0x21
+const HASH: u16 = 0x23
+const COLON: u16 = 0x3A
+const EQUALS: u16 = 0x3D
+const BACKSLASH: u16 = 0x5C
+
+fn is_blank(c: u16) -> bool {
+    return c == SPACE or c == TAB or c == FORM_FEED
+}
+
+fn is_line_end(c: u16) -> bool {
+    return c == LINE_FEED or c == CARRIAGE_RETURN
+}
+
+// The lines that say something, each with the ones it goes on in. What a backslash means is still to be
+// worked out, except before the end of a line.
+fn logical_lines(units: List<u16>) -> List<List<u16>> {
+    var out: List<List<u16>> = []
+    var i: usize = 0
+    while i < units.len() {
+        while i < units.len() and (is_blank(units[i]) or is_line_end(units[i])) {
+            i += 1
+        }
+        if i < units.len() and (units[i] == HASH or units[i] == EXCLAMATION) {
+            while i < units.len() and not is_line_end(units[i]) {
+                i += 1
+            }
+            continue
+        }
+        var line: List<u16> = []
+        var is_escaped = false
+        while i < units.len() {
+            let c = units[i]
+            i += 1
+            if not is_line_end(c) {
+                line.push(c)
+                is_escaped = c == BACKSLASH and not is_escaped
+                continue
+            }
+            if not is_escaped {
+                break
+            }
+            _ = line.pop()
+            is_escaped = false
+            if c == CARRIAGE_RETURN and i < units.len() and units[i] == LINE_FEED {
+                i += 1
+            }
+            while i < units.len() and is_blank(units[i]) {
+                i += 1
+            }
+        }
+        // A backslash at the very end of the file goes on to nothing.
+        if is_escaped {
+            _ = line.pop()
+        }
+        if not line.is_empty() {
+            out.push(line)
+        }
+    }
+    return out
+}
+
+fn hex_value(c: u16) -> u16? {
+    return match c {
+        0x30..=0x39 => some(c - 0x30),
+        0x41..=0x46 => some(c - 0x41 + 10),
+        0x61..=0x66 => some(c - 0x61 + 10),
+        _ => none,
+    }
+}
+
+// What a part of a line says once its backslashes are worked out, or none for a `\u` without its four
+// digits.
+fn unescaped(units: List<u16>) -> List<u16>? {
+    var out: List<u16> = []
+    var i: usize = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if c != BACKSLASH or i >= units.len() {
+            out.push(c)
+            continue
+        }
+        let d = units[i]
+        i += 1
+        if d != 0x75 {
+            out.push(match d {
+                0x74 => TAB,
+                0x72 => CARRIAGE_RETURN,
+                0x6E => LINE_FEED,
+                0x66 => FORM_FEED,
+                _ => d,
+            })
+            continue
+        }
+        if units.len() - i < 4 {
+            return none
+        }
+        var value: u16 = 0
+        for k in i..i + 4 {
+            let digit = hex_value(units[k]) else return none
+            value = value * 16 + digit
+        }
+        out.push(value)
+        i += 4
+    }
+    return some(out)
+}
+
+/// The keys and values a file of properties has, in its order, or none if it has a `\u` without four
+/// digits after it.
+pub fn read_properties(units: List<u16>) -> List<(List<u16>, List<u16>)>? {
+    var out: List<(List<u16>, List<u16>)> = []
+    for line in logical_lines(units) {
+        var end: usize = 0
+        var is_escaped = false
+        while end < line.len() {
+            let c = line[end]
+            if not is_escaped and (is_blank(c) or c == EQUALS or c == COLON) {
+                break
+            }
+            is_escaped = c == BACKSLASH and not is_escaped
+            end += 1
+        }
+        var from = end
+        while from < line.len() and is_blank(line[from]) {
+            from += 1
+        }
+        if from < line.len() and (line[from] == EQUALS or line[from] == COLON) {
+            from += 1
+            while from < line.len() and is_blank(line[from]) {
+                from += 1
+            }
+        }
+        let key = unescaped(line[..end]) else return none
+        let value = unescaped(line[from..]) else return none
+        out.push((key, value))
+    }
+    return some(out)
+}
+
+fn load_units(vm: mut Vm, this: Ref, units: List<u16>) ! Thrown {
+    let pairs = read_properties(units) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Malformed \\uxxxx encoding.")
+    for (key, value) in pairs {
+        let k = give(mut vm, from_units(key.copy()))
+        let v = give(mut vm, from_units(value.copy()))
+        _ = try (vm.hooks.map_put)(mut vm, this, k, v)
+    }
+}
+
+//@ java/util/Properties.load(Ljava/io/InputStream;)V
+pub fn load_stream(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(this)
+    if stream == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "inStream parameter is null")
+    }
+    let bytes = try drain(mut vm, stream)
+    try load_units(mut vm, this, bytes.map(|b| u16(u8.wrap(b))))
+}
+
+//@ java/util/Properties.load(Ljava/io/Reader;)V
+pub fn load_reader(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
+    try vm.not_null(this)
+    if reader == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "reader parameter is null")
+    }
+    let text = try read_text(mut vm, reader)
+    let held = vm.new_text(text)
+    let units = units_of(try str_at(vm, held))
+    try load_units(mut vm, this, units)
+}
+
+// Writing them.
+
+fn push_text(out: mut List<u16>, text: String) {
+    for b in text.to_bytes() {
+        out.push(u16(b))
+    }
+}
+
+fn push_escape(out: mut List<u16>, c: u16) {
+    push_text(mut out, "\\u{c:04X}")
+}
+
+fn escaped(units: List<u16>, is_key: bool, only_ascii: bool) -> List<u16> {
+    var out: List<u16> = []
+    for (i, c) in units.enumerate() {
+        match c {
+            SPACE => {
+                if is_key or i == 0 {
+                    out.push(BACKSLASH)
+                }
+                out.push(c)
+            },
+            TAB => push_text(mut out, "\\t"),
+            LINE_FEED => push_text(mut out, "\\n"),
+            CARRIAGE_RETURN => push_text(mut out, "\\r"),
+            FORM_FEED => push_text(mut out, "\\f"),
+            EQUALS | COLON | HASH | EXCLAMATION | BACKSLASH => {
+                out.push(BACKSLASH)
+                out.push(c)
+            },
+            _ => {
+                if only_ascii and (c < 0x20 or c > 0x7E) {
+                    push_escape(mut out, c)
+                } else {
+                    out.push(c)
+                }
+            },
+        }
+    }
+    return out
+}
+
+// The comment above them. Each of its lines gets a `#`, unless it begins with one or a `!`.
+fn comment_lines(units: List<u16>) -> List<u16> {
+    var out: List<u16> = [HASH]
+    var i: usize = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if c > 0xFF {
+            push_escape(mut out, c)
+        } else if is_line_end(c) {
+            out.push(LINE_FEED)
+            if c == CARRIAGE_RETURN and i < units.len() and units[i] == LINE_FEED {
+                i += 1
+            }
+            if i >= units.len() or (units[i] != HASH and units[i] != EXCLAMATION) {
+                out.push(HASH)
+            }
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(LINE_FEED)
+    return out
+}
+
+// The whole file: the comment, when it was written, and every property in the order of the keys.
+fn file_units(vm: mut Vm, this: Ref, comments: Ref, only_ascii: bool) -> List<u16> ! Thrown {
+    try vm.not_null(this)
+    var out: List<u16> = []
+    if comments != NULL {
+        out = comment_lines(units_of(try str_at(vm, comments)))
+    }
+    let now = vm.new_object(DATE)
+    date_init(mut vm, now)
+    let date = try describe_date(mut vm, now)
+    out.push(HASH)
+    out.extend(units_of(try str_at(vm, date)))
+    out.push(LINE_FEED)
+    // A plugin's own `entrySet` decides its own order.
+    let is_plain = try vm.class_of(this)
+    var rows: List<(String, List<u16>, List<u16>)> = []
+    for (key, value) in try pairs_of(mut vm, this) {
+        let k = try vm.cast(key, STRING)
+        let v = try vm.cast(value, STRING)
+        rows.push((try vm.text(k), units_of(try str_at(vm, k)), units_of(try str_at(vm, v))))
+    }
+    if vm.classes[usize.wrap(is_plain)].name == "java/util/Properties" {
+        rows.sort_by(|a, b| compare_texts(a.0, b.0).cmp(0))
+    }
+    for (_, key, value) in rows {
+        out.extend(escaped(key, true, only_ascii))
+        out.push(EQUALS)
+        out.extend(escaped(value, false, only_ascii))
+        out.push(LINE_FEED)
+    }
+    return out
+}
+
+//@ java/util/Properties.store(Ljava/io/Writer;Ljava/lang/String;)V
+pub fn store_writer(vm: mut Vm, this: Ref, writer: Ref, comments: Ref) ! Thrown {
+    try vm.not_null(writer)
+    let units = try file_units(mut vm, this, comments, false)
+    try put_units(mut vm, writer, units)
+    try (vm.hooks.flush)(mut vm, writer)
+}
+
+//@ java/util/Properties.store(Ljava/io/OutputStream;Ljava/lang/String;)V
+pub fn store_stream(vm: mut Vm, this: Ref, stream: Ref, comments: Ref) ! Thrown {
+    try vm.not_null(stream)
+    let units = try file_units(mut vm, this, comments, true)
+    try put_bytes(mut vm, stream, units.map(|u| i8.wrap(u)))
+    try (vm.hooks.flush)(mut vm, stream)
+}

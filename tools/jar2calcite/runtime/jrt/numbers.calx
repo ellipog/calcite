@@ -1,0 +1,716 @@
+module jrt.numbers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{byte_box, parse_byte_in, parse_int_in, parse_long_in, parse_short_in, short_box, whole_in}
+import jrt.chars.{sequence, units_of}
+import jrt.classes.{ARITHMETIC_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, NUMBER_FORMAT_EXCEPTION}
+import jrt.lang.{next_down}
+import jrt.object.{box_int, box_long}
+import jrt.system.{get_property}
+import jrt.vm.{Vm}
+
+// What Java's number classes and `Math` do less often: numbers without a sign, bits the other way
+// round, system properties that are numbers, and the exact edges of `double`.
+
+fn bad(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(NUMBER_FORMAT_EXCEPTION, message)
+}
+
+// Bits.
+
+//@ java/lang/Integer.lowestOneBit(I)I
+pub fn lowest_bit_i(v: i32) -> i32 {
+    return v & (0 - v)
+}
+
+//@ java/lang/Long.lowestOneBit(J)J
+pub fn lowest_bit_l(v: i64) -> i64 {
+    return v & (0 - v)
+}
+
+//@ java/lang/Long.highestOneBit(J)J
+pub fn highest_bit_l(v: i64) -> i64 {
+    return if v == 0 { 0 } else { i64.wrap(1u64 << (63 - v.leading_zeros())) }
+}
+
+//@ java/lang/Integer.reverseBytes(I)I
+pub fn reverse_bytes_i(v: i32) -> i32 {
+    return (v << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)
+}
+
+//@ java/lang/Long.reverseBytes(J)J
+pub fn reverse_bytes_l(v: i64) -> i64 {
+    let low = reverse_bytes_i(i32.wrap(v))
+    let high = reverse_bytes_i(i32.wrap(v >>> 32))
+    return (i64(low) << 32) | (i64(high) & 0xFFFFFFFF)
+}
+
+//@ java/lang/Short.reverseBytes(S)S
+pub fn reverse_bytes_s(v: i16) -> i16 {
+    let n = i32(v)
+    return i16.wrap((n << 8) | ((n >> 8) & 0xFF))
+}
+
+//@ java/lang/Integer.reverse(I)I
+pub fn reverse_i(v: i32) -> i32 {
+    var n = v
+    n = ((n & 0x55555555) << 1) | ((n >>> 1) & 0x55555555)
+    n = ((n & 0x33333333) << 2) | ((n >>> 2) & 0x33333333)
+    n = ((n & 0x0F0F0F0F) << 4) | ((n >>> 4) & 0x0F0F0F0F)
+    return reverse_bytes_i(n)
+}
+
+//@ java/lang/Long.reverse(J)J
+pub fn reverse_l(v: i64) -> i64 {
+    let low = reverse_i(i32.wrap(v))
+    let high = reverse_i(i32.wrap(v >>> 32))
+    return (i64(low) << 32) | (i64(high) & 0xFFFFFFFF)
+}
+
+// Numbers without a sign.
+
+//@ java/lang/Integer.divideUnsigned(II)I
+pub fn divide_unsigned_i(a: i32, b: i32) -> i32 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return i32.wrap(u32.wrap(a) / u32.wrap(b))
+}
+
+//@ java/lang/Integer.remainderUnsigned(II)I
+pub fn remainder_unsigned_i(a: i32, b: i32) -> i32 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return i32.wrap(u32.wrap(a) % u32.wrap(b))
+}
+
+//@ java/lang/Long.divideUnsigned(JJ)J
+pub fn divide_unsigned_l(a: i64, b: i64) -> i64 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return i64.wrap(u64.wrap(a) / u64.wrap(b))
+}
+
+//@ java/lang/Long.remainderUnsigned(JJ)J
+pub fn remainder_unsigned_l(a: i64, b: i64) -> i64 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return i64.wrap(u64.wrap(a) % u64.wrap(b))
+}
+
+//@ java/lang/Short.compareUnsigned(SS)I
+pub fn compare_unsigned_s(a: i16, b: i16) -> i32 {
+    return (i32(a) & 0xFFFF) - (i32(b) & 0xFFFF)
+}
+
+//@ java/lang/Byte.compareUnsigned(BB)I
+pub fn compare_unsigned_b(a: i8, b: i8) -> i32 {
+    return (i32(a) & 0xFF) - (i32(b) & 0xFF)
+}
+
+//@ java/lang/Short.toUnsignedLong(S)J
+pub fn unsigned_long_s(v: i16) -> i64 {
+    return i64(v) & 0xFFFF
+}
+
+//@ java/lang/Byte.toUnsignedLong(B)J
+pub fn unsigned_long_b(v: i8) -> i64 {
+    return i64(v) & 0xFF
+}
+
+//@ java/lang/Short.hashCode(S)I
+pub fn hash_s(v: i16) -> i32 {
+    return i32(v)
+}
+
+//@ java/lang/Byte.hashCode(B)I
+pub fn hash_b(v: i8) -> i32 {
+    return i32(v)
+}
+
+fn unsigned_text(value: u64, radix: i32) -> String {
+    let base = u64.wrap(if radix < 2 or radix > 36 { 10 } else { radix })
+    var digits: List<u8> = []
+    var left = value
+    loop {
+        let d = u8.wrap(left % base)
+        digits.push(if d < 10 { b'0' + d } else { b'a' + d - 10 })
+        left = left / base
+        if left == 0 {
+            break
+        }
+    }
+    digits.reverse()
+    return String.from_utf8(digits) ?? String()
+}
+
+//@ java/lang/Integer.toUnsignedString(II)Ljava/lang/String;
+pub fn unsigned_text_i(vm: mut Vm, v: i32, radix: i32) -> Ref {
+    return vm.new_text(unsigned_text(u64.wrap(i64(v) & 0xFFFFFFFF), radix))
+}
+
+//@ java/lang/Long.toUnsignedString(JI)Ljava/lang/String;
+pub fn unsigned_text_l(vm: mut Vm, v: i64, radix: i32) -> Ref {
+    return vm.new_text(unsigned_text(u64.wrap(v), radix))
+}
+
+//@ java/lang/Long.toOctalString(J)Ljava/lang/String;
+pub fn octal_l(vm: mut Vm, v: i64) -> Ref {
+    return vm.new_text(unsigned_text(u64.wrap(v), 8))
+}
+
+// Reads digits with no sign, or nothing if they aren't, or `(0, true)` if there are too many.
+fn read_unsigned(text: String, radix: i32) -> (u64, bool)? {
+    var value: u64 = 0
+    var is_over = false
+    var digits = 0
+    for r in text.runes() {
+        let d = whole_in("{r}", radix, 0, 35) else return none
+        digits += 1
+        if is_over {
+            continue
+        }
+        if let more = value.checked_mul(u64.wrap(radix)) {
+            if let next = more.checked_add(u64.wrap(d)) {
+                value = next
+                continue
+            }
+        }
+        is_over = true
+    }
+    return if digits == 0 { none } else { some((value, is_over)) }
+}
+
+fn parse_unsigned(vm: mut Vm, s: Ref, radix: i32, most: u64, kind: str) -> i64 ! Thrown {
+    if s == NULL {
+        fail bad(mut vm, "Cannot parse null string: null")
+    }
+    let given = try vm.text(s)
+    if given.starts_with("-") {
+        fail bad(mut vm, "Illegal leading minus sign on unsigned string {given}.")
+    }
+    // The radix is checked where a signed number is read.
+    if radix < 2 or radix > 36 {
+        return try parse_long_in(mut vm, s, radix)
+    }
+    let text = if given.starts_with("+") { given[1..].copy() } else { given.copy() }
+    let (value, is_over) = read_unsigned(text, radix) else {
+        let under = if radix == 10 { String() } else { " under radix {radix}" }
+        fail bad(mut vm, "For input string: \"{given}\"{under}")
+    }
+    if is_over or value > most {
+        fail bad(mut vm, "String value {given} exceeds range of unsigned {kind}.")
+    }
+    return i64.wrap(value)
+}
+
+//@ java/lang/Integer.parseUnsignedInt(Ljava/lang/String;)I
+pub fn parse_unsigned_int(vm: mut Vm, s: Ref) -> i32 ! Thrown {
+    return try parse_unsigned_int_in(mut vm, s, 10)
+}
+
+//@ java/lang/Integer.parseUnsignedInt(Ljava/lang/String;I)I
+pub fn parse_unsigned_int_in(vm: mut Vm, s: Ref, radix: i32) -> i32 ! Thrown {
+    return i32.wrap(try parse_unsigned(mut vm, s, radix, 0xFFFFFFFF, "int"))
+}
+
+//@ java/lang/Long.parseUnsignedLong(Ljava/lang/String;)J
+pub fn parse_unsigned_long(vm: mut Vm, s: Ref) -> i64 ! Thrown {
+    return try parse_unsigned_long_in(mut vm, s, 10)
+}
+
+//@ java/lang/Long.parseUnsignedLong(Ljava/lang/String;I)J
+pub fn parse_unsigned_long_in(vm: mut Vm, s: Ref, radix: i32) -> i64 ! Thrown {
+    return try parse_unsigned(mut vm, s, radix, u64.MAX, "long")
+}
+
+// Reading a part of a text.
+
+fn parse_part(vm: mut Vm, s: Ref, from: i32, to: i32, radix: i32, low: i64, high: i64) -> i64 ! Thrown {
+    let units = units_of(try sequence(mut vm, s))
+    let n = i32.wrap(units.len())
+    if from < 0 or from > to or to > n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {to}) out of bounds for length {n}")
+    }
+    if radix < 2 {
+        fail bad(mut vm, "radix {radix} less than Character.MIN_RADIX")
+    }
+    if radix > 36 {
+        fail bad(mut vm, "radix {radix} greater than Character.MAX_RADIX")
+    }
+    if from == to {
+        fail bad(mut vm, "")
+    }
+    var text = String()
+    for u in units[usize.wrap(from)..usize.wrap(to)] {
+        text.push(rune.try_from(u) ?? '?')
+    }
+    if let v = whole_in(text, radix, low, high) {
+        return v
+    }
+    // Java says where it stopped: at the first character that's no digit, or that's one too many.
+    var at = 0
+    var read = String()
+    for r in text.runes() {
+        read.push(r)
+        let is_sign = at == 0 and (r == '-' or r == '+') and to - from > 1
+        if not is_sign and whole_in(read, radix, low, high) == none {
+            break
+        }
+        at += 1
+    }
+    fail bad(mut vm, "Error at index {at} in: \"{text}\"")
+}
+
+//@ java/lang/Integer.parseInt(Ljava/lang/CharSequence;III)I
+pub fn parse_int_part(vm: mut Vm, s: Ref, from: i32, to: i32, radix: i32) -> i32 ! Thrown {
+    return i32.wrap(try parse_part(mut vm, s, from, to, radix, i64(i32.MIN), i64(i32.MAX)))
+}
+
+//@ java/lang/Long.parseLong(Ljava/lang/CharSequence;III)J
+pub fn parse_long_part(vm: mut Vm, s: Ref, from: i32, to: i32, radix: i32) -> i64 ! Thrown {
+    return try parse_part(mut vm, s, from, to, radix, i64.MIN, i64.MAX)
+}
+
+// `decode`, which reads `0x`, `#` and `0` in front as Java's own code does.
+
+fn undecorated(vm: mut Vm, s: Ref) -> (Ref, i32) ! Thrown {
+    let text = try vm.text(s)
+    if text.is_empty() {
+        fail bad(mut vm, "Zero length string")
+    }
+    let is_negative = text.starts_with("-")
+    var rest = if is_negative or text.starts_with("+") { text[1..].copy() } else { text.copy() }
+    var radix = 10
+    if rest.starts_with("0x") or rest.starts_with("0X") {
+        rest = rest[2..].copy()
+        radix = 16
+    } else if rest.starts_with("#") {
+        rest = rest[1..].copy()
+        radix = 16
+    } else if rest.starts_with("0") and rest.len() > 1 {
+        rest = rest[1..].copy()
+        radix = 8
+    }
+    if rest.starts_with("-") or rest.starts_with("+") {
+        fail bad(mut vm, "Sign character in wrong position")
+    }
+    let whole = vm.new_text(if is_negative { "-{rest}" } else { rest })
+    return (whole, radix)
+}
+
+//@ java/lang/Integer.decode(Ljava/lang/String;)Ljava/lang/Integer;
+pub fn decode_int(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let (text, radix) = try undecorated(mut vm, s)
+    let v = try parse_int_in(mut vm, text, radix)
+    return box_int(mut vm, v)
+}
+
+//@ java/lang/Long.decode(Ljava/lang/String;)Ljava/lang/Long;
+pub fn decode_long(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let (text, radix) = try undecorated(mut vm, s)
+    let v = try parse_long_in(mut vm, text, radix)
+    return box_long(mut vm, v)
+}
+
+fn decode_small(vm: mut Vm, s: Ref, low: i32, high: i32) -> i32 ! Thrown {
+    let (text, radix) = try undecorated(mut vm, s)
+    let v = try parse_int_in(mut vm, text, radix)
+    if v < low or v > high {
+        let given = try vm.text(s)
+        fail bad(mut vm, "Value {v} out of range from input {given}")
+    }
+    return v
+}
+
+//@ java/lang/Short.decode(Ljava/lang/String;)Ljava/lang/Short;
+pub fn decode_short(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let v = try decode_small(mut vm, s, -32768, 32767)
+    return short_box(mut vm, i16.wrap(v))
+}
+
+//@ java/lang/Byte.decode(Ljava/lang/String;)Ljava/lang/Byte;
+pub fn decode_byte(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let v = try decode_small(mut vm, s, -128, 127)
+    return byte_box(mut vm, i8.wrap(v))
+}
+
+//@ java/lang/Long.valueOf(Ljava/lang/String;I)Ljava/lang/Long;
+pub fn long_from_in(vm: mut Vm, s: Ref, radix: i32) -> Ref ! Thrown {
+    let v = try parse_long_in(mut vm, s, radix)
+    return box_long(mut vm, v)
+}
+
+//@ java/lang/Short.valueOf(Ljava/lang/String;I)Ljava/lang/Short;
+pub fn short_from_in(vm: mut Vm, s: Ref, radix: i32) -> Ref ! Thrown {
+    let v = try parse_short_in(mut vm, s, radix)
+    return short_box(mut vm, v)
+}
+
+//@ java/lang/Byte.valueOf(Ljava/lang/String;I)Ljava/lang/Byte;
+pub fn byte_from_in(vm: mut Vm, s: Ref, radix: i32) -> Ref ! Thrown {
+    let v = try parse_byte_in(mut vm, s, radix)
+    return byte_box(mut vm, v)
+}
+
+// System properties that are something else than text. A name that can't be one counts as not set.
+
+fn setting(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL or (try vm.text(name)).is_empty() {
+        return NULL
+    }
+    return try get_property(mut vm, name)
+}
+
+//@ java/lang/Boolean.getBoolean(Ljava/lang/String;)Z
+pub fn bool_setting(vm: mut Vm, name: Ref) -> bool ! Thrown {
+    let v = try setting(mut vm, name)
+    return v != NULL and (try vm.text(v)).to_lower_root() == "true"
+}
+
+//@ java/lang/Integer.getInteger(Ljava/lang/String;Ljava/lang/Integer;)Ljava/lang/Integer;
+pub fn int_setting_or(vm: mut Vm, name: Ref, other: Ref) -> Ref ! Thrown {
+    let v = try setting(mut vm, name)
+    if v == NULL {
+        return other
+    }
+    // One that isn't a number counts as not set.
+    return match decode_int(mut vm, v) {
+        ok(n) => n,
+        err(_) => other,
+    }
+}
+
+//@ java/lang/Integer.getInteger(Ljava/lang/String;)Ljava/lang/Integer;
+pub fn int_setting(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try int_setting_or(mut vm, name, NULL)
+}
+
+//@ java/lang/Integer.getInteger(Ljava/lang/String;I)Ljava/lang/Integer;
+pub fn int_setting_or_int(vm: mut Vm, name: Ref, other: i32) -> Ref ! Thrown {
+    let v = try int_setting(mut vm, name)
+    return if v == NULL { box_int(mut vm, other) } else { v }
+}
+
+//@ java/lang/Long.getLong(Ljava/lang/String;Ljava/lang/Long;)Ljava/lang/Long;
+pub fn long_setting_or(vm: mut Vm, name: Ref, other: Ref) -> Ref ! Thrown {
+    let v = try setting(mut vm, name)
+    if v == NULL {
+        return other
+    }
+    return match decode_long(mut vm, v) {
+        ok(n) => n,
+        err(_) => other,
+    }
+}
+
+//@ java/lang/Long.getLong(Ljava/lang/String;)Ljava/lang/Long;
+pub fn long_setting(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try long_setting_or(mut vm, name, NULL)
+}
+
+//@ java/lang/Long.getLong(Ljava/lang/String;J)Ljava/lang/Long;
+pub fn long_setting_or_long(vm: mut Vm, name: Ref, other: i64) -> Ref ! Thrown {
+    let v = try long_setting(mut vm, name)
+    return if v == NULL { box_long(mut vm, other) } else { v }
+}
+
+// The rest of `Math` and `StrictMath`.
+
+fn overflow(vm: mut Vm, of: str) -> Thrown {
+    return vm.raise(ARITHMETIC_EXCEPTION, "{of} overflow")
+}
+
+//@ java/lang/Math.negateExact(I)I
+//@ java/lang/StrictMath.negateExact(I)I
+pub fn negate_exact_i(vm: mut Vm, v: i32) -> i32 ! Thrown {
+    if v == i32.MIN {
+        fail overflow(mut vm, "integer")
+    }
+    return -v
+}
+
+//@ java/lang/Math.negateExact(J)J
+//@ java/lang/StrictMath.negateExact(J)J
+pub fn negate_exact_l(vm: mut Vm, v: i64) -> i64 ! Thrown {
+    if v == i64.MIN {
+        fail overflow(mut vm, "long")
+    }
+    return -v
+}
+
+//@ java/lang/Math.incrementExact(I)I
+//@ java/lang/StrictMath.incrementExact(I)I
+pub fn increment_exact_i(vm: mut Vm, v: i32) -> i32 ! Thrown {
+    if v == i32.MAX {
+        fail overflow(mut vm, "integer")
+    }
+    return v + 1
+}
+
+//@ java/lang/Math.incrementExact(J)J
+//@ java/lang/StrictMath.incrementExact(J)J
+pub fn increment_exact_l(vm: mut Vm, v: i64) -> i64 ! Thrown {
+    if v == i64.MAX {
+        fail overflow(mut vm, "long")
+    }
+    return v + 1
+}
+
+//@ java/lang/Math.decrementExact(I)I
+//@ java/lang/StrictMath.decrementExact(I)I
+pub fn decrement_exact_i(vm: mut Vm, v: i32) -> i32 ! Thrown {
+    if v == i32.MIN {
+        fail overflow(mut vm, "integer")
+    }
+    return v - 1
+}
+
+//@ java/lang/Math.decrementExact(J)J
+//@ java/lang/StrictMath.decrementExact(J)J
+pub fn decrement_exact_l(vm: mut Vm, v: i64) -> i64 ! Thrown {
+    if v == i64.MIN {
+        fail overflow(mut vm, "long")
+    }
+    return v - 1
+}
+
+//@ java/lang/Math.absExact(I)I
+//@ java/lang/StrictMath.absExact(I)I
+pub fn abs_exact_i(vm: mut Vm, v: i32) -> i32 ! Thrown {
+    if v == i32.MIN {
+        fail vm.raise(ARITHMETIC_EXCEPTION, "Overflow to represent absolute value of Integer.MIN_VALUE")
+    }
+    return v.abs()
+}
+
+//@ java/lang/Math.absExact(J)J
+//@ java/lang/StrictMath.absExact(J)J
+pub fn abs_exact_l(vm: mut Vm, v: i64) -> i64 ! Thrown {
+    if v == i64.MIN {
+        fail vm.raise(ARITHMETIC_EXCEPTION, "Overflow to represent absolute value of Long.MIN_VALUE")
+    }
+    return v.abs()
+}
+
+//@ java/lang/Math.multiplyExact(JI)J
+//@ java/lang/StrictMath.multiplyExact(JI)J
+pub fn multiply_exact_li(vm: mut Vm, a: i64, b: i32) -> i64 ! Thrown {
+    let v = a.checked_mul(i64(b)) else fail overflow(mut vm, "long")
+    return v
+}
+
+//@ java/lang/Math.multiplyFull(II)J
+//@ java/lang/StrictMath.multiplyFull(II)J
+pub fn multiply_full(a: i32, b: i32) -> i64 {
+    return i64(a) * i64(b)
+}
+
+// The high half of the 128 bits that `a * b` has, without a sign.
+fn high_half(a: i64, b: i64) -> i64 {
+    let a_low = a & 0xFFFFFFFF
+    let a_high = a >>> 32
+    let b_low = b & 0xFFFFFFFF
+    let b_high = b >>> 32
+    let middle = a_high * b_low + ((a_low * b_low) >>> 32)
+    let other = (middle & 0xFFFFFFFF) + a_low * b_high
+    return a_high * b_high + (middle >>> 32) + (other >>> 32)
+}
+
+//@ java/lang/Math.multiplyHigh(JJ)J
+//@ java/lang/StrictMath.multiplyHigh(JJ)J
+pub fn multiply_high(a: i64, b: i64) -> i64 {
+    return high_half(a, b) - ((a >> 63) & b) - ((b >> 63) & a)
+}
+
+//@ java/lang/Math.unsignedMultiplyHigh(JJ)J
+//@ java/lang/StrictMath.unsignedMultiplyHigh(JJ)J
+pub fn multiply_high_unsigned(a: i64, b: i64) -> i64 {
+    return high_half(a, b)
+}
+
+//@ java/lang/Math.floorDiv(JI)J
+//@ java/lang/StrictMath.floorDiv(JI)J
+pub fn floor_div_li(a: i64, b: i32) -> i64 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return a.floor_div(i64(b))
+}
+
+//@ java/lang/Math.ceilDiv(II)I
+//@ java/lang/StrictMath.ceilDiv(II)I
+pub fn ceil_div_i(a: i32, b: i32) -> i32 ! Thrown {
+    return i32.wrap(try ceil_div_l(i64(a), i64(b)))
+}
+
+//@ java/lang/Math.ceilDiv(JI)J
+//@ java/lang/StrictMath.ceilDiv(JI)J
+pub fn ceil_div_li(a: i64, b: i32) -> i64 ! Thrown {
+    return try ceil_div_l(a, i64(b))
+}
+
+//@ java/lang/Math.ceilDiv(JJ)J
+//@ java/lang/StrictMath.ceilDiv(JJ)J
+pub fn ceil_div_l(a: i64, b: i64) -> i64 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    let down = a.floor_div(b)
+    return if a.floor_mod(b) == 0 { down } else { down + 1 }
+}
+
+//@ java/lang/Math.ceilMod(II)I
+//@ java/lang/StrictMath.ceilMod(II)I
+pub fn ceil_mod_i(a: i32, b: i32) -> i32 ! Thrown {
+    return i32.wrap(i64(a) - (try ceil_div_l(i64(a), i64(b))) * i64(b))
+}
+
+//@ java/lang/Math.getExponent(D)I
+//@ java/lang/StrictMath.getExponent(D)I
+pub fn exponent_d(v: f64) -> i32 {
+    return i32.wrap((v.to_bits() >> 52) & 0x7FF) - 1023
+}
+
+//@ java/lang/Math.getExponent(F)I
+//@ java/lang/StrictMath.getExponent(F)I
+pub fn exponent_f(v: f32) -> i32 {
+    return i32.wrap((v.to_bits() >> 23) & 0xFF) - 127
+}
+
+//@ java/lang/Math.nextUp(D)D
+//@ java/lang/StrictMath.nextUp(D)D
+pub fn next_up(v: f64) -> f64 {
+    return -next_down(-v)
+}
+
+//@ java/lang/Math.nextUp(F)F
+//@ java/lang/StrictMath.nextUp(F)F
+pub fn next_up_f(v: f32) -> f32 {
+    if v.is_nan() or v == f32.INFINITY {
+        return v
+    }
+    if v == 0.0 {
+        return f32.from_bits(1)
+    }
+    return if v > 0.0 { f32.from_bits(v.to_bits() + 1) } else { f32.from_bits(v.to_bits() - 1) }
+}
+
+//@ java/lang/Math.nextDown(F)F
+//@ java/lang/StrictMath.nextDown(F)F
+pub fn next_down_f(v: f32) -> f32 {
+    return -next_up_f(-v)
+}
+
+//@ java/lang/Math.nextAfter(DD)D
+//@ java/lang/StrictMath.nextAfter(DD)D
+pub fn next_after(v: f64, to: f64) -> f64 {
+    if v.is_nan() or to.is_nan() {
+        return f64.NAN
+    }
+    return if to == v { to } else if to > v { next_up(v) } else { next_down(v) }
+}
+
+//@ java/lang/Math.ulp(D)D
+//@ java/lang/StrictMath.ulp(D)D
+pub fn ulp_d(v: f64) -> f64 {
+    let size = v.abs()
+    if v.is_nan() or v.is_infinite() {
+        return size
+    }
+    return if size == f64.MAX { size - next_down(size) } else { next_up(size) - size }
+}
+
+//@ java/lang/Math.ulp(F)F
+//@ java/lang/StrictMath.ulp(F)F
+pub fn ulp_f(v: f32) -> f32 {
+    let size = v.abs()
+    if v.is_nan() or v.is_infinite() {
+        return size
+    }
+    return if size == f32.MAX { size - next_down_f(size) } else { next_up_f(size) - size }
+}
+
+//@ java/lang/Math.copySign(FF)F
+//@ java/lang/StrictMath.copySign(FF)F
+pub fn copy_sign_f(size: f32, sign: f32) -> f32 {
+    return f32.from_bits((size.to_bits() & 0x7FFFFFFF) | (sign.to_bits() & 0x80000000))
+}
+
+//@ java/lang/Math.scalb(DI)D
+//@ java/lang/StrictMath.scalb(DI)D
+pub fn scalb_d(v: f64, by: i32) -> f64 {
+    // Steps that are powers of two themselves, so only the last one can round.
+    var left = if by > 2200 { 2200 } else if by < -2200 { -2200 } else { by }
+    var out = v
+    while left > 1000 {
+        out = out * f64.from_bits(0x7E70000000000000)
+        left -= 1000
+    }
+    while left < -900 {
+        // One that ends below the smallest normal number is brought there in one go.
+        let step = if left < -1800 { -900 } else { left + 900 }
+        if step == 0 {
+            break
+        }
+        out = out * f64.from_bits(u64.wrap(i64(step + 1023) << 52))
+        left -= step
+    }
+    return out * f64.from_bits(u64.wrap(i64(left + 1023) << 52))
+}
+
+//@ java/lang/Math.scalb(FI)F
+//@ java/lang/StrictMath.scalb(FI)F
+pub fn scalb_f(v: f32, by: i32) -> f32 {
+    let near = if by > 400 { 400 } else if by < -400 { -400 } else { by }
+    return f32.nearest(scalb_d(f64(v), near))
+}
+
+//@ java/lang/Math.fma(FFF)F
+//@ java/lang/StrictMath.fma(FFF)F
+pub fn fma_f(a: f32, b: f32, c: f32) -> f32 {
+    // The product is exact as a `double`. The sum is rounded to odd first, so rounding it again to a
+    // `float` comes out as if it had been done once.
+    let product = f64(a) * f64(b)
+    let sum = product + f64(c)
+    if sum.is_nan() or sum.is_infinite() {
+        return f32.nearest(sum)
+    }
+    let back = sum - product
+    let lost = (product - (sum - back)) + (f64(c) - back)
+    if lost == 0.0 or sum.to_bits() & 1 != 0 {
+        return f32.nearest(sum)
+    }
+    return f32.nearest(if lost > 0.0 { next_up(sum) } else { next_down(sum) })
+}
+
+//@ java/lang/Math.IEEEremainder(DD)D
+//@ java/lang/StrictMath.IEEEremainder(DD)D
+pub fn ieee_remainder(v: f64, by: f64) -> f64 {
+    let size = by.abs()
+    if v.is_nan() or by.is_nan() or v.is_infinite() or by == 0.0 {
+        return f64.NAN
+    }
+    if by.is_infinite() {
+        return v
+    }
+    // What's left past an even number of times, then to the nearest one.
+    var left = if size <= f64.MAX / 2.0 { (v % (size * 2.0)).abs() } else { v.abs() }
+    if size < 4.5e-308 {
+        if left + left > size {
+            left -= size
+            if left + left >= size {
+                left -= size
+            }
+        }
+    } else if left > size * 0.5 {
+        left -= size
+        if left >= size * 0.5 {
+            left -= size
+        }
+    }
+    return if v.to_bits() >> 63 != 0 { -left } else { left }
+}

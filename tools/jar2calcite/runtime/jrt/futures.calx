@@ -1,0 +1,1132 @@
+module jrt.futures
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CANCELLATION_EXCEPTION, COMPLETABLE_FUTURE, COMPLETION, COMPLETION_EXCEPTION, DELAYED_EXECUTOR, DELAYED_SUBMIT, DELAYER, EXECUTION_EXCEPTION, ILLEGAL_STATE_EXCEPTION, TIMEOUT_EXCEPTION}
+import jrt.jobs.{IS_DAEMON, NEVER, after_nanos, new_thread, pause, room, until}
+import jrt.object.{describe, text_of}
+import jrt.pools.{common_pool, execute, future_state_named}
+import jrt.throwable.{add_suppressed, caused_by}
+import jrt.times.{unit_nanos}
+import jrt.vm.{CAUSE, Vm, Want}
+import jrt.waits.{COMPLETION_FRAME, FINISH_FRAME, THEN_FRAME}
+
+// `CompletableFuture`. What waits for one is a list of `Completion`s, the last added first, which is
+// the order Java runs them in.
+
+const VALUE: usize = 0
+const ERROR: usize = 1
+const WAITING: usize = 2
+const NOT_YET: i32 = 0
+const COMPLETED: i32 = 1
+const FAILED: i32 = 2
+
+const FUNCTION: usize = 0
+const SOURCE: usize = 1
+const TARGET: usize = 2
+const OTHER: usize = 3
+const EXECUTOR: usize = 4
+const KIND: usize = 0
+const IS_ASYNC: usize = 1
+const HAS_STARTED: usize = 2
+
+const APPLY: i32 = 0
+const ACCEPT: i32 = 1
+const RUN: i32 = 2
+const COMPOSE: i32 = 3
+const COMBINE: i32 = 4
+const ACCEPT_BOTH: i32 = 5
+const RUN_BOTH: i32 = 6
+const HANDLE: i32 = 7
+const WHEN: i32 = 8
+const RESCUE: i32 = 9
+const RELAY: i32 = 10
+const ALL_OF: i32 = 11
+const ANY_OF: i32 = 12
+const SUPPLY: i32 = 13
+const RUN_NEW: i32 = 14
+const TIME_OUT: i32 = 15
+const FALL_BACK: i32 = 16
+/// `applyToEither` and its kind, which become `APPLY` and so on once one of the two is there.
+const EITHER: i32 = 20
+const APPLY_EITHER: i32 = 20
+const ACCEPT_EITHER: i32 = 21
+const RUN_EITHER: i32 = 22
+const RESCUE_COMPOSE: i32 = 23
+
+/// One that isn't completed, for the rest of the library to complete with `complete` or
+/// `complete_with_error`.
+pub fn new_future(vm: mut Vm) -> Ref {
+    let f = vm.new_object(COMPLETABLE_FUTURE)
+    future_init(mut vm, f)
+    return f
+}
+
+//@ java/util/concurrent/CompletableFuture.<init>()V
+pub fn future_init(vm: mut Vm, this: Ref) {
+    let waiting = vm.new_list([])
+    vm.put_r(this, WAITING, waiting)
+}
+
+fn is_ready(vm: Vm, f: Ref) -> bool {
+    return vm.peek_i(f, 0) != NOT_YET
+}
+
+fn set_value(vm: mut Vm, f: Ref, value: Ref) {
+    if not is_ready(vm, f) {
+        vm.put_r(f, VALUE, value)
+        vm.put_i(f, 0, COMPLETED)
+    }
+}
+
+fn set_error(vm: mut Vm, f: Ref, error: Ref) {
+    if not is_ready(vm, f) {
+        vm.put_r(f, ERROR, error)
+        vm.put_i(f, 0, FAILED)
+    }
+}
+
+// A failure that comes from another future or a function is wrapped, once.
+fn set_wrapped(vm: mut Vm, f: Ref, error: Ref) ! Thrown {
+    let wrapped = if vm.is_a(error, COMPLETION_EXCEPTION) { error } else { try caused_by(mut vm, COMPLETION_EXCEPTION, error) }
+    set_error(mut vm, f, wrapped)
+}
+
+fn relay(vm: mut Vm, from: Ref, to: Ref) ! Thrown {
+    let value = vm.peek_r(from, VALUE)
+    let error = vm.peek_r(from, ERROR)
+    if vm.peek_i(from, 0) == FAILED {
+        try set_wrapped(mut vm, to, error)
+    } else {
+        set_value(mut vm, to, value)
+    }
+}
+
+fn push_waiting(vm: mut Vm, f: Ref, c: Ref) ! Thrown {
+    let list = vm.peek_r(f, WAITING)
+    try vm.list_room(list, 1)
+    // About what it takes with its future, which counts once memory is short.
+    try vm.need(1, 200)
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+        xs.list.push(c)
+    }
+}
+
+// The last one added, and whether there are more.
+fn pop_waiting(vm: mut Vm, f: Ref) -> (Ref, bool) {
+    let list = vm.peek_r(f, WAITING)
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+        let last = xs.list.pop() ?? NULL
+        return (last, not xs.list.is_empty())
+    }
+    return (NULL, false)
+}
+
+// Runs what waits for `f`, and what waits for that. What waits for a later future moves to the list
+// of the first, all but the last of it, so a long chain doesn't call itself deeper and deeper. Its
+// frame has the one it was at.
+//~ pausable
+fn finish(vm: mut Vm, f: Ref) ! Thrown {
+    var at = f
+    var going_on = NULL
+    let since = vm.began()
+    if let frame = vm.back_to(FINISH_FRAME) {
+        going_on = frame.refs[0]
+    }
+    loop {
+        if vm.is_full() {
+            vm.clean(since, [at])
+        }
+        var next = going_on
+        going_on = NULL
+        if next == NULL {
+            let (popped, has_more) = pop_waiting(mut vm, at)
+            next = popped
+            if next == NULL {
+                if at == f {
+                    return
+                }
+                at = f
+                continue
+            }
+            if at != f and has_more {
+                try push_waiting(mut vm, f, next)
+                continue
+            }
+        }
+        match fire(mut vm, next) {
+            ok(done) => at = if done == NULL { f } else { done },
+            err(e) => fail vm.leave(e, FINISH_FRAME, [next], []),
+        }
+    }
+}
+
+fn is_all_ready(vm: Vm, c: Ref) -> bool ! Thrown {
+    match vm.peek_i(c, KIND) {
+        SUPPLY | RUN_NEW | TIME_OUT | FALL_BACK => return true,
+        ALL_OF => {
+            let all = vm.peek_r(c, OTHER)
+            for i in 0..try vm.array_length(all) {
+                if not is_ready(vm, try vm.load_r(all, i)) {
+                    return false
+                }
+            }
+            return true
+        },
+        APPLY_EITHER | ACCEPT_EITHER | RUN_EITHER => return is_ready(vm, vm.peek_r(c, SOURCE)) or is_ready(vm, vm.peek_r(c, OTHER)),
+        _ => {
+            let other = vm.peek_r(c, OTHER)
+            return is_ready(vm, vm.peek_r(c, SOURCE)) and (other == NULL or is_ready(vm, other))
+        },
+    }
+}
+
+// Does what `c` waits to do, if it can. The future it completed, or null if there's none yet.
+//~ pausable
+fn fire(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    if not vm.goes_on() {
+        if vm.peek_i(c, HAS_STARTED) == 1 or not try is_all_ready(vm, c) {
+            return NULL
+        }
+        vm.put_i(c, HAS_STARTED, 1)
+        let kind = vm.peek_i(c, KIND)
+        if kind >= EITHER and kind <= RUN_EITHER {
+            // It only needs the one that's there.
+            let other = vm.peek_r(c, OTHER)
+            if not is_ready(vm, vm.peek_r(c, SOURCE)) {
+                vm.put_r(c, SOURCE, other)
+            }
+            vm.put_r(c, OTHER, NULL)
+            vm.put_i(c, KIND, kind - EITHER)
+        }
+    }
+    if vm.peek_i(c, IS_ASYNC) == 1 and not skips(vm, c) {
+        let executor = vm.peek_r(c, EXECUTOR)
+        try launch(mut vm, executor, c)
+        return NULL
+    }
+    try step(mut vm, c)
+    let target = vm.peek_r(c, TARGET)
+    return if is_ready(vm, target) { target } else { NULL }
+}
+
+// Whether the function isn't called, since a future it needs failed, or it's for a failure and there's none.
+fn skips(vm: Vm, c: Ref) -> bool {
+    let source = vm.peek_r(c, SOURCE)
+    let has_failed = source != NULL and vm.peek_i(source, 0) == FAILED
+    let other = vm.peek_r(c, OTHER)
+    return match vm.peek_i(c, KIND) {
+        APPLY | ACCEPT | RUN | COMPOSE => has_failed,
+        COMBINE | ACCEPT_BOTH | RUN_BOTH => has_failed or vm.peek_i(other, 0) == FAILED,
+        RESCUE | RESCUE_COMPOSE => not has_failed,
+        _ => false,
+    }
+}
+
+// An executor such as `Runnable::run` does the work before it returns.
+//~ pausable
+fn launch(vm: mut Vm, executor: Ref, c: Ref) ! Thrown {
+    if executor == NULL {
+        let pool = common_pool(mut vm)
+        try execute(mut vm, pool, c)
+    } else {
+        try (vm.pausable.execute)(mut vm, executor, c)
+    }
+}
+
+/// What a `Completion` runs on another thread.
+//@ java/util/concurrent/CompletableFuture$Completion.run()V
+//~ pausable
+pub fn completion_run(vm: mut Vm, this: Ref) ! Thrown {
+    let is_past_step = vm.back_to(COMPLETION_FRAME) != none
+    if not is_past_step {
+        try step(mut vm, this)
+    }
+    let target = try vm.get_r(this, TARGET)
+    if is_past_step or is_ready(vm, target) {
+        if let err(e) = finish(mut vm, target) {
+            fail vm.leave(e, COMPLETION_FRAME, [], [])
+        }
+    }
+}
+
+// Completes `target` once all of `futures` are, with the first failure among them if there's one.
+fn settle_all(vm: mut Vm, futures: Ref, target: Ref) ! Thrown {
+    for i in 0..try vm.array_length(futures) {
+        let each = try vm.load_r(futures, i)
+        if vm.peek_i(each, 0) == FAILED {
+            try relay(mut vm, each, target)
+            return
+        }
+    }
+    set_value(mut vm, target, NULL)
+}
+
+// Runs one function and completes what it's for. All it knows is in `c`, so it has no frame.
+//~ pausable
+fn step(vm: mut Vm, c: Ref) ! Thrown {
+    let f = vm.peek_r(c, FUNCTION)
+    let source = vm.peek_r(c, SOURCE)
+    let target = vm.peek_r(c, TARGET)
+    let other = vm.peek_r(c, OTHER)
+    let kind = vm.peek_i(c, KIND)
+    // One that's completed while the function waits doesn't stop it.
+    if not vm.goes_on() and is_ready(vm, target) {
+        return
+    }
+    if skips(vm, c) {
+        let has_failed = vm.peek_i(source, 0) == FAILED
+        try relay(mut vm, if kind == RESCUE or kind == RESCUE_COMPOSE or has_failed { source } else { other }, target)
+        return
+    }
+    let value = if source == NULL { NULL } else { vm.peek_r(source, VALUE) }
+    let error = if source == NULL { NULL } else { vm.peek_r(source, ERROR) }
+    let second = if other == NULL or kind == ALL_OF { NULL } else { vm.peek_r(other, VALUE) }
+    match kind {
+        RELAY | ANY_OF => try relay(mut vm, source, target),
+        ALL_OF => try settle_all(mut vm, other, target),
+        TIME_OUT => {
+            let late = vm.new_object(TIMEOUT_EXCEPTION)
+            set_error(mut vm, target, late)
+        },
+        FALL_BACK => set_value(mut vm, target, f),
+        WHEN => {
+            if let err(e) = (vm.pausable.accept_two)(mut vm, f, value, error) {
+                let thrown = try vm.landed(e)
+                if error == NULL {
+                    try set_wrapped(mut vm, target, thrown)
+                    return
+                }
+                if error != thrown {
+                    try add_suppressed(mut vm, error, thrown)
+                }
+            }
+            try relay(mut vm, source, target)
+        },
+        _ => match call(mut vm, kind, f, value, error, second) {
+            ok(given) => {
+                if kind != COMPOSE and kind != RESCUE_COMPOSE {
+                    set_value(mut vm, target, given)
+                } else if given == NULL {
+                    let none_given = vm.caught(Thrown.NullPointer)
+                    try set_wrapped(mut vm, target, none_given)
+                } else if is_ready(vm, given) {
+                    try relay(mut vm, given, target)
+                } else {
+                    let after = new_completion(mut vm, RELAY, NULL, given, target)
+                    try push_waiting(mut vm, given, after)
+                }
+            },
+            err(e) => {
+                let thrown = try vm.landed(e)
+                try set_wrapped(mut vm, target, thrown)
+            },
+        },
+    }
+}
+
+//~ pausable
+fn call(vm: mut Vm, kind: i32, f: Ref, value: Ref, error: Ref, second: Ref) -> Ref ! Thrown {
+    match kind {
+        APPLY | COMPOSE => return try (vm.pausable.apply)(mut vm, f, value),
+        RESCUE | RESCUE_COMPOSE => return try (vm.pausable.apply)(mut vm, f, error),
+        HANDLE => return try (vm.pausable.apply_two)(mut vm, f, value, error),
+        COMBINE => return try (vm.pausable.apply_two)(mut vm, f, value, second),
+        SUPPLY => return try (vm.pausable.supply)(mut vm, f),
+        ACCEPT => try (vm.pausable.accept)(mut vm, f, value),
+        ACCEPT_BOTH => try (vm.pausable.accept_two)(mut vm, f, value, second),
+        _ => try (vm.pausable.run)(mut vm, f),
+    }
+    return NULL
+}
+
+fn new_completion(vm: mut Vm, kind: i32, f: Ref, source: Ref, target: Ref) -> Ref {
+    let c = vm.new_object(COMPLETION)
+    vm.put_i(c, KIND, kind)
+    vm.put_r(c, FUNCTION, f)
+    vm.put_r(c, SOURCE, source)
+    vm.put_r(c, TARGET, target)
+    return c
+}
+
+enum How {
+    Now
+    Async
+    On(Ref)
+}
+
+fn set_how(vm: mut Vm, c: Ref, how: How) ! Thrown {
+    match how {
+        Now => {},
+        Async => vm.put_i(c, IS_ASYNC, 1),
+        On(executor) => {
+            try vm.not_null(executor)
+            vm.put_i(c, IS_ASYNC, 1)
+            vm.put_r(c, EXECUTOR, executor)
+        },
+    }
+}
+
+// Runs what's just been made if it can. Gives the future it's for, which its frame has.
+//~ pausable
+fn try_now(vm: mut Vm, c: Ref, target: Ref) -> Ref ! Thrown {
+    if let err(e) = fire(mut vm, c) {
+        fail vm.leave(e, THEN_FRAME, [c, target], [])
+    }
+    return target
+}
+
+//~ pausable
+fn then(vm: mut Vm, this: Ref, kind: i32, f: Ref, other: Ref, how: How) -> Ref ! Thrown {
+    if let frame = vm.back_to(THEN_FRAME) {
+        return try try_now(mut vm, frame.refs[0], frame.refs[1])
+    }
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let target = new_future(mut vm)
+    let c = new_completion(mut vm, kind, f, this, target)
+    vm.put_r(c, OTHER, other)
+    try set_how(mut vm, c, how)
+    if try is_all_ready(vm, c) {
+        return try try_now(mut vm, c, target)
+    }
+    for f_waits in [this, other] {
+        if f_waits != NULL and not is_ready(vm, f_waits) {
+            try push_waiting(mut vm, f_waits, c)
+        }
+    }
+    return target
+}
+
+//~ pausable
+fn begin(vm: mut Vm, kind: i32, f: Ref, how: How) -> Ref ! Thrown {
+    if let frame = vm.back_to(THEN_FRAME) {
+        return try try_now(mut vm, frame.refs[0], frame.refs[1])
+    }
+    try vm.not_null(f)
+    let target = new_future(mut vm)
+    let c = new_completion(mut vm, kind, f, NULL, target)
+    try set_how(mut vm, c, how)
+    return try try_now(mut vm, c, target)
+}
+
+//@ java/util/concurrent/CompletableFuture.supplyAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn supply_async(vm: mut Vm, f: Ref) -> Ref ! Thrown {
+    return try begin(mut vm, SUPPLY, f, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.supplyAsync(Ljava/util/function/Supplier;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn supply_async_on(vm: mut Vm, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try begin(mut vm, SUPPLY, f, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.runAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn run_async(vm: mut Vm, f: Ref) -> Ref ! Thrown {
+    return try begin(mut vm, RUN_NEW, f, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn run_async_on(vm: mut Vm, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try begin(mut vm, RUN_NEW, f, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.completedFuture(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletableFuture.completedStage(Ljava/lang/Object;)Ljava/util/concurrent/CompletionStage;
+pub fn completed_future(vm: mut Vm, value: Ref) -> Ref {
+    let f = new_future(mut vm)
+    set_value(mut vm, f, value)
+    return f
+}
+
+//@ java/util/concurrent/CompletableFuture.failedFuture(Ljava/lang/Throwable;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletableFuture.failedStage(Ljava/lang/Throwable;)Ljava/util/concurrent/CompletionStage;
+pub fn failed_future(vm: mut Vm, error: Ref) -> Ref ! Thrown {
+    try vm.not_null(error)
+    let f = new_future(mut vm)
+    set_error(mut vm, f, error)
+    return f
+}
+
+/// Completes `this` with `value` and runs what waits for it. False if it was completed already.
+//@ java/util/concurrent/CompletableFuture.complete(Ljava/lang/Object;)Z
+//~ pausable
+pub fn complete(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.goes_on() {
+        if is_ready(vm, this) {
+            return false
+        }
+        set_value(mut vm, this, value)
+    }
+    try finish(mut vm, this)
+    return true
+}
+
+//@ java/util/concurrent/CompletableFuture.completeExceptionally(Ljava/lang/Throwable;)Z
+//~ pausable
+pub fn complete_with_error(vm: mut Vm, this: Ref, error: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(error)
+    if not vm.goes_on() {
+        if is_ready(vm, this) {
+            return false
+        }
+        set_error(mut vm, this, error)
+    }
+    try finish(mut vm, this)
+    return true
+}
+
+//@ java/util/concurrent/CompletableFuture.cancel(Z)Z
+//~ pausable
+pub fn future_cancel(vm: mut Vm, this: Ref, _interrupt: bool) -> bool ! Thrown {
+    if vm.goes_on() or not try future_is_done(vm, this) {
+        let error = vm.new_object(CANCELLATION_EXCEPTION)
+        _ = try complete_with_error(mut vm, this, error)
+    }
+    return try future_is_cancelled(vm, this)
+}
+
+//@ java/util/concurrent/CompletableFuture.isDone()Z
+pub fn future_is_done(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return is_ready(vm, this)
+}
+
+//@ java/util/concurrent/CompletableFuture.isCompletedExceptionally()Z
+pub fn future_has_failed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == FAILED
+}
+
+//@ java/util/concurrent/CompletableFuture.isCancelled()Z
+pub fn future_is_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.is_a(try vm.get_r(this, ERROR), CANCELLATION_EXCEPTION)
+}
+
+//@ java/util/concurrent/CompletableFuture.getNow(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn future_get_now(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    return if try future_is_done(vm, this) { try joined(mut vm, this) } else { other }
+}
+
+fn is_there(vm: mut Vm, f: Ref, _n: i64) -> bool {
+    vm.touch()
+    return is_ready(vm, f)
+}
+
+// Waits until a future is completed. False if its time is up first.
+//~ pausable
+fn wait_for(vm: mut Vm, f: Ref, what: str, nanos: i64, breaks: bool) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(f)
+    // One that's completed gives its result to an interrupted thread too.
+    return is_ready(vm, f) or try pause(mut vm, Want { what: what, check: is_there, on: f, until: ends, breaks: breaks })
+}
+
+//@ java/util/concurrent/CompletableFuture.join()Ljava/lang/Object;
+//~ pausable
+pub fn future_join(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try wait_for(mut vm, this, "CompletableFuture.join", NEVER, false)
+    return try joined(mut vm, this)
+}
+
+fn joined(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let error = vm.peek_r(this, ERROR)
+    if error == NULL {
+        return vm.peek_r(this, VALUE)
+    }
+    if vm.is_a(error, CANCELLATION_EXCEPTION) or vm.is_a(error, COMPLETION_EXCEPTION) {
+        fail Thrown.Ex(error)
+    }
+    fail Thrown.Ex(try caused_by(mut vm, COMPLETION_EXCEPTION, error))
+}
+
+fn future_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var error = vm.peek_r(this, ERROR)
+    if error == NULL {
+        return vm.peek_r(this, VALUE)
+    }
+    if vm.is_a(error, CANCELLATION_EXCEPTION) {
+        fail Thrown.Ex(error)
+    }
+    let cause = vm.peek_r(error, CAUSE)
+    if vm.is_a(error, COMPLETION_EXCEPTION) and cause != NULL {
+        error = cause
+    }
+    fail Thrown.Ex(try caused_by(mut vm, EXECUTION_EXCEPTION, error))
+}
+
+//@ java/util/concurrent/CompletableFuture.get()Ljava/lang/Object;
+//~ pausable
+pub fn future_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try wait_for(mut vm, this, "CompletableFuture.get", NEVER, true)
+    return try future_result(mut vm, this)
+}
+
+//@ java/util/concurrent/CompletableFuture.get(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn future_get_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    if not try wait_for(mut vm, this, "CompletableFuture.get", nanos, true) {
+        fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+    }
+    return try future_result(mut vm, this)
+}
+
+// The one thread Java has for what comes later, whatever future it's for.
+fn delayer(vm: mut Vm) -> Ref {
+    let holder = vm.single(DELAYER)
+    let had = vm.peek_r(holder, 0)
+    if had != NULL {
+        return had
+    }
+    let made = new_thread(mut vm, "CompletableFutureDelayScheduler")
+    vm.put_i(made, IS_DAEMON, 1)
+    vm.put_r(holder, 0, made)
+    return made
+}
+
+fn complete_later(vm: mut Vm, this: Ref, kind: i32, value: Ref, n: i64, unit: Ref) ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    if not try future_is_done(vm, this) {
+        try room(mut vm)
+        let c = new_completion(mut vm, kind, value, NULL, this)
+        let thread = delayer(mut vm)
+        _ = after_nanos(mut vm, c, thread, nanos, 0, false)
+    }
+}
+
+//@ java/util/concurrent/CompletableFuture.orTimeout(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/CompletableFuture;
+pub fn future_or_timeout(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    try complete_later(mut vm, this, TIME_OUT, NULL, n, unit)
+    return this
+}
+
+//@ java/util/concurrent/CompletableFuture.completeOnTimeout(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/CompletableFuture;
+pub fn future_complete_on_timeout(vm: mut Vm, this: Ref, value: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    try complete_later(mut vm, this, FALL_BACK, value, n, unit)
+    return this
+}
+
+fn of_many(vm: mut Vm, kind: i32, futures: Ref) -> Ref ! Thrown {
+    let target = new_future(mut vm)
+    let n = try vm.array_length(futures)
+    for i in 0..n {
+        let each = try vm.load_r(futures, i)
+        try vm.not_null(each)
+        if kind == ANY_OF and is_ready(vm, each) {
+            try relay(mut vm, each, target)
+            return target
+        }
+    }
+    for i in 0..n {
+        let each = try vm.load_r(futures, i)
+        if not is_ready(vm, each) {
+            let c = new_completion(mut vm, kind, NULL, each, target)
+            if kind == ALL_OF {
+                vm.put_r(c, OTHER, futures)
+            }
+            try push_waiting(mut vm, each, c)
+        }
+    }
+    if kind == ALL_OF {
+        let c = new_completion(mut vm, kind, NULL, NULL, target)
+        vm.put_r(c, OTHER, futures)
+        if try is_all_ready(vm, c) {
+            try settle_all(mut vm, futures, target)
+        }
+    }
+    return target
+}
+
+//@ java/util/concurrent/CompletableFuture.allOf([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;
+pub fn future_all_of(vm: mut Vm, futures: Ref) -> Ref ! Thrown {
+    return try of_many(mut vm, ALL_OF, futures)
+}
+
+//@ java/util/concurrent/CompletableFuture.anyOf([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;
+pub fn future_any_of(vm: mut Vm, futures: Ref) -> Ref ! Thrown {
+    return try of_many(mut vm, ANY_OF, futures)
+}
+
+//@ java/util/concurrent/CompletionStage.toCompletableFuture()Ljava/util/concurrent/CompletableFuture;
+pub fn to_future(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ java/util/concurrent/CompletableFuture.toString()Ljava/lang/String;
+pub fn describe_future(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try describe(mut vm, this))
+    let waiting = (try vm.items(vm.peek_r(this, WAITING))).len()
+    let error = vm.peek_r(this, ERROR)
+    var state = String("Completed normally")
+    if error != NULL {
+        state = "Completed exceptionally: {try text_of(mut vm, error)}"
+    } else if not is_ready(vm, this) {
+        state = if waiting == 0 { String("Not completed") } else { "Not completed, {waiting} dependents" }
+    }
+    return vm.new_text("{name}[{state}]")
+}
+
+//@ java/util/concurrent/CompletableFuture.thenApply(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenApply(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_apply(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, APPLY, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenApplyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenApplyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_apply_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, APPLY, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenApplyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenApplyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_apply_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, APPLY, f, NULL, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.thenAccept(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenAccept(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_accept(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, ACCEPT, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenAcceptAsync(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenAcceptAsync(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_accept_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, ACCEPT, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenAcceptAsync(Ljava/util/function/Consumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenAcceptAsync(Ljava/util/function/Consumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_accept_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, ACCEPT, f, NULL, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.thenRun(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenRun(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_run(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RUN, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenRunAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenRunAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_run_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RUN, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenRunAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenRunAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_run_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RUN, f, NULL, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.thenCompose(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenCompose(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_compose(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, COMPOSE, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenComposeAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenComposeAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_compose_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, COMPOSE, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenComposeAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenComposeAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_compose_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, COMPOSE, f, NULL, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.thenCombine(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenCombine(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_combine(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, COMBINE, f, other, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_combine_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, COMBINE, f, other, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenCombineAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_combine_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, COMBINE, f, other, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.thenAcceptBoth(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenAcceptBoth(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_accept_both(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, ACCEPT_BOTH, f, other, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_accept_both_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, ACCEPT_BOTH, f, other, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.thenAcceptBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn then_accept_both_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, ACCEPT_BOTH, f, other, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.runAfterBoth(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.runAfterBoth(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn run_after_both(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, RUN_BOTH, f, other, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn run_after_both_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, RUN_BOTH, f, other, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.runAfterBothAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn run_after_both_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, RUN_BOTH, f, other, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.handle(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.handle(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn handle(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, HANDLE, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.handleAsync(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.handleAsync(Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn handle_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, HANDLE, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.handleAsync(Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.handleAsync(Ljava/util/function/BiFunction;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn handle_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, HANDLE, f, NULL, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.whenComplete(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.whenComplete(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn when_complete(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, WHEN, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.whenCompleteAsync(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.whenCompleteAsync(Ljava/util/function/BiConsumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn when_complete_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, WHEN, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.whenCompleteAsync(Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.whenCompleteAsync(Ljava/util/function/BiConsumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn when_complete_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, WHEN, f, NULL, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.exceptionally(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.exceptionally(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn exceptionally(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RESCUE, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.exceptionallyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.exceptionallyAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn exceptionally_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RESCUE, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.exceptionallyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.exceptionallyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn exceptionally_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RESCUE, f, NULL, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.applyToEither(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.applyToEither(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn apply_either(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, APPLY_EITHER, f, other, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.applyToEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.applyToEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn apply_either_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, APPLY_EITHER, f, other, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.applyToEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.applyToEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn apply_either_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, APPLY_EITHER, f, other, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.acceptEither(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.acceptEither(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn accept_either(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, ACCEPT_EITHER, f, other, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.acceptEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.acceptEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn accept_either_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, ACCEPT_EITHER, f, other, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.acceptEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Consumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.acceptEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/util/function/Consumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn accept_either_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, ACCEPT_EITHER, f, other, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.runAfterEither(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.runAfterEither(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn run_either(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, RUN_EITHER, f, other, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.runAfterEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.runAfterEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn run_either_async(vm: mut Vm, this: Ref, other: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, RUN_EITHER, f, other, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.runAfterEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.runAfterEitherAsync(Ljava/util/concurrent/CompletionStage;Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn run_either_async_on(vm: mut Vm, this: Ref, other: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    try vm.not_null(other)
+    return try then(mut vm, this, RUN_EITHER, f, other, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.exceptionallyCompose(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.exceptionallyCompose(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn rescue_compose(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RESCUE_COMPOSE, f, NULL, How.Now)
+}
+
+//@ java/util/concurrent/CompletableFuture.exceptionallyComposeAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.exceptionallyComposeAsync(Ljava/util/function/Function;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn rescue_compose_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RESCUE_COMPOSE, f, NULL, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.exceptionallyComposeAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletionStage.exceptionallyComposeAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletionStage;
+//~ pausable
+pub fn rescue_compose_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try then(mut vm, this, RESCUE_COMPOSE, f, NULL, How.On(executor))
+}
+
+// Another future that's completed as this one is.
+fn followed(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let target = new_future(mut vm)
+    if is_ready(vm, this) {
+        try relay(mut vm, this, target)
+        return target
+    }
+    let c = new_completion(mut vm, RELAY, NULL, this, target)
+    try push_waiting(mut vm, this, c)
+    return target
+}
+
+//@ java/util/concurrent/CompletableFuture.copy()Ljava/util/concurrent/CompletableFuture;
+//@ java/util/concurrent/CompletableFuture.minimalCompletionStage()Ljava/util/concurrent/CompletionStage;
+pub fn future_copy(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try followed(mut vm, this)
+}
+
+//@ java/util/concurrent/CompletableFuture.newIncompleteFuture()Ljava/util/concurrent/CompletableFuture;
+pub fn future_new(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_future(mut vm)
+}
+
+//@ java/util/concurrent/CompletableFuture.defaultExecutor()Ljava/util/concurrent/Executor;
+pub fn default_executor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return common_pool(mut vm)
+}
+
+//~ pausable
+fn complete_on(vm: mut Vm, this: Ref, f: Ref, how: How) -> Ref ! Thrown {
+    if let frame = vm.back_to(THEN_FRAME) {
+        return try try_now(mut vm, frame.refs[0], frame.refs[1])
+    }
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let c = new_completion(mut vm, SUPPLY, f, NULL, this)
+    try set_how(mut vm, c, how)
+    return try try_now(mut vm, c, this)
+}
+
+//@ java/util/concurrent/CompletableFuture.completeAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn complete_async(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try complete_on(mut vm, this, f, How.Async)
+}
+
+//@ java/util/concurrent/CompletableFuture.completeAsync(Ljava/util/function/Supplier;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;
+//~ pausable
+pub fn complete_async_on(vm: mut Vm, this: Ref, f: Ref, executor: Ref) -> Ref ! Thrown {
+    return try complete_on(mut vm, this, f, How.On(executor))
+}
+
+//@ java/util/concurrent/CompletableFuture.obtrudeValue(Ljava/lang/Object;)V
+//~ pausable
+pub fn future_force(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, ERROR, NULL)
+    vm.put_r(this, VALUE, value)
+    vm.put_i(this, 0, COMPLETED)
+    try finish(mut vm, this)
+}
+
+//@ java/util/concurrent/CompletableFuture.obtrudeException(Ljava/lang/Throwable;)V
+//~ pausable
+pub fn future_force_error(vm: mut Vm, this: Ref, error: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(error)
+    vm.put_r(this, VALUE, NULL)
+    vm.put_r(this, ERROR, error)
+    vm.put_i(this, 0, FAILED)
+    try finish(mut vm, this)
+}
+
+//@ java/util/concurrent/CompletableFuture.getNumberOfDependents()I
+pub fn future_waiting(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.items(try vm.get_r(this, WAITING))).len())
+}
+
+//@ java/util/concurrent/CompletableFuture.state()Ljava/util/concurrent/Future$State;
+pub fn future_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, 0)
+    let name = if state == NOT_YET { "RUNNING" } else if state == COMPLETED { "SUCCESS" } else if vm.is_a(vm.peek_r(this, ERROR), CANCELLATION_EXCEPTION) { "CANCELLED" } else { "FAILED" }
+    return try future_state_named(mut vm, name)
+}
+
+//@ java/util/concurrent/CompletableFuture.resultNow()Ljava/lang/Object;
+pub fn future_result_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, 0)
+    if state == COMPLETED {
+        return vm.peek_r(this, VALUE)
+    }
+    let why = if state == NOT_YET { "Task has not completed" } else if vm.is_a(vm.peek_r(this, ERROR), CANCELLATION_EXCEPTION) { "Task was cancelled" } else { "Task completed with exception" }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, why)
+}
+
+//@ java/util/concurrent/CompletableFuture.exceptionNow()Ljava/lang/Throwable;
+pub fn future_error_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, 0)
+    let error = vm.peek_r(this, ERROR)
+    if state == FAILED and not vm.is_a(error, CANCELLATION_EXCEPTION) {
+        let cause = vm.peek_r(error, CAUSE)
+        return if vm.is_a(error, COMPLETION_EXCEPTION) and cause != NULL { cause } else { error }
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, if state == NOT_YET { "Task has not completed" } else if state == COMPLETED { "Task completed with a result" } else { "Task was cancelled" })
+}
+
+// An executor that hands work on after a while. Its references are the executor behind it, or null for
+// the usual one, and its number how long that is in nanoseconds.
+
+//@ java/util/concurrent/CompletableFuture.delayedExecutor(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/Executor;
+pub fn delayed_executor(vm: mut Vm, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    let e = vm.new_object(DELAYED_EXECUTOR)
+    vm.put_l(e, 0, nanos)
+    return e
+}
+
+//@ java/util/concurrent/CompletableFuture.delayedExecutor(JLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;
+pub fn delayed_executor_on(vm: mut Vm, n: i64, unit: Ref, executor: Ref) -> Ref ! Thrown {
+    try vm.not_null(executor)
+    let e = try delayed_executor(mut vm, n, unit)
+    vm.put_r(e, 0, executor)
+    return e
+}
+
+//@ java/util/concurrent/CompletableFuture$DelayedExecutor.execute(Ljava/lang/Runnable;)V
+pub fn delayed_execute(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
+    let executor = try vm.get_r(this, 0)
+    let nanos = vm.peek_l(this, 0)
+    try room(mut vm)
+    let later = vm.new_object(DELAYED_SUBMIT)
+    vm.put_r(later, 0, executor)
+    vm.put_r(later, 1, work)
+    let thread = delayer(mut vm)
+    _ = after_nanos(mut vm, later, thread, nanos, 0, false)
+}
+
+//@ java/util/concurrent/CompletableFuture$TaskSubmitter.run()V
+//~ pausable
+pub fn submit_later(vm: mut Vm, this: Ref) ! Thrown {
+    let executor = try vm.get_r(this, 0)
+    let work = vm.peek_r(this, 1)
+    try launch(mut vm, executor, work)
+}
