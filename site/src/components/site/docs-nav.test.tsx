@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { PathnameContext } from 'next/dist/shared/lib/hooks-client-context.shared-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LocaleProvider } from '@/components/locale-provider';
 import { getClientDict } from '@/lib/i18n/client';
 import { LOCALES, localePath } from '@/lib/i18n/config';
-import { DocsNav } from './docs-nav';
+import { DocsMenu } from './docs-nav';
 
 test('the docs menu marks its page the same in the built page and in the browser', () => {
 	for (const locale of LOCALES) {
@@ -15,11 +14,9 @@ test('the docs menu marks its page the same in the built page and in the browser
 			{ href: localePath(locale, '/docs/start'), title: 'Another', sections: [] },
 		] }];
 		const menu = (pathname: string) => renderToStaticMarkup(
-			<PathnameContext.Provider value={pathname}>
-				<LocaleProvider locale={locale} dict={getClientDict(locale)}>
-					<DocsNav groups={groups} />
-				</LocaleProvider>
-			</PathnameContext.Provider>,
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<DocsMenu groups={groups} pathname={pathname} />
+			</LocaleProvider>,
 		);
 		// The build sees /en/docs/configuration where an English reader's browser has /docs/configuration
 		const built = menu(`/${locale}/docs/configuration`);
