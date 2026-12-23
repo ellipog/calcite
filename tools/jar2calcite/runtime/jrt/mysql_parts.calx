@@ -1,0 +1,246 @@
+module jrt.mysql_parts
+
+import jrt.mysql_talk.{Answer, Column, LONG_LONG, NO_TEXT, Rows, Talk, UNSIGNED, VAR_STRING, cells}
+import std.text.utf8.{decode_lossy}
+
+// What the objects of MySQL's driver have besides their fields, and what of it needs no machine: a
+// statement's text with its parameters, and a result with the row it's at.
+
+/// What one of the driver's objects has.
+pub enum Part {
+    /// A connection.
+    Line(Talk)
+    /// A statement.
+    Asks(Asks)
+    /// A result, or what its metadata says.
+    Found(Found)
+}
+
+impl Part {
+    /// About how many bytes of memory it takes, for the garbage collector.
+    pub fn size(self) -> usize {
+        return match self {
+            Line(_) => 4096,
+            Asks(a) => 512 + 256 * (a.batch.len() + a.values.len()),
+            Found(f) => 512 + 128 * f.columns.len() + f.size,
+        }
+    }
+}
+
+pub struct Asks {
+    /// The statement's text between its parameters, and what stands for each of those, once it's set.
+    pub pieces: List<String> = []
+    pub values: List<String?> = []
+    pub batch: List<String> = []
+    /// What the last question came to, and which of the answers the statement is at.
+    pub answers: List<Answer> = []
+    pub at: usize = 0
+}
+
+pub struct Found {
+    pub columns: List<Column>
+    rows: List<List<u8>>
+    /// The row it's at: 0 before the first, and one more than there are after the last.
+    pub at: usize = 0
+    cells: List<(usize, usize)?> = []
+    size: usize = 0
+}
+
+impl Found {
+    pub fn new(from: own Rows) -> Found {
+        var size: usize = 0
+        for row in from.rows {
+            size += row.len() + 32
+        }
+        return Found { columns: from.columns.copy(), rows: from.rows, size: size }
+    }
+
+    pub fn nothing() -> Found {
+        return Found { columns: [], rows: [] }
+    }
+
+    /// Only the columns, for what its metadata says.
+    pub fn head(self) -> Found {
+        return Found { columns: self.columns.copy(), rows: [] }
+    }
+
+    pub fn count(self) -> usize {
+        return self.rows.len()
+    }
+
+    pub fn has_row(self) -> bool {
+        return self.at > 0 and self.at <= self.rows.len()
+    }
+
+    /// Goes to a row, by its number from 1 on, and says whether there's one.
+    pub fn go_to(mut self, at: i64) -> bool {
+        self.at = usize.wrap(at.max(0).min(i64.wrap(self.rows.len()) + 1))
+        if not self.has_row() {
+            return false
+        }
+        self.cells = cells(self.rows[self.at - 1], self.columns.len())
+        return true
+    }
+
+    pub fn value(self, column: usize) -> List<u8>? {
+        let (from, len) = self.cells[column] else return none
+        return some(self.rows[self.at - 1][from..from + len].copy())
+    }
+
+    pub fn text(self, column: usize) -> String? {
+        let (from, len) = self.cells[column] else return none
+        return some(decode_lossy(self.rows[self.at - 1], from, from + len))
+    }
+
+    /// The first column of this name in any case, by what the statement calls it or then by its own.
+    pub fn position(self, name: String) -> usize? {
+        let low = name.to_lower_root()
+        let named = self.columns.position(|c| c.name.to_lower_root() == low) ?? self.columns.position(|c| c.real_name.to_lower_root() == low)
+        return named ?? self.columns.position(|c| "{c.table}.{c.name}".to_lower_root() == low)
+    }
+}
+
+/// A result nobody asked the server for.
+pub fn made(columns: List<(str, u8)>, values: List<List<String?>>) -> Found {
+    var rows: List<List<u8>> = []
+    for each in values {
+        var row: List<u8> = []
+        for value in each {
+            if let text = value {
+                // Numbers and names: none is long.
+                row.push(u8.wrap(text.len().min(250)))
+                row.extend(text.to_bytes()[..text.len().min(250)].copy())
+            } else {
+                row.push(0xFB)
+            }
+        }
+        rows.push(row)
+    }
+    let heads = columns.map(|c| Column { database: "", table: "", real_table: "", name: String(c.0), real_name: String(c.0), charset: if c.1 == VAR_STRING { 45 } else { NO_TEXT }, length: 255, kind: c.1, flags: if c.1 == LONG_LONG { UNSIGNED } else { 0 }, decimals: 0 })
+    return Found { columns: heads, rows: rows }
+}
+
+// A statement's text.
+
+/// The text between a statement's `?`s. One in a text, a quoted name or a remark isn't a parameter.
+pub fn split(sql: String, plain_backslashes: bool) -> List<String> {
+    var out: List<String> = []
+    var from: usize = 0
+    let bytes = sql.to_bytes()
+    let len = bytes.len()
+    var i: usize = 0
+    while i < len {
+        let b = bytes[i]
+        match b {
+            0x3F => {
+                out.push(sql[from..i].copy())
+                from = i + 1
+            },
+            // ' " `
+            0x27 | 0x22 | 0x60 => {
+                i += 1
+                while i < len and bytes[i] != b {
+                    i += if bytes[i] == 0x5C and b != 0x60 and not plain_backslashes { 2 } else { 1 }
+                }
+            },
+            0x23 => i = line_end(bytes, i),
+            0x2D => {
+                if i + 2 < len and bytes[i + 1] == 0x2D and bytes[i + 2] <= 0x20 {
+                    i = line_end(bytes, i)
+                }
+            },
+            0x2F => {
+                if i + 1 < len and bytes[i + 1] == 0x2A {
+                    i += 2
+                    while i + 1 < len and not (bytes[i] == 0x2A and bytes[i + 1] == 0x2F) {
+                        i += 1
+                    }
+                    i += 1
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    out.push(sql[from..].copy())
+    return out
+}
+
+fn line_end(bytes: List<u8>, from: usize) -> usize {
+    var i = from
+    while i < bytes.len() and bytes[i] != 0x0A {
+        i += 1
+    }
+    return i
+}
+
+/// The first word of a statement, in capitals, past remarks and brackets.
+pub fn first_word(sql: String) -> String {
+    var rest = sql.trim().copy()
+    loop {
+        if rest.starts_with("/*") {
+            rest = if let end = rest.find("*/") { rest[end + 2..].trim().copy() } else { String() }
+        } else if rest.starts_with("--") or rest.starts_with("#") {
+            rest = rest[rest.find("\n") ?? rest.len()..].trim().copy()
+        } else if rest.starts_with("(") {
+            rest = rest[1..].trim().copy()
+        } else {
+            break
+        }
+    }
+    var out = String()
+    for c in rest.runes() {
+        let n = u32(c) | 0x20
+        if n < 0x61 or n > 0x7A {
+            break
+        }
+        out.push(c)
+    }
+    return out.to_upper_root()
+}
+
+/// Whether a statement with this first word gives rows.
+pub fn gives_rows(word: String) -> bool {
+    return ["SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH", "TABLE", "VALUES", "CHECKSUM"].any(|w| w == word)
+}
+
+/// Whether one with it can't.
+pub fn gives_no_rows(word: String) -> bool {
+    return ["INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER", "TRUNCATE", "RENAME", "REPLACE", "SET", "GRANT", "REVOKE", "COMMIT", "ROLLBACK", "BEGIN", "START", "LOCK", "UNLOCK", "USE"].any(|w| w == word)
+}
+
+/// A text as a statement has it, by the manual's rules for string literals.
+pub fn quoted(text: String, plain_backslashes: bool) -> String {
+    var out = String("'")
+    for c in text.runes() {
+        if c == '\'' {
+            out.push_str("''")
+        } else if plain_backslashes {
+            out.push(c)
+        } else {
+            match u32(c) {
+                0 => out.push_str("\\0"),
+                0x0A => out.push_str("\\n"),
+                0x0D => out.push_str("\\r"),
+                0x1A => out.push_str("\\Z"),
+                0x5C => out.push_str("\\\\"),
+                _ => out.push(c),
+            }
+        }
+    }
+    out.push('\'')
+    return out
+}
+
+/// Bytes as a statement has them.
+pub fn quoted_bytes(bytes: List<u8>) -> String {
+    let digits = "0123456789ABCDEF".to_bytes()
+    var out: List<u8> = "x'".to_bytes()
+    out.reserve(bytes.len() * 2 + 3)
+    for b in bytes {
+        out.push(digits[usize(b / 16)])
+        out.push(digits[usize(b % 16)])
+    }
+    out.push(0x27)
+    return String.from_utf8(out) ?? "NULL"
+}
