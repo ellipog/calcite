@@ -1,0 +1,291 @@
+module jrt.mysql_clobs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{from_units, give, str_at, units_of}
+import jrt.charsets.{byte_array, new_byte_array, text_of_units}
+import jrt.classes.{MYSQL_BLOB, MYSQL_CLOB, MYSQL_WATCHED_STREAM, MYSQL_WATCHED_WRITER, SQLEXCEPTION, STRING_READER}
+import jrt.mysql_rows.{blob_bytes, blob_write}
+import jrt.sql.{sql_error}
+import jrt.streams_io.{bytes_out_init, held_units, new_input, string_reader_init, string_writer_init, written}
+import jrt.vm.{Vm}
+import std.text.utf8.{decode_lossy}
+
+// The long texts of MySQL's driver, `Clob` and `NClob`, and the streams that write into those and into a
+// `Blob`. A text's places are Java's: UTF-16 units, from 1 on.
+
+const WRONG_USE: str = "S1009"
+// Where a writer has the `Clob` it writes into, and the place it begins at, past a `Writer`'s own.
+const INTO: usize = 2
+const FROM: usize = 4
+
+/// A `Clob` with a text, of one of the two classes.
+pub fn new_clob(vm: mut Vm, class: i32, text: Ref) -> Ref {
+    let c = vm.new_object(class)
+    vm.put_r(c, 0, text)
+    return c
+}
+
+/// The text of a `Clob` one of this driver's connections or results made, or null once it's freed.
+pub fn clob_text(vm: mut Vm, clob: Ref) -> Ref ! Thrown {
+    if clob == NULL {
+        return NULL
+    }
+    if not vm.is_a(clob, MYSQL_CLOB) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Calcite only takes a Clob here that a MySQL connection made", WRONG_USE)
+    }
+    return vm.peek_r(clob, 0)
+}
+
+fn units(vm: mut Vm, this: Ref) -> List<u16> ! Thrown {
+    let held = try vm.get_r(this, 0)
+    if held == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Invalid operation on closed CLOB", WRONG_USE)
+    }
+    return units_of(try str_at(vm, held))
+}
+
+//@ com/mysql/cj/jdbc/Clob.length()J
+pub fn length(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return i64.wrap((try units(mut vm, this)).len())
+}
+
+// So many of its units from a place on.
+fn part(vm: mut Vm, this: Ref, from: i64, len: i64) -> List<u16> ! Thrown {
+    let all = try units(mut vm, this)
+    if from < 1 {
+        fail sql_error(mut vm, SQLEXCEPTION, "CLOB start position can not be < 1", WRONG_USE)
+    }
+    let size = i64.wrap(all.len())
+    if len < 0 or from - 1 > size or len > size - (from - 1) {
+        fail sql_error(mut vm, SQLEXCEPTION, "CLOB start position + length can not be > length of CLOB", WRONG_USE)
+    }
+    return all[usize.wrap(from - 1)..usize.wrap(from - 1 + len)].copy()
+}
+
+//@ com/mysql/cj/jdbc/Clob.getSubString(JI)Ljava/lang/String;
+pub fn substring(vm: mut Vm, this: Ref, from: i64, len: i32) -> Ref ! Thrown {
+    let some_units = try part(mut vm, this, from, i64(len))
+    return give(mut vm, from_units(some_units))
+}
+
+/// A reader over these units.
+pub fn new_reader(vm: mut Vm, some_units: own List<u16>) -> Ref ! Thrown {
+    let s = give(mut vm, from_units(some_units))
+    let r = vm.new_object(STRING_READER)
+    try string_reader_init(mut vm, r, s)
+    return r
+}
+
+//@ com/mysql/cj/jdbc/Clob.getCharacterStream()Ljava/io/Reader;
+pub fn reader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try units(mut vm, this)
+    return try new_reader(mut vm, all)
+}
+
+//@ com/mysql/cj/jdbc/Clob.getCharacterStream(JJ)Ljava/io/Reader;
+pub fn reader_part(vm: mut Vm, this: Ref, from: i64, len: i64) -> Ref ! Thrown {
+    let some_units = try part(mut vm, this, from, len)
+    return try new_reader(mut vm, some_units)
+}
+
+//@ com/mysql/cj/jdbc/Clob.getAsciiStream()Ljava/io/InputStream;
+pub fn ascii(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try units(mut vm, this)
+    return new_input(mut vm, text_of_units(all).to_bytes())
+}
+
+// The place from 1 on where `what` is, or -1.
+fn place_of<T: Equal + Copy>(all: List<T>, what: List<T>, from: i64) -> i64 {
+    var at = usize.wrap(from - 1)
+    while at + what.len() <= all.len() {
+        if all[at..at + what.len()] == what[..] {
+            return i64.wrap(at) + 1
+        }
+        at += 1
+    }
+    return -1
+}
+
+//@ com/mysql/cj/jdbc/Clob.position(Ljava/lang/String;J)J
+pub fn position(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    let all = try units(mut vm, this)
+    if from < 1 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Illegal starting position for search, '{from}'", WRONG_USE)
+    }
+    if from > i64.wrap(all.len()) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Starting position for search is past end of CLOB", WRONG_USE)
+    }
+    return place_of(all, units_of(try str_at(vm, what)), from)
+}
+
+//@ com/mysql/cj/jdbc/Clob.position(Ljava/sql/Clob;J)J
+pub fn position_of_clob(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    let text = try clob_text(mut vm, what)
+    return try position(mut vm, this, text, from)
+}
+
+// Writes over its units from a place on, and past their end.
+fn write_over(vm: mut Vm, this: Ref, from: i64, more: List<u16>) ! Thrown {
+    let all = try units(mut vm, this)
+    if from < 1 {
+        fail sql_error(mut vm, SQLEXCEPTION, "CLOB start position can not be < 1", WRONG_USE)
+    }
+    if from - 1 > i64.wrap(all.len()) {
+        fail sql_error(mut vm, SQLEXCEPTION, "CLOB start position can not be > length of CLOB", WRONG_USE)
+    }
+    let start = usize.wrap(from - 1)
+    var out = all[..start].copy()
+    out.extend(more)
+    let end = out.len()
+    if end < all.len() {
+        out.extend(all[end..].copy())
+    }
+    let s = give(mut vm, from_units(out))
+    vm.put_r(this, 0, s)
+}
+
+//@ com/mysql/cj/jdbc/Clob.setString(JLjava/lang/String;)I
+pub fn set_string(vm: mut Vm, this: Ref, from: i64, text: Ref) -> i32 ! Thrown {
+    if text == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "String to set can not be NULL", WRONG_USE)
+    }
+    let more = units_of(try str_at(vm, text))
+    try write_over(mut vm, this, from, more)
+    return i32.wrap(more.len())
+}
+
+//@ com/mysql/cj/jdbc/Clob.setString(JLjava/lang/String;II)I
+pub fn set_string_part(vm: mut Vm, this: Ref, from: i64, text: Ref, offset: i32, len: i32) -> i32 ! Thrown {
+    if text == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "String to set can not be NULL", WRONG_USE)
+    }
+    let more = units_of(try str_at(vm, text))
+    if offset < 0 or len < 0 or usize.wrap(offset) + usize.wrap(len) > more.len() {
+        fail sql_error(mut vm, SQLEXCEPTION, "begin {offset}, end {offset + len}, length {more.len()}", WRONG_USE)
+    }
+    try write_over(mut vm, this, from, more[usize.wrap(offset)..usize.wrap(offset) + usize.wrap(len)].copy())
+    return len
+}
+
+//@ com/mysql/cj/jdbc/Clob.truncate(J)V
+pub fn cut(vm: mut Vm, this: Ref, len: i64) ! Thrown {
+    let all = try units(mut vm, this)
+    if len < 0 or len > i64.wrap(all.len()) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Cannot truncate CLOB of length {all.len()} to length of {len}.", WRONG_USE)
+    }
+    let s = give(mut vm, from_units(all[..usize.wrap(len)].copy()))
+    vm.put_r(this, 0, s)
+}
+
+//@ com/mysql/cj/jdbc/Clob.free()V
+pub fn free(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, NULL)
+}
+
+// A stream and a writer, whose content is in the `Clob` or `Blob` once they're closed.
+
+fn at_place(vm: mut Vm, this: Ref, from: i64, name: str) ! Thrown {
+    try vm.not_null(this)
+    if from < 1 {
+        fail sql_error(mut vm, SQLEXCEPTION, "{name} start position can not be < 1", WRONG_USE)
+    }
+}
+
+//@ com/mysql/cj/jdbc/Clob.setCharacterStream(J)Ljava/io/Writer;
+pub fn writer(vm: mut Vm, this: Ref, from: i64) -> Ref ! Thrown {
+    try at_place(mut vm, this, from, "CLOB")
+    let w = vm.new_object(MYSQL_WATCHED_WRITER)
+    string_writer_init(mut vm, w)
+    vm.put_r(w, INTO, this)
+    vm.put_l(w, FROM, from)
+    return w
+}
+
+//@ com/mysql/cj/util/WatchableWriter.close()V
+pub fn close_writer(vm: mut Vm, this: Ref) ! Thrown {
+    let clob = try vm.get_r(this, INTO)
+    let from = vm.peek_l(this, FROM)
+    let more = held_units(vm, this)
+    try write_over(mut vm, clob, from, more)
+}
+
+//@ com/mysql/cj/jdbc/Clob.setAsciiStream(J)Ljava/io/OutputStream;
+pub fn stream(vm: mut Vm, this: Ref, from: i64) -> Ref ! Thrown {
+    try at_place(mut vm, this, from, "CLOB")
+    return stream_into(mut vm, this, from)
+}
+
+//@ com/mysql/cj/jdbc/Blob.setBinaryStream(J)Ljava/io/OutputStream;
+pub fn blob_stream(vm: mut Vm, this: Ref, from: i64) -> Ref ! Thrown {
+    try at_place(mut vm, this, from, "BLOB")
+    return stream_into(mut vm, this, from)
+}
+
+fn stream_into(vm: mut Vm, to: Ref, from: i64) -> Ref {
+    let o = vm.new_object(MYSQL_WATCHED_STREAM)
+    bytes_out_init(mut vm, o)
+    vm.put_r(o, 0, to)
+    vm.put_l(o, 0, from)
+    return o
+}
+
+//@ com/mysql/cj/util/WatchableStream.close()V
+pub fn close_stream(vm: mut Vm, this: Ref) ! Thrown {
+    let bytes = try written(vm, this)
+    let into = vm.peek_r(this, 0)
+    let from = vm.peek_l(this, 0)
+    if vm.is_a(into, MYSQL_BLOB) {
+        let more = new_byte_array(mut vm, bytes)
+        _ = try blob_write(mut vm, into, from, more)
+        return
+    }
+    let s = vm.new_text(decode_lossy(bytes, 0, bytes.len()))
+    let more = units_of(try str_at(vm, s))
+    try write_over(mut vm, into, from, more)
+}
+
+// The rest of a `Blob`.
+
+//@ com/mysql/cj/jdbc/Blob.getBinaryStream(JJ)Ljava/io/InputStream;
+pub fn blob_stream_part(vm: mut Vm, this: Ref, from: i64, len: i64) -> Ref ! Thrown {
+    let bytes = try blob_bytes(mut vm, this)
+    let size = i64.wrap(bytes.len())
+    if from < 1 {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"pos\" argument can not be < 1.", WRONG_USE)
+    }
+    if from > size {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"pos\" argument can not be larger than the BLOB's length.", WRONG_USE)
+    }
+    if len < 0 or len > size - (from - 1) {
+        fail sql_error(mut vm, SQLEXCEPTION, "\"pos\" + \"length\" arguments can not be larger than the BLOB's length.", WRONG_USE)
+    }
+    return new_input(mut vm, bytes[usize.wrap(from - 1)..usize.wrap(from - 1 + len)].copy())
+}
+
+//@ com/mysql/cj/jdbc/Blob.position([BJ)J
+pub fn blob_position(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    let bytes = try blob_bytes(mut vm, this)
+    let wanted = try byte_array(vm, what)
+    return if from < 1 { -1 } else { place_of(bytes, wanted, from) }
+}
+
+//@ com/mysql/cj/jdbc/Blob.position(Ljava/sql/Blob;J)J
+pub fn blob_position_of(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    try vm.not_null(what)
+    if not vm.is_a(what, MYSQL_BLOB) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Calcite only takes a Blob here that a MySQL connection made", WRONG_USE)
+    }
+    let wanted = vm.peek_r(what, 0)
+    return try blob_position(mut vm, this, wanted, from)
+}
+
+//@ com/mysql/cj/jdbc/Blob.setBytes(J[BII)I
+pub fn blob_write_part(vm: mut Vm, this: Ref, from: i64, bytes: Ref, offset: i32, len: i32) -> i32 ! Thrown {
+    let more = try byte_array(vm, bytes)
+    if offset < 0 or len < 0 or usize.wrap(offset) + usize.wrap(len) > more.len() {
+        fail sql_error(mut vm, SQLEXCEPTION, "begin {offset}, end {offset + len}, length {more.len()}", WRONG_USE)
+    }
+    let kept = new_byte_array(mut vm, more[usize.wrap(offset)..usize.wrap(offset) + usize.wrap(len)].copy())
+    return try blob_write(mut vm, this, from, kept)
+}

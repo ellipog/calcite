@@ -1,0 +1,216 @@
+// What few plugins ask of MySQL's driver, `jrt/mysql_more.calx` and `jrt/mysql_clobs.calx`, which needs no
+// server: `test_mysql.calx` plays one for the rest.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal
+import jrt.charsets.{new_byte_array}
+import jrt.classes.{GREGORIAN_CALENDAR, MYSQL_BLOB, MYSQL_CLOB, MYSQL_CONNECTION, MYSQL_ROWS, SQL_DATE, TIME as TIME_CLASS, TIMESTAMP, URL}
+import jrt.mysql
+import jrt.mysql_asks as asks
+import jrt.mysql_clobs as clobs
+import jrt.mysql_more as more
+import jrt.mysql_parts.{made}
+import jrt.mysql_rows as rows
+import jrt.mysql_talk.{DATE_TIME, DECIMAL, VAR_STRING}
+import jrt.net.{address_text, url_init}
+import jrt.old_dates
+import jrt.streams_io as io
+import jrt.vm.{MESSAGE, Vm}
+
+const NOON: i64 = 1719849600500
+
+fn main() {
+    var vm = start()
+    results(mut vm)
+    clob(mut vm)
+    blob(mut vm)
+    parameters(mut vm)
+    println("mysql_more: all passed")
+}
+
+fn is(got: String, want: String, why: String) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_name(vm.class_of(o)!)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { class } else { "{class}: {vm.text(message)!}" }
+}
+
+fn t(vm: mut Vm, s: String) -> Ref {
+    return vm.new_text(s.copy())
+}
+
+fn calendar(vm: mut Vm, zone: str) -> Ref {
+    let c = vm.new_object(GREGORIAN_CALENDAR)
+    let z = old_dates.time_zone_called(mut vm, String(zone))
+    old_dates.calendar_init_zone(mut vm, c, z)!
+    return c
+}
+
+fn results(vm: mut Vm) {
+    let found = made(
+        [("words", VAR_STRING), ("at", DATE_TIME), ("n", DECIMAL), ("site", VAR_STRING), ("none", VAR_STRING)],
+        [[some("Grüße 😀"), some("2024-07-01 12:00:00.5"), some("2.25"), some("https://example.com/a?b=1"), none]],
+    )
+    let r = rows.new_rows(mut vm, MYSQL_ROWS, found, NULL, true)
+    assert(rows.next(mut vm, r)!)
+    let york = calendar(mut vm, "America/New_York")
+    let at = t(mut vm, "at")
+
+    // Noon in New York's summer is 16:00 in UTC, and in its winter 17:00.
+    let stamp = more.stamp_in_of(mut vm, r, at, york)!
+    is("{vm.peek_l(stamp, 0)} {vm.peek_l(stamp, 1)}", "{NOON} 500000000", "a moment in New York")
+    let date = more.date_in_of(mut vm, r, at, york)!
+    is("{vm.peek_l(date, 0)}", "1719806400000", "a day in New York")
+    let time = more.time_in_of(mut vm, r, at, york)!
+    is("{vm.peek_l(time, 0)}", "61200000", "a time in New York")
+    let usual = rows.get_stamp(mut vm, r, 2)!
+    let its = more.stamp_in(mut vm, r, 2, NULL)!
+    is("{vm.peek_l(its, 0)}", "{vm.peek_l(usual, 0)}", "the moment without a calendar")
+
+    let words = t(mut vm, "words")
+    let reader = more.get_reader_of(mut vm, r, words)!
+    is(io.read_text(mut vm, reader)!, "Grüße 😀", "a reader")
+    let stream = more.get_ascii_of(mut vm, r, words)!
+    is("{io.drain(mut vm, stream)!.len()}", "12", "a stream's bytes")
+    let c = more.get_clob_of(mut vm, r, words)!
+    is("{clobs.length(mut vm, c)!}", "8", "a long text's length")
+
+    let scaled = more.decimal_scaled(mut vm, r, 3, 1)!
+    let shown = big_decimal.to_plain(mut vm, scaled)!
+    is(vm.text(shown)!, "2.3", "a number with one decimal")
+    let site = t(mut vm, "site")
+    let url = more.get_url_of(mut vm, r, site)!
+    is(vm.text(address_text(vm, url)!)!, "https://example.com/a?b=1", "an address")
+    match more.get_url(mut vm, r, 1) {
+        ok(_) => panic("not an address"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: Malformed URL 'Grüße 😀'.", "no address"),
+    }
+    match more.no_such_value(mut vm, r, 1) {
+        ok(_) => panic("an array"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLFeatureNotSupportedException: ", "no arrays"),
+    }
+
+    // A NULL is null as any of them, and `wasNull` says so.
+    for n in 0..6 {
+        let got = match n {
+            0 => more.stamp_in(mut vm, r, 5, york)!,
+            1 => more.date_in(mut vm, r, 5, york)!,
+            2 => more.get_reader(mut vm, r, 5)!,
+            3 => more.get_ascii(mut vm, r, 5)!,
+            4 => more.get_clob(mut vm, r, 5)!,
+            _ => more.get_url(mut vm, r, 5)!,
+        }
+        assert(got == NULL and rows.was_null(vm, r)!, "a NULL as {n}")
+    }
+
+    let facts = rows.get_facts(mut vm, r)!
+    assert(not more.minds_case(mut vm, facts, 1)! and not more.minds_case(mut vm, facts, 2)! and not more.minds_case(mut vm, facts, 3)!)
+    assert(not more.is_money(mut vm, facts, 3)! and more.can_be_sought(mut vm, facts, 1)!)
+    // Its columns have names, as those of a table do.
+    assert(not more.only_reads(mut vm, facts, 1)! and more.can_be_written(mut vm, facts, 1)!)
+}
+
+fn text_of(vm: mut Vm, held: Ref) -> String {
+    let reader = clobs.reader(mut vm, held)!
+    return io.read_text(mut vm, reader)!
+}
+
+fn clob(vm: mut Vm) {
+    let connection = vm.new_object(MYSQL_CONNECTION)
+    let c = more.make_clob(mut vm, connection)!
+    is("{clobs.length(mut vm, c)!}", "0", "a new one")
+    let hello = t(mut vm, "hello world")
+    is("{clobs.set_string(mut vm, c, 1, hello)!}", "11", "what was written")
+    let big = t(mut vm, "WORLD!")
+    _ = clobs.set_string(mut vm, c, 7, big)!
+    is(text_of(mut vm, c), "hello WORLD!", "written over and past its end")
+    let half = clobs.substring(mut vm, c, 7, 5)!
+    is(vm.text(half)!, "WORLD", "a part")
+    _ = clobs.set_string_part(mut vm, c, 1, big, 0, 1)!
+    is(text_of(mut vm, c), "Wello WORLD!", "a part of a text")
+    let what = t(mut vm, "WORLD")
+    is("{clobs.position(mut vm, c, what, 1)!} {clobs.position(mut vm, c, what, 8)!}", "7 -1", "where a text is")
+    let other = clobs.new_clob(mut vm, MYSQL_CLOB, what)
+    is("{clobs.position_of_clob(mut vm, c, other, 1)!}", "7", "where another is")
+
+    // A writer's and a stream's text is there once they're closed.
+    let w = clobs.writer(mut vm, c, 1)!
+    io.put_units(mut vm, w, [72, 73])!
+    is(text_of(mut vm, c), "Wello WORLD!", "before the writer is closed")
+    clobs.close_writer(mut vm, w)!
+    is(text_of(mut vm, c), "HIllo WORLD!", "after")
+    let s = clobs.stream(mut vm, c, 13)!
+    io.write_own_byte(mut vm, s, 63)!
+    clobs.close_stream(mut vm, s)!
+    is(text_of(mut vm, c), "HIllo WORLD!?", "from a stream")
+
+    clobs.cut(mut vm, c, 2)!
+    is(text_of(mut vm, c), "HI", "cut")
+    for (from, len, why) in [(0i64, 1i32, "CLOB start position can not be < 1"), (2, 2, "CLOB start position + length can not be > length of CLOB")] {
+        match clobs.substring(mut vm, c, from, len) {
+            ok(_) => panic("a part that isn't there"),
+            err(e) => is(told(mut vm, e), "java.sql.SQLException: {why}", "a part that isn't there"),
+        }
+    }
+    clobs.free(mut vm, c)!
+    match clobs.length(mut vm, c) {
+        ok(_) => panic("a freed one"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: Invalid operation on closed CLOB", "a freed one"),
+    }
+}
+
+fn blob(vm: mut Vm) {
+    let b = vm.new_object(MYSQL_BLOB)
+    let bytes = new_byte_array(mut vm, [1, 2, 3, 4, 5])
+    vm.put_r(b, 0, bytes)
+    let part = clobs.blob_stream_part(mut vm, b, 2, 3)!
+    is("{io.drain(mut vm, part)!}", "[2, 3, 4]", "a part of its bytes")
+    let what = new_byte_array(mut vm, [3, 4])
+    is("{clobs.blob_position(mut vm, b, what, 1)!} {clobs.blob_position(mut vm, b, what, 4)!}", "3 -1", "where bytes are")
+    _ = clobs.blob_write_part(mut vm, b, 1, bytes, 3, 2)!
+    let s = clobs.blob_stream(mut vm, b, 6)!
+    io.write_own_byte(mut vm, s, 9)!
+    clobs.close_stream(mut vm, s)!
+    is("{rows.blob_bytes(mut vm, b)!}", "[4, 5, 3, 4, 5, 9]", "written")
+}
+
+fn parameters(vm: mut Vm) {
+    let connection = vm.new_object(MYSQL_CONNECTION)
+    let sql = t(mut vm, "values (?, ?, ?, ?, ?, ?, ?, ?)")
+    let s = mysql.prepare(mut vm, connection, sql)!
+    let york = calendar(mut vm, "America/New_York")
+    let stamp = old_dates.new_date(mut vm, TIMESTAMP, NOON)
+    vm.put_l(stamp, 1, 500000000)
+    more.set_stamp_in(mut vm, s, 1, stamp, york)!
+    // It's the evening before there.
+    let date = old_dates.new_date(mut vm, SQL_DATE, 1719792000000)
+    more.set_date_in(mut vm, s, 2, date, york)!
+    let time = old_dates.new_date(mut vm, TIME_CLASS, 61200250)
+    more.set_time_in(mut vm, s, 3, time, york)!
+    let words = t(mut vm, "it's long")
+    let c = clobs.new_clob(mut vm, MYSQL_CLOB, words)
+    more.set_clob(mut vm, s, 4, c)!
+    let reader = clobs.reader(mut vm, c)!
+    more.set_reader_sized(mut vm, s, 5, reader, 4)!
+    let ascii = clobs.ascii(mut vm, c)!
+    more.set_ascii_sized(mut vm, s, 6, ascii, 6)!
+    let url = vm.new_object(URL)
+    let site = t(mut vm, "https://example.com/")
+    url_init(mut vm, url, site)!
+    more.set_url(mut vm, s, 7, url)!
+    more.set_clob(mut vm, s, 8, NULL)!
+    let shown = asks.describe(mut vm, s)!
+    is(
+        vm.text(shown)!,
+        "com.mysql.cj.jdbc.ClientPreparedStatement: values ('2024-07-01 12:00:00.5', '2024-06-30', '12:00:00.25', 'it''s long', 'it''s', 'it''s l', 'https://example.com/', NULL)",
+        "parameters",
+    )
+    match more.no_such_parameter(mut vm, s, 1, NULL) {
+        ok => panic("an array"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLFeatureNotSupportedException: ", "no arrays"),
+    }
+}

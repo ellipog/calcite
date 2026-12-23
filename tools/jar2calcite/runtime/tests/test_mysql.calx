@@ -13,6 +13,7 @@ import jrt.mysql_asks as asks
 import jrt.mysql_facts as facts
 import jrt.mysql_parts.{changes_too, first_word, keys_given, quoted, split}
 import jrt.mysql_rows as rows
+import jrt.mysql_updates as updates
 import jrt.mysql_talk.{BLOB, DATE, DATE_TIME, DECIMAL, DOUBLE, LONG, LONG_LONG, Outcome, TIME, TIMESTAMP as STAMP, TINY, VAR_STRING, YEAR}
 import jrt.object.{box_int, text_of}
 import jrt.old_dates.{stamp_of_text}
@@ -67,6 +68,7 @@ fn on_the_servers_thread(vm: mut Vm) {
     is("{asks.update(mut vm, s, sql)!}", "3", "a question on the server's thread")
     let took = vm.host.clock - from
     assert(took > 0 and took < 1000, "it took {took} ms")
+    changing_rows(mut vm, c)
 
     // The settings say how long it waits, or the server does.
     vm.host.held_most = 60000
@@ -82,6 +84,75 @@ fn on_the_servers_thread(vm: mut Vm) {
     let words = "java.io.IOException: Calcite can't wait any longer for the database here, since the whole server stands still meanwhile. A scheduled task or another thread can"
     fails_to_connect(mut vm, w, "jdbc:mysql://silent/homes", 4000, words)
     _ = unsafe { Global<Told>.take() }
+}
+
+// Rows changed in the result they're in, by the statements the server gets for that.
+fn changing_rows(vm: mut Vm, c: Ref) {
+    let s = mysql.statement_of(mut vm, c, 1004, 1008)!
+    let sql = t(mut vm, "select id, name, data from pets")
+    let r = asks.query(mut vm, s, sql)!
+    is("{rows.get_changes(vm, r)!} {rows.next(mut vm, r)!}", "1008 true", "it can be changed")
+    let word = t(mut vm, "it's new")
+    updates.update_string(mut vm, r, 2, word)!
+    is(name_in(mut vm, r), "old", "before the row is changed")
+    updates.update_row(mut vm, r)!
+    is(name_in(mut vm, r), "it's new", "and after")
+    updates.refresh_row(mut vm, r)!
+
+    updates.to_new_row(mut vm, r)!
+    let name = t(mut vm, "name")
+    let other = t(mut vm, "other")
+    updates.update_string_of(mut vm, r, name, other)!
+    match rows.get_string(mut vm, r, 2) {
+        ok(_) => panic("a value of a row that isn't there"),
+        err(e) => is(shown_error(vm, vm.caught(e)), "SQLException: Calcite can't read a new row before insertRow and moveToCurrentRow S1000 0", "a new row"),
+    }
+    updates.insert_row(mut vm, r)!
+    updates.to_current_row(mut vm, r)!
+    is(name_in(mut vm, r), "it's new", "back at the row")
+    assert(rows.last(mut vm, r)!)
+    is("{rows.get_int(mut vm, r, 1)!} {name_in(mut vm, r)}", "9 other", "the row that's new")
+    updates.delete_row(mut vm, r)!
+    is("{rows.get_int(mut vm, r, 1)!} {rows.is_last(mut vm, r)!}", "7 true", "the row before it")
+
+    // Not in a result that's only for reading, nor in one with something from nowhere in it.
+    let usual = mysql.statement(mut vm, c)!
+    let plain = asks.query(mut vm, usual, sql)!
+    let sum = t(mut vm, "select 1; select 2")
+    let worked_out = asks.query(mut vm, s, sum)!
+    for its in [plain, worked_out] {
+        _ = rows.next(mut vm, its)!
+        match updates.update_int(mut vm, its, 1, 5) {
+            ok => panic("changed"),
+            err(e) => {
+                let line = shown_error(vm, vm.caught(e))
+                assert(line.starts_with("NotUpdatable: Result Set not updatable."), line)
+            },
+        }
+    }
+    let told = unsafe { Global<Told>.take() }!
+    is(told.lines.join("\n"), CHANGED, "what the server got")
+    unsafe { Global.put(Told { world: NULL, lines: [], owes: 0 }) }
+}
+
+fn name_in(vm: mut Vm, r: Ref) -> String {
+    let s = rows.get_string(mut vm, r, 2)!
+    return vm.text(s)!
+}
+
+const CHANGED: str = #"
+  the server hears UPDATE `homes`.`kinds` SET `name` = 'it''s new' WHERE `id` = '7' AND ALL_OF_IT
+  the server hears SELECT `id`, `name`, `data` FROM `homes`.`kinds` WHERE `id` = '7' AND ALL_OF_IT
+  the server hears SELECT `id`, `name`, `data` FROM `homes`.`kinds` WHERE `id` = '7' AND ALL_OF_IT
+  the server hears INSERT INTO `homes`.`kinds` (`name`) VALUES ('other')
+  the server hears SELECT `id`, `name`, `data` FROM `homes`.`kinds` WHERE `id` = LAST_INSERT_ID()
+  the server hears DELETE FROM `homes`.`kinds` WHERE `id` = '9' AND ALL_OF_IT
+"#
+
+const ALL_OF_IT: str = "(SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = 'homes' AND TABLE_NAME = 'kinds' AND INDEX_NAME = 'PRIMARY') = 1"
+
+fn pets(id: str, name: str) -> List<u8> {
+    return result([("id", LONG, 11, 515, 63), ("name", VAR_STRING, 64, 0, 45), ("data", BLOB, 65535, 144, 63)], [[some(id), some(name), none]], 2)
 }
 
 fn fails_to_connect(vm: mut Vm, w: Ref, address: str, takes: i64, inner: str) {
@@ -848,8 +919,18 @@ fn asked(l: mut FakeSocket, body: List<u8>) {
                 tell("  the server hears {text}")
                 out = done(1, 0, 0, 2)
             },
+            "select id, name, data from pets" => out = pets("7", "old"),
             _ => {
-                if text.starts_with("insert into homes (") {
+                if text.contains("`homes`.`kinds`") {
+                    tell("  the server hears {text.replace(ALL_OF_IT, "ALL_OF_IT")}")
+                    out = if not text.starts_with("SELECT") {
+                        done(1, 1, 9, 2)
+                    } else if text.contains("LAST_INSERT_ID()") {
+                        pets("9", "other")
+                    } else {
+                        pets("7", "it's new")
+                    }
+                } else if text.starts_with("insert into homes (") {
                     tell("  the server hears {text}")
                     out = done(1, 1, 9, 2)
                 } else if text.starts_with("insert into batch") {
