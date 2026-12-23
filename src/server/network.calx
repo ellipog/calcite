@@ -233,7 +233,7 @@ import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat
 import server.play.{environment_with, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.alloc_trim.{BgTrim}
-import server.entity_regions.{EntityRegions}
+import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
@@ -10131,9 +10131,14 @@ pub struct Network {
     regions: Regions<Whole, i32>
     lockstep_topology: (usize, usize)? = none
     live_actors: LiveActors? = none
-    // Whether entity turns split by owner with no live actors to run them side by side, the
-    // one-thread reference tests hold live actors' results against (D21).
+    // Whether entity turns split by owner, which only tests turn on: with live actors side by side,
+    // else on this thread, the reference live actors' results are held against (D21).
     split_entities: bool = false
+    // While live actors run and entities tick in one pass, `parallel-regions` (CAL-2804): each
+    // level's regions for natural spawning alone, with a random and seeds each, none for a level
+    // with one region or fewer, and whose chunks are whose for it.
+    spawn_regions: List<Box<EntityRegions>?> = []
+    spawn_owners: Shared<Owners>? = none
     weather_plans: List<WeatherPlan?> = []
     weather_loan_audit: bool = false
     // Letters border chunks sent into other owners' chunks, and those dropped as stale, so far.
@@ -18430,10 +18435,27 @@ impl Network {
         self.finish_tick(now)
     }
 
-    pub fn enable_live_actors(mut self) {
+    /// Runs natural spawning, random ticks, rain and snow side by side where a level's players are
+    /// far enough apart to be in several regions, each region's on a worker, if `parallel-regions`
+    /// has it so, `wanted`, or for a replay if its recording did. Entities tick in one pass all the
+    /// same, on the level's own random (CAL-2804). Gives whether they do.
+    pub fn use_parallel_regions(mut self, wanted: bool) -> bool {
+        let by_region = self.link.parallel_regions(wanted)
+        if by_region { self.start_live_actors() }
+        return by_region
+    }
+
+    fn start_live_actors(mut self) {
         var actors = LiveActors {}
         actors.reconcile(self.regions.layout)
         self.live_actors = some(actors)
+    }
+
+    /// Splits entity turns by owner too, each region's side by side, for tests of the split turns
+    /// (CAL-1580).
+    pub fn enable_live_actors(mut self) {
+        self.start_live_actors()
+        self.split_entities = true
         self.reconcile_tick_owners()
         self.reconcile_read_owners()
     }
@@ -18442,6 +18464,86 @@ impl Network {
     /// the split turns and those that hold live actors' results against one thread's (D21).
     pub fn split_entities_for_test(mut self) {
         self.split_entities = true
+    }
+
+    /// How many regions natural spawning goes by in the level `d` with its entities in one pass, 0
+    /// where it goes by none.
+    pub fn spawn_region_count_for_test(self, d: usize) -> usize {
+        if d >= self.spawn_regions.len() { return 0 }
+        let held = self.spawn_regions[d] else return 0
+        return held.value.ids.len()
+    }
+
+    /// For tests: how many times the level `d`'s terrain for its workers, natural spawning's while
+    /// entities tick in one pass, was made from every chunk (CAL-2804).
+    pub fn spawn_terrain_whole_builds_for_test(self, d: usize) -> usize {
+        return self.levels[d].terrain_whole_builds
+    }
+
+    /// For tests: how many hold the level `d`'s terrain for its workers, the level itself and each
+    /// view it keeps for one (CAL-2804).
+    pub fn spawn_terrain_holders_for_test(self, d: usize) -> usize {
+        var holders = if self.levels[d].holds_worker_terrain() { 1usize } else { 0usize }
+        if d < self.spawn_views.len() {
+            for view in self.spawn_views[d] {
+                if view.value.holds_worker_terrain() { holders += 1 }
+            }
+        }
+        return holders
+    }
+
+    // Lets go of the level `d`'s terrain for its spawning workers, and of their views, which hold it
+    // too, as nothing uses it until they next spawn there.
+    fn release_spawn_terrain(mut self, d: usize) {
+        self.levels[d].release_spawn_terrain()
+        if d < self.spawn_views.len() { self.spawn_views[d].clear() }
+    }
+
+    // At the barrier, while entities tick in one pass: each level's regions as natural spawning
+    // alone goes by them, or none where it has one region or fewer and spawns as a level does
+    // without `parallel-regions`. A region's random forks from the level's as it first spawns, which
+    // doesn't move on for it, and goes when the region does.
+    fn lay_out_spawning(mut self) {
+        self.spawn_owners = none
+        while self.spawn_regions.len() > self.levels.len() { _ = self.spawn_regions.pop() }
+        while self.spawn_regions.len() < self.levels.len() { self.spawn_regions.push(none) }
+        for d in 0..self.levels.len() {
+            let was = self.spawn_regions[d].take()
+            if not self.regions.entity_owners.has_multiple_regions_in(d) {
+                self.release_spawn_terrain(d)
+                continue
+            }
+            if self.spawn_owners == none {
+                self.spawn_owners = some(Shared(self.regions.entity_owners.copy()))
+            }
+            var held = was ?? Box(EntityRegions())
+            held.value.split_spawning(d, self.regions.layout)
+            self.spawn_regions[d] = some(held)
+        }
+    }
+
+    // Whether workers spawn the level `d`'s mobs by region while its entities tick in one pass.
+    fn spawns_by_region(self, d: usize) -> bool {
+        return d < self.spawn_regions.len() and self.spawn_regions[d] != none
+    }
+
+    // The level `d`'s mobs counted by the region whose chunk each is in, where a plugin's `caps`
+    // limit a region's and the level's entities tick in one pass (D2480), none where neither is so.
+    fn tally_by_region(self, d: usize, caps: List<SpawnCaps>) -> RegionTally? {
+        if not caps.any(|cap| cap.region_limit != none) or not self.regions.entity_owners.has_multiple_regions_in(d) {
+            return none
+        }
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        if es.regions != none { return none }
+        var tally = RegionTally.new(self.regions.entity_owners.regions_in(d))
+        for (category, _, x, _, z, _) in self.counted_mobs(es) {
+            let pos = ChunkPos.containing(x, z)
+            if self.levels[d].full(pos) {
+                tally.count(self.regions.entity_owners.of(d, pos.x, pos.z), category)
+            }
+        }
+        return some(tally)
     }
 
     fn reconcile_tick_owners(mut self) {
@@ -21052,6 +21154,9 @@ impl Network {
                 self.reseeded[d] = true
                 let seed = level_random_seed(base, self.world.dims[d].id)
                 self.levels[d].set_seed(seed)
+                if d < self.spawn_regions.len() {
+                    if let held = mut self.spawn_regions[d] { held.value.streams.clear() }
+                }
                 if d < self.entities.len() {
                     if let cx_eb_15135 = mut self.entities[d] {
                         if let es = mut cx_eb_15135.value {
@@ -27614,15 +27719,21 @@ impl Network {
         var spawning = List<i32>()
         var masks = List<List<i32>>()
         var caps = List<SpawnCaps>()
+        // Each region's mobs, where a plugin limits a region's and entities tick in one pass.
+        var tally: RegionTally? = none
+        // Whether workers spawn each region's mobs side by side this tick. Thunder's strikes draw
+        // between the chunks' spawns, and plugins' rules run on this thread, so both spawn in one
+        // pass.
+        let side_by_side = ROUTED != 2 and self.live_actors != none and not self.world.dims[d].weather.thundering() and not self.force_unhoisted_spawning
         if self.spawn_mobs_in(d) {
             let counted = self.levels[d].natural_spawn_chunk_count()
             var state = self.spawn_state_of(d, counted, players.copy())
             if ROUTED == 2 {
                 if let active = mut caller {
-                    let regional = if let cx_bx = self.entities[d] { let es = cx_bx.value else panic("empty es"); es.regions != none } else { false }
                     if active.chains.value[CAPS_CHAIN..RAID_CHAIN].any(|chain| not chain.is_empty()) {
-                        caps = active.caps(state, regional)
+                        caps = active.caps(state, self.regions.entity_owners.has_multiple_regions_in(d))
                         state.apply_caps(caps)
+                        tally = self.tally_by_region(d, caps)
                     }
                 }
             }
@@ -27637,12 +27748,20 @@ impl Network {
                             spawning = regions.value.categories(d, counted, enemies, persistent)
                         }
                         masks = regions.value.allowed.copy()
+                    } else if let regions = tally {
+                        let (any, each) = regions.categories(counted, enemies, persistent, state.counts, caps)
+                        spawning = any
+                        masks = each
                     } else if ROUTED == 2 and not caps.is_empty() {
                         spawning = spawning_categories_with_caps(enemies, persistent, state, caps)
                     } else {
                         spawning = spawning_categories(enemies, persistent, state)
                     }
                 }
+            }
+            // With entities in one pass, each region may spawn what the level may.
+            if side_by_side and self.spawns_by_region(d) {
+                for _ in self.spawn_regions[d]!.value.ids { masks.push(spawning.copy()) }
             }
             self.spawn_state = some(state)
         } else if self.world.natural_ready() {
@@ -27756,14 +27875,21 @@ impl Network {
             self.saved_spawn_chunks_total_for_test = chunks.len()
         }
         var ran_hoisted = false
-        if ROUTED != 2 and self.live_actors != none and not can_thunder and not self.world.dims[d].weather.thundering() and not self.force_unhoisted_spawning and not active_masks.is_empty() {
+        if side_by_side and not active_masks.is_empty() {
             if let p = place {
                 self.run_spawn_turns(d, chunks, eligible, active_masks, p)
                 ran_hoisted = true
             }
         }
         if not ran_hoisted {
-            self.levels[d].release_spawn_terrain()
+            // Kept through a tick workers spawn nothing in, as thunder's or one with every mob cap
+            // full, as making it again from every chunk takes many times what keeping it does.
+            if ROUTED != 2 and self.spawns_by_region(d) and self.spawn_mobs_in(d) {
+                // The views still hold the one it was made from.
+                if self.levels[d].rest_spawn_terrain() and d < self.spawn_views.len() { self.spawn_views[d].clear() }
+            } else {
+                self.release_spawn_terrain(d)
+            }
         }
         if not ran_hoisted and not self.force_unhoisted_spawning {
             if let p = place {
@@ -27796,7 +27922,9 @@ impl Network {
                                 cats_bits = active_mask
                             } else {
                                 let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
-                                if let es = maker.entities {
+                                if let regions = tally {
+                                    mk_idx = regions.slot(actor)
+                                } else if let es = maker.entities {
                                     mk_idx = es.regions!.value.slot(actor)
                                 }
                                 cats_bits = active_mask_bits[mk_idx]
@@ -27816,7 +27944,9 @@ impl Network {
                                     if ROUTED == 2 {
                                         let cats = if active_masks.is_empty() { active_spawning.copy() } else { active_masks[mk_idx].copy() }
                                         var regional: List<i32>? = none
-                                        if let es = maker.entities {
+                                        if let regions = tally {
+                                            regional = some(regions.counts_with_caps(mk_idx, state.counts, caps))
+                                        } else if let es = maker.entities {
                                             if let group = es.regions { regional = some(group.value.spawning_counts_with_caps(d, mk_idx, caps)) }
                                         }
                                         if let rules = mut caller {
@@ -27826,7 +27956,9 @@ impl Network {
                                                 err(e) => thrown = some("{e.exception}: {e.message}"),
                                             }
                                             if not before.is_empty() {
-                                                if let es = mut maker.entities {
+                                                if let regions = mut tally {
+                                                    regions.record(mk_idx, before, state.counts)
+                                                } else if let es = mut maker.entities {
                                                     if let regions = mut es.regions {
                                                         regions.value.record_spawning(mk_idx, before, state.counts)
                                                     }
@@ -27914,15 +28046,15 @@ impl Network {
                 let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                 if masks.is_empty() {
                     if ROUTED == 2 {
-                        self.tick_spawning_chunk_with(d, pos, spawning, place, mut caller, none, caps)
+                        self.tick_spawning_chunk_with(d, pos, spawning, place, mut caller, none, caps, mut tally)
                     } else {
                         self.tick_spawning_chunk(d, pos, spawning, place)
                     }
                 } else {
                     let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
-                    let k = self.entities[d]!.value!.regions!.value.slot(actor)
+                    let k = if let regions = tally { regions.slot(actor) } else { self.entities[d]!.value!.regions!.value.slot(actor) }
                     if ROUTED == 2 {
-                        self.tick_spawning_chunk_with(d, pos, masks[k], place, mut caller, some(k), caps)
+                        self.tick_spawning_chunk_with(d, pos, masks[k], place, mut caller, some(k), caps, mut tally)
                     } else {
                         self.tick_spawning_chunk(d, pos, masks[k], place)
                     }
@@ -28689,7 +28821,9 @@ impl Network {
         }
         self.spawn_phases.mobs += lap(ph, mut mark)
         self.levels[d].spawn_audit_laps = ph
-        let inputs = self.levels[d].snapshot_spawn_inputs(chunks, mobs_shared.value)
+        // With entities in one pass, the regions are natural spawning's own.
+        let alone = self.spawns_by_region(d)
+        let inputs = self.levels[d].snapshot_spawn_inputs_by(chunks, mobs_shared.value, if alone { some((self.spawn_owners.copy()!, d)) } else { none })
         self.spawn_phases.inputs += lap(ph, mut mark)
         if ph {
             let (plan, dirty) = self.levels[d].spawn_terrain_plan()
@@ -28710,7 +28844,7 @@ impl Network {
         _ = self.mob_facts_ready()
         var base = self.levels[d].lend_random()
         var es = self.take_entities(d)
-        var regions = es.regions.take()!
+        var regions = if alone { self.spawn_regions[d].take()! } else { es.regions.take()! }
         var groups = List<List<(usize, ChunkPos)>>()
         for _ in masks {
             groups.push([])
@@ -28734,13 +28868,18 @@ impl Network {
             self.spawn_views.push(List<Box<Level>>())
         }
         var active_slots: usize = 0
+        var unseeded = false
         for slot in 0..groups.len() {
             if not groups[slot].is_empty() {
                 active_slots += 1
+                if not regions.value.spawn_seeds.contains(regions.value.ids[slot]) { unseeded = true }
             }
         }
         var state_opt: SpawnState? = some(state)
         var turns = List<SpawnTurn>()
+        // The server's own seeds move on once for the regions that fork theirs this tick, so one
+        // whose ID a region here had before doesn't give its mobs the UUIDs of that one's.
+        if alone and unseeded { _ = self.entity_seed(0) }
         let seed_base = self.lend_seeds()
         let last = self.lend_ids().last()!
         for slot in 0..groups.len() {
@@ -28757,7 +28896,7 @@ impl Network {
             let turn_state = if active_slots == 1 { state_opt.take()! } else { state_opt!.copy() }
             turns.push(SpawnTurn { slot: slot, chunks: groups[slot].copy(), categories: masks[slot].copy(), state: turn_state, mobs: mobs_shared.copy(), blocks: view, maker: Box(local), random: random, stale: stale })
         }
-        es.regions = some(regions)
+        if alone { self.spawn_regions[d] = some(regions) } else { es.regions = some(regions) }
         self.put_entities(d, es)
         self.spawn_phases.views += lap(ph, mut mark)
         let natural = self.world.natural.take()!
@@ -28860,14 +28999,14 @@ impl Network {
         self.world.natural = some(natural)
         var finished = self.take_entities(d)
         var highest = last
-        if let restored = mut finished.regions {
-            for turn in mut turns {
-                base.collect_lines(mut turn.random)
-                restored.value.return_random(turn.slot, turn.random.copy())
-                restored.value.spawn_seeds.insert(restored.value.ids[turn.slot], turn.maker.value.seeds)
-                highest = highest.max(turn.maker.value.ids.last_on_stride() ?? last)
-            }
+        var restored = if alone { self.spawn_regions[d].take()! } else { finished.regions.take()! }
+        for turn in mut turns {
+            base.collect_lines(mut turn.random)
+            restored.value.return_random(turn.slot, turn.random.copy())
+            restored.value.spawn_seeds.insert(restored.value.ids[turn.slot], turn.maker.value.seeds)
+            highest = highest.max(turn.maker.value.ids.last_on_stride() ?? last)
         }
+        if alone { self.spawn_regions[d] = some(restored) } else { finished.regions = some(restored) }
         self.give_back_ids(IdBlock.alone(highest))
         self.put_entities(d, finished)
         self.levels[d].give_back_random(base)
@@ -28901,7 +29040,7 @@ impl Network {
         self.spawn_phases.add += lap(ph, mut mark)
     }
 
-    fn tick_spawning_chunk_with(mut self, d: usize, pos: ChunkPos, spawning: List<i32>, place: SpawnPlace?, caller: mut SpawningCaller?, owner: usize?, caps: List<SpawnCaps>) {
+    fn tick_spawning_chunk_with(mut self, d: usize, pos: ChunkPos, spawning: List<i32>, place: SpawnPlace?, caller: mut SpawningCaller?, owner: usize?, caps: List<SpawnCaps>, tally: mut RegionTally?) {
         self.levels[d].inhabit(pos)
         if self.levels[d].entity_ticking(pos) and self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering() {
             if self.levels[d].next_int_below(100000) == 0 {
@@ -28939,7 +29078,9 @@ impl Network {
         var thrown: String? = none
         var random = self.levels[d].lend_random()
         var regional: List<i32>? = none
-        if let es = maker.entities {
+        if let regions = tally {
+            if let k = owner { regional = some(regions.counts_with_caps(k, state.counts, caps)) }
+        } else if let es = maker.entities {
             if let group = es.regions {
                 if let k = owner { regional = some(group.value.spawning_counts_with_caps(d, k, caps)) }
             }
@@ -28951,7 +29092,9 @@ impl Network {
                 err(e) => thrown = some("{e.exception}: {e.message}"),
             }
             if not before.is_empty() {
-                if let es = mut maker.entities {
+                if let regions = mut tally {
+                    regions.record(owner!, before, state.counts)
+                } else if let es = mut maker.entities {
                     if let regions = mut es.regions {
                         regions.value.record_spawning(owner!, before, state.counts)
                     }
@@ -32250,11 +32393,17 @@ impl Network {
             }
         }
         if self.live_actors != none {
-            if claims_changed or self.tick_owners_revision == none or self.tick_owners_revision!.1 != self.levels.len() {
-                self.reconcile_tick_owners()
-            }
-            if claims_changed or self.read_owners_revision == none {
-                self.reconcile_read_owners()
+            if not self.split_entities {
+                if claims_changed or self.spawn_regions.len() != self.levels.len() {
+                    self.lay_out_spawning()
+                }
+            } else {
+                if claims_changed or self.tick_owners_revision == none or self.tick_owners_revision!.1 != self.levels.len() {
+                    self.reconcile_tick_owners()
+                }
+                if claims_changed or self.read_owners_revision == none {
+                    self.reconcile_read_owners()
+                }
             }
             self.weigh_hot_regions()
         }
@@ -32264,10 +32413,9 @@ impl Network {
         }
         for d in 0..self.levels.len() {
             let ids = self.regions.entity_owners.regions_in(d)
-            // Splitting entity turns by owner pays off only where live actors run them side by
-            // side. WHOLE ticks a level's entities in one pass however far apart its players are,
-            // in vanilla's order and on the level's own random stream, as it does for one region.
-            if ids.len() <= 1 or (self.live_actors == none and not self.split_entities) {
+            // A level's entities tick in one pass however far apart its players are, in vanilla's
+            // order and on the level's own random stream, as they do for one region (D2568).
+            if ids.len() <= 1 or not self.split_entities {
                 if d < self.entities.len() {
                     if let cx_eb_23796 = mut self.entities[d] {
                         if let es = mut cx_eb_23796.value {
@@ -40629,6 +40777,8 @@ impl Network {
         }
         self.levels[d] = Level.new(0, 0)
         if d < self.weather_plans.len() { self.weather_plans[d] = none }
+        if d < self.spawn_regions.len() { self.spawn_regions[d] = none }
+        self.release_spawn_terrain(d)
         self.entities[d] = some(Box(some(LevelEntities())))
     }
 
