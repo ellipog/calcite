@@ -1017,6 +1017,7 @@ En el último tick de una preparación válida, antes de consumir el ingrediente
 | `recipes` | `nbt` | no | Identificadores de las recetas aplicables por ranura de botella. |
 | `results` | `nbt` | sí | Pilas de salida por ranura. Sustituye el compuesto de una sola vez, con las mismas claves y un objeto por ranura modificada. |
 | `ticks` | `i32` | no | Tiempo total de preparación en ticks. |
+| `fuel` | `i32` | no | Para cuántas tandas más alcanza su combustible. |
 
 ## brew_start
 
@@ -1382,3 +1383,120 @@ Una tolva está a punto de recoger un objeto que está sobre ella o encima de el
 | `pos` | `block_pos` | no | La tolva. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad de objeto. |
 | `item` | `item` | no | Su pila. |
+
+## furnace_burn
+
+Un horno, un alto horno o un ahumador está a punto de quemar combustible. Si se cancela, el combustible se queda, y el horno vuelve a preguntar en su siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `item` | `item` | no | El combustible, antes de tomar uno. |
+| `burn_time` | `i32` | sí | Cuántos ticks arde. |
+| `consume` | `bool` | sí | Si toma uno del combustible. |
+
+## furnace_start
+
+Un horno, un alto horno o un ahumador empieza a cocinar un objeto.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `item` | `item` | no | Lo que cocina. |
+| `recipe` | `str` | no | El ID de la receta. |
+| `ticks` | `i32` | sí | Cuántos ticks tarda. |
+
+## furnace_smelt
+
+Un horno, un alto horno o un ahumador ha terminado de cocinar un objeto. Si se cancela, el objeto se queda, y el horno empieza de nuevo con él.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `item` | `item` | no | Lo que cocinó, antes de tomar uno. |
+| `result` | `item` | sí | Lo que sale de ello. Si no cabe con lo que ya hay en el horno, no sale nada. |
+| `recipe` | `str` | no | El ID de la receta. |
+
+## furnace_extract
+
+Un jugador tomó lo que hizo un horno y recibe la experiencia por ello. Llega una vez por cada receta que se usó.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `recipe` | `str` | no | El ID de la receta. |
+| `item` | `item` | no | Lo que hace la receta, tantos como se tomaron. |
+| `amount` | `i32` | no | Cuántos se tomaron. |
+| `xp` | `i32` | sí | La experiencia. |
+
+## brew_fuel
+
+Un soporte para pociones está a punto de tomar combustible. Si se cancela, el combustible se queda, y el soporte vuelve a preguntar en su siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El soporte para pociones. |
+| `item` | `item` | no | El combustible, antes de tomar uno. |
+| `power` | `i32` | sí | Para cuántas pociones alcanza. |
+| `consume` | `bool` | sí | Si toma uno del combustible. |
+
+## enchant_offers
+
+Una mesa de encantamientos está a punto de mostrar a un jugador lo que puede hacerle a un objeto. Si se cancela, no muestra ofertas.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `item` | `item` | no | El objeto en la mesa. |
+| `offers` | `nbt` | sí | `offers`, una lista de tres compuestos con `enchantment`, su ID, `level` y `cost`, el nivel de experiencia que pide. Un compuesto vacío no es ninguna oferta. |
+| `shelves` | `i32` | no | Cuántas estanterías tiene la mesa. |
+
+## enchant_item
+
+Un jugador está encantando un objeto en una mesa de encantamientos. Si se cancela, el objeto, sus niveles y el lapislázuli se quedan como estaban.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `item` | `item` | no | El objeto. |
+| `cost` | `i32` | sí | El nivel de experiencia que pide. Se gastan menos. |
+| `button` | `i32` | no | La oferta que eligió, de 0 a 2. |
+| `enchantments` | `nbt` | sí | El nivel de cada encantamiento que recibe, por su ID. |
+| `hint` | `str` | no | El encantamiento que mostraba la oferta. Opcional. |
+| `hint_level` | `i32` | no | El nivel que mostraba. Opcional. |

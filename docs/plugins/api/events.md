@@ -1017,6 +1017,7 @@ On the last tick of a valid brew, before consuming the ingredient. Cancelling ke
 | `recipes` | `nbt` | no | Matched recipe IDs keyed by bottle slot. |
 | `results` | `nbt` | yes | Output stacks keyed by bottle slot. Replace the compound in one edit, keeping the same keys and one item per changed slot. |
 | `ticks` | `i32` | no | The batch's total brewing time in ticks. |
+| `fuel` | `i32` | no | How many more batches its fuel is good for. |
 
 ## brew_start
 
@@ -1382,3 +1383,120 @@ A hopper is about to take in an item lying on it or above it. Cancelling leaves 
 | `pos` | `block_pos` | no | The hopper. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
 | `item` | `item` | no | Its stack. |
+
+## furnace_burn
+
+A furnace, a blast furnace or a smoker is about to burn fuel. Cancelling leaves the fuel, and the furnace asks again on its next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `item` | `item` | no | The fuel, before it takes one. |
+| `burn_time` | `i32` | yes | How many ticks it burns for. |
+| `consume` | `bool` | yes | Whether it takes one of the fuel. |
+
+## furnace_start
+
+A furnace, a blast furnace or a smoker starts to cook an item.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `item` | `item` | no | What it cooks. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `ticks` | `i32` | yes | How many ticks it takes. |
+
+## furnace_smelt
+
+A furnace, a blast furnace or a smoker is done cooking an item. Cancelling leaves the item, and the furnace starts on it again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `item` | `item` | no | What it cooked, before it takes one. |
+| `result` | `item` | yes | What comes of it. If that doesn't fit with what's in the furnace already, nothing does. |
+| `recipe` | `str` | no | The recipe's ID. |
+
+## furnace_extract
+
+A player took what a furnace made, and gets the experience for it. It comes once for each recipe that was used.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `item` | `item` | no | What the recipe makes, as many as were taken. |
+| `amount` | `i32` | no | How many were taken. |
+| `xp` | `i32` | yes | The experience. |
+
+## brew_fuel
+
+A brewing stand is about to take fuel. Cancelling leaves the fuel, and the stand asks again on its next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `item` | `item` | no | The fuel, before it takes one. |
+| `power` | `i32` | yes | How many brews it's good for. |
+| `consume` | `bool` | yes | Whether it takes one of the fuel. |
+
+## enchant_offers
+
+An enchanting table is about to show a player what it can do to an item. Cancelling shows no offers.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `item` | `item` | no | The item in the table. |
+| `offers` | `nbt` | yes | `offers`, a list of three compounds with `enchantment`, its ID, `level` and `cost`, the experience level it takes. An empty compound is no offer. |
+| `shelves` | `i32` | no | How many bookshelves the table has. |
+
+## enchant_item
+
+A player is enchanting an item at an enchanting table. Cancelling leaves the item, their levels and the lapis lazuli.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `item` | `item` | no | The item. |
+| `cost` | `i32` | yes | The experience level it takes. Fewer are used up. |
+| `button` | `i32` | no | The offer they chose, 0 to 2. |
+| `enchantments` | `nbt` | yes | The level of each enchantment it gets, by its ID. |
+| `hint` | `str` | no | The enchantment the offer showed. Optional. |
+| `hint_level` | `i32` | no | The level it showed. Optional. |

@@ -1,0 +1,401 @@
+module jrt.work_events
+
+import jrt.bags.{menu_from}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BREWING_STAND_FUEL_EVENT, BREW_EVENT, ENCHANTMENT_OFFER, ENCHANT_ITEM_EVENT, FURNACE_BURN_EVENT, FURNACE_EXTRACT_EVENT, FURNACE_SMELT_EVENT, FURNACE_START_SMELT_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, PREPARE_ITEM_ENCHANT_EVENT}
+import jrt.enchants.{enchantment_ref}
+import jrt.entries.{entry_key, same_entry}
+import jrt.events.{new_event}
+import jrt.game.{array_of, log_thrown, need}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{block_inventory, stack_or_none}
+import jrt.items.{get_type}
+import jrt.menus.{view_now}
+import jrt.object.{box_int, new_table, table_entries, table_put}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref}
+import jrt.recipes.{recipe_ref}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack, same_parts, same_tag}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// What furnaces, brewing stands and enchanting tables do, which plugins can stop or change.
+
+/// The first place of an event's own. The block, or the view, is before it.
+const FIRST: usize = 2
+
+fn block_at(vm: mut Vm, e: Happening) -> Ref? {
+    let world = e.world(vm, "world") else return none
+    let (x, y, z) = e.block("pos") else return none
+    let there = world_ref(mut vm, world)
+    return some(new_block(mut vm, there, x, y, z))
+}
+
+fn item_in(vm: mut Vm, e: Happening, name: str) -> Ref {
+    let s = Stack.from_nbt(e.tag(name) ?? Tag.End)
+    return new_item(mut vm, s)
+}
+
+fn recipe_in(vm: mut Vm, e: Happening) -> Ref {
+    let name = e.text("recipe") else return NULL
+    let tag = vm.host.bags.recipe(name) else return NULL
+    match recipe_ref(mut vm, name, tag) {
+        ok(recipe) => return recipe,
+        err(why) => {
+            log_thrown(mut vm, "ERROR", "Could not read the recipe {name}", why)
+            return NULL
+        },
+    }
+}
+
+/// Says what became of a number or a flag of the server's, if the plugin changed it.
+fn say_int(vm: Vm, e: Happening, reply: mut Reply, name: str, event: Ref, at: usize) {
+    let now = vm.peek_i(event, at)
+    if e.int(name) != some(now) {
+        reply.set(name, Tag.Int(now))
+    }
+}
+
+fn say_flag(vm: Vm, e: Happening, reply: mut Reply, name: str, event: Ref, at: usize) {
+    let now = vm.peek_i(event, at) != 0
+    if e.flag(name) != now {
+        reply.set(name, Tag.Byte(if now { 1i8 } else { 0i8 }))
+    }
+}
+
+/// Says what an item is now, if it's another.
+fn say_item(vm: mut Vm, e: Happening, reply: mut Reply, name: str, item: Ref) {
+    match stack_or_none(vm, item) {
+        ok(after) => {
+            let now = after ?? Stack()
+            if now != Stack.from_nbt(e.tag(name) ?? Tag.End) {
+                reply.set(name, now.to_nbt() ?? Tag.End)
+            }
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's item", why),
+    }
+}
+
+//@on furnace_burn org/bukkit/event/inventory/FurnaceBurnEvent
+pub fn burns(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_at(mut vm, e) else return
+    let event = new_event(mut vm, FURNACE_BURN_EVENT, block)
+    let fuel = item_in(mut vm, e, "item")
+    vm.put_r(event, FIRST, fuel)
+    vm.put_i(event, FIRST, e.int("burn_time") ?? 0)
+    vm.put_i(event, FIRST + 1, 1)
+    vm.put_i(event, FIRST + 2, int(e.flag("consume")))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    // Fuel that isn't to burn doesn't light the furnace.
+    if vm.peek_i(event, FIRST + 1) == 0 {
+        vm.put_i(event, FIRST, 0)
+    }
+    say_int(vm, e, mut reply, "burn_time", event, FIRST)
+    say_flag(vm, e, mut reply, "consume", event, FIRST + 2)
+}
+
+//@on furnace_start org/bukkit/event/inventory/FurnaceStartSmeltEvent
+pub fn starts(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_at(mut vm, e) else return
+    let event = new_event(mut vm, FURNACE_START_SMELT_EVENT, block)
+    let source = item_in(mut vm, e, "item")
+    vm.put_r(event, FIRST, source)
+    let recipe = recipe_in(mut vm, e)
+    vm.put_r(event, FIRST + 1, recipe)
+    vm.put_i(event, FIRST, e.int("ticks") ?? 0)
+    _ = tell(mut vm, event)
+    say_int(vm, e, mut reply, "ticks", event, FIRST)
+}
+
+//@on furnace_smelt org/bukkit/event/inventory/FurnaceSmeltEvent
+pub fn smelts(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_at(mut vm, e) else return
+    let event = new_event(mut vm, FURNACE_SMELT_EVENT, block)
+    let source = item_in(mut vm, e, "item")
+    vm.put_r(event, FIRST, source)
+    let result = item_in(mut vm, e, "result")
+    vm.put_r(event, FIRST + 1, result)
+    let recipe = recipe_in(mut vm, e)
+    vm.put_r(event, FIRST + 2, recipe)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_r(event, FIRST + 1)
+    say_item(mut vm, e, mut reply, "result", now)
+}
+
+//@on furnace_extract org/bukkit/event/inventory/FurnaceExtractEvent
+pub fn extracted(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let block = block_at(mut vm, e) else return
+    let event = new_event(mut vm, FURNACE_EXTRACT_EVENT, block)
+    let player = player_ref(mut vm, who)
+    vm.put_r(event, FIRST, player)
+    let item = item_in(mut vm, e, "item")
+    vm.put_r(event, FIRST + 1, item)
+    // The experience is every event's of its kind, before this one's own number.
+    vm.put_i(event, FIRST, e.int("xp") ?? 0)
+    vm.put_i(event, FIRST + 1, e.int("amount") ?? 0)
+    _ = tell(mut vm, event)
+    say_int(vm, e, mut reply, "xp", event, FIRST)
+}
+
+//@ org/bukkit/event/inventory/FurnaceExtractEvent.getItemType()Lorg/bukkit/Material;
+pub fn extracted_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let item = try vm.get_r(this, FIRST + 1)
+    return try get_type(mut vm, item)
+}
+
+//@on brew_fuel org/bukkit/event/inventory/BrewingStandFuelEvent
+pub fn fuels(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_at(mut vm, e) else return
+    let event = new_event(mut vm, BREWING_STAND_FUEL_EVENT, block)
+    let fuel = item_in(mut vm, e, "item")
+    vm.put_r(event, FIRST, fuel)
+    vm.put_i(event, FIRST, e.int("power") ?? 0)
+    vm.put_i(event, FIRST + 1, int(e.flag("consume")))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_int(vm, e, mut reply, "power", event, FIRST)
+    say_flag(vm, e, mut reply, "consume", event, FIRST + 1)
+}
+
+/// What comes of the bottles is a list of the stand's three places. The server takes something else
+/// for one that has a bottle.
+//@on brew org/bukkit/event/inventory/BrewEvent
+pub fn brews(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_at(mut vm, e) else return
+    let event = new_event(mut vm, BREW_EVENT, block)
+    let inventory = block_inventory(mut vm, block, "BREWING", 5, NULL)
+    vm.put_r(event, FIRST, inventory)
+    let Compound(before) = e.tag("results") ?? Tag.End else return
+    var all: List<Ref> = []
+    for i in 0..3 {
+        let s = if let t = before.find("{i}") { Stack.from_nbt(t) } else { Stack() }
+        all.push(new_item(mut vm, s))
+    }
+    let results = vm.new_list(all)
+    vm.put_r(event, FIRST + 1, results)
+    vm.put_i(event, FIRST, e.int("fuel") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = if let ok(xs) = vm.items(vm.peek_r(event, FIRST + 1)) { xs } else { return }
+    var after: LinkedMap<String, Tag> = LinkedMap()
+    var changed = false
+    for (slot, t) in before {
+        let at = usize.wrap(i32.parse(slot) ?? 0)
+        // A list a plugin made shorter leaves nothing in the rest.
+        var s = Stack()
+        if at < now.len() {
+            if let ok(there) = stack_or_none(vm, now[at]) {
+                s = there ?? Stack()
+            }
+        }
+        changed = changed or s != Stack.from_nbt(t)
+        after.insert(slot.copy(), s.to_nbt() ?? Tag.Compound(LinkedMap()))
+    }
+    if changed {
+        reply.set("results", Tag.Compound(after))
+    }
+}
+
+// Enchanting tables.
+
+/// An event about the menu a player has open, with them and the table in it.
+fn table_event(vm: mut Vm, e: Happening, class: i32) -> Ref? {
+    let who = e.player(vm, "player") else return none
+    let said = e.tag("info") else return none
+    let info = menu_from(said, |raw: u64| vm.host.world_of(raw), |raw: u64| vm.host.uuid_of_entity(raw))
+    let player = player_ref(mut vm, who)
+    let table_at = info.block.copy()
+    let view = view_now(mut vm, player, info)
+    let event = new_event(mut vm, class, view)
+    vm.put_r(event, FIRST, player)
+    if let (world, x, y, z) = table_at {
+        let there = world_ref(mut vm, world)
+        let block = new_block(mut vm, there, x, y, z)
+        vm.put_r(event, FIRST + 1, block)
+    }
+    let item = item_in(mut vm, e, "item")
+    vm.put_r(event, FIRST + 2, item)
+    return some(event)
+}
+
+//@on enchant_offers org/bukkit/event/enchantment/PrepareItemEnchantEvent
+pub fn offers(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = table_event(mut vm, e, PREPARE_ITEM_ENCHANT_EVENT) else return
+    let given = e.tag("offers") ?? Tag.End
+    var all: List<Ref> = []
+    if let List(three) = given.get("offers") ?? Tag.End {
+        for one in three {
+            all.push(offer_ref(mut vm, one))
+        }
+    }
+    let array = array_of(mut vm, "org/bukkit/enchantments/EnchantmentOffer", all)
+    vm.put_r(event, FIRST + 3, array)
+    vm.put_i(event, FIRST, e.int("shelves") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    var after: List<Tag> = []
+    for i in 0..3 {
+        let offer = if let ok(o) = vm.load_r(array, i) { o } else { NULL }
+        after.push(offer_tag(vm, offer))
+    }
+    var now: LinkedMap<String, Tag> = LinkedMap()
+    now.insert("offers", Tag.List(after))
+    let said = Tag.Compound(now)
+    if not same_tag(said, given) {
+        reply.set("offers", said)
+    }
+}
+
+/// Null for no offer.
+fn offer_ref(vm: mut Vm, t: Tag) -> Ref {
+    let id = (t.get("enchantment") ?? Tag.End).as_str() else return NULL
+    let o = vm.new_object(ENCHANTMENT_OFFER)
+    let enchantment = enchantment_ref(mut vm, id)
+    vm.put_r(o, 0, enchantment)
+    vm.put_i(o, 0, i32.wrap((t.get("level") ?? Tag.End).as_int() ?? 1))
+    vm.put_i(o, 1, i32.wrap((t.get("cost") ?? Tag.End).as_int() ?? 1))
+    return o
+}
+
+fn offer_tag(vm: Vm, offer: Ref) -> Tag {
+    var m: LinkedMap<String, Tag> = LinkedMap()
+    if offer != NULL {
+        if let ok(id) = entry_key(vm, vm.peek_r(offer, 0)) {
+            m.insert("enchantment", Tag.String(id))
+            m.insert("level", Tag.Int(vm.peek_i(offer, 0)))
+            m.insert("cost", Tag.Int(vm.peek_i(offer, 1)))
+        }
+    }
+    return Tag.Compound(m)
+}
+
+/// 0 for no offer.
+//@ org/bukkit/event/enchantment/PrepareItemEnchantEvent.getExpLevelCostsOffered()[I
+pub fn offered_costs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let array = try vm.get_r(this, FIRST + 3)
+    let ints = vm.class_named("[I")
+    let out = try vm.new_ints(ints, 3)
+    for i in 0..3 {
+        let offer = try vm.load_r(array, i)
+        let cost = if offer == NULL { 0 } else { vm.peek_i(offer, 1) }
+        try vm.store_i(out, i, cost)
+    }
+    return out
+}
+
+//@on enchant_item org/bukkit/event/enchantment/EnchantItemEvent
+pub fn enchants(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = table_event(mut vm, e, ENCHANT_ITEM_EVENT) else return
+    let Compound(before) = e.tag("enchantments") ?? Tag.End else return
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (id, level) in before {
+        let key = enchantment_ref(mut vm, id)
+        let n = box_int(mut vm, i32.wrap(level.as_int() ?? 1))
+        if let err(why) = table_put(mut vm, map, key, n) {
+            log_thrown(mut vm, "ERROR", "Could not pass event EnchantItemEvent", why)
+            return
+        }
+    }
+    vm.put_r(event, FIRST + 3, map)
+    if let id = e.text("hint") {
+        let hint = enchantment_ref(mut vm, id)
+        vm.put_r(event, FIRST + 4, hint)
+    }
+    vm.put_i(event, FIRST, e.int("cost") ?? 0)
+    vm.put_i(event, FIRST + 1, e.int("button") ?? 0)
+    vm.put_i(event, FIRST + 2, e.int("hint_level") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_int(vm, e, mut reply, "cost", event, FIRST)
+    var after: LinkedMap<String, Tag> = LinkedMap()
+    if let ok(pairs) = table_entries(vm, map) {
+        for (enchantment, level) in pairs {
+            if let ok(id) = entry_key(vm, enchantment) {
+                after.insert(id, Tag.Int(vm.peek_i(level, 0)))
+            }
+        }
+    }
+    if not same_parts(after, before) {
+        reply.set("enchantments", Tag.Compound(after))
+    }
+}
+
+// `EnchantmentOffer`.
+
+fn check_positive(vm: mut Vm, n: i32, what: str) ! Thrown {
+    if n < 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{what} must be positive, was {n}")
+    }
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.<init>(Lorg/bukkit/enchantments/Enchantment;II)V
+pub fn init_offer(vm: mut Vm, this: Ref, enchantment: Ref, level: i32, cost: i32) ! Thrown {
+    try set_offer_enchantment(mut vm, this, enchantment)
+    try set_offer_level(mut vm, this, level)
+    try set_offer_cost(mut vm, this, cost)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.getEnchantment()Lorg/bukkit/enchantments/Enchantment;
+pub fn offer_enchantment(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.setEnchantment(Lorg/bukkit/enchantments/Enchantment;)V
+pub fn set_offer_enchantment(vm: mut Vm, this: Ref, enchantment: Ref) ! Thrown {
+    try need(mut vm, enchantment, "enchantment cannot be null")
+    try vm.set_r(this, 0, enchantment)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.getEnchantmentLevel()I
+pub fn offer_level(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.setEnchantmentLevel(I)V
+pub fn set_offer_level(vm: mut Vm, this: Ref, level: i32) ! Thrown {
+    try check_positive(mut vm, level, "the level")
+    try vm.set_i(this, 0, level)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.getCost()I
+pub fn offer_cost(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.setCost(I)V
+pub fn set_offer_cost(vm: mut Vm, this: Ref, cost: i32) ! Thrown {
+    try check_positive(mut vm, cost, "the cost")
+    try vm.set_i(this, 1, cost)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.equals(Ljava/lang/Object;)Z
+pub fn same_offer(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, ENCHANTMENT_OFFER) {
+        return false
+    }
+    let (a, b) = (vm.peek_r(this, 0), vm.peek_r(other, 0))
+    return vm.peek_i(this, 0) == vm.peek_i(other, 0) and vm.peek_i(this, 1) == vm.peek_i(other, 1) and try same_entry(mut vm, a, b)
+}
+
+//@ org/bukkit/enchantments/EnchantmentOffer.hashCode()I
+pub fn offer_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let enchantment = try vm.get_r(this, 0)
+    return ((try entry_key(vm, enchantment)).java_hash() * 31 + vm.peek_i(this, 0)) * 31 + vm.peek_i(this, 1)
+}

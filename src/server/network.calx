@@ -98,7 +98,7 @@ import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.live_recipes.{LiveRecipes, RecipeOp}
-import world.hopper_reach.{ItemMove, MovePlace, MoveSaid}
+import world.plugin_asks.{ItemMove, MovePlace, MoveSaid, WorkAsk, WorkSaid, ask_bit}
 import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
@@ -122,7 +122,7 @@ import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
-import plugin.abi_v1.{EVENT_CREATIVE_SLOT, EVENT_HOPPER_PICKUP, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_ITEM_MOVE, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS}
+import plugin.abi_v1.{EVENT_BREW_FUEL, EVENT_CREATIVE_SLOT, EVENT_ENCHANT_ITEM, EVENT_ENCHANT_OFFERS, EVENT_FURNACE_BURN, EVENT_FURNACE_EXTRACT, EVENT_FURNACE_SMELT, EVENT_FURNACE_START, EVENT_HOPPER_PICKUP, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_ITEM_MOVE, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -3618,6 +3618,21 @@ impl BlockRuleCalls for RuleCaller {
         return said
     }
 
+    fn ask_work(self, here: u64, what: WorkAsk, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+        if unsafe { count_at(self.loans) } != self.loan { return WorkSaid { fields: fields } }
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            let said = dispatch_work(mut turn.value.driver, self, here, what, pos, fields)
+            unsafe { _ = turn.into_ptr() }
+            return said
+        }
+        var slot = unsafe { driver_at(self.at) }
+        var said = WorkSaid()
+        if let dr = mut slot.value { said = dispatch_work(mut dr, self, here, what, pos, fields) } else { said.fields = fields }
+        unsafe { _ = slot.into_ptr() }
+        return said
+    }
+
     fn item_sucked(self, here: u64, hopper: BlockPos, id: i32, stack: Tag) -> bool {
         if unsafe { count_at(self.loans) } != self.loan { return true }
         if self.turn {
@@ -3672,6 +3687,24 @@ fn dispatch_item_sucked(dr: mut Driver, c: RuleCaller, here: u64, hopper: BlockP
     fields.insert(String("item"), stack.copy())
     let outcome = dispatch_in_level(mut dr, c, here, EVENT_HOPPER_PICKUP, hopper, fields) else return true
     return not outcome.cancelled
+}
+
+fn dispatch_work(dr: mut Driver, c: RuleCaller, here: u64, what: WorkAsk, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+    var asked = fields
+    let event = match what {
+        WorkAsk.FurnaceBurn => EVENT_FURNACE_BURN,
+        WorkAsk.FurnaceStart => EVENT_FURNACE_START,
+        WorkAsk.FurnaceSmelt => EVENT_FURNACE_SMELT,
+        WorkAsk.BrewFuel => EVENT_BREW_FUEL,
+    }
+    var sent = asked.copy()
+    sent.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
+    let outcome = dispatch_in_level(mut dr, c, here, event, pos, sent) else return WorkSaid { fields: asked }
+    for name in ["burn_time", "consume", "ticks", "result", "power"] {
+        if not outcome.changed(name) { continue }
+        if let now = outcome.field(name) { asked.insert(String(name), now.copy()) }
+    }
+    return WorkSaid { cancelled: outcome.cancelled, fields: asked }
 }
 
 // Fires an event about the level `c` calls for, at `pos`, in the middle of its own work.
@@ -37522,9 +37555,14 @@ impl Network {
         let wire_power = self.plugins_listen(EVENT_REDSTONE_CHANGE)
         let moves = self.plugins_listen(EVENT_ITEM_MOVE)
         let pickups = self.plugins_listen(EVENT_HOPPER_PICKUP)
+        var works = 0u32
+        for (what, event) in [(WorkAsk.FurnaceBurn, EVENT_FURNACE_BURN), (WorkAsk.FurnaceStart, EVENT_FURNACE_START), (WorkAsk.FurnaceSmelt, EVENT_FURNACE_SMELT), (WorkAsk.BrewFuel, EVENT_BREW_FUEL)] {
+            if self.plugins_listen(event) { works |= ask_bit(what) }
+        }
         for level in mut self.levels {
             level.item_moves = moves
             level.item_pickups = pickups
+            level.work_asks = works
         }
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
         if let driver = self.driver.value {
@@ -37554,7 +37592,7 @@ impl Network {
                 }
             }
         }
-        let hoppers = moves or pickups
+        let blocks_ask = moves or pickups or works != 0u32
         if ops.is_empty() and not physics and not wire_power {
             for d in 0..self.levels.len() {
                 if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
@@ -37562,8 +37600,8 @@ impl Network {
                 if self.levels[d].wire_power_events { self.levels[d].set_wire_power_events(false) }
             }
             if not self.rule_hooked.is_empty() { self.rehook(List<u32>()) }
-            // What's asked of hoppers reads no mobs, which are the most of a frame.
-            if hoppers { self.frame_rules(Shared(chains), states, combat_framed, plain: true) }
+            // What's asked of hoppers and furnaces reads no mobs, which are the most of a frame.
+            if blocks_ask { self.frame_rules(Shared(chains), states, combat_framed, plain: true) }
             return
         }
         let rules = if ops.is_empty() { BlockRules {} } else { BlockRules.of(ops) }
@@ -37650,7 +37688,7 @@ impl Network {
         let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
         let levels = LentLevels.of(self.levels)
         for d in 0..self.levels.len() {
-            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].item_moves and not self.levels[d].item_pickups { continue }
+            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].item_moves and not self.levels[d].item_pickups and self.levels[d].work_asks == 0u32 { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
@@ -39273,7 +39311,11 @@ impl Network {
         fields.insert(String("ingredient"), offer.ingredient)
         fields.insert(String("bottles"), offer.bottles)
         fields.insert(String("recipes"), offer.recipes)
-        if event == EVENT_BREW { fields.insert(String("results"), offer.results) }
+        if event == EVENT_BREW {
+            fields.insert(String("results"), offer.results)
+            let left = if let Tag.Compound(tags) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End { int_in(tags, "Fuel") } else { 0 }
+            fields.insert(String("fuel"), Tag.Int(left))
+        }
         fields.insert(String("ticks"), Tag.Int(offer.ticks))
         return self.located_region_event(d, event, fields, x, z, none, 0)
     }
@@ -49133,7 +49175,22 @@ impl Network {
                 break
             }
             award.push(i)
-            self.levels[d].pop_cooking_experience(con.player.x, con.player.y, con.player.z, times.number_int() ?? 0, value)
+            var xp = self.levels[d].cooking_experience(times.number_int() ?? 0, value)
+            if self.plugins_listen(EVENT_FURNACE_EXTRACT) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+                fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+                fields.insert(String("recipe"), Tag.Str(id.copy()))
+                if let Tag.Compound(made) = book.value.all[i].tag() {
+                    if let result = made.find("result") { fields.insert(String("item"), with_count(result, removes.max(1)) ?? result.copy()) }
+                }
+                fields.insert(String("amount"), Tag.Int(removes))
+                fields.insert(String("xp"), Tag.Int(xp))
+                let outcome = self.client_player_event(mut con, EVENT_FURNACE_EXTRACT, fields)
+                if let Tag.Int(n) = outcome.field("xp") ?? Tag.End { xp = n.max(0) }
+                if con.closing or con.gone { return }
+            }
+            self.levels[d].pop_experience(con.player.x, con.player.y, con.player.z, xp)
         }
         // The orbs made there and then, each seen as it's added, `ChunkMap.addEntity`, before the
         // recipes are given and before the click's `broadcastChanges` sends the slots it changed
@@ -50353,6 +50410,58 @@ impl Network {
             open.offers[7 + i] = made.levels[i]
         }
         con.player.container = some(open)
+        if let s = stack { if self.plugins_listen(EVENT_ENCHANT_OFFERS) and enchantable(s, items) { self.asked_offers(mut con, s, shelves) } }
+    }
+
+    // Asks plugins of the offers an enchanting table makes for what's in it, and takes what they say
+    // instead (CAL-2835).
+    fn asked_offers(mut self, con: mut Connection, stack: Tag, shelves: i32) {
+        let shared = self.levels[con.player.dim].world_loot() else return
+        let shown = if let open = con.player.container { open.offers.copy() } else { return }
+        var offers = List<Tag>()
+        for i in 0usize..3 {
+            var one = JavaHashMap<String, Tag>()
+            if shown[i] > 0 and shown[4 + i] >= 0 {
+                one.insert(String("enchantment"), Tag.Str(shared.value.enchanting.name(shown[4 + i])))
+                one.insert(String("level"), Tag.Int(shown[7 + i]))
+                one.insert(String("cost"), Tag.Int(shown[i]))
+            }
+            offers.push(Tag.Compound(one))
+        }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("info"), view_tag(self.menu_view(con)))
+        fields.insert(String("item"), bundle_unmarked(stack).0)
+        var list = JavaHashMap<String, Tag>()
+        list.insert(String("offers"), Tag.List(offers))
+        fields.insert(String("offers"), Tag.Compound(list))
+        fields.insert(String("shelves"), Tag.Int(shelves))
+        let menu = menu_identity(con)
+        let outcome = self.client_player_event(mut con, EVENT_ENCHANT_OFFERS, fields)
+        if con.closing or con.gone or menu_identity(con) != menu { return }
+        var now = List<(i32, i32, i32)>()
+        if outcome.cancelled {
+            now = [(0, -1, -1), (0, -1, -1), (0, -1, -1)]
+        } else if outcome.changed("offers") {
+            let Tag.Compound(said) = outcome.field("offers") ?? Tag.End else return
+            let Tag.List(all) = said.find("offers")?.copy() ?? Tag.End else return
+            for one in all {
+                var row = (0, -1, -1)
+                if let Tag.Compound(m) = one {
+                    if let Tag.Str(name) = m.find("enchantment")?.copy() ?? Tag.End {
+                        if let id = shared.value.enchanting.id_of(name) { row = (int_in(m, "cost").max(0), id, int_in(m, "level")) }
+                    }
+                }
+                now.push(row)
+            }
+        } else { return }
+        var changed = con.player.container.take() else return
+        for i in 0usize..now.len().min(3) {
+            let (cost, clue, level) = now[i]
+            changed.offers[i] = cost
+            changed.offers[4 + i] = clue
+            changed.offers[7 + i] = level
+        }
+        con.player.container = some(changed)
     }
 
     // `EnchantmentMenu.clickMenuButton` of the offer `button` (CAL-338): none but its three, nor
@@ -50391,7 +50500,39 @@ impl Network {
         }
         let s = stack!
         var random = LegacyRandom.new(0)
-        let picked = table_picks(shared.value.enchanting, mut random, s.copy(), items, open.offers[3], button, cost)
+        var picked = table_picks(shared.value.enchanting, mut random, s.copy(), items, open.offers[3], button, cost)
+        if self.plugins_listen(EVENT_ENCHANT_ITEM) {
+            var levels = JavaHashMap<String, Tag>()
+            for (id, n_levels) in picked { levels.insert(shared.value.enchanting.name(id), Tag.Int(n_levels)) }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("item"), bundle_unmarked(s).0)
+            fields.insert(String("cost"), Tag.Int(cost))
+            fields.insert(String("button"), Tag.Int(button))
+            fields.insert(String("enchantments"), Tag.Compound(levels))
+            if open.offers[4 + n] >= 0 {
+                fields.insert(String("hint"), Tag.Str(shared.value.enchanting.name(open.offers[4 + n])))
+                fields.insert(String("hint_level"), Tag.Int(open.offers[7 + n]))
+            }
+            con.player.container = some(open)
+            fields.insert(String("info"), view_tag(self.menu_view(con)))
+            let menu = menu_identity(con)
+            let outcome = self.client_player_event(mut con, EVENT_ENCHANT_ITEM, fields)
+            if con.closing or con.gone or menu_identity(con) != menu { return false }
+            let again = con.player.container.take() else return false
+            open = again
+            var price = cost
+            if let Tag.Int(said) = outcome.field("cost") ?? Tag.End { price = said }
+            if outcome.cancelled or not same_stack(open.held[0], some(s.copy())) or (con.player.status.xp_level < price and not infinite) {
+                con.player.container = some(open)
+                return false
+            }
+            if let Tag.Compound(said) = outcome.field("enchantments") ?? Tag.End {
+                picked.clear()
+                for (name, n_levels) in said {
+                    if let id = shared.value.enchanting.id_of(name) { picked.push((id, n_levels.number_int() ?? 1)) }
+                }
+            }
+        }
         if picked.is_empty() {
             con.player.container = some(open)
             return true
@@ -168825,6 +168966,10 @@ fn why_closed(con: Connection) -> str {
     if con.closing or con.gone { return "disconnect" }
     if con.player.removed_changing { return "teleport" }
     return if player_alive(con) { "unknown" } else { "death" }
+}
+
+fn int_in(m: JavaHashMap<String, Tag>, name: str) -> i32 {
+    return if let n = m.find(name) { n.number_int() ?? 0 } else { 0 }
 }
 
 // The slot of what a menu makes, and how many it's made of; none for a menu that makes nothing.

@@ -3,10 +3,11 @@ import code.{start}
 import jrt.bags.{Bag, Made, Station}
 import jrt.bukkit_text.{plain}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CRAFT_ITEM_EVENT, EVENT_PRIORITY, INVENTORY_CLICK_EVENT, INVENTORY_CLOSE_EVENT, INVENTORY_MOVE_ITEM_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, OBJECT, PREPARE_ANVIL_EVENT, PREPARE_ITEM_CRAFT_EVENT}
+import jrt.classes.{BREWING_STAND_FUEL_EVENT, BREW_EVENT, CRAFT_ITEM_EVENT, ENCHANT_ITEM_EVENT, EVENT_PRIORITY, FURNACE_BURN_EVENT, FURNACE_EXTRACT_EVENT, FURNACE_SMELT_EVENT, INVENTORY_CLICK_EVENT, INVENTORY_CLOSE_EVENT, INVENTORY_MOVE_ITEM_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, OBJECT, PREPARE_ANVIL_EVENT, PREPARE_ITEM_CRAFT_EVENT, PREPARE_ITEM_ENCHANT_EVENT}
 import jrt.clicks.{Clicked, action_name, click_name}
 import jrt.clicks as clicked
 import jrt.craft_events
+import jrt.enchants.{enchantment_ref}
 import jrt.enums_bukkit.{constant_name, known}
 import jrt.events
 import jrt.inventories
@@ -14,7 +15,7 @@ import jrt.happenings.{Happening, Reply}
 import jrt.hopper_events
 import jrt.menu_events
 import jrt.menus
-import jrt.object.{text_of}
+import jrt.object.{box_int, table_put, text_of}
 import jrt.outside.{Uuid}
 import jrt.players.{player_ref, uuid_of}
 import jrt.plugins
@@ -22,6 +23,7 @@ import jrt.recipes
 import jrt.slots.{new_item, stack_of, stacks_in}
 import jrt.stack.{Stack}
 import jrt.vm.{Vm}
+import jrt.work_events
 import std.nbt.{Tag, parse_snbt}
 
 const PLUGIN_YML: str = ##"
@@ -40,6 +42,8 @@ fn main() {
     crafting()
     in_an_anvil()
     hoppers()
+    furnaces()
+    enchanting()
     println("menus: all passed")
 }
 
@@ -246,6 +250,79 @@ fn hoppers() {
     }
     same_lines(done(mut vm), ["CHEST to HOPPER by HOPPER: minecraft:dirt 1", "CHEST to HOPPER by HOPPER: minecraft:stone 1", "CHEST to HOPPER by HOPPER: minecraft:sand 1"], "what's heard of a hopper")
     same_lines(said, ["stopped", "\{count:1,id:\"minecraft:gravel\"\}", "goes"], "what comes of it")
+}
+
+fn told(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), snbt: String) -> List<String> {
+    let world = vm.host.handle_of("minecraft:overworld")!
+    let Compound(fields) = parse_snbt("\{world:{world}L,pos:[I;1,70,1],player:1L,{snbt}\}")! else return []
+    var reply = Reply()
+    run(mut vm, Happening { fields: fields }, mut reply)
+    if reply.cancelled == some(true) {
+        return ["cancelled"]
+    }
+    return reply.changes.map(|c| "{c.0} {c.1}")
+}
+
+fn on_work(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_name(vm.class_at(event))
+    vm.host.bags.done.push(class[class.find_last(".")! + 1..].copy())
+    if vm.is_a(event, FURNACE_BURN_EVENT) {
+        vm.put_i(event, 2, 50)
+        vm.put_i(event, 4, 0)
+    } else if vm.is_a(event, FURNACE_SMELT_EVENT) {
+        let item = new_item(mut vm, Stack.new("minecraft:gold_ingot", 2))
+        vm.put_r(event, 3, item)
+    } else if vm.is_a(event, FURNACE_EXTRACT_EVENT) {
+        let xp = vm.peek_i(event, 2)
+        vm.put_i(event, 2, xp * 2)
+    } else if vm.is_a(event, BREW_EVENT) {
+        let water = new_item(mut vm, Stack.new("minecraft:glass_bottle", 1))
+        let list = vm.new_list([water])
+        vm.put_r(event, 3, list)
+    } else {
+        try events.set_cancelled(mut vm, event, true)
+    }
+}
+
+fn furnaces() {
+    let (made_vm, _, _) = server()
+    var vm = made_vm
+    for class in [FURNACE_BURN_EVENT, FURNACE_SMELT_EVENT, FURNACE_EXTRACT_EVENT, BREW_EVENT, BREWING_STAND_FUEL_EVENT] {
+        listen(mut vm, class, on_work)
+    }
+    _ = done(mut vm)
+    same_lines(told(mut vm, work_events.burns, "item:\{id:\"minecraft:coal\",count:3\},burn_time:1600,consume:1b"), ["burn_time 50", "consume 0b"], "a short fire")
+    same_lines(told(mut vm, work_events.smelts, "item:\{id:\"minecraft:raw_iron\",count:3\},result:\{id:\"minecraft:iron_ingot\",count:1\}"), ["result \{count:2,id:\"minecraft:gold_ingot\"\}"], "gold of iron")
+    same_lines(told(mut vm, work_events.extracted, "item:\{id:\"minecraft:iron_ingot\",count:3\},amount:3,xp:2"), ["xp 4"], "twice the experience")
+    same_lines(told(mut vm, work_events.fuels, "item:\{id:\"minecraft:blaze_powder\",count:3\},power:20,consume:1b"), ["cancelled"], "no fuel")
+    same_lines(told(mut vm, work_events.brews, "results:\{\"0\":\{id:\"minecraft:potion\",count:1\},\"2\":\{id:\"minecraft:potion\",count:1\}\},fuel:3"), ["results \{0:\{count:1,id:\"minecraft:glass_bottle\"\},2:\{\}\}"], "one bottle, and nothing in the last place")
+    same_lines(done(mut vm), ["FurnaceBurnEvent", "FurnaceSmeltEvent", "FurnaceExtractEvent", "BrewingStandFuelEvent", "BrewEvent"], "what was heard")
+}
+
+fn on_enchant(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, PREPARE_ITEM_ENCHANT_EVENT) {
+        let offer = try vm.load_r(vm.peek_r(event, 5), 0)
+        try work_events.set_offer_cost(mut vm, offer, 9)
+        let table = vm.peek_r(event, 5)
+        try vm.store_r(table, 1, NULL)
+        return
+    }
+    let map = vm.peek_r(event, 5)
+    let mending = enchantment_ref(mut vm, "minecraft:mending")
+    let one = box_int(mut vm, 1)
+    _ = try table_put(mut vm, map, mending, one)
+    vm.put_i(event, 2, 5)
+}
+
+fn enchanting() {
+    let (made_vm, _, _) = server()
+    var vm = made_vm
+    listen(mut vm, PREPARE_ITEM_ENCHANT_EVENT, on_enchant)
+    listen(mut vm, ENCHANT_ITEM_EVENT, on_enchant)
+    let menu = "info:\{number:3L,menu:\"minecraft:enchantment\",size:2\},item:\{id:\"minecraft:diamond_sword\",count:1\}"
+    let sharpness = "\{enchantment:\"minecraft:sharpness\",level:1,cost:3\}"
+    same_lines(told(mut vm, work_events.offers, "{menu},offers:\{offers:[{sharpness},{sharpness},\{\}]\},shelves:4"), ["offers \{offers:[\{cost:9,enchantment:\"minecraft:sharpness\",level:1\},\{\},\{\}]\}"], "another price, and one offer less")
+    same_lines(told(mut vm, work_events.enchants, "{menu},cost:3,button:0,enchantments:\{\"minecraft:sharpness\":2\},hint:\"minecraft:sharpness\",hint_level:2"), ["cost 5", "enchantments \{\"minecraft:mending\":1,\"minecraft:sharpness\":2\}"], "mending too")
 }
 
 // A machine with a plugin that's enabled, the overworld, Ann and Bob.

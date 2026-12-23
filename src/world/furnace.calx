@@ -25,6 +25,7 @@ import world.item.{is_item_enabled}
 import world.menu.{count_of, same_components, with_count}
 import world.recipes.{Cooking}
 import world.strict_stack.{template_created}
+import world.plugin_asks.{WorkAsk}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
@@ -175,7 +176,13 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                         var params = container_params(shared.value, state, x, y, z, Tag.Compound(now_tags))
                         level.give_lent_loot(mut params, none)
                         let fuel = slots[1].copy()
-                        let new_lit = burn_duration(f, mut level, shared.value, params, fuel)
+                        var new_lit = burn_duration(f, mut level, shared.value, params, fuel)
+                        var uses_fuel = true
+                        if new_lit > 0 and level.asks_work(WorkAsk.FurnaceBurn) {
+                            let said = level.ask_work(WorkAsk.FurnaceBurn, x, y, z, asked_of(["item"], [fuel.copy()], ["burn_time"], [new_lit], ["consume"]))
+                            new_lit = if said.cancelled { 0 } else { said.int("burn_time", new_lit).max(0) }
+                            uses_fuel = said.flag("consume", true)
+                        }
                         let new_speed = speed_multiplier(f, mut level, shared.value, params, fuel)
                         lit = new_lit
                         lit_total = new_lit
@@ -186,22 +193,40 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                             timer = i32.saturate(f64(ratio * f32.nearest(f64(total))).ceil())
                         }
                         if new_lit > 0 {
-                            consume_fuel(mut level, x, y, z, mut slots)
+                            if uses_fuel { consume_fuel(mut level, x, y, z, mut slots) }
                             stacks_changed = true
                             is_lit = true
                             changed = true
                         }
                     }
                     if is_lit {
+                        if timer == 0 and level.asks_work(WorkAsk.FurnaceStart) {
+                            var fields = asked_of(["item"], [slots[0].copy()], ["ticks"], [total], [])
+                            fields.insert(String("recipe"), Tag.Str(recipe.id.copy()))
+                            total = level.ask_work(WorkAsk.FurnaceStart, x, y, z, fields).int("ticks", total).max(1)
+                        }
                         timer += 1
                         if timer >= total {
                             timer = 0
                             total = total_cook_time(recipe, speed)
-                            burn(mut slots, made)
-                            stacks_changed = true
-                            let times = if used.contains(recipe.id) { used[recipe.id].number_int() ?? 0 } else { 0 }
-                            used.insert(recipe.id.copy(), Tag.Int(times + 1))
-                            used_changed = true
+                            var result = made.copy()
+                            var stopped = false
+                            if level.asks_work(WorkAsk.FurnaceSmelt) {
+                                var fields = asked_of(["item", "result"], [slots[0].copy(), some(made.copy())], [], [], [])
+                                fields.insert(String("recipe"), Tag.Str(recipe.id.copy()))
+                                let said = level.ask_work(WorkAsk.FurnaceSmelt, x, y, z, fields)
+                                stopped = said.cancelled
+                                if let other = said.fields.find("result") { result = other.copy() }
+                                // What a plugin makes of it has to fit too.
+                                stopped = stopped or count_of(some(result.copy())) <= 0 or (result != made and not can_burn(shared.value, slots, result))
+                            }
+                            if not stopped {
+                                burn(mut slots, result)
+                                stacks_changed = true
+                                let times = if used.contains(recipe.id) { used[recipe.id].number_int() ?? 0 } else { 0 }
+                                used.insert(recipe.id.copy(), Tag.Int(times + 1))
+                                used_changed = true
+                            }
                             changed = true
                         }
                     } else {
@@ -460,6 +485,17 @@ fn burn(slots: mut List<Tag?>, made: Tag) {
 
 // `consumeFuel`: one of the fuel used up; what its item leaves, `getCraftingRemainder`, takes its
 // place where none's left, else is dropped at the furnace's corner, `Containers.dropItemStack`.
+/// The fields of a question for plugins: stacks, numbers and flags that are true, by their names.
+pub fn asked_of(stacks: List<str>, each: List<Tag?>, numbers: List<str>, counts: List<i32>, flags: List<str>) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    for i in 0..stacks.len() {
+        if let stack = each[i] { out.insert(String(stacks[i]), stack.copy()) }
+    }
+    for i in 0..numbers.len() { out.insert(String(numbers[i]), Tag.Int(counts[i])) }
+    for name in flags { out.insert(String(name), Tag.Byte(1i8)) }
+    return out
+}
+
 fn consume_fuel<L: DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, slots: mut List<Tag?>) {
     let fuel = slots[1].copy() else return
     let left = with_count(fuel.copy(), count_of(some(fuel.copy())) - 1)

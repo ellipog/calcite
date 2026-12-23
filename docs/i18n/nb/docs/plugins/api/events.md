@@ -1017,6 +1017,7 @@ Ved siste tick av en gyldig brygging, før ingrediensen brukes. Avbrudd bevarer 
 | `recipes` | `nbt` | nei | Oppskriftenes ID-er etter flaskeplass. |
 | `results` | `nbt` | ja | Resultatstabler etter flaskeplass. Erstatt hele samlingen i én endring, med samme nøkler og ett item per endret plass. |
 | `ticks` | `i32` | nei | Samlet bryggetid i ticks. |
+| `fuel` | `i32` | nei | Hvor mange brygg til brenselet holder til. |
 
 ## brew_start
 
@@ -1382,3 +1383,120 @@ En trakt er i ferd med å ta inn en gjenstand som ligger på den eller over den.
 | `pos` | `block_pos` | nei | Trakten. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Gjenstandsenheten. |
 | `item` | `item` | nei | Stabelen dens. |
+
+## furnace_burn
+
+En smelteovn, en masovn eller en røykovn er i ferd med å brenne brensel. Avbryting lar brenselet ligge, og ovnen spør igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `item` | `item` | nei | Brenselet, før den tar ett. |
+| `burn_time` | `i32` | ja | Hvor mange tikk det brenner. |
+| `consume` | `bool` | ja | Om den tar ett av brenselet. |
+
+## furnace_start
+
+En smelteovn, en masovn eller en røykovn begynner på en gjenstand.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `item` | `item` | nei | Det den tilbereder. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+| `ticks` | `i32` | ja | Hvor mange tikk det tar. |
+
+## furnace_smelt
+
+En smelteovn, en masovn eller en røykovn er ferdig med en gjenstand. Avbryting lar gjenstanden ligge, og ovnen begynner på den igjen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `item` | `item` | nei | Det den tilberedte, før den tar ett. |
+| `result` | `item` | ja | Det det blir til. Hvis det ikke går sammen med det som alt ligger i ovnen, blir det ingenting. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+
+## furnace_extract
+
+En spiller tok det en ovn har laget, og får erfaringen for det. Den kommer én gang for hver oppskrift som ble brukt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+| `item` | `item` | nei | Det oppskriften lager, så mange som ble tatt. |
+| `amount` | `i32` | nei | Hvor mange som ble tatt. |
+| `xp` | `i32` | ja | Erfaringen. |
+
+## brew_fuel
+
+Et bryggestativ er i ferd med å ta brensel. Avbryting lar brenselet ligge, og stativet spør igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `item` | `item` | nei | Brenselet, før det tar ett. |
+| `power` | `i32` | ja | Hvor mange brygg det holder til. |
+| `consume` | `bool` | ja | Om det tar ett av brenselet. |
+
+## enchant_offers
+
+Et fortryllelsesbord er i ferd med å vise en spiller hva det kan gjøre med en gjenstand. Avbryting viser ingen tilbud.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `item` | `item` | nei | Gjenstanden på bordet. |
+| `offers` | `nbt` | ja | `offers`, en liste med tre sammensetninger med `enchantment`, ID-en, `level` og `cost`, erfaringsnivået som kreves. En tom sammensetning er ikke noe tilbud. |
+| `shelves` | `i32` | nei | Hvor mange bokhyller bordet har. |
+
+## enchant_item
+
+En spiller fortryller en gjenstand ved et fortryllelsesbord. Avbryting lar gjenstanden, nivåene og lapis lazulien være.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `item` | `item` | nei | Gjenstanden. |
+| `cost` | `i32` | ja | Erfaringsnivået som kreves. Færre blir brukt opp. |
+| `button` | `i32` | nei | Tilbudet de valgte, 0 til 2. |
+| `enchantments` | `nbt` | ja | Nivået til hver fortryllelse den får, etter ID. |
+| `hint` | `str` | nei | Fortryllelsen tilbudet viste. Valgfritt. |
+| `hint_level` | `i32` | nei | Nivået det viste. Valgfritt. |

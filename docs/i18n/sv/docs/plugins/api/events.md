@@ -1017,6 +1017,7 @@ På sista ticken av en giltig bryggning, innan ingrediensen förbrukas. Att avbr
 | `recipes` | `nbt` | nej | Matchade recept-id:n per flaskplats. |
 | `results` | `nbt` | ja | Resultatstackar per flaskplats. Ersätt hela compoundet i en ändring, med samma nycklar och ett föremål per ändrad plats. |
 | `ticks` | `i32` | nej | Omgångens totala bryggtid i tickar. |
+| `fuel` | `i32` | nej | Hur många brygder till bränslet räcker till. |
 
 ## brew_start
 
@@ -1382,3 +1383,120 @@ En tratt är på väg att ta in ett föremål som ligger på den eller ovanför 
 | `pos` | `block_pos` | nej | Tratten. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
 | `item` | `item` | nej | Dess stapel. |
+
+## furnace_burn
+
+En ugn, en masugn eller en rökugn är på väg att elda bränsle. Att avbryta låter bränslet ligga, och ugnen frågar igen nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `item` | `item` | nej | Bränslet, innan den tar ett. |
+| `burn_time` | `i32` | ja | Hur många tick det brinner. |
+| `consume` | `bool` | ja | Om den tar ett av bränslet. |
+
+## furnace_start
+
+En ugn, en masugn eller en rökugn börjar på ett föremål.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `item` | `item` | nej | Vad den tillagar. |
+| `recipe` | `str` | nej | Receptets ID. |
+| `ticks` | `i32` | ja | Hur många tick det tar. |
+
+## furnace_smelt
+
+En ugn, en masugn eller en rökugn är klar med ett föremål. Att avbryta låter föremålet ligga, och ugnen börjar på det igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `item` | `item` | nej | Vad den tillagade, innan den tar ett. |
+| `result` | `item` | ja | Vad det blir av det. Om det inte får plats med det som redan ligger i ugnen blir det ingenting. |
+| `recipe` | `str` | nej | Receptets ID. |
+
+## furnace_extract
+
+En spelare tog det en ugn har gjort och får erfarenheten för det. Den kommer en gång för varje recept som användes.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Ugnen. |
+| `recipe` | `str` | nej | Receptets ID. |
+| `item` | `item` | nej | Vad receptet ger, så många som togs. |
+| `amount` | `i32` | nej | Hur många som togs. |
+| `xp` | `i32` | ja | Erfarenheten. |
+
+## brew_fuel
+
+Ett brygdställ är på väg att ta bränsle. Att avbryta låter bränslet ligga, och stället frågar igen nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Brygdstället. |
+| `item` | `item` | nej | Bränslet, innan det tar ett. |
+| `power` | `i32` | ja | Hur många brygder det räcker till. |
+| `consume` | `bool` | ja | Om det tar ett av bränslet. |
+
+## enchant_offers
+
+Ett förtrollningsbord är på väg att visa en spelare vad det kan göra med ett föremål. Att avbryta visar inga erbjudanden.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `item` | `item` | nej | Föremålet på bordet. |
+| `offers` | `nbt` | ja | `offers`, en lista med tre sammansättningar med `enchantment`, dess ID, `level` och `cost`, erfarenhetsnivån som krävs. En tom sammansättning är inget erbjudande. |
+| `shelves` | `i32` | nej | Hur många bokhyllor bordet har. |
+
+## enchant_item
+
+En spelare förtrollar ett föremål vid ett förtrollningsbord. Att avbryta lämnar föremålet, nivåerna och lapis lazulin orörda.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
+| `item` | `item` | nej | Föremålet. |
+| `cost` | `i32` | ja | Erfarenhetsnivån som krävs. Färre går åt. |
+| `button` | `i32` | nej | Erbjudandet de valde, 0 till 2. |
+| `enchantments` | `nbt` | ja | Nivån på varje förtrollning det får, efter ID. |
+| `hint` | `str` | nej | Förtrollningen erbjudandet visade. Valfritt. |
+| `hint_level` | `i32` | nej | Nivån det visade. Valfritt. |
