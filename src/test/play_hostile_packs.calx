@@ -4,7 +4,9 @@ module test.play_hostile_packs
 
 import protocol.wire.{Writer}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Vanilla, answer_fast, barter_emptied, hooks_redirect, load_vanilla_data, named, one_player, sharpness_experience, stopped, ticked_answer, use_item, with_enchantment_effect}
+import test.support.hostile.{Rig, Vanilla, answer_fast, barter_emptied, entity_tagged, hooks_redirect, load_vanilla_data, named, one_player, sharpness_experience, stopped, ticked_answer, use_item, with_enchantment_effect}
+import world.entities.{Entities, materialize_deferred_entity_tags}
+import world.thrown.{ThrownItem, snowball_item}
 
 pub fn main() {
     let v = load_vanilla_data()
@@ -14,6 +16,11 @@ pub fn main() {
     credit_elsewhere(v, rsa)
     rose_warded(v, rsa)
     blast_hook_link(v, rsa)
+    snowball_snapshot()
+    snowball_flight(v, rsa)
+    snowball_deflected(entity_tagged(v, "minecraft:deflects_projectiles", "minecraft:falling_block"), rsa)
+    snowball_hits(v, rsa, false)
+    snowball_hits(entity_tagged(v, "minecraft:redirectable_projectile", "minecraft:snowball"), rsa, true)
     println("ok")
 }
 
@@ -200,4 +207,146 @@ fn blast_hook_link(v: Vanilla, rsa: RsaKey) {
     assert(hooks.contains("failed"), "the bomber's rod didn't reel in the hook the blast made theirs: {hooks}")
     stopped(mut rig)
     println("ok blast hook link")
+}
+
+fn snowball_snapshot() {
+    var list = Entities.new()
+    list.add_thrown(ThrownItem.snowball_thrown(1, 42, 0.5, 64.0, 0.5, (1i64, 2i64), snowball_item()))
+    var expected = List<u8>()
+    list.saved(1).write_unnamed(mut expected)
+    let snap = list.journal_deferred_item(1)!
+    var ball = list.lend_thrown(1)!
+    ball.body.y += 1.0
+    ball.body.passengers.push(2)
+    list.give_back_thrown(ball)
+    var rider = ThrownItem.snowball_thrown(2, 43, 0.5, 65.0, 0.5, (1i64, 2i64), snowball_item())
+    rider.body.vehicle = some(1)
+    list.add_thrown(rider)
+    list.add_thrown(ThrownItem.hook_cast(3, 44, 0.5, 64.0, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 0))
+    assert(list.journal_deferred_item(2) == none, "passenger saved twice")
+    assert(list.journal_deferred_item(3) == none, "fishing hook saved")
+    list.saved(1).write_unnamed(mut expected)
+    var actual = List<u8>()
+    let tags = materialize_deferred_entity_tags([snap, list.journal_deferred_item(1)!])
+    tags[0].write_unnamed(mut actual)
+    tags[1].write_unnamed(mut actual)
+    assert(actual == expected, "journal changed the snapshot or its passenger tree")
+}
+
+// The second snowball passes through the first unless the pack makes it a target.
+fn snowball_hits(v: Vanilla, rsa: RsaKey, tagged: bool) {
+    let (made, c) = one_player(v, rsa, "snowball-hits-{tagged}", String("Thrower"))
+    var rig = made
+    rig.console(String("tp Thrower 0.5 -60 0.5"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console_fast(String("summon snowball 4.5 -55 3.5 \{NoGravity:1b\}"))
+    rig.console_fast(String("summon snowball 2.5 -55 3.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}"))
+    rig.tick_n(3)
+    let balls = answer_fast(mut rig, String("execute if entity @e[type=snowball]"))
+    let count = if tagged { 1 } else { 2 }
+    assert(balls.contains("Count: {count}"), "snowball collision with redirectable={tagged}: {balls}")
+    if not tagged {
+        // Enough of them gone moves the cow to a new slot as the section is compacted.
+        rig.clients[c].listening = true
+        for _ in 0..168 {
+            rig.console_fast("summon snowball 10 -55 10 \{Tags:[filler]\}")
+        }
+        rig.tick()
+        var metadata = 0
+        for name in rig.clients[c].heard {
+            if name == "set_entity_data" { metadata += 1 }
+        }
+        assert(metadata == 336, "each snowball's item is sent as it's seen and on its first tick, got {metadata}")
+        rig.console_fast("summon cow 4.5 -56 6.5 \{NoAI:1b,NoGravity:1b\}")
+        rig.console_fast("kill @e[tag=filler,limit=140]")
+        rig.tick()
+        var removals = 0
+        for name in rig.clients[c].heard {
+            if name == "remove_entities" { removals += 1 }
+        }
+        assert(removals == 140, "each snowball gone has a packet of its own, got {removals}")
+        var removed = List<i32>()
+        for (id, event) in rig.clients[c].entity_events {
+            if event == none {
+                assert(not removed.contains(id), "duplicate removal of {id}")
+                removed.push(id)
+            }
+        }
+        assert(removed.len() == 140, "missing snowball removals: {removed}")
+        rig.console_fast("summon snowball 2.5 -55 6.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+        let before = answer_fast(mut rig, String("execute if entity @e[type=snowball]"))
+        assert(before.contains("Count: 31"), "unexpected number of snowballs before impact: {before}")
+        rig.tick_n(3)
+        let after = answer_fast(mut rig, String("execute if entity @e[type=snowball]"))
+        assert(after.contains("Count: 30"), "snowball missed the cow after section compaction: {after}")
+    }
+    stopped(mut rig)
+}
+
+// A snowball turns back from a falling block that a pack has in `#deflects_projectiles`, also one
+// the server hasn't made an entity of yet.
+fn snowball_deflected(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("snowball-deflected"), String("Watcher"), true)
+    var rig = made
+    rig.console("tp Watcher 3.5 -60 3.5")
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console_fast("fill 4 -31 0 4 -31 8 minecraft:stone")
+    rig.console_fast("setblock 4 -30 8 minecraft:sand")
+    rig.console_fast("setblock 4 -30 0 minecraft:sand")
+    rig.tick_n(3)
+    rig.console_fast("setblock 4 -31 8 minecraft:air")
+    rig.tick_n(4)
+    assert(rig.server.compact_falling_live(0) == 1, "sand that falls by itself was made an entity")
+    rig.tick_n(60)
+    rig.console_fast("summon snowball 4.5 -33 0.5 \{NoGravity:1b,Motion:[0d,0.1d,0d]\}")
+    rig.console_fast("setblock 4 -31 0 minecraft:air")
+    // No command looks at them meanwhile, as that would make the sand an entity too.
+    rig.tick_n(20)
+    let motion = answer_fast(mut rig, String("data get entity @e[type=snowball,limit=1] Motion[1]"))
+    assert(motion.contains(": -"), "the snowball didn't turn back from the falling sand: {motion}")
+    stopped(mut rig)
+}
+
+// A tracked snowball flies for more than one update interval before its box reaches a portal.
+fn snowball_flight(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("snowball-flight"), String("Watcher"), true)
+    var rig = made
+    rig.console("tp Watcher 3.5 -60 3.5")
+    rig.accept_pending(c)
+    rig.console("execute in minecraft:the_nether run forceload add -16 -16 16 16")
+    rig.tick()
+    rig.console("fill -1 -58 0 2 -54 0 minecraft:obsidian")
+    rig.console("fill 0 -57 0 1 -55 0 minecraft:nether_portal[axis=x]")
+    rig.clients[c].listening = true
+    rig.console("summon snowball 0.5 -56.5 8.5 \{NoGravity:1b,Motion:[0d,0d,-0.5d]\}")
+    rig.tick_n(13)
+    let heard = rig.clients[c].heard.copy()
+    assert(heard.contains(String("move_entity_pos")) or heard.contains(String("move_entity_pos_rot")), "no movement update for the snowball: {heard}")
+    rig.tick_n(8)
+    let arrived = answer_fast(mut rig, String("execute in minecraft:the_nether if entity @e[type=snowball,distance=..256]"))
+    assert(arrived.contains("Count: 1"), "the snowball missed the portal: {arrived}")
+
+    rig.console("execute in minecraft:the_end run forceload add 96 -16 112 16")
+    rig.console("setblock 8 -58 8 minecraft:end_portal")
+    rig.tick_n(2)
+    rig.console("summon snowball 8.5 -50.5 8.5 \{NoGravity:1b,Motion:[0d,-0.5d,0d]\}")
+    let ended = arrives(mut rig, "execute in minecraft:the_end if entity @e[type=snowball,distance=..256]")
+    assert(ended, "the snowball missed the end portal")
+
+    rig.console("setblock 8 -58 8 minecraft:end_gateway\{ExactTeleport:1b,exit_portal:[I;24,-50,8]\}")
+    rig.console("summon snowball 8.5 -50.5 8.5 \{NoGravity:1b,Motion:[0d,-0.5d,0d]\}")
+    let through = arrives(mut rig, "execute if entity @e[type=snowball,x=20,y=-59,z=4,dx=8,dy=16,dz=8]")
+    assert(through, "the snowball missed the end gateway")
+    stopped(mut rig)
+}
+
+// Whether the entity `command` looks for is there within 25 ticks.
+fn arrives(rig: mut Rig, command: str) -> bool {
+    for _ in 0..25 {
+        rig.tick()
+        if answer_fast(mut rig, String(command)).contains("Count: 1") { return true }
+    }
+    return false
 }

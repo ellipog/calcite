@@ -16741,10 +16741,8 @@ impl Network {
                             if es.kept.contains(id) {
                                 items.push(DeferredEntityItem.Ready(es.kept[id].copy()))
                             }
-                        } else if es.list.saved_by_itself(id) {
-                            if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) and not es.list.one_player_rides(id) {
-                                items.push(es.list.journal_deferred_item(id))
-                            }
+                        } else if let item = es.list.journal_deferred_item(id) {
+                            items.push(item)
                         }
                     }
                     if not items.is_empty() {
@@ -56415,6 +56413,24 @@ impl Network {
         return out
     }
 
+    // Read only blocks already present. A missing block or a possible portal needs the
+    // normal preview, which resolves destinations before the entity moves.
+    fn clear_throw(self, d: usize, list: Entities, row: usize, id: i32, f: Facts, t: BodyFacts) -> bool {
+        // The full path first makes entities of the compact falling blocks, so a throw meets them in
+        // the order they came.
+        if list.has_compact_falling() { return false }
+        let b = list.thrown_sweep(row, id) else return false
+        for y in i32.saturate(b.min_y.floor())..=i32.saturate(b.max_y.floor()) {
+            for z in i32.saturate(b.min_z.floor())..=i32.saturate(b.max_z.floor()) {
+                for x in i32.saturate(b.min_x.floor())..=i32.saturate(b.max_x.floor()) {
+                    let state = self.levels[d].state_here(x, y, z) else return false
+                    if t.inside.is_portal(f.block(state)) { return false }
+                }
+            }
+        }
+        return true
+    }
+
     // Hoisted fast entity-tick loop extracted into its own stack frame so its locals are popped
     // before `tick_one` or `finish_tick_one` runs on the deepest Windows call paths.
     fn tick_items_fast(mut self, d: usize, before: u64, f: Facts, min_y: i32, fast: bool, players: List<Follower>) -> (bool, bool, i32?, List<EntitySound>, List<GhastSync>) {
@@ -56643,7 +56659,7 @@ impl Network {
                 var p_ent_info: (i32, i32, i32)? = none
                 var p_ent_t0: u64 = 0
                 if let (id, slow, ekind, ecx, ecz, row_idx) = fast_es.list.skip_and_peek_fast(before, self.levels[d], players, self.profiler.active, codecs) {
-                    if slow or (trips_here and fast_es.list.may_enter_portal(id)) {
+                    if (trips_here and fast_es.list.may_enter_portal(id)) or (slow and not self.clear_throw(d, fast_es.list, row_idx, id, f, t)) {
                         yielded_for_slow = true
                         break
                     }
@@ -169840,10 +169856,14 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
     return out
 }
 
-// Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
-// `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
-// `fake_add` where it spawns an entity with one of their IDs, noted on every connection
-// (CAL-2156).
+fn write_motion(w: mut Writer, id: i32, x: f64, y: f64, z: f64) -> i32 {
+    let pid = ClientboundSetEntityMotion.id(State.Play)
+    w.varint(pid)
+    w.varint(id)
+    lp_vec3(mut w, x, y, z)
+    return pid
+}
+
 fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own List<u8>, f: mut List<u8>) -> (i32, List<u8>) {
     f.clear()
     var last_pid: i32 = -1
@@ -169869,14 +169889,8 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
                 pid = ClientboundRotateHead.id(State.Play)
                 write_packet(ClientboundRotateHead { entity_id: id, y_head_rot: h }, State.Play, mut w)
             },
-            Sent.Motion(x, y, z) => {
-                pid = ClientboundSetEntityMotion.id(State.Play)
-                write_packet(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }, State.Play, mut w)
-            },
-            Sent.Velocity(x, y, z) => {
-                pid = ClientboundSetEntityMotion.id(State.Play)
-                write_packet(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }, State.Play, mut w)
-            },
+            Sent.Motion(x, y, z) => pid = write_motion(mut w, id, x, y, z),
+            Sent.Velocity(x, y, z) => pid = write_motion(mut w, id, x, y, z),
             Sent.Sync(x, y, z, yr, xr, yhr, ground) => {
                 pid = ClientboundEntityPositionSync.id(State.Play)
                 write_packet(ClientboundEntityPositionSync { entity_id: id, kind: 0, x: x, y: y, z: z, y_rot: yr, x_rot: xr, y_head_rot: yhr, on_ground: ground }, State.Play, mut w)
@@ -169896,6 +169910,10 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
     return (last_pid, w.into_bytes())
 }
 
+// Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
+// `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
+// `fake_add` where it spawns an entity with one of their IDs, noted on every connection
+// (CAL-2156).
 fn packet_can_fake(pid: i32, fake_add: bool) -> bool {
     if fake_add { return true }
     let play = State.Play
