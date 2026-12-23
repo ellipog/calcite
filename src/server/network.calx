@@ -273,7 +273,7 @@ import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{Save, Saving, WRITERS as SAVE_WRITERS}
+import server.saving.{SETTLE_NANOS, Save, Saving, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -362,7 +362,7 @@ import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
-import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
+import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, intersected, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
 import world.drops.{award_experience, checked_roll, clone_with_block_entity, drop_block_resources, emit_drops, explosion_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_in as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
@@ -375,7 +375,7 @@ import world.effects.{ActiveEffect, BLINDNESS, FREEZING, OOZING, WEAKNESS, WIND_
 import world.player_effects.{EffectEvent, PlayerEffects}
 import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, armor_share, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block, pours_into}
-import world.clip.{BlockHit, clip_chosen, border_collides, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
+import world.clip.{BlockHit, clip_chosen, border_collides, box_within_border, forgets_on_way, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
 import world.vibrations.{EntityListener, Hearing}
 import world.mob.{MobOrder, OMINOUS_LAYERS, raiders_tagged, ominous_patterns, board as mount_rider, FROSTBITE, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, SNIFF_IDLING, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_average, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, INTERACT_CONSUME, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, finalize_reads_chickens, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_among, species_named, type_name}
@@ -4871,6 +4871,9 @@ struct Player {
     // the blocks under them were last sent them again, `lastSupportedBlocksSend` (D419).
     fall: f64 = 0.0
     in_water: bool = false
+    // Whether a move of theirs went through water since their fluids were last looked at,
+    // `EntityFluidInteraction.Tracker.touchedWhileMoving` (CAL-2962).
+    touched_water: bool = false
     water: f64 = 0.0
     lava: f64 = 0.0
     based: bool = false
@@ -7292,6 +7295,44 @@ impl LevelEntities {
             }
         }
         return cur
+    }
+
+    // Those picked, in the order the tracker's table goes over them, `ChunkMap.entityMap`'s.
+    fn in_tracked_order(self, picked: List<(i32, bool)>) -> List<(i32, bool)> {
+        if picked.len() < 2 {
+            return picked.copy()
+        }
+        var ordered = List<(i32, bool)>()
+        ordered.reserve(picked.len())
+        if let state = self.see_state {
+            if state.value.tracked_order_gen == self.tracked_gen {
+                var placed = List<(usize, i32, bool)>()
+                for (id, player) in picked {
+                    let place = state.value.tracked_order.get(id) else break
+                    placed.push((place, id, player))
+                }
+                if placed.len() == picked.len() {
+                    placed.sort()
+                    for (_, id, player) in placed {
+                        ordered.push((id, player))
+                    }
+                    return ordered
+                }
+            }
+        }
+        var left = Set<i32>()
+        for (id, _) in picked {
+            left.insert(id)
+        }
+        for (id, player) in self.tracked {
+            if left.contains(id) {
+                ordered.push((id, player))
+                if ordered.len() == picked.len() {
+                    break
+                }
+            }
+        }
+        return ordered
     }
 
     fn bump_see_mut(mut self) {
@@ -11105,10 +11146,9 @@ pub struct Network {
     // at none (CAL-2075).
     fake_entities_shown: bool = false
     dialog_sequence: u64 = 0
-    // How far the mobs riding each vehicle of the groups read together since the trackers were
-    // last looked at are seen, by the vehicle's ID, `group_rider_ranges`, counted as it's added
-    // before they are (CAL-742).
-    group_ranges: List<(i32, i32)> = List<(i32, i32)>()
+    // How far the mobs riding each vehicle of the group being added are seen, by the vehicle's ID,
+    // `group_rider_ranges`, counted as it's added before they are (CAL-742). Empty but while one is (CAL-2912).
+    group_ranges: Map<i32, i32> = Map<i32, i32>()
     // The mob whose hit on a player is being dealt, lent out, `mob_attack`'s, where the player's
     // shield finds it, `Ravager.blockedByItem` (CAL-214).
     striking: Mob? = none
@@ -16236,9 +16276,8 @@ impl Network {
             }
             _ = self.quarantine.release(id)
             var lines = List<Entry>()
-            for e in self.entities_with_riders(d, tag, mut lines) {
-                self.add_read(d, e)
-            }
+            let all = self.entities_with_riders(d, tag, mut lines)
+            self.add_group(d, all, true)
             for e in lines {
                 self.logs.push(e.copy())
             }
@@ -17236,7 +17275,32 @@ impl Network {
     fn journal_last(mut self) {
         if self.journal_every <= 0 { return }
         self.journal_now()
-        if let s = mut self.saving { s.settle_providers() }
+        if let s = mut self.saving { s.settle_providers(SETTLE_NANOS) }
+        self.wait_saves()
+        self.prune_journal_unloaded()
+    }
+
+    // What the level `d` hands over to be saved as it closes, and every entity chunk, in a batch of
+    // its own, while its store is still open. Only in a world that a plugin made in a storage
+    // provider, where nothing else takes it there: `journal_last` was before it (CAL-2917). What
+    // the provider refuses stays in the journal, and its store asks again till it has closed.
+    fn journal_closing(mut self, d: usize) {
+        if self.journal_every <= 0 or not self.shared_provider_dimensions.contains(d) { return }
+        let batch_seq = self.journal_batches + 1
+        let folder = self.dim_folder(d)
+        var saves = List<Save>()
+        for (pos, whole) in self.levels[d].journal_snapshots() {
+            saves.push(Save.Chunk("{folder}/region", pos, whole.copy()))
+        }
+        self.journal_entities(d, 0, 0, 1, batch_seq, "{folder}/entities", mut saves)
+        for (pos, tag) in self.levels[d].journal_pois() {
+            saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
+        }
+        // Counted only where there is one, as entity chunks saved later wait for the batch after it.
+        if saves.is_empty() { return }
+        self.journal_batches = batch_seq
+        if not self.hand_batch(saves, [], batch_seq) { return }
+        if let s = mut self.saving { s.settle_providers(0) }
         self.wait_saves()
         self.prune_journal_unloaded()
     }
@@ -17538,12 +17602,7 @@ impl Network {
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
         }
-        var saving = self.saving.take() else return
-        saving.tick = tick
-        let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
-        self.journal_entity_tick = some(snapshot_tick + 1)
-        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
-        self.saving = some(saving)
+        if not self.hand_batch(saves, live, batch_seq) { return }
         // A batch after an autosave, once light's handed the chunk savers what the autosave gave
         // it, the chunk and entity threads asked to say once they've written what it handed them
         // after durability arrives, so the journal can let go of its chunks of then without
@@ -17590,6 +17649,19 @@ impl Network {
             self.journal_probes = some((at, gen, probes))
             self.start_journal_prune_wait()
         }
+    }
+
+    // Hands the saver `saves` as the journal's batch `batch_seq`, all as this tick has them, beside
+    // `live`; false where there's no saver.
+    fn hand_batch(mut self, saves: own List<Save>, live: own List<Save>, batch_seq: u64) -> bool {
+        var saving = self.saving.take() else return false
+        let tick = u64.wrap(self.world.game_time)
+        saving.tick = tick
+        let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
+        self.journal_entity_tick = some(snapshot_tick + 1)
+        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
+        self.saving = some(saving)
+        return true
     }
 
     // Removes preserved unloaded entity snapshots once the saver confirms a batch containing them
@@ -19460,6 +19532,16 @@ impl Network {
         if d >= self.spawn_regions.len() { return 0 }
         let held = self.spawn_regions[d] else return 0
         return held.value.ids.len()
+    }
+
+    /// For tests: as with `CALCITE_WEATHER_LOAN_AUDIT` set (CAL-3030).
+    pub fn audit_for_test(mut self) {
+        self.weather_loan_audit = true
+    }
+
+    /// For tests: the audit's lines of what each region's work cost since the last tick that was timed.
+    pub fn audited_regions_for_test(self) -> List<String> {
+        return self.region_audit.lines(self.ticks)
     }
 
     /// For tests: how many times the level `d`'s terrain for its workers, natural spawning's while
@@ -24682,8 +24764,6 @@ impl Network {
             }
         }
         var es_bx = self.take_entities_box(d)
-        // What rides the groups read since is in the level now (CAL-742).
-        self.group_ranges.clear()
         var slow_order = List<(i32, bool)>()
         if let es = mut es_bx.value {
             // How far what rides each entity is seen, as the trackers are looked at next (CAL-705).
@@ -24692,7 +24772,7 @@ impl Network {
             }
             if es.trackers.len() == es.tracked.len() {
                 if not es.list.sec_moved_all {
-                    var cand_ids = List<(u64, i32, bool)>()
+                    var picked = List<(i32, bool)>()
                     var cand_seen = OpenHashSet<i32>()
                     for slot in self.level_slots(d) {
                         if slot < self.player_hot.len() {
@@ -24704,7 +24784,7 @@ impl Network {
                                     if section(h.x) != ox or section(h.y) != oy or section(h.z) != oz {
                                         if not cand_seen.contains(id) {
                                             cand_seen.insert(id)
-                                            cand_ids.push((tr_ref.order, id, true))
+                                            picked.push((id, true))
                                         }
                                     }
                                 }
@@ -24720,7 +24800,7 @@ impl Network {
                                     if section(c.player.x) != ox or section(c.player.y) != oy or section(c.player.z) != oz {
                                         if not cand_seen.contains(id) {
                                             cand_seen.insert(id)
-                                            cand_ids.push((tr_ref.order, id, true))
+                                            picked.push((id, true))
                                         }
                                     }
                                 }
@@ -24744,21 +24824,14 @@ impl Network {
                         }
                         if not same_section {
                             cand_seen.insert(raw_id)
-                            cand_ids.push((tr_ref.order, raw_id, false))
+                            picked.push((raw_id, false))
                         }
                     }
                     es.list.sec_moved_ids.clear()
-                    if cand_ids.len() > 1 {
-                        cand_ids.sort()
-                    }
-                    slow_order.reserve(cand_ids.len())
-                    for (_, cid, is_p) in cand_ids {
-                        slow_order.push((cid, is_p))
-                    }
+                    slow_order = es.in_tracked_order(picked)
                 } else {
-                    for tr_ref in es.trackers.values() {
-                        let id = tr_ref.id
-                        let player = tr_ref.is_player
+                    for (id, player) in es.tracked {
+                        let tr_ref = es.trackers.find(id) else continue
                         if not player and es.list.non_player_hidden(id) {
                             continue
                         }
@@ -30084,6 +30157,8 @@ impl Network {
             base.collect_lines(mut turn.random)
             restored.value.return_random(turn.slot, turn.random.copy())
             restored.value.spawn_seeds.insert(restored.value.ids[turn.slot], turn.maker.value.seeds)
+            // While entities tick in one pass, theirs have no regions to take the ID from (CAL-3030).
+            if ph { self.region_audit.note(WORK_SPAWNING, restored.value.ids[turn.slot], turn.cpu) }
             highest = highest.max(turn.maker.value.ids.last_on_stride() ?? last)
         }
         if alone { self.spawn_regions[d] = some(restored) } else { finished.regions = some(restored) }
@@ -30105,7 +30180,6 @@ impl Network {
                 self.spawn_phases.slot_cpu_max = self.spawn_phases.slot_cpu_max.max(turn.cpu)
                 self.spawn_phases.slot_cpu_sum += turn.cpu
                 self.spawn_phases.slot_chunks_max = self.spawn_phases.slot_chunks_max.max(turn.chunks.len())
-                self.region_audit.note(WORK_SPAWNING, self.region_at(d, turn.slot), turn.cpu)
             }
             self.seat_boarded(d, mut turn.maker.value)
             for m in turn.maker.value.made {
@@ -32882,6 +32956,11 @@ impl Network {
     /// The level `d`'s `Level.catalyst_after_listener_read`.
     pub fn catalyst_after_listener_read(mut self, d: usize, x: f64, y: f64, z: f64) -> (bool, bool, bool, bool) {
         return self.levels[d].catalyst_after_listener_read(x, y, z)
+    }
+
+    /// The level `d`'s `Level.unqueued_for_test`.
+    pub fn unqueued_for_test(self, d: usize) -> List<ChunkPos> {
+        return self.levels[d].unqueued_for_test()
     }
 
     /// The level `d`'s `Level.waiting_for_test`.
@@ -45511,11 +45590,7 @@ impl Network {
             self.logs.push(Entry.warn(String("Couldn't reattach entity to player")))
             return
         }
-        for e in group {
-            if read_id(e) != none {
-                self.add_read(d, e.copy())
-            }
-        }
+        self.add_group(d, group, false)
         if con.prepare.rerouted { return }
         let attach = uuid_of(root, "Attach")
         let es = self.take_entities(d)
@@ -58896,7 +58971,11 @@ impl Network {
                         let p_fs_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
                         if let r = fast_es.list.level_random.take() { self.levels[d].give_back_random(r) }
                         if let p = fast_es.list.pois.take() { self.levels[d].give_back_pois(p) }
+                        let fs_tracked = fast_es.tracked.len()
                         let (fs_ran, fs_ekind, fs_cx, fs_cz, fs_dirty) = fast_es.list.tick_quiet_falling_streak(before, f, m, mut self.levels[d], min_y, can_fast_land, fast_es.has_tracked_falling, mut fast_es.trackers, mut fast_es.tracked)
+                        if fast_es.tracked.len() != fs_tracked {
+                            fast_es.tracked_gen += 1
+                        }
                         fast_es.list.level_random = some(self.levels[d].lend_random())
                         fast_es.list.pois = some(self.levels[d].lend_pois())
                         if fs_ran > 0usize {
@@ -68943,7 +69022,6 @@ impl Network {
         } else {
             group[0] = (ReadEntity.Mob(main.copy()), none)
             let all = linked(group)
-            self.note_group(all)
             for one in all {
                 if let ob = read_body(one) {
                     if self.uuid_loaded(d, ob.uuid) {
@@ -68951,11 +69029,7 @@ impl Network {
                     }
                 }
             }
-            for one in all {
-                if read_id(one) != none {
-                    self.add_read(d, one.copy())
-                }
-            }
+            self.add_group(d, all, false)
         }
         let flame = if ominous { 1 } else { 0 }
         self.levels[d].mob_level_event(3011, x, y, z, flame)
@@ -69045,7 +69119,6 @@ impl Network {
             }
         }
         let all = linked(group)
-        self.note_group(all)
         for one in all {
             if let body = read_body(one) {
                 if self.uuid_loaded(d, body.uuid) {
@@ -69053,11 +69126,7 @@ impl Network {
                 }
             }
         }
-        for one in all {
-            if read_id(one) != none {
-                self.add_read(d, one.copy())
-            }
-        }
+        self.add_group(d, all, false)
         let flame = if ominous { 1 } else { 0 }
         self.levels[d].mob_level_event(3011, x, y, z, flame)
         self.levels[d].mob_level_event(3012, bx, by, bz, flame)
@@ -71025,7 +71094,6 @@ impl Network {
             // loaded, `tryAddFreshEntityWithPassengers` (CAL-413).
             group[0] = (ReadEntity.Mob(made[main_at].copy()), none)
             let all = linked(group)
-            self.note_group(all)
             for one in all {
                 if let ob = read_body(one) {
                     if self.uuid_loaded(d, ob.uuid) {
@@ -71034,11 +71102,7 @@ impl Network {
                 }
             }
             main = made[main_at].living.body.id
-            for one in all {
-                if read_id(one) != none {
-                    self.add_read(d, one.copy())
-                }
-            }
+            self.add_group(d, all, false)
         }
         self.levels[d].mob_level_event(2004, x, y, z, 0)
         self.send_level_events(d)
@@ -71140,7 +71204,6 @@ impl Network {
             group[0] = (read_with_body(root_read.copy(), nb), root_under)
         }
         let all = linked(group)
-        self.note_group(all)
         for one in all {
             if let body = read_body(one) {
                 if self.uuid_loaded(d, body.uuid) {
@@ -71148,11 +71211,7 @@ impl Network {
                 }
             }
         }
-        for one in all {
-            if read_id(one) != none {
-                self.add_read(d, one.copy())
-            }
-        }
+        self.add_group(d, all, false)
         self.levels[d].mob_level_event(2004, x, y, z, 0)
         self.send_level_events(d)
         // Its `entity_place`, by the first of its group, at the middle of the block it was placed in.
@@ -86676,23 +86735,39 @@ impl Network {
         }
     }
 
-    // The groups read together noted, `group_rider_ranges` (CAL-742).
+    // The group read together that's added next noted, `group_rider_ranges` (CAL-742), till `groups_in`.
     fn note_group(mut self, all: List<ReadEntity>) {
-        for r in group_rider_ranges(all) {
-            self.group_ranges.push(r)
+        for (v, r) in group_rider_ranges(all) { self.group_ranges.insert(v, r) }
+    }
+
+    // The groups noted are in the level `d` now, so how far what rides them is seen goes by the level's own
+    // riders, as each look after has it. Left noted, they'd keep every player's quick look off, `items_see`,
+    // till the trackers are next gone over (CAL-2912).
+    fn groups_in(mut self, d: usize) {
+        if self.group_ranges.is_empty() { return }
+        var es = self.take_entities(d)
+        for (v, _) in self.group_ranges {
+            let range = riders_range(es, v)
+            if let tr = mut es.trackers.find(v) { tr.riders = range }
         }
+        self.put_entities(d, es)
+        self.group_ranges.clear()
+    }
+
+    // Adds what was read together, `all`, to the level `d`, each seen as far as what rides it is before that's
+    // in too (CAL-742); those kept as they were read only with `kept`.
+    fn add_group(mut self, d: usize, all: List<ReadEntity>, kept: bool) {
+        self.note_group(all)
+        for one in all {
+            if kept or read_id(one) != none { self.add_read(d, one) }
+        }
+        self.groups_in(d)
     }
 
     // How far the mobs riding the vehicle `id`, read with it and maybe not in its level yet, are
     // seen, 0 where none are, `group_ranges` (CAL-742).
     fn group_range(self, id: i32) -> i32 {
-        var most = 0
-        for (v, r) in self.group_ranges {
-            if v == id {
-                most = most.max(r)
-            }
-        }
-        return most
+        return self.group_ranges.get(id) ?? 0
     }
 
     // `updatePlayer` of the item `id`'s tracker in the level `d` for the player `con`.
@@ -90064,11 +90139,7 @@ impl Network {
                 roots.reverse()
                 while let root = roots.pop() {
                     self.reading_at = root.reporter
-                    let all = linked(self.entities_placed_in(d, root, mut lines))
-                    self.note_group(all)
-                    for e in all {
-                        entities.push(e.copy())
-                    }
+                    entities.extend(linked(self.entities_placed_in(d, root, mut lines)))
                 }
                 self.reading_at = 0
                 let problems = self.read_problems.take() ?? chunk.problems.copy()
@@ -90292,7 +90363,6 @@ impl Network {
             }
         }
         let all = linked(placed)
-        self.note_group(all)
         for e in all {
             if let b = read_body(e) {
                 if self.uuid_loaded(d, b.uuid) {
@@ -90300,6 +90370,7 @@ impl Network {
                 }
             }
         }
+        self.note_group(all)
         for e in all {
             // An item discarded as it was read isn't added, `addEntity`, which logs it, but what
             // rode it was seated on it, and gets off as it ticks (CAL-996).
@@ -90320,6 +90391,7 @@ impl Network {
                 self.add_read(d, e.copy())
             }
         }
+        self.groups_in(d)
         if not quiet {
             self.success(source, Component.translatable("commands.summon.success", [shown]), true)
         }
@@ -90328,9 +90400,7 @@ impl Network {
 
     // `entities_placed` of `tag`, linked, each riding what it rides, before any's added (D708).
     fn entities_with_riders(mut self, d: usize, tag: own JavaHashMap<String, Tag>, lines: mut List<Entry>) -> List<ReadEntity> {
-        let all = linked(self.entities_placed(d, tag, mut lines))
-        self.note_group(all)
-        return all
+        return linked(self.entities_placed(d, tag, mut lines))
     }
 
     // The entity `tag` saves, as the level `d` reads it in, `EntityType.loadEntityRecursive`
@@ -92369,9 +92439,8 @@ impl Network {
             if let u = uuid_of(data, "UUID") {
                 uuids.push(u)
             }
-            for got in self.entities_with_riders(d, data, mut lines) {
-                self.add_read(d, got.copy())
-            }
+            let all = self.entities_with_riders(d, data, mut lines)
+            self.add_group(d, all, true)
         }
         if not uuids.is_empty() {
             var es = self.take_entities(d)
@@ -92398,9 +92467,8 @@ impl Network {
         var lines = List<Entry>()
         for tag in tags {
             let Tag.Compound(m) = tag else continue
-            for got in self.entities_with_riders(d, m.copy(), mut lines) {
-                self.add_read(d, got.copy())
-            }
+            let all = self.entities_with_riders(d, m.copy(), mut lines)
+            self.add_group(d, all, true)
         }
         for e in lines {
             self.logs.push(e.copy())
@@ -93430,9 +93498,7 @@ impl Network {
         var came = List<i64>()
         for chunk in inbox {
             let k = chunk.pos.pack()
-            for each in chunk.entities {
-                self.add_read(d, each)
-            }
+            self.add_group(d, chunk.entities, true)
             var after = self.take_entities_keep_compact(d)
             after.loads.insert(k, true)
             if after.journal_unloaded.remove(k) != none {
@@ -93492,7 +93558,7 @@ impl Network {
             if not fresh {
                 if (unloading or (shared and not es.empty.contains(k))) and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none, 0u64))
-                    cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+                    if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
                 }
                 if not es.empty.contains(k) {
                     es.empty.insert(k)
@@ -93517,7 +93583,7 @@ impl Network {
         let encoded = write_entities(pos, some(tags))
         if (shared or (unloading and not alone)) and self.journal_every > 0 {
             es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
-            cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+            if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
         }
         if not shared {
             if let held = es.jobs.take() {
@@ -93754,6 +93820,9 @@ impl Network {
         // Several reads can come back at once, and each is saved as it's taken in, so not before the last is
         // (CAL-2913).
         if away == 0 and after.reading == 0 {
+            self.put_entities(d, after)
+            self.journal_closing(d)
+            after = self.take_entities(d)
             after.closed = true
             if let held = after.jobs.take() {
                 var jobs = held
@@ -101608,7 +101677,7 @@ impl Network {
         for i in inside {
             if i.block {
                 c.advance(i.step)
-                if i.center_inside and forgets_fall(walking, f, i.state, true, body.value.body.portal) {
+                if forgets_fall(walking, f, i.state, i.center_inside, true, body.value.body.portal) {
                     body.value.body.reset_fall()
                 }
                 let entered = i.state
@@ -101621,6 +101690,9 @@ impl Network {
             }
             if i.fluid {
                 c.advance(i.step)
+                if f.is_water(i.state) {
+                    con.player.touched_water = true
+                }
                 fluid_effects(f, i, mut c)
             }
         }
@@ -114455,6 +114527,10 @@ impl Network {
         self.link.drained(d)
         let who = DRAINED_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
+        if self.shared_provider_dimensions.contains(d) {
+            self.levels[d].close_decorated()
+            self.journal_closing(d)
+        }
         self.levels[d].drained()
         self.light_waits_taken(d, who, "as its generator drained")
     }
@@ -147547,11 +147623,54 @@ impl Network {
         return all
     }
 
+    // `ServerPlayer.fallDamageResettingHack` (26.4, CAL-2962) of the player moved down from `from`,
+    // their box there now `b`: each block it went through, `forEachBlockIntersectedBetween`. What
+    // resets a fall on their way, `forgets_on_way`, forgets it before the way down is added to it;
+    // and water they went through, `collidedWithFluid`, takes the fall away though they weren't in it
+    // as their fluids were last looked at, as where moves that came together took them to its bottom.
+    // Each block's chunk is loaded there and then where it isn't full, as `getBlockState` reads it on
+    // the server's thread, for a spectator too. Whether any was.
+    fn fall_on_way(mut self, con: mut Connection, f: Facts, t: BodyFacts, b: Aabb, from: (f64, f64, f64)) -> bool {
+        var waited = false
+        let d = con.player.dim
+        let (fx, fy, fz) = from
+        let to = (con.player.x, con.player.y, con.player.z)
+        let (dx, dy, dz) = (to.0 - fx, to.1 - fy, to.2 - fz)
+        let start = box_of(con.player, fx, fy, fz)
+        for i in intersected(from, to, b).met {
+            if self.levels[d].waits_for_read(i.x, i.y, i.z) {
+                _ = self.read_now(d, ChunkPos { x: i.x >> 4, z: i.z >> 4 })
+                waited = true
+            }
+            let state = self.levels[d].collision_state(i.x, i.y, i.z) ?? 0
+            if state == 0 {
+                continue
+            }
+            if forgets_on_way(f, t.reset, state, (i.x, i.y, i.z), self.world.portal_delay == 0, con.player.fall, from, to) {
+                self.reset_fall(mut con)
+            }
+            if f.is_water(state) and fluid_met(f, self.levels[d], state, i.x, i.y, i.z, start, dx, dy, dz) {
+                con.player.touched_water = true
+            }
+        }
+        return waited
+    }
+
+    // The block the player stands on in their box `b`, `checkSupportingBlock`, after a move by `dx`
+    // and `dz` across, the player on the ground after it or not, `ground`.
+    fn find_support(self, con: mut Connection, f: Facts, m: MovementStates, b: Aabb, dx: f64, dz: f64, ground: bool) {
+        let mover = Mover { y: con.player.y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        let found = support_of(f, m, self.levels[con.player.dim], b, con.player.x, con.player.y, con.player.z, mover, ground, dx, dz, con.player.no_blocks)
+        con.player.support = found
+        con.player.no_blocks = ground and found == none
+    }
+
     // What a move from `fx`, `fy`, `fz`, the player on the ground after it or not, `ground`,
     // does to their fall (D418), `taken` or sent back (D420): the block they stand on,
     // `checkSupportingBlock`, found as `setOnGroundWithMovement` finds it where the move was
-    // taken, then as `doCheckFallDamage` does; then, unless their box a block larger meets a
-    // chunk not loaded, `touchingUnloadedChunk`, their fall checked, `check_fall`; gone where
+    // taken; then what they went through on the way down looked at, `fall_on_way`, which loads the
+    // chunks it reads; then, unless their box a block larger meets a chunk not loaded,
+    // `touchingUnloadedChunk`, that block found again and their fall checked, `check_fall`; gone where
     // they went up; and, where it was taken, the move's statistics and exhaustion,
     // `movement_statistics`. Their jump, and the slowing of the block they're on that
     // `Entity.move` ends with, come with the server's own move of them, `client_move` (D419).
@@ -147569,25 +147688,19 @@ impl Network {
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         let (dx, dy, dz) = (x - fx, y - fy, z - fz)
         let b = box_of(con.player, x, y, z)
-        let loaded = self.chunks_around(d, b.inflate(1.0, 1.0, 1.0))
-        var finds = if loaded { 1 } else { 0 }
+        // Whether the block they stand on is found again the same, as nothing it goes by changed.
+        var same = false
         if taken {
-            finds += 1
+            let (had, fell) = (con.player.no_blocks, con.player.fall)
+            self.find_support(mut con, f, m, b, dx, dz, ground)
+            // A move sent back leaves them where they were, so it never goes down.
+            let waited = dy < 0.0 and self.fall_on_way(mut con, f, t, b, (x - dx, y - dy, z - dz))
+            same = not waited and con.player.no_blocks == had and con.player.fall == fell
         }
-        var prev_no_blocks = con.player.no_blocks
-        var first_find = true
-        for _ in 0..finds {
-            if not first_find and con.player.no_blocks == prev_no_blocks {
-                break
+        if self.chunks_about_loaded(con) {
+            if not same {
+                self.find_support(mut con, f, m, b, dx, dz, ground)
             }
-            first_find = false
-            prev_no_blocks = con.player.no_blocks
-            let mover = Mover { y: y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
-            let found = support_of(f, m, self.levels[d], b, x, y, z, mover, ground, dx, dz, con.player.no_blocks)
-            con.player.support = found
-            con.player.no_blocks = ground and found == none
-        }
-        if loaded {
             self.check_fall(mut con, f, m, t, lf, dy, ground)
         }
         if moved_upwards {
@@ -148492,10 +148605,9 @@ impl Network {
 
     // Whether the chunks the box `b` of the level `d` meets are all loaded, `hasChunksAt` (D418).
     fn chunks_around(self, d: usize, b: Aabb) -> bool {
-        let y = i32.saturate(b.min_y.floor())
         for cz in i32.saturate(b.min_z.floor()) >> 4..=i32.saturate(b.max_z.floor()) >> 4 {
             for cx in i32.saturate(b.min_x.floor()) >> 4..=i32.saturate(b.max_x.floor()) >> 4 {
-                if self.levels[d].state_here(cx * 16, y, cz * 16) == none {
+                if not self.levels[d].full(ChunkPos { x: cx, z: cz }) {
                     return false
                 }
             }
@@ -148540,6 +148652,7 @@ impl Network {
     // `AbstractBoat.modifyPassengerFluidInteractionBox`, so one on water doesn't wet them
     // (CAL-537).
     fn player_fluids(mut self, con: mut Connection, f: Facts, t: BodyFacts) {
+        con.player.touched_water = false
         let d = con.player.dim
         let pose = con.player.entity_data.number(POSE_ID)
         let b = box_in(con.player, pose, con.player.x, con.player.y, con.player.z)
@@ -148613,10 +148726,10 @@ impl Network {
     }
 
     // `doCheckFallDamage`'s `checkFallDamage` for the player, `dy` down or up, on the ground or
-    // not (D418), on the block below their feet, `getOnPosLegacy`: out of water, their fluids
-    // looked at again; landing from past their safe fall distance on what isn't air, its dust, as
-    // `LivingEntity` throws it up; out of water and going down, the way down added to their fall,
-    // a float's worth; on the ground, the block's `fallOn` where they fell, `land_on`, and the fall
+    // not (D418), on the block below their feet, `getOnPosLegacy`: going down, the way down added
+    // to their fall, which water they're in or went through takes away and lava they're in halves;
+    // landing from past their safe fall distance on what isn't air, its dust, as `LivingEntity`
+    // throws it up; on the ground, the block's `fallOn` where they fell, `land_on`, and the fall
     // gone. Landing from a fall, their enchantments' location-changed effects run first,
     // `onChangedBlock` (D524); and their `HIT_GROUND` after the block's `fallOn` (CAL-275).
     fn check_fall(mut self, con: mut Connection, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, dy: f64, ground: bool) {
@@ -148629,7 +148742,7 @@ impl Network {
         if dy < 0.0 {
             con.player.fall = con.player.fall - dy
         }
-        if con.player.in_water {
+        if con.player.in_water or con.player.touched_water {
             con.player.fall = 0.0
         } else {
             let left = if con.player.lava > 0.0 { con.player.in_own.fall_left.min(0.5) } else { con.player.in_own.fall_left }
@@ -172279,7 +172392,7 @@ struct Opened {
 // How far, in chunks, the mobs riding each vehicle among `all`, a group read together, directly or
 // not, are seen, `clientTrackingRange`, by the vehicle's ID, for `getEffectiveRange` before they're
 // added after it (CAL-742).
-fn group_rider_ranges(all: List<ReadEntity>) -> List<(i32, i32)> {
+fn group_rider_ranges(all: List<ReadEntity>) -> Map<i32, i32> {
     var vehicles = JavaHashMap<i32, i32>()
     for e in all {
         let b = read_body(e) else continue
@@ -172287,7 +172400,7 @@ fn group_rider_ranges(all: List<ReadEntity>) -> List<(i32, i32)> {
             vehicles.insert(b.id, v)
         }
     }
-    var out = List<(i32, i32)>()
+    var out = Map<i32, i32>()
     for e in all {
         let ReadEntity.Mob(m) = e else continue
         let range = m.tracking_range()
@@ -172295,7 +172408,7 @@ fn group_rider_ranges(all: List<ReadEntity>) -> List<(i32, i32)> {
         var steps = 0
         while vehicles.contains(at) and steps < i32.wrap(all.len()) {
             at = vehicles[at]
-            out.push((at, range))
+            out.insert(at, range.max(out.get(at) ?? 0))
             steps += 1
         }
     }

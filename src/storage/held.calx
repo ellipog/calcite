@@ -100,6 +100,13 @@ pub struct Known {
     pub revision: [u8; 16]?
 }
 
+// A revision noted of a record, and which of the provider's instances it was given to or read
+// from, counted from 0.
+struct Noted {
+    known: Known
+    instance: u32
+}
+
 /// How many records' saves wait.
 pub struct HeldCount {
     /// Those the provider refused, which the journal has.
@@ -164,9 +171,11 @@ pub struct HeldSaves {
     wait: u64 = 1
     due: u64 = 0
     // The last revision given or read of each record: the newer map, and the one before it.
-    revisions: Map<RecordKey, Known> = Map<RecordKey, Known>()
-    revisions_before: Map<RecordKey, Known> = Map<RecordKey, Known>()
+    revisions: Map<RecordKey, Noted> = Map<RecordKey, Noted>()
+    revisions_before: Map<RecordKey, Noted> = Map<RecordKey, Noted>()
     revisions_most: usize = KNOWN_MOST
+    // How many times the provider was replaced, or closed to be opened again.
+    instance: u32 = 0
 }
 
 impl HeldSaves {
@@ -301,6 +310,7 @@ impl HeldSaves {
     /// The retry under way is over without an answer, as the provider was replaced: every held
     /// record waits its turn again, and what the one before took is given again, from the journal.
     pub fn restart(mut self, now: u64) {
+        self.reopened()
         self.pass = none
         self.accepted.clear()
         self.accepted_bytes = 0
@@ -321,6 +331,9 @@ impl HeldSaves {
         self.due = 0
         self.schedule(now)
     }
+
+    /// The provider was closed and opens again: what it has isn't known till it's asked.
+    pub fn reopened(mut self) { self.instance += 1 }
 
     /// Whether the provider is away: it refused to save several records and has taken none since.
     pub fn away(self) -> bool {
@@ -428,15 +441,33 @@ impl HeldSaves {
     pub fn note(mut self, key: RecordKey, revision: [u8; 16]?) {
         if self.revisions.len() >= self.revisions_most and not self.revisions.contains(key) {
             self.revisions_before = self.revisions.copy()
-            self.revisions = Map<RecordKey, Known>()
+            self.revisions = Map<RecordKey, Noted>()
         }
-        self.revisions.insert(key, Known { revision: revision })
+        self.revisions.insert(key, Noted { known: Known { revision: revision }, instance: self.instance })
+    }
+
+    /// Nothing is known of the record's revision any more.
+    pub fn unknown(mut self, key: RecordKey) {
+        _ = self.revisions.remove(key)
+        _ = self.revisions_before.remove(key)
+    }
+
+    fn noted(self, key: RecordKey) -> Noted? {
+        if let n = self.revisions.get(key) { return some(n) }
+        return self.revisions_before.get(key)
     }
 
     /// The last revision given or read of the record.
     pub fn known(self, key: RecordKey) -> Known? {
-        if let k = self.revisions.get(key) { return some(k) }
-        return self.revisions_before.get(key)
+        let n = self.noted(key) else return none
+        return some(n.known)
+    }
+
+    /// The same, where the instance that's open now gave or read it, since it was opened: one
+    /// before it may have had saves it hadn't flushed.
+    pub fn current(self, key: RecordKey) -> Known? {
+        let n = self.noted(key) else return none
+        return if n.instance == self.instance { some(n.known) } else { none }
     }
 
     // A pass due after a refusal, unless one is.
@@ -922,6 +953,21 @@ fn revisions_known_are_the_latest_many() {
     assert(saves.known(test_key(5))!.revision == some(test_rev(5)))
     assert(saves.known(test_key(1)) == none)
     assert(saves.revisions.len() + saves.revisions_before.len() <= 8)
+}
+
+@test
+fn a_replaced_provider_is_asked_for_revisions_again() {
+    var saves = HeldSaves.new()
+    saves.note(test_key(1), some(test_rev(1)))
+    saves.note(test_key(2), none)
+    assert(saves.current(test_key(1))!.revision == some(test_rev(1)))
+    assert(saves.current(test_key(2))!.revision == none and saves.current(test_key(3)) == none)
+    saves.restart(0)
+    assert(saves.current(test_key(1)) == none and saves.known(test_key(1))!.revision == some(test_rev(1)))
+    saves.note(test_key(1), some(test_rev(4)))
+    assert(saves.current(test_key(1))!.revision == some(test_rev(4)))
+    saves.unknown(test_key(1))
+    assert(saves.current(test_key(1)) == none and saves.known(test_key(1)) == none)
 }
 
 @test
