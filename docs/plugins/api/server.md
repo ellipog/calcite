@@ -185,3 +185,106 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Result: `str`. The name, such as `world`.
+
+## scoreboard_read
+
+The world's scoreboard as it is now, without what this call has asked to change: the NBT compound the game saves it as, with `Objectives`, `PlayerScores`, `DisplaySlots` and `Teams`, each left out while it's empty.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. The scoreboard.
+
+## scoreboard_change
+
+Changes the world's scoreboard once the call is over, in the order given, as `/scoreboard` and `/team` do but without a word to anybody. A change that can't be made, such as a score of an objective there isn't, is left out.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.21 | global, server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `changes` | `bytes` | An NBT list of compounds with an `op` each, in the shapes the players guide gives. |
+
+Returns 0 on success.
+
+## access_read
+
+One of the lists that say who may join and what they may do, without what this call has asked to change.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.21 | region, global, net, server | `moderation` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | The list. |
+
+Result: `bytes`. An NBT list of compounds. An operator has `uuid`, `name`, `level` and `bypass`, a player on the whitelist `uuid` and `name`, a ban `uuid` and `name` or else `ip`, `created` and `source`, and `expires` and `reason` where it has them. Times are in milliseconds since 1970.
+
+## access_change
+
+Changes one of those lists once the call is over, and saves it. Nobody's told, and nobody who's here is disconnected: `player_kick` does that.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.21 | global, server | `moderation` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | The list. |
+| `entry` | `bytes` | An NBT compound as `access_read` gives one. `uuid`, or `ip`, says whose it is, and the rest can be left out. |
+| `add` | `bool` | Whether to add it, over one that's there, or to take it off. |
+
+Returns 0 on success.
+
+## server_settings
+
+The settings the server runs with now, by their names in `server.properties`. A command or the management API may have changed one since the server started.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.21 | region, global, net, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT compound: a byte for each that's on or off, an int for a number and a string for the rest. `server-port` is 0 until the server listens.
+
+## server_set_setting
+
+Changes a setting and what it does once the call is over, and writes it to `server.properties`, as the management API does. `not_found` for one that can't be changed while the server runs, and `bad_argument` for a value it can't have.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.21 | global, server | `console` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | Its name in `server.properties`, such as `max-players` or `white-list`. |
+| `value` | `bytes` | The value, as `server_settings` gives it. |
+
+Returns 0 on success.

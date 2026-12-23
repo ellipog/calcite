@@ -1,0 +1,183 @@
+module jrt.chat_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{coded, plain_component}
+import jrt.classes.{ASYNC_CHAT_EVENT, TERMINAL_CONSOLE_COMMAND_SENDER, CRAFT_PLAYER, DEFAULT_CHAT_RENDERER, FORMAT_RENDERER, LINKED_HASH_SET, ONCE_RENDERER}
+import jrt.events.{is_heard, new_event}
+import jrt.game.{component, elements, json_of, log_thrown, need}
+import jrt.happenings.{Happening, Reply}
+import jrt.legacy.{text_json}
+import jrt.object.{new_table, table_put}
+import jrt.player_events.{tell}
+import jrt.players.{console, name_component, player_ref, uuid_of}
+import jrt.plugins.{Chat, player_chat}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// A chat message. Bukkit's older event comes first, with a format and who gets it, and Paper's after it,
+// with a component and a renderer that says how each viewer sees it.
+//
+// A message its player signed can't be changed. One that nobody changed goes on as the server had it, and
+// any other goes out as the plugin's own in its place.
+
+/// The older event's format before anyone changes it.
+const USUAL: str = "<%1$s> %2$s"
+
+//@on player_chat org/bukkit/event/player/AsyncPlayerChatEvent io/papermc/paper/event/player/AsyncChatEvent +buildConversation +beginConversation
+pub fn chatted(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let said = e.text("message") ?? ""
+    if let hears = vm.hear_answer {
+        if hears(mut vm, who, said) {
+            reply.cancel()
+            return
+        }
+    }
+    let old = player_chat(mut vm, who, said)
+    if old.is_cancelled {
+        reply.cancel()
+        return
+    }
+    let player = player_ref(mut vm, who)
+    let is_changed = old.message != said or old.format != USUAL
+    if not is_heard(mut vm, ASYNC_CHAT_EVENT) and not is_changed {
+        leave_out(vm, mut reply, old.recipients.map(|r| (r.most, r.least)))
+        return
+    }
+    let event = new_event(mut vm, ASYNC_CHAT_EVENT, player)
+    vm.put_i(event, 0, 1)
+    if let err(why) = fill(mut vm, event, said, old) {
+        log_thrown(mut vm, "ERROR", "Could not pass an event", why)
+        return
+    }
+    let renderer = vm.peek_r(event, 3)
+    let message = vm.peek_r(event, 5)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let viewers = vm.peek_r(event, 2)
+    let all = if let ok(each) = elements(mut vm, viewers) { each } else { [] }
+    if not is_changed and vm.peek_r(event, 3) == renderer and vm.peek_r(event, 5) == message {
+        var seen: List<(i64, i64)> = []
+        for v in all {
+            if vm.is_a(v, CRAFT_PLAYER) {
+                seen.push((vm.peek_l(v, 0), vm.peek_l(v, 1)))
+            }
+        }
+        leave_out(vm, mut reply, seen)
+        return
+    }
+    reply.cancel()
+    let how = vm.peek_r(event, 3)
+    let what = vm.peek_r(event, 5)
+    for v in all {
+        if let err(why) = show(mut vm, how, player, what, v) {
+            log_thrown(mut vm, "ERROR", "Could not show a chat message", why)
+        }
+    }
+}
+
+// Keeps the message from those who aren't among `seen`.
+fn leave_out(vm: Vm, reply: mut Reply, seen: List<(i64, i64)>) {
+    var out: List<Tag> = []
+    for p in vm.host.online_players() {
+        if not seen.contains((p.most, p.least)) or vm.in_conversation.any(|u| u.most == p.most and u.least == p.least) {
+            if let raw = vm.host.player_handle(p) {
+                out.push(Tag.Long(i64.wrap(raw)))
+            }
+        }
+    }
+    if not out.is_empty() {
+        reply.set("excluded_recipients", Tag.List(out))
+    }
+}
+
+fn fill(vm: mut Vm, event: Ref, said: String, old: Chat) ! Thrown {
+    let viewers = new_table(mut vm, LINKED_HASH_SET, true)
+    for r in old.recipients {
+        let p = player_ref(mut vm, r)
+        _ = try table_put(mut vm, viewers, p, NULL)
+    }
+    let server = console(mut vm)
+    _ = try table_put(mut vm, viewers, server, NULL)
+    vm.put_r(event, 2, viewers)
+    var renderer = vm.single(DEFAULT_CHAT_RENDERER)
+    if old.format != USUAL {
+        renderer = vm.new_object(FORMAT_RENDERER)
+        let format = vm.new_text(old.format.copy())
+        vm.put_r(renderer, 0, format)
+    }
+    vm.put_r(event, 3, renderer)
+    let first = component(mut vm, some(plain_component(said)))
+    vm.put_r(event, 4, first)
+    if old.message == said {
+        vm.put_r(event, 5, first)
+    } else {
+        let json = try text_json(mut vm, old.message)
+        let changed = component(mut vm, some(json))
+        vm.put_r(event, 5, changed)
+    }
+}
+
+fn show(vm: mut Vm, renderer: Ref, player: Ref, message: Ref, viewer: Ref) ! Thrown {
+    let name = try name_component(mut vm, player)
+    let shown = try (vm.hooks.render_chat)(mut vm, renderer, player, name, message, viewer)
+    let json = (try json_of(vm, shown)) else return
+    if vm.is_a(viewer, CRAFT_PLAYER) {
+        let to = try uuid_of(vm, viewer)
+        vm.host.send(to, json)
+    } else if vm.is_a(viewer, TERMINAL_CONSOLE_COMMAND_SENDER) {
+        vm.host.send_console(json)
+    } else {
+        try (vm.hooks.send_to_audience)(mut vm, viewer, shown)
+    }
+}
+
+// Renderers.
+
+//@ io/papermc/paper/chat/ChatRenderer.defaultRenderer()Lio/papermc/paper/chat/ChatRenderer;
+pub fn default_renderer(vm: mut Vm) -> Ref {
+    return vm.single(DEFAULT_CHAT_RENDERER)
+}
+
+/// As vanilla shows one: `<name> message`.
+//@ calcite/DefaultChatRenderer.render(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/audience/Audience;)Lnet/kyori/adventure/text/Component;
+pub fn render_default(vm: mut Vm, _this: Ref, _player: Ref, name: Ref, message: Ref, _viewer: Ref) -> Ref ! Thrown {
+    let first = (try json_of(vm, name)) ?? "\"\""
+    let second = (try json_of(vm, message)) ?? "\"\""
+    return component(mut vm, some("\{\"translate\":\"chat.type.text\",\"with\":[{first},{second}]\}"))
+}
+
+//@ calcite/FormatRenderer.render(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/audience/Audience;)Lnet/kyori/adventure/text/Component;
+pub fn render_format(vm: mut Vm, this: Ref, player: Ref, _name: Ref, message: Ref, _viewer: Ref) -> Ref ! Thrown {
+    let format = try vm.text(vm.peek_r(this, 0))
+    let name = try vm.text(vm.peek_r(player, 0))
+    let text = try message_codes(vm, message)
+    let line = format.replace("%1$s", name).replace("%2$s", text).replace("%%", "%")
+    let json = try text_json(mut vm, line)
+    return component(mut vm, some(json))
+}
+
+fn message_codes(vm: Vm, message: Ref) -> String ! Thrown {
+    let json = (try json_of(vm, message)) ?? "\"\""
+    return coded(json)
+}
+
+//@ io/papermc/paper/chat/ChatRenderer.viewerUnaware(Lio/papermc/paper/chat/ChatRenderer$ViewerUnaware;)Lio/papermc/paper/chat/ChatRenderer;
+pub fn viewer_unaware(vm: mut Vm, inner: Ref) -> Ref ! Thrown {
+    try need(mut vm, inner, "renderer cannot be null")
+    let o = vm.new_object(ONCE_RENDERER)
+    vm.put_r(o, 0, inner)
+    return o
+}
+
+//@ calcite/OnceRenderer.render(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/audience/Audience;)Lnet/kyori/adventure/text/Component;
+pub fn render_once(vm: mut Vm, this: Ref, player: Ref, name: Ref, message: Ref, _viewer: Ref) -> Ref ! Thrown {
+    if vm.peek_r(this, 1) == NULL {
+        let inner = vm.peek_r(this, 0)
+        let made = try (vm.hooks.render_for_all)(mut vm, inner, player, name, message)
+        vm.put_r(this, 1, made)
+    }
+    return vm.peek_r(this, 1)
+}

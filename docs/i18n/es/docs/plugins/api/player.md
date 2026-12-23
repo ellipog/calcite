@@ -195,7 +195,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_kick
 
-Desconecta a un jugador indicando el motivo. Aún no está en el host: devuelve `unsupported`.
+Desconecta a un jugador indicando el motivo, como hace `/kick`. Al terminar la llamada se dispara `player_kick`, y sus manejadores pueden cambiar el motivo o dejar que el jugador se quede. `denied` en un manejador de ese evento. En el ámbito de red acepta a cualquier jugador conectado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1215,6 +1215,20 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Tono, 1 para el normal. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## players_known
+
+Todos los que tienen datos guardados en este servidor, conectados o no. Lee los nombres de los archivos, así que es para una lista que alguien ha pedido y no para cada tick. Un jugador que está aquí por primera vez no aparece hasta que se guarda.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Una lista NBT de compuestos con `uuid` y `seen`, cuándo se guardaron por última vez, en milisegundos desde 1970.
 
 ## player_select_slot
 

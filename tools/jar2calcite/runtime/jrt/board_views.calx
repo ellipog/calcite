@@ -1,0 +1,257 @@
+module jrt.board_views
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boards.{Board, Goal, Points}
+import jrt.chat.{COLOR_NAMES}
+import jrt.game.{need, values_of}
+import jrt.legacy.{text_json}
+import jrt.object.{table_get, table_put, table_remove}
+import jrt.outside.{Uuid}
+import jrt.players.{uuid_of}
+import jrt.scoreboards.{MAIN, VIEWED, is_main_board, kept}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What a player given a plugin's own board sees of it: its sidebar, its list and what's below names, and
+// its teams, each one of the server's virtual objects. It's brought up to date at the end of a tick, so a
+// plugin that redraws a sidebar line by line sends it once.
+
+/// The most lines a client shows in a sidebar, and holders one of the server's virtual objects takes.
+const LINES: usize = 15
+const HOLDERS: usize = 64
+const LONGEST: usize = 40
+
+//@ org/bukkit/entity/Player.getScoreboard()Lorg/bukkit/scoreboard/Scoreboard;
+pub fn get_scoreboard(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    let store = kept(mut vm)
+    let seen = vm.peek_r(store, VIEWED)
+    let key = vm.new_text(who.text())
+    let board = try table_get(mut vm, seen, key)
+    return if board == NULL { vm.peek_r(store, MAIN) } else { board }
+}
+
+//@ org/bukkit/entity/Player.setScoreboard(Lorg/bukkit/scoreboard/Scoreboard;)V
+pub fn set_scoreboard(vm: mut Vm, this: Ref, board: Ref) ! Thrown {
+    try need(mut vm, board, "Scoreboard cannot be null")
+    let who = try uuid_of(vm, this)
+    let had = try get_scoreboard(mut vm, this)
+    if had == board {
+        return
+    }
+    view(mut vm, had, who, false)
+    view(mut vm, board, who, true)
+    let store = kept(mut vm)
+    let seen = vm.peek_r(store, VIEWED)
+    let key = vm.new_text(who.text())
+    if is_main_board(vm, board) {
+        _ = try table_remove(mut vm, seen, key)
+        // Nobody has the old one after this, so it's shown its last here.
+        show(mut vm, had)
+    } else {
+        _ = try table_put(mut vm, seen, key, board)
+        show(mut vm, had)
+    }
+    vm.boards_changed = true
+    if not vm.shows_boards {
+        vm.shows_boards = true
+        vm.tickers.push(show_all)
+    }
+}
+
+// Has somebody see a board, or not any more.
+fn view(vm: mut Vm, board: Ref, who: Uuid, on: bool) {
+    if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
+        if b.value.is_main {
+            return
+        }
+        b.value.viewers.retain(|v| v != who)
+        if on {
+            b.value.viewers.push(who)
+        }
+        b.value.is_changed = true
+    }
+}
+
+/// Shows every board that changed to those who see it. Once a tick.
+pub fn show_all(vm: mut Vm) {
+    if not vm.boards_changed {
+        return
+    }
+    vm.boards_changed = false
+    let store = kept(mut vm)
+    var seen: List<Ref> = []
+    for board in values_of(vm, vm.peek_r(store, VIEWED)) {
+        if not seen.contains(board) {
+            seen.push(board)
+        }
+    }
+    for board in seen {
+        show(mut vm, board)
+    }
+}
+
+fn taken(vm: Vm, board: Ref) -> Board? {
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if not b.value.is_main and b.value.is_changed {
+            return some(b.value.copy())
+        }
+    }
+    return none
+}
+
+fn show(vm: mut Vm, board: Ref) {
+    let b = taken(vm, board) else return
+    let here = b.viewers.filter(|v| vm.host.is_online(v))
+    var now = LinkedMap<String, Tag>()
+    if not here.is_empty() {
+        now = objects(mut vm, b)
+    }
+    for (key, _) in b.shown {
+        if not now.contains(key) {
+            vm.host.hud(key, none)
+        }
+    }
+    for (key, spec) in now {
+        let is_new = not b.shown.contains(key)
+        let is_same = if let had = b.shown.find(key) { had == spec } else { false }
+        if not is_same {
+            vm.host.hud(key, some(spec.copy()))
+        }
+        for v in here {
+            if is_new or not b.shown_to.contains(v) {
+                vm.host.hud_show(key, v, true)
+            }
+        }
+        if not is_new {
+            for v in b.shown_to {
+                if not here.contains(v) and vm.host.is_online(v) {
+                    vm.host.hud_show(key, v, false)
+                }
+            }
+        }
+    }
+    if let Board(kept_one) = mut vm.objects[board.page()].value[board.slot()].data {
+        kept_one.value.is_changed = false
+        kept_one.value.shown = now
+        kept_one.value.shown_to = here.copy()
+        kept_one.value.viewers = here
+    }
+}
+
+fn compound(fields: List<(str, Tag)>) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    for (name, t) in fields {
+        out.insert(String(name), t.copy())
+    }
+    return Tag.Compound(out)
+}
+
+// Every virtual object a board comes to, by a name of its own.
+fn objects(vm: mut Vm, b: Board) -> LinkedMap<String, Tag> {
+    var out = LinkedMap<String, Tag>()
+    if let name = b.slots.find("sidebar") {
+        if let g = b.goals.find(name) {
+            out.insert("board {b.id} sidebar", sidebar(mut vm, b, g))
+        }
+    }
+    for (slot, mode) in [("list", "list"), ("below_name", "below_name")] {
+        if let name = b.slots.find(slot) {
+            if let g = b.goals.find(name) {
+                out.insert("board {b.id} {slot}", numbers(b, g, mode))
+            }
+        }
+    }
+    for (name, s) in b.sides {
+        // Only one with somebody in it changes how a name looks. The lines of a sidebar have the text of
+        // theirs already.
+        let members = s.members.filter(|m| m.len() <= LONGEST and not m.is_empty() and not m.contains("§"))
+        if members.is_empty() {
+            continue
+        }
+        out.insert("board {b.id} team {name}", compound([
+            ("mode", Tag.String("team")), ("title", json_tag(s.title)), ("prefix", json_tag(s.prefix)), ("suffix", json_tag(s.suffix)), ("color", Tag.Int(s.color)),
+            ("name_tag_visibility", Tag.String(String(["always", "never", "hideForOtherTeams", "hideForOwnTeam"][usize.wrap(s.name_tags)]))),
+            ("collision_rule", Tag.String(String(["always", "never", "pushOtherTeams", "pushOwnTeam"][usize.wrap(s.collision)]))),
+            ("friendly_fire", Tag.Byte(if s.friendly_fire { 1 } else { 0 })), ("see_friendly_invisibles", Tag.Byte(if s.sees_invisible { 1 } else { 0 })),
+            ("members", Tag.List(members[..members.len().min(HOLDERS)].map(|m| Tag.String(m.copy())))),
+        ]))
+    }
+    return out
+}
+
+// The scores a client shows of an objective: the highest first, and those alike by name in any case.
+fn ranked(b: Board, g: Goal) -> List<(String, Points)> {
+    var out: List<(String, Points)> = []
+    for (holder, held) in b.scores {
+        if let p = held.find(g.name) {
+            // A holder whose name starts with this isn't shown.
+            if not holder.starts_with("#") {
+                out.push((holder.copy(), p.copy()))
+            }
+        }
+    }
+    out.sort_by(|x, y| if x.1.value != y.1.value { y.1.value.cmp(x.1.value) } else { x.0.to_lower_root().cmp(y.0.to_lower_root()) })
+    return out
+}
+
+fn sidebar(vm: mut Vm, b: Board, g: Goal) -> Tag {
+    var lines: List<Tag> = []
+    for (holder, p) in ranked(b, g) {
+        if lines.len() == LINES {
+            break
+        }
+        let label = p.title.copy() ?? shown_name(mut vm, b, holder)
+        var line = LinkedMap<String, Tag>()
+        line.insert("label", json_tag(label))
+        line.insert("score", Tag.Int(p.value))
+        if let f = p.format.copy() ?? g.format.copy() {
+            line.insert("number_format", number_format(f))
+        }
+        lines.push(Tag.Compound(line))
+    }
+    return compound([("mode", Tag.String("sidebar")), ("title", json_tag(g.title)), ("entries", Tag.List(lines))])
+}
+
+// A holder's name as their team has it: what's before it, the name in the team's color, and what's after.
+fn shown_name(vm: mut Vm, b: Board, holder: String) -> String {
+    let name = if let ok(json) = text_json(mut vm, holder) { json } else { "\"\"" }
+    let s = b.side(holder) else return name
+    let color = if s.color < 0 { String() } else { ",\"color\":\"{COLOR_NAMES[usize.wrap(s.color)]}\"" }
+    return "\{\"text\":\"\",\"extra\":[{s.prefix},\{\"text\":\"\"{color},\"extra\":[{name}]\},{s.suffix}]\}"
+}
+
+// A number format as the server's virtual sidebar takes it.
+fn number_format(f: Tag) -> Tag {
+    let Compound(m) = f else return compound([("mode", Tag.String("blank"))])
+    var kind = String()
+    var value = Tag.String("")
+    var style = LinkedMap<String, Tag>()
+    for (k, v) in m {
+        if k == "type" {
+            kind = (v.as_str() ?? "").trim_prefix("minecraft:").copy()
+        } else if k == "value" {
+            value = v.copy()
+        } else {
+            style.insert(k.copy(), v.copy())
+        }
+    }
+    if kind == "blank" {
+        return compound([("mode", Tag.String("blank"))])
+    }
+    if kind == "fixed" {
+        return compound([("mode", Tag.String("fixed")), ("text", value)])
+    }
+    return compound([("mode", Tag.String("styled")), ("style", Tag.Compound(style))])
+}
+
+fn numbers(b: Board, g: Goal, mode: str) -> Tag {
+    var scores = LinkedMap<String, Tag>()
+    for (holder, p) in ranked(b, g) {
+        if scores.len() < HOLDERS and holder.len() <= LONGEST and not holder.is_empty() {
+            scores.insert(holder.copy(), Tag.Int(p.value))
+        }
+    }
+    return compound([("mode", Tag.String(String(mode))), ("title", json_tag(g.title)), ("scores", Tag.Compound(scores))])
+}

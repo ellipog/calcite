@@ -195,7 +195,7 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-断开玩家连接并告知原因。宿主尚未实现：返回 `unsupported`。
+像 `/kick` 一样断开玩家连接并告知原因。调用结束后会触发 `player_kick`，其处理函数可以更改原因或让玩家留下。在该事件的处理函数中返回 `denied`。在网络作用域中可用于任何在线玩家。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1215,6 +1215,20 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | 音高，1 为正常。 |
 
 成功时返回 0。
+
+## players_known
+
+在此服务器上有存档数据的所有人，不论是否在线。它会读取文件名，因此适合有人请求的列表，而不是每个 tick 都调用。第一次来的玩家在保存之前不会出现。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. NBT 列表，每项为带有 `uuid` 和 `seen` 的 compound；`seen` 是最后一次保存的时间，以 1970 年起的毫秒计。
 
 ## player_select_slot
 

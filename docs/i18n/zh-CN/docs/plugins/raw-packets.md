@@ -77,7 +77,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 `connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
 
@@ -194,6 +194,9 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | `custom_payload_channel()` | 读取当前收到的消息的完整频道名称。数字目标和字节内容保持不变。 | 在此插件自身频道的网络消息之外调用时返回 `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | 在插件的某个通道上发送负载。在 net 调用中，负载在调用返回后发出。 | 超过 1 MiB 时返回 `bad_argument`。没有任何插件注册该通道时返回 `not_found`。通道属于其他插件时返回 `denied`。在 net 调用中，通道在连接当前状态中未开放时返回 `wrong_phase`，其他连接返回 `stale_handle`。 |
 | `connection_player(connection)` | 返回游戏阶段当前连接上的玩家，例如发送负载的人。 | 不在游戏阶段时返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
+| `channel_open(channel)` | 随时打开一个游戏阶段的通道，与 Bukkit 的插件消息相同。任意数量的插件都可以打开同一个通道。客户端会得知，它们发送的内容会在玩家所在区域触发 `"client_payload"`。插件被禁用或重新加载时会释放其通道。 | 名称不是 ID 时返回 `bad_argument`。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 和 `velocity:player_info`，返回 `conflict`。 |
+| `channel_close(channel)` | 释放插件打开的通道。不再有插件打开它时会通知客户端。 | 与 `channel_open` 相同。 |
+| `player_send_payload(player, channel, payload)` | 在调用结束后，通过插件打开的通道向玩家发送数据。如果客户端未声明该通道，则会丢弃。 | 超过 1 MiB 返回 `bad_argument`。玩家已离开时返回 `stale_handle`。 |
 
 在区域或全局实例中，成功表示负载已排入队列。网络会在调用之后发送它；如果连接已断开、连接状态不是该通道开放的状态，或者在游戏状态中客户端尚未公布该通道，则会丢弃它。这些调用需要连接的有效句柄，`player_connection` 会为在线玩家给出它。当前连接句柄在那里会以 `stale_handle` 失败。
 

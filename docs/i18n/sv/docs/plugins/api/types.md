@@ -213,6 +213,17 @@ Tillståndet för en dynamisk världs öppning vid den senaste tickbarriären.
 | `ready` | 1 | Publicerad och användbar. |
 | `failed` | 2 | Världen öppnades inte. |
 
+### AccessList
+
+En lista som säger vem som får gå med, eller vad de får göra.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `operators` | 0 | Operatörerna. |
+| `whitelist` | 1 | Vitlistan. |
+| `bans` | 2 | De bannlysta spelarna. |
+| `ip_bans` | 3 | De bannlysta IP-adresserna. |
+
 ### VirtualKind
 
 Typerna av objekt som bara finns i paket.

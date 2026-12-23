@@ -1,8 +1,10 @@
 module jrt.host
 
+import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAsk, HttpResult}
+import std.nbt.{Tag}
 
 // Everything outside the machine, with plain Calx types. This one is a stand-in for tests: it keeps
 // files in memory and notes what the plugin did. `tools/jar2calcite/runtime/real/host.calx` has the
@@ -35,6 +37,23 @@ pub struct Host {
     pub permissions: Map<String, Granted> = Map()
     /// The commands the plugin told the server about.
     pub commands: List<String> = []
+    /// What attachments say of players who are still logging in.
+    owed: List<(Uuid, List<(String, bool)>)> = []
+    offered: List<CommandSpec> = []
+    /// Where each connection says it connected, and the address it's from.
+    pub connections: Map<u64, (String, String)> = Map()
+    /// The world's scoreboard as the game saves it, and which call this is.
+    pub board: Tag? = none
+    pub call: i64 = 0
+    /// Whether the server is stopping.
+    pub stopping: bool = false
+    /// The lists of who may do what, by their numbers, and the settings.
+    pub lists: Map<u32, List<Tag>> = Map()
+    pub set_to: LinkedMap<String, Tag> = LinkedMap()
+    /// What each player's client is set to.
+    pub options: Map<(i64, i64), Map<String, Tag>> = Map()
+    /// The channels each player's client has.
+    pub channels: Map<(i64, i64), List<String>> = Map()
     /// Inventories, menus and items.
     pub bags: BagHost = BagHost()
 }
@@ -194,6 +213,29 @@ impl Host {
     }
 }
 
+// A tag as a test reads it.
+fn tag_text(t: Tag) -> String {
+    return match t {
+        Compound(m) => {
+            var out: List<String> = []
+            for (k, v) in m {
+                out.push("{k}:{tag_text(v)}")
+            }
+            "\{{out.join(",")}\}"
+        },
+        List(all) => "[{all.map(|v| tag_text(v)).join(",")}]",
+        String(s) => s.copy(),
+        Byte(b) => "{b}",
+        Int(n) => "{n}",
+        Float(x) => "{x}",
+        _ => "{t}",
+    }
+}
+
+fn shown_name(spec: CommandSpec) -> String {
+    return if spec.plugin.is_empty() { spec.name.copy() } else { "{spec.plugin}:{spec.name}" }
+}
+
 fn parent_of(path: String) -> String {
     return path[..path.find_last("/") ?? 0].copy()
 }
@@ -265,6 +307,96 @@ impl Host {
         return some(u64(at) + 1)
     }
 
+    /// The name of the player with this handle, who may be only logging in.
+    pub fn name_with(self, raw: u64) -> String? {
+        let who = self.player_with(raw) else return none
+        return self.player_name(who)
+    }
+
+    /// Which call from the server this is, so what was read in another is read again. A test counts it up.
+    pub fn call_number(self) -> i64 {
+        return self.call
+    }
+
+    /// The world's scoreboard as the game saves it.
+    pub fn board_read(self) -> Tag {
+        return self.board.copy() ?? Tag.End
+    }
+
+    /// Makes one change on it, as `scoreboard_change` takes them.
+    pub fn board_change(mut self, change: Tag) {
+        self.done.push("board {tag_text(change)}")
+    }
+
+    /// One of the lists of who may do what, as `access_read` gives them, with what the plugin has changed.
+    pub fn access_list(self, list: u32) -> List<Tag> {
+        return if let all = self.lists.find(list) { all.copy() } else { [] }
+    }
+
+    pub fn access_change(mut self, list: u32, entry: Tag, add: bool) {
+        self.done.push("{if add { "add to" } else { "take off" }} list {list} {tag_text(entry)}")
+        let next = changed(self.access_list(list), entry, add)
+        self.lists.insert(list, next)
+    }
+
+    /// The server's settings by their names in `server.properties`, as `server_settings` gives them.
+    pub fn settings(self) -> Tag {
+        return Tag.Compound(self.set_to.copy())
+    }
+
+    pub fn set_setting(mut self, name: str, to: Tag) {
+        self.done.push("set {name} {tag_text(to)}")
+        self.set_to.insert(String(name), to.copy())
+    }
+
+    /// The world's age in ticks.
+    pub fn current_tick(self) -> i64 {
+        return self.clock / 50
+    }
+
+    /// Makes one of the server's virtual boss bars, sidebars, teams or lists, by a name of the library's
+    /// own, or changes it, or takes it away for `none`.
+    pub fn hud(mut self, key: String, spec: Tag?) {
+        self.done.push(if let s = spec { "hud {key} {tag_text(s)}" } else { "hud {key} gone" })
+    }
+
+    /// Shows a player one of those, or hides it from them.
+    pub fn hud_show(mut self, key: String, who: Uuid, on: bool) {
+        self.done.push("{if on { "show" } else { "hide" }} {key} {self.named(who)}")
+    }
+
+    /// Opens a channel for plugin messages, or lets go of it.
+    pub fn open_channel(mut self, name: String, on: bool) {
+        self.done.push("{if on { "open" } else { "close" }} channel {name}")
+    }
+
+    /// Sends a player's client a message on a channel, if it has it.
+    pub fn send_payload(mut self, who: Uuid, channel: String, bytes: List<u8>) {
+        if self.channels_of(who).contains(channel) {
+            self.done.push("payload {self.named(who)} {channel} {bytes}")
+        }
+    }
+
+    /// One of the options a player's client has, as `connection_info` names them.
+    pub fn client_option(self, who: Uuid, name: str) -> Tag {
+        return if let all = self.options.find((who.most, who.least)) { if let t = all.find(name) { t.copy() } else { Tag.End } } else { Tag.End }
+    }
+
+    /// The channels a player's client says it has.
+    pub fn channels_of(self, who: Uuid) -> List<String> {
+        return if let all = self.channels.find((who.most, who.least)) { all.copy() } else { [] }
+    }
+
+    /// Disconnects a player, with why as a component's JSON.
+    pub fn kick(mut self, who: Uuid, json: String) {
+        self.done.push("kick {self.named(who)} {json}")
+    }
+
+    /// Where a connection says it connected, with the port, and the address it's from.
+    pub fn connection_with(self, raw: u64) -> (String, String) {
+        return if let c = self.connections.find(raw) { c.copy() } else { (String(), String()) }
+    }
+
     pub fn uuid_of_entity(self, raw: u64) -> Uuid? {
         return self.player_with(raw)
     }
@@ -291,6 +423,9 @@ impl Host {
     }
 
     pub fn max_players(self) -> i32 {
+        if let to = self.set_to.find("max-players") {
+            return i32.wrap(to.as_int() ?? 20)
+        }
         return self.most_players
     }
 
@@ -320,6 +455,11 @@ impl Host {
     }
 
     /// Whether the server has saved data for a player, or had when they joined.
+    /// Everybody with saved data here, and when they were last saved.
+    pub fn known_players(self) -> List<(Uuid, i64)> {
+        return self.players.filter(|p| p.played).map(|p| (p.id, self.clock - 1000))
+    }
+
     pub fn has_played(self, who: Uuid) -> bool {
         let at = self.player_at(who) else return false
         return self.players[at].played
@@ -397,7 +537,16 @@ impl Host {
 
     // Permissions.
 
+    // Whether this call put them on the operators' list or took them off, which the server does after it.
+    fn made_op(self, who: Uuid) -> bool? {
+        let now = self.lists.find(OPERATORS) else return none
+        return some(now.any(|e| whose(e) == who.text()))
+    }
+
     pub fn is_op(self, who: Uuid) -> bool {
+        if let now = self.made_op(who) {
+            return now
+        }
         let at = self.player_at(who) else return false
         return self.players[at].op
     }
@@ -405,6 +554,25 @@ impl Host {
     /// Tells the server about a permission of the plugin's. Again changes who has it.
     pub fn add_permission(mut self, node: String, to: Granted) {
         self.permissions.insert(node.copy(), to)
+    }
+
+    /// Tells the server what it's owed of players who have come since. Once a tick.
+    pub fn tell_owed(mut self) {
+        for (who, nodes) in self.owed.copy() {
+            if self.is_online(who) {
+                self.set_permissions(who, nodes)
+            }
+        }
+    }
+
+    /// Tells the server what the plugin's attachments give and take from a player.
+    pub fn set_permissions(mut self, who: Uuid, nodes: List<(String, bool)>) {
+        self.owed.retain(|o| o.0 != who)
+        if not self.is_online(who) {
+            self.owed.push((who, nodes.copy()))
+            return
+        }
+        self.done.push("permissions {self.named(who)} {nodes.map(|n| "{if n.1 { "+" } else { "-" }}{n.0}").join(" ")}")
     }
 
     /// Whether an online player has a permission: what a permission plugin says, then who
@@ -579,10 +747,33 @@ impl Host {
 
     // Commands.
 
-    /// Tells the server about a command of the plugin's, before `onEnable`.
-    pub fn add_command(mut self, spec: CommandSpec) {
-        self.commands.push(spec.name.copy())
-        self.done.push("command {spec.plugin}{if spec.plugin.is_empty() { "" } else { ":" }}{spec.name} [{spec.aliases.join(", ")}] {spec.permission}")
+    /// Tells the server which commands the plugin has now. It takes those that weren't there before, and
+    /// gives up those that aren't any more.
+    pub fn offer_commands(mut self, all: List<CommandSpec>) {
+        for spec in self.offered.copy() {
+            if not all.contains(spec) {
+                self.done.push("no command {shown_name(spec)}")
+            }
+        }
+        for spec in all {
+            if not self.offered.contains(spec) {
+                self.commands.push(spec.name.copy())
+                self.done.push("command {shown_name(spec)} [{spec.aliases.join(", ")}] {spec.permission}")
+            }
+        }
+        self.offered = all.copy()
+    }
+
+    /// Whether the console's command `line` is one the plugin asked for itself, which Bukkit tells
+    /// nobody of.
+    pub fn is_own_line(self, line: String) -> bool {
+        return self.done.contains("run {line}")
+    }
+
+    /// Runs a command that isn't the plugin's as a player, without its `/`, once this call is over.
+    pub fn run_as(mut self, who: Uuid, line: String) -> bool {
+        self.done.push("run as {self.named(who)} {line}")
+        return true
     }
 
     /// Runs a command that isn't the plugin's as the console, without its `/`, once this call is over.

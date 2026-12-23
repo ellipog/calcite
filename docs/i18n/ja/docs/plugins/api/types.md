@@ -213,6 +213,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `ready` | 1 | 公開済みで使用できます。 |
 | `failed` | 2 | ワールドを開けませんでした。 |
 
+### AccessList
+
+誰が参加できるか、または何ができるかを決めるリスト。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `operators` | 0 | オペレーター。 |
+| `whitelist` | 1 | ホワイトリスト。 |
+| `bans` | 2 | BAN されたプレイヤー。 |
+| `ip_bans` | 3 | BAN された IP アドレス。 |
+
 ### VirtualKind
 
 パケットにのみ存在するオブジェクトの種類。

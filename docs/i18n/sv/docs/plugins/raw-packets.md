@@ -77,7 +77,7 @@ Ett nätanrop körs för varje paket som dess klient skickar. Det körs på plug
 | Anrop | Behörighet | Feature |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 `connection_player` kräver ingen behörighet. [Referensen](api/net.md) anger behörigheten för varje anslutnings- och ramanrop som en protokollöversättare använder.
 
@@ -194,6 +194,9 @@ I inloggningen går en payload som pluginen skickar ut som en inloggningsfråga.
 | `custom_payload_channel()` | Läs det fullständiga kanalnamnet för den aktuella inkommande payloaden. Dess numeriska mål och bytes förblir oförändrade. | `wrong_phase` utanför ett nätverksmeddelande på den här pluginens egen kanal. |
 | `custom_payload_send(connection, channel, payload)` | Skickar en payload på en av pluginens kanaler. I ett nätanrop går den ut när anropet returnerar. | `bad_argument` över 1 MiB. `not_found` för en kanal som ingen plugin registrerat. `denied` för en annan plugins kanal. I ett nätanrop, `wrong_phase` för en kanal som inte är öppen i anslutningens tillstånd, och `stale_handle` för en annan anslutning. |
 | `connection_player(connection)` | Spelaren på den aktuella anslutningen, i spelet, som den som skickade en payload. | `wrong_phase` utanför spelet. `stale_handle` för en annan anslutning. |
+| `channel_open(channel)` | Öppnar en kanal i spel när som helst, som Bukkits pluginmeddelanden gör. Hur många plugins som helst kan ha samma öppen. Klienterna får veta om den, och det de skickar utlöser `"client_payload"` i spelarens region. En plugin som inaktiveras eller laddas om släpper sina kanaler. | `bad_argument` för ett namn som inte är ett ID. `conflict` för en kanal som en plugin registrerade vid inläsningen, `minecraft:register`, `minecraft:unregister` och `velocity:player_info`. |
+| `channel_close(channel)` | Släpper en kanal som pluginen öppnade. Klienterna får veta det när ingen har den öppen längre. | Som `channel_open`. |
+| `player_send_payload(player, channel, payload)` | Skickar en spelare innehåll på en kanal som pluginen öppnade, när anropet är över. Det kastas om klienten inte har anmält kanalen. | `bad_argument` över 1 MiB. `stale_handle` för en spelare som har lämnat. |
 
 Från en region eller den globala instansen betyder framgång att payloaden har ställts i kö. Nätverket skickar den efter anropet, eller kastar den om anslutningen är borta, dess tillstånd inte är ett som kanalen är öppen i, eller, i spelet, klienten inte har annonserat kanalen. De anropen behöver anslutningens aktiva handtag, som `player_connection` ger för en inloggad spelare. Handtaget för den aktuella anslutningen misslyckas med `stale_handle` där.
 

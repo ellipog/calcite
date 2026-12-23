@@ -85,3 +85,22 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Vem som har den när inget plugin har registrerat den. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## player_set_permissions
+
+Ger en spelare behörigheter eller tar dem från spelaren, vad nivån, standardvärdena och behörighetsleverantören än säger, som Bukkits tillägg gör. De angivna behörigheterna är allt pluginen säger om spelaren från och med nu: en tom samling tar tillbaka det den sa förut. När flera plugins säger något om samma behörighet bestämmer den som anropade sist. Det gäller tills spelaren lämnar eller pluginen inaktiveras eller laddas om.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.21 | region, global, server | `player_admin` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `nodes` | `bytes` | En NBT-samling med en byte för varje behörighet, upp till 4096: 1 om spelaren har den, 0 om inte. |
+
+Returnerar 0 vid framgång.

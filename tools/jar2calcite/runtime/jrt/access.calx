@@ -1,0 +1,429 @@
+module jrt.access
+
+import jrt.access_lists.{BANS, IP_BANS, OPERATORS, WHITELIST, field, whose}
+import jrt.addresses.{address_of, host_address}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BAN_LIST_TYPE_IMPL, CRAFT_BAN_ENTRY, CRAFT_IP_BAN_LIST, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_PROFILE_BAN_LIST, DATE, INET_ADDRESS, LINKED_HASH_SET, PLAYER_PROFILE}
+import jrt.game.{need}
+import jrt.ids.{uuid_from_text}
+import jrt.object.{new_table, table_put}
+import jrt.outside.{Uuid}
+import jrt.player_admin.{kick_text}
+import jrt.players.{offline_named, offline_ref, uuid_of}
+import jrt.profiles.{profile_of}
+import jrt.times.{millis_of}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Bans, the whitelist and the operators, which are the server's own lists.
+
+// The places of a ban: whose it is, by UUID or address as text, their name, when it was made, who made it,
+// when it ends and why, the last two null for never and for no reason.
+const KEY: usize = 0
+const NAME: usize = 1
+const CREATED: usize = 2
+const SOURCE: usize = 3
+const EXPIRES: usize = 4
+const REASON: usize = 5
+
+fn date(vm: mut Vm, millis: i64) -> Ref {
+    let o = vm.new_object(DATE)
+    vm.put_l(o, 0, millis)
+    return o
+}
+
+fn text_or_null(vm: mut Vm, t: Tag) -> Ref {
+    return if let s = t.as_str() { vm.new_text(s) } else { NULL }
+}
+
+fn entry_ref(vm: mut Vm, list: u32, e: Tag) -> Ref {
+    let o = vm.new_object(CRAFT_BAN_ENTRY)
+    let key = vm.new_text(whose(e))
+    vm.put_r(o, KEY, key)
+    let name = if list == IP_BANS { key } else { text_or_null(mut vm, field(e, "name")) }
+    vm.put_r(o, NAME, name)
+    let made = date(mut vm, field(e, "created").as_int() ?? 0)
+    vm.put_r(o, CREATED, made)
+    let by = text_or_null(mut vm, field(e, "source"))
+    vm.put_r(o, SOURCE, by)
+    if let millis = field(e, "expires").as_int() {
+        let ends = date(mut vm, millis)
+        vm.put_r(o, EXPIRES, ends)
+    }
+    let why = text_or_null(mut vm, field(e, "reason"))
+    vm.put_r(o, REASON, why)
+    vm.put_i(o, 0, i32.wrap(list))
+    return o
+}
+
+fn find(vm: Vm, list: u32, key: String) -> Tag? {
+    for e in vm.host.access_list(list) {
+        if whose(e) == key {
+            return some(e.copy())
+        }
+    }
+    return none
+}
+
+fn add_ban(vm: mut Vm, list: u32, key: String, name: String, reason: Ref, expires: i64?, source: Ref) -> Ref ! Thrown {
+    var m = LinkedMap<String, Tag>()
+    if list == IP_BANS {
+        m.insert("ip", Tag.String(key.copy()))
+    } else {
+        m.insert("uuid", Tag.String(key.copy()))
+        m.insert("name", Tag.String(name.copy()))
+    }
+    m.insert("created", Tag.Long(vm.host.now_millis()))
+    m.insert("source", Tag.String(if source == NULL { "(Unknown)" } else { try vm.text(source) }))
+    if let at = expires {
+        m.insert("expires", Tag.Long(at))
+    }
+    if reason != NULL {
+        m.insert("reason", Tag.String(try vm.text(reason)))
+    }
+    let entry = Tag.Compound(m)
+    vm.host.access_change(list, entry, true)
+    return entry_ref(mut vm, list, entry)
+}
+
+// When a `Date` or an `Instant` is, or how long after now a `Duration` ends.
+fn millis_or_none(vm: mut Vm, at: Ref, from_now: bool) -> i64? ! Thrown {
+    if at == NULL {
+        return none
+    }
+    if vm.is_a(at, DATE) {
+        return some(vm.peek_l(at, 0))
+    }
+    let millis = try millis_of(mut vm, at)
+    return some(if from_now { vm.host.now_millis() + millis } else { millis })
+}
+
+// `BanList`.
+
+//@ org/bukkit/Server.getBanList(Lorg/bukkit/BanList$Type;)Lorg/bukkit/BanList;
+pub fn ban_list(vm: mut Vm, _this: Ref, kind: Ref) -> Ref ! Thrown {
+    try need(mut vm, kind, "BanList.Type cannot be null")
+    // Its constants are NAME, IP and PROFILE.
+    let class = if vm.peek_i(kind, 0) == 1 { CRAFT_IP_BAN_LIST } else { CRAFT_PROFILE_BAN_LIST }
+    return vm.single(class)
+}
+
+//@ org/bukkit/Server.getBanList(Lio/papermc/paper/ban/BanListType;)Lorg/bukkit/BanList;
+pub fn ban_list_typed(vm: mut Vm, _this: Ref, kind: Ref) -> Ref ! Thrown {
+    try need(mut vm, kind, "BanList.BanType cannot be null")
+    let class = if vm.peek_i(kind, 0) == 1 { CRAFT_IP_BAN_LIST } else { CRAFT_PROFILE_BAN_LIST }
+    return vm.single(class)
+}
+
+//@ io/papermc/paper/ban/BanListType.IP:Lio/papermc/paper/ban/BanListType;
+pub fn ip_type(vm: mut Vm) -> Ref {
+    return list_type(mut vm, 1)
+}
+
+//@ io/papermc/paper/ban/BanListType.PROFILE:Lio/papermc/paper/ban/BanListType;
+pub fn profile_type(vm: mut Vm) -> Ref {
+    return list_type(mut vm, 2)
+}
+
+fn list_type(vm: mut Vm, which: i32) -> Ref {
+    let o = vm.new_object(BAN_LIST_TYPE_IMPL)
+    vm.put_i(o, 0, which)
+    return o
+}
+
+fn list_of(vm: Vm, this: Ref) -> u32 ! Thrown {
+    return if (try vm.class_of(this)) == CRAFT_IP_BAN_LIST { IP_BANS } else { BANS }
+}
+
+// Whose ban a target means, with their name: a player's name or UUID, a profile or an address.
+fn target(vm: mut Vm, list: u32, given: Ref) -> (String, String) ! Thrown {
+    try need(mut vm, given, "Target cannot be null")
+    if vm.is_a(given, INET_ADDRESS) {
+        let ip = try vm.text(try host_address(mut vm, given))
+        return (ip.copy(), ip)
+    }
+    if vm.is_a(given, PLAYER_PROFILE) {
+        let id = vm.peek_r(given, 0)
+        let name = if vm.peek_r(given, 1) == NULL { String() } else { try vm.text(vm.peek_r(given, 1)) }
+        if id == NULL {
+            return (try uuid_text_of(mut vm, name), name)
+        }
+        return (Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }.text(), name)
+    }
+    let text = try vm.text(given)
+    if list == IP_BANS {
+        return (text.copy(), text)
+    }
+    if let ok(id) = uuid_from_text(mut vm, given) {
+        let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+        return (who.text(), vm.host.player_name(who) ?? "")
+    }
+    return (try uuid_text_of(mut vm, text), text)
+}
+
+fn uuid_text_of(vm: mut Vm, name: String) -> String ! Thrown {
+    let player = offline_named(mut vm, name)
+    return (try uuid_of(vm, player)).text()
+}
+
+//@ org/bukkit/BanList.getBanEntry(Ljava/lang/String;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/BanList.getBanEntry(Ljava/lang/Object;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/ban/IpBanList.getBanEntry(Ljava/net/InetAddress;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/ban/ProfileBanList.getBanEntry(Lorg/bukkit/profile/PlayerProfile;)Lorg/bukkit/BanEntry;
+pub fn ban_entry(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
+    let list = try list_of(vm, this)
+    let (key, _) = try target(mut vm, list, given)
+    let e = find(vm, list, key) else return NULL
+    return entry_ref(mut vm, list, e)
+}
+
+//@ org/bukkit/BanList.isBanned(Ljava/lang/String;)Z
+//@ org/bukkit/BanList.isBanned(Ljava/lang/Object;)Z
+pub fn is_banned_in(vm: mut Vm, this: Ref, given: Ref) -> bool ! Thrown {
+    let list = try list_of(vm, this)
+    let (key, _) = try target(mut vm, list, given)
+    return has_ban(vm, list, key)
+}
+
+// One that has ended isn't one any more.
+fn has_ban(vm: Vm, list: u32, key: String) -> bool {
+    let e = find(vm, list, key) else return false
+    let ends = field(e, "expires").as_int() else return true
+    return ends > vm.host.now_millis()
+}
+
+//@ org/bukkit/BanList.addBan(Ljava/lang/String;Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/BanList.addBan(Ljava/lang/Object;Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/BanList.addBan(Ljava/lang/Object;Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/ban/ProfileBanList.addBan(Lorg/bukkit/profile/PlayerProfile;Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/ban/IpBanList.addBan(Ljava/net/InetAddress;Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+pub fn add_to_list(vm: mut Vm, this: Ref, given: Ref, reason: Ref, expires: Ref, source: Ref) -> Ref ! Thrown {
+    let list = try list_of(vm, this)
+    let (key, name) = try target(mut vm, list, given)
+    let ends = try millis_or_none(mut vm, expires, false)
+    return try add_ban(mut vm, list, key, name, reason, ends, source)
+}
+
+//@ org/bukkit/BanList.addBan(Ljava/lang/Object;Ljava/lang/String;Ljava/time/Duration;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+pub fn add_to_list_for(vm: mut Vm, this: Ref, given: Ref, reason: Ref, how_long: Ref, source: Ref) -> Ref ! Thrown {
+    let list = try list_of(vm, this)
+    let (key, name) = try target(mut vm, list, given)
+    let ends = try millis_or_none(mut vm, how_long, true)
+    return try add_ban(mut vm, list, key, name, reason, ends, source)
+}
+
+//@ org/bukkit/BanList.pardon(Ljava/lang/String;)V
+//@ org/bukkit/BanList.pardon(Ljava/lang/Object;)V
+pub fn pardon(vm: mut Vm, this: Ref, given: Ref) ! Thrown {
+    let list = try list_of(vm, this)
+    let (key, _) = try target(mut vm, list, given)
+    take_off(mut vm, list, key)
+}
+
+fn take_off(vm: mut Vm, list: u32, key: String) {
+    var m = LinkedMap<String, Tag>()
+    m.insert(if list == IP_BANS { "ip" } else { "uuid" }, Tag.String(key.copy()))
+    vm.host.access_change(list, Tag.Compound(m), false)
+}
+
+//@ org/bukkit/BanList.getBanEntries()Ljava/util/Set;
+//@ org/bukkit/BanList.getEntries()Ljava/util/Set;
+pub fn ban_entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let list = try list_of(vm, this)
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for e in vm.host.access_list(list) {
+        let entry = entry_ref(mut vm, list, e)
+        _ = try table_put(mut vm, out, entry, NULL)
+    }
+    return out
+}
+
+// `BanEntry`.
+
+//@ org/bukkit/BanEntry.getTarget()Ljava/lang/String;
+pub fn entry_target(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/bukkit/BanEntry.getBanTarget()Ljava/lang/Object;
+pub fn entry_ban_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let key = try vm.text(try vm.get_r(this, KEY))
+    if vm.peek_i(this, 0) == i32.wrap(IP_BANS) {
+        return address_of(mut vm, key)
+    }
+    let text = vm.peek_r(this, KEY)
+    let id = try uuid_from_text(mut vm, text)
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    return profile_of(mut vm, who)
+}
+
+/// Puts what the entry says now on the list.
+//@ org/bukkit/BanEntry.save()V
+pub fn save_entry(vm: mut Vm, this: Ref) ! Thrown {
+    let list = u32.wrap(try vm.get_i(this, 0))
+    var m = LinkedMap<String, Tag>()
+    m.insert(if list == IP_BANS { "ip" } else { "uuid" }, Tag.String(try vm.text(vm.peek_r(this, KEY))))
+    if list != IP_BANS and vm.peek_r(this, NAME) != NULL {
+        m.insert("name", Tag.String(try vm.text(vm.peek_r(this, NAME))))
+    }
+    for (at, name) in [(CREATED, "created"), (EXPIRES, "expires")] {
+        let when = vm.peek_r(this, at)
+        if when != NULL {
+            m.insert(String(name), Tag.Long(vm.peek_l(when, 0)))
+        }
+    }
+    for (at, name) in [(SOURCE, "source"), (REASON, "reason")] {
+        let text = vm.peek_r(this, at)
+        if text != NULL {
+            m.insert(String(name), Tag.String(try vm.text(text)))
+        }
+    }
+    vm.host.access_change(list, Tag.Compound(m), true)
+}
+
+//@ org/bukkit/BanEntry.remove()V
+pub fn remove_entry(vm: mut Vm, this: Ref) ! Thrown {
+    let key = try vm.text(try vm.get_r(this, KEY))
+    let list = u32.wrap(vm.peek_i(this, 0))
+    take_off(mut vm, list, key)
+}
+
+// The server's and players'.
+
+//@ org/bukkit/Server.getIPBans()Ljava/util/Set;
+pub fn ip_bans(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for e in vm.host.access_list(IP_BANS) {
+        let ip = vm.new_text(whose(e))
+        _ = try table_put(mut vm, out, ip, NULL)
+    }
+    return out
+}
+
+//@ org/bukkit/Server.banIP(Ljava/lang/String;)V
+//@ org/bukkit/Server.banIP(Ljava/net/InetAddress;)V
+pub fn ban_ip(vm: mut Vm, _this: Ref, address: Ref) ! Thrown {
+    try need(mut vm, address, "address cannot be null")
+    let (key, name) = try target(mut vm, IP_BANS, address)
+    _ = try add_ban(mut vm, IP_BANS, key, name, NULL, none, NULL)
+}
+
+//@ org/bukkit/Server.unbanIP(Ljava/lang/String;)V
+//@ org/bukkit/Server.unbanIP(Ljava/net/InetAddress;)V
+pub fn unban_ip(vm: mut Vm, _this: Ref, address: Ref) ! Thrown {
+    try need(mut vm, address, "address cannot be null")
+    let (key, _) = try target(mut vm, IP_BANS, address)
+    take_off(mut vm, IP_BANS, key)
+}
+
+fn players_on(vm: mut Vm, list: u32) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for e in vm.host.access_list(list) {
+        let text = vm.new_text(whose(e))
+        if let ok(id) = uuid_from_text(mut vm, text) {
+            let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+            let player = offline_ref(mut vm, who)
+            _ = try table_put(mut vm, out, player, NULL)
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/Server.getBannedPlayers()Ljava/util/Set;
+pub fn banned_players(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    return try players_on(mut vm, BANS)
+}
+
+//@ org/bukkit/Server.getWhitelistedPlayers()Ljava/util/Set;
+pub fn whitelisted_players(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    return try players_on(mut vm, WHITELIST)
+}
+
+//@ org/bukkit/Server.getOperators()Ljava/util/Set;
+pub fn operators(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    return try players_on(mut vm, OPERATORS)
+}
+
+fn put_player(vm: mut Vm, list: u32, player: Ref, on: bool) ! Thrown {
+    let who = try uuid_of(vm, player)
+    var m = LinkedMap<String, Tag>()
+    m.insert("uuid", Tag.String(who.text()))
+    if let name = vm.host.player_name(who) {
+        m.insert("name", Tag.String(name))
+    }
+    vm.host.access_change(list, Tag.Compound(m), on)
+}
+
+//@ org/bukkit/OfflinePlayer.isWhitelisted()Z
+pub fn is_whitelisted(vm: Vm, this: Ref) -> bool ! Thrown {
+    let key = (try uuid_of(vm, this)).text()
+    return find(vm, WHITELIST, key) != none
+}
+
+//@ org/bukkit/OfflinePlayer.setWhitelisted(Z)V
+pub fn set_whitelisted(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try put_player(mut vm, WHITELIST, this, on)
+}
+
+//@ org/bukkit/permissions/ServerOperator.setOp(Z)V
+pub fn set_op(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    // The console is one for good, and says nothing of it here.
+    if vm.is_a(this, CRAFT_PLAYER) or vm.is_a(this, CRAFT_OFFLINE_PLAYER) {
+        try put_player(mut vm, OPERATORS, this, on)
+    }
+}
+
+//@ org/bukkit/OfflinePlayer.isBanned()Z
+pub fn is_banned(vm: Vm, this: Ref) -> bool ! Thrown {
+    let key = (try uuid_of(vm, this)).text()
+    return has_ban(vm, BANS, key)
+}
+
+fn ban_player(vm: mut Vm, this: Ref, reason: Ref, ends: i64?, source: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    let name = vm.host.player_name(who) ?? ""
+    return try add_ban(mut vm, BANS, who.text(), name, reason, ends, source)
+}
+
+//@ org/bukkit/OfflinePlayer.ban(Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/OfflinePlayer.ban(Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+pub fn ban_offline(vm: mut Vm, this: Ref, reason: Ref, expires: Ref, source: Ref) -> Ref ! Thrown {
+    let ends = try millis_or_none(mut vm, expires, false)
+    return try ban_player(mut vm, this, reason, ends, source)
+}
+
+//@ org/bukkit/OfflinePlayer.ban(Ljava/lang/String;Ljava/time/Duration;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+pub fn ban_offline_for(vm: mut Vm, this: Ref, reason: Ref, how_long: Ref, source: Ref) -> Ref ! Thrown {
+    let ends = try millis_or_none(mut vm, how_long, true)
+    return try ban_player(mut vm, this, reason, ends, source)
+}
+
+//@ org/bukkit/entity/Player.ban(Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;Z)Lorg/bukkit/BanEntry;
+//@ org/bukkit/entity/Player.ban(Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;Z)Lorg/bukkit/BanEntry;
+pub fn ban_online(vm: mut Vm, this: Ref, reason: Ref, expires: Ref, source: Ref, kick: bool) -> Ref ! Thrown {
+    let entry = try ban_offline(mut vm, this, reason, expires, source)
+    if kick {
+        try kick_text(mut vm, this, reason)
+    }
+    return entry
+}
+
+//@ org/bukkit/entity/Player.ban(Ljava/lang/String;Ljava/time/Duration;Ljava/lang/String;Z)Lorg/bukkit/BanEntry;
+pub fn ban_online_for(vm: mut Vm, this: Ref, reason: Ref, how_long: Ref, source: Ref, kick: bool) -> Ref ! Thrown {
+    let entry = try ban_offline_for(mut vm, this, reason, how_long, source)
+    if kick {
+        try kick_text(mut vm, this, reason)
+    }
+    return entry
+}
+
+//@ org/bukkit/entity/Player.ban(Ljava/lang/String;Ljava/util/Date;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+//@ org/bukkit/entity/Player.ban(Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+pub fn ban_and_kick(vm: mut Vm, this: Ref, reason: Ref, expires: Ref, source: Ref) -> Ref ! Thrown {
+    return try ban_online(mut vm, this, reason, expires, source, true)
+}
+
+//@ org/bukkit/entity/Player.ban(Ljava/lang/String;Ljava/time/Duration;Ljava/lang/String;)Lorg/bukkit/BanEntry;
+pub fn ban_and_kick_for(vm: mut Vm, this: Ref, reason: Ref, how_long: Ref, source: Ref) -> Ref ! Thrown {
+    return try ban_online_for(mut vm, this, reason, how_long, source, true)
+}

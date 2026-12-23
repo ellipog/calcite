@@ -15,11 +15,11 @@ Felttypene tilsvarer NBT-tagger. Heltall, flyttall og boolske verdier bruker sin
 
 ## status_ping
 
-En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret.
+En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret, og siden 1.21 lukker avbryting tilkoblingen uten svar.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | nei | `core` |
+| 0 | 1.0 | net | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -29,6 +29,9 @@ En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret.
 | `online` | `i32` | ja | Antall spillere som vises. |
 | `max_players` | `i32` | ja | Maksimalt antall som vises. |
 | `version_name` | `str` | ja | Versjonsnavnet som vises. |
+| `sample` | `list:str` | ja | Navnene en klient viser under pekeren på spillertallet. De første 100 sendes, på opptil 256 byte hver. |
+| `hide_players` | `bool` | ja | Om tallene og navnene skal utelates, slik at klientene viser `???`. |
+| `icon` | `str` | ja | Et ikon som vises i stedet for serverens eget: en PNG på 64 × 64 i base64. Det utelates til en behandler gir et. Et tomt viser ingen, og et som ikke er base64 eller er over 64 KiB, endrer ingenting. Valgfritt. |
 
 ## pre_auth
 
@@ -96,6 +99,7 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
+| `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.21. |
 
 ## player_move_block
 
@@ -1232,6 +1236,96 @@ Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett år
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `old_level` | `i32` | nei | Det forrige nivået. |
 | `new_level` | `i32` | nei | Nivået nå. |
+
+## client_payload
+
+En klient i spill sendte en egen datapakke på en kanal plugins har åpnet med `channel_open`. Alle plugins hører det, uansett hvem som åpnet kanalen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 100 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `channel` | `str` | nei | ID-en til kanalen. |
+| `payload` | `nbt` | nei | Innholdet, en rekke byte. |
+
+## client_channels
+
+En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, eller tok noen tilbake.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 101 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `channels` | `list:str` | nei | ID-ene til kanalene. |
+| `added` | `bool` | nei | Om den har dem nå. |
+
+## unknown_command
+
+En spiller, konsollen eller RCON ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 102 | 1.21 | region, global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, utelatt for konsollen og RCON. Valgfritt. |
+| `command` | `str` | nei | Kommandoen uten `/`. |
+| `message` | `text` | ja | Det de får vite. Valgfritt. |
+| `rcon` | `bool` | nei | Om den kom over RCON. Utelates ellers. Valgfritt. |
+
+## commands_sent
+
+Klienten til en spiller er i ferd med å få sendt kommandoene den viser og fullfører. Et navn som tas av listen, vises ikke, men virker fortsatt for en spiller som skriver det og har lov. Navn som ikke var der, legges ikke til.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 103 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `commands` | `list:str` | ja | Navnene på kommandoene, uten `/`. |
+
+## client_options
+
+En spiller i spillet endret innstillingene i klienten sin.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 104 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `options` | `nbt` | nei | Innstillingene, slik `connection_info` gir dem. |
+| `before` | `nbt` | nei | Hva de var. |
+
+## bucket_use
+
+En spiller er i ferd med å fylle en bøtte fra en blokk, eller tømme en.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 105 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som tømmes, eller der det helles. |
+| `clicked` | `block_pos` | nei | Blokken spilleren klikket på. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden den er i. |
+| `fills` | `bool` | nei | Om den fylles, og ikke tømmes. |
+| `item` | `item` | nei | Bøtten. |
+| `result` | `item` | ja | Det spilleren får for den. En spiller i kreativ modus beholder den som tømmes. |
 
 ## menu_drag
 

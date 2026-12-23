@@ -1,0 +1,694 @@
+module jrt.permissions
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_value}
+import jrt.classes.{ATTACHMENTS, CRAFT_PLAYER, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, LINKED_HASH_SET, PERMISSION, PERMISSION_ATTACHMENT, PERMISSION_ATTACHMENT_INFO, PERMISSION_DEFAULT, REMOVE_ATTACHMENT, TERMINAL_CONSOLE_COMMAND_SENDER}
+import jrt.enums_bukkit.{PLACE, default_for, known}
+import jrt.events.{full_name}
+import jrt.game.{PERMISSIONS, add_to, list_in, listed, log_thrown, need, set_listed}
+import jrt.maps.{put_all}
+import jrt.object.{box_bool, new_table, table_entries, table_put, table_remove, text_of}
+import jrt.outside.{Granted}
+import jrt.players.{everyone, is_here, is_op, uuid_of}
+import jrt.scheduler.{schedule_later}
+import jrt.vm.{Vm}
+
+// Permissions. The server has each permission of the plugin's with who has it by default, and a
+// permission plugin can say otherwise. A permission can also give others, or take them, its children.
+// What a plugin attaches to somebody comes before all of that, and the server hears of it, so a command
+// or another plugin of its asks the same.
+
+const NAME: usize = 0
+const ABOUT: usize = 1
+const FALLBACK: usize = 2
+const CHILDREN: usize = 3
+
+/// The permission a plugin has made with this name, in lower case, or null.
+pub fn find_permission(vm: mut Vm, name: String) -> Ref {
+    let all = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, all) {
+        let held = vm.peek_r(p, NAME)
+        if let Text(s) = vm.objects[held.page()].value[held.slot()].data {
+            if s.text == name or (s.text.len() == name.len() and s.text.to_lower_root() == name) {
+                return p
+            }
+        }
+    }
+    return NULL
+}
+
+// The permissions one gives or takes, by name.
+fn children_of(vm: Vm, permission: Ref) -> List<(String, bool)> ! Thrown {
+    var out: List<(String, bool)> = []
+    for (name, has) in try table_entries(vm, vm.peek_r(permission, CHILDREN)) {
+        out.push(((try vm.text(name)).to_lower_root(), try bool_value(vm, has)))
+    }
+    return out
+}
+
+// Whether whoever this is has a permission itself.
+fn holds(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
+    if (try vm.class_of(who)) == TERMINAL_CONSOLE_COMMAND_SENDER {
+        let made = find_permission(mut vm, name)
+        return made == NULL or (try default_for(vm, vm.peek_r(made, FALLBACK), true))
+    }
+    if not (try is_here(vm, who)) {
+        return false
+    }
+    return vm.host.has_permission(try uuid_of(vm, who), name)
+}
+
+fn holds_somehow(vm: mut Vm, who: Ref, name: String, depth: i32) -> bool ! Thrown {
+    var has = try holds(mut vm, who, name)
+    if depth > 8 {
+        return has
+    }
+    let all = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, all) {
+        for (child, gives) in try children_of(vm, p) {
+            if child != name or gives == has {
+                continue
+            }
+            let parent = (try vm.text(vm.peek_r(p, NAME))).to_lower_root()
+            if parent != name and (try holds_somehow(mut vm, who, parent, depth + 1)) {
+                has = gives
+            }
+        }
+    }
+    return has
+}
+
+/// Whether a sender has a permission.
+pub fn allowed(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
+    let node = name.to_lower_root()
+    if has_attachments(vm) {
+        if let said = (try attached(mut vm, who)).get(node) {
+            return said
+        }
+    }
+    return try holds_somehow(mut vm, who, node, 0)
+}
+
+//@ org/bukkit/permissions/Permissible.hasPermission(Ljava/lang/String;)Z
+pub fn has_permission(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, name, "Permission name cannot be null")
+    let node = try vm.text(name)
+    return try allowed(mut vm, this, node)
+}
+
+//@ org/bukkit/permissions/Permissible.hasPermission(Lorg/bukkit/permissions/Permission;)Z
+pub fn has_permission_object(vm: mut Vm, this: Ref, permission: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, permission, "Permission cannot be null")
+    let node = (try vm.text(vm.peek_r(permission, NAME))).to_lower_root()
+    // One nobody registered goes by the default it has itself.
+    if find_permission(mut vm, node) == NULL and not (try is_set(mut vm, this, node)) {
+        let op = try is_op(vm, this)
+        return try default_for(vm, vm.peek_r(permission, FALLBACK), op)
+    }
+    return try allowed(mut vm, this, node)
+}
+
+// Whether something says it's theirs or not: an attachment, or a permission they have.
+fn is_set(vm: mut Vm, who: Ref, node: String) -> bool ! Thrown {
+    if has_attachments(vm) and (try attached(mut vm, who)).contains(node) {
+        return true
+    }
+    let all = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, all) {
+        let name = (try vm.text(vm.peek_r(p, NAME))).to_lower_root()
+        let names_it = name == node or (try children_of(vm, p)).any(|c| c.0 == node)
+        if names_it and (try holds_somehow(mut vm, who, name, 0)) {
+            return true
+        }
+    }
+    return false
+}
+
+//@ org/bukkit/permissions/Permissible.isPermissionSet(Ljava/lang/String;)Z
+pub fn is_permission_set(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, name, "Permission name cannot be null")
+    let node = (try vm.text(name)).to_lower_root()
+    return try is_set(mut vm, this, node)
+}
+
+//@ org/bukkit/permissions/Permissible.isPermissionSet(Lorg/bukkit/permissions/Permission;)Z
+pub fn is_permission_object_set(vm: mut Vm, this: Ref, permission: Ref) -> bool ! Thrown {
+    try need(mut vm, permission, "Permission cannot be null")
+    let name = vm.peek_r(permission, NAME)
+    return try is_permission_set(mut vm, this, name)
+}
+
+// A `Permission`.
+
+/// A new `Permission`. `children` are the names of the ones it gives or takes.
+pub fn new_permission(vm: mut Vm, name: String, about: String, fallback: Ref, children: List<(String, bool)>) -> Ref ! Thrown {
+    let o = vm.new_object(PERMISSION)
+    fill_permission(mut vm, o, name, about, fallback)
+    let given = vm.peek_r(o, CHILDREN)
+    for (child, has) in children {
+        try put_child(mut vm, given, child, has)
+    }
+    return o
+}
+
+fn put_child(vm: mut Vm, children: Ref, name: String, has: bool) ! Thrown {
+    let key = vm.new_text(name.copy())
+    let value = box_bool(mut vm, has)
+    _ = try table_put(mut vm, children, key, value)
+}
+
+fn fill_permission(vm: mut Vm, o: Ref, name: String, about: String, fallback: Ref) {
+    let first = vm.new_text(name.copy())
+    vm.put_r(o, NAME, first)
+    let second = vm.new_text(about.copy())
+    vm.put_r(o, ABOUT, second)
+    vm.put_r(o, FALLBACK, fallback)
+    let given = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(o, CHILDREN, given)
+}
+
+/// Makes a permission known to the plugins and the server.
+pub fn add_permission(vm: mut Vm, permission: Ref) ! Thrown {
+    try vm.not_null(permission)
+    let all = list_in(mut vm, PERMISSIONS)
+    add_to(mut vm, all, permission)
+    try tell_server(mut vm, permission)
+}
+
+fn tell_server(vm: mut Vm, permission: Ref) ! Thrown {
+    let name = (try vm.text(vm.peek_r(permission, NAME))).to_lower_root()
+    let to = match vm.peek_i(vm.peek_r(permission, FALLBACK), PLACE) {
+        0 => Granted.Everyone,
+        1 => Granted.Nobody,
+        2 => Granted.Op,
+        _ => Granted.NotOp,
+    }
+    vm.host.add_permission(name, to)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;)V
+pub fn init_permission(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, NULL, NULL, NULL)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;)V
+pub fn init_permission_default(vm: mut Vm, this: Ref, name: Ref, fallback: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, NULL, fallback, NULL)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn init_permission_about(vm: mut Vm, this: Ref, name: Ref, about: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, about, NULL, NULL)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;)V
+pub fn init_permission_about_default(vm: mut Vm, this: Ref, name: Ref, about: Ref, fallback: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, about, fallback, NULL)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/util/Map;)V
+pub fn init_permission_children(vm: mut Vm, this: Ref, name: Ref, children: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, NULL, NULL, children)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)V
+pub fn init_permission_about_children(vm: mut Vm, this: Ref, name: Ref, about: Ref, children: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, about, NULL, children)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;Ljava/util/Map;)V
+pub fn init_permission_default_children(vm: mut Vm, this: Ref, name: Ref, fallback: Ref, children: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, NULL, fallback, children)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;Ljava/util/Map;)V
+pub fn init_permission_full(vm: mut Vm, this: Ref, name: Ref, about: Ref, fallback: Ref, children: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, name, "Name cannot be null")
+    let node = try vm.text(name)
+    let text = if about == NULL { String() } else { try vm.text(about) }
+    let usual = known(mut vm, PERMISSION_DEFAULT, "OP")
+    fill_permission(mut vm, this, node, text, if fallback == NULL { usual } else { fallback })
+    if children != NULL {
+        let given = vm.peek_r(this, CHILDREN)
+        try put_all(mut vm, given, children)
+    }
+}
+
+//@ org/bukkit/permissions/Permission.getName()Ljava/lang/String;
+pub fn permission_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/bukkit/permissions/Permission.getDescription()Ljava/lang/String;
+pub fn permission_about(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ABOUT)
+}
+
+//@ org/bukkit/permissions/Permission.setDescription(Ljava/lang/String;)V
+pub fn set_permission_about(vm: mut Vm, this: Ref, about: Ref) ! Thrown {
+    let empty = vm.new_text("")
+    try vm.set_r(this, ABOUT, if about == NULL { empty } else { about })
+}
+
+//@ org/bukkit/permissions/Permission.getDefault()Lorg/bukkit/permissions/PermissionDefault;
+pub fn permission_fallback(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FALLBACK)
+}
+
+//@ org/bukkit/permissions/Permission.setDefault(Lorg/bukkit/permissions/PermissionDefault;)V
+pub fn set_permission_fallback(vm: mut Vm, this: Ref, fallback: Ref) ! Thrown {
+    try need(mut vm, fallback, "Default value cannot be null")
+    try vm.set_r(this, FALLBACK, fallback)
+    try recalculate(mut vm, this)
+}
+
+/// The map itself: a plugin adds to it, and then says `recalculatePermissibles`.
+//@ org/bukkit/permissions/Permission.getChildren()Ljava/util/Map;
+pub fn permission_children(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CHILDREN)
+}
+
+//@ org/bukkit/permissions/Permission.recalculatePermissibles()V
+pub fn recalculate(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let all = list_in(mut vm, PERMISSIONS)
+    if listed(vm, all).contains(this) {
+        try tell_server(mut vm, this)
+        if let again = vm.tell_attached {
+            try again(mut vm)
+        }
+    }
+}
+
+//@ org/bukkit/permissions/Permission.addParent(Lorg/bukkit/permissions/Permission;Z)V
+pub fn add_parent(vm: mut Vm, this: Ref, parent: Ref, has: bool) ! Thrown {
+    try vm.not_null(parent)
+    let name = try vm.text(try vm.get_r(this, NAME))
+    let children = vm.peek_r(parent, CHILDREN)
+    try put_child(mut vm, children, name, has)
+    try recalculate(mut vm, parent)
+}
+
+//@ org/bukkit/permissions/Permission.addParent(Ljava/lang/String;Z)Lorg/bukkit/permissions/Permission;
+pub fn add_parent_named(vm: mut Vm, this: Ref, name: Ref, has: bool) -> Ref ! Thrown {
+    let node = (try vm.text(name)).to_lower_root()
+    var parent = find_permission(mut vm, node)
+    if parent == NULL {
+        let usual = known(mut vm, PERMISSION_DEFAULT, "OP")
+        parent = try new_permission(mut vm, node, "", usual, [])
+        try add_permission(mut vm, parent)
+    }
+    try add_parent(mut vm, this, parent, has)
+    return parent
+}
+
+//@ org/bukkit/permissions/Permission.getPermissibles()Ljava/util/Set;
+pub fn permissibles(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(this, NAME)
+    return try subscriptions(mut vm, NULL, name)
+}
+
+// `PluginManager`'s.
+
+//@ org/bukkit/plugin/PluginManager.getPermission(Ljava/lang/String;)Lorg/bukkit/permissions/Permission;
+pub fn get_permission(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
+    let node = (try vm.text(name)).to_lower_root()
+    return find_permission(mut vm, node)
+}
+
+//@ org/bukkit/plugin/PluginManager.addPermission(Lorg/bukkit/permissions/Permission;)V
+pub fn put_permission(vm: mut Vm, _this: Ref, permission: Ref) ! Thrown {
+    let node = (try vm.text(try vm.get_r(permission, NAME))).to_lower_root()
+    if find_permission(mut vm, node) != NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The permission {node} is already defined!")
+    }
+    try add_permission(mut vm, permission)
+}
+
+//@ org/bukkit/plugin/PluginManager.removePermission(Ljava/lang/String;)V
+pub fn remove_permission_named(vm: mut Vm, _this: Ref, name: Ref) ! Thrown {
+    let node = (try vm.text(name)).to_lower_root()
+    let all = list_in(mut vm, PERMISSIONS)
+    let gone = find_permission(mut vm, node)
+    let left = listed(vm, all).filter(|p| p != gone)
+    set_listed(mut vm, all, left)
+}
+
+//@ org/bukkit/plugin/PluginManager.removePermission(Lorg/bukkit/permissions/Permission;)V
+pub fn remove_permission(vm: mut Vm, this: Ref, permission: Ref) ! Thrown {
+    let name = try vm.get_r(permission, NAME)
+    try remove_permission_named(mut vm, this, name)
+}
+
+//@ org/bukkit/plugin/PluginManager.getPermissions()Ljava/util/Set;
+pub fn get_permissions(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    let all = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, all) {
+        _ = try table_put(mut vm, out, p, NULL)
+    }
+    return out
+}
+
+//@ org/bukkit/plugin/PluginManager.getDefaultPermissions(Z)Ljava/util/Set;
+pub fn default_permissions(vm: mut Vm, _this: Ref, op: bool) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    let all = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, all) {
+        if try default_for(vm, vm.peek_r(p, FALLBACK), op) {
+            _ = try table_put(mut vm, out, p, NULL)
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/plugin/PluginManager.recalculatePermissionDefaults(Lorg/bukkit/permissions/Permission;)V
+pub fn recalculate_defaults(vm: mut Vm, _this: Ref, permission: Ref) ! Thrown {
+    try recalculate(mut vm, permission)
+}
+
+/// Those here who have a permission set to something.
+//@ org/bukkit/plugin/PluginManager.getPermissionSubscriptions(Ljava/lang/String;)Ljava/util/Set;
+pub fn subscriptions(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
+    let node = (try vm.text(name)).to_lower_root()
+    let out = new_table(mut vm, HASH_SET, false)
+    for p in everyone(mut vm) {
+        if try is_set(mut vm, p, node) {
+            _ = try table_put(mut vm, out, p, NULL)
+        }
+    }
+    return out
+}
+
+// Attachments: what a plugin gives or takes from one sender, for as long as they're here.
+
+const GIVEN: usize = 0
+const ON: usize = 1
+const PLUGIN: usize = 2
+const CALLBACK: usize = 3
+
+fn has_attachments(vm: Vm) -> bool {
+    return vm.attachments > 0
+}
+
+// Every attachment there is.
+fn attachments(vm: mut Vm) -> Ref {
+    let o = vm.single(ATTACHMENTS)
+    if vm.peek_r(o, 0) == NULL {
+        let all = vm.new_list([])
+        vm.put_r(o, 0, all)
+    }
+    return vm.peek_r(o, 0)
+}
+
+// What there is to do for them, which only a plugin that makes one has. It needs a capability of the
+// server's that the rest get by without.
+fn look_after(vm: mut Vm) {
+    if vm.tell_attached == none {
+        vm.tell_attached = some(tell_all)
+        vm.leavers.push(leave)
+        vm.tickers.push(settle)
+    }
+}
+
+// Those who were only logging in when they got one.
+fn settle(vm: mut Vm) {
+    vm.host.tell_owed()
+}
+
+fn set_attachments(vm: mut Vm, all: own List<Ref>) {
+    let list = attachments(mut vm)
+    vm.attachments = all.len()
+    set_listed(mut vm, list, all)
+}
+
+fn on(vm: mut Vm, who: Ref) -> List<Ref> {
+    let list = attachments(mut vm)
+    return listed(vm, list).filter(|a| vm.peek_r(a, ON) == who)
+}
+
+// What a plugin that's disabled attached.
+fn leave(vm: mut Vm, plugin: Ref) {
+    let list = attachments(mut vm)
+    for a in listed(vm, list) {
+        if vm.peek_r(a, PLUGIN) == plugin {
+            _ = remove_it(mut vm, a)
+        }
+    }
+}
+
+// What the attachments on somebody say of each permission, with what those give and take in turn. The
+// last one said counts.
+fn attached(vm: mut Vm, who: Ref) -> LinkedMap<String, bool> ! Thrown {
+    var out = LinkedMap<String, bool>()
+    for a in on(mut vm, who) {
+        for (name, has) in try given_by(vm, a) {
+            try say(mut vm, mut out, name, has, 0)
+        }
+    }
+    return out
+}
+
+// What an attachment itself gives and takes.
+fn given_by(vm: Vm, a: Ref) -> List<(String, bool)> ! Thrown {
+    var out: List<(String, bool)> = []
+    for (name, has) in try table_entries(vm, vm.peek_r(a, GIVEN)) {
+        out.push(((try vm.text(name)).to_lower_root(), try bool_value(vm, has)))
+    }
+    return out
+}
+
+fn say(vm: mut Vm, out: mut LinkedMap<String, bool>, name: String, has: bool, depth: i32) ! Thrown {
+    out.insert(name.copy(), has)
+    let made = find_permission(mut vm, name)
+    if made == NULL or depth > 16 {
+        return
+    }
+    for (child, gives) in try children_of(vm, made) {
+        try say(mut vm, mut out, child, gives == has, depth + 1)
+    }
+}
+
+// Tells the server what the attachments on a player come to.
+fn tell(vm: mut Vm, who: Ref) ! Thrown {
+    if (try vm.class_of(who)) != CRAFT_PLAYER {
+        return
+    }
+    var nodes: List<(String, bool)> = []
+    for (name, has) in try attached(mut vm, who) {
+        nodes.push((name.copy(), has))
+    }
+    let id = try uuid_of(vm, who)
+    vm.host.set_permissions(id, nodes)
+}
+
+fn tell_all(vm: mut Vm) ! Thrown {
+    if has_attachments(vm) {
+        for p in everyone(mut vm) {
+            if not on(mut vm, p).is_empty() {
+                try tell(mut vm, p)
+            }
+        }
+    }
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.<init>(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/permissions/Permissible;)V
+pub fn init_attachment(vm: mut Vm, this: Ref, plugin: Ref, who: Ref) ! Thrown {
+    look_after(mut vm)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    if vm.peek_i(plugin, 0) == 0 {
+        let name = full_name(vm, plugin)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Plugin {name} is disabled")
+    }
+    let given = new_table(mut vm, LINKED_HASH_MAP, true)
+    try vm.set_r(this, GIVEN, given)
+    vm.put_r(this, ON, who)
+    vm.put_r(this, PLUGIN, plugin)
+}
+
+//@ org/bukkit/permissions/Permissible.addAttachment(Lorg/bukkit/plugin/Plugin;)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach(vm: mut Vm, this: Ref, plugin: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let a = vm.new_object(PERMISSION_ATTACHMENT)
+    try init_attachment(mut vm, a, plugin, this)
+    let list = attachments(mut vm)
+    // Those of players who left since are of nobody any more.
+    var all: List<Ref> = []
+    for had in listed(vm, list) {
+        let who = vm.peek_r(had, ON)
+        if vm.class_at(who) != CRAFT_PLAYER or vm.peek_i(who, 2) == 0 {
+            all.push(had)
+        }
+    }
+    all.push(a)
+    set_attachments(mut vm, all)
+    return a
+}
+
+//@ org/bukkit/permissions/Permissible.addAttachment(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;Z)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach_one(vm: mut Vm, this: Ref, plugin: Ref, name: Ref, has: bool) -> Ref ! Thrown {
+    try need(mut vm, name, "Permission name cannot be null")
+    let a = try attach(mut vm, this, plugin)
+    try attachment_set(mut vm, a, name, has)
+    return a
+}
+
+//@ org/bukkit/permissions/Permissible.addAttachment(Lorg/bukkit/plugin/Plugin;I)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach_for(vm: mut Vm, this: Ref, plugin: Ref, ticks: i32) -> Ref ! Thrown {
+    let a = try attach(mut vm, this, plugin)
+    let later = vm.new_object(REMOVE_ATTACHMENT)
+    vm.put_r(later, 0, a)
+    _ = try schedule_later(mut vm, NULL, plugin, later, i64(ticks))
+    return a
+}
+
+//@ org/bukkit/permissions/Permissible.addAttachment(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;ZI)Lorg/bukkit/permissions/PermissionAttachment;
+pub fn attach_one_for(vm: mut Vm, this: Ref, plugin: Ref, name: Ref, has: bool, ticks: i32) -> Ref ! Thrown {
+    try need(mut vm, name, "Permission name cannot be null")
+    let a = try attach_for(mut vm, this, plugin, ticks)
+    try attachment_set(mut vm, a, name, has)
+    return a
+}
+
+//@ calcite/RemoveAttachment.run()V
+pub fn time_is_up(vm: mut Vm, this: Ref) ! Thrown {
+    let a = try vm.get_r(this, 0)
+    _ = remove_it(mut vm, a)
+}
+
+// Takes one away, if it's still there. Its callback hears of it.
+fn remove_it(vm: mut Vm, a: Ref) -> bool {
+    let list = attachments(mut vm)
+    let had = listed(vm, list)
+    if not had.contains(a) {
+        return false
+    }
+    set_attachments(mut vm, had.filter(|other| other != a))
+    let who = vm.peek_r(a, ON)
+    if let err(e) = tell(mut vm, who) {
+        log_thrown(mut vm, "WARN", "Could not take a permission attachment away", e)
+    }
+    let callback = vm.peek_r(a, CALLBACK)
+    if callback != NULL {
+        if let err(e) = (vm.hooks.attachment_removed)(mut vm, callback, a) {
+            log_thrown(mut vm, "WARN", "Could not tell of a permission attachment that's gone", e)
+        }
+    }
+    return true
+}
+
+//@ org/bukkit/permissions/Permissible.removeAttachment(Lorg/bukkit/permissions/PermissionAttachment;)V
+pub fn detach(vm: mut Vm, this: Ref, a: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, a, "Attachment cannot be null")
+    if vm.peek_r(a, ON) != this or not remove_it(mut vm, a) {
+        let whose = try text_of(mut vm, this)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Given attachment is not part of Permissible object {whose}")
+    }
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.remove()Z
+pub fn attachment_remove(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return remove_it(mut vm, this)
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.setPermission(Ljava/lang/String;Z)V
+pub fn attachment_set(vm: mut Vm, this: Ref, name: Ref, has: bool) ! Thrown {
+    let given = try vm.get_r(this, GIVEN)
+    let node = (try vm.text(name)).to_lower_root()
+    try put_child(mut vm, given, node, has)
+    let who = vm.peek_r(this, ON)
+    try tell(mut vm, who)
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.setPermission(Lorg/bukkit/permissions/Permission;Z)V
+pub fn attachment_set_object(vm: mut Vm, this: Ref, permission: Ref, has: bool) ! Thrown {
+    let name = try vm.get_r(permission, NAME)
+    try attachment_set(mut vm, this, name, has)
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.unsetPermission(Ljava/lang/String;)V
+pub fn attachment_unset(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let given = try vm.get_r(this, GIVEN)
+    let node = (try vm.text(name)).to_lower_root()
+    let key = vm.new_text(node)
+    _ = try table_remove(mut vm, given, key)
+    let who = vm.peek_r(this, ON)
+    try tell(mut vm, who)
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.unsetPermission(Lorg/bukkit/permissions/Permission;)V
+pub fn attachment_unset_object(vm: mut Vm, this: Ref, permission: Ref) ! Thrown {
+    let name = try vm.get_r(permission, NAME)
+    try attachment_unset(mut vm, this, name)
+}
+
+//@ org/bukkit/permissions/PermissionAttachment.getPermissions()Ljava/util/Map;
+pub fn attachment_permissions(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (name, has) in try table_entries(vm, try vm.get_r(this, GIVEN)) {
+        _ = try table_put(mut vm, out, name, has)
+    }
+    return out
+}
+
+//@ org/bukkit/permissions/Permissible.recalculatePermissions()V
+pub fn recalculate_for(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if has_attachments(vm) {
+        try tell(mut vm, this)
+    }
+}
+
+/// Everything that's set for them: each permission they have or don't, and which attachment says so.
+//@ org/bukkit/permissions/Permissible.getEffectivePermissions()Ljava/util/Set;
+pub fn effective(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var all = LinkedMap<String, (bool, Ref)>()
+    let list = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, list) {
+        let name = (try vm.text(vm.peek_r(p, NAME))).to_lower_root()
+        if try holds_somehow(mut vm, this, name, 0) {
+            var said = LinkedMap<String, bool>()
+            try say(mut vm, mut said, name, true, 0)
+            for (n, has) in said {
+                all.insert(n.copy(), (has, NULL))
+            }
+        }
+    }
+    for a in on(mut vm, this) {
+        for (name, has) in try given_by(vm, a) {
+            var said = LinkedMap<String, bool>()
+            try say(mut vm, mut said, name, has, 0)
+            for (n, v) in said {
+                all.insert(n.copy(), (v, a))
+            }
+        }
+    }
+    let out = new_table(mut vm, HASH_SET, false)
+    for (name, (has, by)) in all {
+        let info = vm.new_object(PERMISSION_ATTACHMENT_INFO)
+        vm.put_r(info, 0, this)
+        let text = vm.new_text(name.copy())
+        vm.put_r(info, 1, text)
+        vm.put_r(info, 2, by)
+        vm.put_i(info, 0, if has { 1 } else { 0 })
+        _ = try table_put(mut vm, out, info, NULL)
+    }
+    return out
+}
+
+//@ org/bukkit/permissions/PermissionAttachmentInfo.<init>(Lorg/bukkit/permissions/Permissible;Ljava/lang/String;Lorg/bukkit/permissions/PermissionAttachment;Z)V
+pub fn init_info(vm: mut Vm, this: Ref, who: Ref, name: Ref, by: Ref, has: bool) ! Thrown {
+    try need(mut vm, who, "Permissible may not be null")
+    try need(mut vm, name, "Permissions may not be null")
+    try vm.set_r(this, 0, who)
+    vm.put_r(this, 1, name)
+    vm.put_r(this, 2, by)
+    vm.put_i(this, 0, if has { 1 } else { 0 })
+}

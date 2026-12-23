@@ -213,6 +213,17 @@ Status for åpning av en dynamisk verden ved siste tick-barriere.
 | `ready` | 1 | Publisert og klar til bruk. |
 | `failed` | 2 | Verdenen kunne ikke åpnes. |
 
+### AccessList
+
+En liste som sier hvem som får bli med, eller hva de får gjøre.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `operators` | 0 | Operatørene. |
+| `whitelist` | 1 | Hvitelisten. |
+| `bans` | 2 | De utestengte spillerne. |
+| `ip_bans` | 3 | De utestengte IP-adressene. |
+
 ### VirtualKind
 
 Typer objekter som bare finnes som pakker.

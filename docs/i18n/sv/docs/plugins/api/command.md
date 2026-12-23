@@ -63,3 +63,58 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 | `line` | `str` | Kommandot, utan `/`. |
 
 Returnerar 0 vid framgång.
+
+## command_add
+
+Registrerar ett kommando, som `command_register` gör, efter att pluginen har lästs in. Spelarna har det i kommandona de skickas nästa gång, senast nästa tick. Om anropet kraschar registreras det inte. En plugin kan ha 4096 kommandon.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.21 | global, server | `commands` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `spec` | `bytes` | Kommandots spec, som `command_register` tar den. |
+
+Resultat: [`handle:command`](README.md#handles). Kommandot.
+
+## command_remove
+
+Tar tillbaka ett kommando som pluginen har registrerat. Ger `stale_handle` för ett som den inte har.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.21 | global, server | `commands` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `command` | [`handle:command`](README.md#handles) | Kommandot. |
+
+Returnerar 0 vid framgång.
+
+## player_run_command
+
+Kör ett kommando som en spelare, med det spelaren får göra, vid barriären. Det är som om spelaren hade skrivit det, men `command_preprocess` utlöses inte. Ett kommando som signerar sitt meddelande, till exempel `/msg`, körs inte på en server som kräver signaturer. Spelaren har det som `player_set_permissions` och operatörslistan gav när kommandot begärdes, även om samma anrop tar tillbaka det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.21 | region, global, server | `player_admin` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `line` | `str` | Kommandot, utan `/`. |
+
+Returnerar 0 vid framgång.

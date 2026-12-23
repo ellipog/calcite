@@ -885,6 +885,67 @@ fn namespaced_commands() {
     check(asked == "bundle 2 balance vault:balance", "who completes /vault:balance: {asked}")
 }
 
+// Commands a plugin adds and takes back once it has loaded, which go or come back with a call that
+// fails, and those it runs as a player (CAL-2835).
+fn late_commands(dir: String) {
+    let root = path.join(dir, "late")
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 1, false, TestWorld {})
+    _ = h.add_plugin("homes", "{root}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("other", "{root}/plugins/other", CAPS_GRANTED)
+    let home = spec(["home"], [], -1, "", "global")
+    let warp = spec(["warp"], [], -1, "", "global")
+    var first = AbiHandle { raw: 0 }
+    var second = AbiHandle { raw: 0 }
+    let one = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_add(one, home, mut first), STATUS_OK, "a command after the load")
+    same(h.command_add(one, home, mut second), STATUS_CONFLICT, "the same again")
+    _ = h.end(one)
+    let version = h.commands.version()
+    check(h.commands.len() == 1, "it's there once the call is over")
+    // A call that fails takes back what it added, and puts back what it took.
+    let failing = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(failing, first), STATUS_OK, "taking one back")
+    same(h.command_remove(failing, first), STATUS_STALE_HANDLE, "twice")
+    same(h.command_add(failing, warp, mut second), STATUS_OK, "another")
+    check(h.commands.len() == 1 and h.commands.version() > version, "what the call sees")
+    h.abort(failing)
+    let kept = h.commands.merge(Tree.vanilla()).permissions().len()
+    let there = root_names(h.commands.merge(Tree.vanilla()).packet_for(0, Set<String>()))
+    check(kept == 0 and h.commands.len() == 1 and there.contains("home") and not there.contains("warp"), "after a call that failed: {there}")
+    // Nobody takes back another's, or something else.
+    let theirs = h.begin("other", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(theirs, first), STATUS_STALE_HANDLE, "another plugin's")
+    same(h.command_remove(theirs, AbiHandle { raw: pl(1) }), STATUS_BAD_HANDLE, "a player")
+    same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home base"), STATUS_OK, "a command as a player")
+    same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home\nstop"), STATUS_BAD_ARGUMENT, "two lines")
+    same(h.player_run_command(theirs, first, "home"), STATUS_BAD_HANDLE, "a command as a command")
+    check(h.typed.is_empty(), "not before the call is over")
+    _ = h.end(theirs)
+    check(h.typed.len() == 1 and h.typed[0].player == pl(1) and h.typed[0].line == "home base" and h.typed[0].given.is_empty() and not h.typed[0].as_operator, "what's to run")
+    // It keeps what the plugin said of the player as it asked, which the same call takes back (D2592).
+    let lends = h.begin("other", SCOPE_GLOBAL, none, false, [])
+    same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([("other.vip", true)])), STATUS_OK, "a permission")
+    same(h.player_run_command(lends, AbiHandle { raw: pl(1) }, "vip"), STATUS_OK, "a command with it")
+    h.last_typed_as_operator(lends)
+    same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([])), STATUS_OK, "and it's taken back")
+    same(h.player_run_command(lends, AbiHandle { raw: pl(1) }, "plain"), STATUS_OK, "a command without it")
+    _ = h.end(lends)
+    check(h.typed.len() == 3 and h.typed[1].line == "vip" and h.typed[1].given.get("other.vip") == some(true) and h.typed[1].as_operator, "what the first has")
+    check(h.typed[2].line == "plain" and h.typed[2].given.is_empty() and not h.typed[2].as_operator, "what the second has")
+    check(h.permissions.given_by("other", pl(1)).is_empty(), "nothing's left")
+    let last = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(last, first), STATUS_OK, "taking it back for good")
+    _ = h.end(last)
+    check(h.commands.len() == 0, "none is left")
+}
+
+/// What `player_set_permissions` takes.
+fn said_nodes(all: List<(str, bool)>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    for (name, has) in all { m.insert(String(name), Tag.Byte(if has { 1 } else { 0 })) }
+    return nbt(Tag.Compound(m))
+}
+
 fn commands() {
     // Specs that don't read.
     for (bad, why) in [
@@ -2459,6 +2520,7 @@ pub fn main() {
     commands()
     replaced_commands()
     namespaced_commands()
+    late_commands(dir)
     sibling_kinds()
     message_argument_names()
     deterministic()
