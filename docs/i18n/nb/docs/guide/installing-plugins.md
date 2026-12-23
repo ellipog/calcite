@@ -41,6 +41,7 @@ Bare en rollback starter serveren på nytt av seg selv. Ellers bruker du `/resta
 
 - **Andre plugins den trenger**, installeres sammen med den, i versjoner som fungerer sammen, og nevnes først. Finnes det ingen versjoner som passer både serveren din og hverandre, installeres ingenting.
 - **Hva den ber om**, får du vite før filen legges inn. Ved en oppdatering nevnes bare det versjonen du har, ikke ba om.
+- **En versjon som trenger en nyere Calcite**, installeres ikke. Serveren sier fra, og bruker den nyeste versjonen din Calcite støtter, hvis det finnes en. Bruk `/update` for å få en nyere Calcite.
 - **Med `require-trusted-plugins=true`** sier serveren fra hvis pluginen ikke lastes inn før du legger den til i `trusted-plugins`, eller hvilke rettigheter du må gi den. Se [Plugins](configuration.md#plugins).
 
 Alt kommer fra den offisielle butikken. Serveren sjekker signaturen til butikken og SHA-256 for filen før den legger inn en plugin, og sjekken kan ikke hoppes over. Har du satt opp en egen [pluginkatalog](configuration.md#the-plugin-directory), installerer ikke `/plugin` fra den. Bruk `/update --plugins` i stedet.

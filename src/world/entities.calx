@@ -2449,6 +2449,8 @@ pub struct Entities {
     nears_at: List<u64> = List<u64>()
     near_marks: List<u64> = List<u64>()
     near_mark: u64 = 0
+    // For tests, whether it gathers everyone near for each brain, as it did before CAL-2865.
+    everyone: bool = false
     seen_time: i64 = 0
     /// Under `CALCITE_CHECK_ENTITIES`, how many times a kept record was held against its mob.
     pub records_held: u64 = 0
@@ -2538,6 +2540,9 @@ pub struct Entities {
     /// Of those, the chunks an entity came into from elsewhere since the last batch, not one that came with
     /// the chunk itself (CAL-1902).
     pub journal_arrived: Set<i64> = Set<i64>()
+    /// The chunks that aren't accessible an entity came into since the network last looked, in the order they
+    /// did, one maybe more than once: nobody may have asked for what's saved there (CAL-2914).
+    pub arrived_closed: List<i64> = List<i64>()
     /// The chunks whose sections are accessible, `Visibility.isAccessible`, by `ChunkPos.pack`, as
     /// the network follows them, or none where it doesn't, as a test's level, which finds all.
     /// What's in the rest isn't found, as `stopTracking` takes it out of `visibleEntityStorage`
@@ -3948,6 +3953,10 @@ impl Entities {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} has {slots}, not places in order")
             }
         }
+    }
+
+    pub fn gather_everyone(mut self, on: bool) {
+        self.everyone = on
     }
 
     pub fn set_check_entities(mut self, on: bool) {
@@ -7729,6 +7738,29 @@ impl Entities {
         return m.copy()
     }
 
+    /// 1 where the mob or armor stand `id` is here and alive, -1 where it's here and dead, and 0
+    /// where neither is, or it was removed (CAL-1452).
+    pub fn living_state(self, id: i32) -> i32 {
+        let i = self.at.get(id) else return 0
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return 0
+        match slot.value! {
+            Entity.Mob(bx) => {
+                let m = bx.value else panic("empty mob")
+                if not m.living.body.removed {
+                    return if m.living.health() > 0.0f32 { 1 } else { -1 }
+                }
+            },
+            Entity.Stand(bx) => {
+                let a = bx.value else panic("empty stand")
+                if not a.living.body.removed {
+                    return if a.living.health() > 0.0f32 { 1 } else { -1 }
+                }
+            },
+            _ => {},
+        }
+        return 0
+    }
+
     /// The mob `id` as a plugin's `mob_ai` sees it now, none if it isn't a mob or is gone
     /// (CAL-1568).
     pub fn mob_sight(self, id: i32) -> MobSight? {
@@ -10818,9 +10850,11 @@ impl Entities {
     }
 
     fn note_arrived(mut self, id: i32, key: i64) {
-        if self.journaling and not self.players_in.contains(id) and not self.area_players.contains(id) {
-            self.journal_arrived.insert(section_chunk(key).pack())
-        }
+        if self.players_in.contains(id) or self.area_players.contains(id) { return }
+        let k = section_chunk(key).pack()
+        if self.journaling { self.journal_arrived.insert(k) }
+        // Nothing's followed as accessible before the level's first chunk loads.
+        if self.accessible == none or not self.chunk_accessible(k) { self.arrived_closed.push(k) }
     }
 
     /// Passengers are saved with their root vehicle, which can be in another chunk.
@@ -28231,6 +28265,8 @@ impl Entities {
                         }
                         ids.insert(n.value.id)
                     }
+                    a.near_whole = a.box_sensor_due() or a.reads_everyone()
+                    a.near_unread = if a.near_whole { List<(i32, (i64, i64))>() } else { self.near_left_out(a, ids, lf) }
                 }
                 if a.species == WARDEN {
                     a.vibration_owners_away = self.warden_owners_away(a)
@@ -30669,9 +30705,9 @@ impl Entities {
         let id = a.living.body.id
         // Every player where any sensor that reads what's near is due; the mobs and stands its box
         // meets only where one reads the whole box, else those its memories hold (CAL-2665).
-        let scan_all = a.box_sensor_due() or a.species == WARDEN or a.species == GOAT or nautilus_kind(a.species)
+        let scan_all = a.box_sensor_due() or a.reads_everyone() or self.everyone
         // FollowTemptation needs the player on the tick the food sensor finds them.
-        let need_all_players = scan_all or a.living_sensor_due() or a.species == ALLAY or (not players.is_empty() and a.with_live_brain(|brain| brain.sensor_soon(SENSOR_FOOD_TEMPTATIONS)) == some(true))
+        let need_all_players = scan_all or a.living_sensor_due() or a.species == ALLAY or a.species == WARDEN or a.species == GOAT or nautilus_kind(a.species) or (not players.is_empty() and a.with_live_brain(|brain| brain.sensor_soon(SENSOR_FOOD_TEMPTATIONS)) == some(true))
         let shared_nl = a.nearest_living_shared()
         let scalars = a.watched_scalar()
         let wu = a.watched_uuids()
@@ -30814,6 +30850,25 @@ impl Entities {
         return out
     }
 
+    // The mobs and armor stands the box of the brain mob `a` meets that `brain_near` didn't look up, whose
+    // IDs aren't in `had` (CAL-2865).
+    fn near_left_out(self, a: Mob, had: Set<i32>, lf: LivingFacts) -> List<(i32, (i64, i64))> {
+        let follow = a.living.cached_follow_range_val(lf)
+        let b = a.living.body.bounding_box()
+        let wide = Aabb { min_x: b.min_x - follow, min_y: b.min_y - follow, min_z: b.min_z - follow, max_x: b.max_x + follow, max_y: b.max_y + follow, max_z: b.max_z + follow }
+        var out = List<(i32, (i64, i64))>()
+        for o in self.found(wide, a.living.body.id, 12) {
+            if had.contains(o) {
+                continue
+            }
+            let row = self.at.get(o) else continue
+            if let e = self.stores[self.source(row)].rows[self.offset[row]] {
+                out.push((o, uuid_of_entity(e.value!)))
+            }
+        }
+        return out
+    }
+
     // Where the player `id` is among `players`, by their index where it's made, none where they
     // aren't.
     fn player_index(self, id: i32, players: List<Follower>) -> usize? {
@@ -30863,7 +30918,7 @@ impl Entities {
         var p = self.near_kept(o, idx, lf) else return none
         if p.value.job_site != none and site_dimension != self.dimension {
             let mine = self.near_now(o, idx, site_dimension, lf) else return none
-            p = Shared(mine)
+            p = mine
         }
         if p.value.hides {
             let seen = self.seen_as(o, lf) else return some(p)
@@ -30879,8 +30934,7 @@ impl Entities {
 
     fn near_kept(mut self, o: i32, idx: usize, lf: LivingFacts) -> Shared<Near>? {
         if self.source(idx) != self.home[idx] {
-            let now = self.near_now(o, idx, self.dimension, lf) else return none
-            return some(Shared(now))
+            return self.near_now(o, idx, self.dimension, lf)
         }
         if self.seen_time != self.game_time {
             self.seen_time = self.game_time
@@ -30891,15 +30945,14 @@ impl Entities {
                 self.records_held += 1u64
                 let now = self.near_now(o, idx, self.dimension, lf) else panic("CALCITE_CHECK_ENTITIES (near_as): {o} is kept but gone")
                 let kept = self.nears[idx].copy() else panic("CALCITE_CHECK_ENTITIES (near_as): nothing is kept of {o}")
-                if kept.value != now {
+                if kept.value != now.value {
                     panic("CALCITE_CHECK_ENTITIES (near_as): {o} changed without `unsee`")
                 }
             }
             return self.nears[idx].copy()
         }
-        let now = self.near_now(o, idx, self.dimension, lf) else return none
-        let p = Shared(now)
-        if not now.passenger {
+        let p = self.near_now(o, idx, self.dimension, lf) else return none
+        if not p.value.passenger {
             while self.nears_at.len() <= idx {
                 self.nears.push(none)
                 self.nears_at.push(0)
@@ -30912,13 +30965,13 @@ impl Entities {
 
     // What a brain reads of the mob or armor stand `o` in the row `idx` now, in plain sight, by a
     // mob whose job site is in the dimension `site_dimension`.
-    fn near_now(self, o: i32, idx: usize, site_dimension: String, lf: LivingFacts) -> Near? {
+    fn near_now(self, o: i32, idx: usize, site_dimension: String, lf: LivingFacts) -> Shared<Near>? {
         let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         return match slot.value! {
             Entity.Mob(__mb392) => {
                 let e = __mb392.value else panic("empty mob")
                 let (profession, xp, site, here, seeks) = if e.species == VILLAGER { e.job_seen(site_dimension) } else { (0, 0, none, false, false) }
-                some(Near {
+                some(Shared(Near {
                     id: o,
                     uuid: e.living.body.uuid,
                     species: e.species,
@@ -30960,7 +31013,7 @@ impl Entities {
                     head_y_rot: e.living.y_head_rot,
                     side: e.allegiance(),
                     hides: i32(e.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG != 0 or wears_any(e.living.equipment),
-                })
+                }))
             },
             Entity.Stand(__sb393) => {
                 let s = __sb393.value else panic("empty stand")
@@ -30968,7 +31021,7 @@ impl Entities {
                 // enemy where it's seen and not invulnerable, `canBeSeenAsEnemy` (CAL-1197).
                 let invisible = i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG != 0
                 let seen = not s.marker() and not invisible
-                some(Near {
+                some(Shared(Near {
                     id: o,
                     uuid: s.living.body.uuid,
                     species: OTHER,
@@ -30988,7 +31041,7 @@ impl Entities {
                     followable: lf.followable_friendly.contains(s.living.kind),
                     nautilus_hostile: lf.nautilus_hostiles.contains(s.living.kind),
                     hides: invisible or wears_any(s.living.equipment),
-                })
+                }))
             },
             _ => none,
         }
@@ -31543,7 +31596,7 @@ impl Entities {
         for (other, target) in order {
             let player = match target { PushTarget.Player(_, _) => true, _ => false }
             if is_warden {
-                self.warden_push(id, other, mut sounds)
+                self.warden_push(id, other, lf, mut sounds)
             }
             if not player and self.is_cart(other) {
                 // `doPush` of a minecart, its `AbstractMinecart.push` of the mob (CAL-315).
@@ -31682,14 +31735,21 @@ impl Entities {
         self.heard = heard
     }
 
-    // A warden's `doPush` of `other` (CAL-207), before it pushes it: `warden_pushed`.
-    fn warden_push(mut self, id: i32, other: i32, sounds: mut List<EntitySound>) {
+    // A warden's `doPush` of `other` (CAL-207), before it pushes it: `warden_pushed`. A mob or an armor
+    // stand is looked up as it's touched, as its sensor may not have come by it yet (CAL-2865).
+    fn warden_push(mut self, id: i32, other: i32, lf: LivingFacts, sounds: mut List<EntitySound>) {
         var at: (f64, f64, f64)? = none
         if let b = self.body_at(other) {
             at = some((b.x, b.y, b.z))
         }
+        var touched: Near? = none
+        if let row = self.at.get(other) {
+            if let n = self.near_kept(other, row, lf) {
+                touched = some(n.value)
+            }
+        }
         var w = self.lend_mob(id) else return
-        w.warden_pushed(other, at, mut sounds)
+        w.warden_pushed(other, touched, at, mut sounds)
         self.give_back_mob(w)
     }
 

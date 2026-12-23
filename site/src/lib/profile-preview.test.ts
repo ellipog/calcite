@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { phaseShares, profilePreview } from '@/lib/profile-preview';
 import type { ProfileMeta } from '@/lib/profile-store';
 import { makeSampleProfile, type CalciteProfile } from '@/lib/profile-types';
@@ -61,7 +62,7 @@ test('the longest phase names shorten or drop so the description fits, and the s
 	const v = profilePreview(p);
 	assert.equal(
 		v.description,
-		'2d 3h, 3456000 ticks on Minecraft 26.4 with 100 players. Blocks took 40% of the tick time, functions 33%, network 27%. Slowest tick 15234.5 ms.',
+		'2d 3h, 3,456,000 ticks on Minecraft 26.4 with 100 players. Blocks took 40% of the tick time, functions 33%, network 27%. Slowest tick 15,234.5 ms.',
 	);
 	assert.ok(v.description.length <= 160);
 
@@ -69,7 +70,7 @@ test('the longest phase names shorten or drop so the description fits, and the s
 	p.server = { ...p.server, mc_version: 'x'.repeat(200) };
 	const long = profilePreview(p).description;
 	assert.ok(long.length <= 160);
-	assert.ok(long.endsWith(' Slowest tick 15234.5 ms.'));
+	assert.ok(long.endsWith(' Slowest tick 15,234.5 ms.'));
 });
 
 test('the three largest phases come largest first, with their share of all the phase time', () => {
@@ -129,14 +130,79 @@ async function peekWithoutClaiming(dir: string) {
 	assert.ok(existsSync(metaFile));
 }
 
-test('Bokmål profile previews localize measurements, phases and player counts', () => {
+test('a profile previews in every language, with its own numbers and phases', () => {
+	const shown = {
+		zh: [
+			'性能报告：6.8 TPS，每刻 147.5 ms',
+			'Minecraft 26.4，2 名玩家，52 秒，359 刻。刻处理时间占比：实体 59%，方块实体 20%，区块刻 9%。最慢的刻耗时 374.4 ms。',
+			'Minecraft 26.4 · 2 名玩家 · 52 秒，359 刻',
+			'12.5',
+		],
+		ja: [
+			'プロファイル: 6.8 TPS、1 ティックあたり 147.5 ms',
+			'Minecraft 26.4、プレイヤー 2 人、52秒、359 ティック。ティック処理時間の内訳: エンティティ 59%、ブロックエンティティ 20%、チャンクのティック 9%。最も遅いティックは 374.4 ms。',
+			'Minecraft 26.4 · プレイヤー 2 人 · 52秒、359 ティック',
+			'12.5',
+		],
+		es: [
+			'Perfil: 6,8 TPS, 147,5 ms por tick',
+			'52 s, 359 ticks en Minecraft 26.4 con 2 jugadores. Tiempo de los ticks: entidades 59~%, ent. bloque 20~%, chunks 9~%. El tick más lento duró 374,4 ms.',
+			'Minecraft 26.4 · 2 jugadores · 52 s, 359 ticks',
+			'12,5',
+		],
+		pt: [
+			'Perfil: 6,8 TPS, 147,5 ms por tick',
+			'52 s, 359 ticks no Minecraft 26.4 com 2 jogadores. Tempo dos ticks: entidades 59%, entidades de bloco 20%, ticks de chunks 9%. O tick mais lento levou 374,4 ms.',
+			'Minecraft 26.4 · 2 jogadores · 52 s, 359 ticks',
+			'12,5',
+		],
+		nb: [
+			'Profil · 6,8 TPS, 147,5 ms per tick',
+			'52 s, 359 tick i Minecraft 26.4 med 2 spillere. Entiteter 59~% · Blokkentiteter 20~% · Tick for chunker 9~%. Tregeste tick tok 374,4 ms.',
+			'Minecraft 26.4 · 2 spillere · 52 s, 359 tick',
+			'12,5',
+		],
+		sv: [
+			'Profil · 6,8 TPS, 147,5 ms per tick',
+			'52 s, 359 tick i Minecraft 26.4 med 2 spelare. Entiteter 59~% · Blockentiteter 20~% · Tick för chunkar 9~%. Långsammaste tick tog 374,4 ms.',
+			'Minecraft 26.4 · 2 spelare · 52 s, 359 tick',
+			'12,5',
+		],
+	};
 	const p = slow();
 	p.server.tick_rate = 12.5;
-	const v = profilePreview(p, 'nb');
-	assert.equal(v.title, 'Profil · 6,8 TPS, 147,5 ms per tick');
-	assert.equal(v.rate, '12,5');
-	assert.equal(v.phases[0].label, 'Entiteter');
-	assert.match(v.facts, /2 spillere · 52 s, 359 tick/);
-	assert.match(v.description, /Tregeste tick tok 374,4 ms\.$/);
-	assert.ok(v.description.length <= 160);
+	for (const [locale, [title, description, facts, rate]] of Object.entries(shown)) {
+		const v = profilePreview(p, locale as Locale);
+		assert.deepEqual([v.title, v.description, v.facts, v.rate], [title, description.replaceAll('~', ' '), facts, rate]);
+		assert.ok(v.description.length <= 160);
+	}
+});
+
+test('a preview fits in every language, whatever the uploaded file holds', () => {
+	const ms = 1e6;
+	const longest = slow();
+	Object.assign(longest, { duration_ms: 2 * 86_400_000 + 23 * 3_600_000, tick_count: 3_456_000 });
+	longest.server = { ...longest.server, players: 100 };
+	longest.summary = { ...longest.summary, mspt_max: 15234.5 };
+	longest.phases = (['block_ticks', 'block_entities', 'functions'] as const).map((id, i) => ({ id, label: id, total_ns: (400 - i) * ms, max_ns: 0, ticks: 1 }));
+	const crafted = slow();
+	Object.assign(crafted, { duration_ms: 1e300, tick_count: 1e300 });
+	crafted.server = { ...crafted.server, players: 1e300, tick_rate: 1e300, mc_version: 'x'.repeat(200) };
+	crafted.summary = { ...crafted.summary, tps_avg: 1e300, mspt_mean: 1e300, mspt_max: 1e300 };
+	for (const locale of LOCALES) {
+		for (const p of [longest, crafted]) {
+			const v = profilePreview(p, locale);
+			assert.ok(v.description.length <= 160, `${locale} ${v.description.length} ${v.description}`);
+			assert.ok(v.title.length <= 100, `${locale} ${v.title}`);
+			assert.ok(v.description.includes(v.slowest), `${locale} ${v.description}`);
+		}
+	}
+});
+
+test('a preview names one player and one tick, and leaves out a version it was not given', () => {
+	const p = slow();
+	Object.assign(p, { duration_ms: 900, tick_count: 1, phases: [] });
+	p.server = { ...p.server, mc_version: '', players: 1 };
+	const heads = { en: '0s, 1 tick with 1 player.', zh: '1 名玩家，0 秒，1 刻。', ja: 'プレイヤー 1 人、0秒、1 ティック。', es: '0 s, 1 tick con 1 jugador.', pt: '0 s, 1 tick com 1 jogador.', nb: '0 s, 1 tick med 1 spiller.', sv: '0 s, 1 tick med 1 spelare.' };
+	for (const [locale, head] of Object.entries(heads)) assert.ok(profilePreview(p, locale as Locale).description.startsWith(head), locale);
 });

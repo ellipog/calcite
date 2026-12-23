@@ -1,0 +1,267 @@
+/// Test for CAL-2865: a mob with a brain looks about itself only where there's something to find.
+///
+/// Wardens, goats and nautiluses gather everyone near them on the ticks a sensor of theirs reads them
+/// all, or while they ram or charge, and on the others only those their brains already name. Two servers
+/// take the same commands and tick the same crowds; one has them gather everyone each tick, the other has
+/// every check on, which panics where a brain asks for one near it that wasn't gathered. Their entity
+/// traces are the same, line by line.
+///
+/// A look for a block by distance, a bee's for a flower, a piglin's and a hoglin's for a repellent and an
+/// axolotl's for water, is answered from the sections about it where none has such a block: it finds none
+/// block by block either, and leaves the server's chunk cache the same.
+module test.cal_2865
+
+import random.legacy.{LegacyRandom}
+import registry.registries.{Registries}
+import rig.registries.{load_vanilla}
+import std.crypto.{RsaKey}
+import test.cal_2849.{OneByOne, ask_before, asked, kinds, make_level, seen, state}
+import test.support.hostile.{Vanilla, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.level_writer.{UPDATE_ALL}
+import world.mob.{none_about}
+import worldgen.facts.{BlockSet, Facts}
+import worldgen.nether.{manhattan_box}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2865: {what}")
+    }
+}
+
+// The first of the places `offsets` off `at` whose block is in `want`, each read, in their order.
+fn first_of<B: CollisionBlocks>(f: Facts, blocks: B, offsets: List<i32>, at: (i32, i32, i32), beside: bool, want: BlockSet) -> (i32, i32, i32)? {
+    let (x, y, z) = at
+    var i = 0usize
+    while i < offsets.len() {
+        let (dx, dy, dz) = (offsets[i], offsets[i + 1], offsets[i + 2])
+        i += 3
+        if beside and dx == 0 and dz == 0 {
+            continue
+        }
+        if let s = blocks.collision_state(x + dx, y + dy, z + dz) {
+            if f.in_set(s, want) {
+                return some((x + dx, y + dy, z + dz))
+            }
+        }
+    }
+    return none
+}
+
+// Looks for a block of one kind about places over the corners of chunks, by the edge of those that are
+// full, and at the world's bottom and top, on a level's own chunks, a worker's view of them, and with
+// each region its own slots.
+fn blocks_about(f: Facts, r: Registries) {
+    let blocks = kinds(f)
+    var lacking = 0
+    var held = 0
+    var there = 0
+    for seed in 0i64..24 {
+        var random = LegacyRandom.new(seed + 900)
+        var level = make_level(f, r, seed, false)
+        var placed = List<(i32, i32, i32, u32)>()
+        for _ in 0..[0, 6, 40, 300][usize.wrap(random.next_int_below(4))] {
+            let edge = if random.next_int_below(6) == 0 { 40 } else { 0 }
+            let low = random.next_int_below(12)
+            let y = if low == 0 { -64 } else if low == 1 { 319 } else { random.next_int_below(40) - 60 }
+            let (x, z) = (random.next_int_below(40) - 12 + edge, random.next_int_below(40) - 12)
+            let kind = blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))]
+            _ = level.set_block(x, y, z, kind, UPDATE_ALL)
+            placed.push((x, y, z, kind))
+        }
+        level.check_terrain = seed % 4 == 0
+        let one: OneByOne = seen(level, i32.wrap(seed % 3))
+        for ask in 0i64..120 {
+            let (across, up, most, beside) = [(5, 5, 15, false), (8, 4, 20, false), (6, 6, 18, true)][usize.wrap(random.next_int_below(3))]
+            let offsets = manhattan_box(across, up, across, most)
+            let edge = if random.next_int_below(5) == 0 { 40 } else { 0 }
+            let low = random.next_int_below(12)
+            var at = (random.next_int_below(40) - 12 + edge, if low == 0 { -62 } else if low == 1 { 318 } else { random.next_int_below(60) - 57 }, random.next_int_below(40) - 12)
+            var want = f.set_of(f.block(blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))]))
+            if not placed.is_empty() and random.next_int_below(5) == 0 {
+                // One in 5 is by a block put there, for one like it.
+                let (x, y, z, kind) = placed[usize.wrap(random.next_int_below(i32.wrap(placed.len())))]
+                at = (x + random.next_int_below(9) - 4, y + random.next_int_below(5) - 2, z + random.next_int_below(9) - 4)
+                want = f.set_of(f.block(kind))
+            }
+            let start = seed * 1000 + ask + 300000
+            ask_before(one.level.value, start)
+            if beside {
+                // As its search begins, by the block it's in.
+                let (x, y, z) = at
+                _ = one.level.value.collision_state(x, y, z)
+            }
+            let lacks = none_about(f, one.level.value, offsets, at, (across, up), beside, want)
+            let after = asked(one.level.value)
+            ask_before(one.level.value, start)
+            if beside {
+                let (x, y, z) = at
+                _ = one.level.value.collision_state(x, y, z)
+            }
+            let before = asked(one.level.value)
+            let found = first_of(f, one, offsets, at, beside, want)
+            if not lacks {
+                check(after == before, "seed {seed}, ask {ask}: a look that couldn't tell asked the chunk cache something")
+                if found == none {
+                    held += 1
+                } else {
+                    there += 1
+                }
+                continue
+            }
+            check(found == none, "seed {seed}, ask {ask} about {at}: told there's nothing to find, and there's a block at {found}")
+            check(after == asked(one.level.value), "seed {seed}, ask {ask} about {at}: asked the chunk cache otherwise than block by block:\n{after}\n{asked(one.level.value)}")
+            lacking += 1
+        }
+    }
+    println("blocks: {lacking} looks with nothing to find, {there} with something and {held} that couldn't tell")
+    check(lacking > 1200 and there > 100, "too few looks of one kind")
+    println("ok blocks")
+}
+
+// Wardens among those they're angry at, some of whom die or go out of their reach. One summoned with data and no
+// `dig_cooldown` digs down at once.
+fn wardens() -> List<(str, str, i32)> {
+    return [("warden", "Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:12000L\}\}\}", 3), ("zombie", "PersistenceRequired:1b", 8), ("cow", "", 6), ("villager", "", 3), ("iron_golem", "", 2), ("armor_stand", "", 3), ("armadillo", "", 2), ("allay", "", 2)]
+}
+
+// Goats that ram as soon as they may.
+fn goats() -> List<(str, str, i32)> {
+    return [("goat", "IsScreamingGoat:1b,Brain:\{memories:\{\"minecraft:ram_cooldown_ticks\":\{value:5\}\}\}", 10), ("goat", "Age:-20000", 3), ("zombie", "PersistenceRequired:1b,NoAI:1b", 5), ("sheep", "", 6), ("armor_stand", "", 4)]
+}
+
+// Nautiluses in water, wild and undead, with some to be hurt by.
+fn nautiluses() -> List<(str, str, i32)> {
+    return [("nautilus", "PersistenceRequired:1b", 8), ("zombie_nautilus", "PersistenceRequired:1b", 5), ("pufferfish", "PersistenceRequired:1b", 6), ("drowned", "PersistenceRequired:1b", 3)]
+}
+
+// Those that look for blocks: bees with a few flowers, piglins and hoglins with a torch and a fungus they
+// shun, axolotls out of the water with a pool on one side.
+fn lookers() -> List<(str, str, i32)> {
+    return [("bee", "", 12), ("piglin", "IsImmuneToZombification:1b,PersistenceRequired:1b", 8), ("hoglin", "IsImmuneToZombification:1b,PersistenceRequired:1b", 8), ("axolotl", "", 8)]
+}
+
+// The scene's entity trace, with everyone near gathered each tick or not.
+fn traced(v: Vanilla, everyone: bool, scene: str) -> List<String> {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2865-{scene}-{everyone}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing true", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console("time set {if scene == "lookers" { 6000 } else { 18000 }}")
+    rig.console(String("tp Alice 0 -60 0"))
+    rig.console(String("gamemode survival Alice"))
+    rig.console(String("effect give Alice minecraft:resistance infinite 3"))
+    rig.console(String("effect give Alice minecraft:regeneration infinite 9"))
+    let mobs = match scene {
+        "wardens" | "pushed" => wardens(),
+        "goats" => goats(),
+        "nautiluses" => nautiluses(),
+        _ => lookers(),
+    }
+    if scene == "nautiluses" {
+        rig.console(String("fill -14 -60 -14 14 -54 14 minecraft:water"))
+        rig.console(String("effect give Alice minecraft:water_breathing infinite"))
+    }
+    if scene == "lookers" {
+        rig.console(String("fill 6 -61 -12 12 -61 12 minecraft:water"))
+        rig.console(String("setblock -9 -60 -9 minecraft:dandelion"))
+        rig.console(String("setblock -9 -60 9 minecraft:poppy"))
+        rig.console(String("setblock -3 -60 -10 minecraft:soul_torch"))
+        rig.console(String("setblock 3 -61 10 minecraft:warped_nylium"))
+        rig.console(String("setblock 3 -60 10 minecraft:warped_fungus"))
+    }
+    rig.server.gather_everyone(everyone)
+    rig.server.check_entities(not everyone)
+    rig.server.check_mob_terrain(not everyone)
+    var n = 0
+    for (kind, data, most) in mobs {
+        for _ in 0..most {
+            let at = n * 7 % 64
+            rig.console_fast("summon minecraft:{kind} {at % 8 * 3 - 10} {if scene == "nautiluses" { -57 } else { -60 }} {at / 8 * 3 - 10} \{{data}\}")
+            n += 1
+        }
+    }
+    if scene == "wardens" {
+        // One they're all angry at from the start, over their heads, as a warden that lands blows never booms.
+        rig.console(String("summon minecraft:husk 0.5 -53 4.5 \{NoAI:1b,NoGravity:1b,PersistenceRequired:1b,UUID:[I;2865,1,2,3],Health:1024f,attributes:[\{id:\"minecraft:max_health\",base:1024.0\}]\}"))
+        rig.console(String("execute as @e[type=minecraft:warden] run data merge entity @s \{anger:\{suspects:[\{uuid:[I;2865,1,2,3],anger:150\}]\}\}"))
+    }
+    // Someone new against each warden, whom it touches before its sensor comes by them.
+    let beside = "execute at @e[type=minecraft:warden] run summon minecraft:pig ~0.4 ~ ~0.2"
+    if scene == "pushed" {
+        rig.console_fast(String(beside))
+    }
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    var lines = List<String>()
+    let who = mobs[0].0
+    for round in 0..10 {
+        // Not always as far from a sensor's tick, one in 20.
+        rig.tick_n(37 + round % 3 * 5)
+        if scene == "pushed" {
+            rig.console_fast(String(beside))
+        }
+        for line in rig.server.take_trace().split("\n") {
+            lines.push(line.copy())
+        }
+        // Someone to be angry at, someone gone far, and someone dead, by turns.
+        for (kind, _, _) in mobs {
+            if kind == "armor_stand" {
+                continue
+            }
+            if round % 3 == 0 {
+                rig.console_fast("damage @e[type=minecraft:{who},limit=1,sort=nearest,x={round * 2 - 9},y=-60,z=0] 1 minecraft:mob_attack by @e[type=minecraft:{kind},limit=1,sort=furthest,x=0,y=-60,z=0]")
+            } else if round % 3 == 1 {
+                rig.console_fast("tp @e[type=minecraft:{kind},limit=1,sort=furthest,x=0,y=-60,z=0] {round * 3 - 9} -59 {if round == 4 { 60 } else { 4 }}")
+            } else if kind != who {
+                rig.console_fast("kill @e[type=minecraft:{kind},limit=1,sort=nearest,x=0,y=-60,z=0]")
+            }
+        }
+        rig.console_fast("damage @e[type=minecraft:{who},limit=1,sort=nearest,x=0,y=-60,z={round - 5}] 1 minecraft:player_attack by Alice")
+    }
+    stopped(mut rig)
+    return lines
+}
+
+fn crowd(v: Vanilla, scene: str, deed: str, least: i32) {
+    let want = traced(v, true, scene)
+    let got = traced(v, false, scene)
+    for i in 0..want.len().min(got.len()) {
+        if want[i] != got[i] {
+            panic("cal_2865: {scene}, line {i}: with everyone near gathered\n{want[i]}\nand without\n{got[i]}")
+        }
+    }
+    check(want.len() == got.len(), "{scene}: {want.len()} lines with everyone near gathered, {got.len()} without")
+    var did = 0
+    for line in want {
+        if line.starts_with("G ") and line.contains(deed) {
+            did += 1
+        }
+    }
+    println("{scene}: {want.len()} lines the same, {did} with {deed}")
+    check(did >= least, "{scene}: {deed} only {did} times")
+    println("ok {scene}")
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("facts: {e}"),
+    }
+    check(f.is_air(state(f, "air")), String("air isn't"))
+    blocks_about(f, r)
+    let v = load_vanilla_data()
+    crowd(v, "wardens", "SonicBoom", 1)
+    crowd(v, "pushed", "Roar", 3)
+    crowd(v, "goats", "Ram", 10)
+    crowd(v, "nautiluses", "ChargeAttack", 5)
+    crowd(v, "lookers", "RunOne", 10)
+    println("ok")
+}
