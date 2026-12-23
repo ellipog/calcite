@@ -1228,7 +1228,6 @@ struct OpenContainer {
     // snapshot until an edit replaces it. They never enter the physical slots.
     virtual_slots: Shared<List<Tag?>>? = none
     state: i32 = 0
-    spectator: bool = false
     // A crafting table's result and grid, which its menu holds, as no block entity does (CAL-147),
     // or a merchant's payments and what its trade gives; and a merchant's menu's trade picked,
     // `selectionHint`, and the offer its payments buy, `activeOffer` (CAL-160).
@@ -31750,7 +31749,10 @@ impl Network {
             let open = c.player.container else continue
             var parts = List<(i32, i32, i32)>()
             for p in open.opening.parts {
-                parts.push((p.x, p.y, p.z))
+                // Not one put in its place since, `isOwnContainer` (CAL-2787).
+                if self.levels[d].opened_id(p.x, p.y, p.z) == p.id {
+                    parts.push((p.x, p.y, p.z))
+                }
             }
             let range = c.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
             out.push(Viewer { x: c.player.x, y: c.player.y, z: c.player.z, range: range, parts: parts })
@@ -49899,7 +49901,7 @@ impl Network {
         }
         let initial = if virtual_menu { con.virtual_state } else { 0 }
         con.menu_serial = con.menu_serial.wrapping_add(1)
-        con.player.container = some(OpenContainer { id: id, opening: opened, menu: menu, virtual_slots: top, tracked: menu_view, state: initial, spectator: con.player.mode == GameType.Spectator, held: held, offers: offered })
+        con.player.container = some(OpenContainer { id: id, opening: opened, menu: menu, virtual_slots: top, tracked: menu_view, state: initial, held: held, offers: offered })
         // A crafter's menu's result, made as the menu's made, `addSlots`' `refreshRecipeResult`
         // (CAL-1201).
         self.crafter_refreshed(con)
@@ -52458,7 +52460,7 @@ impl Network {
 
     // `doCloseContainer` of the container's menu the player has open (CAL-144): its `removed`,
     // what the cursor carries put back in the inventory, or dropped for a player who's left, then
-    // the container's `stopOpen`, unless they opened it as a spectator; then the inventory menu
+    // the container's `stopOpen`, unless they're a spectator now (CAL-2787); then the inventory menu
     // takes what the client was sent of the inventory, `transferState`, and is theirs again.
     fn remove_container(mut self, con: mut Connection) {
         let open = con.player.container.take() else return
@@ -52531,7 +52533,7 @@ impl Network {
             self.stop_trading(con.player.dim, trader)
         }
         self.menu_effects(mut con, fx)
-        if not open.spectator {
+        if con.player.mode != GameType.Spectator {
             let d = con.player.dim
             self.refresh_entity_place(d)
             if let shared = self.levels[d].shared_env() {
@@ -53289,8 +53291,8 @@ impl Network {
                 return none
             },
             Dropped.HeartGone(u) => {
-                // A removed heart's creaking torn down, `removeProtector(null)`, unless it's
-                // tearing down already (CAL-412).
+                // A removed heart's creaking torn down, `removeProtector(null)`, one that's tearing
+                // down already too (CAL-412, CAL-2645).
                 if let id = self.creaking_of(d, u) {
                     self.tear_down_creaking(d, id)
                 }
@@ -69268,13 +69270,14 @@ impl Network {
         return uuid_of(m, "creaking")
     }
 
-    // The creaking of the UUID `u` in the level `d`, by entity ID, where it's there and not
-    // tearing down, `getEntity(uuid) instanceof Creaking` (CAL-412).
+    // The creaking of the UUID `u` in the level `d`, by entity ID, where it's there,
+    // `getEntity(uuid) instanceof Creaking` (CAL-412), one that's tearing down already too, as
+    // `getCreakingProtector` only asks whether it's removed (CAL-2645).
     fn creaking_of(mut self, d: usize, u: (i64, i64)) -> i32? {
         let es = self.take_entities(d)
         var out: i32? = none
         if let id = es.list.id_of_uuid(u) {
-            if es.list.is_creaking(id) and not es.list.mob(id).creaking_tearing() {
+            if es.list.is_creaking(id) {
                 out = some(id)
             }
         }
@@ -69645,8 +69648,8 @@ impl Network {
     // killed or torn down in the order their hearts broke, after the turns: where its own owner's
     // turn ticked it after its heart broke, it ticked first, heartless, so dying, where a single
     // owner's run has it dead or gone as its heart breaks. Each is found again by its UUID, so one
-    // tearing down or gone by now is left as it is; and what their deaths posted is heard now, as
-    // a single owner's run hears it before the block entities tick (CAL-2624).
+    // gone by now is left as it is; and what their deaths posted is heard now, as a single owner's
+    // run hears it before the block entities tick (CAL-2624).
     fn split_creakings_done(mut self) {
         if self.split_creakings.is_empty() {
             return
@@ -69679,30 +69682,33 @@ impl Network {
         if self.split_creaking(d, id, some(source)) {
             return
         }
-        let lf = self.living_facts.take() else return
-        let items = self.items.take() else {
-            self.living_facts = some(lf)
+        var es = self.take_entities(d)
+        // What caused it and what dealt it, a blast's TNT gone by now among them, as `die(source)`
+        // has them for its loot and its killer's `killing_blow` (CAL-2644).
+        let attacker = self.looted_in(es, d, source.cause)
+        let dealt_by = if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none }
+        let lf = self.living_facts.take() else {
+            self.put_entities(d, es)
             return
         }
-        var es = self.take_entities(d)
+        let items = self.items.take() else {
+            self.living_facts = some(lf)
+            self.put_entities(d, es)
+            return
+        }
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
         var deaths = List<Death>()
         if let lent = es.list.lend_mob(id) {
             var mob = lent
+            // The rule as it is now, not as its last turn had it (CAL-2872).
+            mob.mob_drops = self.world.mob_drops
             // Its slots' chances by the player who broke its heart, as `die` drops what it wears,
             // `Mob.dropCustomDeathLoot` (CAL-883).
             var chances = List<f32>()
-            if mob.drops_loot() and not source.converts {
-                var attacker: LootEntity? = none
-                if let slot = self.slot_of_entity(source.cause) {
-                    if let taken = self.take_conn(slot) {
-                        attacker = some(self.looted(taken) ?? self.brief(taken))
-                        self.put_conn(slot, taken)
-                    }
-                }
-                let (back, worked) = self.killer_drop_chances(es, d, items, mob, source, attacker, none, lf.damage.tags_of(source.kind))
+            if mob.drops_loot() and not source.converts and not mob.living.dead {
+                let (back, worked) = self.killer_drop_chances(es, d, items, mob, source, attacker, dealt_by, lf.damage.tags_of(source.kind))
                 es = back
                 chances = worked
             }
@@ -69711,7 +69717,11 @@ impl Network {
             mob.living.set_health(lf, 0.0f32)
             for n in 0..mob.living.shown.len() {
                 if let Shown.Died(death) = mob.living.shown[n] {
-                    deaths.push(death.copy())
+                    var dead = death.copy()
+                    dead.attacker = attacker.copy()
+                    dead.direct_attacker = if source.direct == source.cause { attacker.copy() } else { dealt_by.copy() }
+                    dead.direct = source.direct == source.cause
+                    deaths.push(dead)
                 } else {
                     shown.push(mob.living.shown[n].copy())
                     after.push(mob.living.shown_after[n])
@@ -69772,8 +69782,8 @@ impl Network {
     }
 
     /// For tests (CAL-2624): the creaking `id` of the level `d` dead of an explosion where `blown`,
-    /// else torn down unless it's tearing down already, as its heart's `removeProtector` has it, in
-    /// the turn of the owner holding `turn_of`.
+    /// else torn down, as its heart's `removeProtector` has it, in the turn of the owner holding
+    /// `turn_of`.
     pub fn creaking_heart_gone_in_turn(mut self, d: usize, id: i32, blown: bool, turn_of: i32) {
         var es = self.take_entities(d)
         let k = es.list.owner_slot(turn_of) else panic("no owner holds {turn_of}")
@@ -74660,6 +74670,8 @@ impl Network {
         }
         let lent = all.list.lend_mob(target) else return (all, false, false)
         var mob = lent
+        // The rule as it is now, not as its last turn had it (CAL-2872).
+        mob.mob_drops = self.world.mob_drops
         let lf = self.living_facts.take() else {
             all.list.give_back_mob(mob)
             return (all, false, false)
@@ -119043,6 +119055,8 @@ impl Network {
     fn hurt_mob_out(mut self, con: mut Connection, d: usize, es_in: own LevelEntities, mob_in: own Mob, source: Damage, amount: f32, part: usize?, missing: mut List<String>) -> (LevelEntities, Mob, Hurt) {
         var es = es_in
         var mob = mob_in
+        // The rule as it is now, not as its last turn had it (CAL-2872).
+        mob.mob_drops = self.world.mob_drops
         let lf_in = self.living_facts.take() else return (es, mob, Hurt())
         var lf = lf_in
         if mob.spikes(lf.damage, source) and source.direct == con.player.entity_id {
@@ -163030,7 +163044,7 @@ impl Network {
             if let at = vehicle_closed_at {
                 self.post_by_player_at(mut con, "minecraft:container_close", at)
             }
-            if not open.spectator {
+            if con.player.mode != GameType.Spectator {
                 self.refresh_entity_place(d)
                 if let shared = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = shared.value
