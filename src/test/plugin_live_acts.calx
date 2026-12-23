@@ -1,15 +1,18 @@
 /// Checks what a live instance does with a stack as a player does, without one (CAL-2676): uses on
-/// blocks, in the air and on entities, a hit, a block struck and one broken.
+/// blocks, in the air and on entities, a hit, a block struck and one broken, and that none of them
+/// changes what another plugin guards.
 module test.plugin_live_acts
 
 import std.env.{variable}
 import test.support.hostile.{stopped}
-import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.live_probe.{guard, joined, lines, probe, probe_server, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ACT_KIND_ATTACK_ENTITY, LIVE_ACT_KIND_BREAK_BLOCK, LIVE_ACT_KIND_HIT_BLOCK, LIVE_ACT_KIND_PLACE_ONLY, LIVE_ACT_KIND_USE_ENTITY, LIVE_ACT_KIND_USE_ITEM, LIVE_ACT_KIND_USE_ITEM_ON, LIVE_CALL_LIVING_DROPS, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LiveAct, LiveEntityCall, REGISTRY_ITEM, RegistryEntry"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ACT_KIND_ATTACK_ENTITY, LIVE_ACT_KIND_BREAK_BLOCK, LIVE_ACT_KIND_HIT_BLOCK, LIVE_ACT_KIND_PLACE_ONLY, LIVE_ACT_KIND_USE_BLOCK, LIVE_ACT_KIND_USE_ENTITY, LIVE_ACT_KIND_USE_ITEM, LIVE_ACT_KIND_USE_ITEM_ON, LIVE_CALL_LIVING_DROPS, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LiveAct, LiveEntityCall, REGISTRY_ITEM, RegistryEntry"
 
 const CODE: str = #"
 struct Probe {
@@ -43,6 +46,16 @@ fn told(ctx: LiveCtx, bytes: List<u8>) -> String {
 
 fn near(x: i32, z: i32) -> Aabb {
     return Aabb { min_x: f64(x) - 3.0, min_y: -61.0, min_z: f64(z) - 3.0, max_x: f64(x) + 4.0, max_y: -55.0, max_z: f64(z) + 4.0 }
+}
+
+// All there is about the acts from z 20 on: the blocks, what the chest holds and the entities' data.
+fn all_there(ctx: LiveCtx, world: World) -> String ! AbiError {
+    var out = "{try ctx.live_blocks_read(world, BlockBox { min_x: 8, min_y: -61, min_z: 20, max_x: 46, max_y: -57, max_z: 27 })} {try ctx.live_container_read(world, 16, -60, 24)}"
+    let all = Aabb { min_x: 8.0, min_y: -62.0, min_z: 20.0, max_x: 47.0, max_y: -55.0, max_z: 30.0 }
+    for e in try ctx.live_entities(world, all, LIVE_ENTITIES_ITEMS | LIVE_ENTITIES_LIVING | LIVE_ENTITIES_OTHERS) {
+        out = "{out} {text(try ctx.live_entity_read(Entity { raw: e.entity }))}"
+    }
+    return out
 }
 
 impl Probe {
@@ -93,6 +106,41 @@ impl Probe {
             if let err(e) = ctx.live_act(world, far, []) { say(ctx, "far: {e.name()}") }
             far.kind = 9
             if let err(e) = ctx.live_act(world, far, []) { say(ctx, "kind 9: {e.name()}") }
+        } else if n == 5 {
+            say(ctx, "world {world.raw}")
+        } else if n == 6 {
+            // One or more of each kind that changes something there, and whether all there is stayed the same.
+            let stone = stack(item(ctx, "stone"), 5, "")
+            var beside = on(LIVE_ACT_KIND_USE_ITEM_ON, 12, -60, 19)
+            beside.side = 3
+            beside.hit_z = 20.0
+            var acts: List<(str, LiveAct, List<u8>)> = [
+                ("lever", on(LIVE_ACT_KIND_USE_ITEM_ON, 10, -60, 24), []),
+                ("use block", on(LIVE_ACT_KIND_USE_BLOCK, 10, -60, 24), []),
+                ("place", on(LIVE_ACT_KIND_USE_ITEM_ON, 12, -61, 24), stone.copy()),
+                ("place from outside", beside, stone.copy()),
+                ("place only", on(LIVE_ACT_KIND_PLACE_ONLY, 16, -60, 24), stone.copy()),
+                ("fire", on(LIVE_ACT_KIND_USE_ITEM_ON, 14, -60, 24), stack(item(ctx, "flint_and_steel"), 1, "")),
+                ("pour", on(LIVE_ACT_KIND_USE_ITEM, 20, -61, 24), stack(item(ctx, "water_bucket"), 1, "")),
+                ("throw", on(LIVE_ACT_KIND_USE_ITEM, 24, -61, 24), stack(item(ctx, "snowball"), 3, "")),
+                ("strike", on(LIVE_ACT_KIND_HIT_BLOCK, 40, -60, 24), []),
+                ("break", on(LIVE_ACT_KIND_BREAK_BLOCK, 40, -60, 24), stack(item(ctx, "iron_pickaxe"), 1, "")),
+            ]
+            for (x, name, kind, what) in [(28, "shear", LIVE_ACT_KIND_USE_ENTITY, "shears"), (32, "hit boat", LIVE_ACT_KIND_ATTACK_ENTITY, "stick"), (36, "hit pig", LIVE_ACT_KIND_ATTACK_ENTITY, "iron_sword")] {
+                let there = Aabb { min_x: f64(x), min_y: -60.0, min_z: 24.0, max_x: f64(x) + 1.0, max_y: -59.0, max_z: 25.0 }
+                for e in try ctx.live_entities(world, there, LIVE_ENTITIES_LIVING | LIVE_ENTITIES_OTHERS) {
+                    var act = on(kind, x, -61, 24)
+                    act.entity = e.entity
+                    // In creative a boat breaks at once.
+                    if name == "hit boat" { act.flags = 2 }
+                    acts.push((name, act, stack(item(ctx, what), 1, "")))
+                }
+            }
+            for (name, act, held) in acts {
+                let before = try all_there(ctx, world)
+                let did = told(ctx, try ctx.live_act(world, act, held))
+                say(ctx, "{name} {did} same {(try all_there(ctx, world)) == before}")
+            }
         }
     }
 }
@@ -124,6 +172,22 @@ pub fn main() {
     got.push("again {step(mut rig, steve, 3)}")
     rig.tick_n(30)
     got.push("after {lines(mut rig)}")
+
+    // The same kinds in a box another plugin guards against plugins, and then in one of its own.
+    for command in [
+        "setblock 10 -60 24 lever[face=floor]", "setblock 12 -60 19 stone", "setblock 14 -60 24 netherrack", "setblock 16 -60 24 chest", "setblock 40 -60 24 redstone_ore",
+        "summon sheep 28.5 -60 24.5 \{NoAI:1b,Silent:1b\}", "summon oak_boat 32.5 -60 24.5", "summon pig 36.5 -60 24.5 \{NoAI:1b,Silent:1b\}",
+    ] {
+        rig.console(String(command))
+    }
+    rig.tick_n(2)
+    let world = u64.parse(step(mut rig, steve, 5)[0].split(" ")[1])!
+    for owner in ["wards", ID] {
+        guard(mut rig, world, owner, GuardBox { min_x: 8, min_y: -64, min_z: 20, max_x: 46, max_y: 100, max_z: 30, deny: cause_bit(CAUSE_PLUGIN) })
+        got.push("guarded by {owner} {step(mut rig, steve, 6)}")
+        rig.tick_n(20)
+        got.push("after {lines(mut rig)}")
+    }
     stopped(mut rig)
     went(got, [
         "0: [asked 0, lever 1, empty changed true, place 1, minecraft:stone x4 there true, fire 1, minecraft:flint_and_steel x1 \{\"minecraft:damage\":1\} there true, chest 1, empty, on the chest 1, empty there true, nothing 0, minecraft:stick x1]",
@@ -133,6 +197,10 @@ pub fn main() {
         "4: [strike 1, empty lit true, break 1, minecraft:iron_pickaxe x1 \{\"minecraft:damage\":1\} left 0 drops true, far: not_found, kind 9: bad_argument]",
         "after []",
         "again [hit 1, minecraft:iron_sword x1 \{\"minecraft:damage\":1\} health 2.0 0.0, drops 1 from nobody]",
+        "after []",
+        "guarded by wards [lever 0, empty same true, use block 0, empty same true, place 0, minecraft:stone x5 same true, place from outside 0, minecraft:stone x5 same true, place only 0, minecraft:stone x5 same true, fire 0, minecraft:flint_and_steel x1 same true, pour 0, minecraft:water_bucket x1 same true, throw 0, minecraft:snowball x3 same true, strike 0, empty same true, break 0, minecraft:iron_pickaxe x1 same true, shear 0, minecraft:shears x1 same true, hit boat 0, minecraft:stick x1 same true, hit pig 0, minecraft:iron_sword x1 same true]",
+        "after []",
+        "guarded by probe [lever 1, empty same false, use block 1, empty same false, place 1, minecraft:stone x4 same false, place from outside 1, minecraft:stone x4 same false, place only 1, minecraft:stone x4 same false, fire 1, minecraft:flint_and_steel x1 \{\"minecraft:damage\":1\} same false, pour 1, minecraft:bucket x1 same false, throw 1, minecraft:snowball x2 same false, strike 1, empty same false, break 1, minecraft:iron_pickaxe x1 \{\"minecraft:damage\":1\} same false, shear 1, minecraft:shears x1 \{\"minecraft:damage\":1\} same false, hit boat 1, minecraft:stick x1 same false, hit pig 1, minecraft:iron_sword x1 \{\"minecraft:damage\":1\} same false]",
         "after []",
     ])
 }

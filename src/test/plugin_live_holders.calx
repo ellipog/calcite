@@ -1,7 +1,8 @@
 /// Checks a plugin's blocks as containers for the game's hoppers, hopper minecarts, droppers and
 /// crafters, the calls its live instance gets for data put into its block entities and for payloads,
 /// and that it's told once of each chunk with block entities of its own that comes and goes, also
-/// after a restart (CAL-2676).
+/// after a restart, beside another plugin with its own, and where a call sends away what holds the
+/// chunk (CAL-2676).
 module test.plugin_live_holders
 
 import plugin.loader.{PluginHost, Settings}
@@ -18,7 +19,7 @@ import test.support.plugin_fixture.{live_fixture, run_child}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "AbiError, LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, LIVE_CALL_PAYLOAD, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM"
+const IMPORTS: str = "AbiError, LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, LIVE_CALL_PAYLOAD, LIVE_EXPLOSION_NONE, LIVE_PLACE_TELEPORT, Location, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, Vec3"
 
 // A vault, whose three slots are the same wherever one stands: dirt doesn't go into the first, the
 // last only gives, and step 1 shuts it. From step 3 on it says for all its slots at once what goes in.
@@ -30,11 +31,20 @@ struct Probe {
     // Leaves out the slots with no room, which is all of them, and says when it's read.
     room: bool = false
     reads: i32 = 0
+    // Who's sent home as the next chunk loads, and whether the twin's crate there is taken away.
+    away: Player? = none
+    clears: bool = false
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "vault", nbt("\{blocks:['probe:vault']\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "vault", nbt("\{template:'minecraft:stone',block_entity:'probe:vault',container:1b,collision:[]\}"))
+}
+
+// A blast high over x, z that breaks nothing and reaches chunks that aren't loaded.
+fn blast(ctx: LiveCtx, world: World, x: i32, z: i32) ! AbiError {
+    try ctx.live_explode(world, Vec3 { x: f64(x), y: 220.0, z: f64(z) }, 40.0f32, false, LIVE_EXPLOSION_NONE, none, "")
+    say(ctx, "blast")
 }
 
 fn put_sized(one: List<u8>, out: mut List<u8>) {
@@ -90,6 +100,15 @@ impl Probe {
         } else if what == LIVE_CALL_CHUNK_LOAD or what == LIVE_CALL_CHUNK_UNLOAD {
             let count = (input.len() - 16) / 16
             say(ctx, "{if what == LIVE_CALL_CHUNK_LOAD { "load" } else { "unload" }} {i32.wrap(u32_le(input, 8))} with {count}")
+            let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+            if self.clears {
+                self.clears = false
+                say(ctx, "takes the crate {try ctx.live_block_set(world, 2001, -60, 2000, try ctx.block_state_resolve("minecraft:air"), 2)}")
+            }
+            if let who = self.away.take() {
+                try ctx.live_entity_place(try ctx.player_entity(who), Location { world: world.raw, x: 0.5, y: -50.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_TELEPORT)
+                try blast(ctx, world, i32.wrap(u32_le(input, 16)), i32.wrap(u32_le(input, 24)))
+            }
         }
         return false
     }
@@ -113,10 +132,48 @@ impl Probe {
             self.slots = [stack(coal, 1, ""), stack(coal, 1, ""), []]
         } else if n == 8 {
             self.room = not self.room
+        } else if n == 9 {
+            self.away = some(player)
+        } else if n == 10 {
+            self.clears = true
+        } else if n == 11 {
+            say(ctx, "state {try ctx.live_chunk_state(world, 125, 125)}")
         } else {
             let (x, y) = if n == 4 { (6i32, -58i32) } else if n == 5 { (6i32, -60i32) } else { (7i32, -59i32) }
             say(ctx, text(try ctx.live_block_entity_read(world, x, y, 6)))
         }
+    }
+}
+"#
+
+const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+
+// The other plugin, whose crates count how often their chunk went.
+const TWIN: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crate", nbt("\{blocks:['twin:crate']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "crate", nbt("\{template:'minecraft:stone',block_entity:'twin:crate'\}"))
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != LIVE_CALL_CHUNK_LOAD and what != LIVE_CALL_CHUNK_UNLOAD { return false }
+        self.calls += 1
+        let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+        let (x, y, z) = (i32.wrap(u32_le(input, 16)), i32.wrap(u32_le(input, 20)), i32.wrap(u32_le(input, 24)))
+        let block = match ctx.live_block_get(world, x, y, z) { ok(_) => "its block", err(e) => e.name() }
+        let held = text(try ctx.live_block_entity_read(world, x, y, z))
+        say(ctx, "twin {if what == LIVE_CALL_CHUNK_LOAD { "load" } else { "unload" }} {i32.wrap(u32_le(input, 8))} with {(input.len() - 16) / 16}, {block}, {held}")
+        if what == LIVE_CALL_CHUNK_UNLOAD { try ctx.live_block_entity_write(world, x, y, z, nbt("\{went:{self.calls}\}"), [], false) }
+        return false
+    }
+
+    fn step(mut self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        self.calls += 1
     }
 }
 "#
@@ -128,7 +185,8 @@ fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
 
 pub fn main() {
     if variable("CALCITE_LIVE_HOLDERS") == none {
-        let built = live_fixture("holders", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        let caps = "\"live\", \"registries\", \"modded_clients\""
+        let built = live_fixture("holders", ID, probe(IMPORTS, CODE), caps, [("twin", probe(TWIN_IMPORTS, TWIN), caps)], native: true) else return
         run_child("plugin_live_holders", "CALCITE_LIVE_HOLDERS", built.copy(), true)
         let again = join(built.copy(), "again")
         write_text(again, String("yes"))!
@@ -141,7 +199,7 @@ pub fn main() {
         opened_again(dir)
         return
     }
-    var rig = probe_server(dir.copy(), ID)
+    var rig = probe_server(dir.copy(), ID, beside: ["twin"])
     var got = List<String>()
     let alex = joined(mut rig, "Alex")
 
@@ -226,6 +284,33 @@ pub fn main() {
     got.push("gone {lines(mut rig)}")
     run(mut rig, ["forceload add 1600 1600"], 40)
     got.push("back {lines(mut rig)}")
+
+    // One with block entities of both, loaded by a player whom the first told of it sends away. The
+    // blast that follows in that call would wait for chunks, were there no call.
+    run(mut rig, ["forceload add 2000 2000", "setblock 2000 -60 2000 probe:vault", "setblock 2001 -60 2000 twin:crate"], 40)
+    got.push("both {lines(mut rig)}")
+    run(mut rig, ["forceload remove 2000 2000"], 100)
+    got.push("both gone {lines(mut rig)}")
+    _ = step(mut rig, alex, 9)
+    run(mut rig, ["gamemode spectator Alex", "tp Alex 2000 -50 2000"], 0)
+    rig.accept_pending(alex)
+    rig.tick_n(60)
+    rig.accept_pending(alex)
+    rig.tick_n(100)
+    got.push("sent away {lines(mut rig)}")
+    run(mut rig, ["gamemode creative Alex", "tp Alex 0.5 -60 0.5"], 0)
+    rig.accept_pending(alex)
+    rig.tick_n(100)
+    got.push("stays away {step(mut rig, alex, 11)}")
+
+    // The first takes the other's away before that one is asked, which is then told of neither.
+    _ = step(mut rig, alex, 10)
+    run(mut rig, ["forceload add 2000 2000"], 100)
+    got.push("cleared {lines(mut rig)}")
+    run(mut rig, ["forceload remove 2000 2000"], 100)
+    got.push("cleared, gone {lines(mut rig)}")
+    run(mut rig, ["forceload add 2000 2000", "setblock 2001 -60 2000 twin:crate\{went:9\}"], 100)
+    got.push("put again {lines(mut rig)}")
     stopped(mut rig)
     got.push("stop {lines(mut rig)}")
     went(got, [
@@ -256,6 +341,13 @@ pub fn main() {
         "far [load 100 with 1]",
         "gone [unload 100 with 1]",
         "back [load 100 with 1]",
+        "both [load 125 with 1]",
+        "both gone [unload 125 with 1, twin unload 125 with 1, not_found, \{components:\{\},id:\"twin:crate\",x:2001,y:-60,z:2000\}]",
+        "sent away [load 125 with 1, blast, twin load 125 with 1, its block, \{id:\"twin:crate\",went:1,x:2001,y:-60,z:2000\}, unload 125 with 1, twin unload 125 with 1, not_found, \{id:\"twin:crate\",went:1,x:2001,y:-60,z:2000\}]",
+        "stays away [state 0]",
+        "cleared [load 125 with 1, takes the crate true]",
+        "cleared, gone [unload 125 with 1]",
+        "put again [load 125 with 1, twin load 125 with 1, its block, \{id:\"twin:crate\",went:9,x:2001,y:-60,z:2000\}]",
         "stop []",
     ])
 }
@@ -263,20 +355,23 @@ pub fn main() {
 // The same world opened again, in a process of its own as a native plugin loads once in one.
 fn opened_again(dir: String) {
     var got = List<String>()
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)] }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String("twin")] }
     settings.budgets.tick_ms = 5000
     let host = PluginHost.boot(settings, [], some(load_vanilla_data().registries.copy()))
     var next = plugin_server(host, dir, false)
-    // The test's servers don't read the tickets a world saved.
+    // The test's servers don't read the tickets a world saved. These chunks are full before the first
+    // tick, so before the level knows its blocks, as those a world keeps loaded are.
     next.console(String("forceload add 1600 1600"))
-    next.server.server_started()
-    // The chunk is read from its file on another thread, which the test's ticks don't wait for.
-    var told = List<String>()
+    next.console(String("forceload add 2000 2000"))
     let began = unsafe { Instant.now() }
-    while told.is_empty() and unsafe { Instant.now() }.secs_since(began) < 60.0 {
-        next.tick_n(1)
-        told.extend(lines(mut next).filter(|l| l != "a notice"))
+    while not (next.server.chunk_full_for_test(0, 100, 100) and next.server.chunk_full_for_test(0, 125, 125)) {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the first chunks weren't loaded")
+        next.wait_step()
     }
+    next.server.server_started()
+    next.tick_n(3)
+    var told = lines(mut next).filter(|l| l != "a notice")
+    told.sort()
     got.push("again {told}")
     let steve = joined(mut next, "Steve")
 
@@ -307,7 +402,9 @@ fn opened_again(dir: String) {
     _ = lines(mut next)
     next.console(String("forceload remove all"))
     next.tick_n(100)
-    got.push("gone {lines(mut next)}")
+    var gone = lines(mut next)
+    gone.sort()
+    got.push("gone {gone}")
     next.console(String("gamemode spectator Steve"))
     next.console(String("tp Steve 1600 -50 1600"))
     next.accept_pending(steve)
@@ -316,13 +413,13 @@ fn opened_again(dir: String) {
 
     stopped(mut next)
     went(got, [
-        "again [load 100 with 1]",
+        "again [load 100 with 1, load 125 with 1, twin load 125 with 1, its block, \{id:\"twin:crate\",went:9,x:2001,y:-60,z:2000\}]",
         "fits [fits side 1 67 x1: [1], set 1 67 x1]",
         "then [fits side 1 1083 x1: [1, 0], set 0 1083 x1, fits side 1 1083 x1: [1, 0], set 0 1083 x2]",
         "blocked [fits side 1 67 x1: [1], fits side 1 67 x1: [1]]",
         "full [fits side 1 67 x1: [], fits side 1 67 x1: []]",
         "crafted [fits side 5 75 x4: [1, 0], set 0 75 x4]",
-        "gone [unload 100 with 1]",
+        "gone [twin unload 125 with 1, not_found, \{id:\"twin:crate\",went:9,x:2001,y:-60,z:2000\}, unload 100 with 1, unload 125 with 1]",
         "there [load 100 with 1]",
     ])
 }

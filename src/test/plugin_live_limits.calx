@@ -1,21 +1,21 @@
 /// Checks what a live instance's functions refuse: boxes, lines, places and NBT that are too much,
 /// what another plugin guards, and clicks in a window that isn't its own. Also that a player who
 /// leaves is still found, that an instance failing as it starts is started again, and that a
-/// block's `drops` comes before its `remove` (CAL-2676).
+/// block's `drops` comes before its `remove`, with the tool it was broken with (CAL-2676).
 module test.plugin_live_limits
 
 import protocol.play.{ServerboundContainerClick}
 import protocol.state.{State}
 import std.env.{variable}
 import test.support.hostile.{Rig, leave_heard, packet, stopped}
-import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
+import test.support.live_probe.{guard, hears, joined, lines, probe, probe_server, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
-import world.guards.{GuardBox, GuardSet, Guards}
+import world.guards.{GuardBox}
 import world.world_causes.{ACT_ENTER, CAUSE_PLUGIN, cause_bit}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BLOCK_CALLBACK_DROPS, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BlockBox, BlockEntityCall, BlockPlaceCall, Entity, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_START, LIVE_ENTITIES_LIVING, LIVE_EXPLOSION_BLOCK, LIVE_FIELD_SILENT, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_SIGNAL_BEST, LiveMenuCall, Location, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, Uuid, Vec3"
+const IMPORTS: str = "Aabb, AbiError, BLOCK_CALLBACK_DROPS, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BlockBox, BlockEntityCall, BlockPlaceCall, Entity, LIVE_ACT_KIND_BREAK_BLOCK, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_START, LIVE_ENTITIES_LIVING, LIVE_EXPLOSION_BLOCK, LIVE_FIELD_SILENT, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_SIGNAL_BEST, LiveAct, LiveMenuCall, Location, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegistryEntry, Uuid, Vec3"
 
 const CODE: str = #"
 import std.bytes.{u64_le}
@@ -33,7 +33,7 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "lamp", nbt("\{blocks:['probe:lamp']\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "lamp", nbt("\{template:'minecraft:stone',block_entity:'probe:lamp'\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "vault", nbt("\{blocks:['probe:vault']\}"))
-    _ = try ctx.registry_register(REGISTRY_BLOCK, "vault", nbt("\{template:'minecraft:stone',block_entity:'probe:vault',callbacks:['place','drops','remove']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "vault", nbt("\{template:'minecraft:stone',block_entity:'probe:vault',tool:false,callbacks:['place','drops','remove']\}"))
 }
 
 fn sized(one: List<u8>) -> List<u8> {
@@ -62,6 +62,13 @@ fn state(ctx: LiveCtx, name: str) -> u32 ! AbiError {
     return try ctx.block_state_resolve(String(name))
 }
 
+// A stack as `shown` has it, with its item's name.
+fn named(ctx: LiveCtx, one: List<u8>) -> String {
+    if one.is_empty() { return String("empty") }
+    let items = ctx.id_resolve(REGISTRY_ITEM, "stone")!.raw >> 32 << 32
+    return "{ctx.id_name(RegistryEntry { raw: items | u64(u32_le(one, 0)) })!} {shown(one).split(" ")[1..].join(" ")}"
+}
+
 impl Probe {
     fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
         if what == LIVE_CALL_START {
@@ -82,25 +89,32 @@ impl Probe {
             found(ctx, "close", Player { raw: LiveMenuCall.read(input, 0).player })
         } else if what == LIVE_CALL_MENU_CLICK {
             say(ctx, "click in {LiveMenuCall.read(input, 0).window}")
+        } else if what == 1000 {
+            self.vault(ctx, input)
         }
         return false
     }
 
-    // Takes what its changes set off for the vaults, and says how much each held.
+    // Takes what its changes set off for the vaults.
     fn events(mut self, ctx: LiveCtx) ! AbiError {
         loop {
             let e = try ctx.live_event()
             if e.is_empty() { return }
-            let bit = u32_le(e, 8)
-            if bit == BLOCK_CALLBACK_DROPS {
-                let c = BlockEntityCall.read(e, 12)
-                let there = match ctx.live_block_entity_read(World { raw: c.world }, c.x, c.y, c.z) { ok(_) => "there", err(x) => x.name() }
-                say(ctx, "drops {c.x} holding {self.held.get(c.x) ?? 0}, by someone {c.entity != 0}, blast {c.amount}, the server's {there}, tool {e.len() > 92}")
-            } else {
-                let c = BlockPlaceCall.read(e, 12)
-                if bit == BLOCK_CALLBACK_PLACE { self.held.insert(c.x, c.x * 10) }
-                if bit == BLOCK_CALLBACK_REMOVE { say(ctx, "remove {c.x} holding {self.held.remove(c.x) ?? 0}") }
-            }
+            self.vault(ctx, e[8..].copy())
+        }
+    }
+
+    // A vault's callback, which says how much it held.
+    fn vault(mut self, ctx: LiveCtx, e: List<u8>) {
+        let bit = u32_le(e, 0)
+        if bit == BLOCK_CALLBACK_DROPS {
+            let c = BlockEntityCall.read(e, 4)
+            let there = match ctx.live_block_entity_read(World { raw: c.world }, c.x, c.y, c.z) { ok(_) => "there", err(x) => x.name() }
+            say(ctx, "drops {c.x} holding {self.held.get(c.x) ?? 0}, by someone {c.entity != 0}, blast {c.amount}, the server's {there}, tool {named(ctx, e[84..].copy())}")
+        } else {
+            let c = BlockPlaceCall.read(e, 4)
+            if bit == BLOCK_CALLBACK_PLACE { self.held.insert(c.x, c.x * 10) }
+            if bit == BLOCK_CALLBACK_REMOVE { say(ctx, "remove {c.x} holding {self.held.remove(c.x) ?? 0}") }
         }
     }
 
@@ -173,6 +187,19 @@ impl Probe {
             let me = Entity { raw: (try ctx.live_player(player)).entity }
             try ctx.live_explode(world, Vec3 { x: 12.5, y: -48.8, z: 5.5 }, 3.0f32, false, LIVE_EXPLOSION_BLOCK, some(me), "")
             try self.events(ctx)
+        } else if n == 10 {
+            // Vaults broken with a tool that's worn and enchanted and with a bare hand. What the last
+            // one's owed isn't taken, and comes as calls of its own.
+            let pickaxe = stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "diamond_pickaxe")).raw), 1, "\{'minecraft:damage':5,'minecraft:enchantments':\{'minecraft:fortune':3\}\}")
+            for (x, tool) in [(6, pickaxe.copy()), (7, List<u8>()), (9, pickaxe)] {
+                _ = try ctx.live_block_set(world, x, -50, 5, try state(ctx, "probe:vault"), 3)
+                try self.events(ctx)
+                let at = f64(x) + 0.5
+                let act = LiveAct { kind: LIVE_ACT_KIND_BREAK_BLOCK, side: 1, block_x: x, block_y: -50, block_z: 5, x: at, y: -49.0, z: 7.5, hit_x: at, hit_y: -49.0, hit_z: 5.5, yaw: 180.0f32, pitch: 45.0f32 }
+                let did = try ctx.live_act(world, act, tool)
+                say(ctx, "broke {x} {u32_le(did, 0)} leaves {named(ctx, did[8..8 + usize(u32_le(did, 4))].copy())}")
+                if x != 9 { try self.events(ctx) }
+            }
         } else if n == 7 {
             for x in [8, 24, 40] { _ = try ctx.live_block_set(world, x, -41, 8, try state(ctx, "probe:lamp"), 2) }
             say(ctx, "its own block {match ctx.live_signal_set(world, 8, -41, 8, 15, 0, 0) { ok => "ok", err(e) => e.name() }}")
@@ -215,13 +242,7 @@ fn shows(ctx: LiveCtx, player: Player, stick: List<u8>) ! AbiError {
 
 // Has the level `world` guarded by `owner` from x 20 on, against plugins and players coming in.
 fn guarded(rig: mut Rig, world: u64, owner: str) {
-    var guards = Guards()
-    guards.set(String(owner), GuardSet { boxes: [GuardBox { min_x: 20, min_y: -64, min_z: -64, max_x: 60, max_y: 100, max_z: 64, deny: cause_bit(CAUSE_PLUGIN) | cause_bit(ACT_ENTER) }] })
-    if let d = mut rig.server.driver.value {
-        d.host.guards.insert(world, Shared(guards))
-        d.host.protection += 1
-    }
-    rig.tick_n(1)
+    guard(mut rig, world, owner, GuardBox { min_x: 20, min_y: -64, min_z: -64, max_x: 60, max_y: 100, max_z: 64, deny: cause_bit(CAUSE_PLUGIN) | cause_bit(ACT_ENTER) })
 }
 
 // Puts Alex back by the ground's first blocks.
@@ -280,6 +301,7 @@ pub fn main() {
     got.push("fault {step(mut rig, alex, 7)}")
     rig.tick_n(3)
     got.push("started again {lines(mut rig)}")
+    got.push("with a tool {step(mut rig, alex, 10)}, left over {lines(mut rig)}")
     got.push("open {step(mut rig, alex, 5)}")
     _ = leave_heard(mut rig, steve, alex)
     got.push("leave {lines(mut rig)}")
@@ -291,12 +313,13 @@ pub fn main() {
         "unguarded [asked 0]",
         "guarded [asked 1 2 2, both halves conflict conflict, dispense conflict placed conflict ride false off false, tick conflict fluid conflict, block false item conflict chest conflict, pig motion conflict set conflict place conflict write conflict hurt conflict remove conflict, spawn conflict, own in ok motion ok remove ok, me conflict]",
         "its own guard [asked 0 0 0, both halves ok ok, dispense ok placed ok ride true off true, tick ok fluid ok, block true item ok chest ok, pig motion ok set ok place ok write ok hurt ok remove ok, spawn ok, own in ok motion ok remove ok, me ok]",
-        "broken [drops 5 holding 50, by someone false, blast 0.0, the server's not_found, tool false, remove 5 holding 50, drops 12 holding 120, by someone true, blast 3.0, the server's not_found, tool false, remove 12 holding 120], left over []",
+        "broken [drops 5 holding 50, by someone false, blast 0.0, the server's not_found, tool empty, remove 5 holding 50, drops 12 holding 120, by someone true, blast 3.0, the server's not_found, tool empty, remove 12 holding 120], left over []",
         "open [window 1]",
         "another window []",
         "its window [click in 1, container_set_slot, set_cursor_item]",
         "fault [its own block ok, fault in live: index 8 is out of bounds for length 8, start, first chunk, started true, fault in live: index 32 is out of bounds for length 32, start, first chunk, started true]",
         "started again []",
+        "with a tool [broke 6 1 leaves minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":6,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, drops 6 holding 60, by someone false, blast 0.0, the server's not_found, tool minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":5,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, remove 6 holding 60, broke 7 1 leaves empty, drops 7 holding 70, by someone false, blast 0.0, the server's not_found, tool empty, remove 7 holding 70, broke 9 1 leaves minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":6,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, drops 9 holding 90, by someone false, blast 0.0, the server's not_found, tool minecraft:diamond_pickaxe x1 \{\"minecraft:damage\":5,\"minecraft:enchantments\":\{\"minecraft:fortune\":3\}\}, remove 9 holding 90], left over []",
         "open [window 2]",
         "leave [close: at 2.5 by UUID true, field ok, leave: at 2.5 by UUID true, field ok]",
     ])
