@@ -48,7 +48,7 @@ Resultado: `str`. El ID con espacio de nombres.
 
 ## id_in_tag
 
-Comprueba si una entrada del registro pertenece a una etiqueta según la definición actual de los paquetes de datos. Aún no está en el host: devuelve `unsupported`.
+Si una entrada de un registro está en una etiqueta, tal como la definen ahora los paquetes de datos. Ninguna entrada está en una etiqueta que no existe.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +100,22 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | El ID de ejecución del estado de bloque. |
 
 Resultado: `str`. El estado, por ejemplo `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## tag_entries
+
+Las entradas de una etiqueta, tal como la definen ahora los paquetes de datos. `not_found` si no existe esa etiqueta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | El registro al que pertenece la etiqueta. |
+| `tag` | `str` | La etiqueta, como `minecraft:logs`, sin el `#`. |
+
+Resultado: `bytes`. Una lista NBT con el ID de cada una, en el orden de la etiqueta.

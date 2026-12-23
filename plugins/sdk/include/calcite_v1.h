@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 339u
+#define CALCITE_V1_FN_COUNT 340u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1562,6 +1562,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
     int32_t (*container_revision)(void* host, uint64_t ctx, int64_t container, int64_t* out);
     int32_t (*item_upgrade)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*tag_entries)(void* host, uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1618,8 +1619,8 @@ CALCITE_V1_IMPORT("random_bytes") int32_t calcite_v1_random_bytes(uint64_t ctx, 
 CALCITE_V1_IMPORT("id_resolve") int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
 /* The namespaced ID of a registry entry. (ID 19) */
 CALCITE_V1_IMPORT("id_name") int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
-/* Whether a registry entry is in a tag, as data packs define it now. Not in the host yet: it
- * returns `unsupported`. (ID 20)
+/* Whether a registry entry is in a tag, as data packs define it now. No entry is in a tag that
+ * isn't there. (ID 20)
  */
 CALCITE_V1_IMPORT("id_in_tag") int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
 /* Resolves a block state written as commands write one. (ID 21) */
@@ -3026,6 +3027,8 @@ CALCITE_V1_IMPORT("container_revision") int32_t calcite_v1_container_revision(ui
  * that can't be read. (ID 338)
  */
 CALCITE_V1_IMPORT("item_upgrade") int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+/* The entries of a tag, as data packs define it now. `not_found` if there's no such tag. (ID 339) */
+CALCITE_V1_IMPORT("tag_entries") int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

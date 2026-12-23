@@ -48,7 +48,7 @@ Resultado: `str`. O ID com namespace.
 
 ## id_in_tag
 
-Verifica se uma entrada do registro pertence à tag conforme a definição atual dos pacotes de dados. Ainda não está no host: retorna `unsupported`.
+Se uma entrada de um registro está em uma tag, como os pacotes de dados a definem agora. Nenhuma entrada está em uma tag que não existe.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +100,22 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | O ID de execução do estado de bloco. |
 
 Resultado: `str`. O estado, por exemplo `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## tag_entries
+
+As entradas de uma tag, como os pacotes de dados a definem agora. `not_found` se essa tag não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | O registro ao qual a tag pertence. |
+| `tag` | `str` | A tag, como `minecraft:logs`, sem o `#`. |
+
+Resultado: `bytes`. Uma lista NBT com o ID de cada uma, na ordem da tag.

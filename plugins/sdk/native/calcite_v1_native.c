@@ -2560,4 +2560,12 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
     return t->item_upgrade(t->host, ctx, item_ptr, item_len, version, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 339u || (size_t)t->struct_size < offsetof(CalciteHostV1, tag_entries) + sizeof(t->tag_entries) || t->tag_entries == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->tag_entries(t->host, ctx, registry, tag_ptr, tag_len, out_ptr, out_cap);
+}
+
 #endif
