@@ -36,7 +36,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ServerboundPlayerLoaded}
+import protocol.play.{ClientboundForgetLevelChunk, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ServerboundPlayerLoaded}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import std.cli.{cli}
@@ -115,6 +115,9 @@ struct Bot {
     // It has been in play over this connection.
     played: bool = false
     chunks: i64 = 0
+    // The chunks it was sent and not told to forget. It doesn't go where it has none, as a player's
+    // game doesn't, or the server would wait for each chunk it flies into.
+    has: Set<(i32, i32)> = Set()
     x: f64 = 0.0
     y: f64 = 0.0
     z: f64 = 0.0
@@ -167,6 +170,7 @@ impl Bot {
         self.loaded = false
         self.played = false
         self.chunks = 0
+        self.has.clear()
         self.respawns_at = none
         self.heard_at = now
         self.leaves_at = now + minutes_from(mut random, 2, 20)
@@ -270,6 +274,11 @@ impl Bot {
                     } else if name == "level_chunk_with_light" {
                         self.chunks += 1
                         counts.chunks += 1
+                        let at = (r.i32()!, r.i32()!)
+                        self.has.insert(at)
+                    } else if name == "forget_level_chunk" {
+                        let gone = ClientboundForgetLevelChunk.read(mut r)!
+                        self.has.remove((gone.pos.x, gone.pos.z))
                     } else if name == "chunk_batch_finished" {
                         while not self.held.is_empty() {
                             let answer = self.held.remove(0)
@@ -280,6 +289,7 @@ impl Bot {
                     } else if name == "respawn" {
                         // Another dimension, or back from the dead: the client says when it has loaded.
                         self.loaded = false
+                        self.has.clear()
                     } else if name == "start_configuration" {
                         // Back to the configuration: it plays on once it's placed again.
                         self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
@@ -288,6 +298,7 @@ impl Bot {
                         self.loaded = false
                         self.held.clear()
                         self.chunks = 0
+                        self.has.clear()
                     } else if name == "player_combat_kill" {
                         counts.deaths += 1
                         self.respawns_at = some(now + random.range(5, 100))
@@ -298,6 +309,11 @@ impl Bot {
                 _ => {},
             }
         }
+    }
+
+    // Whether it has the chunk at these blocks.
+    fn has_at(self, x: f64, z: f64) -> bool {
+        return self.has.contains((i32.saturate((x / 16.0).floor()), i32.saturate((z / 16.0).floor())))
     }
 
     // A tick of the client's.
@@ -324,15 +340,17 @@ impl Bot {
             self.loaded = true
         }
         if self.flies {
-            let left = self.to - self.x
-            self.x += left.max(-1.0).min(1.0)
+            let step = (self.to - self.x).max(-1.0).min(1.0)
+            if self.has_at(self.x + step, self.z) { self.x += step }
         } else {
             if now >= self.turns_at {
                 self.turns_at = now + random.range(60, 400)
                 self.turn(mut random)
             }
-            self.x += self.dx
-            self.z += self.dz
+            if self.has_at(self.x + self.dx, self.z + self.dz) {
+                self.x += self.dx
+                self.z += self.dz
+            }
         }
         let step = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: if self.flies { 0 } else { ON_GROUND } }, State.Play)
         self.send(net, step)
