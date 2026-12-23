@@ -2919,11 +2919,6 @@ impl LentWorlds for LentLevels {
 // The most bytes a page of a world's changes or an edit's undo takes.
 const PLUGIN_PAGE: usize = 1048576
 
-unsafe fn entities_slot_at(base: u64, dim: usize) -> Box<Box<LevelEntities?>?> {
-    let cell: [u64; 1] = [base]
-    return unsafe { cell.as_ptr().cast<*(Box<LevelEntities?>?)>().read().add(dim).to_box() }
-}
-
 fn resolve_entity_kind(name: String, builtin: i32?, custom_entities: Shared<PluginRegistries>?) -> u32? {
     if let k = builtin { return some(u32.wrap(k)) }
     let types = custom_entities else return none
@@ -3046,9 +3041,11 @@ fn in_entity_box(box: BlockBox, x: f64, y: f64, z: f64) -> bool {
     return bx >= box.min_x and bx <= box.max_x and by >= box.min_y and by <= box.max_y and bz >= box.min_z and bz <= box.max_z
 }
 
+/// The entities of the worlds as a plugin's call reads them, of the network at `network`: a level's own
+/// are found as the call asks, as they're with the level while it writes blocks (CAL-3041).
 struct LentEntities {
-    entities_at: u64
-    entities_count: usize
+    network: u64
+    count: usize
     worlds: Shared<List<(u64, String)>>
     owners: Shared<Owners>? = none
     items: Shared<ItemCodecs>? = none
@@ -3059,49 +3056,38 @@ struct LentEntities {
 }
 
 impl LentEntities {
-    fn of(entities: List<Box<LevelEntities?>?>, worlds: Shared<List<(u64, String)>>, owners: Shared<Owners>?, items: Shared<ItemCodecs>?, custom_entities: Shared<PluginRegistries>?, world_filter: u64 = 0) -> LentEntities {
-        return LentEntities {
-            entities_at: unsafe { u64(entities.as_ptr().addr()) },
-            entities_count: entities.len(),
-            worlds: worlds.copy(),
-            owners: owners.copy(),
-            items: items.copy(),
-            custom_entities: custom_entities.copy(),
-            world_filter: world_filter,
-        }
+    // Where the entities of world `dim` are now, for `level_entities_at`; 0 where they aren't at hand.
+    fn place(self, dim: usize) -> u64 {
+        let network = unsafe { network_at(self.network) }
+        let at = network.value.entities_from(dim)
+        unsafe { _ = network.into_ptr() }
+        return at
     }
 
     fn entity_in_dim(self, dim: usize, world: u64, id: i32) -> EventEntity? {
-        if dim >= self.entities_count { return none }
-        let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-        var found: EventEntity? = none
-        if let bx = slot.value {
-            if let es = bx.value {
-                found = event_entity_of(es, dim, world, id, self.owners, self.items, self.custom_entities)
-            }
-        }
-        unsafe { _ = slot.into_ptr() }
+        let at = self.place(dim)
+        if at == 0 { return none }
+        let es = unsafe { level_entities_at(at) }
+        let found = event_entity_of(es.value, dim, world, id, self.owners, self.items, self.custom_entities)
+        unsafe { _ = es.into_ptr() }
         return found
     }
 
     fn nbt_in_dim(self, dim: usize, id: i32) -> EntityNbtRead {
-        if dim >= self.entities_count { return EntityNbtRead.Missing }
-        var slot = unsafe { entities_slot_at(self.entities_at, dim) }
+        let at = self.place(dim)
+        if at == 0 { return EntityNbtRead.Missing }
+        var es = unsafe { level_entities_at(at) }
         var found = EntityNbtRead.Missing
-        if let bx = mut slot.value {
-            if let live = mut bx.value {
-                if let (_, name, _, _, _) = live.list.interaction_entity(id) {
-                    let builtin = if let codecs = self.items { codecs.value.builtin_id("entity_type", name.copy()) } else { none }
-                    if resolve_entity_kind(name, builtin, self.custom_entities.copy()) != none {
-                        found = match live.list.saved_without_id(id) {
-                            some(tag) => EntityNbtRead.Value(tag),
-                            none => EntityNbtRead.Empty,
-                        }
-                    }
+        if let (_, name, _, _, _) = es.value.list.interaction_entity(id) {
+            let builtin = if let codecs = self.items { codecs.value.builtin_id("entity_type", name.copy()) } else { none }
+            if resolve_entity_kind(name, builtin, self.custom_entities.copy()) != none {
+                found = match es.value.list.saved_without_id(id) {
+                    some(tag) => EntityNbtRead.Value(tag),
+                    none => EntityNbtRead.Empty,
                 }
             }
         }
-        unsafe { _ = slot.into_ptr() }
+        unsafe { _ = es.into_ptr() }
         return found
     }
 }
@@ -3115,18 +3101,16 @@ impl LentRegionEntities for LentEntities {
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
         var found: Uuid? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    let whole = if let (dragon, _) = es.list.part_of(id) { dragon } else { id }
-                    if let u = es.list.uuid_of(whole) {
-                        if es.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
-                    }
-                }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            let whole = if let (dragon, _) = es.value.list.part_of(id) { dragon } else { id }
+            if let u = es.value.list.uuid_of(whole) {
+                if es.value.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
             }
-            unsafe { _ = slot.into_ptr() }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
@@ -3136,17 +3120,15 @@ impl LentRegionEntities for LentEntities {
             if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some((d, mth_floor(s.snapshot.x) >> 4, mth_floor(s.snapshot.z) >> 4)) }
         }
         var found: (usize, i32, i32)? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    if let entity = es.list.id_with_uuid((id.most, id.least)) {
-                        if let (x, z) = es.list.entity_chunk(entity) { found = some((dim, x, z)) }
-                    }
-                }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            if let entity = es.value.list.id_with_uuid((id.most, id.least)) {
+                if let (x, z) = es.value.list.entity_chunk(entity) { found = some((dim, x, z)) }
             }
-            unsafe { _ = slot.into_ptr() }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
@@ -3158,7 +3140,7 @@ impl LentRegionEntities for LentEntities {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
         let id = i32.wrap(handle.index())
-        let limit = self.entities_count.min(self.worlds.value.len())
+        let limit = self.count
         if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
             for dim in 0..limit {
                 if self.worlds.value[dim].0 == region_world {
@@ -3183,7 +3165,7 @@ impl LentRegionEntities for LentEntities {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return EntityNbtRead.Missing }
         let id = i32.wrap(handle.index())
-        let limit = self.entities_count.min(self.worlds.value.len())
+        let limit = self.count
         if region_world != 0 and (self.world_filter == 0 or self.world_filter == region_world) {
             for dim in 0..limit {
                 if self.worlds.value[dim].0 == region_world {
@@ -3217,7 +3199,7 @@ impl LentRegionEntities for LentEntities {
         }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             let w = self.worlds.value[dim].0
             if w == 0 { continue }
             if let ev = self.entity_in_dim(dim, w, i32.wrap(handle.index())) { return some(ev) }
@@ -3231,7 +3213,7 @@ impl LentRegionEntities for LentEntities {
         }
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return EntityNbtRead.Missing }
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 { continue }
             let res = self.nbt_in_dim(dim, i32.wrap(handle.index()))
             match res {
@@ -3247,27 +3229,25 @@ impl LentRegionEntities for LentEntities {
             if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some(s.snapshot.entity) }
         }
         var found: u64? = none
-        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+        for dim in 0..self.count {
             if self.worlds.value[dim].0 == 0 or found != none { continue }
-            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-            if let bx = slot.value {
-                if let es = bx.value {
-                    if let entity = es.list.id_with_uuid((id.most, id.least)) { found = some(mob_handle(entity)) }
-                }
-            }
-            unsafe { _ = slot.into_ptr() }
+            let at = self.place(dim)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            if let entity = es.value.list.id_with_uuid((id.most, id.least)) { found = some(mob_handle(entity)) }
+            unsafe { _ = es.into_ptr() }
         }
         return found
     }
 
     fn in_world_box(self, dim: usize, box: BlockBox, out: mut List<EntitySnapshot>) {
-        if dim >= self.entities_count or dim >= self.worlds.value.len() or self.worlds.value[dim].0 == 0 { return }
+        if dim >= self.count or self.worlds.value[dim].0 == 0 { return }
         self.push_in_box(dim, box, none, mut out)
     }
 
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {
         if self.world_filter != 0 and self.world_filter != region_world { return }
-        if dim >= self.entities_count or dim >= self.worlds.value.len() { return }
+        if dim >= self.count { return }
         let world = self.worlds.value[dim].0
         if world == 0 or world != region_world { return }
         self.push_in_box(dim, box, some(region), mut out)
@@ -3280,13 +3260,11 @@ impl LentEntities {
         if let (s, d, _) = self.striker {
             if d == dim and (region == none or some(s.region) == region) and in_entity_box(box, s.snapshot.x, s.snapshot.y, s.snapshot.z) { out.push(s.snapshot) }
         }
-        let slot = unsafe { entities_slot_at(self.entities_at, dim) }
-        if let bx = slot.value {
-            if let es = bx.value {
-                event_entities_in(es, dim, region, self.worlds.value[dim].0, box, self.owners, self.items, self.custom_entities, mut out)
-            }
-        }
-        unsafe { _ = slot.into_ptr() }
+        let at = self.place(dim)
+        if at == 0 { return }
+        let es = unsafe { level_entities_at(at) }
+        event_entities_in(es.value, dim, region, self.worlds.value[dim].0, box, self.owners, self.items, self.custom_entities, mut out)
+        unsafe { _ = es.into_ptr() }
     }
 }
 
@@ -3751,7 +3729,8 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         let network = unsafe { network_at(turn.network) }
         levels = LentLevels.of(network.value.levels)
         levels.active = some((d, here))
-        rest = some(LentEntities.of(network.value.entities, frame.worlds, owners, frame.codecs, frame.custom_entities))
+        let count = network.value.entities.len().min(frame.worlds.value.len())
+        rest = some(LentEntities { network: turn.network, count: count, worlds: frame.worlds.copy(), owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() })
         unsafe { _ = network.into_ptr() }
     }
     let entities = TurnEntities { rest: rest, at: turn.entities, by: by, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
@@ -37211,7 +37190,8 @@ impl Network {
         self.bind_plugin_items()
         let items = if let d = self.driver.value { d.host.bindings.items.copy() } else { none }
         if self.whole_world() { self.bind_world_state() }
-        return LentEntities.of(self.entities, worlds, owners, items, self.world.custom_entities.copy(), world)
+        let count = self.entities.len().min(worlds.value.len())
+        return LentEntities { network: unsafe { u64(addr_of(mut self).addr()) }, count: count, worlds: worlds.copy(), owners: owners.copy(), items: items, custom_entities: self.world.custom_entities.copy(), world_filter: world }
     }
 
     // Whether the player `con` has been here since the server started, whose data may not have been
