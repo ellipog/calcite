@@ -1965,3 +1965,33 @@ Water or lava is about to flow from one block to the next.
 | `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 | `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## lectern_take
+
+A player is taking the book out of a lectern. Cancelling leaves it there.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The lectern. |
+| `item` | `item` | no | The book. |
+
+## book_edit
+
+A player has written in a book or signed it, and the server is about to keep that. Cancelling leaves the book as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot of the hotbar the book is in, from 0, or 40 for the off hand. |
+| `before` | `item` | no | The book as it is. |
+| `after` | `item` | yes | The book as it will be. |
+| `signing` | `bool` | no | Whether they signed it, which makes it a written book. |

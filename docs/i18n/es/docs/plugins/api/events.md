@@ -1965,3 +1965,33 @@ El agua o la lava está a punto de fluir de un bloque al siguiente.
 | `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
 | `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+
+## lectern_take
+
+Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El atril. |
+| `item` | `item` | no | El libro. |
+
+## book_edit
+
+Un jugador ha escrito en un libro o lo ha firmado, y el servidor está a punto de guardarlo. Si se cancela, el libro queda como estaba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La ranura de la barra rápida donde está el libro, desde 0, o 40 para la mano secundaria. |
+| `before` | `item` | no | El libro tal como está. |
+| `after` | `item` | sí | El libro tal como quedará. |
+| `signing` | `bool` | no | Si lo firmó, lo que lo convierte en un libro escrito. |

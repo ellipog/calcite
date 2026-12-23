@@ -1965,3 +1965,33 @@ Vann eller lava er i ferd med å flyte fra én blokk til den neste.
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 | `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## lectern_take
+
+En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir den liggende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Lesepulten. |
+| `item` | `item` | nei | Boken. |
+
+## book_edit
+
+En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å lagre det. Avbrytes hendelsen, blir boken som den var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Plassen i hurtiglinjen der boken ligger, fra 0, eller 40 for den andre hånden. |
+| `before` | `item` | nei | Boken slik den er. |
+| `after` | `item` | ja | Boken slik den blir. |
+| `signing` | `bool` | nei | Om spilleren signerte den, som gjør den til en skrevet bok. |

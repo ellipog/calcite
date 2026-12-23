@@ -1965,3 +1965,33 @@ Vatten eller lava är på väg att flöda från ett block till nästa.
 | `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 | `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+
+## lectern_take
+
+En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Läspulpeten. |
+| `item` | `item` | nej | Boken. |
+
+## book_edit
+
+En spelare har skrivit i en bok eller signerat den, och servern är på väg att spara det. Avbryts händelsen blir boken som den var.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen i snabbfältet där boken ligger, från 0, eller 40 för den andra handen. |
+| `before` | `item` | nej | Boken som den är. |
+| `after` | `item` | ja | Boken som den blir. |
+| `signing` | `bool` | nej | Om spelaren signerade den, vilket gör den till en skriven bok. |
