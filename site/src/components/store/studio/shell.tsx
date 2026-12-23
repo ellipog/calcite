@@ -11,6 +11,7 @@ import type { StoreDict } from '@/lib/i18n/store-en';
 import { ApiError, session as loadSession, type Account, type Session } from '@/lib/store/admin';
 import { ADMIN, STUDIO } from '@/lib/store/config';
 import {
+	draft as loadDraft,
 	drafts as loadDrafts,
 	emptyProfile,
 	profile as loadProfile,
@@ -21,6 +22,7 @@ import {
 	saveProfile as putProfile,
 	uploads as loadUploads,
 	type Draft,
+	type ListedDraft,
 	type Profile,
 	type StudioProject,
 	type Upload,
@@ -47,7 +49,10 @@ interface StudioValue {
 	verified: boolean;
 	uploads: Upload[] | null;
 	projects: StudioProject[];
-	drafts: Draft[];
+	drafts: ListedDraft[];
+	/** The drafts opened or saved here by ID, whole. */
+	opened: ReadonlyMap<string, Draft>;
+	openDraft: (id: string) => Promise<void>;
 	saveDraft: (d: Draft) => Promise<Draft>;
 	removeDraft: (id: string) => Promise<void>;
 	profile: Profile;
@@ -77,7 +82,8 @@ export function StudioShell({ children }: { children: ReactNode }) {
 	const [state, setState] = useState<State>({ kind: 'loading' });
 	const [version, setVersion] = useState(0);
 	const [list, setList] = useState<Upload[] | null>(null);
-	const [drafts, setDrafts] = useState<Draft[]>([]);
+	const [drafts, setDrafts] = useState<ListedDraft[]>([]);
+	const [opened, setOpened] = useState<ReadonlyMap<string, Draft>>(() => new Map());
 	const [profile, setProfile] = useState<Profile>(emptyProfile);
 	const [status, setStatus] = useState<{ ok: boolean; lines: string[] } | null>(null);
 	const [statusPath, setStatusPath] = useState(path);
@@ -153,9 +159,16 @@ export function StudioShell({ children }: { children: ReactNode }) {
 	);
 
 	const token = state.kind === 'in' ? state.session.form_token : '';
+	const openDraft = useCallback(async (id: string) => {
+		const d = await loadDraft(id);
+		setOpened((xs) => new Map(xs).set(d.id, d));
+		// it may have been saved elsewhere since the list was read
+		setDrafts((xs) => xs.map((x) => (x.id === d.id ? d : x)));
+	}, []);
 	const saveDraft = useCallback(
 		async (d: Draft) => {
 			const saved = await putDraft(token, d);
+			setOpened((xs) => new Map(xs).set(saved.id, saved));
 			setDrafts((xs) => [saved, ...xs.filter((x) => x.id !== saved.id)]);
 			return saved;
 		},
@@ -190,7 +203,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>

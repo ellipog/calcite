@@ -212,7 +212,7 @@ export interface StudioProject {
 	releases: Upload[];
 	/** The release the store serves, if one is. */
 	live: Upload | null;
-	draft: Draft | null;
+	draft: ListedDraft | null;
 	/** When anything last happened to it, in Unix seconds. */
 	touched: number;
 }
@@ -230,7 +230,7 @@ function statusOf(releases: Upload[], live: Upload | null): ProjectStatus {
 const lastTime = (u: Upload) => Math.max(u.staged_at, u.decided_at ?? 0, u.published_at ?? 0, u.revoked_at ?? 0);
 
 /** The projects the uploads and drafts make, the most recently touched first. */
-export function projectsOf(list: Upload[], drafts: Draft[]): StudioProject[] {
+export function projectsOf(list: Upload[], drafts: ListedDraft[]): StudioProject[] {
 	const byId = new Map<string, Upload[]>();
 	for (const u of list) byId.set(u.id, [...(byId.get(u.id) ?? []), u]);
 	const draftOf = new Map(drafts.map((d) => [d.id, d]));
@@ -297,6 +297,9 @@ export interface Draft {
 	/** When it was last saved, in milliseconds. */
 	updated: number;
 }
+
+/** A draft as the list of them has it, without the texts that can be long. */
+export type ListedDraft = Omit<Draft, 'description' | 'translations'>;
 
 export const emptyDraft = (): Draft => ({
 	id: '',
@@ -503,7 +506,7 @@ const text = (v: unknown): string => (typeof v === 'string' ? v : '');
 const positive = (v: unknown): number => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0);
 
 /** A draft as GET /api/v1/projects lists it, or null when it isn't one. */
-export function draftOf(v: unknown): Draft | null {
+export function listedDraftOf(v: unknown): ListedDraft | null {
 	if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
 	const p = v as Record<string, unknown>;
 	const id = text(p.id);
@@ -520,8 +523,6 @@ export function draftOf(v: unknown): Draft | null {
 		homepage: text(p.homepage),
 		issues: text(p.issues),
 		license: text(p.license),
-		description: text(p.description),
-		translations: translationsOf(p.translations),
 		commands: Array.isArray(p.commands) ? p.commands.filter((c): c is string => typeof c === 'string') : [],
 		trailer: text(p.trailer),
 		calcite: text(p.calcite),
@@ -533,6 +534,14 @@ export function draftOf(v: unknown): Draft | null {
 		revision,
 		updated: positive(p.updated) * 1000,
 	};
+}
+
+/** A draft as GET and PUT /api/v1/projects/<id> answer it, or null when it isn't one. */
+export function draftOf(v: unknown): Draft | null {
+	const listed = listedDraftOf(v);
+	if (!listed) return null;
+	const p = v as Record<string, unknown>;
+	return { ...listed, description: text(p.description), translations: translationsOf(p.translations) };
 }
 
 /** The body PUT /api/v1/projects/<id> takes for the draft: a new one with its kind, or an edit at
@@ -582,18 +591,29 @@ export function refusedField(e: unknown): { field: DraftField; locale?: Locale }
 }
 
 /** The signed-in publisher's drafts, the newest first. */
-export async function drafts(): Promise<Draft[]> {
-	const r = await api<{ projects?: unknown }>('GET', '/projects');
-	return (Array.isArray(r.projects) ? r.projects : []).map(draftOf).filter((x): x is Draft => x !== null);
+export async function drafts(): Promise<ListedDraft[]> {
+	const r = await api<{ drafts?: unknown }>('GET', '/projects');
+	return (Array.isArray(r.drafts) ? r.drafts : []).map(listedDraftOf).filter((x): x is ListedDraft => x !== null);
 }
 
-/** Saves the draft, answering it as the directory keeps it. */
-export async function saveDraft(token: string, d: Draft): Promise<Draft> {
-	const r = await api<{ project?: unknown }>('PUT', `/projects/${enc(d.id)}`, token, fieldsOf(d));
-	const saved = draftOf(r.project);
-	if (!saved) throw new TypeError('the directory answered something that is not a draft');
-	return saved;
+/** The whole of the draft `listed` among those `opened`, or null when it has to be read: it hasn't
+ *  been, or it was saved elsewhere since. One deleted and made again starts at revision 1 too. */
+export function wholeOf(listed: ListedDraft | null, opened: ReadonlyMap<string, Draft>): Draft | null {
+	const whole = listed && opened.get(listed.id);
+	return whole && whole.revision === listed.revision && whole.updated === listed.updated ? whole : null;
 }
+
+function answered(r: { project?: unknown }): Draft {
+	const d = draftOf(r.project);
+	if (!d) throw new TypeError('the directory answered something that is not a draft');
+	return d;
+}
+
+/** The signed-in publisher's draft with this ID, whole. */
+export const draft = (id: string) => api<{ project?: unknown }>('GET', `/projects/${enc(id)}`).then(answered);
+
+/** Saves the draft, answering it as the directory keeps it. */
+export const saveDraft = (token: string, d: Draft) => api<{ project?: unknown }>('PUT', `/projects/${enc(d.id)}`, token, fieldsOf(d)).then(answered);
 
 export const removeDraft = (token: string, id: string) => api<{ removed: boolean }>('DELETE', `/projects/${enc(id)}`, token).then(() => undefined);
 
