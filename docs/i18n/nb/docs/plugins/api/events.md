@@ -1965,3 +1965,123 @@ Vann eller lava er i ferd med å flyte fra én blokk til den neste.
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 | `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+
+## structure_grow
+
+Noe er i ferd med å vokse mange blokker på én gang: et tre, en kjempesopp, eller det beinmel lager. Ingen av dem er der ennå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 157 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som vokser. |
+| `feature` | `str` | nei | Featuren det er, for eksempel `minecraft:fancy_oak`, eller tom uten noen. |
+| `meal` | `bool` | nei | Om beinmel gjør det. |
+| `states` | `nbt` | ja | `blocks`, fire heltall for hver blokk som endres: x, y og z og ID-en til blokktilstanden den får, under kjøring. Det en handler tar ut, blir som det er. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## block_dispense
+
+En dispenser eller dropper er i ferd med å gjøre noe med en gjenstand. Avbrytes den, blir gjenstanden liggende. Det en dropper flytter til en beholder, utløser `item_move` i stedet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 158 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Dispenseren eller dropperen. |
+| `item` | `item` | ja | Én av gjenstanden den trakk. Settes en annen, brukes den i stedet, og én av det som ble trukket, brukes opp. |
+| `slot` | `i32` | nei | Plassen den ligger i, 0 til 8. |
+| `dropper` | `bool` | nei | Om det er en dropper. |
+| `velocity` | `vec3` | ja | Hvor fort gjenstanden går, bare når den slippes. Valgfritt. |
+| `wearer` | `nbt` | nei | Den som ville tatt den på, bare når noen gjør det, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## sign_change
+
+En spiller er i ferd med å skrive på et skilt. Avbrytes den, blir teksten som den var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 159 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Skiltet. |
+| `front` | `bool` | nei | Om det er forsiden av skiltet. |
+| `lines` | `nbt` | ja | `lines`, de fire linjene ovenfra, hver som en tekstkomponent i NBT. |
+
+## portal_create
+
+En portal er i ferd med å dannes: tent i rammen sin, bygd der en annen leder, eller plattformen i End. Den som ville gått gjennom en som ikke blir bygd, blir stående.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 160 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Det laveste hjørnet inni en netherportal, eller midten av plattformen. |
+| `reason` | `str` | nei | `fire`, `nether_pair` eller `end_platform`. |
+| `states` | `nbt` | ja | `blocks`, fire heltall for hver blokk som endres: x, y og z og ID-en til blokktilstanden den får, under kjøring. Det en handler tar ut, blir som det er. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## sponge_absorb
+
+En svamp er i ferd med å suge opp vannet rundt seg. Avbrytes den, blir vannet der, og svampen er tørr.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 161 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Svampen. |
+| `states` | `nbt` | ja | `blocks`, fire heltall for hver blokk som endres: x, y og z og ID-en til blokktilstanden den får, under kjøring. Det en handler tar ut, blir som det er. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## cauldron_change
+
+En gryte er i ferd med å fylles eller tømmes. Avbrytes den, blir den som den er, og det samme gjør gjenstanden som ble brukt på den.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 162 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Gryta. |
+| `was` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `state` | `u32` | ja | ID-en til blokktilstanden den får, under kjøring. |
+| `reason` | `str` | nei | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish` for den som brant i den, eller `natural_fill`. Det er bøtta eller flasken som fylles eller tømmes, ikke gryta. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## tnt_prime
+
+En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående, eller bare TNT-en utent der blokken uansett er borte.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 163 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | TNT-en. |
+| `reason` | `str` | nei | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` eller `dispenser`. |
+| `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
+| `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+| `from` | `block_pos` | nei | Dispenseren som tente den, hvis en gjorde det. Valgfritt. |

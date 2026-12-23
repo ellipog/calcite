@@ -1965,3 +1965,123 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
 | `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
 | `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+
+## structure_grow
+
+某物即将一次长出许多方块：树、巨型蘑菇或巨型菌，或骨粉催生的任何东西。这些方块都尚未出现。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 157 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 生长的方块。 |
+| `feature` | `str` | 否 | 所属的 feature，例如 `minecraft:fancy_oak`；没有时为空。 |
+| `meal` | `bool` | 否 | 是否由骨粉引起。 |
+| `states` | `nbt` | 是 | `blocks`，每个发生变化的方块对应四个整数：x、y、z 和变化后的运行时方块状态 ID。处理函数去掉的方块保持原样。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## block_dispense
+
+发射器或投掷器即将对一个物品做些什么。取消后物品留在其中。投掷器移入容器的物品改为触发 `item_move`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 158 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该发射器或投掷器。 |
+| `item` | `item` | 是 | 所抽中物品的一个。换成其他物品时改用该物品，并消耗一个所抽中的物品。 |
+| `slot` | `i32` | 否 | 所在的槽位，0 到 8。 |
+| `dropper` | `bool` | 否 | 是否为投掷器。 |
+| `velocity` | `vec3` | 是 | 物品飞出的速度，仅在掉落时有。 可选。 |
+| `wearer` | `nbt` | 否 | 将穿上它的实体（仅在有时），为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## sign_change
+
+玩家即将在告示牌上书写。取消后保留原有文字。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 159 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该告示牌。 |
+| `front` | `bool` | 否 | 是否为告示牌的正面。 |
+| `lines` | `nbt` | 是 | `lines`，自上而下的四行，每行为一个 NBT 形式的文本组件。 |
+
+## portal_create
+
+传送门即将形成：在框架中点燃、在另一传送门通往之处建造，或末地的平台。若未建造，本应穿过它的人留在原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 160 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 下界传送门内部最低的角，或平台的中心。 |
+| `reason` | `str` | 否 | `fire`、`nether_pair` 或 `end_platform`。 |
+| `states` | `nbt` | 是 | `blocks`，每个发生变化的方块对应四个整数：x、y、z 和变化后的运行时方块状态 ID。处理函数去掉的方块保持原样。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## sponge_absorb
+
+海绵即将吸收周围的水。取消后水保留，海绵保持干燥。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 161 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该海绵。 |
+| `states` | `nbt` | 是 | `blocks`，每个发生变化的方块对应四个整数：x、y、z 和变化后的运行时方块状态 ID。处理函数去掉的方块保持原样。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## cauldron_change
+
+炼药锅即将装满或清空。取消后炼药锅和对其使用的物品都保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 162 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该炼药锅。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `state` | `u32` | 是 | 变化后的运行时方块状态 ID。 |
+| `reason` | `str` | 否 | `bucket_fill`、`bucket_empty`、`bottle_fill`、`bottle_empty`、`banner_wash`、`armor_wash`、`shulker_wash`、身上着火者在其中熄灭的 `extinguish`，或 `natural_fill`。装满或清空的是桶或瓶，而不是炼药锅。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## tnt_prime
+
+一块 TNT 即将被点燃。取消后方块保留；若方块无论如何都会消失，则仅不点燃 TNT。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 163 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该 TNT。 |
+| `reason` | `str` | 否 | `fire`、`redstone`、`player`、`explosion`、`projectile`、`block_break` 或 `dispenser`。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `from` | `block_pos` | 否 | 点燃它的发射器（如果有）。 可选。 |

@@ -432,7 +432,8 @@ import world.beds.{BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
 import world.golem_building.{COPPER_GOLEM_BUILT, IRON_GOLEM_BUILT, check_wither_spawn}
-import world.block_updates.{after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, command_block_placed, comparator_turns_on, diode_input, falling_free, fire_state, tilt_leaf}
+import world.trees.{growth_fields}
+import world.block_updates.{portal_fields, after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, command_block_placed, comparator_turns_on, diode_input, falling_free, fire_state, tilt_leaf}
 import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
@@ -470,7 +471,7 @@ import plugin.abi_v1.{EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_SHEAR, EVENT_ENTIT
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
-import plugin.abi_v1.{EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
+import plugin.abi_v1.{EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
@@ -1723,6 +1724,18 @@ fn entity_cause(es: LevelEntities, id: i32) -> ChangeCause {
     var by = es.list.type_named(id)
     if by.is_empty() and source.player { by = String("minecraft:player") }
     return ChangeCause { kind: if source.player { CAUSE_PLAYER } else { CAUSE_MOB }, actor: source.responsible ?? source.owner ?? source.uuid, by: by, from: if let (x, y, z) = es.list.place(id) { some((mth_floor(x), mth_floor(y), mth_floor(z))) } else { none } }
+}
+
+// What a player going through a portal changes is laid to.
+fn goer(con: Connection) -> ChangeCause {
+    let who = con.profile.copy()
+    return ChangeCause { kind: CAUSE_PORTAL, actor: if let p = who { some((p.id.most, p.id.least)) } else { none }, by: String("minecraft:player") }
+}
+
+// The same of an entity that's gone into one, saved as `m`.
+fn goer_saved(m: JavaHashMap<String, Tag>) -> ChangeCause {
+    let who = uuid_field(m, "UUID")
+    return ChangeCause { kind: CAUSE_PORTAL, actor: if let u = who { some((u.most, u.least)) } else { none }, by: text_field(m, "id") ?? String() }
 }
 
 // The block a mob's act is for, where the act does more than write it.
@@ -4349,9 +4362,15 @@ fn dispatch_work(dr: mut Driver, c: RuleCaller, here: u64, what: WorkAsk, pos: B
         WorkAsk.BlockFade => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_FADE, pos, sent),
         WorkAsk.BlockGrow => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_GROW, pos, sent),
         WorkAsk.FluidFlow => dispatch_in_level(mut dr, c, here, EVENT_FLUID_FLOW, pos, sent),
+        WorkAsk.StructureGrow => dispatch_in_level(mut dr, c, here, EVENT_STRUCTURE_GROW, pos, sent),
+        WorkAsk.BlockDispense => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_DISPENSE, pos, sent),
+        WorkAsk.PortalCreate => dispatch_in_level(mut dr, c, here, EVENT_PORTAL_CREATE, pos, sent),
+        WorkAsk.SpongeAbsorb => dispatch_in_level(mut dr, c, here, EVENT_SPONGE_ABSORB, pos, sent),
+        WorkAsk.CauldronChange => dispatch_in_level(mut dr, c, here, EVENT_CAULDRON_CHANGE, pos, sent),
+        WorkAsk.TntPrime => dispatch_in_level(mut dr, c, here, EVENT_TNT_PRIME, pos, sent),
     }
     let outcome = said else return WorkSaid { fields: asked }
-    for name in ["burn_time", "consume", "ticks", "result", "power", "state"] {
+    for name in ["burn_time", "consume", "ticks", "result", "power", "state", "states", "item", "velocity"] {
         if not outcome.changed(name) { continue }
         if let now = outcome.field(name) { asked.insert(String(name), now.copy()) }
     }
@@ -11994,6 +12013,8 @@ pub struct Network {
     // read, just before its step, `portal_ways_read`, for its travel in that step,
     // `entity_travel` (D578, CAL-527).
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
+    // Whether plugins just kept a portal from being built (CAL-2839).
+    portal_refused: bool = false
     // What plugins asked for in the level ticking as they heard of a projectile's hit, till it's
     // been dealt in full, or of a trip, till the step it's of is done, and how many notes its owner
     // had sent before; and what waits for a hit sent on to another owner to be delivered (CAL-2763).
@@ -32130,7 +32151,7 @@ impl Network {
                 for k in 0..slot_names().len() {
                     open.push(worn_in(c, k) == none)
                 }
-                wearers.push(Wearer { id: c.player.entity_id, bounds: bounds, kind: String("minecraft:player"), open: open, order: es.list.order_in_sections(c.player.entity_id) })
+                wearers.push(Wearer { id: c.player.entity_id, bounds: bounds, kind: String("minecraft:player"), open: open, order: es.list.order_in_sections(c.player.entity_id), uuid: if let p = c.profile { (p.id.most, p.id.least) } else { (0i64, 0i64) } })
             }
             // Among those a dispenser's shears may cut loose where they hold leads,
             // `tryShearEntity`'s `shearOffAllLeashConnections` of any entity in the block,
@@ -39519,7 +39540,7 @@ impl Network {
         for (what, event) in [(WorkAsk.FurnaceBurn, EVENT_FURNACE_BURN), (WorkAsk.FurnaceStart, EVENT_FURNACE_START), (WorkAsk.FurnaceSmelt, EVENT_FURNACE_SMELT), (WorkAsk.BrewFuel, EVENT_BREW_FUEL)] {
             if self.plugins_listen(event) { works |= ask_bit(what) }
         }
-        for (what, event) in [(WorkAsk.BlockIgnite, EVENT_BLOCK_IGNITE), (WorkAsk.BlockBurn, EVENT_BLOCK_BURN), (WorkAsk.BlockSpread, EVENT_BLOCK_SPREAD), (WorkAsk.BlockForm, EVENT_BLOCK_FORM), (WorkAsk.BlockFade, EVENT_BLOCK_FADE), (WorkAsk.BlockGrow, EVENT_BLOCK_GROW), (WorkAsk.FluidFlow, EVENT_FLUID_FLOW)] {
+        for (what, event) in [(WorkAsk.BlockIgnite, EVENT_BLOCK_IGNITE), (WorkAsk.BlockBurn, EVENT_BLOCK_BURN), (WorkAsk.BlockSpread, EVENT_BLOCK_SPREAD), (WorkAsk.BlockForm, EVENT_BLOCK_FORM), (WorkAsk.BlockFade, EVENT_BLOCK_FADE), (WorkAsk.BlockGrow, EVENT_BLOCK_GROW), (WorkAsk.FluidFlow, EVENT_FLUID_FLOW), (WorkAsk.StructureGrow, EVENT_STRUCTURE_GROW), (WorkAsk.BlockDispense, EVENT_BLOCK_DISPENSE), (WorkAsk.PortalCreate, EVENT_PORTAL_CREATE), (WorkAsk.SpongeAbsorb, EVENT_SPONGE_ABSORB), (WorkAsk.CauldronChange, EVENT_CAULDRON_CHANGE), (WorkAsk.TntPrime, EVENT_TNT_PRIME)] {
             if self.plugins_listen(event) { works |= ask_bit(what) }
         }
         for level in mut self.levels {
@@ -78237,7 +78258,7 @@ impl Network {
             }
             let owner = if by != none { s.owner } else { none }
             self.put_entities(d, all)
-            if self.levels[d].prime_tnt(x, y, z, owner, false) {
+            if self.levels[d].let_prime(x, y, z, "projectile", s.owner, none) and self.levels[d].prime_tnt(x, y, z, owner, false) {
                 let lent_maps = self.maps_acquire(d)
                 match remove_block(f, mut self.levels[d], x, y, z) {
                     ok(_) => {},
@@ -106710,7 +106731,7 @@ impl Network {
     fn portal_exit(mut self, con: mut Connection) -> PortalExit? {
         let t = self.traveller_of(con) else return none
         var known = con.player.portal_known.take()
-        let exit = self.portal_exit_for(t, mut known)
+        let exit = self.portal_exit_for(t, mut known, goer(con))
         con.player.portal_known = known
         return exit
     }
@@ -106778,10 +106799,11 @@ impl Network {
     }
 
     // `portal_exit` for what the portal takes, `t`, whatever it is (D578), the chunks kept as it
-    // began in `known`; an end portal's, `end_exit_for` (D587).
-    fn portal_exit_for(mut self, t: Traveller, known: mut (usize, Set<i64>)?) -> PortalExit? {
+    // began in `known`; an end portal's, `end_exit_for` (D587). What's built on the way is laid to
+    // `by`.
+    fn portal_exit_for(mut self, t: Traveller, known: mut (usize, Set<i64>)?, by: ChangeCause) -> PortalExit? {
         if t.end {
-            return self.end_exit_for(t.from)
+            return self.end_exit_for(t.from, by)
         }
         let (px, py, pz) = t.entry
         let from = t.from
@@ -106817,7 +106839,13 @@ impl Network {
                 self.logs.push(Entry.error("Unable to create a portal, likely target out of worldborder"))
                 return none
             }
-            self.build_portal(to, f, site, along_x)
+            let was = self.levels[to].begin_cause(by.copy())
+            let built = self.build_portal(to, f, site, along_x)
+            self.levels[to].end_cause(was)
+            if not built {
+                self.portal_refused = true
+                return none
+            }
             rect = Rect { x: site.x, y: site.y, z: site.z, width: 2, height: 3 }
         }
         let corner = self.block_at(to, f, rect.x, rect.y, rect.z) ?? f.ids.air_state
@@ -106838,8 +106866,8 @@ impl Network {
     // else (D577): where it's on a floor made for it, obsidian under the three blocks across and
     // two along its inside's bottom and air over them, three high; then its frame of obsidian,
     // four along and five high, each block as `setBlockAndUpdate` sets it; then its inside's six
-    // blocks of portal, `setBlock` with 18, telling none around.
-    fn build_portal(mut self, d: usize, f: Facts, site: PortalSite, along_x: bool) {
+    // blocks of portal, `setBlock` with 18, telling none around. Whether plugins let it.
+    fn build_portal(mut self, d: usize, f: Facts, site: PortalSite, along_x: bool) -> bool {
         let lent_maps = self.maps_acquire(d)
         let obsidian = f.default_state(f.block_named(String("obsidian")) ?? 0)
         let air = f.ids.air_state
@@ -106850,6 +106878,7 @@ impl Network {
         }
         let (sx, sz) = if along_x { (1, 0) } else { (0, 1) }
         let (cx, cz) = if along_x { (0, 1) } else { (-1, 0) }
+        let held = self.levels[d].begin_held(WorkAsk.PortalCreate)
         if site.platform {
             for across in -1..2 {
                 for width in 0..2 {
@@ -106872,7 +106901,9 @@ impl Network {
                 _ = self.write_block(d, site.x + width * sx, site.y + height, site.z + width * sz, portal, 18)
             }
         }
+        let built = not held or self.levels[d].end_held(WorkAsk.PortalCreate, site.x, site.y, site.z, portal_fields("nether_pair"))
         self.maps_release(d, lent_maps)
+        return built
     }
 
     // The player through a nether portal to `exit` (D577), where they may go into its dimension,
@@ -107219,10 +107250,12 @@ impl Network {
     // middle, `adjustSpawnLocation`, turned by the spawn's yaw and pitch, `ROTATION`. Its motion's
     // kept and turned with it either way, and a portal ticket's put where it comes out. Where
     // the world has no such dimension, nowhere.
-    fn end_exit_for(mut self, from: usize) -> PortalExit? {
+    fn end_exit_for(mut self, from: usize, by: ChangeCause) -> PortalExit? {
         if not self.dim_is(from, "the_end") {
             let to = self.the_end() else return none
+            let was = self.levels[to].begin_cause(by.copy())
             self.levels[to].end_platform(END_SPAWN_X, END_SPAWN_Y - 1, END_SPAWN_Z)
+            self.levels[to].end_cause(was)
             self.make_drops(to)
             self.send_level_events(to)
             return some(PortalExit { to: to, x: f64(END_SPAWN_X) + 0.5, y: f64(END_SPAWN_Y), z: f64(END_SPAWN_Z) + 0.5, y_rot: 90.0f32, found: none, absolute: true })
@@ -107277,7 +107310,9 @@ impl Network {
             let here = (con.player.x, con.player.y, con.player.z)
             if self.kept_in_place(mut con, here, to, (x, y, z)) { return }
             if (to, x, y, z) == original and con.player.mode != GameType.Spectator {
+                let was = self.levels[to].begin_cause(goer(con))
                 self.levels[to].end_platform(END_SPAWN_X, END_SPAWN_Y - 1, END_SPAWN_Z)
+                self.levels[to].end_cause(was)
                 // What breaking there dropped and showed is the End's before they're in it, so they
                 // aren't shown the breaks, as no one's there to see them in vanilla.
                 self.make_drops(to)
@@ -107347,13 +107382,20 @@ impl Network {
         if not self.portal_ready_now_for(t, mut known) {
             self.levels[d].unimplemented("An entity's {kind} portal way read before its chunks were loaded")
         }
-        let exit = self.portal_exit_for(t, mut known) else {
+        self.portal_refused = false
+        let by = if let Tag.Compound(m) = way.saved { goer_saved(m) } else { ChangeCause { kind: CAUSE_PORTAL } }
+        let found = self.portal_exit_for(t, mut known, by)
+        // Where plugins kept its portal from being built, it's put back where it was, as it's gone
+        // from there already.
+        let refused = self.portal_refused and way.goes
+        self.portal_refused = false
+        let exit = found ?? if refused { some(PortalExit { to: d, x: way.x, y: way.y, z: way.z, y_rot: 0.0f32, found: some(t.entry) }) } else { none } else {
             if way.goes {
                 self.levels[d].unimplemented("An entity {kind} portal has no way out for, which wasn't foreseen before its step and vanilla keeps where it is")
             }
             return
         }
-        if exit.to == d {
+        if exit.to == d and not refused {
             self.levels[d].unimplemented(String("An entity an end portal takes within its own dimension, `teleportSameDimension`, where its level didn't know the world's spawn was in it"))
             return
         }
@@ -115221,6 +115263,20 @@ impl Network {
             messages.push(styled_line(style, if filtering { left.copy() } else { lines[i].raw.copy() }))
             filtered.push(styled_line(style, left))
         }
+        if self.plugins_listen(EVENT_SIGN_CHANGE) {
+            let (let_write, changed) = self.sign_event(mut con, d, s, messages)
+            // It may be another block by now, or gone.
+            let there = if let Tag.Compound(b) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End { b.contains(key) } else { false }
+            if not let_write or not there {
+                _ = self.levels[d].sign_editors.remove(k)
+                self.levels[d].block_updated(x, y, z)
+                return
+            }
+            if let theirs = changed {
+                messages = theirs.copy()
+                filtered = theirs.copy()
+            }
+        }
         var now = side.copy()
         now.insert(String("messages"), Tag.List(messages.copy()))
         if filtered == messages {
@@ -115235,6 +115291,29 @@ impl Network {
         self.make_drops_for(mut con)
         _ = self.levels[d].sign_editors.remove(k)
         self.levels[d].block_updated(x, y, z)
+    }
+
+    // Asks plugins of the lines `messages` a player gives a sign: whether they let it, and the four
+    // lines it's to have where they changed them.
+    fn sign_event(mut self, con: mut Connection, d: usize, s: ServerboundSignUpdate, messages: List<Tag>) -> (bool, List<Tag>?) {
+        var lines = JavaHashMap<String, Tag>()
+        lines.insert(String("lines"), Tag.List(messages.copy()))
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("pos"), Tag.IntArray([s.pos.x, s.pos.y, s.pos.z]))
+        fields.insert(String("front"), Tag.Byte(if s.slot == 1 { 1i8 } else { 0i8 }))
+        fields.insert(String("lines"), Tag.Compound(lines))
+        let outcome = self.client_player_event(mut con, EVENT_SIGN_CHANGE, fields)
+        if outcome.cancelled { return (false, none) }
+        if not outcome.changed("lines") { return (true, none) }
+        let Tag.Compound(given) = outcome.field("lines")?.copy() ?? Tag.End else return (true, none)
+        let Tag.List(all) = (if given.contains("lines") { given["lines"].copy() } else { Tag.End }) else return (true, none)
+        var out = List<Tag>()
+        for i in 0usize..4 {
+            let line = if i < all.len() { all[i].copy() } else { Tag.Str(String()) }
+            out.push(if let ok(_) = Component.from_nbt(line.copy()) { line } else { Tag.Str(String()) })
+        }
+        return (true, some(out))
     }
 
     // `SignBlockEntity.tick` of each sign some player may edit in the level `d` (CAL-443): where
@@ -159577,13 +159656,19 @@ impl Network {
             let lent_maps = self.maps_acquire(d)
             let was = self.growth_begins(d, x, y, z)
             let asked = self.levels[d].ask_writes(true)
+            let growing = self.levels[d].begin_held(WorkAsk.StructureGrow)
             match grow_crop(shared.value, ticks, mut self.levels[d], x, y, z) {
                 ok(m) => meal = m,
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
+            let let_grow = not growing or self.levels[d].end_held(WorkAsk.StructureGrow, x, y, z, growth_fields(true))
             _ = self.levels[d].ask_writes(asked)
             self.levels[d].end_cause(was)
             self.maps_release(d, lent_maps)
+            if not let_grow {
+                self.world.random_ticks = some(ticks)
+                return false
+            }
         }
         self.world.random_ticks = some(ticks)
         // What it dropped, a flower bed's or a tall flower's, is added as it's popped, before the
@@ -159605,13 +159690,15 @@ impl Network {
             let lent_water_maps = self.maps_acquire(d)
             let was_water = self.growth_begins(d, wx, wy, wz)
             let water_asked = self.levels[d].ask_writes(true)
-            let grew = match grow_water_plant(shared.value, water_ticks, mut self.levels[d], wx, wy, wz, some(c.face)) {
+            let growing = self.levels[d].begin_held(WorkAsk.StructureGrow)
+            let grown = match grow_water_plant(shared.value, water_ticks, mut self.levels[d], wx, wy, wz, some(c.face)) {
                 ok(g) => g,
                 err(thrown) => {
                     self.levels[d].unimplemented(thrown.message)
                     false
                 },
             }
+            let grew = (not growing or self.levels[d].end_held(WorkAsk.StructureGrow, wx, wy, wz, growth_fields(true))) and grown
             _ = self.levels[d].ask_writes(water_asked)
             self.levels[d].end_cause(was_water)
             self.maps_release(d, lent_water_maps)
