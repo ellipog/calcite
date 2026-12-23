@@ -2,6 +2,7 @@
 // banner is. A plugin without one, and a creator, get the site's card, with the icon or the avatar
 // beside the name, and the summary or bio under it.
 
+import type { ReactElement } from 'react';
 import { ImageResponse } from 'next/og';
 import { openGraphLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
@@ -29,8 +30,24 @@ const MISSING = { 'Cache-Control': 'no-store' };
 
 const starts = (b: Uint8Array, sig: number[]) => sig.every((v, i) => b[i] === v);
 
-/** An image as a data URL a card can draw, or null unless it's an https PNG or JPEG of at most
- *  `max` bytes that answers within 3 seconds. */
+/** The body of `r`, or null when it's over `max` bytes, read no further than that. */
+async function bodyOf(r: Response, max: number): Promise<Buffer | null> {
+	const parts: Uint8Array[] = [];
+	let size = 0;
+	const reader = r.body?.getReader();
+	for (let part = await reader?.read(); reader && part && !part.done; part = await reader.read()) {
+		size += part.value.length;
+		if (size > max) {
+			await reader.cancel();
+			return null;
+		}
+		parts.push(part.value);
+	}
+	return Buffer.concat(parts);
+}
+
+/** An image as a data URL, or null unless it's an https PNG or JPEG by its first bytes, of at
+ *  most `max` bytes, that answers within 3 seconds. */
 async function imageData(src: string | undefined, max: number, get: typeof fetch): Promise<string | null> {
 	const url = httpsUrl(src);
 	if (!url) return null;
@@ -40,10 +57,9 @@ async function imageData(src: string | undefined, max: number, get: typeof fetch
 			await r.body?.cancel();
 			return null;
 		}
-		const bytes = new Uint8Array(await r.arrayBuffer());
-		const type = starts(bytes, PNG) ? 'image/png' : starts(bytes, JPEG) ? 'image/jpeg' : null;
-		if (!type || bytes.length > max) return null;
-		return `data:${type};base64,${Buffer.from(bytes).toString('base64')}`;
+		const bytes = await bodyOf(r, max);
+		const type = bytes && (starts(bytes, PNG) ? 'image/png' : starts(bytes, JPEG) ? 'image/jpeg' : null);
+		return bytes && type && `data:${type};base64,${bytes.toString('base64')}`;
 	} catch {
 		return null;
 	}
@@ -54,6 +70,24 @@ export const iconData = (src: string | undefined, get: typeof fetch = fetch) => 
 
 /** A gallery image as a data URL, at most 8 MiB. */
 export const shotData = (src: string | undefined, get: typeof fetch = fetch) => imageData(src, SHOT_MAX, get);
+
+type Frame = { width: number; height: number };
+const pngOf = async (picture: ReactElement, frame: Frame) => Buffer.from(await new ImageResponse(picture, frame).arrayBuffer());
+
+/** The image at `src` over a whole `frame` of paper as a PNG, or null when it can't be drawn. One
+ *  that can't be decoded may leave the paper empty instead of failing, so an empty one is null too. */
+async function drawn(src: string, frame: Frame, position = objectPosition()): Promise<Buffer | null> {
+	try {
+		const [png, empty] = await Promise.all([
+			// eslint-disable-next-line @next/next/no-img-element
+			pngOf(<img src={src} {...frame} alt="" style={{ background: PAPER, objectFit: 'cover', objectPosition: position }} />, frame),
+			pngOf(<div style={{ ...frame, background: PAPER }} />, frame),
+		]);
+		return png.equals(empty) ? null : png;
+	} catch {
+		return null;
+	}
+}
 
 /** The creator page's identicon as an SVG data URL, in the same ink. */
 export function avatarData(a: Account): string {
@@ -84,16 +118,15 @@ export function storeCard(locale: string, page: Tab | 'creators', headers?: Head
 }
 
 /** A plugin's picture: the first image of its gallery over the whole card, or the site's card with
- *  its icon when it has no gallery or the image can't be read. */
-export async function projectImage(p: Project, get: typeof fetch = fetch) {
+ *  its icon when it has no gallery or the image can't be read or drawn. */
+export async function projectImage(p: Project, get: typeof fetch = fetch): Promise<Response> {
 	const shot = p.listing.gallery[0];
 	const src = await shotData(shot?.url, get);
-	if (src) {
-		// eslint-disable-next-line @next/next/no-img-element
-		return new ImageResponse(<img src={src} {...CARD} alt="" style={{ background: PAPER, objectFit: 'cover', objectPosition: objectPosition(shot.focus) }} />, { ...CARD, headers: FOUND });
-	}
-	const icon = (await iconData(p.listing.icon?.url, get)) ?? crystalData(p.listing.id);
-	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, art: art(icon) });
+	const png = src && (await drawn(src, CARD, objectPosition(shot.focus)));
+	if (png) return new Response(new Uint8Array(png), { headers: { ...FOUND, 'Content-Type': 'image/png' } });
+	const icon = await iconData(p.listing.icon?.url, get);
+	const shown = icon && (await drawn(icon, { width: ART, height: ART })) ? icon : crystalData(p.listing.id);
+	return card({ title: p.name, line: p.listing.directory.summary, headers: FOUND, art: art(shown) });
 }
 
 export async function projectCard(locale: string, tab: Tab, id: string) {

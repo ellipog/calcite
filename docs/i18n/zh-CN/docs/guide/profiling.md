@@ -106,6 +106,8 @@ Calcite 的确定性回放模式可以配合内置性能分析器运行：
 
 由于存在这 300 刻的节流窗口，持续高负载时报告的是整个窗口内累计的积压时间，而非单次卡顿：例如平均每刻耗时 85 ms 时，300 刻的实际墙钟时间约 25.5 秒，而游戏时间推进了 15 秒，因此大约每 25 秒会报告一次约 10500 ms（约 210 刻）的积压。在 `console-style=calcite` 下，控制台会直接显示统计窗口与平均每刻耗时（例如 `过去 25 秒累计落后 10500 ms（平均 85 ms/刻），跳过 210 个游戏刻`）。可通过 `/mspt` 或 `/profile spikes` 区分持续过载与单次卡顿。
 
+警告还会说明时间花在了哪里：服务端落后期间最耗时的游戏刻部分及其占比、最长的一刻、已加载的区块数以及服务端占用的内存。最耗时的部分和最长的一刻最多取自最近 600 刻。在 `logs/latest.log` 和 `console-style=vanilla` 下，这是紧跟在原版那一行之后的单独一行，例如 `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`。在 `console-style=calcite` 下，它位于同一行的末尾。`The delay came between two ticks` 表示大部分延迟发生在没有游戏刻运行的时候，例如机器被暂停。
+
 ## 使用 Linux `perf` 进行原生 CPU 性能分析 {#native-cpu-profiling-with-linux-perf}
 
 Linux 每夜构建默认保留每个函数的帧指针（frame pointer），使 `perf record -g` 能追溯每次采样的完整调用栈；同时未剥离符号表，因此可以直接显示函数名。保留帧指针没有可测量的性能损耗：对同一段录制会话进行六次回放，开启帧指针耗时 8.7 至 10.4 秒，关闭帧指针耗时 9.2 至 10.6 秒。
