@@ -17,6 +17,31 @@ pub struct YamlError {
     /// What the exception's `getMessage` gives, and its `toString`.
     pub message: String
     pub shown: String
+    /// What the exception says when it's asked, where it's more than its text.
+    pub about: About? = none
+}
+
+pub enum About {
+    Places(Box<Places>)
+    /// The character YAML can't have, and its place in what the reader held.
+    BadRune(rune, i32)
+}
+
+/// What an error is about: what was being read and where that began, and what's wrong and where.
+pub struct Places {
+    pub context: String? = none
+    pub began: Place? = none
+    pub problem: String
+    pub at: Place
+}
+
+/// A place an error is at, with the text the reader held then, which is all it can show around it.
+pub struct Place {
+    pub index: i32
+    pub line: i32
+    pub column: i32
+    pub around: List<rune>
+    pub pointer: i32
 }
 
 pub enum CommentKind { Blank, Block, Inline }
@@ -27,8 +52,7 @@ pub struct Comment {
     pub text: String
 }
 
-/// A place in the text, in runes, and the part of it the reader held then, which is all an error
-/// can show around it.
+/// A place in the text, in runes, and the part of it the reader held then.
 pub struct Mark {
     at: usize = 0
     line: i32 = 0
@@ -183,45 +207,77 @@ pub fn is_printable(c: rune) -> bool {
 
 // Errors.
 
-fn shown_mark(runes: List<rune>, m: Mark) -> String {
-    var start = m.at
+/// What SnakeYAML calls text that comes from a `Reader`.
+pub const READER: str = "'reader'"
+
+fn place_of(runes: List<rune>, m: Mark) -> Place {
+    var around: List<rune> = []
+    for i in m.from..m.to {
+        around.push(runes[i])
+    }
+    return Place { index: i32.wrap(m.at), line: m.line, column: m.column, around: around, pointer: i32.wrap(m.at - m.from) }
+}
+
+// Whether a snippet of `most` characters has looked far enough one way: half of it and one less.
+fn is_far(n: i32, most: i32) -> bool {
+    return i64(n) * 2 > i64(most) - 2
+}
+
+/// The line that `pointer` is in, with `^` under its place: up to `most` characters, `indent` from the edge.
+pub fn snippet(around: List<rune>, pointer: i32, indent: i32, most: i32) -> String {
+    var start = pointer
     var head = ""
-    while start > m.from and not ends_line(runes[start - 1]) {
+    while start > 0 and not ends_line(around[usize.wrap(start - 1)]) {
         start -= 1
-        if m.at - start > 36 {
+        if is_far(pointer - start, most) {
             head = " ... "
             start += 5
             break
         }
     }
     var tail = ""
-    var end = m.at
-    while end < m.to and not ends_line(runes[end]) {
+    var end = pointer
+    while end < i32.wrap(around.len()) and not ends_line(around[usize.wrap(end)]) {
         end += 1
-        if end - m.at > 36 {
+        if is_far(end - pointer, most) {
             tail = " ... "
             end -= 5
             break
         }
     }
-    var text = String()
+    var text = " ".repeat(usize.wrap(indent.max(0)))
+    text.push_str(head)
     for i in start..end {
-        text.push(runes[i])
+        text.push(around[usize.wrap(i)])
     }
-    let gap = " ".repeat(4 + m.at - start + head.len())
-    return " in 'reader', line {m.line + 1}, column {m.column + 1}:\n    {head}{text}{tail}\n{gap}^"
+    let gap = " ".repeat(usize.wrap((indent + pointer - start + i32.wrap(head.len())).max(0)))
+    return "{text}{tail}\n{gap}^"
+}
+
+/// A place as a `Mark` shows itself.
+pub fn shown_place(name: String, p: Place) -> String {
+    return " in {name}, line {p.line + 1}, column {p.column + 1}:\n{snippet(p.around, p.pointer, 4, 75)}"
+}
+
+/// A `ReaderException` as it shows itself.
+pub fn shown_bad(text: String, point: u32, message: String, name: String, position: i32) -> String {
+    return "unacceptable code point '{text}' (0x{point:X}) {message}\nin \"{name}\", position {position}"
 }
 
 fn marked(runes: List<rune>, fault: Fault, context: str, context_mark: Mark?, problem: String, at: Mark) -> YamlError {
     var out = String()
+    var its = Places { problem: problem.copy(), at: place_of(runes, at) }
     if not context.is_empty() {
         out.push_str("{context}\n")
+        its.context = some(String(context))
     }
     if let m = context_mark {
-        out.push_str("{shown_mark(runes, m)}\n")
+        let began = place_of(runes, m)
+        out.push_str("{shown_place(String(READER), began)}\n")
+        its.began = some(began)
     }
-    out.push_str("{problem}\n{shown_mark(runes, at)}\n")
-    return YamlError { fault: fault, message: out.copy(), shown: out }
+    out.push_str("{problem}\n{shown_place(String(READER), its.at)}\n")
+    return YamlError { fault: fault, message: out.copy(), shown: out, about: some(About.Places(Box(its))) }
 }
 
 pub fn plain_error(message: String) -> YamlError {
@@ -431,8 +487,8 @@ impl Scanner {
         }
         let message = String("special characters are not allowed")
         let bad = self.reader.bad
-        let shown = "unacceptable code point '{bad}' (0x{u32(bad):X}) {message}\nin \"'reader'\", position {self.reader.bad_at}"
-        return YamlError { fault: Fault.Reader, message: message, shown: shown }
+        let shown = shown_bad("{bad}", u32(bad), message, String(READER), i32.wrap(self.reader.bad_at))
+        return YamlError { fault: Fault.Reader, message: message, shown: shown, about: some(About.BadRune(bad, i32.wrap(self.reader.bad_at))) }
     }
 
     fn check(mut self, kinds: List<Kind>) -> bool ! YamlError {
