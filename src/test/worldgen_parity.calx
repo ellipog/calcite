@@ -1,11 +1,12 @@
 /// World generation parity fixes:
-/// 1. `RandomizedIntStateProvider.getState`: when any value in the provider's whole
-///    `min_inclusive..max_inclusive` range is not a value of the target `IntegerProperty`, return
-///    the source state unchanged without sampling `values` (vanilla checks the whole range and
-///    logs an error; it never throws or advances the random source).
+/// 1. `RandomizedIntStateProvider.getState`: where the provider's whole `min_inclusive..max_inclusive`
+///    range has a value above the target `IntegerProperty`'s greatest or the one just below its least,
+///    return the source state unchanged without sampling `values` (vanilla checks the whole range and
+///    logs an error). A range with only values further below fails, as vanilla throws there.
 /// 2. `StatePropertiesPredicate.RangedMatcher` for `matching_fluids`: a map value for `"source"`
 ///    (`{}`, `{"min":"true"}`, `{"max":"false"}`) must match by boolean range, not make the
-///    predicate fail to match every state.
+///    predicate fail to match every state. A bound that isn't a value of the property matches nothing,
+///    and one that isn't a string fails to read.
 /// 3. `FixedPlacement.CODEC`: `positions` wraps `BlockPos.CODEC.listOf()` in
 ///    `ExtraCodecs.nonEmptyList`, so an empty list must fail to read.
 module test.worldgen_parity
@@ -118,6 +119,14 @@ fn state_of(e: Env, ps: Providers, r: Region, rand: mut TapedRandom, p: usize) -
     }
 }
 
+fn fails_with(e: Env, ps: Providers, r: Region, p: usize) -> String {
+    var rand = TapedRandom.new(404i64)
+    return match get_state(e, ps, r, mut rand, p, 8, 10, 8) {
+        ok(s) => "state {s}",
+        err(thrown) => thrown.exception.copy(),
+    }
+}
+
 fn decoded_state(f: Facts, json: str) -> u32 {
     let value = parse(String(json)) ?? panic("state JSON did not parse")
     return match read_state(f, value) {
@@ -127,7 +136,11 @@ fn decoded_state(f: Facts, json: str) -> u32 {
 }
 
 fn pred_matches(e: Env, r: Region, f: Facts, rd: Readers, json: str, x: i32, y: i32, z: i32) -> bool {
-    let value = parse(String(json)) ?? panic("predicate JSON did not parse")
+    return text_matches(e, r, f, rd, String(json), x, y, z)
+}
+
+fn text_matches(e: Env, r: Region, f: Facts, rd: Readers, json: String, x: i32, y: i32, z: i32) -> bool {
+    let value = parse(json) ?? panic("predicate JSON did not parse")
     let pred = match read_pred(f, rd, value) {
         ok(p) => p,
         err(problem) => panic("predicate failed to read: {problem}"),
@@ -170,6 +183,19 @@ fn test_randomized_int_validation(d: Loaded) {
     check(got_range == base, "randomized_int partly unsupported range must leave source state unchanged")
     check(rand.next_int_below(16) == fresh.next_int_below(16), "randomized_int unsupported range must not sample values")
 
+    // -5..0 has the value just below the least, so it's the source state too.
+    let to_zero = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":{"type":"minecraft:uniform","min_inclusive":-5,"max_inclusive":0}}"#)
+    var rand_zero = TapedRandom.new(202i64)
+    var fresh_zero = TapedRandom.new(202i64)
+    check(state_of(e, ps, r, mut rand_zero, to_zero) == base, "randomized_int range up to just below the least must leave source state unchanged")
+    check(rand_zero.next_int_below(16) == fresh_zero.next_int_below(16), "randomized_int range up to just below the least must not sample values")
+
+    // Only values further below: vanilla's check misses them, and setting the property throws.
+    let below = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":-1}"#)
+    check(fails_with(e, ps, r, below) == "IllegalArgumentException", "randomized_int constant -1 must fail")
+    let all_below = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":{"type":"minecraft:uniform","min_inclusive":-5,"max_inclusive":-1}}"#)
+    check(fails_with(e, ps, r, all_below) == "IllegalArgumentException", "randomized_int range far below the least must fail")
+
     // A supported range still samples and sets the property.
     let good = provider_index(mut ps, d, f, rd, #"{"type":"minecraft:randomized_int","source":{"id":"minecraft:oak_leaves","properties":{"distance":"3","persistent":"false","waterlogged":"false"}},"property":"distance","values":5}"#)
     var rand_good = TapedRandom.new(303i64)
@@ -211,6 +237,43 @@ fn test_matching_fluids_source_range(d: Loaded) {
     let contradictory = #"{"type":"minecraft:matching_fluids","fluids":"minecraft:water","state":{"source":{"min":"true","max":"false"}}}"#
     check(not pred_matches(e, r, f, rd, contradictory, 4, 10, 4), "contradictory source range must not match source")
     check(not pred_matches(e, r, f, rd, contradictory, 5, 10, 4), "contradictory source range must not match flowing")
+
+    // The source has level 8 and the flowing water beside it 7. A bound that isn't a level matches
+    // neither, even where every level is on its right side. A JSON null is no bound.
+    for (state, still, moving) in [
+        (#"{"level":"8"}"#, true, false),
+        (#"{"level":{"max":"7"}}"#, false, true),
+        (#"{"level":{"min":"+1","max":"8"}}"#, true, true),
+        (#"{"level":{"max":"9"}}"#, false, false),
+        (#"{"level":{"min":"0"}}"#, false, false),
+        (#"{"level":{"min":null}}"#, true, true),
+        (#"{"source":{"min":null}}"#, true, true),
+        (#"{"source":{"min":"yes"}}"#, false, false),
+        (#"{"source":{"min":"false","max":"true"}}"#, true, true),
+        (#"{"falling":{}}"#, false, false),
+    ] {
+        let json = "\{\"type\":\"minecraft:matching_fluids\",\"fluids\":\"minecraft:water\",\"state\":{state}\}"
+        check(text_matches(e, r, f, rd, json, 4, 10, 4) == still, "{state} on source water")
+        check(text_matches(e, r, f, rd, json, 5, 10, 4) == moving, "{state} on flowing water")
+    }
+
+    // Values and bounds are strings.
+    for state in [
+        #"{"source":true}"#,
+        #"{"source":[]}"#,
+        #"{"source":null}"#,
+        #"{"source":{"min":true}}"#,
+        #"{"level":8}"#,
+        #"{"level":{"max":8}}"#,
+        #"{"falling":true}"#,
+    ] {
+        let json = "\{\"type\":\"minecraft:matching_fluids\",\"fluids\":\"minecraft:water\",\"state\":{state}\}"
+        let value = parse(json) ?? panic("predicate JSON did not parse")
+        match read_pred(f, rd, value) {
+            ok(_) => panic("{state} must fail to read"),
+            err(_) => {},
+        }
+    }
 }
 
 fn test_fixed_placement_non_empty(d: Loaded) {

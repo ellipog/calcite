@@ -4,6 +4,7 @@
 /// `RegistryCodecs.holderSet` reads them.
 module worldgen.predicates
 
+import java.number.{parse_int}
 import json.tree.{Json, Member, as_string}
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
@@ -308,6 +309,43 @@ pub struct Readers {
     pub biomes: Registry
 }
 
+// The least and the greatest value `StatePropertiesPredicate`'s matcher `value` allows a property. A
+// string allows only the value it names, and a map those from its `min` to its `max`, where a bound it
+// leaves out is `none`. `named` gives the value of a name. Where a name isn't one of the property's, no
+// state matches, and this is `none` instead of the two. It fails where a value or a bound isn't a string.
+fn allowed_values(value: Json, named: fn(String) -> i32?) -> (i32?, i32?)? ! String {
+    if let text = as_string(value) {
+        let only = named(text) else return none
+        return some((some(only), some(only)))
+    }
+    let range = try map_of(value)
+    var bounds: List<i32?> = []
+    var all_named = true
+    for key in ["min", "max"] {
+        var bound: i32? = none
+        if let v = field(range, key) {
+            let text = as_string(v) else fail "Not a string: {v}"
+            bound = named(text)
+            all_named = all_named and bound != none
+        }
+        bounds.push(bound)
+    }
+    return if all_named { some((bounds[0], bounds[1])) } else { none }
+}
+
+// The value of a fluid state's `source` named `text`, 0 for `false` and 1 for `true`.
+fn source_named(text: String) -> i32? {
+    return if text == "true" { some(1) } else if text == "false" { some(0) } else { none }
+}
+
+// The value of a fluid state's `level` named `text`, from 1 to 8, as `Integer.parseInt` reads it.
+fn level_named(text: String) -> i32? {
+    return match parse_int(text, 10) {
+        ok(v) => if v >= 1 and v <= 8 { some(v) } else { none },
+        err(_) => none,
+    }
+}
+
 /// `BlockPredicate.CODEC`.
 pub fn read_pred(facts: Facts, rd: Readers, value: Json) -> Pred ! String {
     let m = try map_of(value)
@@ -336,94 +374,31 @@ pub fn read_pred(facts: Facts, rd: Readers, value: Json) -> Pred ! String {
                 has_state = true
                 for prop in props {
                     if prop.key == "source" {
-                        if let text = as_string(prop.value) {
-                            if text == "true" {
-                                source = some(true)
-                            } else if text == "false" {
-                                source = some(false)
-                            } else {
+                        // `false`, flowing, comes before `true`, so only `true` as the least value or
+                        // `false` as the greatest rules one out.
+                        if let (least, greatest) = try allowed_values(prop.value, source_named) {
+                            let flowing_too = least != some(1)
+                            let still_too = greatest != some(0)
+                            if not flowing_too and not still_too {
                                 bad_state = true
+                            } else if not flowing_too {
+                                source = some(true)
+                            } else if not still_too {
+                                source = some(false)
                             }
                         } else {
-                            // `StatePropertiesPredicate.RangedMatcher` on the boolean `source`
-                            // property: false sorts before true, so min=true allows only true,
-                            // max=false allows only false, and a contradictory range allows none.
-                            match map_of(prop.value) {
-                                ok(rm) => {
-                                    var min_true = false
-                                    var max_false = false
-                                    var ok_range = true
-                                    if let lo_v = field(rm, "min") {
-                                        if let lo_s = as_string(lo_v) {
-                                            if lo_s == "true" {
-                                                min_true = true
-                                            } else if lo_s != "false" {
-                                                ok_range = false
-                                            }
-                                        } else {
-                                            ok_range = false
-                                        }
-                                    }
-                                    if let hi_v = field(rm, "max") {
-                                        if let hi_s = as_string(hi_v) {
-                                            if hi_s == "false" {
-                                                max_false = true
-                                            } else if hi_s != "true" {
-                                                ok_range = false
-                                            }
-                                        } else {
-                                            ok_range = false
-                                        }
-                                    }
-                                    if not ok_range or (min_true and max_false) {
-                                        bad_state = true
-                                    } else if min_true {
-                                        source = some(true)
-                                    } else if max_false {
-                                        source = some(false)
-                                    }
-                                },
-                                err(_) => bad_state = true,
-                            }
+                            bad_state = true
                         }
                     } else if prop.key == "level" {
-                        if let text = as_string(prop.value) {
-                            if let lvl = i32.parse(text) {
-                                min_level = some(lvl)
-                                max_level = some(lvl)
-                            } else {
-                                bad_state = true
-                            }
+                        if let (least, greatest) = try allowed_values(prop.value, level_named) {
+                            min_level = least
+                            max_level = greatest
                         } else {
-                            match map_of(prop.value) {
-                                ok(rm) => {
-                                    if let lo_v = field(rm, "min") {
-                                        if let lo_s = as_string(lo_v) {
-                                            if let lo = i32.parse(lo_s) {
-                                                min_level = some(lo)
-                                            } else {
-                                                bad_state = true
-                                            }
-                                        } else {
-                                            bad_state = true
-                                        }
-                                    }
-                                    if let hi_v = field(rm, "max") {
-                                        if let hi_s = as_string(hi_v) {
-                                            if let hi = i32.parse(hi_s) {
-                                                max_level = some(hi)
-                                            } else {
-                                                bad_state = true
-                                            }
-                                        } else {
-                                            bad_state = true
-                                        }
-                                    }
-                                },
-                                err(_) => bad_state = true,
-                            }
+                            bad_state = true
                         }
                     } else {
+                        // No fluid has another property, but its matcher has to read.
+                        _ = try allowed_values(prop.value, level_named)
                         bad_state = true
                     }
                 }
