@@ -1,0 +1,251 @@
+/// Checks the block entities of the first chunks a server reads are loaded by their types, as those
+/// of any later chunk are (CAL-2794). A server that has had no chunk has neither its block facts nor
+/// its commands' item codecs, so the chunk its first player joins by can come before both.
+///
+/// The world's chunk `(80, 0)` was saved with a chest that has an item in a slot it doesn't have,
+/// which vanilla drops as it loads it, and a barrel marked `keepPacked`, which is made real once the
+/// chunk ticks and is saved without the mark.
+///
+/// - `joined`: the same in chunk `(0, 0)`. The server ticks with no chunk, then a player joins there,
+///   before anything needed the commands.
+/// - `forced`: the chunk is full before the server's first tick, so before the level has its block
+///   facts.
+/// - `biomes`: as `forced`, and its biomes are filled before the first tick too, as a function run as
+///   the server starts does, so the level has the chunk as its own copy when it's given the facts.
+/// - `reloaded`: the chunk is read after a `/reload` that added an item tag, before anything needs the
+///   new commands. The chest's odd item is a pickaxe repaired with that tag's items, which it keeps.
+module test.first_chunk_block_entities
+
+import nbt.tag.{Tag}
+import pack.repository.{Setup as PackSetup}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, write_text}
+import std.net.{Net}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.region.{Compression, RegionFile}
+import storage.regions.{encode_tag, read_root}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, stopped}
+import world.modes.{Difficulty, GameType}
+import world.pos.{ChunkPos}
+
+const HOME: ChunkPos = ChunkPos { x: 0, z: 0 }
+const AWAY: ChunkPos = ChunkPos { x: 80, z: 0 }
+
+const PACK: str = #"{"pack":{"description":"cal2794","min_format":129,"max_format":129}}"#
+const TAG: str = #"{"values":["minecraft:stone"]}"#
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("first_chunk_block_entities: {what}")
+    }
+}
+
+fn chest(at: ChunkPos) -> String {
+    return "{at.x * 16 + 1} -60 1"
+}
+
+fn barrel(at: ChunkPos) -> String {
+    return "{at.x * 16 + 3} -60 1"
+}
+
+fn opened(v: Vanilla, rsa: RsaKey, folder: String, fresh: bool) -> Rig {
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, folder, fresh)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn region_of(folder: String, at: ChunkPos) -> RegionFile {
+    let regions = "{folder}/dim0/region"
+    var lines = List<Entry>()
+    return RegionFile.open("{regions}/r.{at.x >> 5}.{at.z >> 5}.mca", regions.copy(), mut lines)!
+}
+
+// The root of the chunk at `at` as its region file in `folder` has it.
+fn saved_chunk(folder: String, at: ChunkPos) -> JavaHashMap<String, Tag> {
+    var lines = List<Entry>()
+    var region = region_of(folder, at)
+    let read = region.read(at, mut lines)!
+    region.close()!
+    let bytes = read ?? panic("first_chunk_block_entities: the chunk isn't on the disk")
+    let Tag.Compound(fields) = read_root(bytes)! else panic("first_chunk_block_entities: the chunk isn't a compound")
+    return fields.copy()
+}
+
+fn block_entities(root: JavaHashMap<String, Tag>) -> List<JavaHashMap<String, Tag>> {
+    var out = List<JavaHashMap<String, Tag>>()
+    let Tag.List(all) = root["block_entities"].copy() else return out
+    for t in all {
+        if let Tag.Compound(m) = t {
+            out.push(m.copy())
+        }
+    }
+    return out
+}
+
+// One `item` in the slot `slot`.
+fn stack(item: str, slot: i32) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("id"), Tag.Str(String(item)))
+    out.insert(String("count"), Tag.Int(1))
+    out.insert(String("Slot"), Tag.Byte(i8.wrap(slot)))
+    return out
+}
+
+// A world with the chest and the barrel in the chunk at `at`, saved, and its chunk written again
+// with `odd` in the chest too and the barrel marked `keepPacked`.
+fn write_world(v: Vanilla, rsa: RsaKey, folder: String, at: ChunkPos, odd: JavaHashMap<String, Tag>) {
+    if is_dir(folder) {
+        remove_dir_all(folder)!
+    }
+    var rig = opened(v, rsa, folder.copy(), true)
+    rig.console("forceload add {at.x * 16} {at.z * 16}")
+    rig.tick_n(5)
+    rig.console("setblock {chest(at)} chest\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}")
+    rig.console("setblock {barrel(at)} barrel\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:5\}]\}")
+    rig.tick_n(2)
+    rig.console("forceload remove {at.x * 16} {at.z * 16}")
+    rig.tick_n(1)
+    stopped(mut rig)
+    var root = saved_chunk(folder.copy(), at)
+    var changed = List<Tag>()
+    for m in block_entities(root) {
+        var copy = m.copy()
+        if m["id"] == Tag.Str(String("minecraft:chest")) {
+            let Tag.List(items) = m["Items"].copy() else panic("the chest was saved without its items")
+            var more = items.copy()
+            more.push(Tag.Compound(odd.copy()))
+            copy.insert(String("Items"), Tag.List(more))
+        } else {
+            copy.insert(String("keepPacked"), Tag.Byte(1))
+        }
+        changed.push(Tag.Compound(copy))
+    }
+    check(changed.len() == 2, "the world was saved with {changed.len()} block entities, not two")
+    root.insert(String("block_entities"), Tag.List(changed))
+    var lines = List<Entry>()
+    var region = region_of(folder, at)
+    region.write([(at, encode_tag(Tag.Compound(root), Compression.Deflate))], 0, true, mut lines)!
+    region.close()!
+    check(lines.is_empty(), "writing the region file again said {lines.len()} lines")
+}
+
+// The server in `rig` has the chest without the dirt it can't hold and the barrel made real, and
+// saves both so.
+fn check_loaded(rig: mut Rig, folder: String, at: ChunkPos, what: str) {
+    let read = answer(mut rig, "data get block {chest(at)} Items")
+    check(read.contains("minecraft:stone") and not read.contains("minecraft:dirt"), "{what}: the chest was loaded with {read}")
+    let kept = answer(mut rig, "data get block {barrel(at)} Items")
+    check(kept.contains("minecraft:diamond"), "{what}: the barrel was loaded with {kept}")
+    check(rig.server.waiting_for_test(0, at) == 0, "{what}: the barrel still waits to be made real")
+    // Something changed in the chunk, so it's saved again.
+    let set = answer(mut rig, "setblock {at.x * 16 + 8} -50 8 emerald_block")
+    check(set.contains("Changed the block"), "{what}: the block wasn't set: {set}")
+    stopped(mut rig)
+    let saved = block_entities(saved_chunk(folder.copy(), at))
+    check(saved.len() == 2, "{what}: the chunk was saved with {saved.len()} block entities, not two")
+    for m in saved {
+        let text = "{Tag.Compound(m.copy())}"
+        check(not text.contains("minecraft:dirt"), "{what}: the chest was saved with what it can't hold: {text}")
+        check(not m.contains("keepPacked") or m["keepPacked"] == Tag.Byte(0), "{what}: a block entity was saved as one that waits: {text}")
+    }
+    remove_dir_all(folder)!
+    println("ok {what}")
+}
+
+fn until_full(rig: mut Rig, at: ChunkPos, what: str) {
+    for _ in 0..2000 {
+        if rig.server.chunk_full_for_test(0, at.x, at.z) {
+            return
+        }
+        rig.wait_step()
+    }
+    check(false, "{what}: the chunk was never full")
+}
+
+fn joined(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/first-chunk-joined"
+    write_world(v, rsa, folder.copy(), HOME, stack("minecraft:dirt", 40))
+    var rig = opened(v, rsa, folder.copy(), false)
+    rig.tick_n(3)
+    _ = rig.join(String("Alex"))
+    rig.tick_n(3)
+    check_loaded(mut rig, folder, HOME, "joined")
+}
+
+// With `biomes`, the chunk's are filled before the first tick.
+fn forced(v: Vanilla, rsa: RsaKey, biomes: bool) {
+    let what = if biomes { "biomes" } else { "forced" }
+    let folder = "{WORLDS}/first-chunk-{what}"
+    write_world(v, rsa, folder.copy(), AWAY, stack("minecraft:dirt", 40))
+    var rig = opened(v, rsa, folder.copy(), false)
+    rig.console("forceload add {AWAY.x * 16} 0")
+    until_full(mut rig, AWAY, what)
+    if biomes {
+        let x = AWAY.x * 16
+        let filled = answer(mut rig, "fillbiome {x} -64 0 {x + 15} -49 15 minecraft:desert")
+        check(filled.contains("et"), "{what}: the biomes weren't filled: {filled}")
+    }
+    rig.tick_n(3)
+    check_loaded(mut rig, folder, AWAY, what)
+}
+
+fn reloaded(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/first-chunk-reloaded"
+    let packs = "{WORLDS}/first-chunk-reloaded-packs"
+    if is_dir(packs) {
+        remove_dir_all(packs)!
+    }
+    make_dir_all(packs.copy())!
+    var repair = JavaHashMap<String, Tag>()
+    repair.insert(String("items"), Tag.Str(String("#cal2794:new")))
+    var components = JavaHashMap<String, Tag>()
+    components.insert(String("minecraft:repairable"), Tag.Compound(repair))
+    var pickaxe = stack("minecraft:iron_pickaxe", 5)
+    pickaxe.insert(String("components"), Tag.Compound(components))
+    write_world(v, rsa, folder.copy(), AWAY, pickaxe)
+
+    var with_packs = v.copy()
+    let on = DataPacks { enabled: [String("vanilla")], disabled: [] }
+    with_packs.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: on.copy() })
+    with_packs.world.allow = some(AllowList.nothing())
+    var rig = opened(with_packs, rsa, folder.copy(), false)
+    _ = rig.join(String("Alex"))
+    let data = LevelData.new_world(String("first"), GameType.Creative, Difficulty.Normal, false, on, VANILLA_FEATURES)
+    rig.server.set_level(some(data), String("first"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.tick_n(3)
+    make_dir_all("{packs}/new/data/cal2794/tags/item")!
+    write_text("{packs}/new/pack.mcmeta", PACK)!
+    write_text("{packs}/new/data/cal2794/tags/item/new.json", TAG)!
+    // One right after the other, so the chunk's taken in after the reload.
+    rig.server.rcon("forceload add {AWAY.x * 16} 0")
+    rig.server.rcon(String("reload"))
+    check(not rig.server.chunk_full_for_test(0, AWAY.x, AWAY.z), String("reloaded: the chunk was there before the reload"))
+    for _ in 0..200 {
+        rig.tick_step()
+        if rig.server.chunk_full_for_test(0, AWAY.x, AWAY.z) {
+            break
+        }
+    }
+    let listed = answer(mut rig, String("datapack list enabled"))
+    check(listed.contains("file/new"), "reloaded: the new pack isn't on: {listed}")
+    let read = answer(mut rig, "data get block {chest(AWAY)} Items")
+    check(read.contains("#cal2794:new"), "reloaded: the chest was loaded with {read}")
+    stopped(mut rig)
+    remove_dir_all(folder)!
+    remove_dir_all(packs)!
+    println("ok reloaded")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    joined(v, rsa)
+    forced(v, rsa, false)
+    forced(v, rsa, true)
+    reloaded(v, rsa)
+    println("ok")
+}
