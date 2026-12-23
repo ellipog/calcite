@@ -77,7 +77,7 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 | 呼び出し | 権限 | 機能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 `connection_player` に権限は必要ありません。プロトコル変換プラグインが使う接続とフレームの各呼び出しに必要な権限は、[リファレンス](../../../../../docs/plugins/api/net.md)（英語）にあります。
 
@@ -194,6 +194,9 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 | `custom_payload_channel()` | 受信したペイロードの完全なチャンネル名を取得します。数値の宛先とバイト列は変わりません。 | 自分のチャンネルのネットワークメッセージ以外では `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
 | `connection_player(connection)` | プレイ中の現在の接続のプレイヤー（ペイロードを送ったプレイヤーなど）を返します。 | プレイ以外では `wrong_phase`。別の接続には `stale_handle`。 |
+| `channel_open(channel)` | Bukkit のプラグインメッセージのように、プレイ中のチャンネルをいつでも開きます。同じチャンネルをいくつのプラグインでも開けます。クライアントに知らせ、クライアントが送ったものはプレイヤーのリージョンで `"client_payload"` を発火します。無効化または再読み込みされたプラグインはチャンネルを手放します。 | ID ではない名前では `bad_argument`。読み込み時にプラグインが登録したチャンネル、`minecraft:register`、`minecraft:unregister`、`velocity:player_info` では `conflict`。 |
+| `channel_close(channel)` | プラグインが開いたチャンネルを手放します。誰も開いていなくなると、クライアントに知らせます。 | `channel_open` と同じ。 |
+| `player_send_payload(player, channel, payload)` | プラグインが開いたチャンネルで、呼び出しが終わったあとにプレイヤーへペイロードを送ります。クライアントがチャンネルを知らせていなければ破棄されます。 | 1 MiB を超えると `bad_argument`。退出したプレイヤーでは `stale_handle`。 |
 
 リージョンやグローバルインスタンスからの場合、成功はペイロードがキューに入ったことを意味します。ネットワークは呼び出しの後にそれを送るか、接続がなくなっている、接続の状態でチャンネルが開いていない、またはプレイ中にクライアントがチャンネルを通知していない場合は破棄します。これらの呼び出しには接続の有効なハンドルが必要で、オンラインのプレイヤーについては `player_connection` がそれを返します。現在の接続を表すハンドルはそこでは `stale_handle` で失敗します。
 

@@ -263,6 +263,10 @@ extern "C" {
 #define CALCITE_V1_WORLD_OPEN_STATE_PENDING 0u
 #define CALCITE_V1_WORLD_OPEN_STATE_READY 1u
 #define CALCITE_V1_WORLD_OPEN_STATE_FAILED 2u
+#define CALCITE_V1_ACCESS_LIST_OPERATORS 0u
+#define CALCITE_V1_ACCESS_LIST_WHITELIST 1u
+#define CALCITE_V1_ACCESS_LIST_BANS 2u
+#define CALCITE_V1_ACCESS_LIST_IP_BANS 3u
 #define CALCITE_V1_VIRTUAL_KIND_FAKE_BLOCK 0u
 #define CALCITE_V1_VIRTUAL_KIND_FAKE_ENTITY 1u
 #define CALCITE_V1_VIRTUAL_KIND_HOLOGRAM 2u
@@ -528,6 +532,12 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 #define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
+#define CALCITE_V1_EVENT_CLIENT_PAYLOAD 100u
+#define CALCITE_V1_EVENT_CLIENT_CHANNELS 101u
+#define CALCITE_V1_EVENT_UNKNOWN_COMMAND 102u
+#define CALCITE_V1_EVENT_COMMANDS_SENT 103u
+#define CALCITE_V1_EVENT_CLIENT_OPTIONS 104u
+#define CALCITE_V1_EVENT_BUCKET_USE 105u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -1561,7 +1571,18 @@ typedef struct CalciteHostV1 {
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
-    void* reserved_304[21];
+    int32_t (*channel_open)(void* host, uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+    int32_t (*channel_close)(void* host, uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+    int32_t (*player_send_payload)(void* host, uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+    int32_t (*player_set_permissions)(void* host, uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+    int32_t (*scoreboard_read)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*scoreboard_change)(void* host, uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*access_read)(void* host, uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*access_change)(void* host, uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+    int32_t (*server_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_set_setting)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+    int32_t (*players_known)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_315[10];
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -1678,7 +1699,10 @@ CALCITE_V1_IMPORT("player_teleport") int32_t calcite_v1_player_teleport(uint64_t
 CALCITE_V1_IMPORT("player_game_mode") int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Changes a player's game mode, as `/gamemode` does. (ID 34) */
 CALCITE_V1_IMPORT("player_set_game_mode") int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
-/* Disconnects a player with a reason. Not in the host yet: it returns `unsupported`. (ID 35) */
+/* Disconnects a player with a reason, as `/kick` does. Once the call is over `player_kick` fires,
+ * and its handlers can change the reason or keep the player. `denied` in a handler of that event.
+ * In the net scope it takes any player who's online. (ID 35)
+ */
 CALCITE_V1_IMPORT("player_kick") int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
 /* The language a player's client is set to. (ID 36) */
 CALCITE_V1_IMPORT("player_locale") int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -2496,7 +2520,12 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
  * the client connected), `typed_host` (String, what the player typed, which differs from `host`
  * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
- * `port` (Int), `peer_ip` (String) and `peer_port` (Int). (ID 212)
+ * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.21, `channels` (List of
+ * String), the custom payload channels the client announced, and `options` (Compound), the
+ * client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`,
+ * `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand`
+ * (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles`
+ * (String: `all`, `decreased` or `minimal`). (ID 212)
  */
 CALCITE_V1_IMPORT("connection_info") int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet
@@ -3023,6 +3052,62 @@ CALCITE_V1_IMPORT("command_remove") int32_t calcite_v1_command_remove(uint64_t c
  * server that enforces signatures. (ID 303)
  */
 CALCITE_V1_IMPORT("player_run_command") int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+/* Opens a custom payload channel in play, at any time, once the call is over. Unlike one from
+ * `channel_register`, any number of plugins can have it open. Clients are told of it in
+ * `minecraft:register`, those in the game now and those who join, and what they send on it fires
+ * `client_payload`. A plugin that's disabled or reloaded lets go of its channels. `conflict` for a
+ * channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and
+ * Velocity's. (ID 304)
+ */
+CALCITE_V1_IMPORT("channel_open") int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+/* Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin has
+ * it open. One it hasn't open changes nothing. (ID 305)
+ */
+CALCITE_V1_IMPORT("channel_close") int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+/* Sends a player a custom payload on a channel the plugin opened with `channel_open`, once the
+ * call is over. It's dropped if the client hasn't announced the channel, as `connection_info`
+ * says, or the plugin hasn't it open by then. (ID 306)
+ */
+CALCITE_V1_IMPORT("player_send_payload") int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+/* Gives a player permission nodes or takes them from them, whatever their level, the nodes'
+ * defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all
+ * the plugin says of that player from now on: an empty compound takes back what it said before.
+ * Where several plugins say something of one node, the last one to call decides. It holds until
+ * the player leaves or the plugin is disabled or reloaded. (ID 307)
+ */
+CALCITE_V1_IMPORT("player_set_permissions") int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+/* The world's scoreboard as it is now, without what this call has asked to change: the NBT
+ * compound the game saves it as, with `Objectives`, `PlayerScores`, `DisplaySlots` and `Teams`,
+ * each left out while it's empty. (ID 308)
+ */
+CALCITE_V1_IMPORT("scoreboard_read") int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Changes the world's scoreboard once the call is over, in the order given, as `/scoreboard` and
+ * `/team` do but without a word to anybody. A change that can't be made, such as a score of an
+ * objective there isn't, is left out. (ID 309)
+ */
+CALCITE_V1_IMPORT("scoreboard_change") int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+/* One of the lists that say who may join and what they may do, without what this call has asked to
+ * change. (ID 310)
+ */
+CALCITE_V1_IMPORT("access_read") int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+/* Changes one of those lists once the call is over, and saves it. Nobody's told, and nobody who's
+ * here is disconnected: `player_kick` does that. (ID 311)
+ */
+CALCITE_V1_IMPORT("access_change") int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+/* The settings the server runs with now, by their names in `server.properties`. A command or the
+ * management API may have changed one since the server started. (ID 312)
+ */
+CALCITE_V1_IMPORT("server_settings") int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Changes a setting and what it does once the call is over, and writes it to `server.properties`,
+ * as the management API does. `not_found` for one that can't be changed while the server runs, and
+ * `bad_argument` for a value it can't have. (ID 313)
+ */
+CALCITE_V1_IMPORT("server_set_setting") int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+/* Everybody with saved data on this server, online or not. It reads the names of the files, so
+ * it's for a list somebody asked for and not for every tick. A player who's here for the first
+ * time isn't in it until they're saved. (ID 314)
+ */
+CALCITE_V1_IMPORT("players_known") int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */

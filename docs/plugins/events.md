@@ -210,7 +210,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_join"` | no | `player`, `message`*? |
 | `"hot_restart_adopt"` | no | `player`, `how` |
 | `"player_quit"` | no | `player`, `message`*? |
-| `"player_kick"` | yes | `player`, `reason`* |
+| `"player_kick"` | yes | `player`, `reason`*, `by_plugin` |
 | `"player_transfer"` | yes | `player`, `host`*, `port`* |
 | `"player_move"` | yes | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | yes | `player`, `from`, `to`, `cause` |
@@ -221,6 +221,8 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_death"` | no | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | yes | `player`?, `command`*, `rcon`? |
+| `"unknown_command"` | no | `player`?, `command`, `message`*?, `rcon`? |
+| `"commands_sent"` | no | `player`, `commands`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand` |
 | `"player_attack_entity"` | yes | `player`, `entity` |
@@ -228,7 +230,11 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_experience_gain"` | yes | `player`, `amount`*, `reason` |
 | `"player_level_change"` | no | `player`, `old_level`, `new_level` |
 | `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"bucket_use"` | yes | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
+| `"client_payload"` | no | `player`, `channel`, `payload` |
+| `"client_channels"` | no | `player`, `channels`, `added` |
+| `"client_options"` | no | `player`, `options`, `before` |
 | `"player_slot_change"` | yes | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | no | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -236,7 +242,7 @@ A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"pla
 
 Each `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` and `"hot_restart_adopt"` handler gets its own full tick budget. It is charged only to that player and is not skipped when the player's share is spent. A handler that exceeds its own limit can still fault the plugin.
 
-`"player_kick"` fires once per online target of `/kick` before disconnection. Cancelling keeps that player online and excludes them from the command result. An edited `reason` appears both on the disconnect screen and in command feedback. Bans, protocol errors, management disconnects and lost connections do not fire this event.
+`"player_kick"` fires once per online target of `/kick` before disconnection, and for a plugin's `player_kick` once its call is over, with `by_plugin` set. Cancelling keeps that player online and excludes them from the command result. An edited `reason` appears both on the disconnect screen and in command feedback. Bans, protocol errors, management disconnects and lost connections do not fire this event.
 
 `"player_transfer"` fires before `/transfer` or a plugin's `player_transfer` call sends a player to another server. Cancelling it keeps the player here, and `/transfer` doesn't count them. A handler can change `host` and `port`; an empty host, or a port outside 1 to 65535, keeps the one before. A hot restart's own transfers don't fire it.
 
@@ -566,4 +572,4 @@ A plugin hears `"plugin_enabled"` for other plugins that finish loading after it
 
 A committed reload sends `"plugin_disabled"` with `reason` set to `reload`, then `"plugin_enabled"`. A refused load or replacement produces no enable or reload notification. When a failure disables a plugin, observers hear `budget` for a time or fuel limit and `faults` for a panic or failed status. The host delivers these outside the failed call, at the next tick or before a reload or shutdown. A listener failure waits until the current notification finishes. Final shutdown runs in reverse order and reports `unload` only to listeners still running. A reversible handoff sends no unload notifications.
 
-Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"trade_select"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. The server doesn't fire the other events yet.
+Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_use"`, `"chunk_load"`, `"chunk_unload"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"trade_select"`, `"unknown_command"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. The server doesn't fire the other events yet.

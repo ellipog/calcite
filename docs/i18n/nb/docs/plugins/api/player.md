@@ -195,7 +195,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_kick
 
-Kobler fra en spiller med en begrunnelse. Finnes ikke i hosten ennå, så kallet gir `unsupported`.
+Kobler fra en spiller med en begrunnelse, slik `/kick` gjør. Når kallet er over, utløses `player_kick`, og behandlerne kan endre begrunnelsen eller la spilleren bli. `denied` i en behandler for den hendelsen. I nettomfanget tar den en hvilken som helst spiller som er pålogget.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1215,6 +1215,20 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Tonehøyde, 1 for normal. |
 
 Returnerer 0 når kallet lykkes.
+
+## players_known
+
+Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser navnene på filene, så det er for en liste noen har bedt om, og ikke for hvert tick. En spiller som er her for første gang, er ikke med før vedkommende er lagret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-liste med samlinger som har `uuid` og `seen`, når de sist ble lagret, i millisekunder siden 1970.
 
 ## player_select_slot
 

@@ -91,7 +91,7 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_show_experience(player, level, progress)` | Mostra outro nível e outra barra apenas no cliente do jogador, como uma contagem regressiva. A experiência dele não muda. Permanece até o próximo envio da experiência real. Mostre o que `player_experience` lê para restaurá-la. | `bad_argument` para um nível negativo ou um progresso fora de 0 a 1. |
 | `player_merchant_reset(player)` | Gera novas ofertas para o aldeão cujo menu de troca o jogador tem aberto, como o vanilla gera as primeiras ofertas de um aldeão pela profissão e pelo nível, e as mostra ao jogador com os preços. Aplicado quando a chamada retorna, se o menu ainda estiver aberto. Precisa de `world_write`. Quais aldeões podem ser reiniciados é decisão do plugin: leia `player_merchant` antes. | `not_found` quando não há menu de troca aberto. `bad_argument` para o de um vendedor ambulante. |
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
-| `player_kick(player, reason)` | Desconecta o jogador com um motivo. | `unsupported`. |
+| `player_kick(player, reason)` | Desconecta o jogador com um motivo, como faz `/kick`. `"player_kick"` dispara quando a chamada termina e pode mudar o motivo ou manter o jogador. | `denied` em um manipulador desse evento. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
 | `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 | `connection_player(connection)` | O inverso, na thread de rede: o jogador na conexão de que trata a chamada atual, como quem enviou um payload personalizado. | `wrong_phase` fora de uma chamada de rede, ou antes de a conexão estar em jogo. |
@@ -100,7 +100,6 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 
 Um teleporte dispara `"player_teleport"` com sua `cause`: um comando, uma pérola do Ender, uma fruta do coro, um portal ou um plugin.
 
-Ainda não estão no host: `player_kick`. Ela retorna `unsupported`.
 
 ## Banimentos de jogadores {#player-bans}
 
@@ -159,6 +158,33 @@ Estas funcionam em uma região ou na instância global, com qualquer jogador onl
 | `player_clear_op_level(player)` | Remove o nível de operador do plugin, voltando ao nível salvo do jogador. Exige `session_op`. | `stale_handle`. |
 
 `session_op` é concedida quando o manifesto a pede, a menos que o operador a negue. Com `require-trusted-plugins=true`, ela precisa de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
+
+## O placar, as listas e as configurações {#the-scoreboard-the-lists-and-the-settings}
+
+Elas precisam de um manifesto com a API 1.21. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
+
+| Chamada | O que faz | Erros possíveis |
+| --- | --- | --- |
+| `scoreboard_read()` | O placar do mundo como o NBT que o jogo salva: `Objectives`, `PlayerScores`, `DisplaySlots` e `Teams`. Só para um plugin com `whole_world`. | `wrong_phase` para os outros. |
+| `scoreboard_change(changes)` | Faz uma lista de mudanças em ordem, sem dizer nada no chat. Cada uma é um composto com um `op` da tabela abaixo. Precisa de `world_write`. | `bad_layout` se não for uma lista de compostos. |
+| `access_read(list)` | Os operadores, a lista de permissões, os banimentos de jogadores ou os de IP, conforme `AccessList`. Precisa de `moderation`. | `bad_argument` para outra lista. |
+| `access_change(list, entry, add)` | Adiciona uma entrada, sobre a que houver, ou a remove, e salva a lista. `uuid`, ou `ip`, diz de quem é. Ninguém é avisado nem desconectado. Precisa de `moderation`. | `bad_argument` sem um `uuid` ou `ip` válido. |
+| `server_settings()` | As configurações com que o servidor funciona agora, pelos nomes em `server.properties`. | |
+| `server_set_setting(name, value)` | Muda uma configuração e a grava em `server.properties`. Precisa de `console`. | `not_found` para uma que exige reinício. `bad_argument` para um valor que ela não pode ter. |
+
+O que não está em uma mudança fica como está, e um objetivo ou uma equipe que não existe é criado. Um composto vazio tira um `format` ou o `display_name` de uma pontuação.
+
+| `op` | Campos |
+| --- | --- |
+| `objective` | `name`, `criteria` para um novo, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, como `sidebar`, e `objective`, vazio para não mostrar nenhum |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, e `locked` 0 para destravar um trigger |
+| `reset` | `holder`, e `objective`, vazio para todos |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` de 0 a 15 ou -1 para nenhuma, `friendly_fire`, `see_friendly_invisibles`, e `name_tags`, `death_messages` e `collision` como o jogo os numera, 0 para sempre e 1 para nunca |
+| `remove_team` | `name` |
+| `join` | `holder`, e o `name` da equipe |
+| `leave` | `holder` |
 
 ## Títulos, alimento e livros {#titles-food-and-books}
 

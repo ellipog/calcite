@@ -124,6 +124,7 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `entity_world` | Världen en entitet är i. Finns även i regionomfånget. | `stale_handle` |
 | `entity_by_uuid` | En inläst entitet, eller en onlinespelares, efter dess UUID. Bara i serveromfånget. | `not_found` |
 | `player_has_played` | Om en spelare har varit på servern förut. Bara i serveromfånget. | |
+| `players_known` | Alla med sparade data på servern, och när de senast sparades. Anropet läser filernas namn, så inte varje tick. Bara i serveromfånget. | |
 | `chunk_load` | Läser in en chunk innan anropet returnerar, och skapar den om den inte finns. Servern väntar på den, utan att det räknas mot pluginets budgetar. 0 när den inte kan vänta, till exempel mitt i en entitets tick, eller när ticken har väntat 15 sekunder på pluginernas [filer](data-and-config.md) och chunkar. Chunken kan finnas där i en senare tick. Kräver `world_write`. Bara i serveromfånget. | `stale_handle` för en värld som inte är inläst. `bad_argument` bortom världens kant. `unsupported` i en native plugin, för en chunk som inte är inläst. |
 | `world_uuid` | En världs eget UUID, detsamma efter en omstart. Det kommer från Bukkits `uid.dat` i världens mapp när filen finns. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. `stale_handle` |
 | `player_op_level` | En operatörs nivå efter UUID, online eller inte, och 0 för alla andra. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |

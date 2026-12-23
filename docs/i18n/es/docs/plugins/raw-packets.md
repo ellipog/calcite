@@ -77,7 +77,7 @@ Una llamada net se ejecuta por cada paquete que envía su cliente. Usa el presup
 | Llamadas | Capacidad | Característica |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 `connection_player` no necesita ninguna capacidad. La [referencia](../../../../../docs/plugins/api/net.md) indica la capacidad de cada llamada de conexión y de trama que usa un traductor de protocolo.
 
@@ -194,6 +194,9 @@ Durante el inicio de sesión, un payload que envía el plugin sale como una cons
 | `custom_payload_channel()` | Lee el nombre completo del canal del mensaje entrante. El destino numérico y los bytes no cambian. | `wrong_phase` fuera de un mensaje de red de un canal de este plugin. |
 | `custom_payload_send(connection, channel, payload)` | Envía un payload por uno de los canales del plugin. En una llamada net sale cuando la llamada termina. | `bad_argument` por encima de 1 MiB. `not_found` para un canal que ningún plugin registró. `denied` para el canal de otro plugin. En una llamada net, `wrong_phase` para un canal que no está abierto en el estado de la conexión, y `stale_handle` para otra conexión. |
 | `connection_player(connection)` | Devuelve el jugador de la conexión actual durante el juego, por ejemplo quien envió un payload. | `wrong_phase` fuera del juego. `stale_handle` para otra conexión. |
+| `channel_open(channel)` | Abre un canal en juego en cualquier momento, como hacen los mensajes de plugins de Bukkit. Cualquier número de plugins puede tener abierto el mismo. Los clientes se enteran, y lo que envían dispara `"client_payload"` en la región del jugador. Un plugin que se desactiva o se recarga suelta sus canales. | `bad_argument` para un nombre que no es un ID. `conflict` para un canal que un plugin registró al cargar, `minecraft:register`, `minecraft:unregister` y `velocity:player_info`. |
+| `channel_close(channel)` | Suelta un canal que el plugin abrió. Los clientes se enteran cuando nadie lo tiene abierto. | Como `channel_open`. |
+| `player_send_payload(player, channel, payload)` | Envía datos a un jugador por un canal que el plugin abrió, al terminar la llamada. Se descartan si el cliente no ha anunciado el canal. | `bad_argument` por encima de 1 MiB. `stale_handle` para un jugador que se fue. |
 
 Desde una región o la instancia global, el éxito significa que el payload está en cola. La red lo envía después de la llamada, o lo descarta si la conexión ya no existe, si su estado no es uno en el que el canal está abierto o, en juego, si el cliente no ha anunciado el canal. Esas llamadas necesitan el handle activo de la conexión, que `player_connection` da para un jugador conectado. El handle de la conexión actual falla allí con `stale_handle`.
 

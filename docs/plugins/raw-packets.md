@@ -77,7 +77,7 @@ A net call runs for every packet its client sends. It runs on the plugin's budge
 | Calls | Capability | Feature |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 `connection_player` needs no capability. The [reference](api/net.md) gives the capability of each connection and frame call a protocol translator uses.
 
@@ -194,6 +194,9 @@ In login, a payload the plugin sends goes out as a login query. The client's ans
 | `custom_payload_channel()` | Read the full channel name of the current incoming payload. Its numeric target and bytes stay unchanged. | `wrong_phase` outside a network message on this plugin's own channel. |
 | `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
 | `connection_player(connection)` | The player on the current connection, in play, such as the one who sent a payload. | `wrong_phase` outside play. `stale_handle` for another connection. |
+| `channel_open(channel)` | Opens a channel in play at any time, as Bukkit's plugin messaging does. Any number of plugins can have the same one open. Clients are told, and what they send fires `"client_payload"` in the player's region. A plugin that's disabled or reloaded lets go of its channels. | `bad_argument` for a name that isn't an ID. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and `velocity:player_info`. |
+| `channel_close(channel)` | Lets go of a channel the plugin opened. Clients are told once nobody has it open. | As `channel_open`. |
+| `player_send_payload(player, channel, payload)` | Sends a player a payload on a channel the plugin opened, once the call is over. It's dropped if the client hasn't announced the channel. | `bad_argument` over 1 MiB. `stale_handle` for a player who left. |
 
 From a region or the global instance, success means the payload is queued. The network sends it after the call, or drops it if the connection is gone, its state isn't one the channel is open in, or, in play, the client hasn't announced the channel. Those calls need the connection's live handle, which `player_connection` gives for an online player. The current-connection handle fails with `stale_handle` there.
 

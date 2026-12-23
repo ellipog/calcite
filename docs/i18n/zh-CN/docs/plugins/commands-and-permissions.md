@@ -181,6 +181,7 @@ impl Part for KitCommand {
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
+| `player_set_permissions(player, nodes)` | 给予或收回玩家的节点，不论其他设置怎么说。`nodes` 是 NBT compound，每个节点一个 byte，值为 1 或 0。它会替换该插件此前对该玩家的全部设置，因此传空 compound 即可撤回。多个插件不一致时，以最后一次调用为准。有效期到玩家离开或插件重载为止。区域或全局实例。需要 `player_admin`。 | 节点无效时返回 `bad_argument`。超过 4096 个节点返回 `budget_exceeded`。玩家已离开时返回 `stale_handle`。 |
 
 同时适用多个时，权限提供者的答复优先，其次是节点自己的注册，最后是最长的前缀。
 

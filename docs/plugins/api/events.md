@@ -99,6 +99,7 @@ A player is being kicked. Cancelling keeps them.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `reason` | `text` | yes | The reason they see. |
+| `by_plugin` | `bool` | no | Whether a plugin asked for it with `player_kick`, and not `/kick`. Since 1.21. |
 
 ## player_move_block
 
@@ -1235,6 +1236,96 @@ A player's level is no longer what plugins last knew, whatever changed it: exper
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `old_level` | `i32` | no | The level before. |
 | `new_level` | `i32` | no | The level now. |
+
+## client_payload
+
+A client in play sent a custom payload on a channel that plugins opened with `channel_open`. Every plugin hears it, whoever opened the channel.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 100 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `channel` | `str` | no | The channel's ID. |
+| `payload` | `nbt` | no | The payload, a byte array. |
+
+## client_channels
+
+A client in play announced custom payload channels it didn't have, or took some back.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 101 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `channels` | `list:str` | no | The channels' IDs. |
+| `added` | `bool` | no | Whether it has them now. |
+
+## unknown_command
+
+A player, the console or RCON gave a command nobody knows, or only the start of one, and is about to be told. Changing the message tells them that in place of the server's own, and leaving it out tells them nothing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 102 | 1.21 | region, global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player, left out for the console and RCON. Optional. |
+| `command` | `str` | no | The command, without the `/`. |
+| `message` | `text` | yes | What they're told. Optional. |
+| `rcon` | `bool` | no | Whether it came over RCON. Left out otherwise. Optional. |
+
+## commands_sent
+
+A player's client is about to be sent the commands it shows and completes. A name taken off the list isn't shown, but still runs for a player who types it and may. Names that weren't there aren't added.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 103 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `commands` | `list:str` | yes | The commands' names, without the `/`. |
+
+## client_options
+
+A player in the game changed their client's options.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 104 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `options` | `nbt` | no | The options, as `connection_info` gives them. |
+| `before` | `nbt` | no | What they were. |
+
+## bucket_use
+
+A player is about to fill a bucket from a block, or to empty one.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 105 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that's emptied, or where it's poured. |
+| `clicked` | `block_pos` | no | The block they clicked. |
+| `face` | [`enum:Face`](types.md#face) | no | The face they clicked. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand it's in. |
+| `fills` | `bool` | no | Whether it's filled, and not emptied. |
+| `item` | `item` | no | The bucket. |
+| `result` | `item` | yes | What they get for it. A player in creative mode keeps the one they empty. |
 
 ## menu_drag
 

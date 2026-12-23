@@ -85,3 +85,22 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | どのプラグインも登録していないときに持つ人。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## player_set_permissions
+
+Bukkit のアタッチメントのように、レベル、既定値、権限プロバイダーに関係なく、プレイヤーに権限を与えたり取り上げたりします。渡した権限が、以後そのプレイヤーについてプラグインが示すすべてです。空の compound を渡すと、以前の指定を取り消します。同じ権限を複数のプラグインが指定した場合は、最後に呼び出したものが優先されます。プレイヤーが退出するか、プラグインが無効化または再読み込みされるまで有効です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.21 | region, global, server | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `nodes` | `bytes` | 権限ごとに 1 バイトの NBT compound。最大 4096 個。持っていれば 1、持っていなければ 0。 |
+
+成功時は 0 を返します。

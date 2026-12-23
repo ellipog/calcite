@@ -210,7 +210,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_join"` | いいえ | `player`, `message`*? |
 | `"hot_restart_adopt"` | いいえ | `player`, `how` |
 | `"player_quit"` | いいえ | `player`, `message`*? |
-| `"player_kick"` | はい | `player`, `reason`* |
+| `"player_kick"` | はい | `player`, `reason`*, `by_plugin` |
 | `"player_transfer"` | はい | `player`, `host`*, `port`* |
 | `"player_move"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | はい | `player`, `from`, `to`, `cause` |
@@ -221,6 +221,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_death"` | いいえ | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |
+| `"unknown_command"` | いいえ | `player`?, `command`, `message`*?, `rcon`? |
+| `"commands_sent"` | いいえ | `player`, `commands`* |
 | `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | はい | `player`, `entity`, `hand` |
 | `"player_attack_entity"` | はい | `player`, `entity` |
@@ -228,7 +230,11 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_experience_gain"` | はい | `player`, `amount`*, `reason` |
 | `"player_level_change"` | いいえ | `player`, `old_level`, `new_level` |
 | `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"bucket_use"` | はい | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | いいえ | `player`, `hand`, `item`?, `sneaking` |
+| `"client_payload"` | いいえ | `player`, `channel`, `payload` |
+| `"client_channels"` | いいえ | `player`, `channels`, `added` |
+| `"client_options"` | いいえ | `player`, `options`, `before` |
 | `"player_slot_change"` | はい | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | いいえ | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -236,7 +242,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"player_join"`、`"player_kick"`、`"player_quit"`、`"player_transfer"`、`"hot_restart_adopt"` の各ハンドラーには、ティックの予算が丸ごと割り当てられます。消費時間はそのプレイヤーの分にだけ計上され、プレイヤーの割り当てを使い切ってもハンドラーは省略されません。ハンドラーが自身の上限を超えた場合は、プラグインの障害として扱われます。
 
-`"player_kick"` は `/kick` の対象になったオンラインのプレイヤーごとに、切断前に 1 回発火します。キャンセルするとそのプレイヤーは接続したままになり、コマンドの結果には含まれません。変更した `reason` は切断画面とコマンドの応答の両方に表示されます。BAN、プロトコルエラー、管理 API による切断、接続の喪失では発火しません。
+`"player_kick"` は `/kick` の対象になったオンラインのプレイヤーごとに、切断前に 1 回発火します。プラグインの `player_kick` では呼び出しが終わったあとに、`by_plugin` が真で発火します。キャンセルするとそのプレイヤーは接続したままになり、コマンドの結果には含まれません。変更した `reason` は切断画面とコマンドの応答の両方に表示されます。BAN、プロトコルエラー、管理 API による切断、接続の喪失では発火しません。
 
 `"player_transfer"` は、`/transfer` やプラグインの `player_transfer` 呼び出しがプレイヤーを別のサーバーに送る前に発火します。キャンセルするとプレイヤーはここに残り、`/transfer` はその人を数えません。ハンドラーは `host` と `port` を変更できます。空のホスト名や、1 から 65535 の範囲外のポートを設定すると、元の値のままになります。ホットリスタート自身のトランスファーでは発火しません。
 
@@ -566,4 +572,4 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"creative_slot"`、`"datapack_reload"`、`"effect_apply"`、`"enchant_item"`、`"enchant_offers"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"menu_drag"`、`"menu_result"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"swap_hands"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"trade_select"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"bucket_use"`、`"chunk_load"`、`"chunk_unload"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"command_preprocess"`、`"commands_sent"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"creative_slot"`、`"datapack_reload"`、`"effect_apply"`、`"enchant_item"`、`"enchant_offers"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"menu_drag"`、`"menu_result"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"swap_hands"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"trade_select"`、`"unknown_command"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火しません。

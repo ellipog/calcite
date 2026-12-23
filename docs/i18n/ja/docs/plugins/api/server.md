@@ -185,3 +185,106 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 結果: `str`. `world` などの名前。
+
+## scoreboard_read
+
+ワールドのスコアボードの現在の状態。この呼び出しが求めた変更は含みません。ゲームが保存する形の NBT compound で、`Objectives`、`PlayerScores`、`DisplaySlots`、`Teams` を持ち、空のものは省略されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. スコアボード。
+
+## scoreboard_change
+
+呼び出しが終わったあと、渡した順にワールドのスコアボードを変更します。`/scoreboard` や `/team` と同じですが、誰にも通知しません。存在しない目的のスコアなど、できない変更は飛ばします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.21 | global, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `changes` | `bytes` | それぞれ `op` を持つ compound の NBT リスト。形はプレイヤーのガイドにあります。 |
+
+成功時は 0 を返します。
+
+## access_read
+
+誰が参加できるか、何ができるかを決めるリストの 1 つ。この呼び出しが求めた変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.21 | region, global, net, server | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | リスト。 |
+
+結果: `bytes`. compound の NBT リスト。オペレーターは `uuid`、`name`、`level`、`bypass`、ホワイトリストのプレイヤーは `uuid` と `name`、BAN は `uuid` と `name`、または `ip`、それに `created` と `source`、ある場合は `expires` と `reason` を持ちます。時刻は 1970 年からのミリ秒です。
+
+## access_change
+
+呼び出しが終わったあと、これらのリストの 1 つを変更して保存します。誰にも通知せず、今いる人を切断することもありません。切断は `player_kick` が行います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.21 | global, server | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | リスト。 |
+| `entry` | `bytes` | `access_read` が返すのと同じ形の NBT compound。`uuid` または `ip` が誰のものかを示し、残りは省略できます。 |
+| `add` | `bool` | すでにあるものを置き換えて追加するか、取り除くか。 |
+
+成功時は 0 を返します。
+
+## server_settings
+
+サーバーが今使っている設定を `server.properties` の名前で返します。起動後にコマンドや管理 API が変更していることがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.21 | region, global, net, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. NBT compound。オンとオフのものは byte、数値は int、残りは文字列です。サーバーが待ち受けるまで `server-port` は 0 です。
+
+## server_set_setting
+
+呼び出しが終わったあと、設定とその動作を変更し、管理 API と同じように `server.properties` に書き込みます。サーバーの実行中に変更できないものは `not_found`、取れない値は `bad_argument` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.21 | global, server | `console` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | `server.properties` での名前。`max-players` や `white-list` など。 |
+| `value` | `bytes` | 値。`server_settings` と同じ形です。 |
+
+成功時は 0 を返します。

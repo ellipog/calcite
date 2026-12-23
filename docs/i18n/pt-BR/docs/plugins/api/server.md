@@ -185,3 +185,106 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultado: `str`. O nome, como `world`.
+
+## scoreboard_read
+
+O placar do mundo como está agora, sem o que esta chamada pediu para mudar: o composto NBT em que o jogo o salva, com `Objectives`, `PlayerScores`, `DisplaySlots` e `Teams`, cada um omitido quando vazio.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. O placar.
+
+## scoreboard_change
+
+Muda o placar do mundo quando a chamada termina, na ordem dada, como fazem `/scoreboard` e `/team`, mas sem avisar ninguém. Uma mudança que não pode ser feita, como a pontuação de um objetivo que não existe, é omitida.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.21 | global, server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `changes` | `bytes` | Uma lista NBT de compostos, cada um com um `op`, nas formas que o guia de jogadores mostra. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## access_read
+
+Uma das listas que dizem quem pode entrar e o que pode fazer, sem o que esta chamada pediu para mudar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.21 | region, global, net, server | `moderation` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | A lista. |
+
+Resultado: `bytes`. Uma lista NBT de compostos. Um operador tem `uuid`, `name`, `level` e `bypass`; um jogador da lista de permissões, `uuid` e `name`; um banimento, `uuid` e `name` ou então `ip`, `created` e `source`, e `expires` e `reason` quando os tem. Os tempos são em milissegundos desde 1970.
+
+## access_change
+
+Muda uma dessas listas quando a chamada termina e a salva. Ninguém é avisado, e ninguém que está dentro é desconectado: isso é com `player_kick`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.21 | global, server | `moderation` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | A lista. |
+| `entry` | `bytes` | Um composto NBT como os que `access_read` dá. `uuid`, ou `ip`, diz de quem é, e o resto pode ser omitido. |
+| `add` | `bool` | Se é adicionada, sobre a que houver, ou retirada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## server_settings
+
+As configurações com que o servidor roda agora, pelos nomes em `server.properties`. Um comando ou a API de gerenciamento pode ter mudado alguma desde que o servidor iniciou.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.21 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT: um byte para cada uma que liga ou desliga, um int para um número e uma string para o resto. `server-port` é 0 até o servidor escutar.
+
+## server_set_setting
+
+Muda uma configuração e o que ela faz quando a chamada termina, e a grava em `server.properties`, como faz a API de gerenciamento. `not_found` para uma que não pode ser mudada com o servidor em execução, e `bad_argument` para um valor que ela não pode ter.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.21 | global, server | `console` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome em `server.properties`, como `max-players` ou `white-list`. |
+| `value` | `bytes` | O valor, como `server_settings` o dá. |
+
+Retorna 0 se a operação for bem-sucedida.

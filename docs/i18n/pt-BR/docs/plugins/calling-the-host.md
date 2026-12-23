@@ -124,6 +124,7 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `entity_world` | O mundo em que uma entidade está. Também no escopo de região. | `stale_handle` |
 | `entity_by_uuid` | Uma entidade carregada, ou a de um jogador online, pelo UUID. Só no escopo do servidor. | `not_found` |
 | `player_has_played` | Se um jogador já esteve no servidor. Só no escopo do servidor. | |
+| `players_known` | Todos que têm dados salvos no servidor, com quando foram salvos pela última vez. Ela lê os nomes dos arquivos, então não a cada tick. Só no escopo do servidor. | |
 | `chunk_load` | Carrega um chunk antes de retornar, e o gera se ele não existir. O servidor espera por ele, sem contar nos orçamentos do plugin. 0 quando não pode esperar, como no meio do tick de uma entidade, ou depois que este tick esperou 15 segundos pelos [arquivos](data-and-config.md) e chunks dos plugins. O chunk pode estar lá em um tick posterior. Exige `world_write`. Só no escopo do servidor. | `stale_handle` para um mundo que não está carregado. `bad_argument` além da borda do mundo. `unsupported` em um plugin nativo, para um chunk que não está carregado. |
 | `world_uuid` | O UUID próprio de um mundo, o mesmo depois de reiniciar. Vem do `uid.dat` do Bukkit na pasta do mundo, quando existe. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. `stale_handle` |
 | `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |

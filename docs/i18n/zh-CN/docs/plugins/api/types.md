@@ -213,6 +213,17 @@ description: calcite_v1 的枚举及批量记录布局。
 | `ready` | 1 | 已发布，可使用。 |
 | `failed` | 2 | 世界未能打开。 |
 
+### AccessList
+
+决定谁可以加入或可以做什么的列表。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `operators` | 0 | 管理员。 |
+| `whitelist` | 1 | 白名单。 |
+| `bans` | 2 | 被封禁的玩家。 |
+| `ip_bans` | 3 | 被封禁的 IP 地址。 |
+
 ### VirtualKind
 
 仅存在于数据包中的对象类型。

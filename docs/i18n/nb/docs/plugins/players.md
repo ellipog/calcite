@@ -91,7 +91,7 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 | `player_show_experience(player, level, progress)` | Viser et annet nivå og en annen linje bare i spillerens klient, for eksempel en nedtelling. Erfaringen endres ikke. Det blir stående til den virkelige erfaringen sendes neste gang. Vis det `player_experience` leser, for å sette den tilbake. | `bad_argument` for et negativt nivå eller en fremdrift utenfor 0 til 1. |
 | `player_merchant_reset(player)` | Trekker nye tilbud for landsbyboeren spilleren handler med, slik vanilla trekker de første tilbudene for yrket og nivået. Tilbudene og prisene vises når kallet returnerer hvis menyen fortsatt er åpen. Krever `world_write`. Pluginen bestemmer hvilke landsbyboere som kan nullstilles. Les `player_merchant` først. | `not_found` hvis ingen handelsmeny er åpen. `bad_argument` for menyen til en vandrende handelsmann. |
 | `player_set_abilities(player, abilities)` | Endrer evnene og sender dem til klienten. Krever `player_admin`. | `bad_argument` for flagg over 15, flyging uten flygetillatelse eller hastighet utenfor 0 til 1. |
-| `player_kick(player, reason)` | Kobler fra spilleren med en begrunnelse. | `unsupported`. |
+| `player_kick(player, reason)` | Kobler fra spilleren med en begrunnelse, slik `/kick` gjør. `"player_kick"` utløses når kallet er over, og kan endre begrunnelsen eller la spilleren bli. | `denied` i en behandler for den hendelsen. |
 | `player_transfer(player, server, port)` | Sender spilleren til en annen server som med `/transfer`. Overføringen legges i kø. Når håndtereren eller callbacken som ba om overføringen, returnerer, utløses `"player_transfer"` som ved `/transfer`. En avbrytelse stopper overføringen. Den som kaller, ser resultatet i sin egen håndterer for `"player_transfer"`. Krever `player_admin`. | `bad_argument` for tom `server`, lengde over 32 767 byte eller port utenfor 1 til 65 535. `denied` i en håndterer for `"player_transfer"`. `stale_handle` for en spiller på vei ut. |
 | `player_connection(player)` | Henter spillerens tilkobling for [egendefinerte nyttelaster og råpakker](raw-packets.md). I håndterere for `player_login` og `configuration_start` virker det også for spilleren hendelsen gjelder, selv om spilleren ennå ikke er pålogget. | `stale_handle` når spilleren er frakoblet eller på vei ut. |
 | `connection_player(connection)` | Det motsatte, på nettverkstråden: spilleren på tilkoblingen kallet gjelder, for eksempel den som sendte en egendefinert nyttelast. | `wrong_phase` utenfor et nettverkskall, eller før tilkoblingen er i spill. |
@@ -100,7 +100,6 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 
 En teleportering utløser `"player_teleport"` med en `cause`: en kommando, en enderperle, en chorusfrukt, en portal eller en plugin.
 
-Mangler fortsatt i hosten: `player_kick`. Kallet returnerer `unsupported`.
 
 ## Banne spillere {#player-bans}
 
@@ -159,6 +158,33 @@ Disse kallene virker i en region eller den globale instansen for alle påloggede
 | `player_clear_op_level(player)` | Fjerner operatørnivået fra pluginen og gjenoppretter spillerens lagrede nivå. Krever `session_op`. | `stale_handle`. |
 
 En plugin får `session_op` når manifestet ber om det, med mindre operatøren nekter det. Med `require-trusted-plugins=true` kreves det en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
+
+## Poengtavlen, listene og innstillingene {#the-scoreboard-the-lists-and-the-settings}
+
+Disse krever et manifest med API 1.21. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
+
+| Kall | Hva det gjør | Mulige feil |
+| --- | --- | --- |
+| `scoreboard_read()` | Verdenens poengtavle som den NBT-en spillet lagrer: `Objectives`, `PlayerScores`, `DisplaySlots` og `Teams`. Bare for en plugin med `whole_world`. | `wrong_phase` for andre. |
+| `scoreboard_change(changes)` | Gjør en liste med endringer i rekkefølge, uten et ord i chatten. Hver er en samling med en `op` fra tabellen under. Krever `world_write`. | `bad_layout` for alt annet enn en liste med samlinger. |
+| `access_read(list)` | Operatørene, hvitelisten, spillerutestengelsene eller IP-utestengelsene, etter `AccessList`. Krever `moderation`. | `bad_argument` for en annen liste. |
+| `access_change(list, entry, add)` | Legger til en oppføring, over en som er der, eller tar den av, og lagrer listen. `uuid`, eller `ip`, sier hvem det gjelder. Ingen får beskjed eller kobles fra. Krever `moderation`. | `bad_argument` uten en gyldig `uuid` eller `ip`. |
+| `server_settings()` | Innstillingene serveren kjører med nå, etter navnene i `server.properties`. | |
+| `server_set_setting(name, value)` | Endrer en innstilling og skriver den til `server.properties`. Krever `console`. | `not_found` for en som krever omstart. `bad_argument` for en verdi den ikke kan ha. |
+
+Det som ikke er med i en endring, blir som det er, og et mål eller et lag som ikke finnes, opprettes. En tom samling tar bort en `format` eller en poengsums `display_name`.
+
+| `op` | Felter |
+| --- | --- |
+| `objective` | `name`, `criteria` for et nytt, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, for eksempel `sidebar`, og `objective`, tom for å ikke vise noe |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, og `locked` 0 for å låse opp en trigger |
+| `reset` | `holder`, og `objective`, tom for alle |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` fra 0 til 15 eller -1 for ingen, `friendly_fire`, `see_friendly_invisibles`, og `name_tags`, `death_messages` og `collision` slik spillet nummererer dem, 0 for alltid og 1 for aldri |
+| `remove_team` | `name` |
+| `join` | `holder`, og lagets `name` |
+| `leave` | `holder` |
 
 ## Titler, mat og bøker {#titles-food-and-books}
 

@@ -85,3 +85,22 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has it where no plugin registered it. |
 
 Returns 1 for yes and 0 for no.
+
+## player_set_permissions
+
+Gives a player permission nodes or takes them from them, whatever their level, the nodes' defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all the plugin says of that player from now on: an empty compound takes back what it said before. Where several plugins say something of one node, the last one to call decides. It holds until the player leaves or the plugin is disabled or reloaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.21 | region, global, server | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `nodes` | `bytes` | An NBT compound with a byte for each node, up to 4096 of them: 1 if they have it, 0 if they don't. |
+
+Returns 0 on success.

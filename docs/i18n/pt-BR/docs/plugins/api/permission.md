@@ -85,3 +85,22 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quem o tem quando nenhum plugin o registrou. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## player_set_permissions
+
+Dá permissões a um jogador ou as retira, não importa o que digam o nível, os valores padrão e o provedor de permissões, como fazem os anexos do Bukkit. As permissões informadas são tudo o que o plugin diz desse jogador a partir de agora: um composto vazio retira o que ele disse antes. Se vários plugins dizem algo da mesma permissão, decide o último que chamou. Vale até o jogador sair ou o plugin ser desativado ou recarregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.21 | region, global, server | `player_admin` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `nodes` | `bytes` | Um composto NBT com um byte por permissão, até 4096: 1 se o jogador a tem, 0 se não. |
+
+Retorna 0 se a operação for bem-sucedida.

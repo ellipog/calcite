@@ -185,3 +185,106 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultat: `str`. Namnet, till exempel `world`.
+
+## scoreboard_read
+
+Världens resultattavla som den är nu, utan det som det här anropet har bett om att ändra: NBT-samlingen som spelet sparar den som, med `Objectives`, `PlayerScores`, `DisplaySlots` och `Teams`, var och en utelämnad när den är tom.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Resultattavlan.
+
+## scoreboard_change
+
+Ändrar världens resultattavla när anropet är över, i den givna ordningen, som `/scoreboard` och `/team` gör men utan ett ord till någon. En ändring som inte kan göras, som poäng i ett mål som inte finns, utelämnas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.21 | global, server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `changes` | `bytes` | En NBT-lista med samlingar som var och en har en `op`, i de former som guiden om spelare ger. |
+
+Returnerar 0 vid framgång.
+
+## access_read
+
+En av listorna som säger vem som får gå med och vad de får göra, utan det som det här anropet har bett om att ändra.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.21 | region, global, net, server | `moderation` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Listan. |
+
+Resultat: `bytes`. En NBT-lista med samlingar. En operatör har `uuid`, `name`, `level` och `bypass`, en spelare på vitlistan `uuid` och `name`, en bannlysning `uuid` och `name` eller annars `ip`, `created` och `source`, och `expires` och `reason` där den har dem. Tider är i millisekunder sedan 1970.
+
+## access_change
+
+Ändrar en av de listorna när anropet är över och sparar den. Ingen får veta det, och ingen som är här kopplas från: det gör `player_kick`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.21 | global, server | `moderation` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Listan. |
+| `entry` | `bytes` | En NBT-samling som `access_read` ger en. `uuid`, eller `ip`, säger vem det gäller, och resten kan utelämnas. |
+| `add` | `bool` | Om den ska läggas till, över en som finns där, eller tas bort. |
+
+Returnerar 0 vid framgång.
+
+## server_settings
+
+Inställningarna som servern kör med nu, efter namnen i `server.properties`. Ett kommando eller hanterings-API:t kan ha ändrat en sedan servern startade.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.21 | region, global, net, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling: en byte för varje som är av eller på, en int för ett tal och en sträng för resten. `server-port` är 0 tills servern lyssnar.
+
+## server_set_setting
+
+Ändrar en inställning och det den gör när anropet är över, och skriver den till `server.properties`, som hanterings-API:t gör. `not_found` för en som inte kan ändras medan servern körs, och `bad_argument` för ett värde den inte kan ha.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.21 | global, server | `console` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Namnet i `server.properties`, till exempel `max-players` eller `white-list`. |
+| `value` | `bytes` | Värdet, som `server_settings` ger det. |
+
+Returnerar 0 vid framgång.

@@ -195,7 +195,7 @@ Returns 0 on success.
 
 ## player_kick
 
-Disconnects a player with a reason. Not in the host yet: it returns `unsupported`.
+Disconnects a player with a reason, as `/kick` does. Once the call is over `player_kick` fires, and its handlers can change the reason or keep the player. `denied` in a handler of that event. In the net scope it takes any player who's online.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1215,6 +1215,20 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | Pitch, 1 for normal. |
 
 Returns 0 on success.
+
+## players_known
+
+Everybody with saved data on this server, online or not. It reads the names of the files, so it's for a list somebody asked for and not for every tick. A player who's here for the first time isn't in it until they're saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list of compounds with `uuid` and `seen`, when they were last saved in milliseconds since 1970.
 
 ## player_select_slot
 

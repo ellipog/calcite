@@ -77,7 +77,7 @@ Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens kl
 | Kall | Rettighet | Funksjon |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 `connection_player` krever ingen rettighet. [Referansen](../../../../../docs/plugins/api/net.md) viser hvilken rettighet hvert av tilkoblings- og rammekallene til en protokolloversetter krever.
 
@@ -194,6 +194,9 @@ Under pålogging sendes data fra pluginen som en påloggingsforespørsel. Klient
 | `custom_payload_channel()` | Les hele kanalnavnet til den innkommende meldingen. Tallet som angir målet og bytene er uendret. | `wrong_phase` utenfor nettverksmeldinger på pluginens egen kanal. |
 | `custom_payload_send(connection, channel, payload)` | Sender data på en av pluginens kanaler. I et nettverkskall sendes dataene når kallet returnerer. | `bad_argument` ved mer enn 1 MiB. `not_found` for en uregistrert kanal. `denied` for en annen plugins kanal. I et nettverkskall gir en kanal som er lukket i gjeldende tilstand, `wrong_phase` og en annen tilkobling gir `stale_handle`. |
 | `connection_player(connection)` | Spilleren på gjeldende tilkobling under spill, for eksempel den som sendte dataene. | `wrong_phase` utenfor spill. `stale_handle` for en annen tilkobling. |
+| `channel_open(channel)` | Åpner en kanal i spill når som helst, slik Bukkits pluginmeldinger gjør. Så mange plugins som helst kan ha den samme åpen. Klientene får vite om den, og det de sender, utløser `"client_payload"` i spillerens region. En plugin som deaktiveres eller lastes på nytt, gir slipp på kanalene sine. | `bad_argument` for et navn som ikke er en ID. `conflict` for en kanal en plugin registrerte ved innlasting, `minecraft:register`, `minecraft:unregister` og `velocity:player_info`. |
+| `channel_close(channel)` | Gir slipp på en kanal pluginen åpnet. Klientene får vite det når ingen har den åpen lenger. | Som `channel_open`. |
+| `player_send_payload(player, channel, payload)` | Sender en spiller innhold på en kanal pluginen åpnet, når kallet er over. Det forkastes hvis klienten ikke har meldt fra om kanalen. | `bad_argument` over 1 MiB. `stale_handle` for en spiller som har gått. |
 
 Fra en region eller den globale instansen betyr et vellykket kall at dataene står i kø. Nettverket sender dem etter kallet eller forkaster dem hvis tilkoblingen er borte, kanalen er lukket i gjeldende tilstand eller klienten ikke har annonsert kanalen under spill. Kallene krever tilkoblingens aktive handle, som `player_connection` gir for en pålogget spiller. Handlet for gjeldende tilkobling gir `stale_handle` her.
 

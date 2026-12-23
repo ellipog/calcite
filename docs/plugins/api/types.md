@@ -213,6 +213,17 @@ The state of a dynamic world's open at the latest tick barrier.
 | `ready` | 1 | Published and usable. |
 | `failed` | 2 | The world did not open. |
 
+### AccessList
+
+A list that says who may join, or what they may do.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `operators` | 0 | The operators. |
+| `whitelist` | 1 | The whitelist. |
+| `bans` | 2 | The banned players. |
+| `ip_bans` | 3 | The banned IP addresses. |
+
 ### VirtualKind
 
 The kinds of packet-only objects.

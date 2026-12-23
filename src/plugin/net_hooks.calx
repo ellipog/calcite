@@ -1004,6 +1004,9 @@ pub struct NetHooks {
     spent_warned: List<u32> = List<u32>()
     // The interception that last replaced a packet the server sends, `intercept_out_with`'s.
     last_replaced: (u32, u64)? = none
+    // The channels open in play since a `channel_open`, each with the plugins that have it open, by
+    // their numbers and the reload they were in then (D2592).
+    open: SortedMap<String, List<(u32, u64)>> = SortedMap<String, List<(u32, u64)>>()
 }
 
 impl NetHooks {
@@ -1023,6 +1026,47 @@ impl NetHooks {
     /// network does as vanilla's does, with no other check.
     pub fn active(self) -> bool {
         return not self.registered.channels.is_empty() or not self.registered.tasks.is_empty() or not self.registered.packets.is_empty()
+    }
+
+    /// Whether some plugin has a channel open with `channel_open`.
+    pub fn any_open(self) -> bool {
+        return not self.open.is_empty()
+    }
+
+    /// Whether some plugin has `channel` open with `channel_open`.
+    pub fn is_open(self, channel: String) -> bool {
+        return self.open.contains(channel)
+    }
+
+    /// Whether the plugin numbered `plugin` has `channel` open.
+    pub fn has_open(self, plugin: u32, channel: String) -> bool {
+        let who = self.open.find(channel) else return false
+        return who.any(|w| w.0 == plugin)
+    }
+
+    /// Opens or closes `channel` for the plugin numbered `plugin`, in its reload `epoch`. Says whether
+    /// it's now open where nobody had it, or the other way round, which clients are told.
+    pub fn set_open(mut self, plugin: u32, epoch: u64, channel: String, on: bool) -> bool {
+        var who = if let had = self.open.find(channel) { had.copy() } else { List<(u32, u64)>() }
+        let before = not who.is_empty()
+        who.retain(|w| w.0 != plugin)
+        if on { who.push((plugin, epoch)) }
+        let after = not who.is_empty()
+        if after { self.open.insert(channel.copy(), who) } else { _ = self.open.remove(channel) }
+        return before != after
+    }
+
+    /// Lets go of what plugins that aren't there any more, or were reloaded, had open. `epochs` has
+    /// the reload each plugin is in, or none for one that's disabled. Gives the channels closed.
+    pub fn close_gone(mut self, epochs: List<u64?>) -> List<String> {
+        var closed = List<String>()
+        var left = SortedMap<String, List<(u32, u64)>>()
+        for (channel, who) in self.open {
+            let here = who.filter(|w| usize(w.0) < epochs.len() and epochs[usize(w.0)] == some(w.1))
+            if here.is_empty() { closed.push(channel.copy()) } else { left.insert(channel.copy(), here) }
+        }
+        if left.len() != self.open.len() { self.open = left }
+        return closed
     }
 
     pub fn has_handshake(self) -> bool {
@@ -1334,6 +1378,16 @@ impl Declarations {
     /// `packet_intercept` on the handshake, `intention`.
     pub fn intercept_handshake(mut self, plugin: u32, subscription: AbiHandle, priority: u32) -> i32 {
         return self.register_intercept(plugin, subscription, PROTOCOL_STATE_HANDSHAKE, DIRECTION_SERVERBOUND, 0, priority)
+    }
+
+    /// The full ID of a channel `channel_open` may open. Gives `bad_argument` for a name that isn't an
+    /// ID or is too long, and `conflict` for the server's own and one that's registered at load, which
+    /// has a plugin of its own.
+    pub fn openable(self, name: String) -> String ! i32 {
+        let full = full_id(name) else fail STATUS_BAD_ARGUMENT
+        if full.len() > MAX_CHANNEL_NAME { fail STATUS_BAD_ARGUMENT }
+        if full == REGISTER or full == UNREGISTER or full == VELOCITY_CHANNEL or self.channel(full) != none { fail STATUS_CONFLICT }
+        return full
     }
 
     /// The registered channel `name`, or none.
@@ -2014,9 +2068,29 @@ impl NetHooks {
                 names.push(b)
             }
         }
+        if state == PROTOCOL_STATE_PLAY {
+            for (name, _) in self.open {
+                if not names.is_empty() {
+                    names.push(0)
+                }
+                names.extend(name.to_bytes())
+            }
+        }
         if not names.is_empty() {
             con.outbox.push(Outgoing { state: state, channel: String(REGISTER), payload: names })
         }
+    }
+}
+
+impl ConnHooks {
+    /// Tells its client in play that a channel is open now, or isn't any more.
+    pub fn tell_channel(mut self, channel: String, on: bool) {
+        self.outbox.push(Outgoing { state: PROTOCOL_STATE_PLAY, channel: String(if on { REGISTER } else { UNREGISTER }), payload: channel.to_bytes() })
+    }
+
+    /// Queues a payload on a channel for its client in play.
+    pub fn queue_payload(mut self, channel: String, payload: own List<u8>) {
+        self.outbox.push(Outgoing { state: PROTOCOL_STATE_PLAY, channel: channel.copy(), payload: payload })
     }
 }
 

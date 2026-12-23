@@ -99,6 +99,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `reason` | `text` | 是 | 向玩家显示的原因。 |
+| `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.21 起。 |
 
 ## player_move_block
 
@@ -1235,6 +1236,96 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `old_level` | `i32` | 否 | 之前的等级。 |
 | `new_level` | `i32` | 否 | 现在的等级。 |
+
+## client_payload
+
+处于游戏阶段的客户端在插件用 `channel_open` 打开的通道上发送了自定义数据。无论由谁打开，所有插件都会收到。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 100 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `channel` | `str` | 否 | 通道的 ID。 |
+| `payload` | `nbt` | 否 | 数据，一个字节数组。 |
+
+## client_channels
+
+处于游戏阶段的客户端声明了之前没有的自定义数据通道，或撤回了一些。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `channels` | `list:str` | 否 | 通道的 ID。 |
+| `added` | `bool` | 否 | 客户端现在是否拥有它们。 |
+
+## unknown_command
+
+玩家、控制台或 RCON 输入了无人认识的命令，或只输入了命令的开头，即将收到提示。更改消息会以它代替服务器自己的消息，省略则什么都不显示。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 102 | 1.21 | region, global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，对控制台和 RCON 省略。 可选。 |
+| `command` | `str` | 否 | 命令，不含 `/`。 |
+| `message` | `text` | 是 | 显示的消息。 可选。 |
+| `rcon` | `bool` | 否 | 是否来自 RCON。否则省略。 可选。 |
+
+## commands_sent
+
+即将向玩家的客户端发送它要显示和补全的命令。从列表中去掉的名称不会显示，但有权限的玩家输入后仍可运行。不会添加原本没有的名称。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 103 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `commands` | `list:str` | 是 | 命令的名称，不含 `/`。 |
+
+## client_options
+
+游戏中的玩家更改了客户端的选项。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 104 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `options` | `nbt` | 否 | 选项，形式与 `connection_info` 给出的相同。 |
+| `before` | `nbt` | 否 | 更改前的选项。 |
+
+## bucket_use
+
+玩家即将从方块装满桶，或倒空桶。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 105 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 被取空的方块，或倒出的位置。 |
+| `clicked` | `block_pos` | 否 | 点击的方块。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 点击的面。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着它的手。 |
+| `fills` | `bool` | 否 | 是装满而不是倒空。 |
+| `item` | `item` | 否 | 桶。 |
+| `result` | `item` | 是 | 玩家由此得到的物品。创造模式的玩家会保留倒空的桶。 |
 
 ## menu_drag
 

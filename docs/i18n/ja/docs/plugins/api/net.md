@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int) を含みます。
+`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.21 以降は `channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -583,5 +583,61 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+
+成功時は 0 を返します。
+
+## channel_open
+
+プレイ中のカスタムペイロードチャンネルを、呼び出しが終わったあとにいつでも開きます。`channel_register` のものと違い、いくつのプラグインでも同時に開けます。今ゲームにいるクライアントにも、あとから参加するクライアントにも `minecraft:register` で知らせ、クライアントがそこに送ったものは `client_payload` を発火します。無効化または再読み込みされたプラグインのチャンネルは手放されます。読み込み時にプラグインが登録したチャンネル、`minecraft:register`、`minecraft:unregister`、Velocity のものは `conflict` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.21 | global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `channel` | `str` | チャンネルの ID。 |
+
+成功時は 0 を返します。
+
+## channel_close
+
+プラグインが `channel_open` で開いたチャンネルを手放します。どのプラグインも開いていなくなると、クライアントに知らせます。開いていないチャンネルでは何も変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.21 | global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `channel` | `str` | チャンネルの ID。 |
+
+成功時は 0 を返します。
+
+## player_send_payload
+
+プラグインが `channel_open` で開いたチャンネルで、呼び出しが終わったあとにプレイヤーへカスタムペイロードを送ります。`connection_info` が示すとおりクライアントがそのチャンネルを知らせていない場合や、その時点でプラグインが開いていない場合は破棄されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.21 | region, global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `channel` | `str` | チャンネルの ID。 |
+| `payload` | `bytes` | ペイロード。最大 1 MiB。 |
 
 成功時は 0 を返します。

@@ -520,13 +520,15 @@ pub fn joined(_ctx: RegionCtx, _e: Event) ! AbiError {
 "#
 
 const KICK_WATCH: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, RegionCtx, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "kickwatch")
 pub struct Kickwatch {
+    twin: Twin
+    joined: Joined
     decide: Decide
     observed: Observed
     quit: Quit
@@ -541,12 +543,38 @@ fn reason(e: Event) -> String {
     }
 }
 
+// Kicks the player online under the name the one logging in has, before their twin.
+@on("player_login")
+pub fn twin(ctx: NetCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if (try ctx.player_name(player)) == "Twin" {
+        try ctx.player_kick(try ctx.player_by_name(String("Rob")), to_bytes(Tag.String("your twin is here")))
+    }
+}
+
+// Kicks whoever is called Guest as they join, and asks for it twice.
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if (try ctx.player_name(player)) == "Guest" {
+        try ctx.player_kick(player, to_bytes(Tag.String("no guests")))
+        try ctx.player_kick(player, to_bytes(Tag.String("again")))
+    }
+}
+
 @on("player_kick")
 pub fn decide(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let name = try ctx.player_name(player)
     let given = reason(e)
     try ctx.log(LOG_LEVEL_INFO, "kick {name} {given}")
+    if e.get<bool>("by_plugin") ?? false {
+        let nested = match ctx.player_kick(player, to_bytes(Tag.String("nested"))) {
+            ok => String("ok"),
+            err(f) => if f.code == STATUS_DENIED { String("denied") } else { "error {f.code}" },
+        }
+        try ctx.log(LOG_LEVEL_INFO, "by a plugin, nested {nested}")
+    }
     if given == "stay" or (given == "group" and name == "Steve") {
         try Event.cancel(ctx, true)
     } else if given == "group" {
@@ -3000,6 +3028,22 @@ fn kick_commands(dir: String) {
     rig.tick()
     let mandatory = logged(mut rig)
     assert(mandatory == "quit Sam, quit Pat", "other disconnects: {mandatory}")
+
+    // A plugin's own `player_kick` fires the event too, once, and a handler of it can't kick again.
+    let guest = rig.configure("Guest")
+    rig.clients[guest].play_bytes = some([])
+    rig.finish_join(guest)
+    kicked_with(mut rig, guest, Component.literal("no guests"))
+    let asked = logged(mut rig)
+    assert(asked == "kick Guest no guests, by a plugin, nested denied, saw Guest no guests false, quit Guest", "a plugin's kick: {asked}")
+    // From the net scope it reaches anybody who's online.
+    let rob = rig.join("Rob")
+    rig.tick()
+    rig.clients[rob].play_bytes = some([])
+    let two = rig.join("Twin")
+    kicked_with(mut rig, rob, Component.literal("your twin is here"))
+    let from_net = logged(mut rig)
+    assert(from_net == "kick Rob your twin is here, by a plugin, nested denied, saw Rob your twin is here false, quit Rob" and not rig.clients[two].closed, "a kick from a login: {from_net}")
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "kick.log"), rig.server.take_log())!
@@ -3697,7 +3741,7 @@ fn kick_watchers(prebuilt: String?, publish: String?) {
             let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
             make_dir_all(plugins.copy())!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-            build(dir.copy(), calx, "kickwatch", KICK_WATCH, "", wasm)
+            build(dir.copy(), calx, "kickwatch", KICK_WATCH, "", wasm, "\"events\", \"player_admin\"")
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), name))!
