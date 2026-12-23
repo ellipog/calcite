@@ -204,6 +204,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
+| `at` | `vec3` | 否 | 点击方块的位置，以世界坐标表示。自 1.21 起。 |
 
 ## player_interact_entity
 
@@ -218,6 +219,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `at` | `vec3` | 否 | 点击实体的位置，以其脚部为原点。自 1.21 起。 |
 
 ## block_break
 
@@ -826,8 +828,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 主手。 |
 | `item` | `item` | 否 | 主手中的物品堆，空手时省略。 可选。 |
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
-| `block` | `block_pos` | 否 | 玩家看着的方块（如果在触及范围内）。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。 可选。 |
+| `block` | `block_pos` | 否 | 玩家看着的方块（在触及范围内且前面没有实体时）。自 1.21 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。自 1.21 起。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家看着的实体，前提是在其触及范围内且前面没有方块。自 1.21 起。 可选。 |
 
 ## player_slot_change
 
@@ -1058,6 +1061,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
 | `handled` | `bool` | 是 | 设为 true 可替代正常使用。服务器保留物品，只应用指定的冷却时间。 |
 | `cooldown_ticks` | `i32` | 是 | 替代使用时，0 表示无冷却，1 到 72000 表示物品原冷却组的游戏刻数。 |
+| `block` | `block_pos` | 否 | 玩家触及范围内所看的方块，忽略其前面的实体。自 1.21 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 所看的那一面。自 1.21 起。 可选。 |
+| `at` | `vec3` | 否 | 所看的位置，以世界坐标表示。自 1.21 起。 可选。 |
 
 ## player_crafted
 
@@ -1344,6 +1350,48 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 点击的面。 |
 | `item` | `item` | 否 | 主手中的物品；空手时省略。 可选。 |
 | `instant` | `bool` | 是 | 方块是否立即破坏，例如草，以及创造模式下的所有方块。设为 true 可立即破坏原本不会立即破坏的方块。设为 false 无效。 |
+
+## player_dig_abort
+
+玩家在触及范围内的方块被破坏之前停止了挖掘，包括不允许其挖掘的方块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `item` | `item` | 否 | 主手中的物品，空手时省略。 可选。 |
+
+## player_release_item
+
+玩家松开了正在使用的物品（例如弓或盾牌），发生在该物品生效之前。像食物那样用完的物品不算松开。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 所在的手。 |
+| `item` | `item` | 否 | 物品。 |
+| `ticks` | `i32` | 否 | 使用了多少 tick。 |
+
+## player_step
+
+玩家的脚步即将踩下压力板、踩坏耕地或踩碎海龟蛋。取消后方块保持原样；如果玩家仍站在压力板上，每个 tick 都会再次询问。踩到绊线不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
 
 ## menu_drag
 

@@ -540,6 +540,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_CLIENT_OPTIONS 104u
 #define CALCITE_V1_EVENT_BUCKET_USE 105u
 #define CALCITE_V1_EVENT_PLAYER_HIT_BLOCK 106u
+#define CALCITE_V1_EVENT_PLAYER_DIG_ABORT 107u
+#define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 108u
+#define CALCITE_V1_EVENT_PLAYER_STEP 109u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -1584,7 +1587,9 @@ typedef struct CalciteHostV1 {
     int32_t (*server_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_set_setting)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*players_known)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_315[10];
+    int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
+    int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_317[8];
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -3116,6 +3121,14 @@ CALCITE_V1_IMPORT("server_set_setting") int32_t calcite_v1_server_set_setting(ui
  * time isn't in it until they're saved. (ID 314)
  */
 CALCITE_V1_IMPORT("players_known") int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The number the game gives the format of its saved data, which goes up with each version: 5141
+ * for 26.4.1. (ID 315)
+ */
+CALCITE_V1_IMPORT("server_data_version") int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+/* Reads an item written as in a command, such as `minecraft:stick[max_stack_size=5]`. What comes
+ * after it isn't read. (ID 316)
+ */
+CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */

@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -47904,6 +47904,13 @@ impl Network {
     fn player_plate(mut self, con: mut Connection, d: usize, at: (i32, i32, i32)) {
         let (x, y, z) = at
         if self.kept_from(con, ACT_STEP, x, y, z) { return }
+        // Only one that's up goes down, and only under a player who's on it.
+        if self.plugins_listen(EVENT_PLAYER_STEP) and con.player.mode != GameType.Spectator and on_plate(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z), at) {
+            let env = self.levels[d].shared_env() else return
+            let Env { facts: f, .. } = env.value
+            let state = self.levels[d].read_block(x, y, z) else return
+            if plate_signal(f, state) == 0 and not self.step_let(mut con, x, y, z) { return }
+        }
         var counted = (0, 0)
         if d < self.entities.len() {
             if let cx_eb_32136 = self.entities[d] {
@@ -47922,7 +47929,7 @@ impl Network {
         var before: u32? = none
         if self.hooks.has(EVENT_PLAYER_ACTION) and players == 1 and all == 0 {
             if let bounds = mover {
-                if bounds.intersects(f64(x) + 0.0625, f64(y), f64(z) + 0.0625, f64(x) + 0.9375, f64(y) + 0.25, f64(z) + 0.9375) {
+                if on_plate(bounds, at) {
                     before = self.levels[d].read_block(x, y, z)
                 }
             }
@@ -106289,7 +106296,7 @@ impl Network {
         return if outcome.changed("result") { some(outcome.field("result") ?? given) } else { some(given) }
     }
 
-    fn block_interact_cancelled(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32) -> bool {
+    fn block_interact_cancelled(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32, at: (f64, f64, f64)) -> bool {
         let lent = self.lend_player(con)
         if not lent { return false }
         var fields = JavaHashMap<String, Tag>()
@@ -106297,6 +106304,7 @@ impl Network {
         fields.insert(String("pos"), Tag.IntArray([x, y, z]))
         fields.insert(String("face"), Tag.Int(face))
         fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("at"), point_tag(at))
         if let item = held_in(con, hand) { fields.insert(String("item"), item) }
         let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_INTERACT_BLOCK, fields, true)
         self.take_lent(mut con, lent)
@@ -106374,7 +106382,7 @@ impl Network {
             self.send(mut con, ClientboundSystemChat { content: text, overlay: true }, State.Play)
         } else if not con.player.awaiting and self.world.dims[d].border.within(f64(x), f64(z)) {
             if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) {
-                let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z)
+                let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z, (at_x, at_y, at_z))
                 if cancelled or con.player.awaiting or con.player.dim != d or not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
                     let virtual_menu = if let open = con.player.container { open.virtual_slots != none } else { false }
                     if virtual_menu { self.send_unlisted_hand(mut con, hand) } else { self.send_inventory(mut con) }
@@ -113110,21 +113118,68 @@ impl Network {
         return some(instant)
     }
 
-    // The block a player looks at within their reach, and which face of it.
-    fn block_in_sight(mut self, con: Connection) -> ((i32, i32, i32), i32)? {
+    // The block a player looks at within their reach, whatever entity is before it.
+    fn block_in_sight(mut self, con: Connection) -> BlockHit? {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return none
         let Env { facts: f, .. } = shared.value
-        let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
-        let from = (con.player.x, con.player.y + eyes, con.player.z)
-        let range = con.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
-        let (vx, vy, vz) = view_vector(con.player.x_rot, con.player.y_rot)
-        let to = (from.0 + vx * range, from.1 + vy * range, from.2 + vz * range)
+        let (from, to) = reach_line(con, "block_interaction_range")
         if self.movement == none { self.movement = some(MovementStates.new(f)) }
         let m = self.movement.take() else return none
         let hit = clip_outline(f, m, self.levels[d], from, to, stack_item(held_in(con, 0)) == "minecraft:scaffolding")
         self.movement = some(m)
-        return if hit.missed { none } else { some(((hit.bx, hit.by, hit.bz), hit.face)) }
+        return if hit.missed { none } else { some(hit) }
+    }
+
+    // The entity a player looks at within their reach, nearer than the block `before` if that's given:
+    // one a click can be on, and not what they ride.
+    fn entity_in_sight(mut self, con: Connection, before: BlockHit?) -> i32? {
+        let d = con.player.dim
+        if d >= self.entities.len() or self.entities[d] == none { return none }
+        let (from, to) = reach_line(con, "entity_interaction_range")
+        let (fx, fy, fz) = from
+        let (tx, ty, tz) = to
+        let area = Aabb { min_x: fx.min(tx) - 1.0, min_y: fy.min(ty) - 1.0, min_z: fz.min(tz) - 1.0, max_x: fx.max(tx) + 1.0, max_y: fy.max(ty) + 1.0, max_z: fz.max(tz) + 1.0 }
+        let me = con.player.entity_id
+        let es = self.take_entities(d)
+        let root = es.list.root_vehicle(me)
+        // A dragon itself can't be clicked, but its parts, which come by its ID.
+        let candidates = es.list.look_candidates(area, me).filter(|c| c.1 == none or ((es.list.pickable(c.0) or es.list.is_dragon(c.0)) and es.list.root_vehicle(c.0) != root))
+        self.put_entities(d, es)
+        var best = f64.MAX
+        if let hit = before { best = (hit.x - fx) * (hit.x - fx) + (hit.y - fy) * (hit.y - fy) + (hit.z - fz) * (hit.z - fz) }
+        var found: i32? = none
+        for (id, bounds, _) in candidates {
+            var b = bounds
+            if b == none {
+                let slot = self.slot_of_entity(id) else continue
+                let cell = self.connections[slot] else continue
+                let other = cell.value else panic("empty conn")
+                if other.player.mode == GameType.Spectator or not player_alive(other) { continue }
+                b = some(scaled_pose_box(other.player.entity_data.number(POSE_ID), other.player.scale, other.player.x, other.player.y, other.player.z))
+            }
+            let bb = b else continue
+            let clip = box_clip(bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.max_y, bb.max_z, from, to) else continue
+            let (cx, cy, cz) = clip
+            let far = (cx - fx) * (cx - fx) + (cy - fy) * (cy - fy) + (cz - fz) * (cz - fz)
+            if far < best {
+                best = far
+                found = some(id)
+            }
+        }
+        return found
+    }
+
+    // Whether plugins let the player's step do what it's about to do to the block at `x`, `y`, `z`
+    // (`player_step`), and they're still where they were.
+    fn step_let(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_STEP) { return true }
+        let d = con.player.dim
+        let state = self.levels[d].read_block(x, y, z)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_STEP, fields)
+        return not outcome.cancelled and not con.closing and not con.gone and player_alive(con) and con.player.dim == d and self.levels[d].read_block(x, y, z) == state
     }
 
     fn block_break_action(mut self, con: mut Connection, x: i32, y: i32, z: i32, action: i32, direction: i32) {
@@ -113264,6 +113319,12 @@ impl Network {
             }
         } else if action == ABORT_DESTROY_BLOCK {
             self.abort_destroy(mut con, x, y, z)
+            if self.dry == none and self.plugins_listen(EVENT_PLAYER_DIG_ABORT) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+                if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
+                _ = self.client_player_event(mut con, EVENT_PLAYER_DIG_ABORT, fields)
+            }
         }
     }
 
@@ -116649,9 +116710,12 @@ impl Network {
                     fields.insert(String("hand"), Tag.Int(i32.wrap(HAND_MAIN)))
                     fields.insert(String("sneaking"), Tag.Byte(if con.player.shift { 1i8 } else { 0i8 }))
                     if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
-                    if let ((x, y, z), face) = self.block_in_sight(con) {
-                        fields.insert(String("block"), Tag.IntArray([x, y, z]))
-                        fields.insert(String("face"), Tag.Int(face))
+                    let seen = self.block_in_sight(con)
+                    if let id = self.entity_in_sight(con, seen) {
+                        if let handle = self.entity_interact_handle(id) { fields.insert(String("entity"), Tag.Long(i64.wrap(handle))) }
+                    } else if let hit = seen {
+                        fields.insert(String("block"), Tag.IntArray([hit.bx, hit.by, hit.bz]))
+                        fields.insert(String("face"), Tag.Int(hit.face))
                     }
                     _ = self.client_player_event(mut con, EVENT_PLAYER_SWING, fields)
                 }
@@ -123271,7 +123335,7 @@ impl Network {
         return some(interaction_event_entity(es, dim, self.plugin_world_handle(dim), id, owners, body, health, on_fire, shared, kind))
     }
 
-    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32) -> bool {
+    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32, at: (f64, f64, f64)) -> bool {
         let target = self.entity_interact_handle(id) else return false
         let lent = self.lend_player(con)
         if not lent { return false }
@@ -123279,6 +123343,7 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
         fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("at"), point_tag(at))
         let non_player = if target == mob_handle(id) { some((con.player.dim, id)) } else { none }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
@@ -123563,7 +123628,7 @@ impl Network {
             }
         }
         if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_in_reach(con, d, p.entity_id) {
-            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand)
+            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand, read_lp_vec3(p.rest, 0).0)
             if cancelled or con.player.awaiting or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
                 self.send_inventory(mut con)
                 return true
@@ -126209,12 +126274,12 @@ impl Network {
     }
 
     fn send_suggestions(mut self, con: mut Connection, answer: own ClientboundCommandSuggestions, contributors: List<String>) {
+        var all = answer
+        if all.suggestions.len() > 1000 { all.suggestions.truncate(1000) }
         if contributors.is_empty() {
-            var vanilla = answer
-            if vanilla.suggestions.len() > 1000 { vanilla.suggestions.truncate(1000) }
-            self.send(mut con, vanilla, State.Play)
+            self.send(mut con, all, State.Play)
         } else {
-            let (packet, dropped) = fit_suggestions(answer, con.out.compression(), self.world.registries)
+            let (packet, dropped) = fit_suggestions(all, con.out.compression(), self.world.registries)
             if dropped > 0 {
                 self.logs.push(Entry.warn("Dropped {dropped} command suggestions from plugins {contributors.join(", ")} to fit the reply packet"))
             }
@@ -150525,7 +150590,7 @@ impl Network {
             let (px, py, pz) = at
             if f.is_a(block, String("FarmlandBlock")) and f64(self.levels[d].next_float()) < fell - 0.5 and not self.spawn_protected(con, d, px, pz) and not self.kept_from(con, ACT_TRAMPLE, px, py, pz) {
                 let (w, h) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
-                if w * w * h > 0.512f32 {
+                if w * w * h > 0.512f32 and self.step_let(mut con, px, py, pz) {
                     self.player_trample(mut con, px, py, pz)
                 }
             }
@@ -150544,8 +150609,9 @@ impl Network {
         if self.spawn_protected(con, d, x, z) or self.kept_from(con, ACT_TRAMPLE, x, y, z) {
             return
         }
+        if not self.levels[d].egg_breaks(x, y, z, randomness) or not self.step_let(mut con, x, y, z) { return }
         let lent_maps = self.maps_acquire(d)
-        self.levels[d].destroy_egg(x, y, z, randomness)
+        self.levels[d].break_egg(x, y, z)
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
@@ -154042,6 +154108,11 @@ impl Network {
         fields.insert(String("sneaking"), Tag.Byte(if con.player.shift { 1i8 } else { 0i8 }))
         fields.insert(String("handled"), Tag.Byte(0))
         fields.insert(String("cooldown_ticks"), Tag.Int(0))
+        if let hit = self.block_in_sight(con) {
+            fields.insert(String("block"), Tag.IntArray([hit.bx, hit.by, hit.bz]))
+            fields.insert(String("face"), Tag.Int(hit.face))
+            fields.insert(String("at"), point_tag((hit.x, hit.y, hit.z)))
+        }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_USE_ITEM, fields, 1u64 << u64.wrap(slot))
         if con.closing or con.gone or not in_world(con) or not player_alive(con) { return false }
         // A handler can teleport the player or edit either hand. Never use an old
@@ -154637,6 +154708,16 @@ impl Network {
     // `SpyglassItem.releaseUsing` returns true. Apply the cooldown and remainder after
     // the stop sound (CAL-214, CAL-1135).
     fn let_go(mut self, con: mut Connection) {
+        if using_item(con) and self.dry == none and self.plugins_listen(EVENT_PLAYER_RELEASE_ITEM) {
+            if let used = con.player.use_item.copy() {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("hand"), Tag.Int(used_hand(con)))
+                fields.insert(String("item"), used.copy())
+                fields.insert(String("ticks"), Tag.Int(con.player.use_duration - con.player.use_remaining))
+                _ = self.client_player_event(mut con, EVENT_PLAYER_RELEASE_ITEM, fields)
+                if con.closing or con.gone or not in_world(con) or not player_alive(con) { return }
+            }
+        }
         // Each only where the used hand still holds the item in use, `isSameItem`, the held stack
         // then the one released (CAL-1353).
         if using_item(con) and stack_item(con.player.use_item.copy()) == "minecraft:spyglass" and stack_item(held_in(con, used_hand(con))) == "minecraft:spyglass" {
@@ -169902,6 +169983,26 @@ fn lightable(f: Facts, state: u32) -> bool {
 
 fn face_step(face: i32) -> (i32, i32, i32) {
     return if face == 0 { (0, -1, 0) } else if face == 1 { (0, 1, 0) } else if face == 2 { (0, 0, -1) } else if face == 3 { (0, 0, 1) } else if face == 4 { (-1, 0, 0) } else { (1, 0, 0) }
+}
+
+// From a player's eyes to as far as their reach, the attribute `range`, goes the way they look.
+fn reach_line(con: Connection, range: str) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let far = con.player.attributes.value(attribute_id(String(range)) ?? 0)
+    let y = con.player.y + scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
+    let (vx, vy, vz) = view_vector(con.player.x_rot, con.player.y_rot)
+    return ((con.player.x, y, con.player.z), (con.player.x + vx * far, y + vy * far, con.player.z + vz * far))
+}
+
+// A place as an event's field has it.
+fn point_tag(at: (f64, f64, f64)) -> Tag {
+    let (x, y, z) = at
+    return Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])
+}
+
+// Whether what has the box `b` is on the pressure plate at `at`.
+fn on_plate(b: Aabb, at: (i32, i32, i32)) -> bool {
+    let (x, y, z) = at
+    return b.intersects(f64(x) + 0.0625, f64(y), f64(z) + 0.0625, f64(x) + 0.9375, f64(y) + 0.25, f64(z) + 0.9375)
 }
 
 // The hand the player uses with, `getUsedItemHand`: the off hand, 1, where their living flags'
