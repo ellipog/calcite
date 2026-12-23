@@ -1,6 +1,6 @@
-/// Checks the quick ticks of dropped items and falling blocks against their ticks made step by step, as
-/// vanilla makes them: the same places and motion (CAL-3045), and the same chunks kept in the server's
-/// chunk cache (CAL-3031).
+/// Checks the quick ticks of dropped items, falling blocks and slimes against their ticks made step by step,
+/// as vanilla makes them: the same places and motion (CAL-3045), and the same chunks kept in the server's
+/// chunk cache (CAL-3031), in the rain as well (CAL-3053).
 ///
 /// First what holds one up from out of its own block, which each comes straight down on: a fence, a wall
 /// and a closed gate under it, and an open lid and a moving piston beside it. Then many by chance, over the
@@ -11,6 +11,7 @@ module test.quick_ticks
 import nbt.tag.{Tag}
 import protocol.play.{DEBUG_ENTITY_BLOCK_INTERSECTIONS}
 import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.level.{Level, SPAWN_RADIUS}
@@ -21,21 +22,27 @@ import world.block_level.{MovingPiston, Openers, SHULKER_CLOSED, SHULKER_CLOSING
 import world.boat.{Boat}
 import world.body.{BodyFacts, EntitySound}
 import world.chunk.{BlockStates}
+import world.chunk_reads.{READ_BIOMES}
 import world.collision.{Aabb, CollisionStates}
 import world.damage.{DamageTypes}
-import world.entities.{Entities}
+import world.entities.{Entities, StackSizes}
 import world.falling_block.{FallingBlock}
 import world.game_events.{post}
 import world.inside.{Acted}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Tracker as ItemTracker}
 import world.level_writer.{UPDATE_ALL}
+import world.living.{LivingFacts}
+import world.mob.{Mob, SLIME}
 import world.movement.{MovementStates}
 import world.pos.{ChunkPos}
+import world.random_ticks.{TickPlace}
 import world.state_shapes.{StateRow}
 import world.states.{ExtraBlock}
 import world.tnt.{PrimedTnt}
+import world.variants.{MobFacts}
 import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts}
+import worldgen.temperature.{Temperatures}
 
 const AIR: i32 = 0
 const REST: i32 = 1
@@ -73,11 +80,34 @@ impl Wearing for Plain {
     }
 }
 
+impl StackSizes for Plain {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
 struct World {
     f: Facts
     m: MovementStates
     t: BodyFacts
     types: DamageTypes
+}
+
+// Rain over the whole level, in its one biome.
+fn rain_on(level: mut Level) {
+    level.climate = some(Shared(Temperatures.of([0.8f32], [false], [true])))
+    level.place = TickPlace { raining: true }
+}
+
+// Whether one of the 4 chunks last asked for was asked for its biomes, as only the rain has these do.
+fn biome_asked(level: Level) -> bool {
+    let slots = level.read_slots()
+    for i in 4usize..8 {
+        if slots[i] == READ_BIOMES {
+            return true
+        }
+    }
+    return false
 }
 
 /// One thing that ticks: what it is, where, and how it moves, and the box of a boat about it.
@@ -101,11 +131,12 @@ fn stone() -> Tag {
 }
 
 /// What became of a thing that ticked: where it was and what the chunk cache held after each tick, how
-/// many of the ticks were quick ones, and how high it was at the end.
+/// many of the ticks were quick ones, how high it was at the end, and how many of the ticks asked for a biome.
 struct Ran {
     lines: List<String>
     quick: i32
     y: f64
+    biomes: i32 = 0
 }
 
 // `a` ticked up to `most` times, step by step where `whole`, others asking the chunk cache for chunks
@@ -115,6 +146,7 @@ fn ticked(w: World, level: mut Level, a: Thing, most: i64, whole: bool) -> Ran {
     level.debug_views.server_enabled[usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS)] = whole
     var out = List<String>()
     var quick = 0
+    var biomes = 0
     var sounds = List<EntitySound>()
     if a.what == SAND {
         var p = FallingBlock.fall(1, a.seed, i32.saturate(a.x.floor()), i32.saturate(a.y.floor()), i32.saturate(a.z.floor()), state(w.f, "sand"), Tag.End)
@@ -128,11 +160,12 @@ fn ticked(w: World, level: mut Level, a: Thing, most: i64, whole: bool) -> Ran {
                 p.tick(w.f, w.m, w.t, level, false, false, false, -64, 319, mut sounds)
             }
             out.push(fell_to(level, was, p.body.y, p.body.vy))
+            biomes += if biome_asked(level) { 1 } else { 0 }
             if p.body.removed or p.fell != none {
                 break
             }
         }
-        return Ran { lines: out, quick: quick, y: p.body.y }
+        return Ran { lines: out, quick: quick, y: p.body.y, biomes: biomes }
     }
     var e = ItemEntity.moving(1, a.seed, a.x, a.y, a.z, stone(), a.vx, a.vy, a.vz)
     for i in 0i64..most {
@@ -146,11 +179,12 @@ fn ticked(w: World, level: mut Level, a: Thing, most: i64, whole: bool) -> Ran {
         let to = "{e.body.x.to_bits()} {e.body.y.to_bits()} {e.body.z.to_bits()}"
         let motion = "{e.body.vx.to_bits()} {e.body.vy.to_bits()} {e.body.vz.to_bits()}"
         out.push("from {x}, {y}, {z} to {to} at {motion}, on ground {e.body.on_ground}: {asked(level)}")
+        biomes += if biome_asked(level) { 1 } else { 0 }
         if e.body.removed {
             break
         }
     }
-    return Ran { lines: out, quick: quick, y: e.body.y }
+    return Ran { lines: out, quick: quick, y: e.body.y, biomes: biomes }
 }
 
 fn fell_to(level: Level, was: f64, y: f64, vy: f64) -> String {
@@ -172,6 +206,7 @@ fn ticked_among_many(w: World, level: mut Level, a: Thing, most: i64) -> Ran {
     es.add_compact_falling(1, a.seed, i32.saturate(a.x.floor()), i32.saturate(a.y.floor()), i32.saturate(a.z.floor()), state(w.f, "sand"), 1u64)
     var alone: FallingBlock? = none
     var y = 0.0
+    var biomes = 0
     for i in 0i64..most {
         es.begin_tick()
         ask_before(level, a.seed * 100 + i)
@@ -186,6 +221,7 @@ fn ticked_among_many(w: World, level: mut Level, a: Thing, most: i64) -> Ran {
                 check(ran == 1usize, "sand among many wasn't ticked, in chunk {c_of(a.x)}, {c_of(a.z)}")
                 quick += 1
                 out.push(fell_to(level, was, es.compact_falling[0].y, es.compact_falling[0].vy))
+                biomes += if biome_asked(level) { 1 } else { 0 }
                 continue
             }
         }
@@ -194,13 +230,14 @@ fn ticked_among_many(w: World, level: mut Level, a: Thing, most: i64) -> Ran {
             p.body.others = a.boats.copy()
             p.tick(w.f, w.m, w.t, level, false, false, false, -64, 319, mut sounds)
             out.push(fell_to(level, was, p.body.y, p.body.vy))
+            biomes += if biome_asked(level) { 1 } else { 0 }
             y = p.body.y
             if p.body.removed or p.fell != none {
                 break
             }
         }
     }
-    return Ran { lines: out, quick: quick, y: y }
+    return Ran { lines: out, quick: quick, y: y, biomes: biomes }
 }
 
 fn c_of(x: f64) -> i32 {
@@ -472,9 +509,12 @@ fn one_by_one(w: World, r: Registries) {
     var quick = [0, 0, 0, 0]
     var many = 0
     var ticks = 0
-    for seed in 0i64..20 {
+    for seed in 0i64..30 {
         var random = LegacyRandom.new(seed + 3031)
         var level = ticking_level(w.f, r, seed)
+        if seed >= 20 {
+            rain_on(mut level)
+        }
         for _ in 0..[0, 0, 30, 200][usize.wrap(random.next_int_below(4))] {
             let edge = if random.next_int_below(8) == 0 { SPAWN_RADIUS * 16 + 10 } else { 0 }
             let (x, z) = (random.next_int_below(36) - 10 + edge, random.next_int_below(36) - 10)
@@ -539,6 +579,92 @@ fn one_by_one(w: World, r: Registries) {
     println("one by one: {ticks} ticks, quick {quick[0]} in the air, {quick[1]} at rest, {quick[2]} buried, {quick[3]} of sand and {many} of sand among many")
     check(quick[0] > 500 and quick[1] > 500 and quick[2] > 100 and quick[3] > 500 and many > 500, String("too few quick ticks of one kind"))
     println("ok one by one")
+}
+
+// Every tick in the rain asks for the biome there, whether what ticks burns or not, `isInRain`, and none does
+// in the dry or under a roof.
+fn in_the_rain(w: World, r: Registries) {
+    for (place, rains, roof) in [("in the dry", false, false), ("in the rain", true, false), ("under a roof in the rain", true, true)] {
+        var level = ticking_level(w.f, r, 3053)
+        if rains {
+            rain_on(mut level)
+        }
+        if roof {
+            _ = level.set_block(8, -40, 8, state(w.f, "stone"), UPDATE_ALL)
+        }
+        for seed in 1i64..=4 {
+            var ran = List<(String, Ran)>()
+            for (name, what, y) in [("an item in the air", AIR, -50.0), ("an item at rest", REST, -60.0), ("sand", SAND, -46.0)] {
+                let a = Thing { what: what, seed: seed, x: 8.5, y: y, z: 8.5, vx: 0.0, vy: 0.0, vz: 0.0, boats: List<Aabb>() }
+                let quickly = ticked(w, mut level, a, 12, false)
+                check(quickly.quick > 6, "{name} {place} has only {quickly.quick} quick ticks")
+                ran.push((String(name), quickly))
+                ran.push(("{name}, step by step,", ticked(w, mut level, a, 12, true)))
+                if what == SAND {
+                    ran.push((String("sand among many"), ticked_among_many(w, mut level, a, 12)))
+                }
+            }
+            ran.push((String("lit TNT"), lit(w, level, seed, 8.5, 8.5)))
+            for (name, one) in ran {
+                let all = i32.wrap(one.lines.len())
+                check(all == 12 and one.biomes == if rains and not roof { all } else { 0 }, "{name} {place} asks for a biome in {one.biomes} of {all} ticks")
+            }
+        }
+    }
+    println("ok in the rain")
+}
+
+// Slimes on the ground of a flat world nobody has built in, near the edges of chunks and in the middle, in the
+// dry and in the rain: where they go, and what the chunk cache holds after each tick.
+fn slimes(w: World, r: Registries) {
+    let lf = LivingFacts.new(w.f)
+    let facts = MobFacts.vanilla(4, [1], [2])
+    let kind = u32.wrap(i64.wrap(builtin_entries(7).find("slime") ?? panic("no slimes")))
+    var level = ticking(flat_level(w.f, r, 3053))
+    var random = LegacyRandom.new(3053i64)
+    var quick = 0u64
+    var ticks = 0u64
+    var biomes = [0, 0]
+    for round in 0i64..150 {
+        let rains = round % 3 == 2
+        if rains {
+            rain_on(mut level)
+        } else {
+            level.place = TickPlace {}
+        }
+        let (x, z) = (random.next_double() * 36.0 - 10.0, random.next_double() * 36.0 - 10.0)
+        let size = [1, 2, 4][usize.wrap(random.next_int_below(3))]
+        var ran = List<List<String>>()
+        for fast in [false, true] {
+            var es = Entities.new()
+            es.fast_slime_enabled = fast
+            var slime = Mob.made(lf, facts, SLIME, kind, 1, round + 1, x, -60.0, z)
+            slime.set_slime_size(size, true)
+            slime.living.snap_to(x, -60.0, z, 0.0f32, 0.0f32)
+            es.add_mob(slime)
+            var lines = List<String>()
+            for i in 0i64..60 {
+                ask_before(level, round * 100 + i)
+                var sounds = List<EntitySound>()
+                es.tick(w.f, w.m, w.t, lf, Plain {}, level, -64, false, mut sounds)
+                _ = es.take_shown()
+                let (bx, by, bz) = es.place(1) ?? panic("the slime's gone")
+                lines.push("{bx.to_bits()} {by.to_bits()} {bz.to_bits()}: {asked(level)}")
+                if rains and biome_asked(level) {
+                    biomes[if fast { 1 } else { 0 }] += 1
+                }
+            }
+            quick += es.fast_slime_hits
+            ticks += if fast { 60u64 } else { 0u64 }
+            ran.push(lines)
+        }
+        for (i, line) in ran[1].enumerate() {
+            check(line == ran[0][i], "a slime of size {size} from {x}, {z}, in the rain: {rains}, tick {i}:\n{line}\nand step by step\n{ran[0][i]}")
+        }
+    }
+    println("slimes: {quick} quick ticks of {ticks}, {biomes[0]} ask for a biome")
+    check(quick * 2u64 > ticks and biomes[0] > 2500 and biomes[1] == biomes[0], "{quick} quick ticks of {ticks}, and {biomes[0]} and {biomes[1]} that ask for a biome")
+    println("ok slimes")
 }
 
 // Sand that falls onto the ground at `x`, `z`, ticked by its `way`, step by step, by itself, or among many
@@ -657,7 +783,12 @@ fn over_edges(w: World, r: Registries) {
     var level = ticking_level(w.f, r, 3031)
     for (x, z) in [(5, 5), (5, 15), (15, 5), (0, 5), (5, 0), (0, 0), (15, 15), (0, 15), (15, 0)] {
         var random = LegacyRandom.new(i64(x * 16 + z))
-        for round in 0..60 {
+        level.place = TickPlace {}
+        for round in 0..80 {
+            // The last ones in the rain (CAL-3053).
+            if round == 60 {
+                rain_on(mut level)
+            }
             // Any 4 of the chunks about it and some far off, its own among them most of the time.
             var held = List<(i32, i32)>()
             if random.next_int_below(4) != 0 {
@@ -706,8 +837,8 @@ fn rest_over_edges(w: World, r: Registries) {
     var loaded = 0
     for seed in 1i64..=200 {
         let (x, z) = (14.8 + random.next_double() * 2.4, 14.8 + random.next_double() * 2.4)
-        let want = lit(w, built, seed, x, z)
-        let got = lit(w, flat, seed, x, z)
+        let want = lit(w, built, seed, x, z).lines
+        let got = lit(w, flat, seed, x, z).lines
         for (i, line) in got.enumerate() {
             check(line == want[i], "TNT at rest at {x}, {z}, tick {i}, on ground nobody changed:\n{line}\nand where blocks were put\n{want[i]}")
             if not line.contains("pending=[]") {
@@ -721,8 +852,9 @@ fn rest_over_edges(w: World, r: Registries) {
 
 // 12 ticks of lit TNT that lies on the ground at `x`, `z`, others asking for chunks before each: where it was
 // and what the chunk cache held after.
-fn lit(w: World, level: Level, seed: i64, x: f64, z: f64) -> List<String> {
+fn lit(w: World, level: Level, seed: i64, x: f64, z: f64) -> Ran {
     var out = List<String>()
+    var biomes = 0
     var sounds = List<EntitySound>()
     var p = PrimedTnt.primed(1, seed, x, -60.0, z, 0.0, none, state(w.f, "tnt"), Tag.End)
     p.body.vx = 0.0
@@ -732,8 +864,9 @@ fn lit(w: World, level: Level, seed: i64, x: f64, z: f64) -> List<String> {
         ask_before(level, seed * 100 + i)
         check(not p.tick(w.f, w.m, w.t, level, false, mut sounds), String("TNT went off"))
         out.push("{p.body.x}, {p.body.y}, {p.body.z}: {asked(level)}")
+        biomes += if biome_asked(level) { 1 } else { 0 }
     }
-    return out
+    return Ran { lines: out, quick: 0, y: p.body.y, biomes: biomes }
 }
 
 // What listens near where sand lands is to hear it, so among many it's handed over to land by its own tick,
@@ -770,6 +903,8 @@ pub fn main() {
     thrown_up(w, r)
     held_up(with_custom, r)
     one_by_one(w, r)
+    in_the_rain(w, r)
+    slimes(w, r)
     over_edges(w, r)
     rest_over_edges(w, r)
     heard_landing(w, r)
