@@ -377,7 +377,7 @@ En entitet ble fjernet fordi den ble drept, forkastet eller despawnet. Serveren 
 
 ## entity_damage
 
-En spiller skal ta skade, etter usårbarhet, skadepause og vanskelighetsgrad og før blokkering og rustning. Avbryter du, blir spilleren uskadd. Serveren utløser ikke hendelsen for mobber og andre entiteter ennå.
+En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om treffet aldri kom.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ En spiller skal ta skade, etter usårbarhet, skadepause og vanskelighetsgrad og 
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
-| `amount` | `f32` | ja | Skaden før rustning. |
-| `knockback` | `f64` | ja | Styrken på knockback. |
+| `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
+| `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ En mob døde.
 
 ## entity_heal
 
-En spiller er i ferd med å få tilbake helse. Andre entiteter utløser den ikke ennå.
+En spiller eller en mob er i ferd med å få tilbake helse.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
