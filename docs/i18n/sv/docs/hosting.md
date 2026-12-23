@@ -11,7 +11,7 @@ För pluginkatalogen och publiceringswebbplatsen, se [Drift av butiken](../../..
 
 ## Hot restart {#hot-restarts}
 
-En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
+En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen, om inte falska malmer (`hide-ores-decoys`) är på. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
 
 Sätt att starta en:
 
@@ -119,6 +119,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `bug-report-link` | Serverns länkar |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Det gamla paketet tas bort och det nya erbjuds. Att tacka nej till ett obligatoriskt paket kopplar bort spelaren, som vid inloggning |
 | `max-world-size`, världsgränsen | Världsgränsen |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sina chunkar igen, de närmaste först, lika mycket data som när de ansluter. Med `hide-ores-decoys` på händer det vid varje hot restart, eftersom varje process lägger ut sina egna falska malmer |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
 | Allt annat i spelet | Spelarlistan, tid, väder, spawnpunkt, tickhastighet, hälsa, erfarenhet, effekter, attribut, boss bars, kommandon och inventarium skickas igen |
 

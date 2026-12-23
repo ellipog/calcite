@@ -11,7 +11,7 @@ For the plugin directory and publishing site, see [Store operations](store-opera
 
 ## Hot restarts
 
-A hot restart replaces the running server with a new process, a new build or the same one, and the players stay connected. They don't see a loading screen and aren't sent their chunks again. The world stops for a moment, about as long as a lag spike, and then play goes on.
+A hot restart replaces the running server with a new process, a new build or the same one, and the players stay connected. They don't see a loading screen, and they aren't sent their chunks again unless ore decoys (`hide-ores-decoys`) are on. The world stops for a moment, about as long as a lag spike, and then play goes on.
 
 Ways to start one:
 
@@ -119,6 +119,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | `bug-report-link` | The server's links |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | The old pack taken away and the new one offered. Declining a required pack disconnects, as it does at login |
 | `max-world-size`, the world border | The world border |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Their chunks again, nearest first, as much data as when they join. With `hide-ores-decoys` on every hot restart does this, as each process places its own decoys |
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
 | Anything else in game | The tab list, time, weather, spawn point, tick rate, health, experience, effects, attributes, boss bars, commands and inventory are sent again |
 
