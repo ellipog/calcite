@@ -17,6 +17,7 @@ Calcite is written in [Calx](https://calxlang.com). Module `a.b` is the file `sr
 | `nbt`, `protocol` | NBT and SNBT; packets, their codecs and IDs |
 | `pack`, `registry`, `resources` | Data packs, the registries they fill, and identifiers |
 | `plugin` | Loading and running plugins, native and WASM, and the ABI they call. [Your first plugin](../docs/plugins/first-plugin.md) starts the docs on it |
+| `render` | `calcite --render`, maps of a saved world as PNGs ([D2628](../docs/decisions/D2628.md)) |
 | `rig` | Calcite's side of the oracle rig: its adapter, its probes, and the bots |
 | `server` | The server: connections, ticks, levels, commands, saving, restarts, crash recovery, updates and profiling |
 | `storage` | The world's files: regions, chunks, entities, players and saved data |

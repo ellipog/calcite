@@ -123,7 +123,7 @@ import server.i18n.{rescue_why_changed_record, rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.env.{os}
-import std.fs.{File, FsError, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
+import std.fs.{File, FsError, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, open_read, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.thread.{sleep}
@@ -1506,6 +1506,90 @@ pub fn file_hash(file: String) -> String {
     return match read(file) {
         ok(b) => hex(sha256(b)),
         err(_) => String(),
+    }
+}
+
+/// Whether any journal in `rescue`, a level's rescue folder, holds a chunk of the region files in
+/// `folder`, a folder in the world's such as `dimensions/minecraft/overworld/region`. Those files
+/// may lack it, but needn't: a journal keeps what's been saved since until the next save of all
+/// there is. It reads each record's key and none of what's in it, so that a large journal needn't
+/// fit in memory, checks no checksum, and stops at the first it finds, or where a file is cut off,
+/// as one a server is writing may be (CAL-2496).
+pub fn journals_have_chunk(rescue: String, folder: String) -> bool {
+    let names = match list(rescue) {
+        ok(n) => n,
+        err(_) => return false,
+    }
+    for name in names {
+        if not name.ends_with(".bin") or not (name.starts_with(SAVER) or name.starts_with("entities-")) {
+            continue
+        }
+        let journal = join(rescue, name)
+        if not is_file(journal) {
+            continue
+        }
+        let file = match open_read(journal) {
+            ok(f) => f,
+            err(_) => continue,
+        }
+        let found = has_key_from(file, "{folder}/c.")
+        match file.close() {
+            ok => {},
+            err(_) => {},
+        }
+        if found {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a record of the journal `file` has a key that starts with `lead`.
+fn has_key_from(file: File, lead: String) -> bool {
+    let magic = MAGIC.to_bytes()
+    match file.read_part(0, magic.len()) {
+        ok(start) => {
+            if start != magic {
+                return false
+            }
+        },
+        err(_) => return false,
+    }
+    var at = u64(magic.len())
+    loop {
+        let head = match file.read_part(at, FRAME_HEAD + BATCH_HEAD) {
+            ok(b) => b,
+            err(_) => return false,
+        }
+        if head.len() < FRAME_HEAD + BATCH_HEAD {
+            return false
+        }
+        let end = at + u64(FRAME_HEAD) + u64(u32_le(head, 0))
+        at += u64(FRAME_HEAD + BATCH_HEAD)
+        for _ in 0..u32_le(head, FRAME_HEAD + 16) {
+            if at >= end {
+                return false
+            }
+            // A record's start, its key, no longer than `target_of` takes, and its payload's length.
+            let b = match file.read_part(at, RECORD_HEAD + 1024) {
+                ok(part) => part,
+                err(_) => return false,
+            }
+            if b.len() < RECORD_HEAD {
+                return false
+            }
+            let key = usize(u16_le(b, 9))
+            if b.len() < RECORD_HEAD + key {
+                return false
+            }
+            if is_prefix(lead.to_bytes(), b[11..11 + key]) {
+                return true
+            }
+            at += u64(RECORD_HEAD + key) + u64(u32_le(b, 11 + key))
+        }
+        if at != end {
+            return false
+        }
     }
 }
 
