@@ -250,7 +250,7 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 
 To hide a message from some players, set `excluded_recipients` to a list of player handles, such as everyone who ignores the sender. The sender can be on it too. A handler that sets the list replaces the one before, so read it first and add to it. Handles that are stale, repeated or not a player's do nothing.
 
-`"command_preprocess"` runs before a player's command, in their region. It also runs in the global instance for console commands, where `player` is missing. Its handler takes `u64` and gets both. Make the context for its calls from that token: `RegionCtx { token: token }` where `player` is there, and `GlobalCtx { token: token }` where it's missing. Cancelling skips the command. Changing `command` for the console needs the `console` capability.
+`"command_preprocess"` runs before a player's command, in their region. It also runs in the global instance for console commands, where `player` is missing. Its handler takes `u64` and gets both. Make the context for its calls from that token: `RegionCtx { token: token }` where `player` is there, and `GlobalCtx { token: token }` where it's missing. Cancelling skips the command. Changing `command` for the console needs the `console` capability. Write it without the `/` a player types. A `command` changed to start with a `/` runs only if a plugin's command has that name, such as `//set`. Otherwise it's skipped.
 
 Block, item and entity interactions run on the client's budget. Cancelling a block or entity interaction skips its normal action. In a `"player_interact_entity"` handler, `entity_snapshot` reads the entity that was clicked.
 

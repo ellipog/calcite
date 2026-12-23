@@ -11,7 +11,7 @@ Para el directorio de plugins y el sitio de publicación, consulta la [guía de 
 
 ## Reinicios en caliente {#hot-restarts}
 
-Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.
+Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks, salvo con las menas falsas (`hide-ores-decoys`) activadas. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.
 
 Formas de iniciar uno:
 
@@ -119,6 +119,7 @@ Un ajuste modificado antes del reinicio, o una compilación nueva, puede hacer q
 | `bug-report-link` | Los enlaces del servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Se retira el paquete anterior y se ofrece el nuevo. Rechazar un paquete obligatorio desconecta, igual que al entrar |
 | `max-world-size`, el borde del mundo | El borde del mundo |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sus chunks otra vez, primero los más cercanos: tantos datos como al entrar. Con `hide-ores-decoys` activado pasa en cada reinicio en caliente, porque cada proceso coloca sus propias menas falsas |
 | Etiquetas, recetas y avances, de datapacks o una compilación nueva | Las etiquetas, recetas, el libro de recetas y los avances |
 | Los canales que registran los plugins | La lista nueva |
 | Cualquier otra cosa en partida | Se vuelven a enviar la lista de jugadores, la hora, el clima, el punto de aparición, la frecuencia de ticks, la salud, la experiencia, los efectos, los atributos, las barras de jefe, los comandos y el inventario |
@@ -496,7 +497,17 @@ Si el servidor falla `crash-loop-limit` veces dentro de `crash-loop-minutes`, 3 
 
 ### Bloqueos {#hangs}
 
-Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL, o hasta un minuto después mientras el sistema escribe el volcado. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Un segundo antes del SIGQUIT, el supervisor pregunta al servidor en qué trabaja el generador de chunks de cada dimensión y a qué esperan las lecturas y los guardados de chunks del servidor, y el informe recoge las respuestas en "Chunk generator". Si el SIGQUIT ya toca cuando el supervisor empieza a vigilar, como al escribir `stop` a un servidor bloqueado sin jugadores en partida, pregunta en ese momento, y el SIGQUIT espera la respuesta hasta un segundo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
+Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL, o hasta un minuto después mientras el sistema escribe el volcado. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Un segundo antes del SIGQUIT, el supervisor pregunta al servidor qué está haciendo, para el informe. Si el SIGQUIT ya toca cuando el supervisor empieza a vigilar, como al escribir `stop` a un servidor bloqueado sin jugadores en partida, pregunta en ese momento, y el SIGQUIT espera la respuesta hasta un segundo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
+
+El informe dice dónde se quedó bloqueado el servidor, igual que el que escribe `max-tick-time`:
+
+- Tras la excepción vienen las llamadas en las que estaba el hilo del servidor, la más interna primero, cada una con su archivo y su línea. Las de un plugin también aparecen.
+- "Server thread" dice en qué trabajaba, como una entidad, un comando o un plugin, y cuánto tiempo de procesador usó mientras se le observaba. Si es casi nada, estaba esperando.
+- "Chunk generator" y "Light and entities" dicen qué les quedaba por hacer a los hilos de cada dimensión y a qué esperaban sus lecturas y guardados de chunks.
+- "Calcite" recoge la versión y la compilación, la memoria, los hilos, los ajustes que influyen en la velocidad, las distancias, los chunks modificados, quién jugaba y dónde, y los plugins.
+- "Thread Dump" recoge las llamadas de todos los hilos.
+
+Puedes publicar el informe. Calcite no pone en él la dirección de ningún jugador ni rutas fuera de la carpeta del servidor, y de un comando que alguien escribió solo pone el nombre. Sí contiene los nombres de los jugadores y dónde estaban, la semilla del mundo, como los informes de vanilla, y en el del supervisor las últimas líneas que el servidor o un plugin escribió en la salida de error estándar. Si los nombres de las llamadas no llegan en ese segundo, el informe da en su lugar la posición de las del hilo del servidor en los archivos de Calcite, con el ID de compilación que hace falta para buscarlas.
 
 ### Configuración ante fallos {#crash-settings}
 
