@@ -2,7 +2,7 @@ module jrt.vm
 
 import jrt.bags.{Keeper}
 import jrt.base.{NULL, Ref, Thrown, taken}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, FIRST_PLUGIN_CLASS, ILLEGAL_STATE_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, OUT_OF_MEMORY_ERROR, SERIALIZABLE, SOFT_REFERENCE, STACK_OVERFLOW_ERROR, STRING}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLASS_NOT_FOUND_EXCEPTION, CLONEABLE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, FIRST_PLUGIN_CLASS, ILLEGAL_STATE_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, OUT_OF_MEMORY_ERROR, SERIALIZABLE, SOFT_REFERENCE, STACK_OVERFLOW_ERROR, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{Host}
 import jrt.disk.{Disk}
@@ -405,6 +405,8 @@ pub struct Hooks {
     pub deserialize_json: fn(mut Vm, Ref, Ref, Ref, Ref) -> Ref ! Thrown
     //@ com/google/gson/InstanceCreator.createInstance(Ljava/lang/reflect/Type;)Ljava/lang/Object;
     pub create_instance: fn(mut Vm, Ref, Ref) -> Ref ! Thrown
+    //@ net/kyori/adventure/text/ComponentLike.asComponent()Lnet/kyori/adventure/text/Component;
+    pub as_component: fn(mut Vm, Ref) -> Ref ! Thrown
     //@ java/security/PrivilegedAction.run()Ljava/lang/Object;
     pub run_action: fn(mut Vm, Ref) -> Ref ! Thrown
     //@ java/security/PrivilegedExceptionAction.run()Ljava/lang/Object;
@@ -530,6 +532,10 @@ pub struct Vm {
     pub call_member: fn(mut Vm, i32, Ref, List<Ref>, List<i64>) -> Ref ! Thrown
     /// The same for `//~ pausable` functions, which can go on after a wait in what it runs.
     pub pausable_member: fn(mut Vm, i32, Ref, List<Ref>, List<i64>) -> Ref ! Thrown
+    /// The plugin's classes that a configuration keeps objects of, by the names it registered them with,
+    /// and what makes such an object again. Only a plugin that registers one has that in it.
+    pub saved_as: List<(String, i32)> = []
+    pub make_saved: (fn(mut Vm, i32, Ref) -> Ref ! Thrown)? = none
     /// The classes' numbers, by their names in bytecode, once something has looked one up.
     class_ids: Map<String, i32> = Map()
     pub handlers: List<Handler> = []
@@ -539,6 +545,11 @@ pub struct Vm {
     /// The plugin's methods that are running, by their numbers, the one that began last at the end. Only
     /// in a plugin that asks who called it, and only the methods that can get to where it does.
     pub calls: List<i32> = []
+    /// Whether that's all of them, so every exception says which it came through. The machine's own have
+    /// no object before something catches one, so the methods they leave are kept until then.
+    pub shows_calls: bool = false
+    left_by: List<i32> = []
+    left_from: usize = 0
     /// The class and the name of one of those.
     pub method_of: fn(i32) -> (i32, str)
     /// No reference in here or in `stopped` is on the stack of a method that runs, so each is one of the
@@ -1214,6 +1225,9 @@ impl Vm {
         let e = self.new_object(class)
         let text = self.new_text(message.copy())
         self.put_r(e, MESSAGE, text)
+        if self.shows_calls {
+            self.keep_calls(e, [])
+        }
         return e
     }
 
@@ -1222,8 +1236,44 @@ impl Vm {
         return Thrown.Ex(self.new_throwable(class, message))
     }
 
+    // Has an exception say which methods it came through: those it has left and those that still run.
+    fn keep_calls(mut self, e: Ref, left: List<i32>) {
+        var all = left.copy()
+        for i in 0..self.calls.len() {
+            all.push(self.calls[self.calls.len() - 1 - i])
+        }
+        self.set_data(e, Data.Ints(all))
+    }
+
+    /// Takes a method that threw `e` off the list of those that run.
+    pub fn out_of(mut self, method: i32, e: Thrown) {
+        _ = self.calls.pop()
+        if let Ex(_) = e {
+            return
+        }
+        // One that nothing asked about ended before this one began.
+        if self.left_from != self.calls.len() + 1 {
+            self.left_by.clear()
+        }
+        self.left_by.push(method)
+        self.left_from = self.calls.len()
+    }
+
     /// The object a handler gets.
     pub fn caught(mut self, e: Thrown) -> Ref {
+        let made = self.object_of(e)
+        if self.shows_calls {
+            if let Ex(_) = e {
+                return made
+            }
+            let left = if self.left_from == self.calls.len() { self.left_by.copy() } else { [] }
+            self.keep_calls(made, left)
+            self.left_by.clear()
+        }
+        return made
+    }
+
+    fn object_of(mut self, e: Thrown) -> Ref {
         return match e {
             Ex(o) => o,
             NullPointer => self.new_object(NULL_POINTER_EXCEPTION),
@@ -2319,6 +2369,15 @@ pub fn char_text(c: i32) -> String {
         out.push('?')
     }
     return out
+}
+
+/// What Java throws where code gets to a class that's nowhere, such as one of a plugin that isn't
+/// installed. Many look for another plugin this way.
+pub fn no_class<T>(vm: mut Vm, name: str) -> T ! Thrown {
+    let why = vm.new_throwable(CLASS_NOT_FOUND_EXCEPTION, name.replace("/", "."))
+    let e = vm.new_throwable(NO_CLASS_DEF_FOUND_ERROR, String(name))
+    vm.put_cause(e, why)
+    fail Thrown.Ex(e)
 }
 
 /// Something the runtime doesn't have, thrown when the plugin gets to it.

@@ -1,0 +1,140 @@
+module jrt.serialization
+
+import jrt.annotations.{note_on}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BANNER_PATTERN, COLOR, FIREWORK_EFFECT, ITEM_STACK, LOCATION, OBJECT_ARRAY, POTION_EFFECT, VECTOR}
+import jrt.game.{log_thrown}
+import jrt.item_data.{alias_of}
+import jrt.members.{construct_now, member_text, method_info, own_constructors, own_methods}
+import jrt.mirrors.{STATIC, notes_of, number_of}
+import jrt.vm.{Vm}
+
+// `ConfigurationSerialization`: the plugin's own classes that a configuration keeps objects of. It says
+// under `==` which class an object is of, by a name the plugin registered it with, and the object is
+// made again by the class's static `deserialize` or `valueOf` or by its constructor, whichever takes a
+// `Map`. The converter keeps those three of every class that can be registered.
+
+const TAKES_A_MAP: str = "(Ljava/util/Map;)"
+const NAMED: str = "Lorg/bukkit/configuration/serialization/SerializableAs;"
+
+/// The name a class goes by in a configuration: Bukkit's own, what `@SerializableAs` says, or its whole
+/// name.
+fn name_for(vm: mut Vm, class: i32) -> String {
+    if let known_as = alias_of(vm, class) {
+        return String(known_as)
+    }
+    let text = notes_of(mut vm, class).value.annotations.copy()
+    if let note = note_on(text, NAMED) {
+        for (name, value) in note.values {
+            if name == "value" {
+                if let Text(said) = value {
+                    return said.copy()
+                }
+            }
+        }
+    }
+    return vm.class_name(class)
+}
+
+fn known(vm: mut Vm, name: String, class: i32) {
+    vm.saved_as.retain(|s| s.0 != name)
+    vm.saved_as.push((name.copy(), class))
+    vm.make_saved = some(make_again)
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.registerClass(Ljava/lang/Class;)V
+pub fn register_class(vm: mut Vm, class: Ref) ! Thrown {
+    let id = try number_of(vm, class)
+    let name = name_for(mut vm, id)
+    known(mut vm, name, id)
+    let whole = vm.class_name(id)
+    known(mut vm, whole, id)
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.registerClass(Ljava/lang/Class;Ljava/lang/String;)V
+pub fn register_class_as(vm: mut Vm, class: Ref, alias: Ref) ! Thrown {
+    let id = try number_of(vm, class)
+    let name = try vm.text(alias)
+    known(mut vm, name, id)
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.unregisterClass(Ljava/lang/String;)V
+pub fn unregister_alias(vm: mut Vm, alias: Ref) ! Thrown {
+    let name = try vm.text(alias)
+    vm.saved_as.retain(|s| s.0 != name)
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.unregisterClass(Ljava/lang/Class;)V
+pub fn unregister_class(vm: mut Vm, class: Ref) ! Thrown {
+    let id = try number_of(vm, class)
+    vm.saved_as.retain(|s| s.1 != id)
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.getClassByAlias(Ljava/lang/String;)Ljava/lang/Class;
+pub fn class_by_alias(vm: mut Vm, alias: Ref) -> Ref ! Thrown {
+    let name = try vm.text(alias)
+    if let (_, class) = vm.saved_as.find(|s| s.0 == name) {
+        return vm.class_object(class)
+    }
+    for class in [ITEM_STACK, COLOR, POTION_EFFECT, FIREWORK_EFFECT, BANNER_PATTERN, LOCATION, VECTOR] {
+        if name_for(mut vm, class) == name or vm.class_name(class) == name {
+            return vm.class_object(class)
+        }
+    }
+    return NULL
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.getAlias(Ljava/lang/Class;)Ljava/lang/String;
+pub fn get_alias(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let id = try number_of(vm, class)
+    let name = name_for(mut vm, id)
+    return vm.new_text(name)
+}
+
+//@ org/bukkit/configuration/serialization/ConfigurationSerialization.deserializeObject(Ljava/util/Map;Ljava/lang/Class;)Lorg/bukkit/configuration/serialization/ConfigurationSerializable;
+pub fn deserialize_as(vm: mut Vm, map: Ref, class: Ref) -> Ref ! Thrown {
+    try vm.not_null(map)
+    let id = try number_of(vm, class)
+    return try make_again(mut vm, id, map)
+}
+
+/// An object of one of the plugin's classes from what a configuration kept of it, or null where the
+/// class can't make one. What it throws is logged, as Paper does, and gives null.
+pub fn make_again(vm: mut Vm, class: i32, map: Ref) -> Ref ! Thrown {
+    let its_name = vm.class_name(class)
+    let methods = try own_methods(mut vm, class)
+    for name in ["deserialize", "valueOf"] {
+        for m in methods {
+            let info = try method_info(mut vm, m)
+            if info.name != name or not info.desc.starts_with(TAKES_A_MAP) or info.flags & STATIC == 0 or info.code < 0 {
+                continue
+            }
+            let set_up = vm.set_up
+            _ = try set_up(mut vm, class)
+            match (vm.call_member)(mut vm, info.code, NULL, [map], []) {
+                ok(made) => return made,
+                err(e) => {
+                    let shown = try member_text(mut vm, m)
+                    log_thrown(mut vm, "ERROR", "[org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call method '{shown}' of class {its_name} for deserialization", e)
+                    return NULL
+                },
+            }
+        }
+    }
+    for c in try own_constructors(mut vm, class) {
+        let info = try method_info(mut vm, c)
+        if info.desc != "{TAKES_A_MAP}V" or info.code < 0 {
+            continue
+        }
+        let args = vm.new_array_of(OBJECT_ARRAY, [map])
+        match construct_now(mut vm, c, info, args) {
+            ok(made) => return made,
+            err(e) => {
+                let shown = try member_text(mut vm, c)
+                log_thrown(mut vm, "ERROR", "[org.bukkit.configuration.serialization.ConfigurationSerialization] Could not call constructor '{shown}' of class {its_name} for deserialization", e)
+                return NULL
+            },
+        }
+    }
+    return NULL
+}

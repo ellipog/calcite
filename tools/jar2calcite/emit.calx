@@ -7,7 +7,7 @@ import tools.jar2calcite.pausing.{SYNCHRONIZED, can_be_dynamic, call_waits, find
 import tools.jar2calcite.library.{LibFn, VmUse, word_parts}
 import tools.jar2calcite.loaders.{shown_text}
 import tools.jar2calcite.mirror.{mirror_of, mirrored}
-import tools.jar2calcite.program.{Program, Target, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, plain, primitive_of, runs_polymorphic, taken_by}
+import tools.jar2calcite.program.{Program, Target, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
@@ -408,7 +408,7 @@ impl Writer {
     // A call that gives nothing.
     fn run(mut self, c: Call, landing: i32) {
         // A method the runtime doesn't have gives a number even where Java's gives nothing.
-        let unused = if c.text.starts_with("absent<") { "_ = " } else { "" }
+        let unused = if is_absent(c) { "_ = " } else { "" }
         if not c.fails {
             self.line(c.text)
         } else if c.waits and self.pauses {
@@ -859,7 +859,8 @@ impl Writer {
         }
         self.line("    \},")
         self.line("    err(_e) => \{")
-        self.line("        _ = _vm.calls.pop()")
+        let left = if self.p.has_traces { "_vm.out_of({i}, _e)" } else { String("_ = _vm.calls.pop()") }
+        self.line("        {left}")
         self.line("        fail _e")
         self.line("    \},")
         self.line("\}")
@@ -1165,6 +1166,10 @@ impl Writer {
                     self.run(c, s.landing)
                 }
             },
+            New(name) if self.p.nowhere.contains(name) => {
+                let c = self.no_class(name, "Ljava/lang/Object;")
+                self.give(s, c)
+            },
             New(name) => {
                 let id = self.p.class_id(name)
                 self.class_ready(some(id), s.landing)
@@ -1207,6 +1212,10 @@ impl Writer {
                 let text = self.val(v)
                 let id = self.p.class_id(name)
                 self.give(s, Call { text: "_vm.is_a({text}, {id})", fails: false, wrap: "int" })
+            },
+            ClassOf(name) if self.p.nowhere.contains(name) => {
+                let c = self.no_class(name, "Ljava/lang/Object;")
+                self.give(s, c)
             },
             ClassOf(name) => {
                 self.sure.insert(s.dst)
@@ -1453,13 +1462,27 @@ impl Writer {
 
     // Something the runtime doesn't have, which throws when Java gets to it.
     fn absent(mut self, name: String, desc: String) -> Call {
+        let owner = owner_of(name)
+        if self.p.nowhere.contains(owner) {
+            return self.no_class(owner, desc)
+        }
         let what = if self.p.world.shared.is_empty() { name.copy() } else { shown_text(name) }
-        _ = self.from_vm("absent")
+        return may_fail("{self.from_vm_as("absent", desc)}(mut _vm, {quoted(what)})")
+    }
+
+    // The use of a class that's nowhere, as Java has it.
+    fn no_class(mut self, name: String, desc: String) -> Call {
+        return may_fail("{self.from_vm_as("no_class", desc)}(mut _vm, {quoted(name)})")
+    }
+
+    // A function of the machine's that gives any type, for one that Java describes as `desc`.
+    fn from_vm_as(mut self, name: str, desc: String) -> String {
+        _ = self.from_vm(name)
         let kind = if desc == "V" { "i32" } else { calx_type(kind_of(desc)) }
         if kind == "Ref" {
             _ = self.from_vm("Ref")
         }
-        return may_fail("absent<{kind}>(mut _vm, {quoted(what)})")
+        return "{name}<{kind}>"
     }
 
     fn library_call(mut self, f: LibFn, result: String, args: List<String>) -> Call {
@@ -1756,8 +1779,8 @@ impl Writer {
         }
         let head = if c.fails { "try " } else { "" }
         if result == "V" {
-            let is_absent = c.text.starts_with("absent<")
-            self.line("{pattern} => {if is_absent { "_ = " } else { "" }}{head}{c.text},")
+            let nothing_there = is_absent(c)
+            self.line("{pattern} => {if nothing_there { "_ = " } else { "" }}{head}{c.text},")
         } else if c.wrap.is_empty() {
             self.line("{pattern} => return {head}{c.text},")
         } else {
@@ -2316,7 +2339,7 @@ impl Writer {
             rows.push_str("    vm.waits.has_monitors = true\n")
         }
         if self.p.functions.any(|f| f.is_followed) {
-            rows.push_str("    vm.method_of = method_of\n")
+            rows.push_str("    vm.method_of = method_of\n    vm.shows_calls = {self.p.has_traces}\n")
         }
         if self.p.makes_updaters {
             self.volatile_fields(mut rows)
@@ -2485,6 +2508,11 @@ fn with_vm(args: List<String>) -> String {
 
 fn plain_call(text: String) -> Call {
     return Call { text: text.copy(), fails: false, wrap: "" }
+}
+
+// Whether it's `Writer.absent` or `Writer.no_class` that gave a call.
+fn is_absent(c: Call) -> bool {
+    return c.text.starts_with("absent<") or c.text.starts_with("no_class<")
 }
 
 fn may_fail(text: String) -> Call {
