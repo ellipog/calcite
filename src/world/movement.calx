@@ -35,6 +35,7 @@ module world.movement
 
 import world.block_flags.{LARGE_COLLISION, OFFSET}
 import world.collision.{Aabb, CollisionBlocks, facing_steps, lid_grown, swept_rows}
+import world.swept.{Swept}
 import world.collision_shapes.{BOX_FLOOR, BOX_UNIT}
 import world.movement_shapes.{factor_blocks, factors, grid_lines, grid_starts}
 import world.outline.{Outlines}
@@ -360,6 +361,13 @@ impl SweepRow {
     }
 }
 
+/// Whether no block from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` is of a state `table` marks, a byte for each,
+/// all read at once and the chunk cache asked nothing (CAL-2858). False where they can't be read so.
+pub fn none_marked<B: CollisionBlocks>(blocks: B, table: List<u8>, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+    var box = Swept.all_of(x0, y0, z0, x1, y1, z1)
+    return box.fits() and blocks.swept_box(table, mut box) and box.flags == 0u8
+}
+
 impl MovementStates {
     /// Every state's shape and every block's factors, the kinds of state as `f` says.
     pub fn new(f: Facts) -> MovementStates {
@@ -644,6 +652,13 @@ impl MovementStates {
             return [Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 0.5, max_z: 1.0 }]
         }
         return self.state_boxes(f, state, x, y, z, mover)
+    }
+
+    /// Whether no block from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` has a shape in the way of what moves,
+    /// `boxes_at` empty for each, all read at once and the chunk cache asked nothing (CAL-2858). Only where
+    /// no block is a moving piston. False where they can't be read so.
+    pub fn shapeless<B: CollisionBlocks>(self, blocks: B, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        return none_marked(blocks, self.sweep, x0, y0, z0, x1, y1, z1)
     }
 
     pub fn is_plain_empty(self, f: Facts, state: u32) -> bool {
@@ -983,7 +998,7 @@ impl MovementStates {
         let moving = blocks.has_moving()
         let has_skip = mover.skip_a != none or mover.skip_b != none
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
-        if not moving and blocks.swept_flat_box(x0, z0, x1, z1) {
+        if not moving and blocks.swept_flat(x0, y0, z0, x1, y1, z1) {
             var any_y = false
             var all_unit = true
             var y_lo = y1 + 1
@@ -1064,6 +1079,27 @@ impl MovementStates {
                     }
                 }
             }
+            return out
+        }
+        var box = Swept.new(x0, y0, z0, x1, y1, z1, SWEEP_FACE)
+        if not moving and self.sweep_at_once(blocks, mover, mut box) {
+            _ = box.any(|x, y, z, state| {
+                if self.sweep[usize(state)] & SWEEP_UNIT != 0u8 {
+                    let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+                    if b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
+                        out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
+                        out.ends.push(out.boxes.len())
+                        out.at.push((x, y, z))
+                    }
+                } else {
+                    let had = out.ends.len()
+                    self.add_shape(f, mut out, state, x, y, z, b, mover, sized)
+                    if out.ends.len() > had {
+                        out.at.push((x, y, z))
+                    }
+                }
+                false
+            })
             return out
         }
         if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
@@ -1185,9 +1221,14 @@ impl MovementStates {
         let z0 = i32.saturate((area.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((area.max_z + 1.0e-7).floor()) + 1
         let moving = blocks.has_moving()
-        let flat_box = not moving and blocks.swept_flat_box(x0, z0, x1, z1)
+        let flat_box = not moving and blocks.swept_flat(x0, y0, z0, x1, y1, z1)
+        var box = Swept.new(x0, y0, z0, x1, y1, z1, SWEEP_FACE)
+        let at_once = not moving and not flat_box and self.sweep_at_once(blocks, mover, mut box)
+        if at_once and box.flags == 0u8 {
+            return DirectMove { mx: dx, my: dy, mz: dz }
+        }
         var y_hi = y1
-        if not flat_box {
+        if not flat_box and not at_once {
             if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
                 return DirectMove { mx: dx, my: dy, mz: dz }
             }
@@ -1198,7 +1239,6 @@ impl MovementStates {
         }
         let sized = area.max_x - area.min_x > 1.0e-7 and area.max_y - area.min_y > 1.0e-7 and area.max_z - area.min_z > 1.0e-7
         let has_skip = mover.skip_a != none or mover.skip_b != none
-        let lava_ok = mover.stands_on_lava
         var flat_y_lo = y1 + 1
         var flat_y_max = y0 - 1
         if flat_box {
@@ -1257,12 +1297,7 @@ impl MovementStates {
                 return DirectMove { mx: dx, my: ry, mz: dz }
             }
         }
-        var units_x: [i32; 32] = [0; 32]
-        var units_y: [i32; 32] = [0; 32]
-        var units_z: [i32; 32] = [0; 32]
-        var unit_n: usize = 0
-        var promoted = false
-        var out = Colliders.new()
+        var met = Met.new()
         var has_last = false
         var last_cx = 0
         var last_cz = 0
@@ -1300,61 +1335,27 @@ impl MovementStates {
                         if flags & SWEEP_UNIT != 0u8 {
                             let fx = f64(x)
                             if area.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
-                                if promoted {
-                                    out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
-                                    out.ends.push(out.boxes.len())
-                                    out.at.push((x, y, z))
-                                } else if unit_n < 32 {
-                                    units_x[unit_n] = x
-                                    units_y[unit_n] = y
-                                    units_z[unit_n] = z
-                                    unit_n += 1
-                                } else {
-                                    promoted = true
-                                    promote_units(mut out, units_x, units_y, units_z, unit_n)
-                                    out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
-                                    out.ends.push(out.boxes.len())
-                                    out.at.push((x, y, z))
-                                }
+                                met.unit(x, y, z)
                             }
                             continue
                         }
-                        if flags & SWEEP_LAVA != 0u8 and not lava_ok {
-                            continue
-                        }
-                        if not promoted {
-                            promoted = true
-                            promote_units(mut out, units_x, units_y, units_z, unit_n)
-                        }
-                        let had = out.ends.len()
-                        if flags & SWEEP_SHULKER != 0u8 {
-                            let progress = blocks.shulker_progress(x, y, z)
-                            if progress == 0.0f32 {
-                                let fx = f64(x)
-                                if area.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
-                                    out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
-                                    out.ends.push(out.boxes.len())
-                                }
-                            } else {
-                                self.add_lid(mut out, state, progress, x, y, z, area, sized)
-                            }
-                        } else if flags & SWEEP_LAVA != 0u8 {
-                            if self.on_lava(blocks, state, x, y, z, mover) {
-                                let fx = f64(x)
-                                let half = Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: 1.0 + fx, max_y: 0.5 + fy, max_z: 1.0 + fz }
-                                if sized and meets(half, area) {
-                                    out.add_box(half)
-                                }
-                            }
-                        } else {
-                            self.add_shape(f, mut out, state, x, y, z, area, mover, sized)
-                        }
-                        if out.ends.len() > had {
-                            out.at.push((x, y, z))
-                        }
+                        self.meet_shape(f, blocks, mut met, state, flags, x, y, z, area, mover, sized)
                     }
                 }
             }
+        } else if at_once {
+            _ = box.any(|x, y, z, state| {
+                let flags = self.sweep[usize(state)]
+                if flags & SWEEP_UNIT == 0u8 {
+                    self.meet_shape(f, blocks, mut met, state, flags, x, y, z, area, mover, sized)
+                } else {
+                    let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+                    if area.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
+                        met.unit(x, y, z)
+                    }
+                }
+                false
+            })
         } else {
             for z in z0..=z1 {
                 let z_edge = if z == z0 or z == z1 { 1 } else { 0 }
@@ -1397,20 +1398,17 @@ impl MovementStates {
                             continue
                         }
                         if moving and f.block(state) == f.ids.moving_piston {
-                            if not promoted {
-                                promoted = true
-                                promote_units(mut out, units_x, units_y, units_z, unit_n)
-                            }
+                            met.promote()
                             if let pieces = blocks.moving_shape(x, y, z, mover.noclip) {
-                                let had_moving = out.ends.len()
+                                let had_moving = met.out.ends.len()
                                 for (s, mdx, mdy, mdz) in pieces {
                                     let shape = usize(self.shapes[usize(s)])
                                     if shape != 0 {
-                                        self.add_boxes(mut out, shape, mdx, mdy, mdz, f64(x), f64(y), f64(z), area, sized)
+                                        self.add_boxes(mut met.out, shape, mdx, mdy, mdz, f64(x), f64(y), f64(z), area, sized)
                                     }
                                 }
-                                if out.ends.len() > had_moving {
-                                    out.at.push((x, y, z))
+                                if met.out.ends.len() > had_moving {
+                                    met.out.at.push((x, y, z))
                                 }
                             }
                             continue
@@ -1430,92 +1428,41 @@ impl MovementStates {
                             let fy = f64(y)
                             let fz = f64(z)
                             if area.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
-                                if promoted {
-                                    out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
-                                    out.ends.push(out.boxes.len())
-                                    out.at.push((x, y, z))
-                                } else if unit_n < 32 {
-                                    units_x[unit_n] = x
-                                    units_y[unit_n] = y
-                                    units_z[unit_n] = z
-                                    unit_n += 1
-                                } else {
-                                    promoted = true
-                                    promote_units(mut out, units_x, units_y, units_z, unit_n)
-                                    out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
-                                    out.ends.push(out.boxes.len())
-                                    out.at.push((x, y, z))
-                                }
+                                met.unit(x, y, z)
                             }
                             continue
                         }
-                        if flags & SWEEP_LAVA != 0u8 and not lava_ok {
-                            continue
-                        }
-                        if not promoted {
-                            promoted = true
-                            promote_units(mut out, units_x, units_y, units_z, unit_n)
-                        }
-                        let had = out.ends.len()
-                        if flags & SWEEP_SHULKER != 0u8 {
-                            let progress = blocks.shulker_progress(x, y, z)
-                            if progress == 0.0f32 {
-                                let fx = f64(x)
-                                let fy = f64(y)
-                                let fz = f64(z)
-                                if area.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
-                                    out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
-                                    out.ends.push(out.boxes.len())
-                                }
-                            } else {
-                                self.add_lid(mut out, state, progress, x, y, z, area, sized)
-                            }
-                        } else if flags & SWEEP_LAVA != 0u8 {
-                            if self.on_lava(blocks, state, x, y, z, mover) {
-                                let fx = f64(x)
-                                let fy = f64(y)
-                                let fz = f64(z)
-                                let half = Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: 1.0 + fx, max_y: 0.5 + fy, max_z: 1.0 + fz }
-                                if sized and meets(half, area) {
-                                    out.add_box(half)
-                                }
-                            }
-                        } else {
-                            self.add_shape(f, mut out, state, x, y, z, area, mover, sized)
-                        }
-                        if out.ends.len() > had {
-                            out.at.push((x, y, z))
-                        }
+                        self.meet_shape(f, blocks, mut met, state, flags, x, y, z, area, mover, sized)
                     }
                 }
             }
         }
-        if promoted {
-            let (rx, ry, rz) = collide_with(out, b, dx, dy, dz)
+        if met.promoted {
+            let (rx, ry, rz) = collide_with(met.out, b, dx, dy, dz)
             return DirectMove { mx: rx, my: ry, mz: rz }
         }
-        if unit_n == 0 {
+        if met.n == 0 {
             return DirectMove { mx: dx, my: dy, mz: dz }
         }
         var rx = 0.0
         var ry = 0.0
         var rz = 0.0
         if dy != 0.0 {
-            ry = collide_units_y(units_x, units_y, units_z, unit_n, moved(b, rx, ry, rz), dy)
+            ry = collide_units_y(met.xs, met.ys, met.zs, met.n, moved(b, rx, ry, rz), dy)
         }
         if dx.abs() < dz.abs() {
             if dz != 0.0 {
-                rz = collide_units_z(units_x, units_y, units_z, unit_n, moved(b, rx, ry, rz), dz)
+                rz = collide_units_z(met.xs, met.ys, met.zs, met.n, moved(b, rx, ry, rz), dz)
             }
             if dx != 0.0 {
-                rx = collide_units_x(units_x, units_y, units_z, unit_n, moved(b, rx, ry, rz), dx)
+                rx = collide_units_x(met.xs, met.ys, met.zs, met.n, moved(b, rx, ry, rz), dx)
             }
         } else {
             if dx != 0.0 {
-                rx = collide_units_x(units_x, units_y, units_z, unit_n, moved(b, rx, ry, rz), dx)
+                rx = collide_units_x(met.xs, met.ys, met.zs, met.n, moved(b, rx, ry, rz), dx)
             }
             if dz != 0.0 {
-                rz = collide_units_z(units_x, units_y, units_z, unit_n, moved(b, rx, ry, rz), dz)
+                rz = collide_units_z(met.xs, met.ys, met.zs, met.n, moved(b, rx, ry, rz), dz)
             }
         }
         if try_support and not moving and dy < 0.0 and dy != ry and (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4) {
@@ -1529,10 +1476,10 @@ impl MovementStates {
             if test.min_x >= area.min_x and test.max_x <= area.max_x and test.min_y >= area.min_y and test.max_y <= area.max_y and test.min_z >= area.min_z and test.max_z <= area.max_z {
                 var best: (i32, i32, i32)? = none
                 var nearest = f64.MAX
-                for i in 0..unit_n {
-                    let ux = units_x[i]
-                    let uy = units_y[i]
-                    let uz = units_z[i]
+                for i in 0..met.n {
+                    let ux = met.xs[i]
+                    let uy = met.ys[i]
+                    let uz = met.zs[i]
                     let fx = f64(ux)
                     let fy = f64(uy)
                     let fz = f64(uz)
@@ -1562,6 +1509,75 @@ impl MovementStates {
         return DirectMove { mx: rx, my: ry, mz: rz }
     }
 
+    /// Puts in `box` the blocks a move of `mover` through it may meet, all read at once, and asks the
+    /// chunk cache what reading each would have (CAL-2849), where no block is a moving piston. False, with
+    /// nothing asked, where they have to be read each on its own: the level can't, `mover` passes through
+    /// one, or there's one whose shape is asked of the level, a shulker box, or lava for what stands on it.
+    pub fn sweep_at_once<B: CollisionBlocks>(self, blocks: B, mover: Mover, box: mut Swept) -> bool {
+        let asked = SWEEP_SHULKER | (if mover.stands_on_lava { SWEEP_LAVA } else { 0u8 })
+        if mover.skip_a != none or mover.skip_b != none or not box.fits() or not blocks.swept_box(self.sweep, mut box) or box.flags & asked != 0u8 {
+            return false
+        }
+        blocks.ask_swept(box)
+        return true
+    }
+
+    // Adds to `met` the shape of the block at x, y, z with `flags`, one that isn't whole, where it
+    // meets `area`.
+    fn meet_shape<B: CollisionBlocks>(self, f: Facts, blocks: B, met: mut Met, state: u32, flags: u8, x: i32, y: i32, z: i32, area: Aabb, mover: Mover, sized: bool) {
+        if flags & SWEEP_LAVA != 0u8 and not mover.stands_on_lava {
+            return
+        }
+        met.promote()
+        let had = met.out.ends.len()
+        let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+        if flags & SWEEP_SHULKER != 0u8 {
+            let progress = blocks.shulker_progress(x, y, z)
+            if progress == 0.0f32 {
+                if area.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
+                    met.out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
+                    met.out.ends.push(met.out.boxes.len())
+                }
+            } else {
+                self.add_lid(mut met.out, state, progress, x, y, z, area, sized)
+            }
+        } else if flags & SWEEP_LAVA != 0u8 {
+            if self.on_lava(blocks, state, x, y, z, mover) {
+                let half = Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: 1.0 + fx, max_y: 0.5 + fy, max_z: 1.0 + fz }
+                if sized and meets(half, area) {
+                    met.out.add_box(half)
+                }
+            }
+        } else {
+            self.add_shape(f, mut met.out, state, x, y, z, area, mover, sized)
+        }
+        if met.out.ends.len() > had {
+            met.out.at.push((x, y, z))
+        }
+    }
+
+    // Whether the shape of the block at x, y, z with `flags` meets `b`.
+    fn meets_shape<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, flags: u8, x: i32, y: i32, z: i32, b: Aabb, mover: Mover, sized: bool) -> bool {
+        let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+        if flags & SWEEP_UNIT != 0u8 {
+            return b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+        }
+        if flags & SWEEP_SHULKER != 0u8 {
+            let progress = blocks.shulker_progress(x, y, z)
+            if progress == 0.0f32 {
+                return b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+            }
+            return self.lid_meets(state, progress, x, y, z, b, sized)
+        }
+        if flags & SWEEP_LAVA != 0u8 {
+            if not mover.stands_on_lava or not self.on_lava(blocks, state, x, y, z, mover) {
+                return false
+            }
+            return sized and meets(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: 1.0 + fx, max_y: 0.5 + fy, max_z: 1.0 + fz }, b)
+        }
+        return self.shape_meets(f, state, x, y, z, b, mover, sized)
+    }
+
     pub fn is_unit_no_face(self, state: u32) -> bool {
         let fl = self.sweep[usize(state)]
         return (fl & SWEEP_UNIT) != 0u8 and (fl & SWEEP_FACE) == 0u8
@@ -1574,9 +1590,11 @@ impl MovementStates {
         let z0 = i32.saturate((test.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((test.max_z + 1.0e-7).floor()) + 1
         let moving = blocks.has_moving()
-        let flat_box = not moving and blocks.swept_flat_box(x0, z0, x1, z1)
+        let flat_box = not moving and blocks.swept_flat(x0, y0, z0, x1, y1, z1)
+        var box = Swept.new(x0, y0, z0, x1, y1, z1, SWEEP_FACE)
+        let at_once = not moving and not flat_box and self.sweep_at_once(blocks, mover, mut box)
         var y_hi = y1
-        if not flat_box {
+        if not flat_box and not at_once {
             if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
                 return none
             }
@@ -1587,9 +1605,17 @@ impl MovementStates {
         }
         let sized = test.max_x - test.min_x > 1.0e-7 and test.max_y - test.min_y > 1.0e-7 and test.max_z - test.min_z > 1.0e-7
         let has_skip = mover.skip_a != none or mover.skip_b != none
-        let lava_ok = mover.stands_on_lava
         var best: (i32, i32, i32)? = none
         var nearest = f64.MAX
+        if at_once {
+            _ = box.any(|x, y, z, state| {
+                if self.meets_shape(f, blocks, state, self.sweep[usize(state)], x, y, z, test, mover, sized) {
+                    nearer(mut best, mut nearest, x, y, z, px, py, pz)
+                }
+                false
+            })
+            return best
+        }
         var has_last = false
         var last_cx = 0
         var last_cz = 0
@@ -1639,7 +1665,6 @@ impl MovementStates {
             }
             for z in z0..=z1 {
                 let z_edge = if z == z0 or z == z1 { 1 } else { 0 }
-                let fz = f64(z)
                 for y in y_lo..=y_max {
                     let state = blocks.flat_layer_state(y)
                     if state == 0u32 {
@@ -1653,7 +1678,6 @@ impl MovementStates {
                     if yz_edges >= 2 {
                         continue
                     }
-                    let fy = f64(y)
                     for x in x0..=x1 {
                         let edges = yz_edges + (if x == x0 or x == x1 { 1 } else { 0 })
                         if edges >= 2 {
@@ -1665,43 +1689,8 @@ impl MovementStates {
                         if has_skip and (mover.skip_a == some((x, y, z)) or mover.skip_b == some((x, y, z))) {
                             continue
                         }
-                        var hit = false
-                        if flags & SWEEP_UNIT != 0u8 {
-                            let fx = f64(x)
-                            hit = test.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
-                        } else if flags & SWEEP_SHULKER != 0u8 {
-                            let progress = blocks.shulker_progress(x, y, z)
-                            if progress == 0.0f32 {
-                                let fx = f64(x)
-                                hit = test.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
-                            } else {
-                                hit = self.lid_meets(state, progress, x, y, z, test, sized)
-                            }
-                        } else if flags & SWEEP_LAVA != 0u8 {
-                            if lava_ok and self.on_lava(blocks, state, x, y, z, mover) {
-                                let fx = f64(x)
-                                let half = Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: 1.0 + fx, max_y: 0.5 + fy, max_z: 1.0 + fz }
-                                hit = sized and meets(half, test)
-                            }
-                        } else {
-                            hit = self.shape_meets(f, state, x, y, z, test, mover, sized)
-                        }
-                        if hit {
-                            let dx = f64(x) + 0.5 - px
-                            let dy = f64(y) + 0.5 - py
-                            let dz = f64(z) + 0.5 - pz
-                            let d = dx * dx + dy * dy + dz * dz
-                            var take = d < nearest
-                            if not take and d == nearest {
-                                take = match best {
-                                    some(o) => pos_before(o, (x, y, z)),
-                                    none => true,
-                                }
-                            }
-                            if take {
-                                best = some((x, y, z))
-                                nearest = d
-                            }
+                        if self.meets_shape(f, blocks, state, flags, x, y, z, test, mover, sized) {
+                            nearer(mut best, mut nearest, x, y, z, px, py, pz)
                         }
                     }
                 }
@@ -1745,51 +1734,10 @@ impl MovementStates {
                         }
                     } else if edges < 2 {
                         let flags = self.sweep[usize(state)]
-                        if flags != 0u8 and (edges != 1 or flags & SWEEP_FACE != 0u8) {
-                            if flags & SWEEP_UNIT != 0u8 {
-                                let fx = f64(x)
-                                let fy = f64(y)
-                                let fz = f64(z)
-                                hit = test.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
-                            } else if flags & SWEEP_SHULKER != 0u8 {
-                                let progress = blocks.shulker_progress(x, y, z)
-                                if progress == 0.0f32 {
-                                    let fx = f64(x)
-                                    let fy = f64(y)
-                                    let fz = f64(z)
-                                    hit = test.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
-                                } else {
-                                    hit = self.lid_meets(state, progress, x, y, z, test, sized)
-                                }
-                            } else if flags & SWEEP_LAVA != 0u8 {
-                                if lava_ok and self.on_lava(blocks, state, x, y, z, mover) {
-                                    let fx = f64(x)
-                                    let fy = f64(y)
-                                    let fz = f64(z)
-                                    let half = Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: 1.0 + fx, max_y: 0.5 + fy, max_z: 1.0 + fz }
-                                    hit = sized and meets(half, test)
-                                }
-                            } else {
-                                hit = self.shape_meets(f, state, x, y, z, test, mover, sized)
-                            }
-                        }
+                        hit = flags != 0u8 and (edges != 1 or flags & SWEEP_FACE != 0u8) and self.meets_shape(f, blocks, state, flags, x, y, z, test, mover, sized)
                     }
                     if hit {
-                        let dx = f64(x) + 0.5 - px
-                        let dy = f64(y) + 0.5 - py
-                        let dz = f64(z) + 0.5 - pz
-                        let d = dx * dx + dy * dy + dz * dz
-                        var take = d < nearest
-                        if not take and d == nearest {
-                            take = match best {
-                                some(o) => pos_before(o, (x, y, z)),
-                                none => true,
-                            }
-                        }
-                        if take {
-                            best = some((x, y, z))
-                            nearest = d
-                        }
+                        nearer(mut best, mut nearest, x, y, z, px, py, pz)
                     }
                 }
             }
@@ -1804,6 +1752,11 @@ impl MovementStates {
         let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
         let moving = blocks.has_moving()
+        var box = Swept.new(x0, y0, z0, x1, y1, z1, SWEEP_FACE)
+        if not moving and self.sweep_at_once(blocks, mover, mut box) {
+            let sized = b.max_x - b.min_x > 1.0e-7 and b.max_y - b.min_y > 1.0e-7 and b.max_z - b.min_z > 1.0e-7
+            return box.any(|x, y, z, state| self.meets_shape(f, blocks, state, self.sweep[usize(state)], x, y, z, b, mover, sized))
+        }
         if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
             return false
         }
@@ -1814,7 +1767,6 @@ impl MovementStates {
         }
         let sized = b.max_x - b.min_x > 1.0e-7 and b.max_y - b.min_y > 1.0e-7 and b.max_z - b.min_z > 1.0e-7
         let has_skip = mover.skip_a != none or mover.skip_b != none
-        let lava_ok = mover.stands_on_lava
         var found = false
         var has_last = false
         var last_cx = 0
@@ -1873,34 +1825,7 @@ impl MovementStates {
                     if edges == 1 and flags & SWEEP_FACE == 0u8 {
                         continue
                     }
-                    var hit = false
-                    if flags & SWEEP_UNIT != 0u8 {
-                        let fx = f64(x)
-                        let fy = f64(y)
-                        let fz = f64(z)
-                        hit = b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
-                    } else if flags & SWEEP_SHULKER != 0u8 {
-                        let progress = blocks.shulker_progress(x, y, z)
-                        if progress == 0.0f32 {
-                            let fx = f64(x)
-                            let fy = f64(y)
-                            let fz = f64(z)
-                            hit = b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
-                        } else {
-                            hit = self.lid_meets(state, progress, x, y, z, b, sized)
-                        }
-                    } else if flags & SWEEP_LAVA != 0u8 {
-                        if lava_ok and self.on_lava(blocks, state, x, y, z, mover) {
-                            let fx = f64(x)
-                            let fy = f64(y)
-                            let fz = f64(z)
-                            let half = Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: 1.0 + fx, max_y: 0.5 + fy, max_z: 1.0 + fz }
-                            hit = sized and meets(half, b)
-                        }
-                    } else {
-                        hit = self.shape_meets(f, state, x, y, z, b, mover, sized)
-                    }
-                    if hit {
+                    if self.meets_shape(f, blocks, state, flags, x, y, z, b, mover, sized) {
                         if one_chunk {
                             return true
                         }
@@ -2142,14 +2067,66 @@ impl MovementStates {
     }
 }
 
-fn promote_units(out: mut Colliders, ux: [i32; 32], uy: [i32; 32], uz: [i32; 32], n: usize) {
-    for k in 0..n {
-        let fx = f64(ux[k])
-        let fy = f64(uy[k])
-        let fz = f64(uz[k])
-        out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
-        out.ends.push(out.boxes.len())
-        out.at.push((ux[k], uy[k], uz[k]))
+// What a move meets: whole blocks by their places alone, `n` of them, while they're all it meets and
+// there are no more than 32, and once it has `promoted` them, every shape in `out`.
+struct Met {
+    xs: [i32; 32]
+    ys: [i32; 32]
+    zs: [i32; 32]
+    n: usize
+    promoted: bool
+    out: Colliders
+}
+
+impl Met {
+    fn new() -> Met {
+        return Met { xs: [0; 32], ys: [0; 32], zs: [0; 32], n: 0, promoted: false, out: Colliders.new() }
+    }
+
+    // Adds the whole block at x, y, z.
+    fn unit(mut self, x: i32, y: i32, z: i32) {
+        if not self.promoted and self.n < 32 {
+            self.xs[self.n] = x
+            self.ys[self.n] = y
+            self.zs[self.n] = z
+            self.n += 1
+            return
+        }
+        self.promote()
+        self.push_unit(x, y, z)
+    }
+
+    fn promote(mut self) {
+        if self.promoted {
+            return
+        }
+        self.promoted = true
+        for k in 0..self.n {
+            let (x, y, z) = (self.xs[k], self.ys[k], self.zs[k])
+            self.push_unit(x, y, z)
+        }
+    }
+
+    fn push_unit(mut self, x: i32, y: i32, z: i32) {
+        let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+        self.out.boxes.push(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 })
+        self.out.ends.push(self.out.boxes.len())
+        self.out.at.push((x, y, z))
+    }
+}
+
+// Takes the block at x, y, z as the `best` to stand on where its middle is nearer to px, py, pz than
+// `nearest`, or as near and it comes after the one there, `BlockPos.compareTo`.
+fn nearer(best: mut (i32, i32, i32)?, nearest: mut f64, x: i32, y: i32, z: i32, px: f64, py: f64, pz: f64) {
+    let (dx, dy, dz) = (f64(x) + 0.5 - px, f64(y) + 0.5 - py, f64(z) + 0.5 - pz)
+    let d = dx * dx + dy * dy + dz * dz
+    let take = d < nearest or (d == nearest and (match best {
+        some(o) => pos_before(o, (x, y, z)),
+        none => true,
+    }))
+    if take {
+        best = some((x, y, z))
+        nearest = d
     }
 }
 

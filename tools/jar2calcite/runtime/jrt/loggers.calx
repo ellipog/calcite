@@ -1,0 +1,804 @@
+module jrt.loggers
+
+import jrt.arrays.{deep_to_text}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COMPONENT, LOG4J_LEVEL, LOG4J_LOGGER, OBJECT_ARRAY, SLF_LOGGER, SLF_LOGGER_FACTORY, THROWABLE, WRAPPING_COMPONENT_LOGGER}
+import jrt.data.{Data}
+import jrt.lang.{library_enum}
+import jrt.legacy.{plain_serialize, plain_text}
+import jrt.log_records.{log_as}
+import jrt.iterators.{array_items}
+import jrt.object.{text_of}
+import jrt.throwable.{stack_text}
+import jrt.vm.{PLUGIN_LOGGER, Vm, absent}
+
+// SLF4J's and Log4j's loggers and Adventure's, which on Paper are all Log4j's behind. The libraries' own
+// code finds that out with service loaders and settings, and ends where this starts: a text with its
+// values filled in goes to the server's log, with the logger's name before it.
+
+const NAME: usize = 0
+const LEVELS: [(str, i32); 8] = [
+    ("OFF", 0), ("FATAL", 100), ("ERROR", 200), ("WARN", 300), ("INFO", 400), ("DEBUG", 500), ("TRACE", 600), ("ALL", 2147483647),
+]
+
+// The logger of the `class` given called `name`, the same one each time.
+fn named(vm: mut Vm, class: i32, name: String) -> Ref ! Thrown {
+    let holder = vm.single(class)
+    if let Refs(all) = vm.objects[holder.page()].value[holder.slot()].data {
+        for l in all {
+            if (try vm.text(vm.peek_r(l, NAME))) == name {
+                return l
+            }
+        }
+    } else {
+        vm.set_data(holder, Data.Refs([]))
+    }
+    let made = vm.new_object(class)
+    let text = vm.new_text(name.copy())
+    vm.put_r(made, NAME, text)
+    if let Refs(all) = mut vm.objects[holder.page()].value[holder.slot()].data {
+        all.push(made)
+    }
+    return made
+}
+
+fn name_of_class(vm: Vm, class: Ref) -> String ! Thrown {
+    return vm.class_name(try vm.get_i(class, 0))
+}
+
+fn name_of_caller(vm: Vm) -> String {
+    return if vm.caller < 0 { "" } else { vm.class_name(vm.caller) }
+}
+
+//@ org/slf4j/LoggerFactory.getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;
+pub fn slf_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    return try named(mut vm, SLF_LOGGER, text)
+}
+
+//@ org/slf4j/LoggerFactory.getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger;
+pub fn slf_for(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let name = try name_of_class(vm, class)
+    return try named(mut vm, SLF_LOGGER, name)
+}
+
+//@ org/slf4j/LoggerFactory.getILoggerFactory()Lorg/slf4j/ILoggerFactory;
+pub fn slf_factory(vm: mut Vm) -> Ref {
+    return vm.single(SLF_LOGGER_FACTORY)
+}
+
+//@ org/slf4j/ILoggerFactory.getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;
+pub fn slf_from_factory(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try slf_named(mut vm, name)
+}
+
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.logger(Ljava/lang/String;)Lnet/kyori/adventure/text/logger/slf4j/ComponentLogger;
+pub fn component_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    return try named(mut vm, WRAPPING_COMPONENT_LOGGER, text)
+}
+
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.logger(Ljava/lang/Class;)Lnet/kyori/adventure/text/logger/slf4j/ComponentLogger;
+pub fn component_for(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let name = try name_of_class(vm, class)
+    return try named(mut vm, WRAPPING_COMPONENT_LOGGER, name)
+}
+
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.logger()Lnet/kyori/adventure/text/logger/slf4j/ComponentLogger;
+pub fn component_here(vm: mut Vm) -> Ref ! Thrown {
+    let name = name_of_caller(vm)
+    return try named(mut vm, WRAPPING_COMPONENT_LOGGER, name)
+}
+
+//@ org/apache/logging/log4j/LogManager.getLogger(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;
+pub fn log4j_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        return try log4j_here(mut vm)
+    }
+    let text = try vm.text(name)
+    return try named(mut vm, LOG4J_LOGGER, text)
+}
+
+//@ org/apache/logging/log4j/LogManager.getLogger(Ljava/lang/Class;)Lorg/apache/logging/log4j/Logger;
+pub fn log4j_for(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    if class == NULL {
+        return try log4j_here(mut vm)
+    }
+    let name = try name_of_class(vm, class)
+    return try named(mut vm, LOG4J_LOGGER, name)
+}
+
+//@ org/apache/logging/log4j/LogManager.getLogger()Lorg/apache/logging/log4j/Logger;
+pub fn log4j_here(vm: mut Vm) -> Ref ! Thrown {
+    let name = name_of_caller(vm)
+    return try named(mut vm, LOG4J_LOGGER, name)
+}
+
+/// Its name is empty.
+//@ org/apache/logging/log4j/LogManager.getRootLogger()Lorg/apache/logging/log4j/Logger;
+pub fn log4j_root(vm: mut Vm) -> Ref ! Thrown {
+    return try named(mut vm, LOG4J_LOGGER, "")
+}
+
+// A plugin's own, which have the name its `getLogger` has.
+fn of_plugin(vm: mut Vm, plugin: Ref, class: i32) -> Ref ! Thrown {
+    let logger = try vm.get_r(plugin, PLUGIN_LOGGER)
+    let name = try vm.text(try vm.get_r(logger, 0))
+    return try named(mut vm, class, name)
+}
+
+//@ org/bukkit/plugin/Plugin.getSLF4JLogger()Lorg/slf4j/Logger;
+pub fn plugin_slf(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try of_plugin(mut vm, this, WRAPPING_COMPONENT_LOGGER)
+}
+
+//@ org/bukkit/plugin/Plugin.getComponentLogger()Lnet/kyori/adventure/text/logger/slf4j/ComponentLogger;
+pub fn plugin_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try of_plugin(mut vm, this, WRAPPING_COMPONENT_LOGGER)
+}
+
+//@ org/bukkit/plugin/Plugin.getLog4JLogger()Lorg/apache/logging/log4j/Logger;
+pub fn plugin_log4j(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try of_plugin(mut vm, this, LOG4J_LOGGER)
+}
+
+//@ org/slf4j/Logger.getName()Ljava/lang/String;
+//@ org/apache/logging/log4j/Logger.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+// Log4j's `Level`.
+
+//@ org/apache/logging/log4j/Level.*:Lorg/apache/logging/log4j/Level;
+pub fn level(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let found = LEVELS.find(|l| name == l.0) else return try absent<Ref>(mut vm, "that org/apache/logging/log4j/Level")
+    return library_enum(mut vm, LOG4J_LEVEL, found.1, name)
+}
+
+//@ org/apache/logging/log4j/Level.name()Ljava/lang/String;
+//@ org/apache/logging/log4j/Level.toString()Ljava/lang/String;
+pub fn level_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/apache/logging/log4j/Level.intLevel()I
+pub fn level_number(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ org/apache/logging/log4j/Logger.getLevel()Lorg/apache/logging/log4j/Level;
+pub fn get_level(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try level(mut vm, "INFO")
+}
+
+//@ org/apache/logging/log4j/Logger.log(Lorg/apache/logging/log4j/Level;Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.log(Lorg/apache/logging/log4j/Level;Ljava/lang/Object;)V
+pub fn log(vm: mut Vm, this: Ref, at: Ref, message: Ref) ! Thrown {
+    try write_at(mut vm, this, at, message, [], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.log(Lorg/apache/logging/log4j/Level;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.log(Lorg/apache/logging/log4j/Level;Ljava/lang/Object;Ljava/lang/Throwable;)V
+pub fn log_thrown(vm: mut Vm, this: Ref, at: Ref, message: Ref, e: Ref) ! Thrown {
+    try write_at(mut vm, this, at, message, [], e)
+}
+
+//@ org/apache/logging/log4j/Logger.log(Lorg/apache/logging/log4j/Level;Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn log_all(vm: mut Vm, this: Ref, at: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write_at(mut vm, this, at, message, all, NULL)
+}
+
+fn write_at(vm: mut Vm, this: Ref, at: Ref, message: Ref, args: List<Ref>, e: Ref) ! Thrown {
+    let n = try vm.get_i(at, 0)
+    if n > 400 or n == 0 {
+        return
+    }
+    try write(mut vm, this, if n > 300 { "INFO" } else if n > 200 { "WARN" } else { "ERROR" }, message, args, e)
+}
+
+fn given(vm: Vm, args: Ref) -> List<Ref> ! Thrown {
+    return if args == NULL { [] } else { try array_items(vm, args) }
+}
+
+// Writing.
+
+// What a message or a value says: a component without its colours, and an array with what's in it.
+fn said(vm: mut Vm, o: Ref) -> String ! Thrown {
+    if o == NULL {
+        return "null"
+    }
+    let class = vm.class_at(o)
+    if vm.is_a(o, COMPONENT) {
+        let plain = plain_text(mut vm)
+        return try vm.text(try plain_serialize(mut vm, plain, o))
+    }
+    if vm.classes[usize.wrap(class)].name.starts_with("[") {
+        // As one of a list, since this takes arrays of numbers too.
+        let holder = vm.new_array_of(OBJECT_ARRAY, [o])
+        let text = try vm.text(try deep_to_text(mut vm, holder))
+        return text[1..text.len() - 1].copy()
+    }
+    return try text_of(mut vm, o)
+}
+
+// The message with a value for each `{}`, by Log4j's rules: `\{}` stays, and what's over is left out,
+// but for an exception at the end, which goes below. A message alone is never looked into.
+fn write(vm: mut Vm, this: Ref, kind: str, message: Ref, args: List<Ref>, e: Ref) ! Thrown {
+    let name = try vm.text(try vm.get_r(this, NAME))
+    let pattern = try said(mut vm, message)
+    var out = String()
+    var thrown = e
+    var next: usize = 0
+    var at: usize = 0
+    while at < pattern.len() and not args.is_empty() {
+        let found = pattern[at..].find("\{\}") else break
+        var slashes: usize = 0
+        while slashes < found and pattern.byte_at(at + found - slashes - 1) == b'\\' {
+            slashes += 1
+        }
+        out.push_str(pattern[at..at + found - slashes])
+        out.push_str("\\".repeat(slashes / 2))
+        at += found + 2
+        if slashes % 2 == 1 or next >= args.len() {
+            out.push_str("\{\}")
+            continue
+        }
+        out.push_str(try said(mut vm, args[next]))
+        next += 1
+    }
+    out.push_str(pattern[at..])
+    if next < args.len() and vm.is_a(args[args.len() - 1], THROWABLE) {
+        thrown = args[args.len() - 1]
+    }
+    if thrown != NULL {
+        out.push('\n')
+        out.push_str(try stack_text(mut vm, thrown))
+    }
+    try log_as(mut vm, kind, name, out)
+}
+
+// Each level's own methods.
+
+//@ org/slf4j/Logger.info(Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/CharSequence;)V
+pub fn info(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [], NULL)
+}
+
+//@ org/slf4j/Logger.info(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn info_thrown(vm: mut Vm, this: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [], e)
+}
+
+//@ org/slf4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn info_one(vm: mut Vm, this: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a], NULL)
+}
+
+//@ org/slf4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn info_two(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a, b], NULL)
+}
+
+//@ org/slf4j/Logger.info(Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn info_all(vm: mut Vm, this: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "INFO", message, all, NULL)
+}
+
+//@ org/slf4j/Logger.info(Lorg/slf4j/Marker;Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;)V
+pub fn info_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [], NULL)
+}
+
+//@ org/slf4j/Logger.info(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn info_thrown_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [], e)
+}
+
+//@ org/slf4j/Logger.info(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+pub fn info_one_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a], NULL)
+}
+
+//@ org/slf4j/Logger.info(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn info_two_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a, b], NULL)
+}
+
+//@ org/slf4j/Logger.info(Lorg/slf4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.info(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.info(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn info_all_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "INFO", message, all, NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn info_3(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a, b, c], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn info_4(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a, b, c, d], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn info_5(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a, b, c, d, e], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn info_6(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref) ! Thrown {
+    try write(mut vm, this, "INFO", message, [a, b, c, d, e, f], NULL)
+}
+
+//@ org/slf4j/Logger.warn(Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/CharSequence;)V
+pub fn warn(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [], NULL)
+}
+
+//@ org/slf4j/Logger.warn(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn warn_thrown(vm: mut Vm, this: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [], e)
+}
+
+//@ org/slf4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn warn_one(vm: mut Vm, this: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a], NULL)
+}
+
+//@ org/slf4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn warn_two(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a, b], NULL)
+}
+
+//@ org/slf4j/Logger.warn(Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn warn_all(vm: mut Vm, this: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "WARN", message, all, NULL)
+}
+
+//@ org/slf4j/Logger.warn(Lorg/slf4j/Marker;Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;)V
+pub fn warn_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [], NULL)
+}
+
+//@ org/slf4j/Logger.warn(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn warn_thrown_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [], e)
+}
+
+//@ org/slf4j/Logger.warn(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+pub fn warn_one_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a], NULL)
+}
+
+//@ org/slf4j/Logger.warn(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn warn_two_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a, b], NULL)
+}
+
+//@ org/slf4j/Logger.warn(Lorg/slf4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.warn(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.warn(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn warn_all_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "WARN", message, all, NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn warn_3(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a, b, c], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn warn_4(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a, b, c, d], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn warn_5(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a, b, c, d, e], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.warn(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn warn_6(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref) ! Thrown {
+    try write(mut vm, this, "WARN", message, [a, b, c, d, e, f], NULL)
+}
+
+//@ org/slf4j/Logger.error(Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/CharSequence;)V
+pub fn error(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], NULL)
+}
+
+//@ org/slf4j/Logger.error(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn error_thrown(vm: mut Vm, this: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], e)
+}
+
+//@ org/slf4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn error_one(vm: mut Vm, this: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a], NULL)
+}
+
+//@ org/slf4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn error_two(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b], NULL)
+}
+
+//@ org/slf4j/Logger.error(Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn error_all(vm: mut Vm, this: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "ERROR", message, all, NULL)
+}
+
+//@ org/slf4j/Logger.error(Lorg/slf4j/Marker;Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;)V
+pub fn error_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], NULL)
+}
+
+//@ org/slf4j/Logger.error(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn error_thrown_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], e)
+}
+
+//@ org/slf4j/Logger.error(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+pub fn error_one_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a], NULL)
+}
+
+//@ org/slf4j/Logger.error(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn error_two_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b], NULL)
+}
+
+//@ org/slf4j/Logger.error(Lorg/slf4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.error(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.error(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn error_all_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "ERROR", message, all, NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn error_3(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn error_4(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c, d], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn error_5(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c, d, e], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn error_6(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c, d, e, f], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/CharSequence;)V
+pub fn fatal(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn fatal_thrown(vm: mut Vm, this: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], e)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn fatal_one(vm: mut Vm, this: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn fatal_two(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn fatal_all(vm: mut Vm, this: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "ERROR", message, all, NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;)V
+pub fn fatal_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn fatal_thrown_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [], e)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+pub fn fatal_one_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn fatal_two_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, a: Ref, b: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn fatal_all_marked(vm: mut Vm, this: Ref, _marker: Ref, message: Ref, args: Ref) ! Thrown {
+    let all = try given(vm, args)
+    try write(mut vm, this, "ERROR", message, all, NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn fatal_3(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn fatal_4(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c, d], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn fatal_5(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c, d, e], NULL)
+}
+
+//@ org/apache/logging/log4j/Logger.fatal(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn fatal_6(vm: mut Vm, this: Ref, message: Ref, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref) ! Thrown {
+    try write(mut vm, this, "ERROR", message, [a, b, c, d, e, f], NULL)
+}
+
+// Paper's log starts at INFO, so these write nothing there either.
+
+//@ org/slf4j/Logger.debug(Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/CharSequence;)V
+//@ org/slf4j/Logger.trace(Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/CharSequence;)V
+pub fn below(vm: Vm, this: Ref, _message: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+//@ org/slf4j/Logger.trace(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn below_with(vm: Vm, this: Ref, _message: Ref, _a: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/String;Ljava/lang/Object;)V
+//@ org/slf4j/Logger.trace(Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn below_one(vm: Vm, this: Ref, _message: Ref, _a: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/slf4j/Logger.trace(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn below_two(vm: Vm, this: Ref, _message: Ref, _a: Ref, _b: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Ljava/lang/String;[Ljava/lang/Object;)V
+//@ org/slf4j/Logger.trace(Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn below_all(vm: Vm, this: Ref, _message: Ref, _a: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Lorg/slf4j/Marker;Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;)V
+//@ org/slf4j/Logger.trace(Lorg/slf4j/Marker;Ljava/lang/String;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;)V
+pub fn below_marked(vm: Vm, this: Ref, _marker: Ref, _message: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+//@ org/slf4j/Logger.trace(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/Object;Ljava/lang/Throwable;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/CharSequence;Ljava/lang/Throwable;)V
+pub fn below_with_marked(vm: Vm, this: Ref, _marker: Ref, _message: Ref, _a: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+//@ org/slf4j/Logger.trace(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V
+pub fn below_one_marked(vm: Vm, this: Ref, _marker: Ref, _message: Ref, _a: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/slf4j/Logger.trace(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;Ljava/lang/Object;Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn below_two_marked(vm: Vm, this: Ref, _marker: Ref, _message: Ref, _a: Ref, _b: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.debug(Lorg/slf4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.debug(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.debug(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+//@ org/slf4j/Logger.trace(Lorg/slf4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+//@ net/kyori/adventure/text/logger/slf4j/ComponentLogger.trace(Lorg/slf4j/Marker;Lnet/kyori/adventure/text/Component;[Ljava/lang/Object;)V
+//@ org/apache/logging/log4j/Logger.trace(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn below_all_marked(vm: Vm, this: Ref, _marker: Ref, _message: Ref, _a: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/slf4j/Logger.isInfoEnabled()Z
+//@ org/apache/logging/log4j/Logger.isInfoEnabled()Z
+//@ org/slf4j/Logger.isWarnEnabled()Z
+//@ org/apache/logging/log4j/Logger.isWarnEnabled()Z
+//@ org/slf4j/Logger.isErrorEnabled()Z
+//@ org/apache/logging/log4j/Logger.isErrorEnabled()Z
+//@ org/apache/logging/log4j/Logger.isFatalEnabled()Z
+pub fn is_on(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ org/slf4j/Logger.isInfoEnabled(Lorg/slf4j/Marker;)Z
+//@ org/apache/logging/log4j/Logger.isInfoEnabled(Lorg/apache/logging/log4j/Marker;)Z
+//@ org/slf4j/Logger.isWarnEnabled(Lorg/slf4j/Marker;)Z
+//@ org/apache/logging/log4j/Logger.isWarnEnabled(Lorg/apache/logging/log4j/Marker;)Z
+//@ org/slf4j/Logger.isErrorEnabled(Lorg/slf4j/Marker;)Z
+//@ org/apache/logging/log4j/Logger.isErrorEnabled(Lorg/apache/logging/log4j/Marker;)Z
+//@ org/apache/logging/log4j/Logger.isFatalEnabled(Lorg/apache/logging/log4j/Marker;)Z
+pub fn is_on_marked(vm: Vm, this: Ref, _marker: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ org/slf4j/Logger.isDebugEnabled()Z
+//@ org/apache/logging/log4j/Logger.isDebugEnabled()Z
+//@ org/slf4j/Logger.isTraceEnabled()Z
+//@ org/apache/logging/log4j/Logger.isTraceEnabled()Z
+pub fn is_off(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ org/slf4j/Logger.isDebugEnabled(Lorg/slf4j/Marker;)Z
+//@ org/apache/logging/log4j/Logger.isDebugEnabled(Lorg/apache/logging/log4j/Marker;)Z
+//@ org/slf4j/Logger.isTraceEnabled(Lorg/slf4j/Marker;)Z
+//@ org/apache/logging/log4j/Logger.isTraceEnabled(Lorg/apache/logging/log4j/Marker;)Z
+pub fn is_off_marked(vm: Vm, this: Ref, _marker: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}

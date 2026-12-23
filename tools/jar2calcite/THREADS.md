@@ -35,7 +35,19 @@ The library says which of its functions can wait, and the converter checks it:
 
 `tools/jar2calcite/waiting.calx` finds all this from the library's text, and `pausing.calx` works out which of the plugin's methods it reaches.
 
-A callback through `vm.hooks` can't stop, since the library function above it couldn't go on. Such a callback is *pinned*, and so is everything the server calls directly. This is safe by default: a new library function works, and only waits less well until somebody makes it pausable. The other way round isn't: code that calls a plugin's method in any other way, as `Method.invoke` might, has to pin what it calls or be pausable itself.
+A callback through `vm.hooks` can't stop, since the library function above it couldn't go on. Such a callback is *pinned*, and so is everything the server calls directly. This is safe by default: a new library function works, and only waits less well until somebody makes it pausable.
+
+### Reflection
+
+Reflection runs a method or a constructor by its number, through `vm.call_member`, which pins it, or `(vm.pausable_member)(...)` in a `//~ pausable` function. The converter knows which members that can be, and takes them as one thing: if one can wait, all that runs one can. `Method.invoke`, both kinds of `newInstance`, `AccessController.doPrivileged`, a proxy's handler and a method handle go on after a wait. Gson's and `ServiceLoader`'s own constructor calls are pinned.
+
+A method handle can be made of others, such as one with a filter on its result. What it does between them changes nothing, so its frame only has its arguments and what the others gave so far. To go on it begins again, and takes those from there.
+
+### Several plugins, and libraries
+
+A library's bytecode is translated as a plugin's is, so its threads and locks stop and go on in the same way. All plugins in a bundle share one queue. `Vm.caller`, the class whose code called the library, is each job's own: the queue puts it aside with a job that stops, and gives it back to the one below.
+
+A plugin that's disabled loses its scheduler's tasks, and nothing else ends: its threads, pools and timers go on, as on Paper. The threads given to `Runtime.addShutdownHook` run once every plugin is disabled, as the server stops or puts them away.
 
 ## What a wait does
 
@@ -94,7 +106,7 @@ A converted plugin has no Java stack to look at. If it asks for one (`Thread.get
 
 What these call is pinned, so a wait in it lets the other threads run on top (3 above) and never lasts into a later tick:
 
-- A static initialiser.
+- A static initialiser, also where `Class.forName`, reflection or a service sets a class up in the middle of a job.
 - `hashCode`, `equals`, `toString`, comparators, `Collector`s, `replaceAll` and `removeIf`, called by the library.
 - A plugin's own stream, reader or class loader, called by the library.
 - Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away.

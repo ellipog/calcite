@@ -3,7 +3,7 @@ module jrt.scheduler
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ASYNC_TURN, CRAFT_SCHEDULER, CRAFT_TASK, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.events.{full_name}
-import jrt.game.{ASYNC_THREADS, LAST_TASK, TASKS, add_to, game_number, keep_in, kept_in, list_in, listed, log_thrown, need, set_game_number, set_listed}
+import jrt.game.{ASYNC_THREADS, LAST_TASK, TASKS, add_to, game_number, list_in, listed, log_thrown, need, set_game_number, set_listed}
 import jrt.jobs
 import jrt.object.{same}
 import jrt.vm.{Vm, int}
@@ -67,23 +67,62 @@ fn schedule(vm: mut Vm, plugin: Ref, work: Ref, plan: Plan) -> Ref ! Thrown {
     return task
 }
 
-// A thread for an asynchronous task: the first that has nothing to do, or a new one.
+/// How many threads for asynchronous tasks a server has used itself by the time a plugin has one. In
+/// recordings of Paper 26.4.1 the first task gets thread 3 or 2, and three at once get 3, 2 and 1.
+const USED_BEFORE: usize = 3
+
+// A thread for an asynchronous task: of those with nothing to do the one that finished last, or a new
+// one. For as long as it has the task, its name has the task's plugin at the end. The list has each
+// thread and then the rest of its name, those that finished last at the end.
 fn async_thread(vm: mut Vm, plugin: Ref) -> Ref {
-    if kept_in(mut vm, ASYNC_THREADS) == NULL {
-        let made = vm.new_list([])
-        keep_in(mut vm, ASYNC_THREADS, made)
+    let all = list_in(mut vm, ASYNC_THREADS)
+    while listed(vm, all).len() < USED_BEFORE * 2 {
+        add_async_thread(mut vm, all)
     }
-    let all = kept_in(mut vm, ASYNC_THREADS)
-    for t in listed(vm, all) {
-        if not jobs.has_work(mut vm, t) {
-            return t
+    var at = idle_one(mut vm, all)
+    if at == none {
+        at = some(listed(vm, all).len())
+        add_async_thread(mut vm, all)
+    }
+    let i = at ?? 0
+    let its_thread = listed(vm, all)[i]
+    let first_part = if let ok(t) = vm.text(listed(vm, all)[i + 1]) { t } else { String() }
+    let shown = "{first_part} - {plugin_name(vm, plugin)}"
+    let name = vm.new_text(shown)
+    vm.put_r(its_thread, jobs.THREAD_NAME, name)
+    return its_thread
+}
+
+fn idle_one(vm: mut Vm, all: Ref) -> usize? {
+    let had = listed(vm, all)
+    var i = had.len()
+    while i >= 2 {
+        i -= 2
+        if not jobs.has_work(mut vm, had[i]) {
+            return some(i)
         }
     }
-    let name = plugin_name(vm, plugin)
-    let number = listed(vm, all).len() + 1
-    let made = jobs.new_thread(mut vm, "Craft Scheduler Thread - {number} - {name}")
+    return none
+}
+
+fn add_async_thread(vm: mut Vm, all: Ref) {
+    let first_part = "Craft Scheduler Thread - {listed(vm, all).len() / 2 + 1}"
+    let made = jobs.new_thread(mut vm, first_part)
+    let held = vm.new_text(first_part.copy())
     add_to(mut vm, all, made)
-    return made
+    add_to(mut vm, all, held)
+}
+
+// The thread of a task that's over is the next one to get another.
+fn has_finished(vm: mut Vm, thread: Ref) {
+    let all = list_in(mut vm, ASYNC_THREADS)
+    var now = listed(vm, all)
+    let at = now.position(|t| t == thread) else return
+    let first_part = now.remove(at + 1)
+    _ = now.remove(at)
+    now.push(thread)
+    now.push(first_part)
+    set_listed(mut vm, all, now)
 }
 
 fn plugin_name(vm: Vm, plugin: Ref) -> String {
@@ -114,6 +153,8 @@ pub fn take_turn(vm: mut Vm, task: Ref) ! Thrown {
 pub fn take_async_turn(vm: mut Vm, turn: Ref) ! Thrown {
     let task = vm.peek_r(turn, 0)
     try run_now(mut vm, task)
+    let its_thread = jobs.current(mut vm)
+    has_finished(mut vm, its_thread)
 }
 
 //~ pausable

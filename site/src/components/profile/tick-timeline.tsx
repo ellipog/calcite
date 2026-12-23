@@ -383,13 +383,13 @@ export function TickTimeline({
 			{hb && hg && !drag && (
 				<FloatTip x={hover!.x} y={hover!.y}>
 					<div className="mb-1.5 flex items-baseline justify-between gap-6 whitespace-nowrap">
-						<b className="font-medium">{hb.count === 1 ? `Tick #${number(hb.firstTick)}` : `#${number(hb.firstTick)}–${number(hb.lastTick)}`}</b>
+						<b className="font-medium">{hb.count === 1 ? `${label.tick} #${number(hb.firstTick)}` : `#${number(hb.firstTick)}–${number(hb.lastTick)}`}</b>
 						{hb.count > 1 && <span>{tpl(label.tickCount, { n: number(hb.count) })}</span>}
 					</div>
 					<div className="mb-2 flex items-baseline gap-2 rule-b pb-2 whitespace-nowrap">
 						<b className="font-display text-[22px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">{number(hb.maxNs / 1e6, 2)}</b>
-						<span>ms{hb.count > 1 ? ` ${label.slowest.toLowerCase()}` : ''}</span>
-						<span className="ml-auto tabular-nums">{percent((hb.maxNs / 1e6 / budgetMs) * 100, 0)} {label.ofBudget}</span>
+						<span>{hb.count > 1 ? label.msSlowest : 'ms'}</span>
+						<span className="ml-auto tabular-nums">{tpl(label.ofBudget, { pct: percent((hb.maxNs / 1e6 / budgetMs) * 100, 0) })}</span>
 					</div>
 					<div className="grid gap-1">
 						{TICK_PHASE_IDS.map((id) => ({ id, v: (hb.avgPhases[PHASE_INDEX[id]] ?? 0) / 1e6 }))
@@ -436,7 +436,7 @@ export function TickTimeline({
 				<div className="flex items-center gap-4 font-mono text-[11px] leading-none">
 					<span className="inline-flex items-center gap-1.5">
 						<i className="inline-block h-[7px] w-3 bg-ink" aria-hidden />
-						{label.over} {number(budgetMs)} ms
+						{tpl(label.overMs, { ms: number(budgetMs) })}
 					</span>
 					<span className="inline-flex items-center gap-1.5">
 						<i className="inline-block h-[7px] w-3 border border-ink" aria-hidden />

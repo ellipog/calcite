@@ -63,7 +63,7 @@ import world.goals.{Bred, GoalTable, Grazed, Temptations}
 import world.refs.{EntityRefs}
 import world.sulfur.{Archetype}
 import world.infested.{Infested}
-import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, LAVA_IGNITE, Movement, PortalProcess, Rain, Touched, Travel, fluid_effects, inside_told, touch_block}
+import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, InsideFacts, LAVA_IGNITE, Movement, PortalProcess, Rain, Touched, Travel, fluid_effects, inside_told, touch_block_with}
 import world.pos.{BlockPos}
 import world.lightning.{BoltDue}
 import world.omen_spawner.{OmenDue}
@@ -1502,6 +1502,8 @@ pub struct LivingFacts {
     pub strider_warm: BlockSet
     /// The blocks a happy ghast won't fly near, `#happy_ghast_avoids` (CAL-384).
     pub happy_ghast_avoids: BlockSet
+    /// By state, 1 where it's of those or has a fluid in it, for `none_marked` (CAL-2858).
+    pub happy_ghast_minds: Shared<List<u8>>
     pub crystal: BlockSet
     pub inside_step: BlockSet
     pub combination_step: BlockSet
@@ -1531,6 +1533,10 @@ pub struct LivingFacts {
     /// (CAL-201).
     pub supports_crops: BlockSet
     pub carrots: u32
+    /// The blocks a fox may eat berries of, a sweet berry bush and cave vines, by class (CAL-201).
+    pub berry_blocks: BlockSet
+    /// Water and lava, the `LiquidBlock`s.
+    pub liquid_blocks: BlockSet
     ladder: u32
     pub powder_snow: u32
     scaffolding: u32
@@ -1764,6 +1770,18 @@ pub struct Hurt {
     pub living_hurt: bool = false
 }
 
+// By state, 1 where a happy ghast minds it though it may have no shape: of `#happy_ghast_avoids`, or with
+// water or lava in it.
+fn minded_by_ghasts(f: Facts) -> List<u8> {
+    let avoids = f.tag_or_empty(String("minecraft:happy_ghast_avoids"))
+    var out = List<u8>()
+    out.reserve(usize(f.codec.total()))
+    for s in 0u32..f.codec.total() {
+        out.push(if not f.is_air(s) and (f.in_set(s, avoids) or f.is_water(s) or f.is_lava(s)) { 1u8 } else { 0u8 })
+    }
+    return out
+}
+
 impl LivingFacts {
     pub fn is_plain_flat_surface(self, f: Facts, m: MovementStates, t: BodyFacts, state: u32) -> bool {
         if f.is_air(state) {
@@ -1810,7 +1828,15 @@ impl LivingFacts {
         step_kinds.reserve(n_blocks)
         fall_kinds.reserve(n_blocks)
         block_flags.reserve(n_blocks)
+        var berry_blocks = BlockSet.empty(f.block_count)
+        var liquid_blocks = BlockSet.empty(f.block_count)
         for bid in 0..f.block_count {
+            if f.is_a_str(bid, "LiquidBlock") {
+                liquid_blocks.add(bid)
+            }
+            if f.is_a_str(bid, "SweetBerryBushBlock") or f.is_a_str(bid, "CaveVinesBlock") or f.is_a_str(bid, "CaveVinesPlantBlock") {
+                berry_blocks.add(bid)
+            }
             let sk = if f.is_a(bid, String("MagmaBlock")) {
                 STEP_MAGMA
             } else if f.is_a(bid, String("SlimeBlock")) {
@@ -1891,6 +1917,7 @@ impl LivingFacts {
             dolphin_jump_blocks: f.tag_or_empty(String("minecraft:blocks_dolphin_jump")),
             strider_warm: f.tag_or_empty(String("minecraft:strider_warm_blocks")),
             happy_ghast_avoids: f.tag_or_empty(String("minecraft:happy_ghast_avoids")),
+            happy_ghast_minds: Shared(minded_by_ghasts(f)),
             crystal: f.tag_or_empty(String("minecraft:crystal_sound_blocks")),
             inside_step: f.tag_or_empty(String("minecraft:inside_step_sound_blocks")),
             combination_step: f.tag_or_empty(String("minecraft:combination_step_sound_blocks")),
@@ -1908,6 +1935,8 @@ impl LivingFacts {
             furnace: f.block_named(String("minecraft:furnace")) ?? u32.MAX,
             supports_crops: f.tag_or_empty(String("minecraft:supports_crops")),
             carrots: f.block_named(String("minecraft:carrots")) ?? u32.MAX,
+            berry_blocks: berry_blocks,
+            liquid_blocks: liquid_blocks,
             ladder: ladder,
             powder_snow: snow,
             scaffolding: f.block_named(String("minecraft:scaffolding")) ?? u32.MAX,
@@ -4250,10 +4279,10 @@ impl Living {
         let n = self.equipment.len()
         for slot in 2usize..7usize {
             if slot < n {
-                if self.equipment[slot] == none {
-                    continue
-                }
-                let id = held_item(self.equipment[slot].copy())
+                let stack = self.equipment[slot] else continue
+                let Tag.Compound(m) = stack else continue
+                let named = m.find("id") else continue
+                let Tag.Str(id) = named else continue
                 if not id.is_empty() and lf.freeze_immune.contains(id) {
                     return true
                 }
@@ -4308,7 +4337,7 @@ impl Living {
         if self.body.player {
             return self.body.walks_on_snow
         }
-        return self.snow_walker or (2 < self.equipment.len() and self.equipment[2] != none and held_item(self.equipment[2].copy()) == "minecraft:leather_boots")
+        return self.snow_walker or (2 < self.equipment.len() and is_item(self.equipment[2], "minecraft:leather_boots"))
     }
 
     /// `Entity.freezeForTicks`: adds `ticks` to `DATA_TICKS_FROZEN` (capped at `TICKS_TO_FREEZE`)
@@ -4897,9 +4926,9 @@ impl Living {
     }
 
     /// `entityInside` of the block `i` it went into, as it goes in, as `touch_block` has it for
-    /// what's alive (D434).
-    pub fn touch(self, f: Facts, i: Inside, c: mut Collector) -> Touched {
-        return touch_block(f, i, mut c, true, false, self.body.on_ground, self.body.y)
+    /// what's alive (D434), by what `inside` knows of each block (CAL-2861).
+    pub fn touch(self, f: Facts, inside: InsideFacts, i: Inside, c: mut Collector) -> Touched {
+        return touch_block_with(f, inside, i, mut c, true, false, self.body.on_ground, self.body.y)
     }
 
     /// Water crossed during movement cancels the fall before the next fluid check.
@@ -7271,7 +7300,7 @@ impl ArmorStand {
                 if i.center_inside and forgets_fall(lf, f, i.state, self.living.body.player, self.living.body.portal) {
                     self.living.body.reset_fall()
                 }
-                match self.living.touch(f, i, mut c) {
+                match self.living.touch(f, t.inside, i, mut c) {
                     Touched.Campfire(_) => self.hurt_own(lf, f, blocks, items, "campfire", sounds.len()),
                     Touched.Cactus => self.hurt_own(lf, f, blocks, items, "cactus", sounds.len()),
                     Touched.Missing(what) => self.living.show(Shown.Missing(what), sounds.len()),
@@ -8490,13 +8519,25 @@ pub fn armor_share(damage: f32, armor: f32, toughness: f32) -> f32 {
 
 // The item of the stack `stack`, empty for none, as `ItemStack.isSameItem` compares them.
 fn held_item(stack: Tag?) -> String {
-    let held = stack.copy() else return String()
-    let Tag.Compound(m) = held else return String()
-    if not m.contains("id") {
-        return String()
-    }
-    let Tag.Str(id) = m["id"] else return String()
+    let held = stack else return String()
+    return item_named(held)
+}
+
+// `held_item` of the stack `stack`.
+fn item_named(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else return String()
+    let named = m.find("id") else return String()
+    let Tag.Str(id) = named else return String()
     return id.copy()
+}
+
+// Whether the stack `stack` is of the item `item`.
+fn is_item(stack: Tag?, item: str) -> bool {
+    let held = stack else return false
+    let Tag.Compound(m) = held else return false
+    let named = m.find("id") else return false
+    let Tag.Str(id) = named else return false
+    return id == item
 }
 
 /// Whether using the stack `stack` makes vibrations, `ItemStack.causeUseVibration` (CAL-535): its
@@ -8504,8 +8545,9 @@ fn held_item(stack: Tag?) -> String {
 /// don't set `use_effects`, every item's default, `UseEffects.DEFAULT`, but a spear's, whose
 /// `Item.Properties.spear` turns them off; none where it has no `use_effects`, or is nothing.
 pub fn use_vibrates(stack: Tag?) -> bool {
-    let Tag.Compound(m) = stack.copy() ?? Tag.End else return false
-    let item = held_item(some(Tag.Compound(m.copy())))
+    let held = stack else return false
+    let Tag.Compound(m) = held else return false
+    let item = item_named(held)
     if item == "" or item == "minecraft:air" {
         return false
     }
@@ -8531,7 +8573,7 @@ pub fn use_vibrates(stack: Tag?) -> bool {
 
 // `getUseDuration` of the stack `stack`: a bow's 72000 (CAL-159); a mob uses nothing else yet.
 fn use_duration(stack: Tag) -> i32 {
-    let item = held_item(some(stack.copy()))
+    let item = item_named(stack)
     if item == "minecraft:bow" or item == "minecraft:crossbow" or item == "minecraft:trident" {
         return 72000
     }

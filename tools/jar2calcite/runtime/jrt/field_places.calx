@@ -1,0 +1,304 @@
+module jrt.field_places
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, INSTANTIATION_EXCEPTION, SECURITY_EXCEPTION, UNSAFE}
+import jrt.members.{field_info, left_out}
+import jrt.mirrors.{ABSTRACT, INTERFACE, class_flags, is_reference, member_class, number_of, slashed}
+import jrt.vm.{Vm}
+
+// A field by its place: `sun.misc.Unsafe` as libraries use it, to change fields and array elements and
+// to make objects without a constructor. Everything runs on one thread, so to change something at once
+// is only to change it. `jrt.atomics` has the field updaters of `java.util.concurrent.atomic`.
+
+// `Unsafe`. An offset says where among an object's references or numbers something is, past Java's
+// 16 bytes in front: 8 bytes for each, and 4 more for a number. In an array it's the element's place
+// as Java has it, 4 bytes for each reference and its own size for each number. A static field's is
+// among all of them, on the null object `staticFieldBase` gives.
+
+const FIRST: i64 = 16
+
+/// Java gives it only to its own classes, and a library reads the field instead.
+//@ sun/misc/Unsafe.getUnsafe()Lsun/misc/Unsafe;
+pub fn get_unsafe(vm: mut Vm) -> Ref ! Thrown {
+    fail vm.raise(SECURITY_EXCEPTION, "Unsafe")
+}
+
+//@ sun/misc/Unsafe.theUnsafe:Lsun/misc/Unsafe;
+pub fn the_unsafe(vm: mut Vm) -> Ref {
+    return vm.single(UNSAFE)
+}
+
+fn offset(vm: mut Vm, field: Ref) -> i64 ! Thrown {
+    try vm.not_null(field)
+    let info = try field_info(mut vm, field)
+    if info.at < 0 {
+        return try left_out<i64>(mut vm, "the place of {info.name}")
+    }
+    return FIRST + i64(info.at) * 8 + (if is_reference(info.desc) { 0 } else { 4 })
+}
+
+//@ sun/misc/Unsafe.objectFieldOffset(Ljava/lang/reflect/Field;)J
+//@ sun/misc/Unsafe.staticFieldOffset(Ljava/lang/reflect/Field;)J
+pub fn field_offset(vm: mut Vm, _this: Ref, field: Ref) -> i64 ! Thrown {
+    return try offset(mut vm, field)
+}
+
+//@ sun/misc/Unsafe.staticFieldBase(Ljava/lang/reflect/Field;)Ljava/lang/Object;
+pub fn static_base(vm: mut Vm, _this: Ref, field: Ref) -> Ref ! Thrown {
+    let class = try member_class(vm, field)
+    let set_up = vm.set_up
+    _ = try set_up(mut vm, class)
+    return vm.class_object(class)
+}
+
+//@ sun/misc/Unsafe.arrayBaseOffset(Ljava/lang/Class;)I
+pub fn array_base(vm: Vm, _this: Ref, class: Ref) -> i32 ! Thrown {
+    try vm.not_null(class)
+    return i32.wrap(FIRST)
+}
+
+fn element_size(name: String) -> i32 {
+    return match name.byte_at(1) {
+        b'Z' | b'B' => 1,
+        b'S' | b'C' => 2,
+        b'J' | b'D' => 8,
+        _ => 4,
+    }
+}
+
+//@ sun/misc/Unsafe.arrayIndexScale(Ljava/lang/Class;)I
+pub fn array_scale(vm: mut Vm, _this: Ref, class: Ref) -> i32 ! Thrown {
+    let name = slashed(vm, try number_of(vm, class))
+    if not name.starts_with("[") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not an array")
+    }
+    return element_size(name)
+}
+
+//@ sun/misc/Unsafe.allocateInstance(Ljava/lang/Class;)Ljava/lang/Object;
+pub fn allocate(vm: mut Vm, _this: Ref, class: Ref) -> Ref ! Thrown {
+    let of = try number_of(vm, class)
+    if class_flags(mut vm, of) & (ABSTRACT | INTERFACE) != 0 {
+        let name = vm.class_name(of)
+        fail vm.raise(INSTANTIATION_EXCEPTION, name)
+    }
+    let set_up = vm.set_up
+    _ = try set_up(mut vm, of)
+    return try vm.create(of)
+}
+
+/// Where an offset leads.
+enum Spot {
+    Element(i32)
+    Field(usize)
+    Static(usize)
+}
+
+fn spot(vm: mut Vm, on: Ref, at: i64) -> Spot ! Thrown {
+    // Java would read or write there whatever it is, and the server with it.
+    if on == NULL or at < FIRST {
+        return try left_out<Spot>(mut vm, "reading or writing memory outside of any object")
+    }
+    let class = vm.class_at(on)
+    let name = slashed(vm, class)
+    if name.starts_with("[") {
+        return Spot.Element(i32.wrap((at - FIRST) / i64(element_size(name))))
+    }
+    let among = usize.wrap((at - FIRST) / 8)
+    if name == "java/lang/Class" {
+        return Spot.Static(among)
+    }
+    let wants_number = (at - FIRST) % 8 == 4
+    let count = if wants_number { vm.classes[usize.wrap(class)].prims } else { vm.classes[usize.wrap(class)].refs }
+    if among >= count {
+        return try left_out<Spot>(mut vm, "reading or writing past an object's fields")
+    }
+    return Spot.Field(among)
+}
+
+fn read_reference(vm: mut Vm, on: Ref, at: i64) -> Ref ! Thrown {
+    return match try spot(mut vm, on, at) {
+        Element(i) => try vm.load_r(on, i),
+        Field(p) => vm.peek_r(on, p),
+        Static(p) => vm.static_r(p),
+    }
+}
+
+fn write_reference(vm: mut Vm, on: Ref, at: i64, v: Ref) ! Thrown {
+    match try spot(mut vm, on, at) {
+        Element(i) => try vm.store_r(on, i, v),
+        Field(p) => vm.put_r(on, p, v),
+        Static(p) => vm.set_static_r(p, v),
+    }
+}
+
+// A number as `Vm` keeps it, a `float` and a `double` by their bits.
+fn read_number(vm: mut Vm, on: Ref, at: i64) -> i64 ! Thrown {
+    match try spot(mut vm, on, at) {
+        Element(i) => return match slashed(vm, vm.class_at(on)).byte_at(1) {
+            b'Z' | b'B' => i64(try vm.load_b(on, i)),
+            b'S' => i64(try vm.load_s(on, i)),
+            b'C' => i64(try vm.load_c(on, i)),
+            b'I' => i64(try vm.load_i(on, i)),
+            b'J' => try vm.load_l(on, i),
+            b'F' => i64((try vm.load_f(on, i)).to_bits()),
+            _ => i64.wrap((try vm.load_d(on, i)).to_bits()),
+        },
+        Field(p) => return vm.peek_l(on, p),
+        Static(p) => return vm.static_l(p),
+    }
+}
+
+fn write_number(vm: mut Vm, on: Ref, at: i64, v: i64) ! Thrown {
+    match try spot(mut vm, on, at) {
+        Element(i) => match slashed(vm, vm.class_at(on)).byte_at(1) {
+            b'Z' | b'B' => try vm.store_b(on, i, i32.wrap(v)),
+            b'S' => try vm.store_s(on, i, i32.wrap(v)),
+            b'C' => try vm.store_c(on, i, i32.wrap(v)),
+            b'I' => try vm.store_i(on, i, i32.wrap(v)),
+            b'J' => try vm.store_l(on, i, v),
+            b'F' => try vm.store_f(on, i, f32.from_bits(u32.wrap(v))),
+            _ => try vm.store_d(on, i, f64.from_bits(u64.wrap(v))),
+        },
+        Field(p) => vm.put_l(on, p, v),
+        Static(p) => vm.set_static_l(p, v),
+    }
+}
+
+//@ sun/misc/Unsafe.getObject(Ljava/lang/Object;J)Ljava/lang/Object;
+//@ sun/misc/Unsafe.getObjectVolatile(Ljava/lang/Object;J)Ljava/lang/Object;
+pub fn get_object(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> Ref ! Thrown {
+    return try read_reference(mut vm, on, at)
+}
+
+//@ sun/misc/Unsafe.putObject(Ljava/lang/Object;JLjava/lang/Object;)V
+//@ sun/misc/Unsafe.putObjectVolatile(Ljava/lang/Object;JLjava/lang/Object;)V
+//@ sun/misc/Unsafe.putOrderedObject(Ljava/lang/Object;JLjava/lang/Object;)V
+pub fn put_object(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: Ref) ! Thrown {
+    try write_reference(mut vm, on, at, v)
+}
+
+//@ sun/misc/Unsafe.getAndSetObject(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;
+pub fn get_and_set_object(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: Ref) -> Ref ! Thrown {
+    let was = try read_reference(mut vm, on, at)
+    try write_reference(mut vm, on, at, v)
+    return was
+}
+
+//@ sun/misc/Unsafe.compareAndSwapObject(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z
+pub fn swap_object(vm: mut Vm, _this: Ref, on: Ref, at: i64, expected: Ref, v: Ref) -> bool ! Thrown {
+    if (try read_reference(mut vm, on, at)) != expected {
+        return false
+    }
+    try write_reference(mut vm, on, at, v)
+    return true
+}
+
+//@ sun/misc/Unsafe.getInt(Ljava/lang/Object;J)I
+//@ sun/misc/Unsafe.getIntVolatile(Ljava/lang/Object;J)I
+pub fn get_int(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> i32 ! Thrown {
+    return i32.wrap(try read_number(mut vm, on, at))
+}
+
+//@ sun/misc/Unsafe.putInt(Ljava/lang/Object;JI)V
+//@ sun/misc/Unsafe.putIntVolatile(Ljava/lang/Object;JI)V
+//@ sun/misc/Unsafe.putOrderedInt(Ljava/lang/Object;JI)V
+pub fn put_int(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: i32) ! Thrown {
+    try write_number(mut vm, on, at, i64(v))
+}
+
+//@ sun/misc/Unsafe.compareAndSwapInt(Ljava/lang/Object;JII)Z
+pub fn swap_int(vm: mut Vm, _this: Ref, on: Ref, at: i64, expected: i32, v: i32) -> bool ! Thrown {
+    if i32.wrap(try read_number(mut vm, on, at)) != expected {
+        return false
+    }
+    try write_number(mut vm, on, at, i64(v))
+    return true
+}
+
+//@ sun/misc/Unsafe.getAndAddInt(Ljava/lang/Object;JI)I
+pub fn get_and_add_int(vm: mut Vm, _this: Ref, on: Ref, at: i64, by: i32) -> i32 ! Thrown {
+    let was = i32.wrap(try read_number(mut vm, on, at))
+    try write_number(mut vm, on, at, i64(was + by))
+    return was
+}
+
+//@ sun/misc/Unsafe.getAndSetInt(Ljava/lang/Object;JI)I
+pub fn get_and_set_int(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: i32) -> i32 ! Thrown {
+    let was = i32.wrap(try read_number(mut vm, on, at))
+    try write_number(mut vm, on, at, i64(v))
+    return was
+}
+
+//@ sun/misc/Unsafe.getLong(Ljava/lang/Object;J)J
+//@ sun/misc/Unsafe.getLongVolatile(Ljava/lang/Object;J)J
+pub fn get_long(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> i64 ! Thrown {
+    return try read_number(mut vm, on, at)
+}
+
+//@ sun/misc/Unsafe.putLong(Ljava/lang/Object;JJ)V
+//@ sun/misc/Unsafe.putLongVolatile(Ljava/lang/Object;JJ)V
+//@ sun/misc/Unsafe.putOrderedLong(Ljava/lang/Object;JJ)V
+pub fn put_long(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: i64) ! Thrown {
+    try write_number(mut vm, on, at, v)
+}
+
+//@ sun/misc/Unsafe.compareAndSwapLong(Ljava/lang/Object;JJJ)Z
+pub fn swap_long(vm: mut Vm, _this: Ref, on: Ref, at: i64, expected: i64, v: i64) -> bool ! Thrown {
+    if (try read_number(mut vm, on, at)) != expected {
+        return false
+    }
+    try write_number(mut vm, on, at, v)
+    return true
+}
+
+//@ sun/misc/Unsafe.getAndAddLong(Ljava/lang/Object;JJ)J
+pub fn get_and_add_long(vm: mut Vm, _this: Ref, on: Ref, at: i64, by: i64) -> i64 ! Thrown {
+    let was = try read_number(mut vm, on, at)
+    try write_number(mut vm, on, at, was + by)
+    return was
+}
+
+//@ sun/misc/Unsafe.getAndSetLong(Ljava/lang/Object;JJ)J
+pub fn get_and_set_long(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: i64) -> i64 ! Thrown {
+    let was = try read_number(mut vm, on, at)
+    try write_number(mut vm, on, at, v)
+    return was
+}
+
+//@ sun/misc/Unsafe.getBoolean(Ljava/lang/Object;J)Z
+pub fn get_boolean(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> bool ! Thrown {
+    return (try read_number(mut vm, on, at)) != 0
+}
+
+//@ sun/misc/Unsafe.putBoolean(Ljava/lang/Object;JZ)V
+pub fn put_boolean(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: bool) ! Thrown {
+    try write_number(mut vm, on, at, if v { 1 } else { 0 })
+}
+
+//@ sun/misc/Unsafe.getFloat(Ljava/lang/Object;J)F
+pub fn get_float(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try read_number(mut vm, on, at)))
+}
+
+//@ sun/misc/Unsafe.putFloat(Ljava/lang/Object;JF)V
+pub fn put_float(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: f32) ! Thrown {
+    try write_number(mut vm, on, at, i64(v.to_bits()))
+}
+
+//@ sun/misc/Unsafe.getDouble(Ljava/lang/Object;J)D
+pub fn get_double(vm: mut Vm, _this: Ref, on: Ref, at: i64) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try read_number(mut vm, on, at)))
+}
+
+//@ sun/misc/Unsafe.putDouble(Ljava/lang/Object;JD)V
+pub fn put_double(vm: mut Vm, _this: Ref, on: Ref, at: i64, v: f64) ! Thrown {
+    try write_number(mut vm, on, at, i64.wrap(v.to_bits()))
+}
+
+/// The other threads that a fence is for don't run at the same time.
+//@ sun/misc/Unsafe.fullFence()V
+//@ sun/misc/Unsafe.loadFence()V
+//@ sun/misc/Unsafe.storeFence()V
+pub fn fence(_this: Ref) {
+}

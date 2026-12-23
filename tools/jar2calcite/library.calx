@@ -4,7 +4,7 @@ import std.fs.{is_file, list, read_text}
 import std.path
 import tools.jar2calcite.classfile.{signature}
 import tools.jar2calcite.reach.{Reach, read_reach}
-import tools.jar2calcite.waiting.{Waits, find_waits}
+import tools.jar2calcite.waiting.{MEMBERS, Waits, find_waits}
 import tools.repo.{root}
 
 // Finds what the runtime in `tools/jar2calcite/runtime` has for Java and Bukkit.
@@ -43,6 +43,8 @@ pub struct LibFn {
     pub fails: bool
     /// What it can wait for, by its place in `Lib.waits`, or -1 if it can't.
     pub waits: i32 = -1
+    /// How many values it takes besides `vm`, its object included.
+    pub takes: usize
 }
 
 pub struct LibClass {
@@ -55,6 +57,9 @@ pub struct LibClass {
     /// How many references and numbers the runtime keeps in each of its objects.
     pub refs: i32
     pub prims: i32
+    /// If it isn't empty, a plugin only gets such an object from the library's methods that have a
+    /// class starting with one of these in their own name or type.
+    pub comes_with: List<String>
 }
 
 /// A method of the plugin's that the runtime calls, and the field of `Hooks` that holds it.
@@ -72,8 +77,10 @@ pub struct Lib {
     pub hooks: List<Hook>
     /// The runtime's own files, by their path in it, with their text.
     pub files: List<(String, String)>
-    /// What functions that can wait wait for.
+    /// What functions that can wait wait for, and the place of each by `module.function`, also of those
+    /// that are no method of Java's.
     pub waits: List<Waits> = []
+    pub waits_by_name: Map<String, i32> = Map()
     /// What each function leads to.
     pub reach: Reach = Reach()
 }
@@ -165,7 +172,7 @@ impl Lib {
         var places: Map<String, i32> = Map()
         for (name, waits) in try find_waits(texts) {
             for h in waits.hooks {
-                if not self.hooks.any(|k| k.field == h) {
+                if h != MEMBERS and not self.hooks.any(|k| k.field == h) {
                     fail "{name} calls `vm.pausable.{h}`, which isn't in `Hooks`"
                 }
             }
@@ -175,6 +182,7 @@ impl Lib {
         for f in mut self.functions.values() {
             f.waits = places.get("{f.module_name}.{f.name}") ?? -1
         }
+        self.waits_by_name = places
     }
 
     // The server's own modules lead to the library too, and they aren't among the files yet.
@@ -196,15 +204,21 @@ impl Lib {
 
     // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [refs N] [prims N]`, or `interface` or `array`.
     fn read_classes(mut self, file: String, text: String) ! Error {
+        var comes_with: List<String> = []
         for (i, line) in text.lines().enumerate() {
             let words = line.split_whitespace()
             if words.is_empty() or words[0].starts_with("#") {
                 continue
             }
+            // `with java/beans/` is for the classes after it, up to the next `with`.
+            if words[0] == "with" {
+                comes_with = words[1..].copy()
+                continue
+            }
             if words.len() < 2 or not ["class", "interface", "array"].any(|w| words[0] == w) {
                 fail "{file}:{i + 1}: expected `class NAME`, `interface NAME` or `array NAME`"
             }
-            var c = LibClass { name: words[1].copy(), constant: constant_name(words[1]), super_name: "java/lang/Object", interfaces: [], is_interface: words[0] == "interface", refs: 0, prims: 0 }
+            var c = LibClass { name: words[1].copy(), constant: constant_name(words[1]), super_name: "java/lang/Object", interfaces: [], is_interface: words[0] == "interface", refs: 0, prims: 0, comes_with: comes_with.copy() }
             if c.name == "java/lang/Object" {
                 c.super_name = ""
             }
@@ -373,7 +387,8 @@ fn read_function(module_name: String, line: String) -> LibFn ! String {
             vm = VmUse.Reads
         }
     }
-    return LibFn { module_name: module_name.copy(), name: line[7..open].copy(), vm: vm, fails: line.contains(" ! Thrown") }
+    let takes = if vm == VmUse.Unused { params.len() } else { params.len() - 1 }
+    return LibFn { module_name: module_name.copy(), name: line[7..open].copy(), vm: vm, fails: line.contains(" ! Thrown"), takes: takes }
 }
 
 /// The Calx type the runtime uses for a Java one.
@@ -423,6 +438,9 @@ fn check_types(key: String, line: String) ! String {
         let colon = key.find(":") else fail "{key} isn't a field"
         if key.contains(".*:") {
             want.push("String")
+        } else if given.len() == 1 {
+            // An object's own field, which only reflection reads.
+            want.push("Ref")
         }
         gives = String(library_type(key[colon + 1..].copy()))
     }

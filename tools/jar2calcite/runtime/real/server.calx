@@ -4,12 +4,11 @@ import calcite.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_RELOAD, CALL_KIND_
 import calcite.abi
 import calcite.kit.{CommandInput, Event, input_of, to_bytes, u64_le}
 import jrt.base.{Ref, Thrown}
-import jrt.game.{log_thrown}
 import jrt.host.{HTTP_CALLBACK}
 import jrt.legacy.{text_json}
 import jrt.outside.{Place, Uuid}
 import jrt.players.{Who}
-import jrt.plugins.{Moved, Spot, disable, enable}
+import jrt.plugins.{Moved, Spot, enable_all, shut_down}
 import jrt.plugins
 import jrt.vm.{SPARE_BYTES, Vm}
 import jrt.wire.{component_bytes, component_json}
@@ -29,7 +28,6 @@ const TICK_CALLBACK: u32 = 2
 
 struct Machine {
     vm: Vm
-    plugin: Ref
     /// Whether it's been enabled since it was loaded, however that went.
     begun: bool = false
     /// Whether a reload put it away. If the new version then won't load, the server goes on with it.
@@ -41,42 +39,39 @@ struct Machine {
     clicked: (Uuid, i64, i32)? = none
 }
 
-/// Loads the plugin whose folder is `folder` and that listens to `events`. Without `whole_world`,
-/// which a server in strict mode only gives a plugin its operator trusts, no player or world is
-/// there to its Java code, so it isn't loaded at all.
-pub fn load(token: u64, start: fn() -> Vm, make: fn(mut Vm) -> Ref ! Thrown, folder: str, events: List<u32>) -> i32 {
+/// Loads the plugins that `makers` make, whose folders in `plugins/` are `folders`, in the same order,
+/// and that listen to `events`. Without `whole_world`, which a server in strict mode only gives a
+/// plugin its operator trusts, no player or world is there to their Java code, so they aren't loaded
+/// at all.
+pub fn load(token: u64, start: fn() -> Vm, makers: List<fn(mut Vm) -> Ref ! Thrown>, folders: List<str>, events: List<u32>) -> i32 {
     if abi.has_capability(token, CAP_WHOLE_WORLD) != 1 {
-        _ = abi.log(token, LOG_LEVEL_ERROR, "{folder} was made for Paper and can't run without whole_world. If you trust it, grant it that and the rest it asked for in plugins/capabilities.toml")
+        _ = abi.log(token, LOG_LEVEL_ERROR, "{folders.join(", ")} {if folders.len() == 1 { "was" } else { "were" }} made for Paper and can't run without whole_world. If you trust {if folders.len() == 1 { "it, grant it" } else { "them, grant them" }} that and the rest asked for in plugins/capabilities.toml")
         return STATUS_MISSING_CAPABILITY
     }
     var vm = start()
-    vm.host.folder = String(folder)
+    vm.host.folders = folders.map(|f| String(f))
     vm.host.begin(token, true)
     limit(mut vm, token)
-    match make(mut vm) {
-        ok(plugin) => {
-            plugins.load(mut vm, plugin)
-            var handle: u64 = 0
-            var wanted: List<u32> = [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING]
-            wanted.extend(events)
-            for event in wanted {
-                let status = abi.event_subscribe(token, event, PRIORITY_NORMAL, mut handle)
-                if status < 0 {
-                    return status
-                }
-            }
-            let status = abi.task_schedule(token, TASK_OWNER_GLOBAL, 0, 1, 1, TICK_CALLBACK, [], mut handle)
-            if status < 0 {
-                return status
-            }
-            unsafe { Global.put(Machine { vm: vm, plugin: plugin }) }
-            return STATUS_OK
-        },
-        err(e) => {
-            log_thrown(mut vm, "ERROR", "Could not load the plugin {folder}: its main class can't be made", e)
-            return STATUS_INTERNAL
-        },
+    // What went wrong with one that isn't made is in the log.
+    if plugins.make_all(mut vm, makers, folders) == 0 {
+        return STATUS_INTERNAL
     }
+    plugins.load_all(mut vm)
+    var handle: u64 = 0
+    var wanted: List<u32> = [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING]
+    wanted.extend(events)
+    for event in wanted {
+        let status = abi.event_subscribe(token, event, PRIORITY_NORMAL, mut handle)
+        if status < 0 {
+            return status
+        }
+    }
+    let status = abi.task_schedule(token, TASK_OWNER_GLOBAL, 0, 1, 1, TICK_CALLBACK, [], mut handle)
+    if status < 0 {
+        return status
+    }
+    unsafe { Global.put(Machine { vm: vm }) }
+    return STATUS_OK
 }
 
 // Has the machine throw Java's `OutOfMemoryError` and `StackOverflowError` short of where the server
@@ -99,7 +94,7 @@ fn limit(vm: mut Vm, token: u64) {
 pub fn unload(token: u64) -> i32 {
     var m = take(token) else return STATUS_OK
     if m.begun and not m.stopping {
-        disable(mut m.vm, m.plugin)
+        shut_down(mut m.vm)
         m.put_away = true
     }
     put(m)
@@ -122,7 +117,7 @@ fn put(m: own Machine) {
 fn begin_plugin(m: mut Machine) {
     m.begun = true
     m.put_away = false
-    _ = enable(mut m.vm, m.plugin)
+    enable_all(mut m.vm)
 }
 
 /// The server started or is stopping.
@@ -133,7 +128,7 @@ pub fn lifecycle(token: u64, event: u32) -> i32 {
     }
     if event == EVENT_SERVER_STOPPING and not m.stopping {
         m.stopping = true
-        disable(mut m.vm, m.plugin)
+        shut_down(mut m.vm)
     }
     put(m)
     return STATUS_OK

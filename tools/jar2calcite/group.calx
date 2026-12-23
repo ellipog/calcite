@@ -1,0 +1,212 @@
+module tools.jar2calcite.group
+
+import tools.jar2calcite.jar.{Jar, PluginInfo, names}
+
+// Plugins that are converted together. On Paper every plugin is in one Java machine, so one can hold
+// another's objects: that's how Vault, PlaceholderAPI and WorldEdit work. Converted ones each have a
+// machine of their own, unless they're converted into one bundle, which this puts in order.
+//
+// Paper loads a plugin after those it depends on, and after those it only likes if they're there, and
+// `loadbefore` is the same said from the other side. A plugin can go by other names too, by `provides`.
+
+/// A plugin to convert.
+pub struct PluginJar {
+    /// Its jar's name, without the folder.
+    pub file: String
+    pub jar: Jar
+    pub info: PluginInfo
+}
+
+pub struct Group {
+    /// The plugins, in the order they load.
+    pub all: List<PluginJar>
+    /// Each plugin some other needs that isn't there, and who needs it.
+    pub missing: List<(String, String)> = []
+}
+
+// A name as Bukkit compares it: a space is a `_` too.
+fn folded(name: String) -> String {
+    return name.replace(" ", "_").to_lower_root()
+}
+
+fn goes_by(p: PluginJar, name: String) -> bool {
+    return folded(p.info.name) == folded(name) or p.info.provides.any(|n| folded(n) == folded(name))
+}
+
+// The plugin called `name`: the one that has the name, or else one that provides it.
+fn named(all: List<PluginJar>, name: String) -> usize? {
+    if let i = all.position(|p| folded(p.info.name) == folded(name)) {
+        return some(i)
+    }
+    return all.position(|p| goes_by(p, name))
+}
+
+/// Puts plugins in the order Paper loads them. Of those that could be next, the one whose file's name
+/// is first goes first.
+pub fn grouped(given: own List<PluginJar>) -> Group ! String {
+    var all = given
+    all.sort_by(|a, b| a.file.to_lower_root().cmp(b.file.to_lower_root()))
+    for (i, p) in all.enumerate() {
+        if let k = all[..i].position(|had| folded(had.info.name) == folded(p.info.name)) {
+            fail "{all[k].file} and {p.file} are both the plugin {p.info.name}. Take one of them out"
+        }
+    }
+    var missing: List<(String, String)> = []
+    // What each comes after, and whether it can't do without it.
+    var after: List<List<(usize, bool)>> = all.map(|_| List<(usize, bool)>())
+    for (i, p) in all.enumerate() {
+        for n in p.info.needs {
+            if let k = named(all, n) {
+                after[i].push((k, true))
+            } else if not missing.any(|m| folded(m.0) == folded(n)) {
+                missing.push((n.copy(), p.info.name.copy()))
+            }
+        }
+        for n in p.info.likes {
+            if let k = named(all, n) {
+                after[i].push((k, false))
+            }
+        }
+        for n in p.info.before {
+            if let k = named(all, n) {
+                after[k].push((i, false))
+            }
+        }
+    }
+    for i in 0..after.len() {
+        after[i].retain(|a| a.0 != i)
+    }
+    var order: List<usize> = []
+    while order.len() < all.len() {
+        var next: usize? = none
+        // Where some wait for each other, only what one can't do without holds it back.
+        for only_needs in [false, true] {
+            for i in 0..all.len() {
+                if next == none and not order.contains(i) and not after[i].any(|a| not order.contains(a.0) and (a.1 or not only_needs)) {
+                    next = some(i)
+                }
+            }
+        }
+        let i = next else {
+            var stuck: List<String> = []
+            for (k, p) in all.enumerate() {
+                if not order.contains(k) {
+                    stuck.push(p.info.name.copy())
+                }
+            }
+            fail "{names(stuck)} need each other (`depend`), so none of them can load first. Paper refuses that too"
+        }
+        order.push(i)
+    }
+    return Group { all: order.map(|i| all[i].copy()), missing: missing }
+}
+
+impl Group {
+    /// The plugins whose classes the code of plugin `n` finds, in the order it looks: itself, what it
+    /// depends on and what that depends on, and then everybody else, unless it has Paper's own file,
+    /// which says whose it finds.
+    pub fn sees(self, n: usize) -> List<usize> {
+        var out: List<usize> = [n]
+        let info = self.all[n].info.copy()
+        if info.file == "paper-plugin.yml" {
+            for name in info.joins {
+                if let k = named(self.all, name) {
+                    if not out.contains(k) {
+                        out.push(k)
+                    }
+                }
+            }
+            return out
+        }
+        var at: usize = 0
+        while at < out.len() {
+            let p = self.all[out[at]].info.copy()
+            var near = p.needs.copy()
+            near.extend(p.likes)
+            var found: List<usize> = []
+            for name in near {
+                if let k = named(self.all, name) {
+                    found.push(k)
+                }
+            }
+            found.sort()
+            for k in found {
+                if not out.contains(k) {
+                    out.push(k)
+                }
+            }
+            at += 1
+        }
+        for k in 0..self.all.len() {
+            if not out.contains(k) {
+                out.push(k)
+            }
+        }
+        return out
+    }
+
+    /// Why some plugin here can't be converted, or `none`: its main class has to be a `JavaPlugin`,
+    /// maybe by way of a class another plugin has.
+    pub fn trouble(self) -> String? {
+        for (n, p) in self.all.enumerate() {
+            if not p.info.refused.is_empty() {
+                return some(p.info.refused.copy())
+            }
+            var at = p.info.extends_outside.copy()
+            var steps = 0
+            while not at.is_empty() and at != "org/bukkit/plugin/java/JavaPlugin" {
+                steps += 1
+                var next: String? = none
+                for k in self.sees(n) {
+                    if next == none {
+                        if let c = self.all[k].jar.class(at) {
+                            next = some(self.all[k].jar.classes[c].super_name.copy())
+                        }
+                    }
+                }
+                let up = next else {
+                    let help = self.missing_for(p.info.name)
+                    return some("its main class {p.info.main.replace("/", ".")} extends {at.replace("/", ".")}, which isn't in the jar{help}")
+                }
+                if up == "java/lang/Object" or steps > 200 {
+                    return some("its main class {p.info.main.replace("/", ".")} doesn't extend JavaPlugin")
+                }
+                at = up
+            }
+        }
+        return none
+    }
+
+    // What to add, for whoever lacks something `who` needs.
+    fn missing_for(self, who: String) -> String {
+        let all = self.missing.filter(|m| m.1 == who).map(|m| m.0.copy())
+        return if all.is_empty() { "" } else { ". It needs {names(all)}: add {if all.len() == 1 { "that plugin's jar" } else { "those plugins' jars" }}" }
+    }
+
+    /// What to say about the plugins it's short of, or `none`.
+    pub fn short_of(self) -> String? {
+        if self.missing.is_empty() {
+            return none
+        }
+        var parts: List<String> = []
+        for p in self.all {
+            let lacks = self.missing.filter(|m| m.1 == p.info.name).map(|m| m.0.copy())
+            if not lacks.is_empty() {
+                parts.push("{p.info.name} needs {names(lacks)}")
+            }
+        }
+        let jars = self.missing.map(|m| "{m.0}.jar")
+        let had = self.all.map(|p| p.file.copy())
+        return some("{parts.join(", and ")}, and Paper doesn't load a plugin without what it depends on. They have to be in one bundle, so give {names(jars)} too: calx tools/jar2calcite.calx {jars.join(" ")} {had.join(" ")} OUT.calcite")
+    }
+
+    /// The plugins `p` likes that aren't in the group.
+    pub fn absent(self, p: PluginInfo) -> List<String> {
+        return p.likes.filter(|n| named(self.all, n) == none)
+    }
+
+    /// The names of all of them, in order.
+    pub fn title(self) -> String {
+        return names(self.all.map(|p| p.info.name.copy()))
+    }
+}

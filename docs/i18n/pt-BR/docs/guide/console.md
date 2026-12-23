@@ -49,7 +49,7 @@ Onde o Calcite é diferente:
 - **`test`** roda testes de função e testes baseados em blocos, os dois tipos do vanilla. Um teste de qualquer outro tipo falha como um que o Calcite ainda não roda.
 - **`version`** termina com uma linha sobre a build do Calcite: a versão publicada ou que é uma build de desenvolvimento, o commit e a plataforma.
 
-Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros atalhos de modo de jogo, `flyspeed`, `dimension`, `language`, `tps`, `mspt` e `health` exigem nível de permissão 2, `profile` exige nível 3, e `pregen`, `restart`, `update`, `upgrade`, `quarantine` e `plugin` exigem nível 4:
+Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros atalhos de modo de jogo, `flyspeed`, `dimension`, `language`, `tps`, `mspt` e `health` exigem nível de permissão 2, `profile` exige nível 3, e `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` e `plugin` exigem nível 4:
 
 | Comando | O que faz |
 | --- | --- |
@@ -58,6 +58,7 @@ Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros a
 | `mspt` | Percentis da duração dos ticks (média, p50, p95, p99 e máximo) em 10 s, 1 min e 5 min, e as fases que mais tomam tempo |
 | `health` | Estado do servidor: TPS, MSPT, CPU, RAM, contagens por dimensão, filas de trabalho e picos |
 | `profile ...` | Profiler embutido: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profiling](profiling.md)) |
+| `diag [full]` | Grava um único arquivo com o necessário para investigar um problema: a versão, a máquina, as configurações, os ticks, os últimos crash reports, o fim do log e um perfil ([Um arquivo para entregar](profiling.md#a-file-to-hand-over)) |
 | `pregen ...` | Gera uma área com antecedência ([Pré-geração de chunks](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Reinicia o servidor, mantendo os jogadores conectados quando dá. Só o console pode usar `restart into`, e o RCON com `restart-into-from-rcon=true` ([Reinícios sem queda](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instala a build mais nova para a mesma versão do Minecraft, diz se há uma ou volta para a build anterior ([Atualizações e upgrades](configuration.md#updates-and-upgrades)) |

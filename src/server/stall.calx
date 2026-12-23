@@ -1,0 +1,136 @@
+/// A snapshot of a long tick (CAL-2930): when a tick takes `STALL_NS` or more and the server gets
+/// through it, `debug/snapshots/` gets what the profiler's always-on recorder has of that tick and
+/// those before it, so nobody has to make it happen again with a profile running.
+///
+/// The server's thread copies the numbers, and another writes the file. There's nothing in it that
+/// somebody typed, no player's or plugin's name and no path. A server that never comes back from a
+/// tick is the watchdog's to report, `server.stuck`.
+module server.stall
+
+import chat.component.{Component}
+import java.text.{format_fixed}
+import server.i18n.{Locale}
+import server.profiler.{PHASE_COUNT, RecentTick, SpikeEntry, phase_id, phase_label}
+import server.profiler_ui.{format_monitor_line_in}
+import server.written.{Written, write_new}
+import std.fs.{list, metadata, remove_file}
+
+/// How long a tick takes for a snapshot of it to be written.
+pub const STALL_NS: u64 = 5000000000
+
+/// How long after one snapshot the next may be, as a server that's stuck again and again would
+/// otherwise write one each time.
+pub const STALL_GAP_NS: u64 = 60000000000
+
+/// How many ticks before the long one it has.
+pub const TICKS_BEFORE: usize = 100
+
+/// Where the snapshots are, from the server's folder, and how many are kept.
+pub const SNAPSHOTS: str = "debug/snapshots"
+const KEPT: usize = 5
+
+/// How each one's name begins.
+pub const SNAPSHOT_NAME: str = "stall-"
+
+/// What a snapshot is written from.
+pub struct StallJob {
+    /// The server's folder.
+    pub folder: String
+    /// The file's name, after `SNAPSHOT_NAME`.
+    pub stamp: String
+    /// What the server says of itself, and of the long tick.
+    pub server: List<String>
+    pub tick: List<String>
+    /// The long tick and those before it, the newest first.
+    pub ticks: List<RecentTick>
+}
+
+/// Writes the snapshot, and removes all but the newest `KEPT`.
+pub fn write_stall(job: own StallJob) -> Written {
+    let made = write_new(job.folder, SNAPSHOTS, "{SNAPSHOT_NAME}{job.stamp}", || stall_text(job))
+    if made.why == none { remove_old("{job.folder}/{SNAPSHOTS}") }
+    return made
+}
+
+// By when they were written, and then by name, where `-2` comes after the one without it and `-10` after
+// `-2`.
+fn remove_old(folder: String) {
+    var found = List<(i64, usize, String)>()
+    if let ok(all) = list(folder) {
+        for name in all {
+            if not name.starts_with(SNAPSHOT_NAME) or not name.ends_with(".txt") { continue }
+            if let ok(m) = metadata("{folder}/{name}") { found.push((m.modified.unix_ms, name.len(), name.copy())) }
+        }
+    }
+    found.sort()
+    for i in 0..found.len().saturating_sub(KEPT) {
+        match remove_file("{folder}/{found[i].2}") {
+            ok => {},
+            // It's tried again after the next snapshot.
+            err(_) => {},
+        }
+    }
+}
+
+/// The long tick's own line, as `/profile monitor` shows it, but the plugin that took most of it isn't
+/// named, nor its handler: a plugin's name can be a player's.
+pub fn long_tick_line(last: SpikeEntry) -> Component {
+    var shown = last.copy()
+    shown.plugin = String()
+    shown.handler = String()
+    return format_monitor_line_in(shown, 0, Locale.En)
+}
+
+/// The snapshot's text.
+pub fn stall_text(job: StallJob) -> String {
+    var out = String("Calcite snapshot of a long tick\n\n")
+    let took = if job.ticks.is_empty() { 0u64 } else { job.ticks[0].total_ns }
+    out.push_str("One tick took {tenths(took)} ms, and then the server went on. All times are in milliseconds.\n")
+    out.push_str("\n== Server ==\n\n")
+    for line in job.server { out.push_str("{line}\n") }
+    out.push_str("\n== The tick ==\n\n")
+    for line in job.tick { out.push_str("{line}\n") }
+    if job.ticks.is_empty() { return out }
+    for p in by_time(job.ticks[0].phases) {
+        out.push_str("{phase_label(p)}: {tenths(job.ticks[0].phases[p])}\n")
+    }
+    let before = job.ticks.len() - 1
+    if before == 0 { return out }
+    out.push_str("It started {tenths(job.ticks[0].started_ns.saturating_sub(job.ticks[1].started_ns))} ms after the tick before it did.\n")
+    out.push_str("\n== The {before} ticks before it ==\n\n")
+    out.push_str("`after` is the time from the start of the tick before to the start of this one, and the rest are\nparts of `took`, but for `plugins`, which is in the other parts too.\n\n")
+    var heads: List<String> = [String("tick"), String("after"), String("took"), String("plugins")]
+    for p in 0..PHASE_COUNT { heads.push(String(phase_id(p))) }
+    row(mut out, heads, heads)
+    for k in 1..job.ticks.len() {
+        let t = job.ticks[k].copy()
+        let after = if k + 1 < job.ticks.len() { tenths(t.started_ns.saturating_sub(job.ticks[k + 1].started_ns)) } else { String("-") }
+        var cells: List<String> = ["-{k}", after, tenths(t.total_ns), tenths(t.plugin_ns)]
+        for p in 0..PHASE_COUNT { cells.push(tenths(t.phases[p])) }
+        row(mut out, heads, cells)
+    }
+    return out
+}
+
+// The parts of a tick that took any time, the longest first.
+fn by_time(phases: List<u64>) -> List<usize> {
+    var out = List<usize>()
+    for p in 0..PHASE_COUNT {
+        if phases[p] >= 50000 { out.push(p) }
+    }
+    out.sort_by(|a, b| phases[b].cmp(phases[a]))
+    return out
+}
+
+// A row of the table, each cell to the right in a column as wide as its head, 8 at least.
+fn row(out: mut String, heads: List<String>, cells: List<String>) {
+    for i in 0..cells.len() {
+        for _ in cells[i].len()..heads[i].len().max(8) { out.push(' ') }
+        out.push_str(cells[i])
+        out.push_str(if i + 1 < cells.len() { "  " } else { "\n" })
+    }
+}
+
+fn tenths(ns: u64) -> String {
+    return format_fixed(f64.nearest(ns) / 1000000.0, 1)
+}

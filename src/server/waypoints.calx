@@ -13,7 +13,7 @@ module server.waypoints
 
 import math.mth.{table_atan2}
 import protocol.wire.{Writer}
-import std.java.math.{cos, sin}
+import server.far_ways.{FarPlace, FarWays}
 
 /// Past how many blocks a waypoint goes by the way to it, `REALLY_FAR_DISTANCE`.
 pub const REALLY_FAR: f32 = 332.0f32
@@ -171,7 +171,7 @@ struct Link {
     color: i32? = none
 }
 
-// Compact 40-byte hot metadata parallel to `links`, so azimuth and chunk checks avoid touching the 88-byte `Link`.
+// Compact hot metadata parallel to `links`, so azimuth and chunk checks avoid touching the 88-byte `Link`.
 struct LinkHot {
     receiver: i32 = 0
     source: i32 = 0
@@ -179,82 +179,6 @@ struct LinkHot {
     kind: i32 = -1
     x: i32 = 0
     z: i32 = 0
-    cos_a: f64 = 1.0
-    sin_a: f64 = 0.0
-}
-
-// Per-player hot/cold cache of AZIMUTH links: 95% of ticks only touch the 0-4 hot links in L1
-// cache instead of scanning 80+ random `link_hot` entries.
-struct AzHotCache {
-    tgen: u64 = 0
-    cx: i32 = 0
-    cz: i32 = 0
-    view: i32 = 0
-    cold_due: f64 = -1.0
-    hot_slots: List<usize> = List<usize>()
-    hot_due: List<f64> = List<f64>()
-}
-
-fn make_link_hot(l: Link) -> LinkHot {
-    if l.kind == AZIMUTH {
-        let a = f64(l.angle)
-        return LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z, cos_a: cos(a), sin_a: sin(a) }
-    }
-    return LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
-}
-
-// Fast exact-safe rejection for AZIMUTH updates: `azimuth_view` computes `atan2(rcv.x - src.x, src.z - rcv.z)`.
-// If `dot > 0` and `sin^2(delta) < 0.000074` (`|delta| < 0.008602 < 0.008726646`, >> `table_atan2` ~1e-7 err),
-// the angle difference is strictly within the 0.5-degree deadband without calling `table_atan2`.
-fn azimuth_within_deadband(h: LinkHot, src: PeerView, rcv: PeerView) -> bool {
-    let y = rcv.x - src.x
-    let x = src.z - rcv.z
-    let d2 = x * x + y * y
-    let dot = x * h.cos_a + y * h.sin_a
-    if dot <= 0.0 or d2 <= 0.0 {
-        return false
-    }
-    let cross = y * h.cos_a - x * h.sin_a
-    return cross * cross < 0.000074 * d2
-}
-
-// Conservative lower bound on the combined XZ movement of `src` and `rcv` required before an
-// AZIMUTH link can violate `really_far_view`, enter `chunk_visible_view`, or leave the 0.5-deg
-// deadband (`0.008726646 rad`). Returns <= 0.0 if any condition is close or cannot be bounded.
-fn azimuth_safe_slack(h: LinkHot, src: PeerView, rcv: PeerView) -> f64 {
-    let y = rcv.x - src.x
-    let x = src.z - rcv.z
-    let d2 = x * x + y * y
-    let dot = x * h.cos_a + y * h.sin_a
-    if dot <= 0.0 or d2 <= 110225.0 {
-        return 0.0
-    }
-    let d = d2.sqrt()
-    let cross = (y * h.cos_a - x * h.sin_a).abs()
-    let slack_ang = (0.00860 * d - cross) * 0.99 - 0.001
-    if slack_ang <= 0.0 {
-        return 0.0
-    }
-    let slack_far = d - 332.02
-    if slack_far <= 0.0 {
-        return 0.0
-    }
-    var slack = if slack_ang < slack_far { slack_ang } else { slack_far }
-    if rcv.view >= 0 {
-        let rcx_mid = f64(rcv.center_x * 16 + 8)
-        let rcz_mid = f64(rcv.center_z * 16 + 8)
-        if (rcv.x - rcx_mid).abs() > 32.0 or (rcv.z - rcz_mid).abs() > 32.0 {
-            return 0.0
-        }
-        let slack_vis = d - f64(rcv.view + 5) * 16.0
-        if slack_vis <= 0.0 {
-            return 0.0
-        }
-        if slack_vis < slack {
-            slack = slack_vis
-        }
-    }
-    return slack
 }
 
 /// A level's locator bar.
@@ -269,6 +193,7 @@ pub struct Waypoints {
     links: List<Link?> = List<Link?>()
     link_hot: List<LinkHot> = List<LinkHot>()
     scratch_slots: List<usize>? = none
+    scratch_ids: List<i32> = List<i32>()
     link_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     by_receiver: OpenHashMap<i32, List<i32>> = OpenHashMap<i32, List<i32>>()
     by_source: OpenHashMap<i32, List<i32>> = OpenHashMap<i32, List<i32>>()
@@ -288,20 +213,9 @@ pub struct Waypoints {
     source_block_dirty: OpenHashSet<i32> = OpenHashSet<i32>()
     any_limited: bool = false
     non_block_links: usize = 0
-    // Monotonic max-step motion clock for exact geometric AZIMUTH deadband skipping.
-    az_tick_epoch: u64 = 1
-    az_g_start: f64 = 0.0
-    az_g: f64 = 0.0
-    az_tick_max: f64 = 0.0
-    az_topo_gen: u64 = 1
-    // entity_id -> (last_x, last_z, total_prog, step_epoch, step_in_epoch, last_view)
-    az_peer_pos: OpenHashMap<i32, (f64, f64, f64, u64, f64, i32)> = OpenHashMap<i32, (f64, f64, f64, u64, f64, i32)>()
-    // source_id -> (scan_p_prog, scan_g_start, min_slack, cx, cz, topo_gen)
-    src_az_safe: OpenHashMap<i32, (f64, f64, f64, i32, i32, u64)> = OpenHashMap<i32, (f64, f64, f64, i32, i32, u64)>()
-    // receiver_id -> (scan_p_prog, scan_g_start, min_slack, center_x, center_z, view, topo_gen)
-    rcv_az_safe: OpenHashMap<i32, (f64, f64, f64, i32, i32, i32, u64)> = OpenHashMap<i32, (f64, f64, f64, i32, i32, i32, u64)>()
-    src_az_cache: OpenHashMap<i32, AzHotCache> = OpenHashMap<i32, AzHotCache>()
-    rcv_az_cache: OpenHashMap<i32, AzHotCache> = OpenHashMap<i32, AzHotCache>()
+    far: FarWays = FarWays()
+    /// Whether each quick look also looks at the ways it was not given, `CALCITE_CHECK_ENTITIES`.
+    pub check: bool = false
 }
 
 fn link_key(receiver: i32, source: i32) -> i64 {
@@ -408,15 +322,6 @@ impl Waypoints {
             }
         } else {
             self.non_block_links += 1
-            // The quick ways don't note the moves of a player who has no way to anyone and whom
-            // nobody has one to, so where that player was noted last can be long past. It's
-            // forgotten with their first way, and their next move, noted anew, has every way looked
-            // at again (CAL-2710).
-            for id in [source, receiver] {
-                if self.src_azimuth_count(id) == 0 and self.rcv_azimuth_count(id) == 0 {
-                    _ = self.az_peer_pos.remove(id)
-                }
-            }
             insert_sorted_usize_map(mut self.src_azimuth_at, source, at)
             insert_sorted_usize_map(mut self.rcv_azimuth_at, receiver, at)
         }
@@ -443,64 +348,32 @@ impl Waypoints {
             }
             remove_usize_map(mut self.src_azimuth_at, source, at)
             remove_usize_map(mut self.rcv_azimuth_at, receiver, at)
+            self.far.forget(receiver, source)
         }
     }
 
     fn switch_kind_index(mut self, old_kind: i32, new_kind: i32, receiver: i32, source: i32, at: usize, from_reset: bool = false) {
         if old_kind != new_kind {
-            if old_kind == AZIMUTH or new_kind == AZIMUTH {
-                self.az_topo_gen += 1
-            }
             self.remove_kind_index(old_kind, receiver, source, at)
             self.add_kind_index(new_kind, receiver, source, at, from_reset)
         }
     }
 
-    /// Advances the per-tick azimuth motion clock so `az_g` bounds every peer's maximum step.
-    pub fn begin_tick(mut self) {
-        self.az_tick_epoch += 1
-        self.az_g_start = self.az_g
-        self.az_tick_max = 0.0
+    /// The player `id` is at `me` now, with none of their links looked at.
+    pub fn stands_at(mut self, id: i32, me: PeerView) {
+        self.far.place(id, place_of(me))
     }
 
-    fn note_az_pos(mut self, id: i32, me: PeerView) -> f64 {
-        if let rec = mut self.az_peer_pos.find(id) {
-            let (lx, lz, prog, ep, ep_step, lview) = rec
-            let dx = me.x - lx
-            let dz = me.z - lz
-            let d = if dx == 0.0 and dz == 0.0 { 0.0 } else { (dx * dx + dz * dz).sqrt() }
-            let nprog = prog + d
-            let nep_step = if ep == self.az_tick_epoch { ep_step + d } else { d }
-            if nep_step > self.az_tick_max {
-                self.az_g += nep_step - self.az_tick_max
-                self.az_tick_max = nep_step
-            }
-            if me.view != lview {
-                self.az_topo_gen += 1
-            }
-            rec = (me.x, me.z, nprog, self.az_tick_epoch, nep_step, me.view)
-            return nprog
-        }
-        self.az_topo_gen += 1
-        self.az_peer_pos.insert(id, (me.x, me.z, 0.0, self.az_tick_epoch, 0.0, me.view))
-        return 0.0
-    }
-
-    pub fn invalidate_receiver_view(mut self, receiver: i32, view_changed: bool, new_cx: i32, new_cz: i32, new_view: i32, player_cx: i32, player_cz: i32) {
-        if view_changed or new_view > 13 or new_cx != player_cx or new_cz != player_cz {
-            self.az_topo_gen += 1
-        } else {
-            _ = self.rcv_az_safe.remove(receiver)
-            if let rhc = mut self.rcv_az_cache.find(receiver) {
-                rhc.cold_due = -1.0
-            }
-        }
+    /// The view of the player `receiver`, at `me`, is another now: another middle chunk, or
+    /// another reach where `view_changed`.
+    pub fn invalidate_receiver_view(mut self, receiver: i32, view_changed: bool, me: PeerView) {
+        self.far.place(receiver, place_of(me))
         _ = self.rcv_chunk_view.remove(receiver)
         let ats = if let v = self.rcv_chunk_at.find(receiver) { v.copy() } else { return }
-        let reach = new_view + 1
+        let reach = me.view + 1
         for at in ats {
             let h = self.link_hot[at]
-            if h.kind == CHUNK and (view_changed or ((h.x - new_cx).abs() <= reach and (h.z - new_cz).abs() <= reach)) {
+            if h.kind == CHUNK and (view_changed or ((h.x - me.center_x).abs() <= reach and (h.z - me.center_z).abs() <= reach)) {
                 _ = self.source_chunk.remove(h.source)
             }
         }
@@ -645,7 +518,6 @@ impl Waypoints {
     /// `untrackWaypoint`: each receiver linked to the player `source` is told it's gone, and it's
     /// no longer tracked.
     pub fn untrack(mut self, source: i32, out: mut List<Told>) {
-        self.az_topo_gen += 1
         self.flush_source_block(source)
         _ = self.source_uniform_icon.remove(source)
         _ = self.by_source_at.remove(source)
@@ -694,6 +566,10 @@ impl Waypoints {
         if self.others_set.contains(source) {
             self.others_set.remove(source)
             remove_in_place(mut self.others, source)
+        }
+        self.far.forget_source(source)
+        if not self.receivers_set.contains(source) {
+            self.far.leave(source)
         }
         self.maybe_compact()
     }
@@ -1112,379 +988,24 @@ impl Waypoints {
         }
         let (bx, by, bz) = block_of_view(me)
         let (cx, cz) = (bx >> 4, bz >> 4)
-        let p_prog = self.note_az_pos(id, me)
+        self.far.place(id, place_of(me))
 
         // Source-side updates (`id` is the moving source), strictly in source-link insertion order
         // so receiver-side side effects (such as `stat_scores` broadcasts) cannot reorder. Only
         // contiguous runs with the same shared payload are merged into one `ToldBatch`.
         if exp_rcvs > 0 {
-            let skip_blocks = self.src_block_count(id) == 0 or self.source_block.get(id) == some((bx, by, bz))
+            var blocks = self.src_block_count(id) > 0 and self.source_block.get(id) != some((bx, by, bz))
             let skip_chunks = self.src_chunk_count(id) == 0 or self.source_chunk.get(id) == some((cx, cz))
             var cached_block_body: List<u8>? = none
             var cached_chunk_body: List<u8>? = none
             var last_tag = 0 // 0 = unique, 1 = block UPDATE, 2 = block TRACK, 3 = chunk UPDATE, 4 = chunk TRACK
-            var all_seen = true
-            var chunk_all_hidden = true
-
-            if skip_blocks {
-                if skip_chunks {
-                    if self.src_azimuth_count(id) > 0 {
-                        let cur_src_prog = p_prog + self.az_g
-                        let cur_tgen = self.az_topo_gen
-                        var az_skipped = false
-                        var use_hot_only = false
-                        if let safe = self.src_az_safe.get(id) {
-                            let (sp_prog, sg_start, min_slack, scx, scz, tgen) = safe
-                            if tgen == cur_tgen and scx == cx and scz == cz and (p_prog - sp_prog) + (self.az_g - sg_start) < min_slack {
-                                az_skipped = true
-                            }
-                        }
-                        if not az_skipped {
-                            if let hc = self.src_az_cache.find(id) {
-                                if hc.tgen == cur_tgen and hc.cx == cx and hc.cz == cz and cur_src_prog < hc.cold_due {
-                                    use_hot_only = true
-                                }
-                            }
-                        }
-                        if use_hot_only {
-                            var hot_slots = List<usize>()
-                            var hot_due = List<f64>()
-                            var cold_due = 1.0e30
-                            if let hc = self.src_az_cache.find(id) {
-                                cold_due = hc.cold_due
-                                let hn = hc.hot_slots.len()
-                                var any_hot_due = false
-                                for hi in 0..hn {
-                                    if cur_src_prog >= hc.hot_due[hi] {
-                                        any_hot_due = true
-                                        break
-                                    }
-                                }
-                                if not any_hot_due {
-                                    az_skipped = true
-                                } else {
-                                    hot_slots = hc.hot_slots.copy()
-                                    hot_due = hc.hot_due.copy()
-                                }
-                            }
-                            if not az_skipped {
-                                var changed_block = false
-                                var min_slack = cold_due - cur_src_prog
-                                for hi in 0..hot_slots.len() {
-                                    if cur_src_prog < hot_due[hi] {
-                                        let rem = hot_due[hi] - cur_src_prog
-                                        if rem < min_slack {
-                                            min_slack = rem
-                                        }
-                                        continue
-                                    }
-                                    let at = hot_slots[hi]
-                                    let h = self.link_hot[at]
-                                    if h.kind < 0 {
-                                        continue
-                                    }
-                                    let rcv_id = h.receiver
-                                    let rcv = match peers.peer(dim, rcv_id) {
-                                        some(v) => v,
-                                        none => {
-                                            all_seen = false
-                                            min_slack = 0.0
-                                            hot_due[hi] = -1.0
-                                            continue
-                                        },
-                                    }
-                                    if h.kind == AZIMUTH and not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
-                                        if azimuth_within_deadband(h, me, rcv) {
-                                            let sl = azimuth_safe_slack(h, me, rcv)
-                                            hot_due[hi] = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                                            if sl < min_slack {
-                                                min_slack = sl
-                                            }
-                                            continue
-                                        }
-                                        let angle = azimuth_view(me, rcv)
-                                        if (angle - h.angle).abs() <= 0.008726646f32 {
-                                            hot_due[hi] = -1.0
-                                            min_slack = 0.0
-                                            continue
-                                        }
-                                        let a64 = f64(angle)
-                                        self.link_hot[at].angle = angle
-                                        self.link_hot[at].cos_a = cos(a64)
-                                        self.link_hot[at].sin_a = sin(a64)
-                                        if let l = mut self.links[at] {
-                                            l.angle = angle
-                                            out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                                            last_tag = 0
-                                        }
-                                        _ = self.rcv_az_safe.remove(rcv_id)
-                                        if let rhc = mut self.rcv_az_cache.find(rcv_id) {
-                                            rhc.cold_due = -1.0
-                                        }
-                                        let sl = azimuth_safe_slack(self.link_hot[at], me, rcv)
-                                        hot_due[hi] = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                                        if sl < min_slack {
-                                            min_slack = sl
-                                        }
-                                        continue
-                                    }
-                                    hot_due[hi] = -1.0
-                                    min_slack = 0.0
-                                    let became_block = self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out)
-                                    if became_block {
-                                        changed_block = true
-                                    }
-                                }
-                                if let hc = mut self.src_az_cache.find(id) {
-                                    if hc.tgen == self.az_topo_gen {
-                                        hc.hot_due = hot_due
-                                    } else {
-                                        hc.cold_due = -1.0
-                                    }
-                                }
-                                if all_seen and min_slack > 0.0 and min_slack < 1.0e29 and cur_tgen == self.az_topo_gen {
-                                    self.src_az_safe.insert(id, (p_prog, self.az_g_start, min_slack, cx, cz, self.az_topo_gen))
-                                } else {
-                                    _ = self.src_az_safe.remove(id)
-                                }
-                                if all_seen {
-                                    if changed_block or self.src_block_count(id) == 0 {
-                                        _ = self.source_uniform_icon.remove(id)
-                                        if self.src_block_count(id) > 0 {
-                                            self.source_block.insert(id, (bx, by, bz))
-                                        } else {
-                                            _ = self.source_block.remove(id)
-                                        }
-                                    }
-                                } else {
-                                    _ = self.source_block.remove(id)
-                                    _ = self.source_uniform_icon.remove(id)
-                                }
-                                az_skipped = true
-                            }
-                        }
-                        if not az_skipped {
-                            var az_slots = self.scratch_slots.take() ?? List<usize>()
-                            az_slots.clear()
-                            if let v = self.src_azimuth_at.find(id) {
-                                for slot_i in v {
-                                    az_slots.push(slot_i)
-                                }
-                            }
-                            var changed_block = false
-                            var min_slack = 1.0e30
-                            var new_hot_slots = List<usize>()
-                            var new_hot_due = List<f64>()
-                            var new_cold_due = 1.0e30
-                            let hot_cut = cur_src_prog + 4.0
-                            for at in az_slots {
-                                let h = self.link_hot[at]
-                                if h.kind < 0 {
-                                    continue
-                                }
-                                let rcv_id = h.receiver
-                                let rcv = match peers.peer(dim, rcv_id) {
-                                    some(v) => v,
-                                    none => {
-                                        all_seen = false
-                                        min_slack = 0.0
-                                        continue
-                                    },
-                                }
-                                if h.kind == AZIMUTH and not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
-                                    if azimuth_within_deadband(h, me, rcv) {
-                                        let sl = azimuth_safe_slack(h, me, rcv)
-                                        let due = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                                        if due <= hot_cut {
-                                            new_hot_slots.push(at)
-                                            new_hot_due.push(due)
-                                        } else if due < new_cold_due {
-                                            new_cold_due = due
-                                        }
-                                        if sl < min_slack {
-                                            min_slack = sl
-                                        }
-                                        continue
-                                    }
-                                    let angle = azimuth_view(me, rcv)
-                                    if (angle - h.angle).abs() <= 0.008726646f32 {
-                                        new_hot_slots.push(at)
-                                        new_hot_due.push(-1.0)
-                                        min_slack = 0.0
-                                        continue
-                                    }
-                                    let a64 = f64(angle)
-                                    self.link_hot[at].angle = angle
-                                    self.link_hot[at].cos_a = cos(a64)
-                                    self.link_hot[at].sin_a = sin(a64)
-                                    if let l = mut self.links[at] {
-                                        l.angle = angle
-                                        out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                                        last_tag = 0
-                                    }
-                                    _ = self.rcv_az_safe.remove(rcv_id)
-                                    if let rhc = mut self.rcv_az_cache.find(rcv_id) {
-                                        rhc.cold_due = -1.0
-                                    }
-                                    let sl = azimuth_safe_slack(self.link_hot[at], me, rcv)
-                                    let due = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                                    if due <= hot_cut {
-                                        new_hot_slots.push(at)
-                                        new_hot_due.push(due)
-                                    } else if due < new_cold_due {
-                                        new_cold_due = due
-                                    }
-                                    if sl < min_slack {
-                                        min_slack = sl
-                                    }
-                                    continue
-                                }
-                                min_slack = 0.0
-                                let became_block = self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out)
-                                if became_block {
-                                    changed_block = true
-                                }
-                            }
-                            self.scratch_slots = some(az_slots)
-                            if all_seen and cur_tgen == self.az_topo_gen and new_cold_due < 1.0e29 {
-                                self.src_az_cache.insert(id, AzHotCache { tgen: cur_tgen, cx: cx, cz: cz, view: 0, cold_due: new_cold_due, hot_slots: new_hot_slots, hot_due: new_hot_due })
-                            } else if let hc = mut self.src_az_cache.find(id) {
-                                hc.cold_due = -1.0
-                            }
-                            if all_seen and min_slack > 0.0 and min_slack < 1.0e29 {
-                                self.src_az_safe.insert(id, (p_prog, self.az_g_start, min_slack, cx, cz, self.az_topo_gen))
-                            } else {
-                                _ = self.src_az_safe.remove(id)
-                            }
-                            if all_seen {
-                                if changed_block or self.src_block_count(id) == 0 {
-                                    _ = self.source_uniform_icon.remove(id)
-                                    if self.src_block_count(id) > 0 {
-                                        self.source_block.insert(id, (bx, by, bz))
-                                    } else {
-                                        _ = self.source_block.remove(id)
-                                    }
-                                }
-                            } else {
-                                _ = self.source_block.remove(id)
-                                _ = self.source_uniform_icon.remove(id)
-                            }
-                        }
-                    }
-                } else {
-                    var az_skipped_nb = false
-                    if self.src_azimuth_count(id) == 0 {
-                        az_skipped_nb = true
-                    } else if let safe = self.src_az_safe.get(id) {
-                        let (sp_prog, sg_start, min_slack, scx, scz, tgen) = safe
-                        if tgen == self.az_topo_gen and scx == cx and scz == cz and (p_prog - sp_prog) + (self.az_g - sg_start) < min_slack {
-                            az_skipped_nb = true
-                        }
-                    }
-                    var nb_slots = self.scratch_slots.take() ?? List<usize>()
-                    nb_slots.clear()
-                    if az_skipped_nb {
-                        if let v = self.src_chunk_at.find(id) {
-                            for slot_i in v {
-                                nb_slots.push(slot_i)
-                            }
-                        }
-                    } else if self.src_chunk_count(id) == 0 {
-                        if let v = self.src_azimuth_at.find(id) {
-                            for slot_i in v {
-                                nb_slots.push(slot_i)
-                            }
-                        }
-                    } else {
-                        merge_sorted_usize_maps_into(self.src_chunk_at, self.src_azimuth_at, id, mut nb_slots)
-                    }
-                    var changed_block_nb = false
-                    for at in nb_slots {
-                        let h = self.link_hot[at]
-                        if h.kind < 0 {
-                            continue
-                        }
-                        let rcv_id = h.receiver
-                        let rcv = match peers.peer(dim, rcv_id) {
-                            some(v) => v,
-                            none => {
-                                all_seen = false
-                                continue
-                            },
-                        }
-                        if h.kind == CHUNK {
-                            if h.x == cx and h.z == cz and not chunk_visible_view(cx, cz, rcv) {
-                                continue
-                            }
-                        } else if h.kind == AZIMUTH {
-                            if not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
-                                if azimuth_within_deadband(h, me, rcv) {
-                                    continue
-                                }
-                                let angle = azimuth_view(me, rcv)
-                                if (angle - h.angle).abs() <= 0.008726646f32 {
-                                    continue
-                                }
-                                let a64 = f64(angle)
-                                self.link_hot[at].angle = angle
-                                self.link_hot[at].cos_a = cos(a64)
-                                self.link_hot[at].sin_a = sin(a64)
-                                if let l = mut self.links[at] {
-                                    l.angle = angle
-                                    out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                                    last_tag = 0
-                                }
-                                _ = self.rcv_az_safe.remove(rcv_id)
-                                if let rhc = mut self.rcv_az_cache.find(rcv_id) {
-                                    var found_at = false
-                                    for rhi in 0..rhc.hot_slots.len() {
-                                        if rhc.hot_slots[rhi] == at {
-                                            rhc.hot_due[rhi] = -1.0
-                                            found_at = true
-                                            break
-                                        }
-                                    }
-                                    if not found_at {
-                                        rhc.cold_due = -1.0
-                                    }
-                                }
-                                continue
-                            }
-                        }
-                        if self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out) {
-                            changed_block_nb = true
-                        }
-                    }
-                    self.scratch_slots = some(nb_slots)
-                    if all_seen {
-                        if changed_block_nb or self.src_block_count(id) == 0 {
-                            _ = self.source_uniform_icon.remove(id)
-                        }
-                        if self.src_block_count(id) > 0 {
-                            self.source_block.insert(id, (bx, by, bz))
-                        } else {
-                            _ = self.source_block.remove(id)
-                        }
-                        if chunk_all_hidden and self.src_chunk_count(id) > 0 {
-                            self.source_chunk.insert(id, (cx, cz))
-                        } else {
-                            _ = self.source_chunk.remove(id)
-                        }
-                    } else {
-                        _ = self.source_block.remove(id)
-                        _ = self.source_uniform_icon.remove(id)
-                        _ = self.source_chunk.remove(id)
-                    }
-                }
-            } else {
-                var fast_uniform_block = false
-                if self.src_block_count(id) > 0 {
-                    if let (sbx, sby, sbz) = self.source_block.get(id) {
-                        if (bx - sbx).abs() + (by - sby).abs() + (bz - sbz).abs() == 1 {
-                            if let cached = self.source_uniform_icon.find(id) {
-                                if cached.0 == uuid and cached.1 == style and cached.2 == color {
-                                    fast_uniform_block = true
-                                }
+            var fast_uniform_block = false
+            if blocks {
+                if let (sbx, sby, sbz) = self.source_block.get(id) {
+                    if (bx - sbx).abs() + (by - sby).abs() + (bz - sbz).abs() == 1 {
+                        if let cached = self.source_uniform_icon.find(id) {
+                            if cached.0 == uuid and cached.1 == style and cached.2 == color {
+                                fast_uniform_block = true
                             }
                         }
                     }
@@ -1496,311 +1017,103 @@ impl Waypoints {
                     self.flush_source_block(id)
                     _ = self.source_uniform_icon.remove(id)
                 }
-                var fast_block_bulk = false
-                var az_bulk_skip = self.src_azimuth_count(id) == 0
-                let cur_src_prog_b = p_prog + self.az_g
-                let cur_tgen_b = self.az_topo_gen
-                if not az_bulk_skip {
-                    if let safe = self.src_az_safe.get(id) {
-                        let (sp_prog, sg_start, min_slack, scx, scz, tgen) = safe
-                        if tgen == cur_tgen_b and scx == cx and scz == cz and (p_prog - sp_prog) + (self.az_g - sg_start) < min_slack {
-                            az_bulk_skip = true
-                        }
-                    }
-                    if not az_bulk_skip {
-                        if let hc = self.src_az_cache.find(id) {
-                            if hc.tgen == cur_tgen_b and hc.cx == cx and hc.cz == cz and cur_src_prog_b < hc.cold_due {
-                                var any_due = false
-                                for hi in 0..hc.hot_due.len() {
-                                    if cur_src_prog_b >= hc.hot_due[hi] {
-                                        any_due = true
-                                        break
-                                    }
-                                }
-                                if not any_due {
-                                    az_bulk_skip = true
-                                }
-                            }
-                        }
-                    }
-                }
+                // A block on, with no chunk link to look at: those who have them by a block told at
+                // once, then the rest.
                 if fast_uniform_block and skip_chunks {
-                    var did_block_bulk = false
                     if let block_rcvs = self.src_block_rcvs.find(id) {
                         if block_rcvs.len() == self.src_block_count(id) {
                             if not block_rcvs.is_empty() {
                                 out.push(ToldBatch { receivers: block_rcvs.copy(), operation: UPDATE, body: block_body(uuid, style, color, bx, by, bz) })
                             }
-                            did_block_bulk = true
-                        }
-                    }
-                    if did_block_bulk {
-                        if az_bulk_skip {
-                            fast_block_bulk = true
-                        } else {
-                            // Only step azimuth links — skip all BLOCK and CHUNK links!
-                            var az_slots = self.scratch_slots.take() ?? List<usize>()
-                            az_slots.clear()
-                            if let v = self.src_azimuth_at.find(id) {
-                                for slot_i in v {
-                                    az_slots.push(slot_i)
-                                }
-                            }
-                            var all_az_still = true
-                            var min_az_slack = 1.0e30
-                            var new_hot_slots = List<usize>()
-                            var new_hot_due = List<f64>()
-                            var new_cold_due = 1.0e30
-                            let hot_cut = cur_src_prog_b + 4.0
-                            for at in az_slots {
-                                let h = self.link_hot[at]
-                                if h.kind < 0 {
-                                    continue
-                                }
-                                let rcv_id = h.receiver
-                                let rcv = match peers.peer(dim, rcv_id) {
-                                    some(v) => v,
-                                    none => {
-                                        all_az_still = false
-                                        continue
-                                    },
-                                }
-                                if h.kind == AZIMUTH and not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
-                                    if azimuth_within_deadband(h, me, rcv) {
-                                        let sl = azimuth_safe_slack(h, me, rcv)
-                                        let due = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                                        if due <= hot_cut {
-                                            new_hot_slots.push(at)
-                                            new_hot_due.push(due)
-                                        } else if due < new_cold_due {
-                                            new_cold_due = due
-                                        }
-                                        if sl < min_az_slack {
-                                            min_az_slack = sl
-                                        }
-                                        continue
-                                    }
-                                    let angle = azimuth_view(me, rcv)
-                                    if (angle - h.angle).abs() <= 0.008726646f32 {
-                                        new_hot_slots.push(at)
-                                        new_hot_due.push(-1.0)
-                                        min_az_slack = 0.0
-                                        continue
-                                    }
-                                    let a64 = f64(angle)
-                                    self.link_hot[at].angle = angle
-                                    self.link_hot[at].cos_a = cos(a64)
-                                    self.link_hot[at].sin_a = sin(a64)
-                                    if let l = mut self.links[at] {
-                                        l.angle = angle
-                                        out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                                        last_tag = 0
-                                    }
-                                    _ = self.rcv_az_safe.remove(rcv_id)
-                                    if let rhc = mut self.rcv_az_cache.find(rcv_id) {
-                                        var found_at = false
-                                        for rhi in 0..rhc.hot_slots.len() {
-                                            if rhc.hot_slots[rhi] == at {
-                                                rhc.hot_due[rhi] = -1.0
-                                                found_at = true
-                                                break
-                                            }
-                                        }
-                                        if not found_at {
-                                            rhc.cold_due = -1.0
-                                        }
-                                    }
-                                    let sl = azimuth_safe_slack(self.link_hot[at], me, rcv)
-                                    let due = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                                    if due <= hot_cut {
-                                        new_hot_slots.push(at)
-                                        new_hot_due.push(due)
-                                    } else if due < new_cold_due {
-                                        new_cold_due = due
-                                    }
-                                    if sl < min_az_slack {
-                                        min_az_slack = sl
-                                    }
-                                    continue
-                                }
-                                all_az_still = false
-                                _ = self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out)
-                            }
-                            self.scratch_slots = some(az_slots)
-                            if all_az_still and cur_tgen_b == self.az_topo_gen {
-                                self.src_az_cache.insert(id, AzHotCache {
-                                    tgen: self.az_topo_gen,
-                                    cx: cx,
-                                    cz: cz,
-                                    view: 0,
-                                    hot_slots: new_hot_slots,
-                                    hot_due: new_hot_due,
-                                    cold_due: new_cold_due,
-                                })
-                                if min_az_slack > 0.0 and min_az_slack < 1.0e29 {
-                                    self.src_az_safe.insert(id, (p_prog, self.az_g_start, min_az_slack, cx, cz, self.az_topo_gen))
-                                } else {
-                                    _ = self.src_az_safe.remove(id)
-                                }
-                            } else {
-                                _ = self.src_az_safe.remove(id)
-                            }
-                            fast_block_bulk = true
+                            blocks = false
                         }
                     }
                 }
-                if not fast_block_bulk {
-                    var block_all_same = true
-                    var slots = self.scratch_slots.take() ?? List<usize>()
-                    slots.clear()
-                    if let v = self.by_source_at.find(id) {
-                        for slot_i in v {
-                            slots.push(slot_i)
-                        }
+            }
+            var slots = self.scratch_slots.take() ?? List<usize>()
+            self.slots_to_look_at(id, me, true, blocks, not skip_chunks, dim, peers, mut slots)
+            var all_seen = true
+            var chunk_all_hidden = true
+            var block_all_same = true
+            var became_block = false
+            for at in slots {
+                let h = self.link_hot[at]
+                if h.kind == BLOCK {
+                    if fast_uniform_block {
+                        push_shared_block_batch(mut out, h.receiver, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
+                        continue
                     }
-                    for at in slots {
-                        let h = self.link_hot[at]
-                        if h.kind < 0 or (h.kind == CHUNK and skip_chunks) {
-                            continue
-                        }
-                        if fast_uniform_block and h.kind == BLOCK {
-                            push_shared_block_batch(mut out, h.receiver, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
-                            continue
-                        }
-                        if h.kind == AZIMUTH {
-                            let rcv_id = h.receiver
-                            let rcv = match peers.peer(dim, rcv_id) {
-                                some(v) => v,
-                                none => {
-                                    all_seen = false
-                                    continue
-                                },
+                    var near = false
+                    if let l = mut self.links[at] {
+                        let mdist = (bx - l.x).abs() + (by - l.y).abs() + (bz - l.z).abs()
+                        if mdist <= 1 {
+                            near = true
+                            let same_icon = l.uuid == uuid and l.style == style and l.color == color
+                            if not same_icon {
+                                block_all_same = false
                             }
-                            if not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
-                                if azimuth_within_deadband(h, me, rcv) {
-                                    continue
-                                }
-                                let angle = azimuth_view(me, rcv)
-                                if (angle - h.angle).abs() <= 0.008726646f32 {
-                                    continue
-                                }
-                                let a64 = f64(angle)
-                                self.link_hot[at].angle = angle
-                                self.link_hot[at].cos_a = cos(a64)
-                                self.link_hot[at].sin_a = sin(a64)
-                                if let l = mut self.links[at] {
-                                    l.angle = angle
-                                    out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                                    last_tag = 0
-                                }
-                                _ = self.rcv_az_safe.remove(rcv_id)
-                                if let rhc = mut self.rcv_az_cache.find(rcv_id) {
-                                    var found_at = false
-                                    for rhi in 0..rhc.hot_slots.len() {
-                                        if rhc.hot_slots[rhi] == at {
-                                            rhc.hot_due[rhi] = -1.0
-                                            found_at = true
-                                            break
-                                        }
-                                    }
-                                    if not found_at {
-                                        rhc.cold_due = -1.0
-                                    }
-                                }
-                                continue
-                            }
-                            _ = self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out)
-                            continue
-                        }
-                        var exists = false
-                        var rcv_id = 0
-                        var block_action = 0 // 0 = slow step, 1 = same block/clean chunk noop, 2 = step by 1
-                        var same_icon = false
-                        var cur_uuid = (0i64, 0i64)
-                        var cur_style = String("")
-                        var cur_color: i32? = none
-                        if let cur = self.links[at] {
-                            exists = true
-                            rcv_id = cur.receiver
-                            if cur.kind == BLOCK {
-                                let mdist = (bx - cur.x).abs() + (by - cur.y).abs() + (bz - cur.z).abs()
-                                if mdist == 0 {
-                                    block_action = 1
-                                    if cur.uuid != uuid or cur.style != style or cur.color != color {
-                                        block_all_same = false
-                                    }
-                                } else if mdist == 1 {
-                                    block_action = 2
-                                    same_icon = cur.uuid == uuid and cur.style == style and cur.color == color
-                                    if not same_icon {
-                                        block_all_same = false
-                                        cur_uuid = cur.uuid
-                                        cur_style = cur.style.copy()
-                                        cur_color = cur.color
-                                    }
-                                }
-                            } else if cur.kind == CHUNK and skip_chunks {
-                                block_action = 1
-                            }
-                        }
-                        if not exists or block_action == 1 {
-                            continue
-                        }
-                        if block_action == 2 {
-                            if let l = mut self.links[at] {
+                            if mdist == 1 {
                                 l.x = bx
                                 l.y = by
                                 l.z = bz
+                                if same_icon {
+                                    push_shared_block_batch(mut out, h.receiver, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
+                                } else {
+                                    out.push(ToldBatch { receivers: [h.receiver], operation: UPDATE, body: block_body(l.uuid, l.style, l.color, bx, by, bz) })
+                                    last_tag = 0
+                                }
                             }
-                            if same_icon {
-                                push_shared_block_batch(mut out, rcv_id, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
-                            } else {
-                                out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: block_body(cur_uuid, cur_style, cur_color, bx, by, bz) })
-                                last_tag = 0
-                            }
-                            continue
                         }
-                        let rcv = match peers.peer(dim, rcv_id) {
-                            some(v) => v,
-                            none => {
-                                all_seen = false
-                                continue
-                            },
-                        }
-                        _ = self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out)
                     }
-                    self.scratch_slots = some(slots)
-                    if all_seen {
-                        if self.src_block_count(id) > 0 {
-                            self.source_block.insert(id, (bx, by, bz))
-                            if not fast_uniform_block and block_all_same {
-                                self.source_uniform_icon.insert(id, (uuid, style.copy(), color))
-                            }
-                        } else {
-                            _ = self.source_block.remove(id)
-                            _ = self.source_uniform_icon.remove(id)
+                    if near {
+                        continue
+                    }
+                }
+                let rcv = peers.peer(dim, h.receiver) else {
+                    all_seen = false
+                    continue
+                }
+                if h.kind == CHUNK and h.x == cx and h.z == cz and not chunk_visible_view(cx, cz, rcv) {
+                    continue
+                }
+                if self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, h.receiver, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out) {
+                    became_block = true
+                }
+            }
+            if not all_seen {
+                self.flush_source_block(id)
+                _ = self.source_uniform_icon.remove(id)
+                _ = self.source_block.remove(id)
+                _ = self.source_chunk.remove(id)
+            } else if not slots.is_empty() {
+                if self.src_block_count(id) == 0 {
+                    _ = self.source_block.remove(id)
+                    _ = self.source_uniform_icon.remove(id)
+                } else {
+                    self.source_block.insert(id, (bx, by, bz))
+                    if blocks {
+                        if not fast_uniform_block and block_all_same {
+                            self.source_uniform_icon.insert(id, (uuid, style.copy(), color))
                         }
-                        if not skip_chunks {
-                            if chunk_all_hidden and self.src_chunk_count(id) > 0 {
-                                self.source_chunk.insert(id, (cx, cz))
-                            } else {
-                                _ = self.source_chunk.remove(id)
-                            }
-                        }
-                    } else {
-                        self.flush_source_block(id)
+                    } else if became_block {
                         _ = self.source_uniform_icon.remove(id)
-                        _ = self.source_block.remove(id)
+                    }
+                }
+                if not skip_chunks {
+                    if chunk_all_hidden and self.src_chunk_count(id) > 0 {
+                        self.source_chunk.insert(id, (cx, cz))
+                    } else {
                         _ = self.source_chunk.remove(id)
                     }
                 }
             }
+            self.scratch_slots = some(slots)
         }
 
         // Receiver-side updates (`id` is the moving receiver; incoming `BLOCK` links cannot break
         // or move while all players are unlimited default-range).
         if exp_srcs > 0 {
-            self.update_receiver_non_block_fast(id, me, dim, peers, mut out, true)
+            self.update_receiver_non_block_fast(id, me, dim, peers, mut out)
         }
         return true
     }
@@ -1826,8 +1139,8 @@ impl Waypoints {
         if rcv_len < exp_srcs {
             return false
         }
-        _ = self.note_az_pos(id, me)
-        self.update_receiver_non_block_fast(id, me, dim, peers, mut out, false)
+        self.far.place(id, place_of(me))
+        self.update_receiver_non_block_fast(id, me, dim, peers, mut out)
         return true
     }
 
@@ -1911,22 +1224,13 @@ impl Waypoints {
                     }
                 }
             } else if not chunk_visible_view(cx, cz, rcv) and really_far_view(src, rcv) {
-                if azimuth_within_deadband(self.link_hot[at], src, rcv) {
-                    return false
-                }
                 let angle = azimuth_view(src, rcv)
-                if (angle - l.angle).abs() > 0.008726646f32 {
-                    let a64 = f64(angle)
+                if turned(angle, l.angle) {
                     l.angle = angle
                     self.link_hot[at].angle = angle
-                    self.link_hot[at].cos_a = cos(a64)
-                    self.link_hot[at].sin_a = sin(a64)
+                    self.far.told(rcv_id, place_of(rcv), source, place_of(src), angle)
                     out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
                     last_tag = 0
-                    _ = self.rcv_az_safe.remove(rcv_id)
-                    if let rhc = mut self.rcv_az_cache.find(rcv_id) {
-                        rhc.cold_due = -1.0
-                    }
                 }
                 return false
             }
@@ -1953,8 +1257,7 @@ impl Waypoints {
             out.push(ToldBatch { receivers: [rcv_id], operation: TRACK, body: azimuth_body(l.uuid, l.style, l.color, l.angle) })
             last_tag = 0
         }
-        self.link_hot[at] = make_link_hot(l)
-        self.links[at] = some(l)
+        self.hold(at, l, src, rcv)
         return cur_kind != BLOCK and new_kind == BLOCK
     }
 
@@ -1965,164 +1268,10 @@ impl Waypoints {
         return false
     }
 
-    fn update_receiver_non_block_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, dim: usize, peers: P, out: mut List<ToldBatch>, allow_chunk_skip: bool) {
-        let skip_chunks = (allow_chunk_skip and self.rcv_chunk_count(receiver) == 0) or self.rcv_chunk_count(receiver) == 0 or self.rcv_chunks_safe(receiver, rcv.center_x, rcv.center_z, rcv.view)
-        let p_prog = if let rec = self.az_peer_pos.get(receiver) { rec.2 } else { 0.0 }
-        let cur_rcv_prog = p_prog + self.az_g
-        let cur_rcv_tgen = self.az_topo_gen
-        if skip_chunks {
-            if self.rcv_azimuth_count(receiver) == 0 {
-                return
-            }
-            if let safe = self.rcv_az_safe.get(receiver) {
-                let (sp_prog, sg_start, min_slack, rcx, rcz, rview, tgen) = safe
-                if tgen == cur_rcv_tgen and rcx == rcv.center_x and rcz == rcv.center_z and rview == rcv.view and (p_prog - sp_prog) + (self.az_g - sg_start) < min_slack {
-                    return
-                }
-            }
-            var use_hot_rcv = false
-            var r_hot_slots = List<usize>()
-            var r_hot_due = List<f64>()
-            var r_cold_due = 1.0e30
-            if let hc = self.rcv_az_cache.find(receiver) {
-                if hc.tgen == cur_rcv_tgen and hc.cx == rcv.center_x and hc.cz == rcv.center_z and hc.view == rcv.view and cur_rcv_prog < hc.cold_due {
-                    var any_due = false
-                    for hi in 0..hc.hot_due.len() {
-                        if cur_rcv_prog >= hc.hot_due[hi] {
-                            any_due = true
-                            break
-                        }
-                    }
-                    if not any_due {
-                        return
-                    }
-                    use_hot_rcv = true
-                    r_cold_due = hc.cold_due
-                    r_hot_slots = hc.hot_slots.copy()
-                    r_hot_due = hc.hot_due.copy()
-                }
-            }
-            if use_hot_rcv {
-                var all_hot_az = true
-                var min_az_slack = r_cold_due - cur_rcv_prog
-                for hi in 0..r_hot_slots.len() {
-                    if cur_rcv_prog < r_hot_due[hi] {
-                        let rem = r_hot_due[hi] - cur_rcv_prog
-                        if rem < min_az_slack {
-                            min_az_slack = rem
-                        }
-                        continue
-                    }
-                    let at = r_hot_slots[hi]
-                    let h = self.link_hot[at]
-                    if h.kind < 0 {
-                        continue
-                    }
-                    if h.kind != AZIMUTH {
-                        all_hot_az = false
-                        break
-                    }
-                    let src_id = h.source
-                    let src = peers.peer(dim, src_id) else {
-                        all_hot_az = false
-                        break
-                    }
-                    let (sbx, _, sbz) = block_of_view(src)
-                    let (scx, scz) = (sbx >> 4, sbz >> 4)
-                    if not chunk_visible_view(scx, scz, rcv) and really_far_view(src, rcv) {
-                        if azimuth_within_deadband(h, src, rcv) {
-                            let sl = azimuth_safe_slack(h, src, rcv)
-                            r_hot_due[hi] = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                            if sl < min_az_slack {
-                                min_az_slack = sl
-                            }
-                            continue
-                        }
-                        let angle = azimuth_view(src, rcv)
-                        if (angle - h.angle).abs() <= 0.008726646f32 {
-                            r_hot_due[hi] = -1.0
-                            min_az_slack = 0.0
-                            continue
-                        }
-                        let a64 = f64(angle)
-                        self.link_hot[at].angle = angle
-                        self.link_hot[at].cos_a = cos(a64)
-                        self.link_hot[at].sin_a = sin(a64)
-                        if let l = mut self.links[at] {
-                            l.angle = angle
-                            out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                        }
-                        _ = self.src_az_safe.remove(src_id)
-                        if let shc = mut self.src_az_cache.find(src_id) {
-                            var found_at = false
-                            for shi in 0..shc.hot_slots.len() {
-                                if shc.hot_slots[shi] == at {
-                                    shc.hot_due[shi] = -1.0
-                                    found_at = true
-                                    break
-                                }
-                            }
-                            if not found_at {
-                                shc.cold_due = -1.0
-                            }
-                        }
-                        let sl = azimuth_safe_slack(self.link_hot[at], src, rcv)
-                        r_hot_due[hi] = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                        if sl < min_az_slack {
-                            min_az_slack = sl
-                        }
-                        continue
-                    }
-                    all_hot_az = false
-                    break
-                }
-                if all_hot_az {
-                    if let hc = mut self.rcv_az_cache.find(receiver) {
-                        if hc.tgen == self.az_topo_gen {
-                            hc.hot_due = r_hot_due
-                        } else {
-                            hc.cold_due = -1.0
-                        }
-                    }
-                    if min_az_slack > 0.0 and min_az_slack < 1.0e29 and cur_rcv_tgen == self.az_topo_gen {
-                        self.rcv_az_safe.insert(receiver, (p_prog, self.az_g_start, min_az_slack, rcv.center_x, rcv.center_z, rcv.view, self.az_topo_gen))
-                    } else {
-                        _ = self.rcv_az_safe.remove(receiver)
-                    }
-                    return
-                }
-            }
-        }
+    fn update_receiver_non_block_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, dim: usize, peers: P, out: mut List<ToldBatch>) {
+        let skip_chunks = self.rcv_chunk_count(receiver) == 0 or self.rcv_chunks_safe(receiver, rcv.center_x, rcv.center_z, rcv.view)
         var slots = self.scratch_slots.take() ?? List<usize>()
-        slots.clear()
-        if skip_chunks {
-            if let v = self.rcv_azimuth_at.find(receiver) {
-                for slot_i in v {
-                    slots.push(slot_i)
-                }
-            } else {
-                self.scratch_slots = some(slots)
-                return
-            }
-        } else if self.rcv_azimuth_count(receiver) == 0 {
-            if self.rcv_chunk_count(receiver) == 0 {
-                self.scratch_slots = some(slots)
-                return
-            }
-            if let v = self.rcv_chunk_at.find(receiver) {
-                for slot_i in v {
-                    slots.push(slot_i)
-                }
-            }
-        } else if self.rcv_chunk_count(receiver) == 0 {
-            if let v = self.rcv_azimuth_at.find(receiver) {
-                for slot_i in v {
-                    slots.push(slot_i)
-                }
-            }
-        } else {
-            merge_sorted_usize_maps_into(self.rcv_chunk_at, self.rcv_azimuth_at, receiver, mut slots)
-        }
+        self.slots_to_look_at(receiver, rcv, false, false, not skip_chunks, dim, peers, mut slots)
         if slots.is_empty() {
             self.scratch_slots = some(slots)
             return
@@ -2131,97 +1280,21 @@ impl Waypoints {
         var all_seen = true
         var rcv_all_hidden = true
         var min_chunk_gap = i32.MAX
-        var min_az_slack = 1.0e30
-        var new_rcv_hot_slots = List<usize>()
-        var new_rcv_hot_due = List<f64>()
-        var new_rcv_cold_due = 1.0e30
-        let rcv_hot_cut = cur_rcv_prog + 4.0
         for at in slots {
             let h = self.link_hot[at]
-            if h.kind < 0 {
-                continue
-            }
             let src_id = h.source
             let src = peers.peer(dim, src_id) else {
                 all_seen = false
-                min_az_slack = 0.0
                 continue
             }
             let (sbx, sby, sbz) = block_of_view(src)
             let (scx, scz) = (sbx >> 4, sbz >> 4)
-            if h.kind == CHUNK {
-                if scx == h.x and scz == h.z and not chunk_visible_view(h.x, h.z, rcv) {
-                    let g = max((h.x - rcv.center_x).abs(), (h.z - rcv.center_z).abs()) - rcv.view
-                    if g < min_chunk_gap {
-                        min_chunk_gap = g
-                    }
-                    continue
+            if h.kind == CHUNK and scx == h.x and scz == h.z and not chunk_visible_view(h.x, h.z, rcv) {
+                let g = max((h.x - rcv.center_x).abs(), (h.z - rcv.center_z).abs()) - rcv.view
+                if g < min_chunk_gap {
+                    min_chunk_gap = g
                 }
-            } else if h.kind == AZIMUTH {
-                if not chunk_visible_view(scx, scz, rcv) and really_far_view(src, rcv) {
-                    if azimuth_within_deadband(h, src, rcv) {
-                        if skip_chunks {
-                            let sl = azimuth_safe_slack(h, src, rcv)
-                            let due = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                            if due <= rcv_hot_cut {
-                                new_rcv_hot_slots.push(at)
-                                new_rcv_hot_due.push(due)
-                            } else if due < new_rcv_cold_due {
-                                new_rcv_cold_due = due
-                            }
-                            if sl < min_az_slack {
-                                min_az_slack = sl
-                            }
-                        }
-                        continue
-                    }
-                    let angle = azimuth_view(src, rcv)
-                    if (angle - h.angle).abs() <= 0.008726646f32 {
-                        if skip_chunks {
-                            new_rcv_hot_slots.push(at)
-                            new_rcv_hot_due.push(-1.0)
-                        }
-                        min_az_slack = 0.0
-                        continue
-                    }
-                    let a64 = f64(angle)
-                    self.link_hot[at].angle = angle
-                    self.link_hot[at].cos_a = cos(a64)
-                    self.link_hot[at].sin_a = sin(a64)
-                    if let l = mut self.links[at] {
-                        l.angle = angle
-                        out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                    }
-                    _ = self.src_az_safe.remove(src_id)
-                    if let shc = mut self.src_az_cache.find(src_id) {
-                        var found_at = false
-                        for shi in 0..shc.hot_slots.len() {
-                            if shc.hot_slots[shi] == at {
-                                shc.hot_due[shi] = -1.0
-                                found_at = true
-                                break
-                            }
-                        }
-                        if not found_at {
-                            shc.cold_due = -1.0
-                        }
-                    }
-                    if skip_chunks {
-                        let sl = azimuth_safe_slack(self.link_hot[at], src, rcv)
-                        let due = if sl > 0.0 { p_prog + self.az_g_start + sl } else { -1.0 }
-                        if due <= rcv_hot_cut {
-                            new_rcv_hot_slots.push(at)
-                            new_rcv_hot_due.push(due)
-                        } else if due < new_rcv_cold_due {
-                            new_rcv_cold_due = due
-                        }
-                        if sl < min_az_slack {
-                            min_az_slack = sl
-                        }
-                    }
-                    continue
-                }
-                min_az_slack = 0.0
+                continue
             }
             var reset = true
             var chunk_now_visible = false
@@ -2243,16 +1316,12 @@ impl Waypoints {
                     }
                 } else if l.kind == AZIMUTH {
                     if not chunk_visible_view(scx, scz, rcv) and really_far_view(src, rcv) {
-                        if not azimuth_within_deadband(self.link_hot[at], src, rcv) {
-                            let angle = azimuth_view(src, rcv)
-                            if (angle - l.angle).abs() > 0.008726646f32 {
-                                let a64 = f64(angle)
-                                l.angle = angle
-                                self.link_hot[at].angle = angle
-                                self.link_hot[at].cos_a = cos(a64)
-                                self.link_hot[at].sin_a = sin(a64)
-                                out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
-                            }
+                        let angle = azimuth_view(src, rcv)
+                        if turned(angle, l.angle) {
+                            l.angle = angle
+                            self.link_hot[at].angle = angle
+                            self.far.told(receiver, place_of(rcv), src_id, place_of(src), angle)
+                            out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
                         }
                         reset = false
                     }
@@ -2282,8 +1351,7 @@ impl Waypoints {
                 deferred.push((cur_kind, l.kind, src_id, at, (l.x, l.y, l.z)))
             }
             out.push(ToldBatch { receivers: [receiver], operation: TRACK, body: link_body(l) })
-            self.link_hot[at] = make_link_hot(l)
-            self.links[at] = some(l)
+            self.hold(at, l, src, rcv)
         }
         self.scratch_slots = some(slots)
         for (old_kind, new_kind, src_id, at, pos) in deferred {
@@ -2293,32 +1361,84 @@ impl Waypoints {
             }
         }
         if skip_chunks {
-            if all_seen and deferred.is_empty() and cur_rcv_tgen == self.az_topo_gen and new_rcv_cold_due < 1.0e29 {
-                self.rcv_az_cache.insert(receiver, AzHotCache { tgen: cur_rcv_tgen, cx: rcv.center_x, cz: rcv.center_z, view: rcv.view, cold_due: new_rcv_cold_due, hot_slots: new_rcv_hot_slots, hot_due: new_rcv_hot_due })
-            } else if let hc = mut self.rcv_az_cache.find(receiver) {
-                hc.cold_due = -1.0
-            }
-            if all_seen and deferred.is_empty() and min_az_slack > 0.0 and min_az_slack < 1.0e29 {
-                self.rcv_az_safe.insert(receiver, (p_prog, self.az_g_start, min_az_slack, rcv.center_x, rcv.center_z, rcv.view, self.az_topo_gen))
-            } else {
-                _ = self.rcv_az_safe.remove(receiver)
-            }
+            return
+        }
+        if all_seen and rcv_all_hidden and self.rcv_chunk_count(receiver) > 0 {
+            let save_gap = if min_chunk_gap > 1 and min_chunk_gap < i32.MAX { min_chunk_gap } else { 1 }
+            self.rcv_chunk_view.insert(receiver, (rcv.center_x, rcv.center_z, rcv.view, save_gap))
         } else {
-            _ = self.rcv_az_safe.remove(receiver)
-            if let hc = mut self.rcv_az_cache.find(receiver) {
-                hc.cold_due = -1.0
+            _ = self.rcv_chunk_view.remove(receiver)
+        }
+    }
+
+    // The slots of the links to look at as the player `id` is at `me`, in the order the links were
+    // made: those they're the source of, or those they receive; each by a block or a chunk where
+    // `blocks` and `chunks` ask for them, and each by a way that may have to be told again.
+    fn slots_to_look_at<P: PeerLookup>(mut self, id: i32, me: PeerView, source: bool, blocks: bool, chunks: bool, dim: usize, peers: P, slots: mut List<usize>) {
+        slots.clear()
+        if blocks {
+            if let ats = self.src_block_at.find(id) {
+                slots.extend(ats)
             }
-            if all_seen and rcv_all_hidden and self.rcv_chunk_count(receiver) > 0 {
-                let save_gap = if min_chunk_gap > 1 and min_chunk_gap < i32.MAX { min_chunk_gap } else { 1 }
-                self.rcv_chunk_view.insert(receiver, (rcv.center_x, rcv.center_z, rcv.view, save_gap))
-            } else {
-                _ = self.rcv_chunk_view.remove(receiver)
+        }
+        if chunks {
+            if source {
+                if let ats = self.src_chunk_at.find(id) {
+                    slots.extend(ats)
+                }
+            } else if let ats = self.rcv_chunk_at.find(id) {
+                slots.extend(ats)
+            }
+        }
+        let far_links = if source { self.src_azimuth_count(id) } else { self.rcv_azimuth_count(id) }
+        if far_links > 0 {
+            self.scratch_ids.clear()
+            self.far.turned(id, source, mut self.scratch_ids)
+            for other in self.scratch_ids {
+                if let at = self.link_idx.get(if source { link_key(other, id) } else { link_key(id, other) }) {
+                    slots.push(at)
+                }
+            }
+            if self.check {
+                self.check_ways(id, me, source, dim, peers)
+            }
+        }
+        slots.sort()
+    }
+
+    // With `CALCITE_CHECK_ENTITIES`, the ways of the player `id` that weren't given to look at,
+    // looked at all the same: the server stops where one would have been told, or where it holds
+    // another place for a player than where they are.
+    fn check_ways<P: PeerLookup>(self, id: i32, me: PeerView, source: bool, dim: usize, peers: P) {
+        var ats = List<usize>()
+        if source {
+            if let v = self.src_azimuth_at.find(id) {
+                ats.extend(v)
+            }
+        } else if let v = self.rcv_azimuth_at.find(id) {
+            ats.extend(v)
+        }
+        for at in ats {
+            let h = self.link_hot[at]
+            let other = if source { h.receiver } else { h.source }
+            let them = peers.peer(dim, other) else continue
+            if not self.far.keeps(other, place_of(them)) {
+                panic("CALCITE_CHECK_ENTITIES (locator bar): player {other} isn't where the far ways of {id} have them")
+            }
+            if self.scratch_ids.contains(other) {
+                continue
+            }
+            let src = if source { me } else { them }
+            let rcv = if source { them } else { me }
+            let (bx, _, bz) = block_of_view(src)
+            if chunk_visible_view(bx >> 4, bz >> 4, rcv) or not really_far_view(src, rcv) or turned(azimuth_view(src, rcv), h.angle) {
+                panic("CALCITE_CHECK_ENTITIES (locator bar): the way from {h.source} to {h.receiver} was left out as {id} moved")
             }
         }
     }
 
+    // Where each player is, and whether any of them isn't a default one, whom the quick ways refuse.
     fn note_beacons(mut self, bs: List<Beacon>) {
-        self.az_topo_gen += 1
         var limited = false
         for b in bs {
             if b.spectator or not b.riders.is_empty() or not (b.transmit >= 1000000.0) or not (b.receive >= 1000000.0) or not (b.x.abs() <= 100000.0) or not (b.y.abs() <= 100000.0) or not (b.z.abs() <= 100000.0) {
@@ -2327,12 +1447,11 @@ impl Waypoints {
             }
         }
         self.any_limited = limited
-    }
-
-    // Where a player is now, as the quick ways note it: those skip a way till enough has been moved
-    // to turn it, counted from here (CAL-2681).
-    fn note_place(mut self, b: Beacon) {
-        _ = self.note_az_pos(b.id, PeerView { x: b.x, y: b.y, z: b.z, center_x: b.center_x, center_z: b.center_z, view: b.view })
+        if not self.far.is_empty() {
+            for b in bs {
+                self.far.place(b.id, place_of(view_of(b)))
+            }
+        }
     }
 
     /// Combined `update_waypoint` + `update_player` sharing a single `beacon_index` pass.
@@ -2343,7 +1462,6 @@ impl Waypoints {
         self.note_beacons(bs)
         let bidx = beacon_index(bs)
         let idx = bidx.get(id) else return
-        self.note_place(bs[idx])
         if do_source and self.sources_set.contains(id) {
             self.update_waypoint_with(id, idx, bs, bidx, bar, mut out)
         }
@@ -2421,7 +1539,6 @@ impl Waypoints {
         self.note_beacons(bs)
         let bidx = beacon_index(bs)
         let ri = bidx.get(p) else return
-        self.note_place(bs[ri])
         self.update_player_with(p, ri, bs, bidx, bar, mut out)
     }
 
@@ -2481,19 +1598,12 @@ impl Waypoints {
         self.source_uniform_icon.clear()
         self.source_block_dirty.clear()
         self.non_block_links = 0
-        self.az_topo_gen += 1
-        self.az_peer_pos.clear()
-        self.src_az_safe.clear()
-        self.rcv_az_safe.clear()
+        self.far.clear()
     }
 
     /// `removePlayer`: the player `p` is told each waypoint they had is gone, their own's no
     /// longer tracked, and they receive none.
     pub fn remove_player(mut self, p: i32, out: mut List<Told>) {
-        self.az_topo_gen += 1
-        _ = self.az_peer_pos.remove(p)
-        _ = self.src_az_safe.remove(p)
-        _ = self.rcv_az_safe.remove(p)
         self.flush_all_source_blocks()
         _ = self.rcv_chunk_at.remove(p)
         _ = self.rcv_azimuth_at.remove(p)
@@ -2544,6 +1654,7 @@ impl Waypoints {
             self.receivers_set.remove(p)
             remove_in_place(mut self.receivers, p)
         }
+        self.far.leave(p)
     }
 
     fn maybe_compact(mut self) {
@@ -2572,7 +1683,7 @@ impl Waypoints {
                         append_usize_map(mut fresh_src_az, l.source, new_at)
                         append_usize_map(mut fresh_rcv_az, l.receiver, new_at)
                     }
-                    fresh_hot.push(make_link_hot(l))
+                    fresh_hot.push(LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z })
                     fresh.push(some(l))
                 }
             }
@@ -2645,7 +1756,7 @@ impl Waypoints {
         match make_link(bs[si], bs[ri]) {
             some(l) => {
                 out.push(told(l, TRACK))
-                self.put(l)
+                self.put(l, view_of(bs[si]), view_of(bs[ri]))
             },
             none => {
                 let k = link_key(receiver, source)
@@ -2701,9 +1812,10 @@ impl Waypoints {
                     _ = self.rcv_chunk_view.remove(receiver)
                 }
                 out.push(told(l, UPDATE))
+                self.hold(at, l, view_of(src), view_of(rcv))
+            } else {
+                self.links[at] = some(l)
             }
-            self.link_hot[at] = make_link_hot(l)
-            self.links[at] = some(l)
             return
         }
         let cur_kind = cur.kind
@@ -2718,8 +1830,7 @@ impl Waypoints {
                 }
                 self.sync_source_block_after_put(source, l.kind == BLOCK, (l.x, l.y, l.z))
                 out.push(told(l, TRACK))
-                self.link_hot[at] = make_link_hot(l)
-                self.links[at] = some(l)
+                self.hold(at, l, view_of(src), view_of(rcv))
             },
             none => {
                 self.remove_kind_index(cur_kind, receiver, source, at)
@@ -2730,8 +1841,8 @@ impl Waypoints {
         }
     }
 
-    // Puts the link in, in place of any the receiver had to the source.
-    fn put(mut self, l: own Link) {
+    // Puts the link in, in place of any the receiver had to the source, them at `rcv` and `src`.
+    fn put(mut self, l: own Link, src: PeerView, rcv: PeerView) {
         let receiver = l.receiver
         let source = l.source
         self.flush_source_block(source)
@@ -2754,13 +1865,12 @@ impl Waypoints {
                 _ = self.rcv_chunk_view.remove(receiver)
             }
             self.sync_source_block_after_put(source, new_kind == BLOCK, pos)
-            self.link_hot[at] = make_link_hot(l)
-            self.links[at] = some(l)
+            self.hold(at, l, src, rcv)
             return
         }
         let at = self.links.len()
-        self.link_hot.push(make_link_hot(l))
-        self.links.push(some(l))
+        self.link_hot.push(LinkHot())
+        self.links.push(none)
         self.link_idx.insert(k, at)
         var srcs = self.by_receiver.remove(receiver) ?? List<i32>()
         srcs.push(source)
@@ -2773,6 +1883,17 @@ impl Waypoints {
         self.by_source_at.insert(source, ats)
         self.add_kind_index(new_kind, receiver, source, at)
         self.sync_source_block_after_put(source, new_kind == BLOCK, pos)
+        self.hold(at, l, src, rcv)
+    }
+
+    // The link in its slot as the receiver, at `rcv`, was last told it, of the source, at `src`. A
+    // mob's way isn't kept among the far ones: the quick ways refuse while any mob's on the bar.
+    fn hold(mut self, at: usize, l: own Link, src: PeerView, rcv: PeerView) {
+        if l.kind == AZIMUTH and not self.others_set.contains(l.source) {
+            self.far.told(l.receiver, place_of(rcv), l.source, place_of(src), l.angle)
+        }
+        self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
+        self.links[at] = some(l)
     }
 }
 
@@ -2873,43 +1994,6 @@ fn remove_pair_map(ats: mut OpenHashMap<i32, List<usize>>, rcvs: mut OpenHashMap
     }
 }
 
-fn merge_sorted_usize_maps_into(a: OpenHashMap<i32, List<usize>>, b: OpenHashMap<i32, List<usize>>, key: i32, out: mut List<usize>) {
-    out.clear()
-    if let va = a.find(key) {
-        if let vb = b.find(key) {
-            var i: usize = 0
-            var j: usize = 0
-            while i < va.len() and j < vb.len() {
-                if va[i] <= vb[j] {
-                    out.push(va[i])
-                    i += 1
-                } else {
-                    out.push(vb[j])
-                    j += 1
-                }
-            }
-            while i < va.len() {
-                out.push(va[i])
-                i += 1
-            }
-            while j < vb.len() {
-                out.push(vb[j])
-                j += 1
-            }
-            return
-        }
-        for v in va {
-            out.push(v)
-        }
-        return
-    }
-    if let vb = b.find(key) {
-        for v in vb {
-            out.push(v)
-        }
-    }
-}
-
 fn remove_usize_map(m: mut OpenHashMap<i32, List<usize>>, key: i32, val: usize) {
     if let held = m.remove(key) {
         var xs = held
@@ -2957,6 +2041,14 @@ fn push_shared_chunk_batch(out: mut List<ToldBatch>, rcv_id: i32, op: i32, tag: 
     last_tag = tag
 }
 
+fn view_of(b: Beacon) -> PeerView {
+    return PeerView { x: b.x, y: b.y, z: b.z, center_x: b.center_x, center_z: b.center_z, view: b.view }
+}
+
+fn place_of(v: PeerView) -> FarPlace {
+    return FarPlace { x: v.x, z: v.z, center_x: v.center_x, center_z: v.center_z, view: v.view }
+}
+
 fn block_of_view(v: PeerView) -> (i32, i32, i32) {
     if v.has_block {
         return (v.bx, v.by, v.bz)
@@ -2982,6 +2074,13 @@ fn azimuth_view(src: PeerView, rcv: PeerView) -> f32 {
     let dx = rcv.x - src.x
     let dz = rcv.z - src.z
     return f32.nearest(table_atan2(dx, -dz) ?? 0.0)
+}
+
+// `EntityAzimuthConnection.update`: whether the way has turned by more than half a degree from the
+// one told. From half a turn one way to half a turn the other counts as a whole turn, as vanilla
+// has it.
+fn turned(angle: f32, last: f32) -> bool {
+    return (angle - last).abs() > 0.008726646f32
 }
 
 fn chunk_visible_view(x: i32, z: i32, rcv: PeerView) -> bool {
@@ -3130,7 +2229,7 @@ fn moved(l: mut Link, src: Beacon, rcv: Beacon) -> bool {
         return false
     }
     let angle = azimuth(src, rcv)
-    if (angle - l.angle).abs() > 0.008726646f32 {
+    if turned(angle, l.angle) {
         l.angle = angle
         return true
     }

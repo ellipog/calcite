@@ -1341,7 +1341,7 @@ calx rig/lockstep.calx --mob-ai        # with plugins that wrap mob AI loaded
 
 [`lockstep.calx`](lockstep.calx) records Calcite's release build as bots walk into new terrain, then plays the input log back on one thread with `--replay`. Any packet or line that differs fails, with where it first was (`G5.3`, [D283](../docs/decisions.md)). Each session after the first carries on in the world the last one left, with the bots seeing 2 chunks further, so it finishes the chunks the last left part-way. `--bots`, `--seconds`, `--workers` and `--sessions` change the run, and `--server` and `--swarm` use builds you already have.
 
-`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away from spawn, so the world has more than one region. `--actors` turns on `--live-region-actors`, which is off by default and unfinished. `--regroup` turns on all three, in a flat world with mobs and redstone at five sites, and teleports three groups of bots so their regions join or part every 1.5 seconds, for at least 40 seconds. It fails if they didn't join and part four times.
+`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away from spawn, so the world has more than one region. `--actors` turns on `parallel-regions`, which is off by default, for the recording, and the replays take it from there. `--regroup` turns on all three, in a flat world with mobs and redstone at five sites, and teleports three groups of bots so their regions join or part every 1.5 seconds, for at least 40 seconds. It fails if they didn't join and part four times.
 
 One flag at a time runs it with a plugin loaded, or a scene set up, that a replay has to repeat: `--terrain`, `--mob-ai`, `--hooks`, `--virtual`, `--combat`, `--block-rules`, `--redstone-power`, `--physics`, `--pathfinding`, `--fluid-rules`, `--spawning`, `--raids`, `--trades` and `--portal-riders`. The script's header says what each loads.
 
@@ -1383,7 +1383,7 @@ calx test oracle/datagen/tests/test_calx_tables.calx
 CI ([`.github/workflows/rig.yml`](../.github/workflows/rig.yml)) runs what [`tools/ci_plan.calx`](../tools/ci_plan.calx) picks for the files a change touches, and reports as `Rig gate`. A pull request runs on Linux only, unless it has the `windows-ci` label, which adds Windows, or `full-ci`, which runs everything on both. Pushes to `main` run on both. The jobs run:
 
 - Calcite's tests (`calx src/test/run.calx`), the tests inside source files and the docs' examples;
-- the rig's own tests, above, and the data converter's, with `tools/run_rig_tests.calx`;
+- the rig's own tests, above, the data converter's and the CI planner's, with `tools/run_rig_tests.calx`;
 - the packets the tests send, read with vanilla's own codecs;
 - the score against the committed hashes, `calx rig/runner/rig.calx score --strict` (`P1.9`), with the pinned server jar, which the `registries` probe reads;
 - the lockstep check, `calx rig/lockstep.calx`, plain and with `--terrain` and `--portal-riders`, and on `main` with `--regroup` too, on Linux;

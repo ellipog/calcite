@@ -74,7 +74,20 @@ pub struct Bootstrap {
 
 pub struct Annotation {
     pub desc: String
-    pub values: List<(String, String)>
+    pub values: List<(String, Element)>
+}
+
+/// What an annotation gives for one of its names.
+pub enum Element {
+    /// A number, a `boolean` or a `char`, after the letter of its type.
+    Number(u8, Const)
+    Text(String)
+    /// An enum's type and the name of its constant.
+    EnumOf(String, String)
+    /// A class's type.
+    ClassOf(String)
+    Nested(Annotation)
+    Many(List<Element>)
 }
 
 pub struct Field {
@@ -83,6 +96,9 @@ pub struct Field {
     pub desc: String
     /// The constant a `static final` field starts with, or 0.
     pub constant: usize
+    /// Its generic type, or nothing if it has none.
+    pub signature: String
+    pub annotations: List<Annotation>
 }
 
 pub struct Handler {
@@ -105,6 +121,35 @@ pub struct Method {
     pub desc: String
     pub code: Code?
     pub annotations: List<Annotation>
+    /// Its generic type, or nothing if it has none.
+    pub signature: String
+    /// The classes its `throws` names.
+    pub throws: List<String>
+    /// The annotations of each parameter, or nothing if none has any. A class's own constructor can
+    /// have fewer than it has parameters, since the compiler adds some in front.
+    pub param_annotations: List<List<Annotation>>
+    /// What an annotation's method gives when it isn't said.
+    pub default_value: Element?
+    /// The parameters' names and flags, if the plugin was compiled with `-parameters`.
+    pub param_names: List<(String, u16)>
+}
+
+/// A line of a class's list of the nested classes it has, is or uses.
+pub struct Inner {
+    pub name: String
+    /// The class it's a member of, or nothing for one in a method.
+    pub outer: String
+    /// The name it was written with, or nothing for one without.
+    pub simple: String
+    pub flags: u16
+}
+
+/// A record's component.
+pub struct Component {
+    pub name: String
+    pub desc: String
+    pub signature: String
+    pub annotations: List<Annotation>
 }
 
 pub struct ClassFile {
@@ -118,6 +163,13 @@ pub struct ClassFile {
     pub fields: List<Field>
     pub methods: List<Method>
     pub bootstraps: Shared<List<Bootstrap>>
+    pub signature: String
+    pub annotations: List<Annotation>
+    pub inner: List<Inner>
+    /// The class whose code this one is in, with the method's name and type if it's in one.
+    pub enclosing: (String, String, String)?
+    /// A record's components, or none for a class that isn't one.
+    pub components: List<Component>?
     /// Each method's place, by its name and type together.
     method_ids: Map<String, usize>
 }
@@ -209,7 +261,7 @@ pub fn read_class(bytes: own List<u8>) -> ClassFile ! String {
     }
     _ = try r.u16()
     let major = try r.u16()
-    var c = ClassFile { major: major, flags: 0, name: "", super_name: "", interfaces: [], consts: Shared(try read_consts(mut r)), fields: [], methods: [], bootstraps: Shared(List<Bootstrap>()), method_ids: Map() }
+    var c = ClassFile { major: major, flags: 0, name: "", super_name: "", interfaces: [], consts: Shared(try read_consts(mut r)), fields: [], methods: [], bootstraps: Shared(List<Bootstrap>()), signature: "", annotations: [], inner: [], enclosing: none, components: none, method_ids: Map() }
     c.flags = try r.u16()
     let this_index = try r.index()
     c.name = try r.class_name(c, this_index)
@@ -266,6 +318,22 @@ pub fn read_class(bytes: own List<u8>) -> ClassFile ! String {
                 }
                 boots.push(Bootstrap { handle: handle, args: args })
             }
+        } else if try c.is_text(i, "Signature") {
+            let at = try r.index()
+            c.signature = try r.name(c, at)
+        } else if try c.is_text(i, "RuntimeVisibleAnnotations") {
+            c.annotations = try read_annotations(mut r, c)
+        } else if try c.is_text(i, "InnerClasses") {
+            c.inner = try read_inner(mut r, c)
+        } else if try c.is_text(i, "EnclosingMethod") {
+            let class_at = try r.index()
+            let class = try r.class_name(c, class_at)
+            let pair = try r.index()
+            let (name, desc) = if pair == 0 { (String(), String()) } else { try c.name_and_type(pair) }
+            try r.count(name.len() + desc.len())
+            c.enclosing = some((class, name, desc))
+        } else if try c.is_text(i, "Record") {
+            c.components = some(try read_components(mut r, c))
         } else {
             try r.skip(n)
         }
@@ -342,23 +410,65 @@ fn read_names(r: mut Reader, c: ClassFile) -> (String, String) ! String {
 fn read_field(r: mut Reader, c: ClassFile) -> Field ! String {
     let flags = try r.u16()
     let (name, desc) = try read_names(mut r, c)
-    var constant: usize = 0
+    var f = Field { flags: flags, name: name, desc: desc, constant: 0, signature: "", annotations: [] }
     for _ in 0..try r.index() {
         let i = try r.index()
         let n = usize(try r.u32())
         if try c.is_text(i, "ConstantValue") {
-            constant = try r.index()
+            f.constant = try r.index()
+        } else if try c.is_text(i, "Signature") {
+            let at = try r.index()
+            f.signature = try r.name(c, at)
+        } else if try c.is_text(i, "RuntimeVisibleAnnotations") {
+            f.annotations = try read_annotations(mut r, c)
         } else {
             try r.skip(n)
         }
     }
-    return Field { flags: flags, name: name, desc: desc, constant: constant }
+    return f
+}
+
+fn read_components(r: mut Reader, c: ClassFile) -> List<Component> ! String {
+    var out: List<Component> = []
+    for _ in 0..try r.index() {
+        let (name, desc) = try read_names(mut r, c)
+        var made = Component { name: name, desc: desc, signature: "", annotations: [] }
+        for _ in 0..try r.index() {
+            let i = try r.index()
+            let n = usize(try r.u32())
+            if try c.is_text(i, "Signature") {
+                let at = try r.index()
+                made.signature = try r.name(c, at)
+            } else if try c.is_text(i, "RuntimeVisibleAnnotations") {
+                made.annotations = try read_annotations(mut r, c)
+            } else {
+                try r.skip(n)
+            }
+        }
+        out.push(made)
+    }
+    return out
+}
+
+fn read_inner(r: mut Reader, c: ClassFile) -> List<Inner> ! String {
+    var out: List<Inner> = []
+    for _ in 0..try r.index() {
+        let at = try r.index()
+        let name = try r.class_name(c, at)
+        let outer_at = try r.index()
+        let outer = if outer_at == 0 { String() } else { try r.class_name(c, outer_at) }
+        let simple_at = try r.index()
+        let simple = if simple_at == 0 { String() } else { try r.name(c, simple_at) }
+        let flags = try r.u16()
+        out.push(Inner { name: name, outer: outer, simple: simple, flags: flags })
+    }
+    return out
 }
 
 fn read_method(r: mut Reader, c: ClassFile) -> Method ! String {
     let flags = try r.u16()
     let (name, desc) = try read_names(mut r, c)
-    var m = Method { flags: flags, name: name, desc: desc, code: none, annotations: [] }
+    var m = Method { flags: flags, name: name, desc: desc, code: none, annotations: [], signature: "", throws: [], param_annotations: [], default_value: none, param_names: [] }
     for _ in 0..try r.index() {
         let i = try r.index()
         let n = usize(try r.u32())
@@ -368,8 +478,26 @@ fn read_method(r: mut Reader, c: ClassFile) -> Method ! String {
                 err(why) => fail "its method {m.name}: {why}",
             })
         } else if try c.is_text(i, "RuntimeVisibleAnnotations") {
+            m.annotations = try read_annotations(mut r, c)
+        } else if try c.is_text(i, "Signature") {
+            let at = try r.index()
+            m.signature = try r.name(c, at)
+        } else if try c.is_text(i, "Exceptions") {
             for _ in 0..try r.index() {
-                m.annotations.push(try read_annotation(mut r, c, 0))
+                let at = try r.index()
+                m.throws.push(try r.class_name(c, at))
+            }
+        } else if try c.is_text(i, "RuntimeVisibleParameterAnnotations") {
+            for _ in 0..try r.u8() {
+                m.param_annotations.push(try read_annotations(mut r, c))
+            }
+        } else if try c.is_text(i, "AnnotationDefault") {
+            m.default_value = some(try read_element(mut r, c, 0))
+        } else if try c.is_text(i, "MethodParameters") {
+            for _ in 0..try r.u8() {
+                let at = try r.index()
+                let called = if at == 0 { String() } else { try r.name(c, at) }
+                m.param_names.push((called, try r.u16()))
             }
         } else {
             try r.skip(n)
@@ -433,10 +561,18 @@ fn check_around(handlers: List<Handler>) ! String {
     }
 }
 
+fn read_annotations(r: mut Reader, c: ClassFile) -> List<Annotation> ! String {
+    var out: List<Annotation> = []
+    for _ in 0..try r.index() {
+        out.push(try read_annotation(mut r, c, 0))
+    }
+    return out
+}
+
 fn read_annotation(r: mut Reader, c: ClassFile, depth: i32) -> Annotation ! String {
     let desc_at = try r.index()
     let desc = try r.name(c, desc_at)
-    var values: List<(String, String)> = []
+    var values: List<(String, Element)> = []
     for _ in 0..try r.index() {
         let name_at = try r.index()
         let name = try r.name(c, name_at)
@@ -445,49 +581,52 @@ fn read_annotation(r: mut Reader, c: ClassFile, depth: i32) -> Annotation ! Stri
     return Annotation { desc: desc, values: values }
 }
 
-// An annotation's value as text: an enum's constant by its name, and a list in brackets.
-fn read_element(r: mut Reader, c: ClassFile, depth: i32) -> String ! String {
+fn read_element(r: mut Reader, c: ClassFile, depth: i32) -> Element ! String {
     if depth > MOST_DEEP {
         fail "it has an annotation with values more than {MOST_DEEP} deep, which is the most there may be"
     }
     let tag = try r.u8()
     match tag {
         b'e' => {
-            _ = try r.u16()
+            let desc_at = try r.index()
+            let desc = try r.name(c, desc_at)
             let at = try r.index()
-            return try r.name(c, at)
+            return Element.EnumOf(desc, try r.name(c, at))
         },
-        b'c' | b's' => {
+        b'c' => {
             let at = try r.index()
-            return try r.name(c, at)
+            return Element.ClassOf(try r.name(c, at))
         },
-        b'@' => return (try read_annotation(mut r, c, depth + 1)).desc,
+        b's' => {
+            let at = try r.index()
+            return Element.Text(try r.name(c, at))
+        },
+        b'@' => return Element.Nested(try read_annotation(mut r, c, depth + 1)),
         b'[' => {
-            var parts: List<String> = []
+            var parts: List<Element> = []
             for _ in 0..try r.index() {
                 parts.push(try read_element(mut r, c, depth + 1))
+                // An empty list in a list is three bytes and a place.
+                try r.count(24)
             }
-            let all = "[{parts.join(", ")}]"
-            try r.count(all.len())
-            return all
+            return Element.Many(parts)
         },
-        _ => {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => {
             let i = try r.index()
-            return match try c.constant(i) {
-                Int(v) => "{v}",
-                Float(v) => "{v}",
-                Long(v) => "{v}",
-                Double(v) => "{v}",
+            let v = try c.constant(i)
+            match v {
+                Int(_) | Float(_) | Long(_) | Double(_) => return Element.Number(tag, v),
                 _ => fail "an annotation's value isn't a constant",
             }
         },
+        _ => fail "an annotation has a value of the unknown kind {tag}",
     }
 }
 
 impl ClassFile {
     /// What a method's code looks up in its class, without the class's fields and methods.
     pub fn for_code(self) -> ClassFile {
-        return ClassFile { major: self.major, flags: self.flags, name: self.name.copy(), super_name: self.super_name.copy(), interfaces: [], consts: self.consts.copy(), fields: [], methods: [], bootstraps: self.bootstraps.copy(), method_ids: Map() }
+        return ClassFile { major: self.major, flags: self.flags, name: self.name.copy(), super_name: self.super_name.copy(), interfaces: [], consts: self.consts.copy(), fields: [], methods: [], bootstraps: self.bootstraps.copy(), signature: "", annotations: [], inner: [], enclosing: none, components: none, method_ids: Map() }
     }
 
     // Counts the names and types the code uses, after the `named` bytes of the members' own.
@@ -682,6 +821,134 @@ impl ClassFile {
         let (name, desc) = try self.name_and_type(pair)
         return Member { owner: try self.class_name(class), name: name, desc: desc, on_interface: on_interface }
     }
+    /// Every class it names, in its code or a type, more than once where it's named so.
+    pub fn classes_named(self) -> List<String> {
+        var out: List<String> = []
+        for c in self.consts.value {
+            match c {
+                Class(t) => {
+                    let ok(name) = self.utf8(t) else continue
+                    if name.starts_with("[") {
+                        add_classes(mut out, name)
+                    } else {
+                        out.push(name)
+                    }
+                },
+                NameAndType(_, t) => {
+                    if let ok(desc) = self.utf8(t) {
+                        add_classes(mut out, desc)
+                    }
+                },
+                MethodType(t) => {
+                    if let ok(desc) = self.utf8(t) {
+                        add_classes(mut out, desc)
+                    }
+                },
+                _ => {},
+            }
+        }
+        add_signature(mut out, self.signature)
+        add_annotations(mut out, self.annotations)
+        for i in self.inner {
+            out.push(i.name.copy())
+            out.push(i.outer.copy())
+        }
+        if let (outer, _, desc) = self.enclosing {
+            out.push(outer.copy())
+            add_classes(mut out, desc)
+        }
+        if let all = self.components {
+            for c in all {
+                add_classes(mut out, c.desc)
+                add_signature(mut out, c.signature)
+                add_annotations(mut out, c.annotations)
+            }
+        }
+        for f in self.fields {
+            add_classes(mut out, f.desc)
+            add_signature(mut out, f.signature)
+            add_annotations(mut out, f.annotations)
+        }
+        for m in self.methods {
+            add_classes(mut out, m.desc)
+            add_signature(mut out, m.signature)
+            add_annotations(mut out, m.annotations)
+            out.extend(m.throws)
+            for one in m.param_annotations {
+                add_annotations(mut out, one)
+            }
+            if let v = m.default_value {
+                add_element(mut out, v)
+            }
+        }
+        return out
+    }
+
+    /// The same class where each class in `to` is called what that has for it. Its texts stay as they
+    /// are, though Java keeps a text and a name that are the same in one place.
+    pub fn renamed(self, to: Map<String, String>) -> ClassFile {
+        var consts = self.consts.value.copy()
+        for i in 0..consts.len() {
+            let (at, is_class) = match consts[i] {
+                Class(t) => (t, true),
+                NameAndType(_, t) => (t, false),
+                MethodType(t) => (t, false),
+                _ => continue,
+            }
+            let ok(had) = self.utf8(at) else continue
+            let now = if is_class and not had.starts_with("[") { new_name(had, to) } else { new_types(had, to) }
+            if now == had {
+                continue
+            }
+            let place = consts.len()
+            consts.push(Const.Utf8(now))
+            consts[i] = match self.consts.value[i] {
+                Class(_) => Const.Class(place),
+                NameAndType(n, _) => Const.NameAndType(n, place),
+                _ => Const.MethodType(place),
+            }
+        }
+        var c = self.copy()
+        c.name = new_name(self.name, to)
+        c.super_name = new_name(self.super_name, to)
+        c.interfaces = self.interfaces.map(|n| new_name(n, to))
+        c.consts = Shared(consts)
+        c.signature = new_signature(self.signature, to)
+        c.annotations = new_annotations(self.annotations, to)
+        c.inner = self.inner.map(|i| Inner { name: new_name(i.name, to), outer: new_name(i.outer, to), simple: i.simple.copy(), flags: i.flags })
+        if let (outer, name, desc) = self.enclosing {
+            c.enclosing = some((new_name(outer, to), name.copy(), new_types(desc, to)))
+        }
+        if let all = self.components {
+            c.components = some(all.map(|x| Component { name: x.name.copy(), desc: new_types(x.desc, to), signature: new_signature(x.signature, to), annotations: new_annotations(x.annotations, to) }))
+        }
+        for i in 0..c.fields.len() {
+            c.fields[i].desc = new_types(self.fields[i].desc, to)
+            c.fields[i].signature = new_signature(self.fields[i].signature, to)
+            c.fields[i].annotations = new_annotations(self.fields[i].annotations, to)
+        }
+        c.method_ids = Map()
+        for i in 0..c.methods.len() {
+            let desc = new_types(self.methods[i].desc, to)
+            c.method_ids.insert("{c.methods[i].name}{desc}", i)
+            c.methods[i].desc = desc
+            c.methods[i].signature = new_signature(self.methods[i].signature, to)
+            c.methods[i].annotations = new_annotations(self.methods[i].annotations, to)
+            c.methods[i].throws = self.methods[i].throws.map(|n| new_name(n, to))
+            c.methods[i].param_annotations = self.methods[i].param_annotations.map(|one| new_annotations(one, to))
+            if let v = self.methods[i].default_value {
+                c.methods[i].default_value = some(new_element(v, to))
+            }
+            if let code = mut c.methods[i].code {
+                for k in 0..code.handlers.len() {
+                    if let caught = code.handlers[k].catches.copy() {
+                        code.handlers[k].catches = some(new_name(caught, to))
+                    }
+                }
+            }
+        }
+        return c
+    }
 
     pub fn is_interface(self) -> bool {
         return self.flags & ACC_INTERFACE != 0
@@ -704,6 +971,162 @@ impl Method {
     pub fn is_abstract(self) -> bool {
         return self.flags & ACC_ABSTRACT != 0
     }
+}
+
+// Adds each class a generic type names. The name after a `.` is a member's of the class before it, which
+// is renamed with that one.
+fn add_signature(out: mut List<String>, text: String) {
+    for (from, to) in names_at(text) {
+        out.push(text[from..to].copy())
+    }
+}
+
+/// The classes a type or a signature names, by their names in bytecode, but for a member of a generic
+/// class, which goes by that one's.
+pub fn names_in(text: String) -> List<String> {
+    return names_at(text).map(|n| text[n.0..n.1].copy())
+}
+
+// Where the classes' names are in a signature, each from its first byte to the one after its last. It
+// can start with the type variables it declares, `<T:Ljava/lang/Object;L::Ljava/lang/Runnable;>`, whose
+// names can start with any letter.
+fn names_at(text: String) -> List<(usize, usize)> {
+    var out: List<(usize, usize)> = []
+    var at: usize = 0
+    if text.starts_with("<") {
+        at = 1
+        while at < text.len() and text.byte_at(at) != b'>' {
+            while at < text.len() and text.byte_at(at) != b':' {
+                at += 1
+            }
+            while at < text.len() and text.byte_at(at) == b':' {
+                at += 1
+                if at < text.len() and text.byte_at(at) != b':' {
+                    at = past_type(text, at, mut out)
+                }
+            }
+        }
+        at += 1
+    }
+    while at < text.len() {
+        at = past_type(text, at, mut out)
+    }
+    return out
+}
+
+// Goes past one type, or a bracket between two, and adds the names in it.
+fn past_type(text: String, from: usize, out: mut List<(usize, usize)>) -> usize {
+    var at = from
+    var depth = 0
+    while at < text.len() {
+        let c = text.byte_at(at)
+        at += 1
+        if c == b'L' or c == b'T' or c == b'.' {
+            let start = at
+            while at < text.len() and not (text.byte_at(at) == b';' or text.byte_at(at) == b'<' or (text.byte_at(at) == b'.' and c != b'T' and not is_number_at(text, at + 1))) {
+                at += 1
+            }
+            if c == b'L' {
+                out.push((start, at))
+            }
+        } else if c == b'<' {
+            depth += 1
+        } else if c == b'>' {
+            depth -= 1
+        } else if depth <= 0 and (c == b';' or c != b'[') {
+            return at
+        }
+    }
+    return at
+}
+
+// Whether there's only a number up to the end of the name: what sets a class apart from another's of
+// the same name (`loaders.calx`). No member of a class is called that.
+fn is_number_at(text: String, from: usize) -> bool {
+    var at = from
+    while at < text.len() and text.byte_at(at) >= b'0' and text.byte_at(at) <= b'9' {
+        at += 1
+    }
+    return at > from and at < text.len() and (text.byte_at(at) == b';' or text.byte_at(at) == b'<' or text.byte_at(at) == b'.')
+}
+
+fn new_signature(text: String, to: Map<String, String>) -> String {
+    var out = String()
+    var had: usize = 0
+    for (from, end) in names_at(text) {
+        out.push_str(text[had..from])
+        out.push_str(new_name(text[from..end].copy(), to))
+        had = end
+    }
+    out.push_str(text[had..])
+    return out
+}
+
+fn add_annotations(out: mut List<String>, all: List<Annotation>) {
+    for a in all {
+        add_classes(mut out, a.desc)
+        for (_, v) in a.values {
+            add_element(mut out, v)
+        }
+    }
+}
+
+fn add_element(out: mut List<String>, v: Element) {
+    match v {
+        EnumOf(desc, _) => add_classes(mut out, desc),
+        ClassOf(desc) => add_classes(mut out, desc),
+        Nested(a) => add_annotations(mut out, [a.copy()]),
+        Many(all) => {
+            for x in all {
+                add_element(mut out, x)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn new_annotations(all: List<Annotation>, to: Map<String, String>) -> List<Annotation> {
+    return all.map(|a| Annotation { desc: new_types(a.desc, to), values: a.values.map(|v| (v.0.copy(), new_element(v.1, to))) })
+}
+
+fn new_element(v: Element, to: Map<String, String>) -> Element {
+    return match v {
+        EnumOf(desc, name) => Element.EnumOf(new_types(desc, to), name.copy()),
+        ClassOf(desc) => Element.ClassOf(new_types(desc, to)),
+        Nested(a) => Element.Nested(Annotation { desc: new_types(a.desc, to), values: a.values.map(|x| (x.0.copy(), new_element(x.1, to))) }),
+        Many(all) => Element.Many(all.map(|x| new_element(x, to))),
+        _ => v.copy(),
+    }
+}
+
+// Adds each class the type `desc` names.
+fn add_classes(out: mut List<String>, desc: String) {
+    var at: usize = 0
+    while let from = desc[at..].find("L") {
+        let end = desc[at + from..].find(";") else return
+        out.push(desc[at + from + 1..at + from + end].copy())
+        at += from + end + 1
+    }
+}
+
+fn new_name(name: String, to: Map<String, String>) -> String {
+    if let now = to.find(name) {
+        return now.copy()
+    }
+    return if name.starts_with("[") { new_types(name, to) } else { name.copy() }
+}
+
+fn new_types(desc: String, to: Map<String, String>) -> String {
+    var out = String()
+    var at: usize = 0
+    while let from = desc[at..].find("L") {
+        let end = desc[at + from..].find(";") else break
+        out.push_str(desc[at..=at + from])
+        out.push_str(new_name(desc[at + from + 1..at + from + end].copy(), to))
+        at += from + end
+    }
+    out.push_str(desc[at..])
+    return out
 }
 
 /// What a method takes and gives back, from its descriptor.

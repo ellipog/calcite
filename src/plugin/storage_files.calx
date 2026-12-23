@@ -4,13 +4,21 @@ import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERR
 import plugin.async_io.{MAX_BYTES, sandboxed}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
-import std.fs.{FsError, Kind, create_new, kind, make_dir_all, metadata, open, read_part, remove_file, rename_synced, write_parts}
+import std.fs.{File, FsError, Kind, create_new, kind, make_dir_all, metadata, open, read_part, remove_file, rename_synced}
 import std.path.{join, parent_dir}
 
+/// The most files a store keeps open. Past it, the one used longest ago is closed.
+const MAX_OPEN_FILES: usize = 32
+
+/// A store's files. The ones it keeps open are closed as it's dropped, with its session.
+@handle
 pub struct StorageFiles {
     pub handle: u64
     pub root: String
     pub failure: String? = none
+    open_files: LinkedMap<String, File> = LinkedMap<String, File>()
+    // Why a file couldn't be closed, for the next sync to report.
+    unsaved: String? = none
 }
 
 fn valid_range(offset: u64, len: usize) -> bool {
@@ -39,7 +47,60 @@ fn discard(path: String) {
     if let err(_) = remove_file(path) {}
 }
 
+// Whether nothing but the case of its letters can differ in another name of the file `name`: an
+// accented letter can be spelled in two ways, and Windows gives a long name a short one, such as
+// `LONGNA~1`.
+fn plain(name: String) -> bool {
+    for b in name.to_bytes() {
+        if b >= 128 or b == 126 { return false }
+    }
+    return true
+}
+
 impl StorageFiles {
+    fn drop(mut self) {
+        loop {
+            let entry = self.open_files.pop_first() else break
+            let (_, file) = entry
+            if let err(_) = file.close() {}
+        }
+    }
+
+    /// The files kept open, the one used longest ago first, for tests.
+    pub fn open_names(self) -> List<String> {
+        var names = List<String>()
+        for (name, _) in self.open_files { names.push(name.copy()) }
+        return names
+    }
+
+    // Closes `file`. On a network drive, a full disk may only show as a file is closed.
+    fn let_go(mut self, name: String, file: own File) {
+        if let err(e) = file.close() { self.unsaved = some("closing {name}: {e}") }
+    }
+
+    // Closes the file `name` before it's replaced, moved or removed, whatever name it was opened
+    // by, as later writes to it would be lost.
+    fn evict(mut self, name: String) {
+        let lower = name.to_lower_root()
+        var same = List<String>()
+        for (held, _) in self.open_files {
+            if not plain(name) or not plain(held) or held.to_lower_root() == lower { same.push(held.copy()) }
+        }
+        for held in same {
+            if let file = self.open_files.remove(held.copy()) { self.let_go(held, file) }
+        }
+    }
+
+    // Keeps `file` open as the one used last. No other is open by its name.
+    fn keep(mut self, name: String, file: own File) {
+        while self.open_files.len() >= MAX_OPEN_FILES {
+            let oldest = self.open_files.pop_first() else break
+            let (old_name, old_file) = oldest
+            self.let_go(old_name, old_file)
+        }
+        self.open_files.insert(name.copy(), file)
+    }
+
     fn file_status(mut self, operation: String, error: FsError) -> i32 {
         if error == FsError.NotFound { return STATUS_NOT_FOUND }
         self.failure = some("{operation}: {error}")
@@ -81,22 +142,56 @@ impl StorageFiles {
         return status
     }
 
-    pub fn read(mut self, name: String, out: mut List<u8>) -> i32 {
-        let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
+    // The `len` bytes of the file `name` from `offset`, fewer where it ends first.
+    fn part(mut self, name: String, offset: u64, len: usize, doing: String) -> List<u8> ! i32 {
+        if let file = self.open_files.remove(name.copy()) {
+            match file.read_part(offset, len) {
+                ok(bytes) => {
+                    self.keep(name, file)
+                    return bytes
+                },
+                err(e) => {
+                    self.let_go(name, file)
+                    fail self.file_status(doing, e)
+                },
+            }
+        }
+        let path = sandboxed(self.root, name) else fail STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
-        if status != STATUS_OK { return status }
-        match read_part(path, 0, MAX_BYTES + 1) {
+        if status != STATUS_OK { fail status }
+        match open(path.copy()) {
+            ok(file) => match file.read_part(offset, len) {
+                ok(bytes) => {
+                    self.keep(name, file)
+                    return bytes
+                },
+                err(e) => {
+                    self.let_go(name, file)
+                    fail self.file_status(doing, e)
+                },
+            },
+            // One that can't be written to, or that another program keeps from it, may still be read.
+            err(_) => match read_part(path, offset, len) {
+                ok(bytes) => return bytes,
+                err(e) => fail self.file_status(doing, e),
+            },
+        }
+    }
+
+    pub fn read(mut self, name: String, out: mut List<u8>) -> i32 {
+        match self.part(name, 0, MAX_BYTES + 1, String("reading file")) {
             ok(bytes) => {
                 if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
                 out.extend(bytes)
                 return STATUS_OK
             },
-            err(e) => return self.file_status("reading file", e),
+            err(status) => return status,
         }
     }
 
     pub fn replace(mut self, name: String, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
+        self.evict(name)
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, false)
         if status != STATUS_OK { return status }
@@ -114,21 +209,26 @@ impl StorageFiles {
     pub fn read_at(mut self, name: String, offset: u64, len: usize, out: mut List<u8>) -> i32 {
         if len > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         if not valid_range(offset, len) { return STATUS_BAD_ARGUMENT }
-        let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = self.regular(path, true)
-        if status != STATUS_OK { return status }
-        match read_part(path, offset, len) {
+        match self.part(name, offset, len, "reading at offset {offset}") {
             ok(bytes) => {
                 out.extend(bytes)
                 return STATUS_OK
             },
-            err(e) => return self.file_status("reading at offset {offset}", e),
+            err(status) => return status,
         }
     }
 
     pub fn write_at(mut self, name: String, offset: u64, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         if not valid_range(offset, bytes.len()) { return STATUS_BAD_ARGUMENT }
+        if let file = self.open_files.remove(name.copy()) {
+            if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
+                if let err(_) = file.close() {}
+                return self.file_status("writing existing file at offset {offset}", e)
+            }
+            self.keep(name, file)
+            return STATUS_OK
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let missing = match kind(path) {
             ok(none) => true,
@@ -142,13 +242,13 @@ impl StorageFiles {
         let parent = parent_dir(path) ?? self.root.copy()
         if let err(e) = make_dir_all(parent) { return self.file_status("creating parent directory", e) }
         if missing {
-            match create_new(path, 0o600) {
+            match create_new(path.copy(), 0o600) {
                 ok(file) => {
                     if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
                         if let err(_) = file.close() {}
                         return self.file_status("writing new file at offset {offset}", e)
                     }
-                    if let err(e) = file.close() { return self.file_status("closing new file", e) }
+                    self.keep(name, file)
                     return STATUS_OK
                 },
                 err(FsError.Exists) => {
@@ -158,11 +258,32 @@ impl StorageFiles {
                 err(e) => return self.file_status("creating new file", e),
             }
         }
-        if let err(e) = write_parts(path, [(offset, bytes.copy())], false) { return self.file_status("writing existing file at offset {offset}", e) }
+        let file = match open(path.copy()) {
+            ok(f) => f,
+            err(e) => return self.file_status("writing existing file at offset {offset}", e),
+        }
+        if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
+            if let err(_) = file.close() {}
+            return self.file_status("writing existing file at offset {offset}", e)
+        }
+        self.keep(name, file)
         return STATUS_OK
     }
 
     pub fn size(mut self, name: String, out: mut u64) -> i32 {
+        if let file = self.open_files.remove(name.copy()) {
+            match file.metadata() {
+                ok(info) => {
+                    self.keep(name, file)
+                    out = info.size
+                    return STATUS_OK
+                },
+                err(e) => {
+                    if let err(_) = file.close() {}
+                    return self.file_status("reading file size", e)
+                },
+            }
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { return status }
@@ -176,6 +297,8 @@ impl StorageFiles {
     }
 
     pub fn rename(mut self, from: String, to: String) -> i32 {
+        self.evict(from)
+        self.evict(to)
         let source = sandboxed(self.root, from) else return STATUS_BAD_ARGUMENT
         let destination = sandboxed(self.root, to) else return STATUS_BAD_ARGUMENT
         let status = self.regular(source, true)
@@ -189,6 +312,7 @@ impl StorageFiles {
     }
 
     pub fn remove(mut self, name: String) -> i32 {
+        self.evict(name)
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { return status }
@@ -198,22 +322,34 @@ impl StorageFiles {
     }
 
     pub fn sync(mut self, name: String) -> i32 {
+        if let why = self.unsaved.take() {
+            self.failure = some(why)
+            return STATUS_IO_ERROR
+        }
         if name.is_empty() {
             let folder = self.root.copy()
             return self.sync_folder(folder)
         }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = self.regular(path, true)
-        if status != STATUS_OK { return status }
-        let file = match open(path) {
-            ok(f) => f,
-            err(e) => return self.file_status("opening file to sync", e),
+        if let file = self.open_files.remove(name.copy()) {
+            if let err(e) = file.sync() {
+                if let err(_) = file.close() {}
+                return self.file_status("syncing file", e)
+            }
+            self.keep(name, file)
+        } else {
+            let status = self.regular(path, true)
+            if status != STATUS_OK { return status }
+            let file = match open(path.copy()) {
+                ok(f) => f,
+                err(e) => return self.file_status("opening file to sync", e),
+            }
+            if let err(e) = file.sync() {
+                if let err(_) = file.close() {}
+                return self.file_status("syncing file", e)
+            }
+            self.keep(name, file)
         }
-        if let err(e) = file.sync() {
-            if let err(_) = file.close() {}
-            return self.file_status("syncing file", e)
-        }
-        if let err(e) = file.close() { return self.file_status("closing synced file", e) }
         if name.contains("/") {
             var at = path.copy()
             for _ in name.split("/") {
