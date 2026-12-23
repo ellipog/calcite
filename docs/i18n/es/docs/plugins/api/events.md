@@ -826,6 +826,8 @@ El cliente pidió mover el brazo, antes de que el servidor lo procese. El paquet
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano principal. |
 | `item` | `item` | no | El objeto de la mano principal, si no está vacía. Opcional. |
 | `sneaking` | `bool` | no | Si el servidor considera que el jugador está agachado. |
+| `block` | `block_pos` | no | El bloque al que mira, si hay uno a su alcance. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque a la que mira. Opcional. |
 
 ## player_slot_change
 
@@ -1326,6 +1328,22 @@ Un jugador está a punto de llenar un cubo con un bloque, o de vaciar uno.
 | `fills` | `bool` | no | Si se llena, y no se vacía. |
 | `item` | `item` | no | El cubo. |
 | `result` | `item` | sí | Lo que recibe a cambio. Un jugador en modo creativo conserva el que vacía. |
+
+## player_hit_block
+
+Un jugador hizo clic en un bloque para picarlo. Ocurre una vez por clic, antes de que el bloque se entere y antes de `player_break_check`. Al cancelarlo, el bloque se queda. No se avisa de los bloques que no puede picar, como los de la protección del spawn.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 106 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El bloque. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara en la que hizo clic. |
+| `item` | `item` | no | El objeto de la mano principal. Se omite si está vacía. Opcional. |
+| `instant` | `bool` | sí | Si el bloque se rompe al instante, como la hierba, y todos en modo creativo. Ponlo en true para romper uno que no lo haría. False no tiene efecto. |
 
 ## menu_drag
 

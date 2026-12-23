@@ -826,6 +826,8 @@ En klient begärde ett svep, innan servern hanterar det. Paketet anger ingen han
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Huvudhanden. |
 | `item` | `item` | nej | Stacken i huvudhanden, utelämnad när den är tom. Valfritt. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren smyga. |
+| `block` | `block_pos` | nej | Blocket som spelaren tittar på, om ett är inom räckhåll. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Valfritt. |
 
 ## player_slot_change
 
@@ -1326,6 +1328,22 @@ En spelare är på väg att fylla en hink från ett block, eller tömma en.
 | `fills` | `bool` | nej | Om den fylls, och inte töms. |
 | `item` | `item` | nej | Hinken. |
 | `result` | `item` | ja | Det spelaren får för den. En spelare i kreativt läge behåller den som töms. |
+
+## player_hit_block
+
+En spelare klickade på ett block för att gräva det. Sker en gång per klick, innan blocket får veta det och före `player_break_check`. Avbryts den blir blocket kvar. Block som spelaren inte kan gräva, till exempel under spawnskyddet, meddelas inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 106 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
+| `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
+| `instant` | `bool` | ja | Om blocket går sönder direkt, som gräs gör, och alla block i kreativt läge. Sätt den till true för att ha sönder ett som annars inte skulle gå sönder. False har ingen effekt. |
 
 ## menu_drag
 

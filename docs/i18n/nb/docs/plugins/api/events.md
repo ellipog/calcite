@@ -826,6 +826,8 @@ En klient ba om et slag. Hendelsen skjer før serveren behandler det. Pakken ang
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hovedhånden. |
 | `item` | `item` | nei | Stabelen i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
+| `block` | `block_pos` | nei | Blokken spilleren ser på, hvis en er innen rekkevidde. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den spilleren ser på. Valgfritt. |
 
 ## player_slot_change
 
@@ -1326,6 +1328,22 @@ En spiller er i ferd med å fylle en bøtte fra en blokk, eller tømme en.
 | `fills` | `bool` | nei | Om den fylles, og ikke tømmes. |
 | `item` | `item` | nei | Bøtten. |
 | `result` | `item` | ja | Det spilleren får for den. En spiller i kreativ modus beholder den som tømmes. |
+
+## player_hit_block
+
+En spiller klikket på en blokk for å grave den. Skjer én gang per klikk, før blokken får vite om det og før `player_break_check`. Avbrytes den, blir blokken stående. Blokker spilleren ikke kan grave, for eksempel under spawn-beskyttelsen, meldes ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 106 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
+| `item` | `item` | nei | Itemet i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
+| `instant` | `bool` | ja | Om blokken knuses med en gang, slik gress gjør, og alle blokker i kreativ modus. Sett den til true for å knuse en som ellers ikke ville gjort det. False har ingen virkning. |
 
 ## menu_drag
 

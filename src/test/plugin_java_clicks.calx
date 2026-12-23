@@ -1,0 +1,180 @@
+/// Clicks with the left button, brought to a converted plugin on a live server in the order recorded
+/// on Paper 26.4.1 (CAL-2835): a hit on a block in each game mode, one in the air, and what comes of
+/// it where the plugin cancels a click, takes the item out of it, keeps the block or breaks it at once.
+module test.plugin_java_clicks
+
+import world.pos.{BlockPos}
+import protocol.play.{ServerboundPlayerAction, ServerboundPunch}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_class.{jar_of}
+import test.support.java_events.{heard_events, listener}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const HEARD: [(str, str); 4] = [
+    ("org/bukkit/event/player/PlayerInteractEvent", "getAction:Lorg/bukkit/event/block/Action; getHand:Lorg/bukkit/inventory/EquipmentSlot; hasBlock:Z getBlockFace:Lorg/bukkit/block/BlockFace; useInteractedBlock:Lorg/bukkit/event/Event$Result; useItemInHand:Lorg/bukkit/event/Event$Result; isCancelled:Z"),
+    ("org/bukkit/event/block/BlockDamageEvent", "getBlockFace:Lorg/bukkit/block/BlockFace; getInstaBreak:Z isCancelled:Z"),
+    ("org/bukkit/event/block/BlockBreakEvent", "isDropItems:Z"),
+    ("io/papermc/paper/event/player/PlayerArmSwingEvent", "getHand:Lorg/bukkit/inventory/EquipmentSlot; getAnimationType:Lorg/bukkit/event/player/PlayerAnimationType;"),
+]
+
+const MAIN: str = #"
+file plugin.yml
+name: Clicks
+version: 1
+main: probe.Main
+api-version: '1.21'
+endfile
+class probe/Main extends org/bukkit/plugin/java/JavaPlugin implements org/bukkit/event/Listener
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method onEnable ()V public
+aload_0
+invokevirtual probe/Main.getServer ()Lorg/bukkit/Server;
+invokeinterface org/bukkit/Server.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+aload_0
+aload_0
+invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
+return
+end
+# Gold: event.setCancelled(true). Iron: event.setUseItemInHand(DENY).
+method clicks (Lorg/bukkit/event/player/PlayerInteractEvent;)V public
+annotation Lorg/bukkit/event/EventHandler; priority=e:Lorg/bukkit/event/EventPriority;:HIGH
+aload_1
+invokevirtual org/bukkit/event/player/PlayerInteractEvent.hasBlock ()Z
+ifeq over
+aload_1
+invokevirtual org/bukkit/event/player/PlayerInteractEvent.getClickedBlock ()Lorg/bukkit/block/Block;
+invokeinterface org/bukkit/block/Block.getType ()Lorg/bukkit/Material;
+astore_2
+aload_2
+getstatic org/bukkit/Material.GOLD_BLOCK Lorg/bukkit/Material;
+if_acmpne other
+aload_1
+iconst_1
+invokevirtual org/bukkit/event/player/PlayerInteractEvent.setCancelled (Z)V
+label other
+aload_2
+getstatic org/bukkit/Material.IRON_BLOCK Lorg/bukkit/Material;
+if_acmpne over
+aload_1
+getstatic org/bukkit/event/Event$Result.DENY Lorg/bukkit/event/Event$Result;
+invokevirtual org/bukkit/event/player/PlayerInteractEvent.setUseItemInHand (Lorg/bukkit/event/Event$Result;)V
+label over
+return
+end
+# Lapis: event.setCancelled(true). Diamond: event.setInstaBreak(true).
+method digs (Lorg/bukkit/event/block/BlockDamageEvent;)V public
+annotation Lorg/bukkit/event/EventHandler; priority=e:Lorg/bukkit/event/EventPriority;:HIGH
+aload_1
+invokevirtual org/bukkit/event/block/BlockDamageEvent.getBlock ()Lorg/bukkit/block/Block;
+invokeinterface org/bukkit/block/Block.getType ()Lorg/bukkit/Material;
+astore_2
+aload_2
+getstatic org/bukkit/Material.LAPIS_BLOCK Lorg/bukkit/Material;
+if_acmpne other
+aload_1
+iconst_1
+invokevirtual org/bukkit/event/block/BlockDamageEvent.setCancelled (Z)V
+label other
+aload_2
+getstatic org/bukkit/Material.DIAMOND_BLOCK Lorg/bukkit/Material;
+if_acmpne over
+aload_1
+iconst_1
+invokevirtual org/bukkit/event/block/BlockDamageEvent.setInstaBreak (Z)V
+label over
+return
+end
+"#
+
+const CLICK: str = "PlayerInteractEvent LEFT_CLICK_BLOCK HAND true WEST ALLOW DEFAULT false"
+const SWING: str = "PlayerArmSwingEvent HAND ARM_SWING"
+const BREAK: str = "BlockBreakEvent true"
+
+// The block at eye height in front of Ann, clicked as a client does it: it starts to dig and swings,
+// and lets go a tick later.
+fn click(s: mut Server, at: usize, block: str, want: List<str>, stays: bool, what: str) {
+    s.rig.console("setblock 2 101 0 {block}")
+    s.rig.tick_n(1)
+    s.listen()
+    s.log.clear()
+    let pos = BlockPos { x: 2, y: 101, z: 0 }
+    s.rig.send(at, packet(ServerboundPlayerAction { action: 0, pos: pos, direction: 4u8, sequence: 1 }, State.Play))
+    s.rig.send(at, packet(ServerboundPunch {}, State.Play))
+    s.rig.tick_n(1)
+    s.rig.send(at, packet(ServerboundPlayerAction { action: 1, pos: pos, direction: 4u8, sequence: 2 }, State.Play))
+    heard_events(mut s, "clicks", want, what)
+    let there = answer_fast(mut s.rig, "execute if block 2 101 0 {block}")
+    assert(there.contains("passed") == stays, "{what}: the block {if stays { "is gone" } else { "is still there" }}: {there}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    var text = "{MAIN}\n"
+    for (event, getters) in HEARD { text.push_str(listener(event, getters)) }
+    text.push_str("endclass\n")
+    let jar = join(dir.copy(), "Clicks.jar")
+    write(jar, jar_of(text))!
+    let said = convert(calx, [jar], join(plugins, "clicks.calcite"))
+    assert(not said.contains("aren't there") and not said.contains("never tells it"), said)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "fill -3 100 -3 3 104 3 air", "fill -3 99 -3 3 99 3 stone", "setblock 2 100 0 dirt", "tp Ann 0.5 100 0.5 -90 0"] {
+        s.rig.console(line)
+    }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+
+    // One that takes time, and one that breaks at once.
+    click(mut s, ann, "stone", [CLICK, "BlockDamageEvent WEST false false", SWING], true, "stone")
+    click(mut s, ann, "short_grass", [CLICK, "BlockDamageEvent WEST true false", BREAK, SWING], false, "grass")
+    // What the plugin does to a click, and to the digging.
+    click(mut s, ann, "gold_block", [CLICK, SWING], true, "a click it cancels")
+    click(mut s, ann, "iron_block", [CLICK, SWING], true, "a click without the item")
+    click(mut s, ann, "lapis_block", [CLICK, "BlockDamageEvent WEST false false", SWING], true, "digging it cancels")
+    click(mut s, ann, "diamond_block", [CLICK, "BlockDamageEvent WEST false false", BREAK, SWING], false, "one it breaks at once")
+
+    s.rig.console("gamemode creative Ann")
+    click(mut s, ann, "stone", [CLICK, BREAK, SWING], false, "stone in creative mode")
+    click(mut s, ann, "gold_block", [CLICK, SWING], true, "a cancelled click in creative mode")
+    click(mut s, ann, "iron_block", [CLICK, BREAK, SWING], false, "one without the item in creative mode")
+
+    // In adventure mode a client only swings at what it may not break.
+    s.rig.console("gamemode adventure Ann")
+    s.rig.console("setblock 2 101 0 stone")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
+    heard_events(mut s, "clicks", [CLICK, SWING], "stone in adventure mode")
+
+    // And in every mode at the air.
+    s.rig.console("gamemode survival Ann")
+    s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
+    heard_events(mut s, "clicks", [SWING], "a swing at a block that isn't dug")
+    s.rig.console("setblock 2 101 0 air")
+    s.rig.tick_n(2)
+    s.rig.send(ann, packet(ServerboundPunch {}, State.Play))
+    heard_events(mut s, "clicks", ["PlayerInteractEvent LEFT_CLICK_AIR HAND false SOUTH DENY DEFAULT true", SWING], "the air")
+
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}

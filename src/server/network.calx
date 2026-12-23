@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -113095,6 +113095,38 @@ impl Network {
         }
     }
 
+    // `player_hit_block`, as the player clicks the block at `x`, `y`, `z`, which breaks at once if
+    // `instant`. Gives whether it does now, or none where a plugin keeps the block (CAL-2835).
+    fn hit_told(mut self, con: mut Connection, x: i32, y: i32, z: i32, face: i32, instant: bool) -> bool? {
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_HIT_BLOCK) { return some(instant) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("face"), Tag.Int(face.max(0).min(5)))
+        fields.insert(String("instant"), Tag.Byte(if instant { 1i8 } else { 0i8 }))
+        if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_HIT_BLOCK, fields)
+        if outcome.cancelled { return none }
+        if let Tag.Byte(now) = outcome.field("instant") ?? Tag.End { return some(instant or now != 0) }
+        return some(instant)
+    }
+
+    // The block a player looks at within their reach, and which face of it.
+    fn block_in_sight(mut self, con: Connection) -> ((i32, i32, i32), i32)? {
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else return none
+        let Env { facts: f, .. } = shared.value
+        let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
+        let from = (con.player.x, con.player.y + eyes, con.player.z)
+        let range = con.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
+        let (vx, vy, vz) = view_vector(con.player.x_rot, con.player.y_rot)
+        let to = (from.0 + vx * range, from.1 + vy * range, from.2 + vz * range)
+        if self.movement == none { self.movement = some(MovementStates.new(f)) }
+        let m = self.movement.take() else return none
+        let hit = clip_outline(f, m, self.levels[d], from, to, stack_item(held_in(con, 0)) == "minecraft:scaffolding")
+        self.movement = some(m)
+        return if hit.missed { none } else { some(((hit.bx, hit.by, hit.bz), hit.face)) }
+    }
+
     fn block_break_action(mut self, con: mut Connection, x: i32, y: i32, z: i32, action: i32, direction: i32) {
         if action == START_DESTROY_BLOCK or action == ABORT_DESTROY_BLOCK {
             con.mining_origin = none
@@ -113146,6 +113178,10 @@ impl Network {
                 return
             }
             if con.player.abilities.instabuild {
+                if self.hit_told(mut con, x, y, z, direction, true) == none {
+                    self.dig_over(mut con, f, x, y, z)
+                    return
+                }
                 self.destroy_and_ack(mut con, x, y, z)
                 return
             }
@@ -113153,6 +113189,20 @@ impl Network {
             if self.restricted(con, f, state, x, y, z) {
                 self.send_block(mut con, f, x, y, z)
                 return
+            }
+            var at_once = false
+            if self.plugins_listen(EVENT_PLAYER_HIT_BLOCK) and not f.is_air(state) {
+                let breaks = self.dig_progress(mut con, f, state) >= 1.0f32
+                let told = self.hit_told(mut con, x, y, z, direction, breaks) else {
+                    self.dig_over(mut con, f, x, y, z)
+                    return
+                }
+                at_once = told
+                // What a handler did may have changed the block, the player or where they are.
+                if con.closing or con.gone or not player_alive(con) or con.player.dim != d or self.block_at(d, f, x, y, z) != some(state) {
+                    self.dig_over(mut con, f, x, y, z)
+                    return
+                }
             }
             con.player.digging.start = con.player.digging.ticks
             var progress = 1.0f32
@@ -113163,7 +113213,7 @@ impl Network {
                 self.send_level_events_with(d, mut con)
                 progress = self.dig_progress(mut con, f, state)
             }
-            if not f.is_air(state) and progress >= 1.0f32 {
+            if not f.is_air(state) and (at_once or progress >= 1.0f32) {
                 self.destroy_and_ack(mut con, x, y, z)
                 return
             }
@@ -116599,6 +116649,10 @@ impl Network {
                     fields.insert(String("hand"), Tag.Int(i32.wrap(HAND_MAIN)))
                     fields.insert(String("sneaking"), Tag.Byte(if con.player.shift { 1i8 } else { 0i8 }))
                     if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
+                    if let ((x, y, z), face) = self.block_in_sight(con) {
+                        fields.insert(String("block"), Tag.IntArray([x, y, z]))
+                        fields.insert(String("face"), Tag.Int(face))
+                    }
                     _ = self.client_player_event(mut con, EVENT_PLAYER_SWING, fields)
                 }
                 self.punch(mut con)

@@ -826,6 +826,8 @@ O cliente pediu para balançar o braço, antes de o servidor processar o pedido.
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão principal. |
 | `item` | `item` | não | A pilha da mão principal, omitida se estiver vazia. Opcional. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
+| `block` | `block_pos` | não | O bloco para o qual o jogador olha, se houver um ao alcance. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco para a qual o jogador olha. Opcional. |
 
 ## player_slot_change
 
@@ -1326,6 +1328,22 @@ Um jogador está prestes a encher um balde com um bloco, ou a esvaziar um.
 | `fills` | `bool` | não | Se é enchido, e não esvaziado. |
 | `item` | `item` | não | O balde. |
 | `result` | `item` | sim | O que recebe por ele. Um jogador no modo criativo mantém o que esvazia. |
+
+## player_hit_block
+
+Um jogador clicou em um bloco para minerá-lo. Acontece uma vez por clique, antes de o bloco saber disso e antes de `player_break_check`. Se for cancelado, o bloco fica. Blocos que o jogador não pode minerar, como os da proteção do spawn, não são informados.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 106 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco. |
+| `face` | [`enum:Face`](types.md#face) | não | A face em que clicou. |
+| `item` | `item` | não | O item na mão principal. É omitido se a mão estiver vazia. Opcional. |
+| `instant` | `bool` | sim | Se o bloco quebra na hora, como a grama, e todos no modo criativo. Defina como true para quebrar um que não quebraria. False não tem efeito. |
 
 ## menu_drag
 
