@@ -19,7 +19,7 @@ import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPlaceRecipe, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.play.{ClientboundContainerClose, ClientboundSetExperience, ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPlaceRecipe, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -1057,14 +1057,14 @@ pub fn teleport(ctx: RegionCtx, e: Event) ! AbiError {
 "#
 
 // What a vanilla client knows: vanilla's registries alone, and the codecs it reads stacks with.
-struct Vanilla {
+pub struct Vanilla {
     r: Registries
     codecs: Codecs
     items: ItemCodecs
     streams: Streams
 }
 
-fn vanilla_client() -> Vanilla {
+pub fn vanilla_client() -> Vanilla {
     let v = load_vanilla_data()
     let r = v.registries.value.copy()
     var codecs = Codecs.new()
@@ -1097,14 +1097,14 @@ fn read_sent(c: mut Vanilla, rd: mut Reader, what: String) -> Tag? {
 
 // What the client's been sent since `from` of a menu's slots and its cursor, read
 // as a vanilla client reads them: each slot's last stack, the cursor's, and the menu's state ID.
-struct Seen {
-    slots: Map<i32, Tag?> = Map<i32, Tag?>()
+pub struct Seen {
+    pub slots: Map<i32, Tag?> = Map<i32, Tag?>()
     cursor: Tag? = none
     state_id: i32? = none
     packets: List<String> = List<String>()
 }
 
-fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str, window: i32 = 0) -> Seen {
+pub fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str, window: i32 = 0) -> Seen {
     let names = packet_names(State.Play, Bound.Clientbound)
     let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
     var out = Seen()
@@ -1159,7 +1159,7 @@ fn off_hands(c: mut Vanilla, rig: Rig, at: usize, from: usize) -> List<Tag?> {
     return out
 }
 
-fn field(t: Tag, key: str) -> Tag? {
+pub fn field(t: Tag, key: str) -> Tag? {
     let Tag.Compound(m) = t else return none
     if let v = m.find(String(key)) {
         return some(v.copy())
@@ -1167,7 +1167,7 @@ fn field(t: Tag, key: str) -> Tag? {
     return none
 }
 
-fn component(t: Tag, key: str) -> Tag? {
+pub fn component(t: Tag, key: str) -> Tag? {
     let c = field(t, "components") else return none
     return field(c, key)
 }
@@ -1766,6 +1766,19 @@ fn menu_take_stone(rig: mut Rig, at: usize, c: Vanilla) {
     _ = lines(mut rig)
 }
 
+// The menus the client's been told are closed since `from`.
+fn closes(rig: Rig, at: usize, from: usize) -> List<i32> {
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var out = List<i32>()
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        if id != ClientboundContainerClose.id(State.Play) { continue }
+        var rd = Reader.new(payload)
+        out.push(ClientboundContainerClose.read(mut rd)!.container_id)
+    }
+    return out
+}
+
 // A virtual close left four stone on the inventory cursor. The physical
 // double chest has its own menu and must not forget the inventory cursor.
 fn menu_double_chest(rig: mut Rig, at: usize, folder: String) {
@@ -1800,8 +1813,10 @@ fn menu_double_chest(rig: mut Rig, at: usize, folder: String) {
     assert(answer(mut rig, "data get block 4 -60 2 Items") == first)
     assert(answer(mut rig, "data get block 3 -60 2 Items") == second)
     assert(answer(mut rig, "data get entity Steve SelectedItem").contains("minecraft:diamond"))
+    let from = kept_count(rig, at)
     rig.server.close_screens_for_restart()
     assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+    assert(closes(rig, at, from) == [id], "the client still shows the chest")
     menu_saved_inventory(folder, false, true)
     assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "extra item after chest close")
 }
@@ -1816,9 +1831,13 @@ fn menu_restart(rig: mut Rig, at: usize, c: Vanilla, folder: String, runtime: St
     // Replacing a virtual anvil with a chest preserves the cursor too.
     menu_restart_open(mut rig, at, 3, 6)
     menu_restart_open(mut rig, at, 2, 7)
-    for _ in 0..2 {
+    let screen = rig.clients[at].container
+    for told in ["[{screen}]", "[]"] {
+        let from = kept_count(rig, at)
         rig.server.close_screens_for_restart()
         assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+        let heard = closes(rig, at, from)
+        assert("{heard}" == told, "a restart closed {heard}, not {told}")
         menu_saved_inventory(folder, false, true)
         assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "restart also dropped the cursor")
     }
@@ -1935,6 +1954,7 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
         return
     }
     let names = packet_names(State.Play, Bound.Clientbound)
+    rig.console("experience set Steve 12 levels")
     var capture = Writer.new()
     for (z, type_id, own_slots) in [(2, 2u8, 27), (3, 9u8, 3), (4, 17u8, 5)] {
         // Something in the off hand for the second menu only.
@@ -1942,10 +1962,15 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
         rig.console(if z == 3 { "item replace entity Steve weapon.offhand with minecraft:shield" } else { "item replace entity Steve weapon.offhand with minecraft:air" })
         rig.tick()
         let from = kept_count(rig, at)
-        rig.send(at, use_on(BlockPos { x: 2, y: -60, z: z }, z))
+        // Their client may have placed what the hand holds by then. The second menu is opened by
+        // the off hand, which isn't on it.
+        let hand = if z == 3 { 1 } else { 0 }
+        rig.send(at, packet(ServerboundUseItemOn { hand: hand, pos: BlockPos { x: 2, y: -60, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: z }, State.Play))
         rig.tick()
         let reported = lines(mut rig)
         assert(reported.is_empty(), "{runtime}: virtual open fault: {reported}")
+        let used = off_hands(mut client, rig, at, from)
+        assert(used == (if z == 3 { [spare.copy()] } else { List<Tag?>() }), "{runtime}: off hand after opening menu {z}: {used}")
         let id = rig.clients[at].container
         let expect: List<u8> = [u8.wrap(z - 1), type_id, 8u8, 0u8, 7u8, 86u8, 105u8, 114u8, 116u8, 117u8, 97u8, 108u8]
         let raw = rig.clients[at].play_bytes.copy()!
@@ -1979,7 +2004,7 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
         // current state. It changes the state even for a cancelled swap, so
         // the second must resync without firing a second button action
         // or invalidating the revision sent for the first.
-        for (slot, button, action) in [(0i16, 0i8, 0), (0i16, 0i8, 1), (0i16, 0i8, 2), (0i16, 8i8, 2), (0i16, 40i8, 2), (0i16, 2i8, 3), (0i16, 0i8, 4), (0i16, 1i8, 4), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5), (-999i16, 4i8, 5), (1i16, 5i8, 5), (-999i16, 6i8, 5), (0i16, 0i8, 6), (i16.wrap(own_slots + 27), 1i8, 6), (-999i16, 1i8, 0), (0i16, 0i8, 0)] {
+        for (slot, button, action) in [(0i16, 0i8, 0), (0i16, 0i8, 1), (0i16, 0i8, 2), (0i16, 8i8, 2), (0i16, 40i8, 2), (0i16, 2i8, 3), (0i16, 0i8, 4), (0i16, 1i8, 4), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5), (-999i16, 4i8, 5), (1i16, 5i8, 5), (-999i16, 6i8, 5), (2i16, 0i8, 0), (2i16, 0i8, 1), (2i16, 1i8, 4), (0i16, 0i8, 6), (i16.wrap(own_slots + 27), 1i8, 6), (-999i16, 1i8, 0), (0i16, 0i8, 0)] {
             let before = kept_count(rig, at)
             let state = rig.clients[at].state_id
             let submitted = click_slot(id, state, slot, button, action)
@@ -2017,6 +2042,10 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
             let hands = off_hands(mut client, rig, at, before)
             let swapped = action == 2 and button == 40i8
             assert(hands == (if swapped { [spare.copy(), spare.copy()] } else { List<Tag?>() }), "{runtime}: off hand after {slot} {button} {action}: {hands}")
+            // The client has paid for the anvil's result, which a double click takes too.
+            let told = levels(rig, at, before)
+            let paid = z == 3 and (slot == 2i16 or action == 6)
+            assert(told == (if paid { [12] } else { List<i32>() }), "{runtime}: levels after {slot} {button} {action} in {own_slots} slots: {told}")
         }
         if z == 3 {
             // A spectator's client swaps too, though no plugin hears of it.
@@ -2028,6 +2057,13 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
             rig.tick()
             let hands = off_hands(mut client, rig, at, before)
             assert(lines(mut rig).is_empty() and hands == [spare.copy()], "{runtime}: a spectator's off hand: {hands}")
+            // And pays for the anvil's result.
+            let paying = kept_count(rig, at)
+            let current = rig.clients[at].state_id
+            rig.send(at, click_slot(id, current, 2i16, 0i8, 0))
+            rig.tick()
+            let told = levels(rig, at, paying)
+            assert(lines(mut rig).is_empty() and told == [12], "{runtime}: a spectator's levels: {told}")
             rig.console("gamemode survival Steve")
             rig.tick()
         }
@@ -2062,6 +2098,7 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
         assert(field(returned.slots[36].copy()!, "id") == some(Tag.Str(String("minecraft:diamond"))) and field(returned.slots[36].copy()!, "count") == some(Tag.Int(2)))
         assert(returned.cursor == some(stone.copy()) and returned.slots[43] == none, "{runtime}: close lost or duplicated the cursor")
     }
+    refused_result(mut rig, at, runtime.copy())
     if let path = variable("CALCITE_VIRTUAL_MENU_CAPTURE") { write(path, capture.into_bytes())! }
     _ = rig.server.take_logs()
     write(join(scene.copy(), "menus.inputs"), rig.server.take_log())!
@@ -2070,6 +2107,50 @@ fn exercise_virtual_menus(dir: String, runtime: String, drops: bool = false) {
     rig.accept_pending(at)
     menu_restart(mut rig, at, client, join(scene.copy(), "world"), runtime)
     run_menu_replays(scene, runtime)
+}
+
+// The levels in each `set_experience` the client's been sent since `from`.
+fn levels(rig: Rig, at: usize, from: usize) -> List<i32> {
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var out = List<i32>()
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        if id != ClientboundSetExperience.id(State.Play) { continue }
+        var rd = Reader.new(payload)
+        out.push(ClientboundSetExperience.read(mut rd)!.level)
+    }
+    return out
+}
+
+// A number key on a real anvil's result, which the plugin refuses. The client has paid by then.
+fn refused_result(rig: mut Rig, at: usize, runtime: String) {
+    rig.console("setblock 3 -60 3 minecraft:anvil")
+    rig.console("item replace entity Steve hotbar.2 with minecraft:gold_ingot")
+    rig.console("item replace entity Steve hotbar.5 with minecraft:stone 4")
+    rig.tick()
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 3 }, 24))
+    rig.tick()
+    let anvil = rig.clients[at].container
+    drop_click(mut rig, at, anvil, 35i16, 0i8, 0)
+    drop_click(mut rig, at, anvil, 32i16, 0i8, 1)
+    var name = Writer.new()
+    name.string("Display", 50)
+    rig.send(at, named("rename_item", name))
+    rig.tick()
+    let quiet = lines(mut rig)
+    assert(anvil != 0 and quiet.is_empty(), "{runtime}: anvil: {quiet}")
+    let from = kept_count(rig, at)
+    drop_click(mut rig, at, anvil, 2i16, 3i8, 2)
+    rig.tick()
+    let said = lines(mut rig)
+    let told = levels(rig, at, from)
+    assert(said == ["virtual click 39 2 3 2"] and told == [12], "{runtime}: levels after a refused take: {said} {told}")
+    assert(answer(mut rig, "experience query Steve levels").contains("12"))
+    send_close(mut rig, at, anvil)
+    _ = lines(mut rig)
+    rig.console("setblock 3 -60 3 minecraft:air")
+    for n in 1..9 { rig.console("item replace entity Steve hotbar.{n} with minecraft:air") }
+    rig.tick()
 }
 
 fn run_menu_replays(scene: String, runtime: String) {
@@ -6011,7 +6092,7 @@ pub fn run_items(part: ItemSteps) {
 }
 
 // How many play packets the client's been sent while they're kept.
-fn kept_count(rig: Rig, at: usize) -> usize {
+pub fn kept_count(rig: Rig, at: usize) -> usize {
     if let raw = rig.clients[at].play_bytes {
         return raw.len()
     }

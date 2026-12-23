@@ -16,8 +16,8 @@ pub const CHANGE_DATA: u8 = 1
 pub const CHANGE_SLOT: u8 = 2
 
 /// An item was dropped or thrown into the world, picked up or sucked in, joined to another one, or
-/// lost. `before` is its UUID and the UUID of the one it joined, or zeros, and `after` the stack
-/// it's about.
+/// lost. `before` is its UUID and a second one, that of whoever threw it for one that's made and of
+/// the one it joined for one that's joined, or else zeros. `after` is the stack it's about.
 pub const CHANGE_ITEM_MADE: u8 = 3
 pub const CHANGE_ITEM_TAKEN: u8 = 4
 pub const CHANGE_ITEM_JOINED: u8 = 5
@@ -35,6 +35,10 @@ pub const MAX_CHANGE_BYTES: usize = 33554432
 /// How many bytes each change takes in a page before its data, and the page's header.
 pub const CHANGE_BYTES: usize = 56
 pub const PAGE_BYTES: usize = 40
+
+/// What a page says it missed where its reader's number is another log's: there may have been
+/// changes between that log and this one, and nothing counted them.
+pub const MISSED_UNKNOWN: i64 = i64.MAX
 
 // The most different causes one page names.
 const PAGE_CAUSES: usize = 4096
@@ -81,13 +85,13 @@ impl Change {
     }
 }
 
-/// What happened to an item entity: one of the kinds above, the block it was in, its UUID, the one
-/// it joined, and how much of its stack it's about.
+/// What happened to an item entity: one of the kinds above, the block it was in, its UUID, who threw
+/// it or the one it joined, and how much of its stack it's about.
 pub struct ItemNote {
     pub what: u8
     pub at: (i32, i32, i32)
     pub item: (i64, i64)
-    pub into: (i64, i64) = (0i64, 0i64)
+    pub other: (i64, i64) = (0i64, 0i64)
     pub stack: Tag
     pub cause: ChangeCause = ChangeCause()
 }
@@ -104,9 +108,10 @@ pub struct ChangeLog {
     /// What the world is changing for now. Whoever starts something sets it and puts back what was
     /// there, so what follows from a change is laid to the same cause.
     pub cause: ChangeCause = ChangeCause()
-    // The oldest is change number `first`.
+    // The oldest is change number `first`, and `begun` is the number the log began with.
     rows: Deque<Change> = Deque<Change>()
-    first: i64 = 1
+    first: i64 = 0
+    begun: i64 = 0
     bytes: usize = 0
     // The oldest is cause number `cause_first`, the oldest change's.
     causes: Deque<ChangeCause> = Deque<ChangeCause>()
@@ -165,9 +170,20 @@ impl ChangeLog {
         return self.first + i64.wrap(self.rows.len())
     }
 
-    /// Starts or stops keeping changes. What was kept goes with the last watcher, and the numbers
-    /// go on.
-    pub fn watch(mut self, on: bool) {
+    // Whether change number `n` is one of this log's, kept or not, or the next one.
+    fn counts(self, n: i64) -> bool {
+        return n >= self.begun and n <= self.next()
+    }
+
+    /// Starts or stops keeping changes. What was kept goes with the last watcher, and a log that
+    /// starts again is another one. It numbers from `from`, which the server's clock puts past every
+    /// number of a server before this one, and always leaves one out after the last log's, so a
+    /// number kept from an earlier log is never one of its own.
+    pub fn watch(mut self, on: bool, from: i64 = 0) {
+        if on and not self.on {
+            self.begun = from.max(self.next() + 1)
+            self.first = self.begun
+        }
         if self.on and not on {
             self.first = self.next()
             self.cause_first += i64.wrap(self.causes.len())
@@ -204,7 +220,7 @@ impl ChangeLog {
     pub fn record_item(mut self, n: ItemNote, tick: i64) {
         if not (if n.what >= CHANGE_ENTITY_PUT { self.placed } else { self.items }) { return }
         var ids = List<u8>()
-        for v in [n.item.0, n.item.1, n.into.0, n.into.1] { put_i64(mut ids, v) }
+        for v in [n.item.0, n.item.1, n.other.0, n.other.1] { put_i64(mut ids, v) }
         let (x, y, z) = n.at
         self.record_as(Change { what: n.what, tick: tick, x: x, y: y, z: z, old: 0, new: 0, before: ids, after: tag_bytes(some(n.stack.copy())) }, n.cause)
     }
@@ -230,7 +246,8 @@ impl ChangeLog {
     ///
     /// A page starts with the `i64` number to read from next, the `i64` number of the first change
     /// in it, the `i64` count missed because they were dropped unread, the `i64` count still
-    /// waiting after it, then the `u32` counts of changes and causes. Each change is `CHANGE_BYTES`:
+    /// waiting after it, then the `u32` counts of changes and causes. A `from` that isn't this log's
+    /// starts at the oldest, with `MISSED_UNKNOWN` missed. Each change is `CHANGE_BYTES`:
     /// the `i64` tick, `i32` x, y and z, `u32` old and new states, `i32` slot, `u32` kind of change,
     /// `u32` cause, the `u32` lengths of its data before and after, and eight zero bytes. The
     /// causes follow, then every change's data in turn. A change that takes more than `room` by
@@ -238,8 +255,9 @@ impl ChangeLog {
     pub fn page(self, from: i64, most: usize, room: usize) -> List<u8> {
         let end = self.next()
         // 0 is wherever the oldest is, with nothing missed.
-        let start = from.max(self.first).min(end)
-        let missed = if from <= 0 { 0i64 } else { (start - from).max(0) }
+        let ours = self.counts(from)
+        let start = if ours { from.max(self.first) } else { self.first }
+        let missed = if from <= 0 { 0i64 } else if ours { start - from } else { MISSED_UNKNOWN }
         var at = usize.wrap(start - self.first)
         let begin = at
         var used = PAGE_BYTES
@@ -364,7 +382,7 @@ fn stone(x: i32) -> Change {
 fn nothing_is_kept_while_none_watch() {
     var log = ChangeLog()
     log.record(stone(1))
-    assert(log.next() == 1)
+    assert(log.next() == 0)
     log.watch(true)
     log.record(Change { what: CHANGE_BLOCK, tick: 5, x: 1, y: 1, z: 1, old: 7, new: 7 })
     assert(log.next() == 1)
@@ -372,9 +390,36 @@ fn nothing_is_kept_while_none_watch() {
     log.watch(false)
     assert(log.next() == 2)
     log.watch(true)
-    // What an earlier watcher left isn't there to read, and is counted.
-    let page = log.page(1, 10, 4096)
-    assert(number(page, 0, 8) == 2 and number(page, 16, 8) == 1 and number(page, 32, 4) == 0)
+    // What an earlier watcher left isn't there to read, and nor is what no one watched.
+    for from in [1i64, 2] {
+        let page = log.page(from, 10, 4096)
+        assert(number(page, 0, 8) == 3 and number(page, 16, 8) == MISSED_UNKNOWN and number(page, 32, 4) == 0)
+    }
+}
+
+@test
+fn another_logs_number_is_told_apart() {
+    var log = ChangeLog()
+    log.watch(true, 5000)
+    for x in 0..3 { log.record(stone(x)) }
+    // From before a restart, or past the end where the clock was set back: all that's kept, and
+    // never a count. From 0, the oldest kept, there's nothing to miss.
+    for (from, missed) in [(0i64, 0i64), (4999, MISSED_UNKNOWN), (5004, MISSED_UNKNOWN), (5000, 0)] {
+        let page = log.page(from, 10, 4096)
+        assert(number(page, 8, 8) == 5000 and number(page, 16, 8) == missed and number(page, 32, 4) == 3, "from {from}")
+    }
+    // Read to the end.
+    let done = log.page(5003, 10, 4096)
+    assert(number(done, 0, 8) == 5003 and number(done, 16, 8) == 0 and number(done, 32, 4) == 0)
+    // Watching on doesn't start another, and what was dropped unread is still counted.
+    log.watch(true, 9000)
+    log.trim(5002)
+    let left = log.page(5000, 10, 4096)
+    assert(number(left, 8, 8) == 5002 and number(left, 16, 8) == 2 and number(left, 32, 4) == 1)
+    // Stopped and started within the clock's step, or with it set back.
+    log.watch(false)
+    log.watch(true, 40)
+    assert(log.next() == 5004 and number(log.page(5003, 10, 4096), 16, 8) == MISSED_UNKNOWN and number(log.page(5004, 10, 4096), 16, 8) == 0)
 }
 
 @test

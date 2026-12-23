@@ -1,0 +1,866 @@
+/// Checks that a plugin's item takes enchantments: one whose definition makes it enchantable takes
+/// what the item vanilla clients see it as takes, at the table, in the anvil, by `/enchant` and
+/// from loot, and one that isn't takes only what names it. A player does each on a server that's
+/// recorded and played back with one and four workers, reading what's sent as a vanilla client
+/// does. Then the same with data packs' tags and enchantments, after `/reload`, and after the
+/// plugin is loaded again with one more item. And that such an item has the empty enchantments, the
+/// repair cost, the damage and the dispenser's default a vanilla item has, so it wears, is joined,
+/// is cleaned and is dropped as one.
+module test.plugin_item_enchanting
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import pack.repository.{Setup, discover}
+import pack.vanilla.{vanilla_jar}
+import plugin.bundle.{native_ext}
+import plugin.datapacks.{find_packs}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundContainerClose}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import random.legacy.{LegacyRandom}
+import registry.item_views.{restored_patch, shown_patch, view_of}
+import registry.load.{load_with_plugins}
+import registry.registries.{Registries}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, rename, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES, feature_ids}
+import storage.symlinks.{AllowList}
+import test.plugin_vanilla_items.{Seen, Vanilla, component, field, kept_count, seen, vanilla_client}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data, open_server_on, packet, stopped, use_on, with_registries}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.anvil.{Anvil, anvil_result}
+import world.crafting.{Input, result as craft_result}
+import world.digging.{durability_change, item_damage_changed}
+import world.enchanting_table.{table_offers}
+import world.grindstone.{grind_result}
+import world.loot.{Loot}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos}
+import world.recipes.{Recipes}
+
+// The greatsword is as its author wrote it, its components' names without a namespace.
+const CLEAVE: str = ##"
+import calcite.{AbiError, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_INTERNAL}
+import calcite.attrs.{item, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "cleave", api: "1.8")
+pub struct Cleave {
+    greatsword: Greatsword
+    claymore: Claymore
+    button: Button
+    saber: Saber
+    charm: Charm
+    wand: Wand
+    join: Join
+}
+
+@item("cleave:greatsword", base: "minecraft:mace")
+pub struct Greatsword {
+    pub max_stack: i32 = 1
+    pub creative: bool = true
+    pub components: String = #"{item_model:"cleave:greatsword",rarity:"epic",enchantable:{value:15},max_damage:1250}"#
+}
+
+@item("cleave:claymore", base: "minecraft:netherite_sword")
+pub struct Claymore {
+    pub max_stack: i32 = 1
+    pub creative: bool = true
+    pub components: String = #"{item_model:"cleave:claymore",rarity:"epic",enchantable:{value:15},max_damage:1250}"#
+}
+
+// A menu's button that only looks like a sword.
+@item("cleave:button", base: "minecraft:netherite_sword")
+pub struct Button {
+    pub components: String = #"{rarity:"rare"}"#
+}
+
+@item("cleave:saber", base: "minecraft:netherite_sword")
+pub struct Saber {
+    pub max_stack: i32 = 1
+    pub components: String = #"{enchantable:{value:10},max_damage:100,weapon:{}}"#
+}
+
+// Nothing goes on what it's shown as, so only what names it does.
+@item("cleave:charm", base: "minecraft:emerald")
+pub struct Charm {
+    pub components: String = #"{enchantable:{value:5}}"#
+}
+
+// It wears out, though what it's shown as can't.
+@item("cleave:wand", base: "minecraft:stick")
+pub struct Wand {
+    pub max_stack: i32 = 1
+    pub components: String = #"{max_damage:40}"#
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let given = match parse_snbt(#"{"minecraft:enchantments":{"minecraft:density":3}}"#) {
+        ok(t) => t,
+        err(_) => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+    let greatsword = try ctx.id_resolve(REGISTRY_ITEM, String("cleave:greatsword"))
+    let made = try ctx.item_make(greatsword, 1, to_bytes(given))
+    try ctx.inventory_set(try ctx.player_inventory(player), 8, made)
+
+    // A plain one answers with what a vanilla item has.
+    let plain = try ctx.item_make(greatsword, 1, [])
+    for (name, want) in [("enchantments", "\{\}"), ("repair_cost", "0"), ("damage", "0"), ("dispense_behavior", "\"minecraft:default\"")] {
+        let component = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:{name}")
+        let expected = match parse_snbt(want) {
+            ok(t) => to_bytes(t),
+            err(_) => fail AbiError { code: STATUS_BAD_ARGUMENT },
+        }
+        if try ctx.item_component(plain, component) != expected { fail AbiError { code: STATUS_INTERNAL } }
+    }
+}
+"##
+
+// What the plugin loaded again has besides: an item named by nothing yet.
+const HALBERD: str = ##"
+
+@item("cleave:halberd", base: "minecraft:mace")
+pub struct Halberd {
+    pub max_stack: i32 = 1
+    pub components: String = #"{enchantable:{value:15},max_damage:900}"#
+}
+"##
+
+// The plugin's items, and what each is shown as.
+const SHOWN: [(str, str); 6] = [
+    ("cleave:greatsword", "minecraft:mace"),
+    ("cleave:claymore", "minecraft:netherite_sword"),
+    ("cleave:button", "minecraft:netherite_sword"),
+    ("cleave:saber", "minecraft:netherite_sword"),
+    ("cleave:charm", "minecraft:emerald"),
+    ("cleave:wand", "minecraft:stick"),
+]
+
+// Enchanting table and anvil menus' slots: the first of the player's own and of their hotbar.
+const TABLE: BlockPos = BlockPos { x: 3, y: -60, z: 0 }
+const TABLE_BAR: i16 = 29
+const ANVIL: BlockPos = BlockPos { x: -2, y: -60, z: 0 }
+const ANVIL_BAR: i16 = 30
+
+fn snbt(text: String) -> Tag {
+    return parse(text)!
+}
+
+fn build(dir: String, wasm: bool) {
+    let listed = String(CLEAVE).replace("    charm: Charm\n", "    charm: Charm\n    halberd: Halberd\n")
+    let ext = if wasm { "wasm" } else { native_ext() }
+    let library = join(dir.copy(), "plugins/cleave.{ext}")
+    assert(build_plugin(dir.copy(), "cleave", "{listed}{HALBERD}", "\"registries\", \"events\", \"world_write\"", wasm, "1.8"), "building the plugin needs calx")
+    make_dir_all(join(dir.copy(), "plugins/cleave"))!
+    rename(library, join(dir.copy(), "plugins/cleave/later.{ext}"))!
+    assert(build_plugin(dir.copy(), "cleave", String(CLEAVE), "\"registries\", \"events\", \"world_write\"", wasm, "1.8"), "building the plugin needs calx")
+    write_text(join(dir, "plugins/capabilities.toml"), "[plugins.cleave]\ngrant = [\"registries\", \"events\", \"world_write\"]\n")!
+}
+
+fn settings(dir: String, replay: bool) -> Settings {
+    var s = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["cleave"], wasm: some(WasmConfig { allow_download: true }) }
+    s.budgets.tick_ms = 500
+    return s
+}
+
+// A stack of `item` with `components`, SNBT.
+fn stack(item: str, components: String = "") -> Tag {
+    let with = if components.is_empty() { String() } else { ",components:\{{components}\}" }
+    return snbt("\{id:\"{item}\",count:1{with}\}")
+}
+
+// The same stack under another item's ID.
+fn named_as(t: Tag, item: str) -> Tag {
+    let Tag.Compound(m) = t else return t.copy()
+    var out = m.copy()
+    out.insert(String("id"), Tag.Str(String(item)))
+    return Tag.Compound(out)
+}
+
+fn joined(loot: Loot, input: Tag, addition: Tag?, named: own String? = none) -> (Tag?, i32) {
+    var state = Anvil { name: named }
+    let (made, _) = anvil_result(mut state, some(input.copy()), addition.copy(), String(""), false, loot.items, loot.enchanting)
+    return (made, state.cost)
+}
+
+// Each enchantment takes the enchantable items as it takes what they're shown as, first or not,
+// and the others by none of it.
+fn sets(loot: Loot) {
+    for def in loot.enchanting.defs {
+        for (own_name, base) in SHOWN {
+            let item = String(own_name)
+            let by_base = item != "cleave:button" and item != "cleave:wand"
+            assert(def.supports(item.copy()) == (by_base and def.supports(String(base))), "{def.name} on {item}, shown as {base}: {def.supports(item)}")
+            assert(def.primary_for(item.copy()) == (by_base and def.primary_for(String(base))), "{def.name} first for {item}, shown as {base}: {def.primary_for(item)}")
+        }
+    }
+}
+
+// The table, the anvil, the grindstone and wear do to the plugin's items what they do to a vanilla
+// item that has the same components.
+fn like_vanilla(loot: Loot, recipes: Recipes) {
+    let sword = ("cleave:claymore", "minecraft:netherite_sword", "\"minecraft:enchantable\":\{value:15\},\"minecraft:max_damage\":1250,\"minecraft:rarity\":\"epic\"", "minecraft:smite")
+    let mace = ("cleave:greatsword", "minecraft:mace", "\"minecraft:enchantable\":\{value:15\},\"minecraft:max_damage\":1250,\"minecraft:rarity\":\"epic\"", "minecraft:density")
+    for (item, base, same, enchantment) in [sword, mace] {
+        let ours = stack(item)
+        let theirs = stack(base, same)
+        var offered = 0
+        for seed in 0..12 {
+            let got = table_offers(loot.enchanting, some(ours.copy()), loot.items, seed, 15)
+            let want = table_offers(loot.enchanting, some(theirs.copy()), loot.items, seed, 15)
+            assert(got.costs == want.costs and got.clues == want.clues and got.levels == want.levels, "{item} offers for {seed}: {got.costs} {got.clues} {got.levels}, a {base}'s are {want.costs} {want.clues} {want.levels}")
+            if got.costs[2] > 0 and got.clues[2] >= 0 { offered += 1 }
+        }
+        assert(offered == 12, "{item}: {offered} of 12 last offers")
+
+        let book = stack("minecraft:enchanted_book", "\"minecraft:stored_enchantments\":\{\"{enchantment}\":4\}")
+        let worn = "\"minecraft:damage\":1000,\"minecraft:enchantments\":\{\"{enchantment}\":3\}"
+        let pairs: List<(Tag, Tag, Tag?)> = [
+            (ours.copy(), theirs.copy(), some(book.copy())),
+            (stack(item, worn), stack(base, "{same},{worn}"), some(stack(item, worn))),
+            (ours.copy(), theirs.copy(), some(ours.copy())),
+            (ours.copy(), theirs.copy(), none),
+        ]
+        for (left, control, right) in pairs {
+            let (got, cost) = joined(loot, left, right.copy())
+            let beside = match right { some(r) => if field(r, "id") == some(Tag.Str(String(item))) { some(named_as(control, base)) } else { some(r.copy()) }, none => none }
+            let (want, want_cost) = joined(loot, control, beside)
+            let got_levels = match got { some(g) => loot.items.component(g, String("minecraft:enchantments")), none => none }
+            let want_levels = match want { some(g) => loot.items.component(g, String("minecraft:enchantments")), none => none }
+            let got_damage = match got { some(g) => loot.items.component(g, String("minecraft:damage")), none => none }
+            let want_damage = match want { some(g) => loot.items.component(g, String("minecraft:damage")), none => none }
+            assert((got == none) == (want == none) and got_levels == want_levels and got_damage == want_damage and cost == want_cost, "{item} in the anvil: {got} for {cost}, a {base}'s is {want} for {want_cost}")
+        }
+        // Two of it are one in a grindstone and in a crafting grid, new or worn, which keep no more of
+        // their enchantments than a vanilla item's.
+        for (left, control) in [(ours.copy(), theirs.copy()), (stack(item, worn), stack(base, "{same},{worn}"))] {
+            var warned = List<String>()
+            let ground = grind_result(some(left.copy()), some(left.copy()), loot.items)
+            let ground_beside = grind_result(some(control.copy()), some(control.copy()), loot.items)
+            let crafted = craft_result(recipes, Input.of(2, 1, [some(left.copy()), some(left.copy())]), loot.items, mut warned)
+            let crafted_beside = craft_result(recipes, Input.of(2, 1, [some(control.copy()), some(control.copy())]), loot.items, mut warned)
+            for (got, want) in [(ground, ground_beside), (crafted, crafted_beside)] {
+                let one = got.copy() ?? panic("two of {item} aren't joined")
+                let beside = want.copy() ?? panic("two of {base} aren't joined")
+                assert(field(one, "id") == some(Tag.Str(String(item))) and field(one, "count") == some(Tag.Int(1)), "two of {item} make {one.to_snbt()}")
+                for key in ["minecraft:damage", "minecraft:enchantments", "minecraft:repair_cost"] {
+                    assert(loot.items.component(one, String(key)) == loot.items.component(beside, String(key)), "two of {item} make {one.to_snbt()}, of {base} {beside.to_snbt()}")
+                }
+            }
+        }
+
+        let (taken, _) = joined(loot, ours.copy(), some(book.copy()))
+        let made = taken ?? panic("{item}: nothing from a book of {enchantment}")
+        assert(loot.items.component(made, String("minecraft:enchantments")) == some(snbt("\{\"{enchantment}\":4\}")), "{item} with a book: {made.to_snbt()}")
+
+        let (renamed, _) = joined(loot, ours.copy(), none, some(String("Blade")))
+        let blade = renamed ?? panic("{item}: not renamed")
+        assert(loot.items.component(blade, String("minecraft:custom_name")) == some(Tag.Str(String("Blade"))), "{item} renamed: {blade.to_snbt()}")
+
+        // Cleaned, it's as one just made, so the two stack and look alike.
+        let cleaned = grind_result(some(stack(item, "\"minecraft:enchantments\":\{\"{enchantment}\":3\}")), none, loot.items) ?? panic("{item}: nothing cleaned")
+        assert(cleaned == ours, "{item} cleaned: {cleaned.to_snbt()}")
+
+        // It wears, and unbreaking keeps some of it off, as on what it's shown as.
+        for seed in [1i64, 2i64, 3i64, 4i64, 5i64, 6i64] {
+            for level in [0, 3] {
+                let put_on = if level == 0 { String("") } else { "\"minecraft:enchantments\":\{\"minecraft:unbreaking\":{level}\}" }
+                let beside = if level == 0 { String(same) } else { "{same},{put_on}" }
+                var a = LegacyRandom.new(seed)
+                var b = LegacyRandom.new(seed)
+                let got = durability_change(stack(item, put_on), 3, loot.items, false, mut a)
+                let want = durability_change(stack(base, beside), 3, loot.items, false, mut b)
+                assert(got == want and a.next_int() == b.next_int(), "{item} worn by {got}, a {base} by {want}")
+            }
+            var untouched = LegacyRandom.new(seed)
+            assert(durability_change(stack(item, "\"minecraft:unbreakable\":\{\}"), 3, loot.items, false, mut untouched) == 0, "{item} wears though it's unbreakable")
+            var r = LegacyRandom.new(seed)
+            let (worn_once, change, broke) = item_damage_changed(ours.copy(), 3, loot.items, false, mut r) ?? panic("{item} doesn't wear")
+            assert(loot.items.component(worn_once, String("minecraft:damage")) == some(Tag.Int(3)) and change == 3 and not broke, "{item} worn: {worn_once.to_snbt()}")
+        }
+    }
+
+    // The button takes nothing from any book, and isn't offered a thing.
+    let button = stack("cleave:button")
+    assert(table_offers(loot.enchanting, some(button.copy()), loot.items, 7, 15).costs == [0, 0, 0], "the button has offers")
+    for def in loot.enchanting.defs {
+        let (made, _) = joined(loot, button.copy(), some(stack("minecraft:enchanted_book", "\"minecraft:stored_enchantments\":\{\"{def.name}\":1\}")))
+        assert(made == none, "the button took {def.name}")
+    }
+    assert(loot.items.component(button, String("minecraft:damage")) == none, "the button has a damage")
+}
+
+// A stack saved before the item had these components reads as one just made, and one that had been
+// given enchantments keeps them.
+fn saved_before(loot: Loot) {
+    for (item, _) in SHOWN {
+        let new = loot.items.stack(stack(item), false) ?? panic("{item} doesn't read")
+        assert(new == stack(item), "{item}: {new.to_snbt()}")
+        let old = loot.items.stack(stack(item, "\"minecraft:enchantments\":\{\},\"minecraft:repair_cost\":0,\"minecraft:dispense_behavior\":\"minecraft:default\""), false) ?? panic("{item} doesn't read")
+        assert(old == new, "{item} saved with each written out: {old.to_snbt()}")
+    }
+    let worn = "\"minecraft:damage\":12,\"minecraft:enchantments\":\{\"minecraft:density\":3\},\"minecraft:repair_cost\":1"
+    let kept = loot.items.stack(stack("cleave:greatsword", worn), false) ?? panic("a worn one doesn't read")
+    assert(kept == stack("cleave:greatsword", worn), "a worn one: {kept.to_snbt()}")
+}
+
+// What a vanilla client is sent for a stack of `item` is the base with these components over it,
+// and with `less` of the base's taken off.
+fn sent(regs: Registries, item: str, patch: List<(String, Tag)>, more: List<str>, less: List<str>) {
+    let ext = regs.item_extensions.copy() ?? panic("no extensions")
+    let view = view_of(regs, String(item)) ?? panic("no view of {item}")
+    var got = List<String>()
+    let shown = shown_patch(view.value, String(item), patch, ext.value)
+    for (key, _) in shown { got.push(key.copy()) }
+    var want = List<String>()
+    for key in more { want.push("minecraft:{key}") }
+    for key in less { want.push("!minecraft:{key}") }
+    got.sort()
+    want.sort()
+    assert(got == want, "{item} is sent {got}, want {want}")
+    // Sent back by a creative client, it's the stack it was.
+    let back = restored_patch(view.value, String(item), shown, ext.value)
+    assert(back == patch, "{item} with {patch} comes back with {back}")
+}
+
+fn views(regs: Registries) {
+    sent(regs, "cleave:greatsword", [], ["attribute_modifiers", "custom_data", "item_model", "item_name", "max_damage"], ["repairable", "tool", "weapon"])
+    sent(regs, "cleave:claymore", [], ["attribute_modifiers", "custom_data", "item_model", "item_name", "max_damage", "rarity"], ["damage_resistant", "repairable", "tool", "weapon"])
+    sent(regs, "cleave:button", [], ["attribute_modifiers", "custom_data", "item_name", "max_stack_size", "rarity"], ["damage", "damage_resistant", "enchantable", "max_damage", "repairable", "tool", "weapon"])
+    sent(regs, "cleave:charm", [], ["custom_data", "enchantable", "item_name"], ["provides_trim_material"])
+    sent(regs, "cleave:wand", [], ["custom_data", "damage", "item_name", "max_damage", "max_stack_size"], ["cooking_fuel"])
+    let density = snbt(String("\{\"minecraft:density\":3\}"))
+    sent(regs, "cleave:greatsword", [(String("minecraft:enchantments"), density)], ["attribute_modifiers", "custom_data", "enchantments", "item_model", "item_name", "max_damage"], ["repairable", "tool", "weapon"])
+    sent(regs, "cleave:greatsword", [(String("minecraft:damage"), Tag.Int(12))], ["attribute_modifiers", "custom_data", "damage", "item_model", "item_name", "max_damage"], ["repairable", "tool", "weapon"])
+}
+
+fn units(regs: Shared<Registries>, recipes: Recipes) {
+    let loot = Loot.new(regs.copy())
+    sets(loot)
+    like_vanilla(loot, recipes)
+    saved_before(loot)
+    views(regs.value)
+}
+
+fn faults(host: mut PluginHost) {
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+    }
+}
+
+// What Steve's inventory holds, as the server saves it.
+fn held(rig: mut Rig) -> String {
+    return answer(mut rig, "data get entity Steve Inventory")
+}
+
+fn enchant(rig: mut Rig, item: str, name: str, level: i32, wanted: bool) {
+    rig.console("item replace entity Steve weapon.mainhand with {item}")
+    let reply = answer(mut rig, "enchant Steve {name} {level}")
+    let now = answer(mut rig, "data get entity Steve SelectedItem")
+    let has = now.contains("\"minecraft:enchantments\": \{\"{name}\": {level}\}")
+    assert(now.contains(item) and has == wanted and reply.contains("Applied enchantment") == wanted, "/enchant {name} {level} on {item}: {reply} {now}")
+    rig.tick()
+}
+
+// What a vanilla client was last sent for `slot`.
+fn in_slot(s: Seen, slot: i32) -> Tag? {
+    if let t = s.slots.find(slot) { return t.copy() }
+    return none
+}
+
+// The item a vanilla client sees in `slot` has `levels`, SNBT, and is `base` with `item`'s marker.
+fn shown_with(s: Seen, slot: i32, item: str, base: str, levels: String, what: str) {
+    let t = in_slot(s, slot) ?? panic("{what}: slot {slot} is empty or wasn't sent")
+    assert(field(t, "id") == some(Tag.Str(String(base))) and component(t, "minecraft:custom_data") == some(snbt("\{\"calcite:item\":\"{item}\"\}")), "{what}: {t.to_snbt()}")
+    assert((component(t, "minecraft:enchantments") ?? snbt(String("\{\}"))) == snbt(levels), "{what}: enchantments: {t.to_snbt()}")
+}
+
+fn commands(rig: mut Rig, c: mut Vanilla, at: usize) {
+    enchant(mut rig, "cleave:claymore", "minecraft:sharpness", 5, true)
+    enchant(mut rig, "cleave:claymore", "minecraft:density", 3, false)
+    enchant(mut rig, "cleave:claymore", "minecraft:unbreaking", 3, true)
+    enchant(mut rig, "cleave:button", "minecraft:sharpness", 5, false)
+    enchant(mut rig, "cleave:charm", "minecraft:unbreaking", 3, false)
+    enchant(mut rig, "cleave:greatsword", "minecraft:sharpness", 5, false)
+    let from = kept_count(rig, at)
+    enchant(mut rig, "cleave:greatsword", "minecraft:density", 3, true)
+    let s = seen(mut c, rig, at, from, "/enchant")
+    shown_with(s, 36, "cleave:greatsword", "minecraft:mace", String("\{\"minecraft:density\":3\}"), "/enchant")
+
+    // Loot's functions put on what the table would.
+    let looted_as = ##"item modify entity Steve weapon.mainhand {type:"minecraft:enchant_with_levels",levels:30,options:"#minecraft:in_enchanting_table"}"##
+    rig.console("item replace entity Steve weapon.mainhand with cleave:claymore")
+    rig.console(looted_as)
+    let looted = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(looted.contains("cleave:claymore") and looted.contains("\"minecraft:enchantments\": \{\"minecraft:"), "a loot function: {looted}")
+    rig.console("item replace entity Steve weapon.mainhand with cleave:button")
+    rig.console(looted_as)
+    let plain = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(plain.contains("cleave:button") and not plain.contains("minecraft:enchantments"), "a loot function on the button: {plain}")
+}
+
+// Opens the menu of the block at `pos`, and gives its ID.
+fn open(rig: mut Rig, at: usize, pos: BlockPos, sequence: i32) -> i32 {
+    rig.send(at, use_on(pos, sequence))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    return rig.clients[at].container
+}
+
+fn shift(rig: mut Rig, at: usize, menu: i32, slot: i16) {
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(menu, state, slot, 0i8, 1))
+    rig.tick()
+}
+
+fn shut(rig: mut Rig, at: usize, menu: i32) {
+    rig.send(at, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick()
+    rig.console("clear Steve")
+    rig.tick()
+}
+
+// The last value sent of each of the menu's numbers since `from`.
+fn numbers(rig: Rig, at: usize, from: usize, menu: i32) -> Map<i16, i16> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var out = Map<i16, i16>()
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        if names[usize.wrap(id)] != "container_set_data" { continue }
+        var rd = Reader.new(payload)
+        if rd.varint()! != menu { continue }
+        let slot = rd.i16()!
+        out.insert(slot, rd.i16()!)
+    }
+    return out
+}
+
+fn table(rig: mut Rig, c: mut Vanilla, at: usize) {
+    rig.console("fill 1 -60 -2 5 -60 2 minecraft:bookshelf")
+    rig.console("fill 2 -60 -1 4 -60 1 minecraft:air")
+    rig.console("setblock 1 -60 0 minecraft:air")
+    rig.console("setblock 3 -60 0 minecraft:enchanting_table")
+    rig.tick()
+
+    rig.console("item replace entity Steve hotbar.0 with cleave:button")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:lapis_lazuli 6")
+    rig.console("experience set Steve 60 levels")
+    let none_from = kept_count(rig, at)
+    let first = open(mut rig, at, TABLE, 1)
+    shift(mut rig, at, first, TABLE_BAR + 1i16)
+    shift(mut rig, at, first, TABLE_BAR)
+    let nothing = numbers(rig, at, none_from, first)
+    for place in [0i16, 1i16, 2i16] {
+        assert((nothing.get(place) ?? 0i16) == 0i16, "the table offers a button something: {nothing}")
+    }
+    rig.send(at, packet(ServerboundContainerButtonClick { container_id: first, button_id: 2 }, State.Play))
+    rig.tick()
+    assert(answer(mut rig, "experience query Steve levels").contains("60"), "a button was paid for")
+    shut(mut rig, at, first)
+
+    for (item, base) in [("cleave:greatsword", "minecraft:mace"), ("cleave:claymore", "minecraft:netherite_sword")] {
+        rig.console("item replace entity Steve hotbar.0 with {item}")
+        rig.console("item replace entity Steve hotbar.1 with minecraft:lapis_lazuli 6")
+        rig.console("experience set Steve 60 levels")
+        let from = kept_count(rig, at)
+        let menu = open(mut rig, at, TABLE, 2)
+        shift(mut rig, at, menu, TABLE_BAR + 1i16)
+        shift(mut rig, at, menu, TABLE_BAR)
+        let offers = numbers(rig, at, from, menu)
+        for place in [0i16, 1i16, 2i16] {
+            assert((offers.get(place) ?? 0i16) > 0i16 and (offers.get(place + 4i16) ?? -1i16) >= 0i16, "{item}: offer {place} of {offers}")
+        }
+        let before = kept_count(rig, at)
+        rig.send(at, packet(ServerboundContainerButtonClick { container_id: menu, button_id: 2 }, State.Play))
+        rig.tick()
+        let s = seen(mut c, rig, at, before, "the table", menu)
+        let t = in_slot(s, 0) ?? panic("{item}: nothing sent back in the table")
+        let Tag.Compound(levels) = component(t, "minecraft:enchantments") ?? Tag.End else panic("{item}: no enchantments: {t.to_snbt()}")
+        assert(field(t, "id") == some(Tag.Str(String(base))) and not levels.is_empty(), "{item} from the table: {t.to_snbt()}")
+        assert(answer(mut rig, "experience query Steve levels").contains("57"), "{item}: the table's price")
+        // It stays, and it's what's taken out, with the lapis that's left.
+        rig.tick_n(5)
+        shift(mut rig, at, menu, 0i16)
+        shift(mut rig, at, menu, 1i16)
+        let now = held(mut rig)
+        assert(now.contains(item) and now.contains("\"minecraft:enchantments\": \{\"minecraft:") and now.contains("count: 3, Slot: "), "{item} taken from the table: {now}")
+        shut(mut rig, at, menu)
+    }
+}
+
+// The anvil makes `levels` and `damage` of `left` and `right`, or nothing of them where `levels` is
+// empty, and shows a vanilla client the same till it's taken.
+fn forge(rig: mut Rig, c: mut Vanilla, at: usize, left: String, right: String, item: str, base: str, levels: str, damage: i32) {
+    rig.console("item replace entity Steve hotbar.0 with {left}")
+    rig.console("item replace entity Steve hotbar.1 with {right}")
+    rig.console("experience set Steve 60 levels")
+    rig.tick()
+    let menu = open(mut rig, at, ANVIL, 3)
+    shift(mut rig, at, menu, ANVIL_BAR)
+    let from = kept_count(rig, at)
+    shift(mut rig, at, menu, ANVIL_BAR + 1i16)
+    rig.tick_n(5)
+    let s = seen(mut c, rig, at, from, "the anvil", menu)
+    let result = in_slot(s, 2)
+    if levels.is_empty() {
+        assert(result == none, "{left} and {right} made {result}")
+        shut(mut rig, at, menu)
+        return
+    }
+    assert(result != none, "{left} and {right} made nothing")
+    shown_with(s, 2, item, base, String(levels), "the anvil")
+    shift(mut rig, at, menu, 2i16)
+    let now = held(mut rig)
+    assert(now.contains(item) and not now.contains("enchanted_book"), "taken from the anvil: {now}")
+    let slot = answer(mut rig, "execute if items entity Steve container.* {item}[damage={damage},enchantments={levels}]")
+    assert(slot.contains("passed"), "taken from the anvil: {now}, want {levels} and damage {damage}")
+    shut(mut rig, at, menu)
+}
+
+fn anvils(rig: mut Rig, c: mut Vanilla, at: usize) {
+    rig.console("setblock -2 -60 0 minecraft:anvil")
+    rig.tick()
+    let density = String("minecraft:enchanted_book[stored_enchantments=\{\"minecraft:density\":4\}]")
+    let sharp = String("minecraft:enchanted_book[stored_enchantments=\{\"minecraft:sharpness\":4\}]")
+    let sword = "cleave:claymore"
+    let netherite = "minecraft:netherite_sword"
+    forge(mut rig, mut c, at, String("cleave:greatsword"), density.copy(), "cleave:greatsword", "minecraft:mace", "\{\"minecraft:density\":4\}", 0)
+    forge(mut rig, mut c, at, String(sword), sharp.copy(), sword, netherite, "\{\"minecraft:sharpness\":4\}", 0)
+    forge(mut rig, mut c, at, String("cleave:greatsword"), sharp.copy(), "", "", "", 0)
+    forge(mut rig, mut c, at, String(sword), density, "", "", "", 0)
+    forge(mut rig, mut c, at, String("cleave:button"), sharp, "", "", "", 0)
+    // Two of it, worn: what's left of each and 12% of the whole, 250 + 250 + 150 of 1250.
+    let worn = "cleave:greatsword[damage=1000,enchantments=\{\"minecraft:density\":3\}]"
+    forge(mut rig, mut c, at, String(worn), String(worn), "cleave:greatsword", "minecraft:mace", "\{\"minecraft:density\":4\}", 600)
+    // A new one mends a worn one.
+    forge(mut rig, mut c, at, String("cleave:claymore[damage=1000]"), String(sword), sword, netherite, "\{\}", 0)
+}
+
+// Steve hits a cow with what they hold.
+fn hit(rig: mut Rig, at: usize) {
+    rig.console("summon minecraft:cow 0.5 -60 2.5 \{NoAI:1b,Tags:[\"hit\"]\}")
+    rig.tick_n(3)
+    let cow = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundAttack { entity_id: cow }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console("kill @e[tag=hit]")
+}
+
+// Hitting wears an item with a `weapon`, new as it is, and mending puts it right. It doesn't wear
+// one without, whatever it's shown as.
+fn wear(rig: mut Rig, at: usize) {
+    for (item, wears) in [("cleave:saber", true), ("cleave:greatsword", false), ("cleave:button", false)] {
+        rig.console("item replace entity Steve weapon.mainhand with {item}")
+        if wears { rig.console("enchant Steve minecraft:mending") }
+        hit(mut rig, at)
+        let now = answer(mut rig, "data get entity Steve SelectedItem")
+        assert(now.contains(item) and now.contains("\"minecraft:damage\": 1") == wears, "{item} after a hit: {now}")
+        if not wears { continue }
+        rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:5s\}")
+        rig.tick_n(10)
+        let mended = answer(mut rig, "data get entity Steve SelectedItem")
+        assert(mended.contains("minecraft:mending") and not mended.contains("minecraft:damage"), "{item} mended: {mended}")
+    }
+    // One hit from its end, it breaks.
+    rig.console("item replace entity Steve weapon.mainhand with cleave:saber[damage=99]")
+    hit(mut rig, at)
+    let gone = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(not gone.contains("cleave:saber"), "a worn out saber: {gone}")
+}
+
+// A dispenser drops one of them, as it does whatever has no behavior of its own.
+fn dispensed(rig: mut Rig) {
+    rig.console("setblock -8 -60 0 minecraft:dispenser[facing=up]\{Items:[\{Slot:0b,id:\"cleave:button\",count:2\}]\}")
+    rig.console("setblock -9 -60 0 minecraft:redstone_block")
+    rig.tick_n(6)
+    let left = answer(mut rig, "data get block -8 -60 0 Items")
+    let out = answer(mut rig, "data get entity @e[type=minecraft:item,limit=1,x=-8,y=-60,z=0,distance=..4] Item")
+    assert(left.contains("count: 1") and out.contains("cleave:button") and out.contains("count: 1"), "a dispenser: {left} left, {out} dropped")
+    rig.console("kill @e[type=minecraft:item]")
+    rig.tick()
+}
+
+fn scene(rig: mut Rig) {
+    var c = vanilla_client()
+    let at = rig.configure("Steve")
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.accept_pending(at)
+    rig.tick_n(3)
+    // What the plugin makes with enchantments of its own choosing is shown as it always was.
+    let made = answer(mut rig, "data get entity Steve Inventory[\{Slot:8b\}]")
+    assert(made.contains("cleave:greatsword") and made.contains("\"minecraft:enchantments\": \{\"minecraft:density\": 3\}"), "the plugin's own: {made}")
+    shown_with(seen(mut c, rig, at, 0, "joining"), 44, "cleave:greatsword", "minecraft:mace", String("\{\"minecraft:density\":3\}"), "joining")
+    rig.console("clear Steve")
+    commands(mut rig, mut c, at)
+    rig.console("clear Steve")
+    rig.tick()
+    table(mut rig, mut c, at)
+    anvils(mut rig, mut c, at)
+    wear(mut rig, at)
+    dispensed(mut rig)
+}
+
+fn exercise(dir: String, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    let vanilla = load_vanilla_data()
+    let host = PluginHost.boot(settings(dir.copy(), replay), [], some(vanilla.registries.copy()))
+    assert(host.load_order == [String("cleave")], "the plugin didn't load")
+    let regs = host.bindings.custom.value.with_items(vanilla.registries.copy())!
+    if not replay { units(regs.copy(), vanilla.recipes.value) }
+    let v = with_registries(vanilla, regs.value.copy())
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(v, link, "{dir}/world-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        let driver = mut server.driver.value else panic("no driver")
+        faults(mut driver.host)
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    scene(mut rig)
+    if let driver = mut rig.server.driver.value { faults(mut driver.host) }
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write("{dir}/inputs", rig.server.take_log())!
+}
+
+// The plugin's data pack: the item tag `durability` with `named` in it, what the mace's own tag
+// holds where that's given, and an enchantment for maces.
+fn write_pack(plugins: String, named: str, mace: str) {
+    let data = join(plugins, "cleave/data")
+    let tags = join(data.copy(), "minecraft/tags/item/enchantable")
+    make_dir_all(tags.copy())!
+    make_dir_all(join(data.copy(), "cleave/enchantment"))!
+    write_text(join(tags.copy(), "durability.json"), "\{\"values\":[\"{named}\"]\}")!
+    write_text(join(tags, "mace.json"), if mace.is_empty() { String("\{\"values\":[]\}") } else { "\{\"replace\":true,\"values\":[\"{mace}\"]\}" })!
+    write_text(join(data, "cleave/enchantment/keen.json"), String(#"{"description":"Keen","supported_items":"minecraft:mace","weight":10,"max_level":2,"min_cost":{"base":1,"per_level_above_first":0},"max_cost":{"base":50,"per_level_above_first":0},"anvil_cost":1,"slots":["mainhand"]}"#))!
+}
+
+// `/enchant` on a mob holding `item`.
+fn takes(rig: mut Rig, item: str, name: str, want: bool, when: str) {
+    rig.console("item replace entity @e[tag=holder] weapon.mainhand with {item}")
+    let reply = answer(mut rig, "enchant @e[tag=holder] {name} 1")
+    let now = answer(mut rig, "data get entity @e[tag=holder,limit=1] equipment.mainhand")
+    let has = now.contains("\"minecraft:enchantments\": \{\"{name}\": 1\}")
+    assert(now.contains(item) and has == want, "{when}: {name} on {item}: {reply} {now}")
+}
+
+fn reloaded(rig: mut Rig, when: str) {
+    _ = rig.server.take_logs()
+    rig.console("reload")
+    let logs = rig.server.take_logs()
+    assert(not logs.any(|e| e.message.contains("Failed to execute reload")), "{when}: /reload failed")
+    rig.tick()
+}
+
+fn plugin_reloaded(rig: mut Rig, when: str) {
+    _ = answer(mut rig, "plugin reload cleave")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{when}: the plugin's reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    var done = false
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            match n {
+                Notice.Reloaded(_, _, _, _, _) => done = true,
+                Notice.NotReloaded(_, _, why) => panic("{when}: refused, {why}"),
+                Notice.Faulted(f) => panic("{when}: {f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+    }
+    assert(done, "{when}: the plugin wasn't loaded again")
+    rig.tick()
+}
+
+// Alex hits one of two pigs side by side with a claymore that has Sweeping Edge. The other's hurt only
+// where the claymore is one of the items that sweep.
+fn sweeps(rig: mut Rig, at: usize, want: bool, when: str) {
+    rig.console("item replace entity Alex weapon.mainhand with cleave:claymore[enchantments=\{\"minecraft:sweeping_edge\":3\}]")
+    rig.console("summon minecraft:pig 4.5 -60 3.5 \{NoAI:1b,Tags:[\"pigs\",\"beside\"]\}")
+    rig.tick_n(2)
+    rig.console("summon minecraft:pig 4.5 -60 2.5 \{NoAI:1b,Tags:[\"pigs\",\"struck\"]\}")
+    rig.tick_n(20)
+    let pig = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    rig.tick()
+    let struck = answer(mut rig, "data get entity @e[tag=struck,limit=1] Health")
+    let beside = answer(mut rig, "data get entity @e[tag=beside,limit=1] Health")
+    assert(struck.contains("9.0f"), "{when}: the pig struck: {struck}")
+    assert(beside.contains(if want { "8.25f" } else { "10.0f" }), "{when}: the pig beside it: {beside}")
+    rig.console("kill @e[tag=pigs]")
+    rig.tick()
+}
+
+fn packs(dir: String, ext: str) {
+    let workers = case_workers()
+    set_workers(workers)
+    let plugins = join(dir.copy(), "plugins")
+    write_pack(plugins.copy(), "cleave:charm", "")
+    let host = PluginHost.start(settings(dir.copy(), false), [])
+    let found = find_packs(host)
+    assert(found.problems.is_empty() and found.packs.len() == 1, "plugin packs: {found.problems}")
+    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    let setup = Setup {
+        datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES,
+        config: config.copy(), plugins: found.packs,
+    }
+    // Loaded as a server that starts with the plugin loads them.
+    let vanilla = load_vanilla_data()
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let repository = discover(vanilla_jar("oracle/jars/server-26.4.1.jar")!, setup, mut allow, mut logs)
+    let selection = repository.select(setup, mut logs)
+    var resources = repository.open(selection, mut logs)
+    let regs = Shared(load_with_plugins(mut resources, some(vanilla.lang.value.copy()), mut logs, some(host.bindings.custom.copy())) ?? panic("the registries didn't load"))
+    var bound = host
+    bound.bind_registries(regs.copy())
+    var v = with_registries(vanilla, regs.value.copy())
+    v.configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), regs.value, resources.pack_info())
+    v.world.packs_setup = some(setup.copy())
+    v.world.allow = some(AllowList.nothing())
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), "{dir}/pack-{workers}", true)
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("world"), String("calcite"))
+    server.install_plugins(bound)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("forceload add 0 0")
+    rig.tick_n(3)
+    rig.console("summon minecraft:husk 0.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"holder\"]\}")
+
+    let started = "as it started"
+    takes(mut rig, "cleave:charm", "minecraft:unbreaking", true, started)
+    takes(mut rig, "cleave:charm", "cleave:keen", false, started)
+    takes(mut rig, "cleave:greatsword", "cleave:keen", true, started)
+    takes(mut rig, "cleave:greatsword", "minecraft:density", true, started)
+    takes(mut rig, "cleave:claymore", "cleave:keen", false, started)
+    takes(mut rig, "cleave:button", "minecraft:unbreaking", false, started)
+
+    // The tag names the button, which it takes as any item a tag names, and only for that tag.
+    write_pack(plugins.copy(), "cleave:button", "")
+    let tagged = "after /reload"
+    reloaded(mut rig, tagged)
+    takes(mut rig, "cleave:charm", "minecraft:unbreaking", false, tagged)
+    takes(mut rig, "cleave:button", "minecraft:unbreaking", true, tagged)
+    takes(mut rig, "cleave:button", "minecraft:sharpness", false, tagged)
+    takes(mut rig, "cleave:greatsword", "cleave:keen", true, tagged)
+    takes(mut rig, "cleave:greatsword", "minecraft:density", true, tagged)
+
+    // It follows what the base takes now.
+    write_pack(plugins.copy(), "cleave:charm", "minecraft:stick")
+    let moved = "after the mace's tag changed"
+    reloaded(mut rig, moved)
+    takes(mut rig, "minecraft:mace", "minecraft:density", false, moved)
+    takes(mut rig, "cleave:greatsword", "minecraft:density", false, moved)
+    takes(mut rig, "cleave:greatsword", "cleave:keen", true, moved)
+    write_pack(plugins.copy(), "cleave:charm", "")
+    reloaded(mut rig, moved)
+
+    let again = "after the plugin was loaded again"
+    plugin_reloaded(mut rig, again)
+    takes(mut rig, "cleave:greatsword", "minecraft:density", true, again)
+    takes(mut rig, "cleave:greatsword", "cleave:keen", true, again)
+    takes(mut rig, "cleave:charm", "minecraft:unbreaking", true, again)
+    takes(mut rig, "cleave:button", "minecraft:sharpness", false, again)
+
+    // The plugin with one more item, put in as it runs.
+    rig.server.allow_registry_reload(true)
+    let library = join(plugins.copy(), "cleave.{ext}")
+    rename(library.copy(), "{library}.old")!
+    write(library, read(join(plugins, "cleave/later.{ext}"))!)!
+    let more = "with one more item"
+    plugin_reloaded(mut rig, more)
+    takes(mut rig, "cleave:halberd", "minecraft:density", true, more)
+    takes(mut rig, "cleave:halberd", "cleave:keen", true, more)
+    takes(mut rig, "cleave:halberd", "minecraft:sharpness", false, more)
+    takes(mut rig, "cleave:greatsword", "minecraft:density", true, more)
+    takes(mut rig, "cleave:charm", "minecraft:unbreaking", true, more)
+    reloaded(mut rig, more)
+    takes(mut rig, "cleave:halberd", "minecraft:density", true, more)
+
+    let now = rig.game_time()
+    let at = rig.join(String("Alex"), some(now + 20))
+    rig.console("gamemode creative Alex")
+    rig.console("tp Alex 6.5 -60 2.5 90 0")
+    rig.accept_pending(at)
+    sweeps(mut rig, at, false, "with no tag")
+    let sword = "in the swords' tag"
+    write_text(join(plugins, "cleave/data/minecraft/tags/item/swords.json"), "\{\"values\":[\"cleave:claymore\"]\}")!
+    reloaded(mut rig, sword)
+    sweeps(mut rig, at, true, sword)
+    takes(mut rig, "cleave:claymore", "minecraft:sharpness", true, sword)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ITEM_ENCHANTING_RECORD") {
+        exercise(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_ITEM_ENCHANTING_REPLAY") {
+        exercise(dir, true)
+        return
+    }
+    if let dir = variable("CALCITE_ITEM_ENCHANTING_NATIVE_PACK") {
+        packs(dir, native_ext())
+        return
+    }
+    if let dir = variable("CALCITE_ITEM_ENCHANTING_WASM_PACK") {
+        packs(dir, "wasm")
+        return
+    }
+    let prebuilt = variable("CALCITE_ITEM_ENCHANTING_FIXTURES")
+    let publish = "CALCITE_BUILD_ITEM_ENCHANTING_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["cleave"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir.copy(), runtime == "wasm")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        let name = "plugin_item_enchanting"
+        run_child(name, "CALCITE_ITEM_ENCHANTING_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on(name, "CALCITE_ITEM_ENCHANTING_REPLAY", dir.copy(), workers, true)
+        }
+        // Each needs a plugins folder of its own, whose library it replaces.
+        for workers in [1usize, 4usize] {
+            let own_dir = temp_dir()!
+            copy_dir_all(join(dir.copy(), "plugins"), join(own_dir.copy(), "plugins"))!
+            run_child_on(name, if runtime == "wasm" { "CALCITE_ITEM_ENCHANTING_WASM_PACK" } else { "CALCITE_ITEM_ENCHANTING_NATIVE_PACK" }, own_dir, workers)
+        }
+        remove_dir_all(dir)!
+        println("{runtime}: enchanted, recorded, replayed and reloaded with 1 and 4 workers")
+    }
+    println("ok")
+}

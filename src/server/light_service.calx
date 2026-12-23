@@ -215,6 +215,55 @@ pub enum LightAsk {
     Release(i64)
     Bulk(bool)
     RegistryBarrier(Sender<bool>, Shared<Receiver<(BlockStates, LightStates, Sender<bool>)>>)
+    /// How much light has left to do sent back, for the report on a stuck server (CAL-2903). It's
+    /// sent by itself, off the server's thread, and isn't counted among the level's asks.
+    Diag(Sender<LightDiag>)
+}
+
+/// What light has left to do (CAL-2903): the asks it was handed and hasn't begun, and whether it
+/// has chunks to light.
+pub struct LightDiag {
+    pub asks: usize = 0
+    pub lighting: bool = false
+}
+
+/// What asks a level's light how much it has left to do (CAL-2903): its thread, and in a bulk
+/// pregeneration each of its shards'.
+pub struct LightProbe {
+    pub to: List<Sender<Deque<LightAsk>>>
+}
+
+impl LightProbe {
+    /// Asks each thread, without waiting.
+    pub fn ask(self) -> List<Receiver<LightDiag>> {
+        var replies = List<Receiver<LightDiag>>()
+        for one in self.to {
+            let reply = Receiver<LightDiag>()
+            var alone = Deque<LightAsk>()
+            alone.push_last(LightAsk.Diag(reply.sender()))
+            var to = one.copy()
+            to.send(alone)
+            replies.push(reply)
+        }
+        return replies
+    }
+}
+
+// Where `got` is a question for a crash report, answers it with what light has left, and empties
+// `got`, so light goes on as if nothing had come.
+fn answer_diag(got: mut Deque<LightAsk>, asks: usize, lighting: bool) {
+    if got.len() != 1 {
+        return
+    }
+    var asked = false
+    if let LightAsk.Diag(to) = got[0] {
+        var reply = to.copy()
+        reply.send(LightDiag { asks: asks, lighting: lighting })
+        asked = true
+    }
+    if asked {
+        got.clear()
+    }
 }
 
 pub struct LightRegistryFence {
@@ -985,6 +1034,7 @@ impl LightService {
                 self.sync_noting()
             },
             LightAsk.RegistryBarrier(_, _) => panic("registry barrier inside a light step"),
+            LightAsk.Diag(_) => panic("a crash report's question inside a light step"),
         }
     }
 
@@ -1717,12 +1767,14 @@ impl Task for LightThread {
         let waker = self.waker
         let first = asks.wait() else return
         var taken = first
+        answer_diag(mut taken, 0, false)
         var s = setup.service(0)
         var quiet = false
         var budget = Budget.new(Site.Light)
         loop {
             while taken.len() < LIGHT_ASKS * 8 {
                 var got = asks.next() else break
+                answer_diag(mut got, taken.len(), s.pending())
                 while let a = got.pop_first() {
                     taken.push_last(a)
                 }
@@ -1750,7 +1802,8 @@ impl Task for LightThread {
                 if next == none {
                     next = asks.wait()
                 }
-                let got = next else return
+                var got = next else return
+                answer_diag(mut got, 0, false)
                 taken = got
                 quiet = false
                 continue
@@ -1921,6 +1974,7 @@ impl Task for ShardThread {
         let shards = self.shards
         let first = asks.wait() else return
         var taken = first
+        answer_diag(mut taken, 0, false)
         var s = setup.service(0)
         s.bulk = true
         s.shard = shard
@@ -1931,6 +1985,7 @@ impl Task for ShardThread {
         loop {
             while taken.len() < LIGHT_ASKS * 8 {
                 var got = asks.next() else break
+                answer_diag(mut got, taken.len(), s.pending())
                 while let a = got.pop_first() {
                     taken.push_last(a)
                 }
@@ -1960,7 +2015,8 @@ impl Task for ShardThread {
                 if next == none {
                     next = asks.wait()
                 }
-                let got = next else return
+                var got = next else return
+                answer_diag(mut got, 0, false)
                 taken = got
                 quiet = false
                 continue
@@ -2054,6 +2110,8 @@ pub struct LightRouter {
     // The shards whose asks are kept here, for a test.
     held: u64 = 0u64
     extra_done: Deque<ShardDone> = Deque<ShardDone>()
+    // The step `step_waits` found, not noted yet, which `take` gives after those.
+    found: ShardDone? = none
 }
 
 impl LightRouter {
@@ -2100,6 +2158,11 @@ impl LightRouter {
 
     pub fn shard_count(self) -> usize {
         return self.shards
+    }
+
+    /// Its shards' queues, for `LightProbe`, none before their threads start.
+    pub fn queues(self) -> List<Sender<Deque<LightAsk>>> {
+        return if self.pending_threads.is_empty() { self.senders.copy() } else { [] }
     }
 
     pub fn owner_of(self, k: i64) -> usize {
@@ -2566,6 +2629,7 @@ impl LightRouter {
                 }
             },
             LightAsk.RegistryBarrier(_, _) => panic("registry barrier sent to light router"),
+            LightAsk.Diag(_) => panic("a crash report's question sent to light router"),
         }
     }
 
@@ -2671,6 +2735,9 @@ impl LightRouter {
 
     /// The next step a shard sent back, not noted here yet, for a test.
     pub fn wait_unnoted_for_test(mut self) -> ShardDone? {
+        if self.found != none {
+            return self.found.take()
+        }
         return self.back.wait()
     }
 
@@ -2681,18 +2748,27 @@ impl LightRouter {
         return out
     }
 
+    /// Whether a shard has done a step `take` gives now (CAL-3068).
+    pub fn step_waits(mut self) -> bool {
+        if self.extra_done.is_empty() and self.found == none {
+            self.found = self.back.next()
+        }
+        return not self.extra_done.is_empty() or self.found != none
+    }
+
     pub fn take(mut self) -> ShardDone? {
         if let extra = self.extra_done.pop_first() {
             return some(extra)
         }
-        var sd = self.back.next() else return none
+        let next = if self.found != none { self.found.take() } else { self.back.next() }
+        var sd = next else return none
         self.note_done(sd.shard, mut sd.done)
         return some(sd)
     }
 
     pub fn wait(mut self) -> ShardDone? {
-        if let extra = self.extra_done.pop_first() {
-            return some(extra)
+        if not self.extra_done.is_empty() or self.found != none {
+            return self.take()
         }
         var sd = self.back.wait() else return none
         self.note_done(sd.shard, mut sd.done)
@@ -2700,8 +2776,8 @@ impl LightRouter {
     }
 
     pub fn wait_for(mut self, timeout_ns: u64) -> ShardDone? {
-        if let extra = self.extra_done.pop_first() {
-            return some(extra)
+        if not self.extra_done.is_empty() or self.found != none {
+            return self.take()
         }
         var sd = unsafe { self.back.wait_for(timeout_ns) } else return none
         self.note_done(sd.shard, mut sd.done)

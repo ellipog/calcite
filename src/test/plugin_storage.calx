@@ -18,12 +18,13 @@ import plugin.storage_files.{StorageFiles}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
-import std.fs.{exists, make_dir_all, metadata, read, remove_dir_all, separator, set_mode, temp_dir, write}
+import std.fs.{exists, make_dir_all, metadata, open, read, remove_dir_all, remove_file, rename, separator, set_mode, temp_dir, write}
 import std.nbt.{Tag, encode_any, encode_named}
 import std.net.{Net}
 import std.zlib.{Format, compress}
 import storage.players.{PlayerFiles}
 import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, record_problem, recover, target_of}
+import storage.unsynced.{UNSYNCED_LIMIT}
 import storage.world.{gzipped}
 
 const STEVE: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
@@ -842,6 +843,337 @@ fn other_spellings(files: mut StorageFiles) {
     }
 }
 
+fn filled(b: u8, n: usize) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(n)
+    for _ in 0..n { out.push(b) }
+    return out
+}
+
+// A store's files on a disk that fails as `fail_disk` says.
+fn failing(root: String) -> StorageFiles {
+    make_dir_all("{root}/faults")!
+    return StorageFiles { handle: 1, root: root.copy(), faults: some("{root}/faults") }
+}
+
+// The next sync of the store's file `name`, or the next close, fails, and leaves it with `left` alone.
+fn fail_disk(root: String, name: String, closing: bool, left: List<u8>) {
+    write("{root}/faults/{if closing { "close" } else { "sync" }}-{name}", left.copy())!
+}
+
+// Whether the disk still has to fail so.
+fn yet_to_fail(root: String, fault: str) -> bool {
+    return exists("{root}/faults/{fault}")
+}
+
+// A sync that fails leaves the disk without what was written, though the next one works: what was
+// written since a sync last worked is written again first, whatever the plugin does (CAL-2951).
+fn failed_syncs(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    let path = "{root}/records"
+    same(files.write_at("records", 0, [1u8, 1, 1, 1]), STATUS_OK, "a write the disk gets")
+    same(files.sync("records"), STATUS_OK, "a sync that works")
+    check(files.kept.is_empty() and files.finish() == none, String("what's on the disk is still kept"))
+    same(files.write_at("records", 1, [2u8, 2]), STATUS_OK, "a write the disk doesn't get")
+    same(files.write_at("records", 2, [3u8, 3, 3]), STATUS_OK, "one over it")
+    fail_disk(root, "records", false, [1u8, 1, 1, 1])
+    same(files.sync("records"), STATUS_IO_ERROR, "a sync that fails")
+    check(read(path)! == [1u8, 1, 1, 1], String("the disk has what it shouldn't"))
+    same(files.sync("records"), STATUS_IO_ERROR, "a sync before what was lost is written again")
+    var bytes = List<u8>()
+    var size = 0u64
+    same(files.read("records", mut bytes), STATUS_IO_ERROR, "a read before it's written again")
+    same(files.size("records", mut size), STATUS_IO_ERROR, "its size before it's written again")
+    let unsure = files.finish()
+    check(unsure != none, String("the store's on the disk though a write of it was lost"))
+    check(files.mend() == none, String("what was lost can't be written again"))
+    check(read(path)! == [1u8, 2, 3, 3, 3], "written again out of order: {read(path)!}")
+
+    // The disk fails once more, and the plugin says it's all there without another sync.
+    fail_disk(root, "records", false, [1u8, 1, 1, 1])
+    check(files.finish() == some(String("syncing file: the disk failed")), String("a second failed sync wasn't told"))
+    check(files.mend() == none and not files.kept.is_empty(), String("nothing's kept of a file that isn't on the disk"))
+    check(files.finish() == none and files.kept.is_empty(), String("the sync that works isn't the last one"))
+    check(read(path)! == [1u8, 2, 3, 3, 3], String("the disk doesn't have what was written"))
+    same(files.read("records", mut bytes), STATUS_OK, "read after")
+    check(bytes == [1u8, 2, 3, 3, 3], String("the plugin reads something else"))
+}
+
+// A file closed to open another, which only says then that it's not on the disk.
+fn failed_closes(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    same(files.write_at("first", 0, [7u8, 7]), STATUS_OK, "write the file to close")
+    fail_disk(root, "first", true, [])
+    for i in 0..32usize {
+        same(files.write_at("other-{i}", 0, [1u8]), STATUS_OK, "open the others")
+    }
+    check(read("{root}/first")!.is_empty() and files.kept.why_lost("first") != none, String("the close didn't fail"))
+    for i in 0..32usize { same(files.sync("other-{i}"), STATUS_OK, "sync the others") }
+    check(files.finish() != none, String("the store's on the disk though a file lost its write as it was closed"))
+    check(files.mend() == none and files.finish() == none and read("{root}/first")! == [7u8, 7], String("the closed file wasn't written again"))
+
+    // What the next session is handed, this one's last writes among them.
+    same(files.write_at("first", 1, [8u8]), STATUS_OK, "write again")
+    fail_disk(root, "first", true, [7u8, 7])
+    let left = files.end()
+    check(files.open_names().is_empty() and left.lost_names() == [String("first")], String("a session doesn't say what it lost"))
+    var next = StorageFiles { handle: 2, root: root.copy(), kept: left }
+    check(next.finish() != none and next.mend() == none and next.finish() == none, String("the next session didn't write it again"))
+    check(read("{root}/first")! == [7u8, 8] and next.kept.is_empty(), String("the next session lost the write"))
+}
+
+// Once a file is closed to make room, no later sync may say that the disk failed: it's written again
+// before one counts, and isn't synced as it's closed, which could take a sync for each write. One
+// that's on the disk is closed before one that isn't.
+fn closed_to_make_room(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    let quiet = "{root}/faults/quiet-f-0"
+    write(quiet, [])!
+    fail_disk(root, "f-0", false, [])
+    for i in 0..33usize { same(files.write_at("f-{i}", 0, [u8.wrap(i)]), STATUS_OK, "write more files than stay open") }
+    check(not files.open_names().contains("f-0") and yet_to_fail(root, "sync-f-0"), String("a file was synced as it was closed"))
+    check(not exists(quiet) and read("{root}/f-0")!.is_empty() and files.kept.was_closed("f-0") and files.mend() == none, String("the disk didn't lose the write in silence"))
+    remove_file("{root}/faults/sync-f-0")!
+    same(files.sync("f-0"), STATUS_OK, "sync it")
+    check(read("{root}/f-0")! == [0u8] and not files.kept.has("f-0"), "a sync counts though the disk lost the write as the file was closed")
+    check(files.kept.names().len() == 32 and files.kept.first_owed() == none and files.finish() == none, "kept: {files.kept.names().len()}")
+
+    // f-1 was closed as f-0 was opened again. f-9 is on the disk, and is closed before f-2.
+    check(files.kept.was_closed("f-1") and files.open_names()[0] == "f-2", "open: {files.open_names()}")
+    same(files.sync("f-9"), STATUS_OK, "sync one that's open")
+    same(files.write_at("f-33", 0, [33u8]), STATUS_OK, "write one more")
+    same(files.write_at("f-34", 0, [34u8]), STATUS_OK, "write another")
+    check(files.open_names()[0] == "f-2" and not files.open_names().contains("f-0") and not files.open_names().contains("f-9"), "a file was closed that isn't on the disk, though one is that is: {files.open_names()}")
+
+    // One that's written to again after it was closed is written again from the first of its writes.
+    write("{root}/f-1", [])!
+    same(files.write_at("f-1", 1, [100u8]), STATUS_OK, "write to one that was closed")
+    same(files.sync("f-1"), STATUS_OK, "sync it")
+    check(read("{root}/f-1")! == [1u8, 100], "it holds {read("{root}/f-1")!}")
+    for i in 2..35usize { same(files.sync("f-{i}"), STATUS_OK, "sync the rest") }
+    check(files.kept.is_empty(), "still kept: {files.kept.names()}")
+    for i in 2..35usize { check(read("{root}/f-{i}")! == [u8.wrap(i)], "f-{i} holds something else") }
+}
+
+// Files that fail each time they're closed: what's lost is written again once for each call, not
+// without end, and is there once the disk works.
+fn closes_that_go_on_failing(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    write("{root}/faults/stays", [])!
+    for i in 0..40usize {
+        fail_disk(root, "f-{i}", true, [])
+        same(files.write_at("f-{i}", 0, [u8.wrap(i)]), STATUS_OK, "write to a disk that fails each close")
+    }
+    check(files.kept.lost_names().len() == 8, "lost: {files.kept.lost_names()}")
+    for i in 0..3usize { check(files.mend() != none and files.kept.lost_names().len() == 8, "time {i}: files that can't be closed count as written again, lost: {files.kept.lost_names()}") }
+    check(files.finish() != none, String("a flush counts though files can't be closed"))
+    remove_dir_all("{root}/faults")!
+    check(files.mend() == none and files.finish() == none, String("the disk works again"))
+    for i in 0..40usize { check(read("{root}/f-{i}")! == [u8.wrap(i)], "f-{i} lost its write") }
+}
+
+// Any of the files a group syncs may be closed to make room for another of them, and fail then, after
+// the group began. `one~1` can be another name of any file, so all are synced together.
+fn lost_as_a_group_syncs(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    for name in ["one~1", "two"] { same(files.write_at(name, 0, [2u8, 2]), STATUS_OK, "write the first files") }
+    for i in 0..31usize { same(files.write_at("f-{i}", 0, [1u8]), STATUS_OK, "open more than stay open") }
+    check(files.open_names()[0] == "two" and files.kept.names().len() == 33 and files.kept.was_closed("one~1"), "open: {files.open_names()}")
+    fail_disk(root, "two", true, [])
+    same(files.sync("one~1"), STATUS_IO_ERROR, "a sync that closes another file, which fails")
+    check(files.kept.names().len() == 33 and files.finish() != none, String("a loss during a sync is forgotten"))
+    check(files.mend() == none and files.finish() == none and files.kept.is_empty(), String("the group is on the disk"))
+    check(read("{root}/two")! == [2u8, 2] and read("{root}/one~1")! == [2u8, 2], String("the group lost a write"))
+
+    // The same as one's written again.
+    for name in ["one~1", "two"] { same(files.write_at(name, 0, [3u8, 3]), STATUS_OK, "write the first files again") }
+    for i in 0..32usize { same(files.write_at("f-{i}", 0, [4u8]), STATUS_OK, "write the others again") }
+    fail_disk(root, "one~1", false, [])
+    same(files.sync("one~1"), STATUS_IO_ERROR, "a sync that fails")
+    fail_disk(root, "f-20", true, [])
+    let during = files.mend()
+    check(during == some(String("closing f-20: the disk failed")), "a loss as the group was written again: {during}")
+    check(files.mend() == none and files.finish() == none and files.kept.is_empty(), String("the group is on the disk after both"))
+    check(read("{root}/f-20")! == [4u8] and read("{root}/one~1")! == [3u8, 3] and read("{root}/two")! == [3u8, 3], String("the group lost a write as it was written again"))
+}
+
+// A file that isn't there says nothing of the others, whatever they're called. One that went missing
+// after its sync failed stops no call, but nobody can say then that all is on the disk.
+fn missing_files(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    let accent = "caf\u{e9}"
+    same(files.write_at(accent, 0, [1u8, 2]), STATUS_OK, "write a file with an accent in its name")
+    same(files.sync("none-such"), STATUS_NOT_FOUND, "sync a missing file")
+    same(files.remove("none-such"), STATUS_NOT_FOUND, "remove a missing file")
+    check(files.kept.why_any_lost() == none and files.kept.first_owed() == none, String("a missing file counts as a disk that failed"))
+    same(files.write_at(accent, 1, [3u8]), STATUS_OK, "write it again")
+    same(files.write_at("taken", 0, [4u8]), STATUS_OK, "write a file someone else removes")
+    fail_disk(root, "taken", false, [])
+    same(files.sync("taken"), STATUS_IO_ERROR, "a sync that fails")
+    remove_file("{root}/taken")!
+    check(files.mend() == none and files.kept.names() == [String(accent)], String("a file that went missing stops every call"))
+    var bytes = List<u8>()
+    same(files.read(accent, mut bytes), STATUS_OK, "read the other")
+    check(bytes == [1u8, 3], "the other holds {bytes}")
+    same(files.write_at("taken", 0, [5u8]), STATUS_OK, "make it again")
+    same(files.sync("taken"), STATUS_OK, "sync the new one")
+    check((files.finish() ?? String()).contains("the file taken went missing"), "all's on the disk, though a file went missing: {files.finish()}")
+    check(files.mend() == none and read("{root}/taken")! == [5u8], String("old bytes went over the new file"))
+    let left = files.end()
+    check(left.in_doubt() != none, String("the next session doesn't know of it"))
+}
+
+// With the store's drive away for a moment every file looks removed. Nothing kept of them is let go,
+// and no folder is made in its place.
+fn out_of_reach(root: String) {
+    let away = "{root}-away"
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    for name in ["lost", "deep/closed"] { same(files.write_at(name, 0, [1u8, 2]), STATUS_OK, "write before the drive's away") }
+    fail_disk(root, "lost", false, [])
+    same(files.sync("lost"), STATUS_IO_ERROR, "a sync that fails")
+    for i in 0..32usize { same(files.write_at("f-{i}", 0, [u8.wrap(i)]), STATUS_OK, "open others") }
+    for i in 0..32usize { same(files.sync("f-{i}"), STATUS_OK, "sync the others") }
+    check(files.kept.names() == [String("lost"), String("deep/closed")] and files.kept.was_closed("deep/closed"), "kept: {files.kept.names()}")
+    // Windows moves no folder with a file open in it.
+    var gone = StorageFiles { handle: 2, root: root.copy(), faults: some("{root}/faults"), kept: files.end() }
+    let refused = gone.finish()
+    check(refused != none and gone.mend() == none, "what was lost can't be written again: {refused}")
+    let kept = gone.end()
+    var next = StorageFiles { handle: 3, root: root.copy(), faults: some("{root}/faults"), kept: kept }
+    next.kept.lose("lost", "lost again")
+    rename(root.copy(), away.copy())!
+    for i in 0..2usize {
+        let why = next.mend() ?? String("nothing")
+        check(why.contains("lost again") or why.contains("can't be reached"), "time {i}: written again without the drive: {why}")
+        same(next.sync("deep/closed"), STATUS_IO_ERROR, "sync a closed file without the drive")
+        same(next.write_at("deep/closed", 0, [3u8]), STATUS_IO_ERROR, "write to it without the drive")
+        same(next.write_at("new", 0, [3u8]), STATUS_IO_ERROR, "write a new file without the drive")
+        same(next.replace("new", [3u8]), STATUS_IO_ERROR, "replace a file without the drive")
+        check(next.finish() != none and next.kept.in_doubt() == none and next.kept.names().len() == 2 and not exists(root), "time {i}: kept {next.kept.names()}, a doubt: {next.kept.in_doubt()}")
+    }
+    rename(away, root.copy())!
+    check(next.mend() == none and next.finish() == none and next.kept.is_empty(), String("the drive's back"))
+    for name in ["lost", "deep/closed"] { check(read("{root}/{name}")! == [1u8, 2], "{name} holds {read("{root}/{name}")!}") }
+
+    // A folder that was removed, with the store's own there, took its files with it.
+    same(next.write_at("deep/closed", 0, [4u8]), STATUS_OK, "write once more")
+    var last = StorageFiles { handle: 4, root: root.copy(), kept: next.end() }
+    remove_dir_all("{root}/deep")!
+    check((last.finish() ?? String()).contains("the file deep/closed went missing"), "a removed folder: {last.finish()}")
+    check(last.mend() == none and last.kept.is_empty(), String("a file that went missing stops every call"))
+}
+
+// The next session syncs what it's handed, though nothing had failed: the plugin that wrote it won't.
+fn handed_over(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    for name in ["one~1", "two"] { same(files.write_at(name, 0, [6u8]), STATUS_OK, "write by a name that may be the other's") }
+    let left = files.end()
+    check(left.names().len() == 2 and left.lost_names().is_empty(), "handed over: {left.names()}, lost: {left.lost_names()}")
+    var next = failing(root)
+    next.kept = left
+    fail_disk(root, "two", false, [])
+    check(next.mend() == none and next.finish() != none, String("a new session's flush counts though the old one's files can't be synced"))
+    check(next.mend() == none and next.finish() == none and next.kept.is_empty() and read("{root}/two")! == [6u8], String("the next session lost a write"))
+}
+
+// Bytes kept of a file never go over what took its place, by whatever name it was written.
+fn lost_then_replaced(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    for (i, name) in ["same", "SAME"].enumerate() {
+        same(files.write_at("same", 0, [1u8]), STATUS_OK, "write by one name")
+        same(files.write_at("SAME", 0, [2u8]), STATUS_OK, "write by the other")
+        let both = read("{root}/same")!
+        fail_disk(root, name, false, [])
+        same(files.sync("same"), STATUS_IO_ERROR, "a sync that fails by one name")
+        same(files.replace("same", [9u8, 9]), STATUS_IO_ERROR, "replace a file with something lost")
+        check(files.mend() == none and read("{root}/same")! == both and read("{root}/SAME")! == [2u8], "the names' writes were mixed up in turn {i}")
+        same(files.replace("same", [9u8, 9]), STATUS_OK, "replace it once written again")
+        check(files.kept.is_empty() and files.finish() == none and read("{root}/same")! == [9u8, 9], String("old bytes went over a new file"))
+        if exists("{root}/SAME") { same(files.remove("SAME"), STATUS_OK, "clear") }
+        if exists("{root}/same") { same(files.remove("same"), STATUS_OK, "clear") }
+    }
+}
+
+// The store syncs by itself before more is kept than fits, and refuses the write where that fails.
+fn kept_no_further(root: String) {
+    make_dir_all(root.copy())!
+    var files = failing(root)
+    for i in 0..4usize {
+        same(files.write_at("big", u64(i * MAX_BYTES), filled(u8.wrap(i), MAX_BYTES)), STATUS_OK, "write what fits")
+    }
+    check(files.kept.bytes() == UNSYNCED_LIMIT, "kept {files.kept.bytes()}")
+    fail_disk(root, "big", false, [])
+    same(files.write_at("small", 0, [1u8]), STATUS_IO_ERROR, "write past it on a failing disk")
+    check(files.mend() == none and metadata("{root}/big")!.size == u64(UNSYNCED_LIMIT), String("the big file wasn't written again"))
+    same(files.write_at("small", 0, [1u8]), STATUS_OK, "write past it")
+    check(files.kept.bytes() == 1 and files.kept.names() == [String("small")], "kept {files.kept.bytes()} of {files.kept.names()}")
+}
+
+// After a crash the system may still have in its memory what the disk never got. What's read is
+// written again then, and is on the disk before the store counts as recovered.
+fn read_after_a_crash(root: String) {
+    make_dir_all(root.copy())!
+    write("{root}/records", [5u8, 6, 7])!
+    write("{root}/index", [1u8, 2])!
+    var files = failing(root)
+    files.recovering = true
+    var bytes = List<u8>()
+    same(files.read_at("records", 1, 8, mut bytes), STATUS_OK, "read part of a file")
+    same(files.read("index", mut bytes), STATUS_OK, "read a file")
+    check(bytes == [6u8, 7, 1, 2] and files.kept.names() == [String("records"), String("index")] and files.kept.bytes() == 4, "what was read isn't written again: {files.kept.names()}, {files.kept.bytes()} bytes")
+    fail_disk(root, "index", false, [])
+    check(files.finish() == some(String("syncing file: the disk failed")), String("a disk without what was read counts as recovered"))
+    check(files.mend() == none and files.finish() == none and files.kept.is_empty(), String("the disk works again"))
+    check(read("{root}/records")! == [5u8, 6, 7] and read("{root}/index")! == [1u8, 2], String("reading changed a file"))
+
+    // More files than stay open.
+    for i in 0..40usize { write("{root}/f-{i}", [u8.wrap(i)])! }
+    for i in 0..40usize { same(files.read("f-{i}", mut bytes), STATUS_OK, "read many files") }
+    check(files.kept.names().len() == 40 and files.finish() == none and files.kept.is_empty(), "kept {files.kept.names().len()} files")
+    files.recovering = false
+    same(files.read("index", mut bytes), STATUS_OK, "read in play")
+    check(files.kept.is_empty(), String("a read in play is written again"))
+
+    // One that can't be written again for now is read all the same, and the recovery counts once it can.
+    files.recovering = true
+    let sealed = "{root}/sealed"
+    write(sealed, filled(8, MAX_BYTES))!
+    set_mode(sealed, 0o400)!
+    let ok(as_root) = open(sealed) else {
+        for i in 0..3usize {
+            bytes.clear()
+            same(files.read("sealed", mut bytes), STATUS_OK, "read a read-only file")
+            check(bytes.len() == MAX_BYTES and bytes[0] == 8, "time {i}: read {bytes.len()} bytes")
+            let why = files.finish() ?? String()
+            check(why.contains("sealed") and files.kept.in_doubt() == none, "a recovery counts though a file can't be written again: {why}")
+        }
+        set_mode(sealed, 0o600)!
+        check(files.mend() == none and files.finish() == none and files.kept.is_empty(), "it can be written again: {files.finish()}")
+
+        // It takes all the room there is. The others can still be read, but nobody knows any more.
+        files = failing(root)
+        files.recovering = true
+        set_mode(sealed, 0o400)!
+        for _ in 0..3usize { same(files.read("sealed", mut bytes), STATUS_OK, "read it till no other file of its size fits") }
+        same(files.read("index", mut bytes), STATUS_OK, "read another with no room left")
+        set_mode(sealed, 0o600)!
+        let why = files.finish() ?? String()
+        check(why.contains("read of index") and why.contains("until the server restarts"), "a recovery counts though not all that was read was written again: {why}")
+        return
+    }
+    as_root.close()!
+    set_mode(sealed, 0o600)!
+}
+
 pub fn main() {
     file_keys()
     basics()
@@ -856,6 +1188,17 @@ pub fn main() {
     flushing()
     let dir = temp_dir()!
     positional_files("{dir}/positional")
+    failed_syncs("{dir}/syncs")
+    failed_closes("{dir}/closes")
+    closed_to_make_room("{dir}/room")
+    closes_that_go_on_failing("{dir}/stuck")
+    lost_as_a_group_syncs("{dir}/group")
+    missing_files("{dir}/missing")
+    out_of_reach("{dir}/drive")
+    handed_over("{dir}/next")
+    lost_then_replaced("{dir}/replaced")
+    kept_no_further("{dir}/limit")
+    read_after_a_crash("{dir}/crash")
     saved_and_rescued(dir.copy())
     remove_dir_all(dir)!
     println("ok")

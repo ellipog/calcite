@@ -79,12 +79,13 @@ import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
-import plugin.escape.{escaped}
+import plugin.escape.{escaped_path}
 import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import render.command.{read_job, run as run_render}
 import server.i18n.{log_local_identity_inactive, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.profiler_ui.{overload_entries}
 import server.threads.{here as thread_plan}
@@ -93,7 +94,7 @@ import server.profile_facts.{BuildFacts, start_settings}
 import std.build_info.{build_info}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{updater_restart_busy}
-import server.i18n.{log_anti_seed_cracker, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
+import server.i18n.{log_anti_seed_cracker, log_open_files_few, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
 import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
@@ -115,6 +116,7 @@ import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.profiler.{STEP_LOOP_END, STEP_SWEEP}
 import server.properties.{ServerProperties, load, new_secret, settled}
 import server.eula.{EULA_LINK, read_eula}
+import server.open_files.{FEW_FILES, raise_open_files}
 import server.options.{HELP, Options, parallel_regions, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
@@ -142,6 +144,7 @@ import std.io.{flush as io_flush, write as io_write}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
+import std.stacks.{thread_id}
 import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
 import std.time.{Instant, Timestamp}
@@ -720,6 +723,41 @@ fn flag(arguments: List<String>, name: String) -> String? {
 // check, which ask for it with `CALCITE_REGION_REPORT`.
 fn region_report(network: Network) -> String? {
     return if variable("CALCITE_REGION_REPORT") != none { network.live_actor_report() } else { none }
+}
+
+// The same report while the server runs, every `every` nanoseconds, with how long the ticks since
+// the last one took. A long run asks for it with more than 1 second in `CALCITE_REGION_REPORT`.
+struct RunningReport {
+    every: u64
+    next: u64
+    took: List<u64> = []
+}
+
+impl RunningReport {
+    fn asked(now: u64) -> RunningReport? {
+        let every = (u64.parse(variable("CALCITE_REGION_REPORT") ?? String()) ?? 0) * 1000000000
+        if every < 2000000000 {
+            return none
+        }
+        return some(RunningReport { every: every, next: now + every })
+    }
+
+    // Counts the tick that ended at `now` and took `took`, and gives the report if it's due.
+    fn tick(mut self, now: u64, took: u64, network: Network) -> String? {
+        self.took.push(took)
+        if now < self.next {
+            return none
+        }
+        self.next = now + self.every
+        self.took.sort()
+        let n = self.took.len()
+        let median = f64.nearest(self.took[n / 2]) / 1000000.0
+        let p99 = f64.nearest(self.took[n * 99 / 100]) / 1000000.0
+        let worst = f64.nearest(self.took[n - 1]) / 1000000.0
+        let times = "{n} ticks, median {median:.1} ms, p99 {p99:.1} ms, worst {worst:.1} ms"
+        self.took.clear()
+        return some("Region report: {times}, {network.live_actor_report() ?? "no live regions"}")
+    }
 }
 
 // A link replaying the input log at `path`, which fails if it can't be read or isn't one.
@@ -1887,21 +1925,43 @@ pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
         let loc = Locale.detect_system()
         match pack_plugin(folder.copy()) {
             ok((path, count, over)) => {
-                println(pack_done(loc, count, escaped(path)))
+                println(pack_done(loc, count, escaped_path(path)))
                 for limit in over {
                     eprintln(warning(loc, limit))
                 }
                 exit(0)
             },
             err(e) => {
-                eprintln(pack_failed(loc, escaped(folder), describe(loc, e)))
+                eprintln(pack_failed(loc, escaped_path(folder), describe(loc, e)))
                 exit(1)
             },
         }
     }
+    // A saved world drawn from above into a PNG, ending with status 1 if it can't be. It opens no
+    // log and starts no server (CAL-2496).
+    if arguments.contains("--render") {
+        let loc = Locale.detect_system()
+        let drawn = match read_job(loc, arguments, parts.vanilla) {
+            ok(job) => run_render(loc, job),
+            err(why) => {
+                eprintln(why)
+                exit(1)
+            },
+        }
+        for line in drawn.lines {
+            println(line)
+        }
+        if let why = drawn.failed {
+            eprintln(why)
+            exit(1)
+        }
+        exit(0)
+    }
     // With `crash-guard`, the process started supervises the server, which it starts as a
     // process of its own and starts again after a crash (CAL-1038).
     if supervises(arguments) {
+        // The supervisor has every player's connection too.
+        _ = raise_open_files()
         supervise(program_path(none), args())
     }
     let replaying = flag(arguments, "--replay")
@@ -2142,6 +2202,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     // Whether seed-protection is on (D2491).
     out.write("ServerMain", Level.Info, log_anti_seed_cracker(Locale.En, config.anti_seed_cracker), Look.Words(log_anti_seed_cracker(server_locale, config.anti_seed_cracker)))
+    // Java raises the limit on open files as it starts, so vanilla never has a low one (CAL-2887).
+    if let limit = raise_open_files() {
+        if limit < FEW_FILES and replaying == none {
+            out.write("ServerMain", Level.Warn, log_open_files_few(Locale.En, limit), Look.Words(log_open_files_few(server_locale, limit)))
+        }
+    }
     // A server its supervisor started again after a crash says so first (CAL-1038).
     if let report = flag(arguments, "--after-crash") {
         out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words(console_after_crash(server_locale, report.copy())))
@@ -2907,6 +2973,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     world.settings.chunk_send_boost = config.chunk_send_boost
     world.settings.chunk_send_batches = config.chunk_send_batches
     world.settings.player_chunk_loads = config.player_chunk_loads
+    world.settings.tnt_max_tick_time = config.tnt_max_tick_time
     world.settings.chunk_workers = config.chunk_workers
     // What the pools come to here, as a container's CPU limit leaves them (CAL-1746).
     let pools = thread_plan(config.chunk_workers)
@@ -3669,7 +3736,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if props.max_tick_time > 0 {
         let watch = Receiver<Watch>()
         watching = some(watch.sender())
-        _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
+        _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors(), server: thread_id(), notes: network.crash_notes() }) }
     }
     // The supervisor's hang guard asks, on a channel of its own, what the chunk generators are
     // working on before it kills a hung server, and a thread off the server's answers (CAL-1958).
@@ -3684,7 +3751,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         var to = cmds.sender()
         to.send(HangDiagCmd.Probes(network.gen_diags()))
         hang_diag = some(to)
-        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()) }
+        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()), server: thread_id(), notes: network.crash_notes() }
         hang_diag_waker_rx = some(wrx)
         if handoff_flag == none {
             _ = unsafe { Thread.spawn(r) }
@@ -4018,13 +4085,14 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     let start_now = unsafe { Instant.now() }.nanos_since(start)
     var next = start_now + network.tick_nanos()
     var overload = OverloadTracker.new(next)
+    var running_report = RunningReport.asked(start_now)
     var deadline: u64 = 0
     // The server thread's work since the last tick, and when the bar's next players and chunks
     // are due.
     var busy: u64 = 0
     var next_world: u64 = 0
-    // Where the watchdog's told the next tick's time, and when it's next told the server's
-    // details (CAL-507).
+    // Where the watchdog's told of each tick, and when it's next told the server's details
+    // (CAL-507).
     var watch = watchdog
     var last_watch_details = String()
     var hang_diag = hang_diag_in
@@ -4498,11 +4566,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     }
                 }
                 next += step
-                // `Watch.Next` is sent every tick, and `Watch.Details` only when its details
+                // `Watch.tick` is sent every tick, and `Watch.Details` only when its details
                 // change (CAL-507).
                 if let w = watch.take() {
                     var s = w
-                    s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    s.send(Watch.tick(now, next, network.tick_nanos()))
                     if now >= next_details {
                         let d = network.watchdog_details(true)
                         let packs = d.packs.copy() ?? String()
@@ -4545,6 +4613,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             }
                         }
                     }
+                    if watch != none or hang_diag != none {
+                        network.tell_load()
+                    }
                     next_details = now + 1000000000
                 }
                 network.tick(now, some((start, next)))
@@ -4556,6 +4627,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 network.lap(STEP_LOOP_END)
                 let done = unsafe { Instant.now() }.nanos_since(start)
                 network.tick_took(done - now)
+                if let r = mut running_report {
+                    if let report = r.tick(done, done - now, network) { info(mut out, report) }
+                }
                 if step == 0 {
                     network.end_tick_work(done)
                 }
@@ -4574,7 +4648,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 // The supervisor's hang guard hears the server ticks (CAL-1038), and the crash
                 // rig's directives are read.
                 restarter.beat(net, network)
-                restarter.crash_test(mut out)
+                restarter.crash_test(mut network, mut out)
                 // A stop typed into the console stops the server in the tick that runs it (D432).
                 if network.stopping() {
                     deadline = now + DRAIN_NS

@@ -365,6 +365,59 @@ fn main_deep_interruption_uses_the_same_retry_record() {
     assert(interrupted == "failed-jobs\n", "a newer run that skips its checks must not stop the retry")
 }
 
+// What a stack depth shard is repeated with after `first`, which fails, and the list of tests it's
+// given, if any.
+fn stack_retry(first: String) -> (String, String) {
+    let dir = temp_dir()!
+    let tool = "{dir}/ci-stack-depth"
+    write_text(tool.copy(), ##"
+#!/usr/bin/env bash
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    printf '%s\n' "$@" > "$RUNNER_TEMP/retry_args"
+    while [ $# -gt 0 ]; do
+        if [ "$1" = --only-file ] && [ -f "$2" ]; then cat "$2" > "$RUNNER_TEMP/retry_list"; fi
+        shift
+    done
+    echo "ok   src/test/flaky.calx (debug)"
+    exit 0
+fi
+touch "$RUNNER_TEMP/attempted"
+printf '%s\n' "$FIRST"
+exit 1
+"##)!
+    _ = Command.new("chmod").args(["+x", tool.copy()]).output()!
+    write_text("{dir}/retry_list", "")!
+    let deep: List<String> = ["--jobs", "4", "--shard", "2/4", "--reuse-c", "--prebuilt-suite", "/tmp/suite", "--plugin-fixtures-dir", "build/stack-bin/plugin-fixtures", "--only-file", "/tmp/original.txt"]
+    var cmd = Command.new("bash").args([".github/actions/retry-test-shard.sh", tool]).args(deep)
+    cmd = cmd.env("RUNNER_TEMP", dir.copy()).env("GITHUB_STEP_SUMMARY", "{dir}/summary").env("FIRST", first)
+    cmd = cmd.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", "1")
+    let out = cmd.output()!
+    assert(out.status.success(), "{out.text()}{out.error_text()}")
+    let given = (read_text("{dir}/retry_args")!!, read_text("{dir}/retry_list")!!)
+    remove_dir_all(dir)!
+    return given
+}
+
+@test
+fn stack_depth_shard_retries_only_failed_tests() {
+    let tests = "stack_depth: running the debug suite with the hooks\nok   src/test/stable.calx (debug)\nFAIL src/test/flaky.calx (debug): status 101\n1 passed, 1 failed, in 1583.6s"
+    let measured = "stable: linux 0.50 MiB, windows 5.53 MiB, room 2.47 MiB\ndeepest: stable, windows 5.53 MiB of the limit's 6.00 MiB\nstack_depth: some tests failed with the hooks; their stacks may be cut short"
+
+    let (given, list) = stack_retry("{tests}\n{measured}")
+    assert(list == "src/test/flaky.calx\n", "only the test that failed: {list}")
+    assert(given.contains("--shard\n1/1\n") and not given.contains("2/4") and not given.contains("/tmp/original.txt"), "unexpected retry args:\n{given}")
+    assert(given.contains("--reuse-c\n--prebuilt-suite\n/tmp/suite\n--plugin-fixtures-dir\nbuild/stack-bin/plugin-fixtures\n") and given.contains("--jobs\n4\n"), "what it works with stays:\n{given}")
+    assert(not given.contains("--no-"), "the tool has no such flags:\n{given}")
+
+    // A shard with a test over the limit fails again on all of it, as does one that never got as far
+    // as measuring the others.
+    for first in ["{tests}\n{measured}\nstack_depth: 1 over 6.00 MiB on Windows: split the biggest frames on their paths (CAL-1366)", String(tests)] {
+        let (all, _) = stack_retry(first)
+        assert(all.contains("--shard\n2/4\n") and all.contains("/tmp/original.txt"), "the whole shard again:\n{all}")
+    }
+}
+
 @test
 fn main_deep_waits_for_retry_before_opening_ci_red_main_issue() {
     let workflow = read_text(".github/workflows/rig-deep.yml")!!
