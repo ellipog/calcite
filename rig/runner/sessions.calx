@@ -15,8 +15,10 @@ module rig.runner.sessions
 // oracle/adapter.calx unpacks, with Mojang's EULA accepted in its scratch folder only. The
 // vanilla adapter's SessionDump reads both servers' packets with vanilla's codecs, and the
 // comparison lines them up a step at a time (rig/runner/sessiondiff.calx; rig/README.md,
-// "Protocol suites"). It exits with 1 if the login, configuration or status suite has a
-// difference no file in rig/differences/ explains, or what both saved differs.
+// "Protocol suites"). It exits with 1 if any packet has a difference no file in rig/differences/
+// explains, or what both saved differs, or a bot gave up before its last step. A batch, with
+// --per-config-dir or --done-file, is read by its lines, so there only the login, configuration and
+// status suites and what's saved beside the chunks count (CAL-2794).
 //
 // --compare-only reads and compares what the last run recorded, without starting either server.
 // --tape has the rig's agent write each draw of vanilla's levels' randoms to tape.txt in its
@@ -80,6 +82,9 @@ const BOT_SECONDS: i64 = 660
 const BOT_TIMED_OUT: str = " before its last step"
 /// The file in a side's folder that lists the scenarios whose bot timed out so (CAL-1225).
 const TIMED_OUT_FILE: str = "timed-out.txt"
+/// The last line of a run that isn't a batch where something it compared doesn't match, as the
+/// line before it is only about the gated suites or the last thing saved (CAL-2794).
+const DIFFERS: str = "This run doesn't match vanilla."
 
 /// Scenarios only the configurations that name them run: `watch`, where the bot joins and stays
 /// put a fixed number of game ticks, for a world that never goes quiet; `watch-late`, the same but
@@ -2735,8 +2740,6 @@ struct RecordDone {
 struct ConfigOutcome {
     config: String
     passed: bool
-    chunks_ok: bool
-    timed_out_empty: bool
     needs_fresh_retry: bool
     first_pass_file: String
     record_lines: List<String>
@@ -2821,8 +2824,6 @@ fn compare_one_item(item: RecordDone, dump_err: String?, single_config_run: bool
         return ConfigOutcome {
             config: item.config.copy(),
             passed: false,
-            chunks_ok: false,
-            timed_out_empty: true,
             needs_fresh_retry: false,
             first_pass_file: String(""),
             record_lines: record_lines,
@@ -2837,15 +2838,8 @@ fn compare_one_item(item: RecordDone, dump_err: String?, single_config_run: bool
     let report = sessiondiff.run(ctx.sessions_root.copy(), [item.config.copy()], one_scenarios, ctx.differences_dir.copy(), ctx.show, false)
     lines.extend(report.lines.copy())
     let (saved_ok, chunks_ok) = compare_config_saved(item.config.copy(), item.cfg.copy(), ctx.show, mut lines)
-    var has_open = false
-    for f in report.findings {
-        if f.covered_by.is_empty() {
-            has_open = true
-            break
-        }
-    }
-    let differed = not report.passed or not saved_ok or not chunks_ok or has_open or not report.timed_out.is_empty()
-    let needs_retry = item.used_cache and not item.retry_fresh and not ctx.fresh_vanilla and not ctx.first_pass and differed
+    let matched = report.matched() and saved_ok and chunks_ok
+    let needs_retry = item.used_cache and not item.retry_fresh and not ctx.fresh_vanilla and not ctx.first_pass and not matched
     if needs_retry {
         let first_name = if single_config_run and not ctx.per_config_mode { String("first-pass.txt") } else { "{item.config}-first-pass.txt" }
         let first_out = path.join(ctx.sessions_root.copy(), first_name)
@@ -2853,8 +2847,6 @@ fn compare_one_item(item: RecordDone, dump_err: String?, single_config_run: bool
         return ConfigOutcome {
             config: item.config.copy(),
             passed: false,
-            chunks_ok: false,
-            timed_out_empty: false,
             needs_fresh_retry: true,
             first_pass_file: first_out,
             record_lines: [],
@@ -2863,9 +2855,13 @@ fn compare_one_item(item: RecordDone, dump_err: String?, single_config_run: bool
             play_line: String(""),
         }
     }
-    let passed = report.passed and saved_ok
-    let timed_out_empty = report.timed_out.is_empty()
-    if (ctx.per_config_mode or single_config_run) and passed and chunks_ok and timed_out_empty and not ctx.keep {
+    // A batch is read by each configuration's lines, so there only the gated suites and what's
+    // saved fail it, and a folder goes though play differs. Any other run is taken by its exit
+    // code, so anything that differs fails it (CAL-2794).
+    let gated = report.passed and saved_ok
+    let passed = if ctx.per_config_mode { gated } else { matched }
+    let done_with = if ctx.per_config_mode { gated and chunks_ok and report.timed_out.is_empty() } else { matched }
+    if (ctx.per_config_mode or single_config_run) and done_with and not ctx.keep {
         let folder = path.join(ctx.sessions_root.copy(), item.config.copy())
         match remove_dir_all(folder.copy()) {
             ok => {},
@@ -2875,8 +2871,6 @@ fn compare_one_item(item: RecordDone, dump_err: String?, single_config_run: bool
     return ConfigOutcome {
         config: item.config.copy(),
         passed: passed,
-        chunks_ok: chunks_ok,
-        timed_out_empty: timed_out_empty,
         needs_fresh_retry: false,
         first_pass_file: String(""),
         record_lines: record_lines,
@@ -3300,17 +3294,18 @@ pub fn main() {
         }
         for c in ran {
             let cfg = all[c.copy()].copy()
-            if cfg.fixture != none { _ = compare_chunks(c.copy(), show, mut out) }
+            if cfg.fixture != none and not compare_chunks(c.copy(), show, mut out) { saved = false }
             if let area = cfg.entities_area {
-                if cfg.fixture == none { _ = compare_entities(c.copy(), area, show, mut out) }
+                if cfg.fixture == none and not compare_entities(c.copy(), area, show, mut out) { saved = false }
             }
-            if not cfg.end_chunks.is_empty() { _ = compare_end_chunks(c.copy(), cfg.copy(), show, mut out) }
-            if not cfg.order_chunks.is_empty() { _ = compare_block_entity_order(c.copy(), cfg, show, mut out) }
+            if not cfg.end_chunks.is_empty() and not compare_end_chunks(c.copy(), cfg.copy(), show, mut out) { saved = false }
+            if not cfg.order_chunks.is_empty() and not compare_block_entity_order(c.copy(), cfg, show, mut out) { saved = false }
         }
         for line in out {
             println(line)
         }
-        if not (report.passed and saved) {
+        if not (report.matched() and saved) {
+            println(DIFFERS)
             exit(1)
         }
         return
@@ -3371,6 +3366,8 @@ pub fn main() {
     var in_flight_dump = 0usize
     var pending_dump: List<RecordDone> = []
     var all_ok = unmade.is_empty()
+    // Whether the run's one configuration, not in a batch, was compared and differs.
+    var differs = false
     var stored_any_vanilla = false
     var recorded_ok = Set<String>()
     var outcomes_by_config = LinkedMap<String, ConfigOutcome>()
@@ -3436,8 +3433,6 @@ pub fn main() {
                         outcomes_by_config.insert(done.config.copy(), ConfigOutcome {
                             config: done.config.copy(),
                             passed: false,
-                            chunks_ok: false,
-                            timed_out_empty: true,
                             needs_fresh_retry: false,
                             first_pass_file: String(""),
                             record_lines: err_lines.copy(),
@@ -3475,6 +3470,7 @@ pub fn main() {
                         for line in outcome.lines {
                             println(line)
                         }
+                        differs = not outcome.passed
                     } else {
                         outcomes_by_config.insert(outcome.config.copy(), outcome.copy())
                     }
@@ -3498,6 +3494,9 @@ pub fn main() {
 
     if per_config_mode or single_config_run {
         tell_unmade(unmade)
+        if differs {
+            println(DIFFERS)
+        }
         if not all_ok {
             exit(1)
         }
@@ -3591,12 +3590,13 @@ pub fn main() {
         println(line)
     }
     tell_unmade(unmade)
-    if not (all_ok and report.passed and saved) {
+    if not (all_ok and report.matched() and saved and chunks) {
+        println(DIFFERS)
         exit(1)
     }
     // A run where everything matched leaves no folder behind, each 100 to 200 MB (CAL-600). One
     // whose bot timed out before its last step keeps it, to see why (CAL-1225).
-    if chunks and report.timed_out.is_empty() and not args.keep {
+    if not args.keep {
         for c in compare_ran {
             let folder = path.join(sessions_dir(), c.copy())
             match remove_dir_all(folder.copy()) {

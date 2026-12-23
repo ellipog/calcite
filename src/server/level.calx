@@ -3987,6 +3987,9 @@ pub struct Level {
     // The chunks that came to tick before the level had its block facts, as the spawn's do at
     // the server's start, in the order they came to, post-processed once it has them (D329).
     post_waiting: LinkedSet<i64> = LinkedSet<i64>()
+    // The chunks read with block entities before the level had its block facts, which it loads by
+    // their types once it's given them (CAL-2794).
+    block_entities_waiting: LinkedSet<i64> = LinkedSet<i64>()
     // The chunks that came to tick before the level had their light, which post-processing
     // reads, post-processed as it comes (D329).
     post_lit: LinkedSet<i64> = LinkedSet<i64>()
@@ -13574,6 +13577,16 @@ impl Level {
         // Made here and not with the first chunk's packet: a player a hot restart carried may be sent
         // none before they dig a hidden block free (D2624).
         _ = self.anti_xray()
+        // The block entities of the chunks that came before, in the order they came, before
+        // anything reads them (CAL-2794).
+        var unloaded = List<i64>()
+        for k in self.block_entities_waiting {
+            unloaded.push(k)
+        }
+        self.block_entities_waiting.clear()
+        for k in unloaded {
+            self.load_held_block_entities(k)
+        }
         // The points of interest of the chunks that came before, in the order they came.
         let came = self.poi_waiting.copy()
         self.poi_waiting.clear()
@@ -28641,7 +28654,10 @@ impl Level {
     fn load_block_entities(mut self, k: i64, saved: mut SavedChunk) -> JavaHashMap<BlockPos, Tag> {
         var waiting = JavaHashMap<BlockPos, Tag>()
         let some_env = self.env.copy()
-        let shared = some_env else return waiting
+        let shared = some_env else {
+            self.block_entities_waiting.insert(k)
+            return waiting
+        }
         let Env { facts: f, .. } = shared.value
         if self.block_entity_ids.is_empty() {
             self.block_entity_ids = block_entity_ids()
@@ -28706,6 +28722,45 @@ impl Level {
         }
         saved.rest = redone
         return waiting
+    }
+
+    // Loads the block entities of the chunk at `k`, which came before the level had its block
+    // facts, as `load_block_entities` would have as it came (CAL-2794). A chunk let go of since
+    // has none, and one read again is loaded once. A map a look has made of them since goes, made
+    // again from what they load as.
+    fn load_held_block_entities(mut self, k: i64) {
+        if not self.columns.rests.has_block_entities(k) {
+            return
+        }
+        var held: SavedChunk? = none
+        if let Body.Saved(s) = self.columns.slots.find(k) {
+            held = some(s.copy())
+        }
+        var saved = held else return
+        // One changed since is read as it is now: its slot has only a stand-in for it.
+        if let now = self.chunk_snapshot(unpacked(k)) {
+            saved.chunk = now
+        }
+        var rest = self.columns.rests.take(k) else return
+        let order = self.columns.save_orders.remove(k)
+        if let map = self.columns.block_entities.remove(k) {
+            rest = rest.with_block_entities(saved_in_order(map, order))
+        }
+        saved.rest = some(rest)
+        let waiting = self.load_block_entities(k, mut saved)
+        self.columns.clear_chunk_hoppers_held(k)
+        if let loaded = saved.rest.take() {
+            for t in loaded.block_entities() {
+                if let pos = place_of(t) {
+                    self.columns.set_held_hopper(k, pos, is_hopper_tag(t))
+                }
+            }
+            self.columns.rests.put(k, loaded)
+        }
+        self.columns.listeners.forget(k)
+        self.mark_terrain_dirty(k)
+        _ = self.packets.remove(k)
+        self.wait_to_promote(k, waiting)
     }
 
     // The block entities the generator left waiting in the chunk it made, `saved`, taken out of
