@@ -44,13 +44,13 @@ fn times(s: String, what: str) -> usize {
     return s.split(what).len() - 1
 }
 
-// What's saved of the entities of chunks 56 to 72, one after the other, in the region files of `folder`.
+// What's saved of the entities of chunks 56 to 76, one after the other, in the region files of `folder`.
 fn saved(folder: String) -> String {
     if not is_dir(folder.copy()) { return String() }
     var storage = RegionStorage.new(folder, false)
     var lines = List<Entry>()
     var out = String()
-    for x in 56..73 {
+    for x in 56..77 {
         if let t = storage.read(ChunkPos { x: x, z: 0 }, mut lines)! { out.push_str("chunk {x}: {t.to_snbt()}\n") }
     }
     storage.close()!
@@ -358,6 +358,82 @@ fn teleports(v: Vanilla, slow: bool) {
     c.stop()
     once(saved("{c.base}/world/dim0/entities"), [PIG, COW, "\"away\""], "stopped")
     println("ok {name}")
+}
+
+// A boat in the last chunk that's loaded has its rider over the border, in a chunk nobody asked for. The rider
+// is saved with the boat till that's killed, and then by itself in the chunk it's in (CAL-2977). Not `far`,
+// the next chunk is loaded too.
+fn dismounts(v: Vanilla, far: bool) {
+    var c = start(v, "dismounts-{far}", true)
+    let all: List<str> = [PIG, COW, "\"rider\""]
+    let edge = if far { 1008 } else { 976 }
+    // It sits 0.15 blocks before the boat's middle, to the east, which the boat has it do as it ticks.
+    c.run("summon oak_chest_boat 966.5 -60 4.5 \{Rotation:[-90f,0f],Tags:[\"boat\"],Passengers:[\{id:\"minecraft:item_display\",Tags:[\"rider\"]\}]\}")
+    c.rig.tick_n(2)
+    c.rig.console("tp @e[tag=boat] {edge - 1}.9 -60 4.5")
+    c.rig.tick_n(12)
+    // No selector finds the rider where the chunk isn't loaded, but the boat has it. Its saved place is the
+    // boat's, so where it is takes a distance.
+    let at = answer(mut c.rig, String("data get entity @e[tag=boat,limit=1] Pos[0]"))
+    let riding = answer(mut c.rig, "execute as @e[tag=boat] on passengers positioned {edge}.05 -59.8 4.5 if entity @s[distance=..0.1]")
+    assert(at.contains(" {edge - 1}.") and riding.contains("passed"), "the rider isn't alone over the border: {at} {riding}")
+    once(c.after_crash(), all, "riding")
+    if not far {
+        // Off and on again: each batch of the 10 seconds in which every chunk has its turn has it once.
+        c.run("ride @e[tag=rider,limit=1] dismount")
+        for i in 1..45 {
+            c.rig.tick_n(5)
+            once(c.after_crash(), all, "{i * 5} ticks after it got off")
+        }
+        c.run("ride @e[tag=rider,limit=1] mount @e[tag=boat,limit=1]")
+        for i in 1..45 {
+            c.rig.tick_n(5)
+            once(c.after_crash(), all, "{i * 5} ticks after it got on")
+        }
+    }
+    c.run("kill @e[tag=boat]")
+    c.rig.tick_n(12)
+    let found = c.after_crash()
+    once(found.copy(), all, "with the boat gone")
+    assert(times(found.split("chunk {edge / 16}: ")[1].copy(), "\"rider\"") == 1, "the rider isn't in chunk {edge / 16}: {found}")
+    c.stop()
+    once(saved("{c.base}/world/dim0/entities"), all, "stopped")
+    println("ok dismounts-{far}")
+}
+
+// An empty server pauses with a cow teleported into a chunk nobody asked for, 5 ticks before at the first and
+// none at the last, and then others while it's paused, with a save asked for after (CAL-2978).
+fn pauses(v: Vanilla) {
+    var c = start(v, String("pauses"), true)
+    for i in 0..10 { c.rig.console("summon cow {962 + i}.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{i}\"]\}") }
+    var before = 0
+    var during = 0
+    for i in 0..10 {
+        let hub = c.rig.join(String("Hub"))
+        c.rig.accept_pending(hub)
+        c.rig.server.set_pause_when_empty(1)
+        c.rig.tick_n(10)
+        c.rig.net.close(c.rig.clients[hub].conn)
+        c.rig.clients[hub].closed = true
+        while c.rig.server.players_online() > 0 { c.rig.tick() }
+        _ = c.rig.server.take_logs()
+        c.rig.tick_n(14 + i)
+        let paused = c.rig.server.take_logs().any(|e| e.message.contains("pausing"))
+        if paused { during += 1 } else { before += 1 }
+        let told = answer(mut c.rig, "tp @e[tag=cow{i}] {1060 + 16 * i}.5 -60 4.5")
+        assert(told.contains("Teleported"), "teleport {i}: {told}")
+        if paused { c.run("save-all") }
+        c.rig.tick_n(30)
+        let found = c.after_crash()
+        once(found.copy(), [PIG, COW], "teleport {i}, paused: {paused}")
+        let there = found.split("\"cow{i}\"").len() - 1
+        assert(there == 1, "teleport {i}, paused: {paused}: its cow is there {there} times:\n{found}")
+        assert(found.split("chunk {66 + i}: ")[1].split("\n")[0].contains("\"cow{i}\""), "cow {i} isn't in chunk {66 + i}: {found}")
+        c.rig.server.set_pause_when_empty(0)
+    }
+    assert(before >= 3 and during >= 3, "{before} teleports before a pause and {during} in one")
+    c.stop()
+    println("ok pauses")
 }
 
 // Nothing has loaded in the Nether since the start as the cow's teleported there.
@@ -673,7 +749,7 @@ pub fn main() {
     v.world.settings.entities_wait_ns = 5000000
     // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
     let only = variable("CALCITE_CAL1902_CASE") ?? String()
-    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
+    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
     if only.is_empty() or only == "unloads" { unloads(v) }
     if only.is_empty() or only == "saves" { saves(v) }
     if only.is_empty() or only == "moves" {
@@ -686,6 +762,11 @@ pub fn main() {
         teleports_away(v)
         teleports_each_tick(v)
     }
+    if only.is_empty() or only == "dismounts" {
+        dismounts(v, true)
+        dismounts(v, false)
+    }
+    if only.is_empty() or only == "pauses" { pauses(v) }
     if only.is_empty() or only == "leaves" { leaves(v) }
     if only.is_empty() or only == "stops" {
         stops(v, false)
