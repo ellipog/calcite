@@ -123,7 +123,7 @@ export const STORE_ZH: StoreDict = {
 		protect_mining: '可以阻止玩家挖掘方块',
 		action_audit: '读取谁更改了方块和物品，包括容器和物品栏中的内容，并可以阻止玩家挖掘',
 		udp_listen: '在网络端口上接收 UDP 消息并回复',
-		mine_from_origin: '玩家走远后继续替其挖掘，范围为距第一个方块 16 格以内',
+		mine_from_origin: '玩家走远后继续替其挖掘，范围为距第一个方块 16 格以内（可另设距离）',
 		mining_observer: '读取玩家挖掘的内容，以及反矿透在附近向其显示的内容',
 		visibility_control: '在一段时间内对某个玩家启用更严格的反矿透',
 	},

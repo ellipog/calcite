@@ -2314,8 +2314,9 @@ CALCITE_V1_IMPORT("player_ban_pardon") int32_t calcite_v1_player_ban_pardon(uint
  * The last successful direct survival break authorizes requests for up to 200 ticks. The server
  * checks the live player, world, region, reach, block and tool again before mining. A rejected
  * request never mines the block. With `mine_from_origin`, a target outside normal reach is also
- * eligible at most 16 blocks from the original harvest in three dimensions. Follow-up breaks never
- * move the center or renew the time limit. (ID 205)
+ * eligible at most 16 blocks from the original harvest in three dimensions, or as far as the
+ * operator set for the plugin. Follow-up breaks never move the center or renew the time limit. (ID
+ * 205)
  */
 CALCITE_V1_IMPORT("try_break_as_player") int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
 /* Claims exclusive raw-frame translation for the current connection during its handshake packet
