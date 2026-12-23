@@ -10468,7 +10468,10 @@ pub struct Network {
     next_keep: i64 = 0
     keeper_details_key: String = String()
     keeper_levels_sent: usize = 0
-    keeper_functions_sent: usize = 0
+    // `functions_changed` as the crash keeper was last told the functions (CAL-2975), and how many
+    // saving threads there were when it was last told of those (CAL-2974).
+    keeper_functions_sent: u64 = 0
+    keeper_threads_seen: usize = 0
     keeper_flushers_sent: Set<String> = Set<String>()
     // What it was last told the server has to do, and how many light threads each level had then
     // (CAL-2903).
@@ -10664,6 +10667,9 @@ pub struct Network {
     // `#minecraft:load` are still to run, `postReload` (D567).
     functions_read: bool = false
     functions: List<Function> = List<Function>()
+    // Counts each change of `functions`, a reload's or a macro's, as a place in it is then another
+    // function's (CAL-2975).
+    functions_changed: u64 = 0
     // How many of `functions` are the world's; those past them are made from macro functions
     // for the queue running, and let go once it's done (D568).
     functions_loaded: usize = 0
@@ -16040,15 +16046,25 @@ impl Network {
     }
 
     /// What asks each started dimension's generator what it's working on, by the dimension's
-    /// name, for the watchdog's and the hang guard's reports (CAL-1958). The server thread builds
-    /// it once a second, a handle a dimension, and hands it on only when the number changed; the
-    /// generators are asked off the server thread.
+    /// name, for the watchdog's and the hang guard's reports (CAL-1958). The server thread hands
+    /// them on when `generating` isn't what it was; the generators are asked off the server thread.
     pub fn gen_diags(self) -> List<(String, GenDiag)> {
         var out = List<(String, GenDiag)>()
         for d in 0..self.levels.len() {
             if let probe = self.levels[d].gen_diag() {
                 out.push((self.world.dims[d].id.to_string(), probe))
             }
+        }
+        return out
+    }
+
+    /// The places of the dimensions whose generators are started, those `gen_diags` has. A world's
+    /// place isn't used again once it's unloaded, so it says which generator it is, where their
+    /// number doesn't: one can start as another ends (CAL-2973).
+    pub fn generating(self) -> List<usize> {
+        var out = List<usize>()
+        for d in 0..self.levels.len() {
+            if self.levels[d].gen_diag() != none { out.push(d) }
         }
         return out
     }
@@ -16072,6 +16088,7 @@ impl Network {
         self.keeper_details_key = String()
         self.keeper_levels_sent = 0
         self.keeper_functions_sent = 0
+        self.keeper_threads_seen = 0
         self.keeper_flushers_sent.clear()
         self.keeper_load = ServerLoad()
         self.keeper_lights_sent = List<usize>()
@@ -16079,14 +16096,21 @@ impl Network {
 
     /// Tells the crash keeper, every 5 seconds, what its report would say of the server, the levels
     /// and functions its frames of context name by place, and how to ask each saving thread to
-    /// finish what it was handed, those started since too (CAL-1044). Unchanged snapshots and
-    /// already-registered flushers are skipped so the keeper thread sleeps when idle.
+    /// finish what it was handed, those started since too (CAL-1044). It's told at once when a
+    /// saving thread has started, so a crash right after doesn't leave out what the thread was
+    /// handed (CAL-2974). Unchanged snapshots and already-registered flushers are skipped so the
+    /// keeper thread sleeps when idle.
     pub fn tell_keeper(mut self) {
-        if self.clock.unix_ms < self.next_keep {
+        if self.keeper == none {
+            return
+        }
+        let threads = self.saving_threads()
+        if self.clock.unix_ms < self.next_keep and threads == self.keeper_threads_seen {
             return
         }
         let held = self.keeper.take() else return
         var to = held
+        self.keeper_threads_seen = threads
         self.next_keep = self.clock.unix_ms + 5000
         let details = self.watchdog_details()
         let packs = details.packs.copy() ?? String()
@@ -16136,12 +16160,12 @@ impl Network {
             self.keeper_levels_sent = self.levels.len()
             to.send(Keep.Levels(levels))
         }
-        if details_changed or self.functions.len() != self.keeper_functions_sent {
+        if details_changed or self.functions_changed != self.keeper_functions_sent {
             var functions = List<String>()
             for f in self.functions {
                 functions.push(f.id.to_string())
             }
-            self.keeper_functions_sent = self.functions.len()
+            self.keeper_functions_sent = self.functions_changed
             to.send(Keep.Functions(functions))
         }
         if let s = self.saving {
@@ -16157,9 +16181,30 @@ impl Network {
         self.keeper = some(to)
     }
 
+    // How many threads that save there are now, those `tell_keeper` tells of.
+    fn saving_threads(self) -> usize {
+        var n: usize = if self.saving == none { 0 } else { 1 }
+        for d in 0..self.levels.len() {
+            let (chunks, pois) = self.levels[d].flushers()
+            if chunks != none { n += 1 }
+            if pois != none { n += 1 }
+            if d < self.entities.len() {
+                if let held = self.entities[d] {
+                    let es = held.value else panic("empty es")
+                    if let j = es.jobs {
+                        if j.flusher() != none { n += 1 }
+                    }
+                }
+            }
+        }
+        return n
+    }
+
     // Has the crash keeper drop the threads that saved the world at `d`, which have ended, so it
     // doesn't wait for them, and is told the new ones of a world loaded by the same name (CAL-2928).
     fn keeper_forget(mut self, d: usize) {
+        // Another world's may start before it's next told, and make as many again.
+        self.next_keep = 0
         let held = self.keeper.take() else return
         var to = held
         let (chunks, pois, entities) = saving_names(self.world.dims[d].id.to_string())
@@ -126138,6 +126183,7 @@ impl Network {
     // first, `postReload`.
     fn read_functions(mut self) {
         self.functions_read = true
+        self.functions_changed += 1
         self.library_base = self.functions.len()
         // The commands read again, each item they make with predicates of its own (CAL-612), and
         // each loot table and item modifier they give whole (CAL-665).
@@ -126297,6 +126343,7 @@ impl Network {
             kept.push(self.functions[f].copy())
         }
         self.functions = kept
+        self.functions_changed += 1
         self.functions_loaded = self.functions.len()
         self.library_base = 0
         for i in 0..self.ticking.len() {
@@ -130177,6 +130224,7 @@ impl Network {
             }
             if let instance = made {
                 self.functions.push(instance.copy())
+                self.functions_changed += 1
                 called = self.functions.len() - 1
             }
         }
