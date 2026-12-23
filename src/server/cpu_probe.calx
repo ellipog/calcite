@@ -3,11 +3,13 @@
 /// the process and how often the kernel throttled it, from that cgroup's `cpu.max` and `cpu.stat`
 /// (v2) or `cpu.cfs_quota_us` and `cpu.stat` (v1); and the time a virtual machine's host took from
 /// it, from `/proc/stat`. What can't be read is `none`, as it all is elsewhere. A reading is a file
-/// read of a few microseconds, or some tens for `/proc/stat`, so it's taken only while profiling.
+/// read of a few microseconds, or some tens for `/proc/stat`, so it's taken only while profiling, and
+/// a thread's times where a plugin call may have been held back (`plugin.thread_clock`).
 module server.cpu_probe
 
 import std.env.{os, variable}
-import std.fs.{exists, open_read, read_text}
+import std.fs.{exists, list, open_read, read_text}
+import std.process.{uptime_ns}
 
 /// What `/proc/stat` counts time by, in microseconds.
 pub const STEAL_STEP_US: u64 = 10000
@@ -110,6 +112,32 @@ pub fn thread_sched() -> ThreadSched? {
     return sched_in(text)
 }
 
+/// The scheduler times so far of the thread `tid` of this process, `none` where the system can't say.
+pub fn sched_of(tid: i32) -> ThreadSched? {
+    if not probes() {
+        return none
+    }
+    let text = read_small("/proc/self/task/{tid}/schedstat") else return none
+    return sched_in(text)
+}
+
+/// Whether the thread `tid` of this process could run now: it's on a processor or in line for one.
+/// False where the system can't say.
+pub fn thread_ready(tid: i32) -> bool {
+    if not probes() {
+        return false
+    }
+    let text = read_small("/proc/self/task/{tid}/stat") else return false
+    return ready_in(text)
+}
+
+/// Whether `text`, a thread's `stat`, has it as one that could run. Its state comes after its name,
+/// which is in brackets and can have brackets of its own.
+pub fn ready_in(text: String) -> bool {
+    let end = text.find_last(") ") else return false
+    return text[end + 2..].starts_with("R")
+}
+
 /// The times in `text`, a thread's `schedstat`. A kernel that doesn't count them writes zeros, which
 /// a thread that runs never has.
 pub fn sched_in(text: String) -> ThreadSched? {
@@ -120,6 +148,54 @@ pub fn sched_in(text: String) -> ThreadSched? {
     let run = u64.parse(parts[0].copy()) ?? 0
     let wait = u64.parse(parts[1].copy()) else return none
     return if run > 0 { some(ThreadSched { run_ns: run, wait_ns: wait }) } else { none }
+}
+
+/// One of the process's threads: the number the system has it by, its name, at most 15 bytes, and its
+/// scheduler times so far.
+pub struct ThreadTimes {
+    pub id: u32
+    pub name: String
+    pub sched: ThreadSched
+    /// How long it has been there, where that was asked for and the system says, `thread_age`.
+    pub age_ns: u64? = none
+}
+
+/// Each of the process's threads as it is now, none where the system can't say. Two small files are read
+/// for each.
+pub fn process_threads() -> List<ThreadTimes> {
+    return if probes() { threads_in(String("/proc/self/task")) } else { List<ThreadTimes>() }
+}
+
+/// The threads in `folder`, a process's `task`. One that ends as they're read is left out, and so is one
+/// that hasn't run.
+pub fn threads_in(folder: String) -> List<ThreadTimes> {
+    var out = List<ThreadTimes>()
+    let ok(ids) = list(folder.copy()) else return out
+    for id in ids {
+        let n = u32.parse(id.copy()) else continue
+        let sched = sched_in(read_small("{folder}/{id}/schedstat") ?? String()) else continue
+        let name = read_small("{folder}/{id}/comm") else continue
+        out.push(ThreadTimes { id: n, name: name.trim_suffix("\n").copy(), sched: sched })
+    }
+    return out
+}
+
+/// How long the process's thread `id` has been there, none where the system can't say.
+pub fn thread_age(id: u32) -> u64? {
+    let text = read_small("/proc/self/task/{id}/stat") else return none
+    let started = started_in(text) else return none
+    return some(unsafe { uptime_ns() }.saturating_sub(started))
+}
+
+/// When a thread started, in nanoseconds since the machine did, in `text`, its `stat`: the 22nd
+/// field, in hundredths of a second. The second is its name in brackets, which may have spaces and
+/// brackets in it.
+pub fn started_in(text: String) -> u64? {
+    let end = text.find_last(")") else return none
+    let fields = text[end + 1..].split_whitespace()
+    if fields.len() < 20 { return none }
+    let hundredths = u64.parse(fields[19].copy()) else return none
+    return some(hundredths * STEAL_STEP_US * 1000)
 }
 
 /// The microseconds the host of this virtual machine ran something else while its processors had

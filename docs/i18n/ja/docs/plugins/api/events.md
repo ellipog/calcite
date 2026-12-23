@@ -182,7 +182,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | コマンドを送ったプレイヤー。コンソールからの場合は省略されます。 省略できます。 |
-| `command` | `str` | はい | コマンド。先頭の `/` は含みません。 |
+| `command` | `str` | はい | コマンド。プレイヤーが入力する先頭の `/` は含みません。`/` で始まるように変更したものは、`//set` のようにその名前のコマンドがプラグインにある場合だけ実行され、なければ破棄されます。 |
 
 ## player_interact_block
 

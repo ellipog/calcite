@@ -28,10 +28,8 @@ docker stop -t 60 calcite
 | Tag | What it is |
 | --- | --- |
 | `nightly` | Follows the newest published nightly from `main` |
-| `nightly-2026-12-13`, `nightly-2026-12-11.2` | A particular Calcite release |
-| `sha-<commit>` | The build of one Calcite commit, by its first 7 hex digits, such as `sha-5bd20d2` |
-| `26.3` | Follows the newest published build of a maintenance branch, for an older Minecraft version |
-| `26.3-2026-12-13` | One release of a maintenance branch |
+| `nightly-2026-12-13`, `nightly-2026-12-17` | A particular Calcite release |
+| `sha-<commit>` | The build of one Calcite commit, by its first 7 hex digits, such as `sha-fb7e603` |
 
 On x86-64 hosts without x86-64-v3 support (including AVX2), use `ghcr.io/ellipog/calcite:nightly-legacy` or a dated tag such as `nightly-2026-12-16-legacy`. The `-legacy` variants are AMD64-only and are available only for releases with a Legacy (`x86-64-v2`) archive.
 

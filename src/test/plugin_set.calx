@@ -6,6 +6,7 @@ module test.plugin_set
 
 import plugin.bundle.{native_ext, read_bundle}
 import plugin.capabilities.{Budgets, Policy}
+import plugin.local_sql.{Database, use_wal}
 import plugin.manifest.{Manifest}
 import server.plugin_set.{
     InstallProblem, PluginPaths, RECORD, RESTORE_PENDING, Release, RemoveProblem, Restored, RestoreProblem, SetProblem,
@@ -253,6 +254,31 @@ fn snapshots() {
     let s = snapshot(only, join(bare.copy(), "backups/s"))!
     check(s.files == 1 and not exists(join(s.dir, "plugins-data")), "a snapshot of plugins/ alone")
     remove_dir_all(bare)!
+    remove_dir_all(f.root)!
+}
+
+// A database a plugin is writing, with a write-ahead log. SQLite locks the log's index meanwhile,
+// and makes it anew where it's missing.
+fn snapshots_an_open_database() {
+    let f = fixture()
+    let folder = join(f.paths.plugins.copy(), "homes")
+    let file = join(folder.copy(), "plugin.sqlite")
+    make_dir_all(join(folder.copy(), "files"))!
+    write_text(join(folder, "files/plugin.sqlite-shm"), "a file of the plugin's own")!
+    use_wal(file.copy())!
+    let db = Database.open(file.copy())!
+    for sql in ["CREATE TABLE t(n)", "INSERT INTO t VALUES (1)", "BEGIN", "INSERT INTO t VALUES (2)"] { _ = db.query(String(sql), [], Receiver<bool>(), 4096)! }
+    check(exists("{file}-shm"), "the log has no index")
+    let snap = snapshot(f.paths.copy(), join(f.backups.copy(), "open"))!
+    _ = db.query(String("COMMIT"), [], Receiver<bool>(), 4096)!
+    db.close()
+    let copy = join(snap.dir, "plugins/homes/plugin.sqlite")
+    check(exists("{copy}-wal") and not exists("{copy}-shm"), "the log without its index")
+    check(exists(join(snap.dir, "plugins/homes/files/plugin.sqlite-shm")), "a file of the plugin's own by that name")
+    let kept = Database.open(copy)!
+    let rows = kept.query(String("SELECT n FROM t"), [], Receiver<bool>(), 4096)!
+    check(rows.len() == 1, "what was committed: {rows.len()} rows")
+    kept.close()
     remove_dir_all(f.root)!
 }
 
@@ -911,6 +937,7 @@ fn marks() {
 pub fn main() {
     no_plugins()
     snapshots()
+    snapshots_an_open_database()
     install_refusals()
     install_does_not_grant_owner_capabilities()
     installs_and_rolls_back()

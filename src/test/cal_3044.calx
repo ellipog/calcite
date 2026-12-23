@@ -1,0 +1,127 @@
+/// Checks that what a chunk's entities save is there again after a stop and a start where the chunk
+/// loads before the first tick, as a level only knows its blocks from that tick on (CAL-3044): every
+/// type of entity, lit TNT and a falling block with the blocks they show, and a trident with its
+/// loyalty. Where they can't be read, the log says so and the save keeps them.
+module test.cal_3044
+
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, stopped}
+
+fn served(v: Vanilla, folder: String, now: u64, wipe: bool) -> Rig {
+    let net = Net.new()!
+    let server = open_server(v, net, RsaKey.generate(1024), "{WORLDS}/{folder}", wipe)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+    // Before any tick, as a chunk's saved ticket loads it.
+    rig.console("forceload add 0 0 127 127")
+    return rig
+}
+
+fn there(rig: mut Rig, kind: String) -> bool {
+    return answer(mut rig, "execute if entity @e[type={kind}]").contains("passed")
+}
+
+// TNT that shows gold, a falling block of gravel, a thrown trident and a cow: the type, what it's
+// summoned with, and a field of its data with what's in it.
+fn kept() -> List<(String, String, String, String)> {
+    return [
+        (String("tnt"), "NoGravity:1b,fuse:4000,block_state:\"minecraft:gold_block\"", String("block_state"), String("minecraft:gold_block")),
+        (String("falling_block"), "BlockState:\"minecraft:gravel\",NoGravity:1b,Time:1", String("BlockState"), String("minecraft:gravel")),
+        (String("trident"), "NoGravity:1b,DealtDamage:1b,pickup:1b,Owner:[I;0,0,0,7],item:\{id:\"minecraft:trident\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:loyalty\":3\}\}\}", String("item.id"), String("minecraft:trident")),
+        (String("cow"), String("NoAI:1b"), String("NoAI"), String("1b")),
+    ]
+}
+
+fn put(rig: mut Rig) {
+    for (i, (kind, data, _, _)) in kept().enumerate() {
+        let made = answer(mut rig, "summon {kind} {i * 4 + 3}.5 -50 3.5 \{{data}\}")
+        assert(made.starts_with("Summoned"), "no {kind}: {made}")
+    }
+    rig.tick_n(3)
+}
+
+fn shown(rig: mut Rig) {
+    for (kind, _, field, want) in kept() {
+        assert(there(mut rig, kind.copy()), "the {kind} didn't come back")
+        let got = answer(mut rig, "data get entity @e[type={kind},limit=1] {field}")
+        assert(got.contains(want), "the {kind} shows {got}")
+    }
+}
+
+// Every type there's one of as the server stops is there once it's started, but the two of them that
+// vanilla doesn't save.
+fn all_types(v: Vanilla) {
+    var rig = served(v, String("cal-3044-types"), 0, true)
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule mob_griefing false")
+    rig.tick_n(10)
+    let builtin = v.registries.value.find_builtin(String("entity_type")) ?? panic("no entity types")
+    let types = v.registries.value.builtin[builtin].entries.map(|e| e.to_string())
+    for (i, kind) in types.enumerate() {
+        _ = answer(mut rig, "summon {kind} {i % 16 * 8 + 4}.5 -{40 - i % 3 * 10} {i / 16 * 8 + 4}.5 \{NoAI:1b,NoGravity:1b,Invulnerable:1b,PersistenceRequired:1b,Silent:1b\}")
+    }
+    rig.tick()
+    var held = List<String>()
+    for kind in types { if there(mut rig, kind.copy()) { held.push(kind.copy()) } }
+    // A player and a bobber can't be summoned, and an empty item, a rocket and an item spawner go at once.
+    assert(held.len() + 5 == types.len(), "{held.len()} of {types.len()} types are there")
+    _ = rig.server.take_logs()
+    stopped(mut rig)
+
+    var again = served(v, String("cal-3044-types"), rig.now, false)
+    again.tick_n(5)
+    var gone = List<String>()
+    for kind in held { if not there(mut again, kind.copy()) { gone.push(kind.copy()) } }
+    assert(gone == [String("minecraft:leash_knot"), String("minecraft:lightning_bolt")], "gone after a start: {gone.join(", ")}")
+    let logged = again.server.take_logs().map(|e| e.message.copy())
+    assert(not logged.any(|m| m.contains("Couldn't read these entities")), logged.join("; "))
+    stopped(mut again)
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    var first = served(v, String("cal-3044"), 0, true)
+    first.tick_n(10)
+    put(mut first)
+    stopped(mut first)
+
+    var again = served(v, String("cal-3044"), first.now, false)
+    again.tick_n(5)
+    shown(mut again)
+    // The trident's owner is a pig that comes now, and it goes back to it.
+    let was = answer(mut again, String("data get entity @e[type=trident,limit=1] Pos"))
+    again.console("summon pig 11.5 -50 15.5 \{NoAI:1b,NoGravity:1b,UUID:[I;0,0,0,7]\}")
+    again.tick_n(4)
+    let now = answer(mut again, String("data get entity @e[type=trident,limit=1] Pos"))
+    assert(now.contains("d, ") and now != was, "the trident stays where it was: {was}, {now}")
+    stopped(mut again)
+
+    all_types(v)
+
+    // A server that never knows its blocks leaves them out, says so once for the chunk, and saves them
+    // as they were.
+    var made = served(v, String("cal-3044-kept"), 0, true)
+    made.tick_n(10)
+    put(mut made)
+    stopped(mut made)
+    let source = v.world.natural_source.take()
+    let ready = v.world.natural.take()
+    var without = served(v, String("cal-3044-kept"), made.now, false)
+    without.tick_n(5)
+    let logged = without.server.take_logs().map(|e| e.message.copy())
+    let told = logged.filter(|m| m.starts_with("Couldn't read these entities of the chunk at 0, 0 in minecraft:overworld: "))
+    assert(told.len() == 1, "told {told.len()} times: {logged.join("; ")}")
+    for kind in ["tnt", "falling_block", "cow"] {
+        assert(told[0].contains("1 minecraft:{kind}"), "the {kind} isn't told of: {told[0]}")
+        assert(not there(mut without, String(kind)), "the {kind} is there")
+    }
+    stopped(mut without)
+    v.world.natural_source = source
+    v.world.natural = ready
+    var after = served(v, String("cal-3044-kept"), without.now, false)
+    after.tick_n(5)
+    shown(mut after)
+    stopped(mut after)
+    println("ok")
+}

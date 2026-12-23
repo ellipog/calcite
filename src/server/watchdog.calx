@@ -1,27 +1,47 @@
 /// The server's watchdog, vanilla's `ServerWatchdog`, which `max-tick-time` turns on: a thread of
-/// its own that watches when the next tick is due, and once a tick has run `max-tick-time`
-/// milliseconds past that, says so, writes a crash report to `crash-reports/`, prints it, and
-/// ends the server with status 1.
+/// its own that's told of each tick as it starts, and once one has run `max-tick-time` milliseconds
+/// too long, says so, writes a crash report to `crash-reports/`, prints it, and ends the server
+/// with status 1. A server that's behind but still ticks goes on (CAL-2875). The report says which
+/// calls the server thread was in, what every other thread was doing and what the server had to do
+/// (`server.stuck`, CAL-2903).
 module server.watchdog
 
 import java.text.{format_fixed}
 import server.chunk_jobs.{GenDiag, GenSeqDiag, IoDiag}
 import server.crash.{CrashReport, ReportKind, ServerNow, crash_file, system_details}
+import server.crash_keeper.{Keep}
 import server.i18n.{log_watchdog_stop}
 import server.log.{Level, Log, Look}
+import server.stuck.{FACTS, LOOKS, Looked, QUEUES, QueueAsks, SERVER_THREAD, THREAD_DUMP, calcite_details, kept_now, part_line, places_part, said_line}
+import std.build.{build_id}
+import std.fs.{absolute}
 import std.net.{Conn, Event, Net, Waker}
 import std.process.{exit}
+import std.stacks.{exit_in, prepare}
 import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
-import std.time.{Instant, Timestamp}
+import std.time.{DateTime, Instant, Timestamp}
+import storage.world.{replace_file}
 
 /// The thread vanilla's watchdog runs on.
 pub const WATCHDOG_THREAD: str = "Server Watchdog"
 
+/// How long the watchdog has to make its report, in milliseconds. What the server is stuck on can
+/// stop the report too, such as a lock on memory, so the program ends then whatever its threads
+/// do, with the stacks the last look found written to standard error.
+pub const REPORT_MS: u32 = 30000
+
+// How long the watchdog's first look at every thread has, and each further one at the server's, in
+// milliseconds, and the responder's, which the supervisor gives a second for all it says.
+const LOOK_MS: u64 = 1000
+const AGAIN_MS: u64 = 500
+const PROBE_LOOK_MS: u64 = 200
+const PROBE_AGAIN_MS: u64 = 100
+
 /// What the server's thread tells the watchdog.
 pub enum Watch {
-    /// When the next tick is due, in nanoseconds since the server's start, and how long a tick
-    /// is, in milliseconds, `millisecondsPerTick`.
+    /// What `max-tick-time` counts from, in nanoseconds since the server's start, and how long a
+    /// tick is, in milliseconds, `millisecondsPerTick`. A tick's is `Watch.tick`.
     Next(u64, f32)
     /// What the crash report says of the server now (CAL-958, CAL-1131).
     Details(ServerNow)
@@ -32,6 +52,18 @@ pub enum Watch {
     Pause
     /// The server's stopping, so the watchdog ends, as vanilla's does once it isn't running.
     Stop
+}
+
+impl Watch {
+    /// For a tick that starts at `now`, with the next due at `next` and `tick_nanos` a tick.
+    ///
+    /// `max-tick-time` counts from when the next tick is due, as in vanilla, but never from before
+    /// this one started. Where every tick takes too long, `next` falls further behind with each, so
+    /// vanilla's watchdog stops a server that's 60 seconds behind even if no tick took a second.
+    /// Here only "Can't keep up!" tells of that (CAL-2875).
+    pub fn tick(now: u64, next: u64, tick_nanos: u64) -> Watch {
+        return Watch.Next(if next > now { next } else { now }, f32.nearest(tick_nanos) / 1000000.0f32)
+    }
 }
 
 /// How long the watchdog and the hang guard's responder wait for all generator and IO replies.
@@ -142,16 +174,29 @@ pub enum HangDiagCmd {
 /// `GEN_DIAG_MS` is up, a line `gen N` says what it's working on, then `end N` says that's all.
 /// It waits in its poll till then. The channel's socket is never closed here: a hot restart hands
 /// it on to the next process.
+///
+/// The server thread's calls go before all of that, as places in the build's files, which takes no
+/// time, and after it what that thread was working on and what the server had to do. Naming calls
+/// reads the build's line tables, which takes the longest, on a loaded machine perhaps longer than
+/// the supervisor waits, so what has names comes last: the server thread's calls, then every other
+/// thread's (`server.stuck.HangAnswer`, CAL-2903).
 pub struct HangResponder {
     pub channel: i64
     pub cmds: Receiver<HangDiagCmd>
     pub waker_out: Sender<Waker>? = none
+    /// The server thread's number, `std.stacks.thread_id`, 0 for none to look at.
+    pub server: u64 = 0
+    /// The crash keeper's queue, which knows what the server had to do.
+    pub notes: Sender<Keep>? = none
 }
 
 impl Task for HangResponder {
     fn run(own self) {
         thread_name("Hang diag")
-        let HangResponder { channel: channel, cmds: rx, waker_out: waker_out } = self
+        let HangResponder { channel: channel, cmds: rx, waker_out: waker_out, server: server, notes: notes } = self
+        if server != 0 {
+            unsafe { prepare() }
+        }
         var cmds = rx
         let net = match Net.new() {
             ok(n) => n,
@@ -211,7 +256,7 @@ impl Task for HangResponder {
                 let line = decode_lossy(buf, 0, at)
                 buf = buf[at + 1..]
                 if line.starts_with("probe ") {
-                    answer(net, conn, line[6..], probes)
+                    answer(net, conn, line[6..], probes, server, notes)
                 }
             }
             // Only probes come on it: more than a line's worth short of an end is let go.
@@ -227,14 +272,50 @@ impl Task for HangResponder {
     }
 }
 
-// Answers the probe `id`: a line for each of `probes` as its generator answers, then the end.
-fn answer(net: Net, conn: Conn, id: String, probes: List<(String, GenDiag)>) {
+// Answers the probe `id`: the server thread's calls as places, a line for each of `probes` as its
+// generator answers, what that thread was working on and what the server had to do, the calls by
+// name, then the end.
+fn answer(net: Net, conn: Conn, id: String, probes: List<(String, GenDiag)>, server: u64, notes: Sender<Keep>?) {
     var asks = GenAsks.new(probes, GEN_DIAG_MS)
-    while let (dim, said) = asks.next() {
-        net.write(conn, "gen {id}\u{1F}{dim}\u{1F}{said}\n".to_bytes())
-        net.flush()
+    var looked = Looked.now(server, PROBE_LOOK_MS)
+    if not looked.server.is_empty() {
+        tell(net, conn, said_line("places", id, [build_id(), looked.server_places()]))
     }
-    net.write(conn, "end {id}\n".to_bytes())
+    let kept = kept_now(notes, GEN_DIAG_MS)
+    var queues = QueueAsks.new(kept)
+    for _ in 1..LOOKS {
+        looked.again(PROBE_AGAIN_MS)
+    }
+    while let (dim, said) = asks.next() {
+        tell(net, conn, "gen {id}\u{1F}{dim}\u{1F}{said}\n")
+    }
+    if server != 0 {
+        let ran = looked.ran(kept)
+        if let (title, details) = ran.category {
+            tell(net, conn, part_line(id, title, details))
+        }
+        if let l = ran.level {
+            tell(net, conn, part_line(id, String("Affected level"), [(String("Level dimension"), l.name.copy())]))
+        }
+        tell(net, conn, part_line(id, String(SERVER_THREAD), looked.server_details()))
+        let queued = queues.details(GEN_DIAG_MS)
+        if not queued.is_empty() {
+            tell(net, conn, part_line(id, String(QUEUES), queued))
+        }
+        tell(net, conn, part_line(id, String(FACTS), calcite_details(kept, looked.threads())))
+        let named = looked.server_traces()
+        let calls = looked.server_trace(named)
+        tell(net, conn, said_line("trace", id, [calls.copy()]))
+        tell(net, conn, part_line(id, String(SERVER_THREAD), looked.server_looks(named)))
+        for entry in looked.dump(calls) {
+            net.write(conn, said_line("thread", id, [entry.copy()]).to_bytes())
+        }
+    }
+    tell(net, conn, "end {id}\n")
+}
+
+fn tell(net: Net, conn: Conn, line: String) {
+    net.write(conn, line.to_bytes())
     net.flush()
 }
 
@@ -255,16 +336,25 @@ pub struct Watchdog {
     pub before_players: List<(String, String)>
     pub after_players: List<(String, String)>
     pub processors: u32
+    /// The server thread's number, `std.stacks.thread_id`, 0 for none to look at.
+    pub server: u64 = 0
+    /// The crash keeper's queue, which knows what the server had to do.
+    pub notes: Sender<Keep>? = none
+    pub report_ms: u32 = REPORT_MS
 }
 
 impl Task for Watchdog {
     fn run(own self) {
         thread_name("Server Watchdog")
+        if self.server != 0 {
+            unsafe { prepare() }
+        }
         var watch = self.watch
         var out = self.out
         // At most about 292 years, past which the nanoseconds wouldn't fit.
         let max: u64 = if self.max_ms >= 9000000000000 { 9000000000000000000 } else { u64.wrap(self.max_ms) * 1000000 }
-        var next = unsafe { Instant.now() }.nanos_since(self.start)
+        // What the time of the tick that runs counts from.
+        var from = unsafe { Instant.now() }.nanos_since(self.start)
         var ms_per_tick = 50.0f32
         var server = ServerNow()
         var probes = List<(String, GenDiag)>()
@@ -273,7 +363,7 @@ impl Task for Watchdog {
             while let m = watch.next() {
                 match m {
                     Watch.Next(n, ms) => {
-                        next = n
+                        from = n
                         ms_per_tick = ms
                         paused = false
                     },
@@ -287,7 +377,7 @@ impl Task for Watchdog {
                 match watch.wait() {
                     some(m) => match m {
                         Watch.Next(n, ms) => {
-                            next = n
+                            from = n
                             ms_per_tick = ms
                             paused = false
                         },
@@ -301,29 +391,20 @@ impl Task for Watchdog {
                 continue
             }
             let now = unsafe { Instant.now() }.nanos_since(self.start)
-            if now > next and now - next > max {
-                var report = CrashReport.new(String("Watching Server"), String("java.lang.Error: Watchdog (Watching Server)"), self.processors)
-                let suppressed = server.suppressed.dump(unsafe { Timestamp.now() }.unix_ms)
-                for (k, v) in system_details(self.before_players, self.after_players, server, suppressed) {
-                    report.system_detail(k.copy(), v.copy())
+            if now > from and now - from > max {
+                // Before anything else: the stuck thread may hold the lock on memory, which what is
+                // copied for the report takes.
+                if self.server != 0 {
+                    unsafe { exit_in(self.report_ms, 1) }
                 }
-                report.add_category(String("Performance stats"), performance_details(server))
-                var asks = GenAsks.new(probes, GEN_DIAG_MS)
-                var gen_details = List<(String, String)>()
-                while let line = asks.next() {
-                    gen_details.push(line)
-                }
-                if not gen_details.is_empty() {
-                    report.add_category(String("Chunk generator"), gen_details)
-                }
-                crash(mut out, report, now - next, ms_per_tick)
+                crash(mut out, StuckTick { late: now - from, ms_per_tick: ms_per_tick, server: server.copy(), probes: probes.copy(), before_players: self.before_players.copy(), after_players: self.after_players.copy(), processors: self.processors, thread: self.server, notes: self.notes.copy() })
             }
-            let wait = if next + max > now { next + max - now } else { 1000000 }
+            let wait = if from + max > now { from + max - now } else { 1000000 }
             let started = unsafe { Instant.now() }
             match unsafe { watch.wait_for(wait) } {
                 some(m) => match m {
                     Watch.Next(n, ms) => {
-                        next = n
+                        from = n
                         ms_per_tick = ms
                         paused = false
                     },
@@ -343,23 +424,121 @@ impl Task for Watchdog {
     }
 }
 
-// What the watchdog does once a tick's run too long: logs it, makes the report and prints it,
-// saves it, and ends the server with status 1, after what's logged is in the file.
-fn crash(out: mut Log, report: CrashReport, late: u64, ms_per_tick: f32) -> never {
-    let took = f64(f32.nearest(late) / 1000000000.0f32)
-    let should = f64(ms_per_tick / 1000.0f32)
-    let loc = out.locale()
-    out.write(String(WATCHDOG_THREAD), Level.Error, "A single server tick took {format_fixed(took, 2)} seconds (should be max {format_fixed(should, 2)})", Look.Words(log_watchdog_stop(loc, format_fixed(took, 2))))
-    out.log(String(WATCHDOG_THREAD), Level.Error, String("Considering it to be crashed, server will forcibly shutdown."))
+// A tick that's run too long, and what the watchdog knows of the server then.
+struct StuckTick {
+    // How far past what its time counts from it is, in nanoseconds, and how long it should have
+    // taken.
+    late: u64
+    ms_per_tick: f32
+    server: ServerNow
+    probes: List<(String, GenDiag)>
+    before_players: List<(String, String)>
+    after_players: List<(String, String)>
+    processors: u32
+    thread: u64
+    notes: Sender<Keep>?
+}
+
+// What the watchdog does once a tick's run too long: makes the report and saves it, logs what
+// happened, prints the report, and ends the server with status 1, after what's logged is in the
+// file. The report is saved once it has the server thread's calls as places, again once it has them
+// by name, and again once it has the rest, so whatever stops the rest leaves them. Vanilla logs
+// first, but a console nobody reads, which may be what the server is stuck on, would then keep the
+// report from being made.
+fn crash(out: mut Log, tick: StuckTick) -> never {
+    var looked = Looked()
+    if tick.thread != 0 {
+        looked = Looked.now(tick.thread, LOOK_MS)
+        for _ in 1..LOOKS {
+            looked.again(AGAIN_MS)
+        }
+    }
     let now = unsafe { Timestamp.now() }
     let time = now.date_time(unsafe { now.local_offset() })
     let nanos = u64.wrap(now.unix_ms) * 1000000
+    let path = "crash-reports/{crash_file(time)}"
+    var thread = looked.server_details()
+    if tick.thread != 0 {
+        var early = watchdog_report(looked.server_places(), tick.processors)
+        early.add_category(String(SERVER_THREAD), thread.copy())
+        let (title, details) = places_part(build_id())
+        early.add_category(title, details)
+        _ = early.save(path, String("crash-reports"), ReportKind.Crash, time, nanos)
+    }
+    let named = looked.server_traces()
+    let calls = looked.server_trace(named)
+    thread.extend(looked.server_looks(named))
+    if tick.thread != 0 {
+        var early = watchdog_report(calls, tick.processors)
+        early.add_category(String(SERVER_THREAD), thread.copy())
+        _ = save_whole(early, path, time, nanos)
+    }
+    let report = full_report(tick, looked, calls, thread, now)
+    let saved = save_whole(report, path, time, nanos)
+    let took = f64(f32.nearest(tick.late) / 1000000000.0f32)
+    let should = f64(tick.ms_per_tick / 1000.0f32)
+    let loc = out.locale()
+    out.write(String(WATCHDOG_THREAD), Level.Error, "A single server tick took {format_fixed(took, 2)} seconds (should be max {format_fixed(should, 2)})", Look.Words(log_watchdog_stop(loc, format_fixed(took, 2))))
+    out.log(String(WATCHDOG_THREAD), Level.Error, String("Considering it to be crashed, server will forcibly shutdown."))
     println("Crash report:\n{report.friendly(ReportKind.Crash, time, nanos)}")
-    let name = crash_file(time)
-    match report.save("crash-reports/{name}", String("crash-reports"), ReportKind.Crash, time, nanos) {
-        some(path) => out.log(String(WATCHDOG_THREAD), Level.Error, "This crash report has been saved to: {path}"),
+    match saved {
+        some(full) => out.log(String(WATCHDOG_THREAD), Level.Error, "This crash report has been saved to: {full}"),
         none => out.log(String(WATCHDOG_THREAD), Level.Error, String("We were unable to save this crash report to disk.")),
     }
     out.flush()
     exit(1)
+}
+
+// The report's head, with the server thread's calls, `calls`.
+fn watchdog_report(calls: String, processors: u32) -> CrashReport {
+    var exception = String("java.lang.Error: Watchdog (Watching Server)")
+    if not calls.is_empty() {
+        exception.push_str("\n{calls.trim_end()}")
+    }
+    return CrashReport.new(String("Watching Server"), exception, processors)
+}
+
+// The report on `tick` with all it has: the server thread's calls, `calls`, what it was doing and
+// `thread`, its part, and what the other threads in `looked` were.
+fn full_report(tick: StuckTick, looked: Looked, calls: String, thread: List<(String, String)>, now: Timestamp) -> CrashReport {
+    var report = watchdog_report(calls, tick.processors)
+    var asks = GenAsks.new(tick.probes, GEN_DIAG_MS)
+    let kept = kept_now(tick.notes, GEN_DIAG_MS)
+    var queues = QueueAsks.new(kept)
+    if tick.thread != 0 {
+        report.add_ran(looked.ran(kept))
+        report.add_category(String(SERVER_THREAD), thread.copy())
+    }
+    for (k, v) in system_details(tick.before_players, tick.after_players, tick.server, tick.server.suppressed.dump(now.unix_ms)) {
+        report.system_detail(k.copy(), v.copy())
+    }
+    report.add_category(String("Performance stats"), performance_details(tick.server))
+    var gen_details = List<(String, String)>()
+    while let line = asks.next() {
+        gen_details.push(line)
+    }
+    if not gen_details.is_empty() {
+        report.add_category(String("Chunk generator"), gen_details)
+    }
+    let queued = queues.details(GEN_DIAG_MS)
+    if not queued.is_empty() {
+        report.add_category(String(QUEUES), queued)
+    }
+    if tick.thread != 0 {
+        report.add_category(String(FACTS), calcite_details(kept, looked.threads()))
+        report.add_category(String(THREAD_DUMP), [(String("Threads"), looked.dump(calls).join("\n\n"))])
+    }
+    return report
+}
+
+// Puts `report` in the place of what was saved at `path` before it, never leaving part of it
+// there: the absolute path, or none where it couldn't be written.
+fn save_whole(report: CrashReport, path: String, time: DateTime, nanos: u64) -> String? {
+    match replace_file(path, report.friendly(ReportKind.Crash, time, nanos).to_bytes()) {
+        ok => return match absolute(path) {
+            ok(full) => some(full),
+            err(_) => some(path.copy()),
+        },
+        err(_) => return report.save(path, String("crash-reports"), ReportKind.Crash, time, nanos),
+    }
 }

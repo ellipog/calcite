@@ -3,6 +3,7 @@
 module test.plugin_mining_views
 
 import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.mining_views.{RepairTally}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
@@ -405,20 +406,21 @@ const AROUND: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 
 // vein, and a block five steps from it: the way to it, which has nothing of another vein around.
 // The two blocks of air at `mid` are no ground, so a vein's arms stay off them, and the block
 // beside the way's fourth step is stone too, for a second dig. With `flat`, not in the chunk with
-// the air in it, as those beside it are still the flat world's.
-fn lone_fake(view: List<i32>, stone: i32, mid: (i32, i32, i32), used: List<(i32, i32, i32)>, flat: bool) -> ((i32, i32, i32), (i32, i32, i32))? {
+// the air in it, as those beside it are still the flat world's. None whose vein an earlier one of
+// the `digs` reached, and none in the chunks `doubted`.
+fn lone_fake(view: List<i32>, stone: i32, mid: (i32, i32, i32), digs: List<(i32, i32, i32)>, doubted: List<(i32, i32)>, flat: bool) -> ((i32, i32, i32), (i32, i32, i32))? {
     for y in mid.1 - 9..mid.1 + 10 {
         for z in mid.2 - 10..mid.2 + 11 {
             for x in mid.0 - 10..mid.0 + 11 {
                 let st = had(view, x, y, z)
-                if st <= 0 or st == stone or (flat and x >= mid.0 and z >= mid.2) { continue }
+                if st <= 0 or st == stone or (flat and x >= mid.0 and z >= mid.2) or doubted.contains((x >> 4, z >> 4)) { continue }
                 var arms = 0
                 for (dx, dy, dz) in AROUND { if had(view, x + dx, y + dy, z + dz) == st { arms += 1 } }
                 // Only an anchor has arms on several sides.
                 if arms < 2 { continue }
                 let off = (x - mid.0).abs() + (z - mid.2).abs()
                 var apart = off + (y - mid.1).abs() >= 4 and off + (y - mid.1 - 1).abs() >= 4
-                for (ux, uy, uz) in used { if (ux - x).abs() + (uy - y).abs() + (uz - z).abs() < 12 { apart = false } }
+                for (ux, uy, uz) in digs { if (ux - x).abs() + (uy - y).abs() + (uz - z).abs() < 8 { apart = false } }
                 if not apart { continue }
                 for (dx, dy, dz) in AROUND {
                     let at = (x + dx * 5, y + dy * 5, z + dz * 5)
@@ -431,16 +433,18 @@ fn lone_fake(view: List<i32>, stone: i32, mid: (i32, i32, i32), used: List<(i32,
 }
 
 // The rows the plugin reads of the last break, each checked against what the client had: how many
-// said a fake was there, and whether the fake at `target` was among them, and when it was sent.
+// said a fake was there, and when the one at `target` was sent, or -1 if its row doesn't say.
 fn check_repairs(rig: mut Rig, at: usize, before: List<i32>, target: (i32, i32, i32), what: str) -> (i32, i64) {
     let text = said(mut rig, at, "scope:repairs")
     var found = 0
     var when = -1i64
+    var listed = false
     for part in text.split(";") {
         let start = part.find("R,") else continue
         let v = part[start..].split(",")
         assert(v.len() == 11, "{what}: {part}")
         let (x, y, z) = (i32.parse(v[1])!, i32.parse(v[2])!, i32.parse(v[3])!)
+        if (x, y, z) == target { listed = true }
         if v[5] != "fake" { continue }
         assert(i32.parse(v[6])! == had(before, x, y, z), "{what}: said {v[6]} at {x},{y},{z}, the client had {had(before, x, y, z)}")
         assert(i32.parse(v[7])! > 0 and v[4] == "direct", "{what}: {part}")
@@ -451,8 +455,14 @@ fn check_repairs(rig: mut Rig, at: usize, before: List<i32>, target: (i32, i32, 
         found += 1
         if (x, y, z) == target { when = i64(sent) }
     }
+    assert(listed, "{what}: no row for the fake at {target}: {text}")
     println("  {what}: {found} fakes named, the target's chunk sent at {when}")
     return (found, when)
+}
+
+// Why the fakes taken back near a dig had an earlier image or not, over every viewer online.
+fn tally_text(t: RepairTally) -> String {
+    return "attested {t.attested}, cached {t.cached}, unsent {t.unsent}, stale {t.stale}, late {t.late}, edge {t.edge}, sent again {t.replaced}, mixed {t.mixed}"
 }
 
 fn mine(rig: mut Rig, at: usize, p: (i32, i32, i32), serial: i32) {
@@ -467,6 +477,37 @@ fn go(rig: mut Rig, who: usize, name: str, x: i32, y: i32, z: i32) {
         rig.send(who, chunks_received())
         rig.tick_n(4)
     }
+}
+
+// Has a player mine beside fakes until the plugin is told when one taken back was sent: how many
+// rows named a fake, and that time.
+//
+// A dig can leave a fake standing that's another vein's from then on. That's sent to no one, so no
+// chunk sent before says whose it is, and the server calls every fake taken back in that chunk
+// later unknown. The veins are drawn at random each run, so it happens now and then: a fake that
+// isn't named has to be one of those by the server's own count, and the next is looked for in
+// another chunk.
+fn mine_by_fake(rig: mut Rig, who: usize, views: mut List<List<i32>>, stone: i32, mid: (i32, i32, i32), digs: mut List<(i32, i32, i32)>, doubted: mut List<(i32, i32)>, flat: bool, what: str) -> (i32, i64) {
+    var named = 0
+    for _ in 0..3 {
+        let (target, dig) = lone_fake(views[who], stone, mid, digs, doubted, flat) else panic("{what}: no lone fake after the digs {digs}, outside the chunks {doubted}")
+        digs.push(dig)
+        let before = views[who].copy()
+        let was = rig.server.repair_tally()
+        mine(mut rig, who, dig, 20 + i32.wrap(digs.len()))
+        rig.tick_n(3)
+        for other in 0..views.len() { follow(mut rig, other, mut views[other]) }
+        assert(had(views[who], dig.0, dig.1, dig.2) == 0, "{what}: the dig didn't go through")
+        assert(had(views[who], target.0, target.1, target.2) == stone, "{what}: the fake wasn't taken back")
+        let (count, when) = check_repairs(mut rig, who, before, target, what)
+        named += count
+        if when > 0 { return (named, when) }
+        let now = rig.server.repair_tally()
+        let only_stale = now.stale > was.stale and now.unsent == was.unsent and now.late == was.late and now.edge == was.edge and now.replaced == was.replaced and now.mixed == was.mixed
+        assert(only_stale, "{what}: the fake taken back at {target} wasn't named, dug at {dig}: {tally_text(was)} before it, {tally_text(now)} after")
+        doubted.push((target.0 >> 4, target.2 >> 4))
+    }
+    panic("{what}: three fakes in a row weren't named, after the digs {digs}")
 }
 
 // Two players sent a box of stone chunks away, still to be encoded as it's queued, who then come
@@ -521,27 +562,17 @@ fn live_repairs(dir: String, runtime: String, flat: bool) {
     }
     // Its state, as any block of a flat world's box may be sent as a fake.
     let stone = 1
-    var used = List<(i32, i32, i32)>()
-    var serial = 20
+    var digs = List<(i32, i32, i32)>()
+    var doubted = List<(i32, i32)>()
     var direct = 0
-    for who in [steve, alex] {
+    for (who, what) in [(steve, "first viewer, sent from afar"), (alex, "second viewer, sent from afar")] {
         for _ in 0..2 {
-            let (target, dig) = lone_fake(views[who], stone, (mx, my, mz), used, flat) else panic("no lone fake for {who}")
-            used.push(target)
-            serial += 1
-            let before = views[who].copy()
-            mine(mut rig, who, dig, serial)
-            rig.tick_n(3)
-            for other in [steve, alex] { follow(mut rig, other, mut views[other]) }
-            assert(had(views[who], dig.0, dig.1, dig.2) == 0, "the dig didn't go through")
-            assert(had(views[who], target.0, target.1, target.2) == stone, "the fake wasn't taken back")
-            let (count, when) = check_repairs(mut rig, who, before, target, if who == steve { "first viewer, sent from afar" } else { "second viewer, sent from afar" })
-            assert(count > 0 and when > 0, "the fake taken back wasn't named")
-            direct += count
+            let (named, _) = mine_by_fake(mut rig, who, mut views, stone, (mx, my, mz), mut digs, mut doubted, flat, what)
+            direct += named
         }
     }
     let tally = rig.server.repair_tally()
-    println("  afar: attested {tally.attested}, cached {tally.cached}, unsent {tally.unsent}, stale {tally.stale}, late {tally.late}, edge {tally.edge}, sent again {tally.replaced}")
+    println("  afar: {tally_text(tally)}")
     assert(tally.attested > 0 and tally.attested + tally.cached >= i64(direct), "nothing came from the chunks queued")
     // Sent again: only the later packet's time is named.
     go(mut rig, steve, "Steve", 900, ground, 0)
@@ -549,16 +580,10 @@ fn live_repairs(dir: String, runtime: String, flat: bool) {
     go(mut rig, steve, "Steve", mx - 32, ground, mz)
     go(mut rig, steve, "Steve", mx, my, mz)
     follow(mut rig, steve, mut views[steve])
-    let (again, dig_again) = lone_fake(views[steve], stone, (mx, my, mz), used, flat) else panic("no lone fake once back")
-    used.push(again)
-    let returned = views[steve].copy()
-    mine(mut rig, steve, dig_again, 40)
-    rig.tick_n(3)
-    follow(mut rig, steve, mut views[steve])
-    let (_, resent) = check_repairs(mut rig, steve, returned, again, "sent again")
+    let (_, resent) = mine_by_fake(mut rig, steve, mut views, stone, (mx, my, mz), mut digs, mut doubted, flat, "sent again")
     assert(resent > left, "the resent chunk's time is {resent}, not after {left}")
     // Two blocks near one fake in a tick: neither can be said to have taken it back.
-    let (both, first) = lone_fake(views[steve], stone, (mx, my, mz), used, flat) else panic("no lone fake for two digs")
+    let (both, first) = lone_fake(views[steve], stone, (mx, my, mz), digs, doubted, flat) else panic("no lone fake for two digs after {digs}, outside the chunks {doubted}")
     let (ddx, ddy, ddz) = ((first.0 - both.0) / 5, (first.1 - both.1) / 5, (first.2 - both.2) / 5)
     let second = (both.0 + ddx * 4 + ddy, both.1 + ddy * 4 + ddz, both.2 + ddz * 4 + ddx)
     let whole_view = views[steve].copy()

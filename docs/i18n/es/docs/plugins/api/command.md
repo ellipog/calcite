@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores o `global` también para la consola. Además, `replace` (un bool, para tomar un nombre que tiene vanilla, lo que requiere `whole_world`). |
+| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales, la primera de las cuales puede empezar con una `/` propia; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores o `global` también para la consola. Además, `replace` (un bool, para tomar un nombre que tiene vanilla, lo que requiere `whole_world`). |
 
 Resultado: [`handle:command`](README.md#handles). El comando.
 

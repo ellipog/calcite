@@ -1,18 +1,22 @@
 module test.directory_mcp
 
 import directory.agent.{run as run_agent}
+import directory.mcp.{BODY_MAX, BUNDLE_MAX, PARTS_MAX, REST_MAX, Request, bundle_max, bundle_of, read as read_request}
+import directory.media.{MediaLimits}
 import directory.media_process.{take_if_asked}
 import directory.routes.{SESSION_COOKIE}
 import directory.settings.{MediaSettings}
-import plugin.directory_mcp.{valid_said, valid_tag}
+import plugin.directory_mcp.{Tool, valid_said, valid_tag}
 import std.bytes.{base64}
 import std.env.{os, variable}
-import std.fs.{make_dir_all, make_link, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{make_dir_all, make_link, read_text, remove_dir_all, temp_dir, write, write_parts, write_text}
 import std.http.{Header, Response}
 import std.image.{Color, Image, Kind}
 import std.json.{Json, parse}
+import std.memory.{trim}
+import std.net.{Conn, Event, Net}
 import std.process.{Command, current_exe}
-import test.support.directory_uploads.{translated_upload, upload}
+import test.support.directory_uploads.{large_upload, translated_upload, upload}
 import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_github.{FakeGitHub}
 
@@ -48,6 +52,214 @@ fn rejected(doc: Json) -> bool {
     return doc.pointer("/result/isError") == some(Json.Bool(true))
 }
 
+fn text_of(doc: Json) -> String {
+    return doc.pointer("/result/content/0/text")?.as_str() ?? String()
+}
+
+// The one place that says how large an archive may be over MCP, and who else has to agree: a
+// trailer is as large, and the proxy's limit is worked out by the program that writes its settings.
+fn limits() {
+    assert(BUNDLE_MAX == 52428800 and bundle_max(134217728) == BUNDLE_MAX and bundle_max(4096) == 4096, "50 MiB, or the directory's own limit")
+    assert(MediaLimits {}.trailer_bytes <= u64(BUNDLE_MAX), "a trailer fits a request")
+    assert(BODY_MAX - base64("0".repeat(1024).to_bytes()).len() * (BUNDLE_MAX / 1024) >= 16000, "the largest archive fits a request, with room for its notes")
+    let deployed = read_text("deploy/store/store.calx")! ?? panic("no deploy/store/store.calx")
+    assert(deployed.contains("let mcp = 4 * (({BUNDLE_MAX} + 2) / 3) + 16384\n"), "the proxy's limit is the service's")
+    // Base64 has 3 bytes in 4 characters, so each remainder is a case of its own.
+    for max in [1023usize, 1024, 1025] {
+        for size in [max - 1, max] {
+            let held = bundle_of(base64("a".repeat(size).to_bytes()), max)!
+            assert(held.len() == size, "{size} of {max} bytes: {held.len()}")
+        }
+        for size in [max + 1, max + 2, max + 3, max * 2] {
+            assert(refusal_of(base64("a".repeat(size).to_bytes()), max) == "bundle_too_large: at most {max} bytes", "{size} of {max} bytes")
+        }
+    }
+    assert(refusal_of(String("?"), 1024) == "invalid_bundle_encoding")
+}
+
+fn refusal_of(encoded: own String, max: usize) -> String {
+    return match bundle_of(encoded, max) { ok(_) => String(), err(why) => why }
+}
+
+// What the reader makes of `body`: the tool it calls and with what, or why it's refused.
+fn asked(body: String) -> String {
+    return match read_request(body.to_bytes()) {
+        Request.Work(_, Tool.Upload(draft, encoded), _) => "upload {draft.project}: {encoded.len()}",
+        Request.Work(_, Tool.Media(name, project, fields), _) => "{name} {project}: {fields.get(String("base64"))?.as_str()?.len() ?? 0}",
+        Request.Work(_, Tool.Update(project, revision, _), _) => "update {project} {revision}",
+        Request.Work(_, _, _) => String("another tool"),
+        Request.Reply(reply) => {
+            let doc = parse(String.from_utf8(reply.body)!)!
+            doc.pointer("/error/message")?.as_str() ?? text_of(doc)
+        },
+    }
+}
+
+// `n` empty strings as the members of an object.
+fn members(n: usize) -> String {
+    var all: List<String> = []
+    for i in 0..n { all.push(#""m#{i}":"""#) }
+    return "{'{'}{all.join(",")}{'}'}"
+}
+
+// Only the archive or the media in a request may be long, and only for a tool that takes one. One
+// with more than `REST_MAX` bytes beside it, or more than `PARTS_MAX` parts, is refused, whatever
+// those are.
+fn long_requests() {
+    let long = "0".repeat(REST_MAX)
+    let carried = #""project":"sample","revision":1,"bundle":"#{long}""#
+    let small = #""project":"sample","revision":1,"bundle":"MDA=""#
+    let backslash = "{'\\'}"
+    for (name, args, said) in [
+        ("upload_release", #"{#{carried}}"#, "upload sample: {REST_MAX}"),
+        ("upload_release", #"{"bundle" :#{"\r\n\t"} "#{long}","notes":"\"bundle\":","project":"sample","revision":1}"#, "upload sample: {REST_MAX}"),
+        ("upload_release", #"{"notes":"a \" b\\",#{carried}}"#, "upload sample: {REST_MAX}"),
+        ("upload_media", #"{"project":"sample","kind":"trailer","base64":"#{long}"}"#, "upload_media sample: {REST_MAX}"),
+        ("create_project", #"{#{carried}}"#, String("Request too large")),
+        ("list_media", #"{"project":"sample","base64":"#{long}"}"#, String("Request too large")),
+        ("upload_media", #"{"project":"sample","kind":"trailer","base64":"","url":"https://example.org/a.webm"}"#, String("invalid_tool_or_arguments")),
+        ("upload_release", #"{#{carried},"notes":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{carried},"bundle":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"notes":"\"bundle\":\"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"b":["bundle","#{long}"]}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"b":[#{"0,".repeat(REST_MAX / 2)}0]}"#, String("Request too large")),
+        // The request itself has three objects, the arguments' among them, and four commas.
+        ("upload_release", members(PARTS_MAX - 5), String("Request too large")),
+        ("upload_release", members(PARTS_MAX - 6), String("invalid_tool_or_arguments")),
+        ("upload_release", #"{#{small},"b":[#{"[],".repeat(PARTS_MAX / 2)}0]}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"notes":"#{"[\{,".repeat(PARTS_MAX)}"}"#, String("invalid_tool_or_arguments")),
+        ("upload_release", #"{#{carried},"base64":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{"project":"sample","revision":1,"#{backslash}u0062undle":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"bundle":"#{long}"}"#, String("Parse error")),
+        ("upload_release", #"{#{small},"#{backslash}u0062undle":"MDA="}"#, String("Parse error")),
+        ("upload_release", #"{"bundle":"#{long}"#, String("Parse error")),
+        ("upload_release", "[".repeat(REST_MAX - 1000), String("Request too large")),
+        ("upload_release", "[".repeat(PARTS_MAX - 10), String("Parse error")),
+        ("upload_release", "{"[".repeat(PARTS_MAX - 10)}{"]".repeat(PARTS_MAX - 10)}", String("Parse error")),
+        ("upload_release", long_notes(), String("invalid_tool_or_arguments")),
+    ] {
+        let got = asked(line(name, args.copy()))
+        assert(got == said, "{name} with {args[..args.len().min(60)]}: {got}")
+    }
+    // The longest texts a draft can have, in every language, with each character as an escape of
+    // six bytes, and full of what counts as a part outside a text.
+    for text in ["{'\\'}u5b57".repeat(20000), #",[{\"\\"#.repeat(4000)] {
+        var translations: List<String> = []
+        for language in ["en", "zh", "ja", "es", "pt", "nb", "sv"] {
+            translations.push(#""#{language}":{"description":"#{text}"}"#)
+        }
+        let draft = #"{"project":"sample","revision":3,"description":"#{text}","translations":{#{translations.join(",")}}"#
+        assert(asked(line("update_project", "{draft}{'}'}")) == "update sample 3", "every text of a draft fits a request")
+        // It has 11 objects and 13 commas, and the tags a list and one comma more.
+        let tags = PARTS_MAX - 25
+        let full = #"#{draft},"tags":[#{"0,".repeat(tags - 1)}0]}"#
+        assert(asked(line("update_project", full)) == "update sample 3", "a draft of {PARTS_MAX} parts")
+        let over = #"#{draft},"tags":[#{"0,".repeat(tags)}0]}"#
+        assert(asked(line("update_project", over)) == "Request too large", "a draft of one part more")
+    }
+}
+
+// Arguments of nearly `REST_MAX` bytes, none of them an archive.
+fn long_notes() -> String {
+    return #"{"project":"sample","revision":1,"bundle":"MDA=","notes":"#{"0".repeat(REST_MAX - 1000)}"}"#
+}
+
+// A line of this process's status, in bytes.
+fn status_of(name: str) -> i64 {
+    let status = read_text("/proc/self/status")! ?? panic("no /proc/self/status")
+    for l in status.split("\n") {
+        if l.starts_with(name) { return (i64.parse(l.split_whitespace()[1].copy()) ?? 0) * 1024 }
+    }
+    panic("no {name} in /proc/self/status")
+}
+
+// The memory the process has, after giving back what it can, with the most it has had counted
+// from here on. 0 on other systems than Linux.
+fn memory_now() -> i64 {
+    trim()
+    if os() != "linux" { return 0 }
+    write_text("/proc/self/clear_refs", "5")!
+    return status_of("VmRSS:")
+}
+
+// That the process has had at most `most` bytes more than `before`, `what` naming why.
+fn took_at_most(before: i64, most: usize, what: str) {
+    if os() != "linux" { return }
+    let more = status_of("VmHWM:") - before
+    assert(more < i64.wrap(most), "{what} took {more} bytes more, over {most}")
+    println("ok {what} took {more} bytes more")
+}
+
+// An archive as large as there may be is read whole, and one byte more isn't. Beside the request
+// itself, reading it takes no more than its base64 and the archive.
+fn largest() {
+    let archive = "0".repeat(BUNDLE_MAX).to_bytes()
+    let body = line("upload_release", #"{"project":"sample","revision":1,"bundle":"#{base64(archive.copy())}"}"#).to_bytes()
+    let length = body.len()
+    let before = memory_now()
+    let Request.Work(_, Tool.Upload(_, encoded), _) = read_request(body) else panic("the longest request isn't read")
+    let bytes = bundle_of(encoded, BUNDLE_MAX)!
+    took_at_most(before, length + BUNDLE_MAX, "the largest archive")
+    assert(bytes == archive, "an archive of {BUNDLE_MAX} bytes is read as it was")
+    var over = archive
+    over.push(48)
+    assert(refusal_of(base64(over), BUNDLE_MAX) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "and one byte more is refused")
+}
+
+// What the service answers `sent` with, up to the first `end` in it.
+fn answered(port: u16, sent: String, end: str) -> String {
+    let net = Net.new()!
+    let c = net.connect("127.0.0.1", port)!
+    net.write(c, sent.to_bytes())
+    var got: List<u8> = []
+    var events = List<Event>()
+    for _ in 0..120 {
+        net.poll(250, mut events)
+        _ = net.read(c, mut got)
+        let text = String.from_utf8(got.copy()) ?? String()
+        if let at = text.find(end) {
+            net.close(c, 0)
+            return text[0..at].copy()
+        }
+    }
+    panic("no answer to {sent.len()} bytes")
+}
+
+// Eight requests at once, as many as the proxy lets through, each as long as one that carries
+// nothing may be. All are answered.
+fn eight_at_once(port: u16, token: String) {
+    let body = line("upload_release", long_notes())
+    let sent = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\n\r\n{body}".to_bytes()
+    let net = Net.new()!
+    var conns: List<Conn> = []
+    var got: List<List<u8>> = []
+    for _ in 0..8 {
+        let c = net.connect("127.0.0.1", port)!
+        net.write(c, sent)
+        conns.push(c)
+        got.push([])
+    }
+    var events = List<Event>()
+    var answers = 0
+    for _ in 0..240 {
+        net.poll(250, mut events)
+        answers = 0
+        for i in 0..conns.len() {
+            _ = net.read(conns[i], mut got[i])
+            if (String.from_utf8(got[i].copy()) ?? String()).contains("invalid_tool_or_arguments") { answers += 1 }
+        }
+        if answers == 8 { break }
+    }
+    assert(answers == 8, "{answers} of 8 long requests were answered")
+    for c in conns { net.close(c, 0) }
+}
+
+// The first line the service answers a request with that says it has a body of `length` bytes and
+// sends none of it.
+fn first_line(port: u16, length: usize) -> String {
+    return answered(port, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n", "\r\n")
+}
+
 fn stdio(dir: String, port: u16, token: String, fixture: List<u8>) {
     let key_file = "{dir}/agent.key"
     let bundles = "{dir}/bundles"
@@ -62,19 +274,49 @@ fn stdio(dir: String, port: u16, token: String, fixture: List<u8>) {
     let good = line("upload_file", #"{"project":"sample","revision":2,"file":"sample.calcite","tag":"v1.0.0"}"#, 2)
     let traversal = line("upload_file", #"{"project":"sample","revision":2,"file":"../sample.calcite"}"#, 3)
     let link = line("upload_file", #"{"project":"sample","revision":2,"file":"link.calcite"}"#, 4)
+    // One byte too large, and zeros up to that byte.
+    write_parts("{bundles}/large.calcite", [(u64(BUNDLE_MAX), [0u8].to_list())], false)!
+    let over = line("upload_file", #"{"project":"sample","revision":2,"file":"large.calcite"}"#, 5)
     let cmd = if let binary = variable("CALCITE_DIRECTORY_AGENT") {
         Command.new(binary).args(["http://127.0.0.1:{port}/mcp", key_file, bundles])
     } else {
         Command.new(current_exe()).arg("directory_mcp").env("CALCITE_DIRECTORY_AGENT_CHILD", dir).env("CALCITE_DIRECTORY_AGENT_URL", "http://127.0.0.1:{port}/mcp")
     }
-    let out = cmd.input_text("{listing}\n{notification}\n{good}\n{traversal}\n{link}\n").timeout(30000).output()!
+    let out = cmd.input_text("{listing}\n{notification}\n{good}\n{traversal}\n{link}\n{over}\n").timeout(30000).output()!
     assert(out.status.success(), "stdio agent exit: {out.status}")
     let lines = String.from_utf8(out.stdout)!.trim().split("\n")
-    assert(lines.len() == 4)
+    assert(lines.len() == 5)
     assert(lines[0].find("upload_file") != none)
     assert(data(parse(lines[1].copy())!).pointer("/state")!.as_str()! == "pending")
     assert(rejected(parse(lines[2].copy())!) and rejected(parse(lines[3].copy())!))
+    assert(text_of(parse(lines[4].copy())!) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "a file over the limit: {lines[4]}")
     println("ok stdio agent subprocess")
+}
+
+// The largest archive MCP takes, in a directory with the limits it has unless its settings lower
+// them. One byte more is refused, and the directory goes on answering.
+fn large() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("large-key")
+    let server = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = server.port
+    let (alice, alice_form) = signed_in(port, "100")
+    let (_, token) = key(port, write_headers(alice, alice_form))
+    _ = data(call(port, token.copy(), "create_project", String(CREATE)))
+    let filler = BUNDLE_MAX + 1000 - large_upload("sample", "1.0.0", 1000).len()
+    let over = large_upload("sample", "1.0.0", filler + 1)
+    assert(over.len() == BUNDLE_MAX + 1)
+    let refused = call(port, token.copy(), "upload_release", #"{"project":"sample","revision":1,"bundle":"#{base64(over)}"}"#)
+    assert(rejected(refused) and text_of(refused) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "one byte too many: {refused}")
+    let values = call(port, token.copy(), "upload_release", "[{"0,".repeat(REST_MAX)}0]")
+    assert(values.pointer("/error/message") == some(Json.Str(String("Request too large"))), "a long request that carries nothing: {values}")
+    eight_at_once(port, token.copy())
+    let encoded = base64(large_upload("sample", "1.0.0", filler))
+    let sent = data(call(port, token, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{encoded}"}"#))
+    assert(sent.pointer("/state") == some(Json.Str(String("pending"))), "the largest archive: {sent}")
+    server.stop()
+    gh.stop()
+    remove_dir_all(dir)!
 }
 
 // An upload over the hourly quota is refused as an MCP tool error, not a plain HTTP 429.
@@ -227,6 +469,9 @@ pub fn main() {
         run_agent([variable("CALCITE_DIRECTORY_AGENT_URL")!, "{dir}/agent.key", "{dir}/bundles"])
         return
     }
+    limits()
+    long_requests()
+    largest()
     let dir = temp_dir()!
     let gh = FakeGitHub.start("test-key")
     var settings = service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\nupload_bytes = 1024\n")
@@ -249,6 +494,10 @@ pub fn main() {
     let initialize = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
     assert(request(port, String(), initialize).status == 401)
     assert(request(port, alice.copy(), initialize).status == 401)
+    // Whoever has no key learns nothing of what's wrong with the request itself.
+    for body in [String("\{"), line("upload_release", "[{"0,".repeat(REST_MAX)}0]")] {
+        assert(request(port, "creator_{"A".repeat(43)}", body.copy()).status == 401, "a request without a key is turned away first")
+    }
     assert(json_of(request(port, token, initialize)).pointer("/result/protocolVersion")!.as_str()! == "2025-06-18")
     assert(send("GET", port, "/api/v1/admin/pending", [h("Authorization", "Bearer {admin_token}")], []).status == 401)
     assert(rejected(call(port, admin_token, "decide", #"{}"#)))
@@ -307,9 +556,25 @@ pub fn main() {
     }
     assert(takes_null == 2, "create_project and update_project say null is allowed")
     assert(data(call(port, token, "delete_project", #"{"project":"ported"}"#)) == Json.Bool(true))
-    let updated = #"{"project":"sample","revision":1,"summary":"Edited","translations":{"ja":{"name":"Draft Japanese"},"nb":{"name":"Norsk utkast"}}}"#
+    let updated = #"{"project":"sample","revision":1,"summary":"Edited","description":"Long","translations":{"ja":{"name":"Draft Japanese"},"nb":{"name":"Norsk utkast"}}}"#
     let edited = data(call(port, token, "update_project", updated))
     assert(edited.pointer("/id") == some(Json.Str(String("sample"))) and edited.pointer("/revision") == some(Json.Int(2)), "updated draft has its id and revision: {edited}")
+    // The list leaves a draft's long texts to `get_project`.
+    let long_texts = data(call(port, token, "get_project", #"{"project":"sample"}"#))
+    assert(long_texts.pointer("/description") != none and long_texts.pointer("/translations/ja/name") != none, "read draft has its long texts: {long_texts}")
+    let uri = #"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"calcite://studio/projects"}}"#
+    let read = parse(json_of(request(port, token, uri)).pointer("/result/contents/0/text")!.as_str()!)!
+    for rows in [data(call(port, token, "list_projects", #"{}"#)), read] {
+        let Json.Array(items) = rows else panic("the drafts aren't a list: {rows}")
+        var found = 0
+        for item in items {
+            if item.pointer("/id") != some(Json.Str(String("sample"))) { continue }
+            found += 1
+            assert(item.pointer("/summary") == some(Json.Str(String("Edited"))), "listed draft has its summary: {item}")
+            assert(item.pointer("/description") == none and item.pointer("/translations") == none, "listed draft has no long texts: {item}")
+        }
+        assert(found == 1, "the draft is listed once: {rows}")
+    }
     assert(edited.pointer("/updated") != none, "updated draft has its updated time: {edited}")
     assert(edited.pointer("/translations/nb/name") == some(Json.Str(String("Norsk utkast"))))
     assert(edited.pointer("/translations/ja/name") == some(Json.Str(String("Draft Japanese"))))
@@ -319,8 +584,12 @@ pub fn main() {
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{bundle}"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"?"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"bm90IGEgemlw"}"#)))
-    let oversized = base64("a".repeat(1025).to_bytes())
-    assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{oversized}"}"#)))
+    let oversized = call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{base64("a".repeat(1025).to_bytes())}"}"#)
+    assert(rejected(oversized) and text_of(oversized) == "bundle_too_large: at most 1024 bytes", "the refusal names the directory's own limit: {oversized}")
+    assert(first_line(port, BODY_MAX) == "HTTP/1.1 100 Continue", "the longest request is asked for")
+    assert(first_line(port, BODY_MAX + 1) == "HTTP/1.1 413 Content Too Large", "and one byte more is refused before it's sent")
+    let short = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{initialize}"
+    assert(answered(port, short, "\}\}").contains("Parse error"), "a request longer than it says is read no further")
     let mismatch = base64(upload("other", "1.0.0", "first"))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{mismatch}"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{bundle}","tag":"-v1"}"#)))
@@ -334,6 +603,13 @@ pub fn main() {
     let stored = data(call(port, token, "get_release", #"{"sha256":"#{digest}"}"#))
     assert(stored.pointer("/submission/listing/revision") == some(Json.Int(2)))
     assert(stored.pointer("/tag") == some(Json.Str(String("v1.0.0"))), "upload_file's tag: {stored}")
+    // The list has the rest of it, and leaves out what can be long.
+    let listed = data(call(port, token, "list_releases", #"{"project":"sample"}"#))
+    assert(listed.len() == 1 and listed.pointer("/0/submission/listing/revision") == some(Json.Int(2)) and listed.pointer("/0/tag") == stored.pointer("/tag"), "the list of releases: {listed}")
+    for text in ["/submission/listing/description", "/submission/listing/translations", "/translations"] {
+        assert(stored.pointer(text) != none, "get_release gives {text}: {stored}")
+        assert(listed.pointer("/0{text}") == none, "list_releases leaves out {text}")
+    }
     assert(data(call(port, other, "list_releases", #"{}"#)).len() == 0)
     let resource = #"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"calcite://studio/releases"}}"#
     assert(json_of(request(port, other, resource)).pointer("/result/contents/0/text")!.as_str()! == "[]")
@@ -403,5 +679,6 @@ pub fn main() {
     gh.stop()
     remove_dir_all(dir)!
     quota()
+    large()
     println("ok")
 }

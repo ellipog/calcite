@@ -211,7 +211,7 @@ Att ångra ett anrop når det som det bad värden göra, inte själva tjänstepl
 
 Lista exporterade namn i `service_undo = ["bank"]` i `plugin.toml` för att få `CALL_KIND_SERVICE_UNDO` en gång per ångrat anrop. När det yttersta anropet har slutat skickar värden det i samma omfång med det ursprungliga handtaget och indata. Notifieringen kan inte dirigera andra tjänster.
 
-En tjänst som misslyckas eller kraschar ångrar sitt eget arbete och det som den anropade, och dess anropare får statusen och fortsätter. En krasch räknas mot tjänsten som hade den, aldrig dess anropare, och tillräckligt många av dem inaktiverar tjänstens plugin som de skulle göra med vilken plugin som helst. En WebAssembly-tjänst som fångas (trap) förblir trasig: varje senare anrop till den får `service_failed` och räknar ytterligare en krasch, tills tillräckligt många av dem inaktiverar dess plugin och anrop får `stale_handle`.
+En tjänst som misslyckas eller kraschar ångrar sitt eget arbete och det som den anropade, och dess anropare får statusen och fortsätter. En krasch räknas mot tjänsten som hade den, aldrig dess anropare, och tillräckligt många av dem inaktiverar tjänstens plugin som de skulle göra med vilken plugin som helst. En WebAssembly-tjänst som fångas (trap) får en [ny instans](capabilities-and-budgets.md#faults) för nästa anrop, om inte dess plugin begär `hold_tick`. När dess plugin har inaktiverats får anrop `stale_handle`.
 
 En ändring som en tjänst gör av en spelare, som ett prefix, tillhör tjänstens plugin, inte dess anropare: den pluginen kan ångra den, och den försvinner när den pluginen inaktiveras.
 

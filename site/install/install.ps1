@@ -69,7 +69,7 @@ param(
     $program = 'calcite.exe', 'calcite.pdb', 'wasmtime.dll', 'start.cmd', 'uninstall.cmd', 'setup.ps1', 'LICENSE', 'NOTICE', 'README.txt', 'THIRD_PARTY.txt'
     # What `update` leaves beside the program.
     $updates = 'calcite.prev.exe', 'calcite.new.exe', 'calcite.exe.kept', 'calcite.exe.swapping', 'calcite.exe.update-undone',
-        'wasmtime.dll.prev', 'wasmtime.dll.new', 'wasmtime.dll.kept', 'wasmtime.dll.prev-none'
+        'wasmtime.dll.prev', 'wasmtime.dll.new', 'wasmtime.dll.kept', 'wasmtime.dll.prev-none', 'calcite.pdb.prev', 'calcite.pdb.new'
     $utf8 = New-Object Text.UTF8Encoding $false
     # With -File, PowerShell passes a list with commas as one word.
     $Set = @($Set -split ',(?=[a-z0-9.-]+=)')
@@ -595,6 +595,8 @@ param(
                 Remove-Item -LiteralPath $old
                 throw
             }
+            # One an update left for the next start is the previous program's.
+            Remove-Item -Force -LiteralPath (Join-Path $folder 'calcite.pdb.new') -ErrorAction SilentlyContinue
             # The new ones are in place by now, so an old one something still holds on to is no failure.
             try { Remove-Item -Recurse -Force -LiteralPath $old } catch { Write-Host "Couldn't delete the previous program. It's in $old, which you can delete." }
             Write-Done "Installed Calcite $tag in $folder"

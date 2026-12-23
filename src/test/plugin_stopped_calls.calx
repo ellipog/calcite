@@ -1,0 +1,808 @@
+/// A plugin's call that's stopped costs one fault, and its next call runs: held up past the limit
+/// on real time, out of fuel or panicking, in a command, a task, an event, a permission check, a
+/// block's callback, a finished file's, and a service of its own or another's. Its records, tasks,
+/// handles, subscriptions and claims are as they were, on native libraries and in WebAssembly,
+/// whose guest gets a new instance, and all of it replays on 1 and 4 workers. A stop as it loads
+/// refuses the plugin, and one in a live reload leaves the old version answering or lets the new
+/// one take over. A guest's own memory starts over, for `on_unload` too, and its random numbers go
+/// on. Faults still add up to the limit, and a log made before replays as it went.
+module test.plugin_stopped_calls
+
+import plugin.abi_v1.{CALL_KIND_TASK, LOG_LEVEL_INFO, SCOPE_REGION}
+import plugin.clocks.{CPU_MARK, Decision, FRESH_MARK, encode}
+import plugin.isolation.{Budget, CLOCK_EPOCH, Clocked}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.wasm.{WasmConfig, WasmLimits}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+// How a call ends early, for both plugins: `stall` is held up in the host, which sleeps in each
+// `server_tick` here, past its limit on real time with hardly any CPU time used, `burn` works past
+// its fuel, and `panic` panics. Anything else lets it run.
+const TRIP: str = #"
+fn trip(token: u64, how: String) {
+    if how == "stall" {
+        var tick = 0i64
+        for _ in 0..3 { _ = abi.server_tick(token, mut tick) }
+    } else if how == "burn" {
+        var x = 88172645463325252u64
+        for _ in 0..400000000 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+        }
+        assert(x != 0)
+    } else if how == "panic" {
+        panic("broke")
+    }
+}
+"#
+
+const FRAGILE: str = #"
+import calcite.abi
+import calcite.{AbiError, BlockPlaceCall, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, Task}
+import calcite.attrs.{Owner, block, command, every, io, on, override, plugin, save, service_fn, session, task}
+import calcite.kit.{Event, FileOp, IoResult, Source, TaskOn, Text, cancel_task, file}
+import std.nbt.{Tag}
+
+@plugin(id: "fragile")
+pub struct Fragile {
+    ranks: Ranks
+    held: Held
+    frag: Frag
+    beat: Beat
+    dug: Dug
+    later: Later
+    loaded: Loaded
+    vote: Vote
+    pane: Pane
+}
+
+// The one node it grants, which a provider keeps with the world.
+@save(per: Owner.Global)
+pub struct Ranks {
+    pub node: String = ""
+}
+
+// A handle kept for the session.
+@session(per: Owner.Global)
+pub struct Held {
+    pub task: i64 = 0
+}
+
+@service_fn(service: "jobs", version: "1.0.0", index: 0, answer: "i32")
+pub struct Work {
+    pub how: String = ""
+}
+
+@command("frag")
+pub fn frag(ctx: GlobalCtx, _src: Source, place: String, how: String) -> Text ! Text {
+    match place {
+        "here" => trip(ctx.token, how.copy()),
+        "task" => _ = Later.after(ctx, TaskOn.Global, 1, 0, how.to_bytes())!,
+        "file" => _ = file(ctx, FileOp.Read, "{how}.txt", [], Loaded.callback())!,
+        // The service stops in the plugin named, then in "after" this call does, once it answered.
+        "helper" | "asker" => {
+            let jobs = Work.lookup(ctx, place.copy())!
+            let work = Work { how: how.copy() }
+            match work.call(ctx, jobs) {
+                ok(n) => ctx.log(LOG_LEVEL_INFO, "answered {n}")!,
+                err(e) => ctx.log(LOG_LEVEL_INFO, "failed {e.code}")!,
+            }
+        },
+        "after" => {
+            let jobs = Work.lookup(ctx, "helper")!
+            _ = Work { how: String("fine") }.call(ctx, jobs)!
+            trip(ctx.token, how.copy())
+        },
+        "grant" => Ranks { node: how.copy() }.put(ctx)!,
+        "hold" => Held { task: i64.wrap(Later.after(ctx, TaskOn.Global, 20000, 0, [])!.raw) }.put(ctx)!,
+        "drop" => cancel_task(ctx, Task { raw: u64.wrap(Held.of(ctx)!.task) })!,
+        _ => fail Text.plain("no {place}"),
+    }
+    ctx.log(LOG_LEVEL_INFO, "command {place} {how}")!
+    return Text.plain("done")
+}
+
+@every(ticks: 2)
+pub fn beat(ctx: GlobalCtx) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "beat")
+}
+
+@task
+pub fn later(ctx: GlobalCtx, how: List<u8>) ! AbiError {
+    let text = String.from_utf8(how.copy()) ?? String()
+    trip(ctx.token, text.copy())
+    try ctx.log(LOG_LEVEL_INFO, "task {text}")
+}
+
+@io
+pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    let text = String.from_utf8(r.data.copy()) ?? String()
+    trip(ctx.token, text.copy())
+    try ctx.log(LOG_LEVEL_INFO, "file {text}")
+}
+
+@on("block_break")
+pub fn dug(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    trip(ctx.token, String(["stall", "burn", "panic", "fine"][usize.wrap(pos[0])]))
+    try ctx.log(LOG_LEVEL_INFO, "event {pos[0]}")
+}
+
+@override("permissions", replace: true)
+pub fn vote(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    let node = String.from_utf8(input[8..].copy()) ?? String()
+    if op != 0 or not node.starts_with("asker.") { return [2] }
+    trip(ctx.token, node["asker.".len()..].copy())
+    return [if Ranks.of(ctx)!.node == node { 1 } else { 0 }]
+}
+
+@block("fragile:pane", template: "minecraft:glass", on_place: "pane_place")
+pub struct Pane {}
+
+fn pane_place(ctx: RegionCtx, call: BlockPlaceCall) -> u32 ! AbiError {
+    trip(ctx.token, String(["stall", "burn", "panic", "fine"][usize.wrap(call.x)]))
+    try ctx.log(LOG_LEVEL_INFO, "placed {call.x}")
+    return 0
+}
+"#
+
+// The service the helper and the asker both export.
+const JOBS: str = #"
+@service_fn(service: "jobs", version: "1.0.0", index: 0, answer: "i32")
+pub struct Work {
+    pub how: String = ""
+}
+
+@export_service("jobs", version: "1.0.0")
+pub struct Jobs {
+    work: ServeWork
+}
+
+@export_fn
+pub fn serve_work(ctx: GlobalCtx, w: Work) -> i32 {
+    trip(ctx.token, w.how.copy())
+    ctx.log(LOG_LEVEL_INFO, "worked {w.how}")!
+    return 7
+}
+"#
+
+const HELPER: str = #"
+import calcite.abi
+import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{export_fn, export_service, plugin, service_fn}
+
+@plugin(id: "helper")
+pub struct Helper {
+    jobs: Jobs
+}
+"#
+
+// Asks whether a player has a node: nobody has `given` by default, and everybody the others.
+const ASKER: str = #"
+import calcite.abi
+import calcite.{GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Access, command, export_fn, export_service, permission, plugin, service_fn}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "asker")
+pub struct Asker {
+    given: Given
+    denied: Denied
+    stall: Stall
+    burn: Burn
+    panics: Panics
+    asks: Asks
+    jobs: Jobs
+}
+
+@permission("asker.given", default: Access.Nobody)
+pub struct Given {}
+
+@permission("asker.denied", default: Access.Everyone)
+pub struct Denied {}
+
+@permission("asker.stall", default: Access.Everyone)
+pub struct Stall {}
+
+@permission("asker.burn", default: Access.Everyone)
+pub struct Burn {}
+
+@permission("asker.panic", default: Access.Everyone)
+pub struct Panics {}
+
+@command("asks")
+pub fn asks(ctx: RegionCtx, src: Source, node: String) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let got = ctx.permission_check(p, "asker.{node}")!
+    ctx.log(LOG_LEVEL_INFO, "{node} {got}")!
+    return Text.plain("done")
+}
+"#
+
+// Its `on_load` and `on_unload` never end where the build says so, nor does a call given 1. One
+// given 2 says what random number it drew, and any other which version ran.
+const SWAPPER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_TASK, LOG_LEVEL_INFO}
+import std.random.{Random}
+
+fn spin(on: bool) -> i32 {
+    var x = 88172645463325252u64
+    while on and x != 0 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_load")
+fn load(_ctx: u64) -> i32 {
+    return spin(@LOAD@)
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(_ctx: u64) -> i32 {
+    return spin(@UNLOAD@)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
+    if kind != CALL_KIND_TASK { return 0 }
+    if target == 2 {
+        var random = Random.system()
+        return abi.log(ctx, LOG_LEVEL_INFO, "{random.next_u64()}")
+    }
+    _ = spin(target == 1)
+    return abi.log(ctx, LOG_LEVEL_INFO, "@NAME@ ran")
+}
+"#
+
+const NAME: str = "plugin_stopped_calls"
+// Each of the swapper's builds, whether its `on_load` and its `on_unload` never end.
+const BUILDS: [(str, str, str); 3] = [("old", "false", "true"), ("stuck", "true", "false"), ("new", "false", "false")]
+
+// A call may take 100 ms of CPU time and 4 times that of real time, so a stall of 600 ms in one
+// import is past it. The helper has less of its own than its caller has left, and the asker far more
+// than what it asks takes.
+const STALL_NS: u64 = 600000000
+const GRANTS: str = #"
+[plugins.fragile]
+grant = ["providers"]
+tick-budget-ms = 100
+fault-limit = 1000
+[plugins.helper]
+tick-budget-ms = 30
+fault-limit = 1000
+[plugins.asker]
+tick-budget-ms = 5000
+fault-limit = 1000
+"#
+
+fn trusted() -> List<String> {
+    return ["asker", "fragile", "helper"]
+}
+
+fn is_wasm(dir: String) -> bool {
+    return exists("{dir}/plugins/fragile.wasm")
+}
+
+// What the plugins logged and how they faulted since the last look, but for the beats, whose
+// number it gives.
+fn rows_of(notices: List<Notice>) -> (List<String>, usize) {
+    var rows = List<String>()
+    var beats: usize = 0
+    for n in notices {
+        if let Notice.Log(_, _, text) = n {
+            if text == "beat" { beats += 1 } else { rows.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n { rows.push("{f.plugin} {f.handler} {f.kind.name()} {f.disabled}") }
+    }
+    return (rows, beats)
+}
+
+fn said(rig: mut Rig) -> (List<String>, usize) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return rows_of(d.host.take_notices())
+}
+
+// The server ticks on, and then the plugins have said `want` and the task that beats still did. A
+// file's read off the tick, so on a busy machine what it's read for takes more ticks.
+fn expect(rig: mut Rig, trace: mut List<String>, what: String, want: List<String>) {
+    rig.tick_n(6)
+    var (rows, beats) = said(mut rig)
+    for _ in 0..1000 {
+        if rows.len() >= want.len() { break }
+        unsafe { sleep(10000000) }
+        rig.tick()
+        let (more, again) = said(mut rig)
+        rows.extend(more)
+        beats += again
+    }
+    // A call that came late, in the last tick, may have used up that tick's time, and what comes
+    // next would be skipped. It gets a tick of its own.
+    rig.tick()
+    let (last, others) = said(mut rig)
+    rows.extend(last)
+    beats += others
+    assert(rows == want, "{what}: expected {want}, got {rows}")
+    assert(beats >= 1, "{what}: its repeating task stopped")
+    trace.extend(rows)
+    trace.push("{beats}")
+}
+
+fn types(rig: mut Rig, line: String) {
+    rig.send(0, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+}
+
+// Steve breaks a stone at `x`.
+fn dig(rig: mut Rig, x: i32) {
+    rig.console("setblock {x} -60 2 minecraft:stone")
+    rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: 2 }, direction: 1u8, sequence: 1 }, State.Play))
+}
+
+fn scene(rig: mut Rig, wasm: bool) -> List<String> {
+    var trace = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    _ = rig.join("Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 1.5 -60 0.5")
+    rig.accept_pending(0)
+    rig.tick_n(2)
+    rig.console("frag grant asker.given")
+    rig.console("frag hold fine")
+    expect(mut rig, mut trace, "set up", ["command grant asker.given", "command hold fine"])
+
+    // Each kind of call, stopped each way, and the next one like it, which runs.
+    for (x, (how, kind)) in [("stall", "over_budget"), ("burn", "out_of_fuel"), ("panic", "panicked")].enumerate() {
+        // Only the stall needs the real clock. The others go by a set one, which stands still: a
+        // busy machine can take long enough over a call that burns its fuel to put the plugin's
+        // next one in that tick over budget.
+        if how == "burn" {
+            if let d = mut rig.server.driver.value { d.host.use_set_clock() }
+        }
+        rig.console("frag here {how}")
+        expect(mut rig, mut trace, "console {how}", ["fragile command {kind} false"])
+        rig.console("frag here fine")
+        expect(mut rig, mut trace, "console after {how}", ["command here fine"])
+
+        types(mut rig, "frag here {how}")
+        expect(mut rig, mut trace, "player {how}", ["fragile command {kind} false"])
+        types(mut rig, "frag here fine")
+        expect(mut rig, mut trace, "player after {how}", ["command here fine"])
+
+        rig.console("frag task {how}")
+        rig.console("frag task fine")
+        expect(mut rig, mut trace, "task {how}", ["command task {how}", "command task fine", "fragile task {kind} false", "task fine"])
+        rig.console("frag task fine")
+        expect(mut rig, mut trace, "task after {how}", ["command task fine", "task fine"])
+
+        rig.console("frag file {how}")
+        expect(mut rig, mut trace, "file {how}", ["command file {how}", "fragile async {kind} false"])
+        rig.console("frag file fine")
+        expect(mut rig, mut trace, "file after {how}", ["command file fine", "file fine"])
+
+        // Stopped once a service it called answered, and stopped inside the service, first
+        // past the service's own limit, its own fault, then past what its caller had left to lend,
+        // nobody's. A library held up there comes back late to a caller that's late as well.
+        rig.console("frag after {how}")
+        expect(mut rig, mut trace, "caller {how}", ["worked fine", "fragile command {kind} false"])
+        rig.console("frag helper fine")
+        expect(mut rig, mut trace, "caller after {how}", ["worked fine", "answered 7", "command helper fine"])
+        rig.console("frag helper {how}")
+        expect(mut rig, mut trace, "service {how}", if how == "stall" and not wasm { ["helper service {kind} false", "fragile command {kind} false"] } else { ["helper service {kind} false", "failed -20", "command helper {how}"] })
+        rig.console("frag helper fine")
+        expect(mut rig, mut trace, "service after {how}", ["worked fine", "answered 7", "command helper fine"])
+        rig.console("frag asker {how}")
+        let borrowed: List<String> = if how == "panic" { ["asker service panicked false", "failed -20", "command asker panic"] }
+        else if how == "stall" and not wasm { ["worked stall", "asker service over_budget false", "fragile command over_budget false"] }
+        else { ["failed -15", "command asker {how}"] }
+        expect(mut rig, mut trace, "borrowed time {how}", borrowed)
+        rig.console("frag asker fine")
+        expect(mut rig, mut trace, "after borrowed time {how}", ["worked fine", "answered 7", "command asker fine"])
+
+        dig(mut rig, i32.wrap(x))
+        expect(mut rig, mut trace, "event {how}", ["fragile block_break {kind} false"])
+        dig(mut rig, 3)
+        expect(mut rig, mut trace, "event after {how}", ["event 3"])
+
+        rig.console("setblock {x} -60 4 fragile:pane")
+        expect(mut rig, mut trace, "block {how}", ["fragile callback {kind} false"])
+        rig.console("setblock 3 -60 4 fragile:pane")
+        expect(mut rig, mut trace, "block after {how}", ["placed 3"])
+        rig.console("setblock 3 -60 4 minecraft:air")
+
+        // The provider refuses what it couldn't answer, and still decides after: the node its
+        // saved record names it grants, though nobody has it by default, and it denies one
+        // everybody has.
+        types(mut rig, "asks {how}")
+        expect(mut rig, mut trace, "permission {how}", ["fragile permissions.check {kind} false", "{how} false"])
+        types(mut rig, "asks given")
+        types(mut rig, "asks denied")
+        expect(mut rig, mut trace, "permission after {how}", ["given true", "denied false"])
+    }
+    rig.console("frag drop fine")
+    expect(mut rig, mut trace, "a task's handle", ["command drop fine"])
+    return trace
+}
+
+fn record(dir: String) {
+    let wasm = is_wasm(dir)
+    var (rig, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), wasm)
+    if let d = mut rig.server.driver.value { d.host.bindings.stall_ns = STALL_NS }
+    let trace = scene(mut rig, wasm)
+    write_text(join(dir.copy(), "rows"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// The replay's host never sleeps and has far more CPU time to go by, so only the recording can
+// say where its calls stop.
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), is_wasm(dir))
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let (rows, _) = rows_of(d.host.take_notices())
+    let want = read_text(join(dir, "rows"))!!.split("\n").filter(|row| usize.parse(row.copy()) == none)
+    assert(rows == want, "on {workers} workers: {rows}")
+    assert(d.host.clocks_unmatched() == (0u64, 0usize), "on {workers} workers the calls differ")
+    d.host.shutdown()
+}
+
+// The swapper's `build` in a folder of its own, `name`. Its fuel is a twentieth of a plugin's, so
+// that a load which never ends is soon out of it.
+fn swapper(dir: String, name: String, build: str, fault_limit: i32 = 5, stay_broken: bool = false) -> Settings {
+    let folder = "{dir}/plugins-{name}"
+    copy_dir_all("{dir}/{build}/plugins", folder.copy())!
+    return Settings {
+        dir: folder, cache: "{dir}/cache-{name}", reports: "{dir}/reports-{name}", universe: "{dir}/universe-{name}", fault_limit: fault_limit, stay_broken: stay_broken,
+        wasm: some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 100000 } }),
+    }
+}
+
+// The plugins in `settings`, started, their calls on a set clock, so that only fuel stops one,
+// however busy the machine is.
+fn started(settings: own Settings) -> PluginHost {
+    var host = PluginHost.start(settings, [])
+    host.use_set_clock()
+    return host
+}
+
+// What the swapper came to in a call that spins where it's told to, in a tick of its own.
+fn call(host: mut PluginHost, spins: bool) -> List<String> {
+    return called(mut host, "swapper", if spins { 1 } else { 0 })
+}
+
+fn called(host: mut PluginHost, id: str, target: u64) -> List<String> {
+    host.new_tick()
+    let i = host.find(id)!
+    _ = host.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, target, [])
+    return told(mut host)
+}
+
+fn told(host: mut PluginHost) -> List<String> {
+    var rows = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => rows.push(text.copy()),
+            Notice.Faulted(f) => rows.push("{f.handler} {f.kind.name()} {f.disabled}"),
+            Notice.Reloaded(_, _, _, _, _) => rows.push("reloaded"),
+            Notice.NotReloaded(_, _, _) => rows.push("not reloaded"),
+            Notice.Refused(_, _) => rows.push("refused"),
+            _ => {},
+        }
+    }
+    return rows
+}
+
+fn reloads(host: mut PluginHost, dir: String, name: str, build: str, id: str = "swapper") -> List<String> {
+    copy_dir_all("{dir}/{build}/plugins", "{dir}/plugins-{name}")!
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String(id)]), false) else panic("{id} isn't being made ready")
+    let start = unsafe { Instant.now() }
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{id} never finished reloading")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    return told(mut host)
+}
+
+fn same_rows(got: List<String>, want: List<String>, what: String) {
+    assert(got == want, "{what}: expected {want}, got {got}")
+}
+
+// A stop in `on_load` refuses the plugin as the server starts, and does in a replay.
+fn stopped_loads(dir: String) {
+    var link = Link.record(Net.new()!)
+    var host = PluginHost.before_packs_with_inputs(swapper(dir, "load", "stuck"), mut link)
+    same_rows(told(mut host), ["on_load out_of_fuel false", "refused"], "a load that's stopped")
+    link.keep_load_clocks(host.take_load_clocks())
+    host.shutdown()
+    var back = Link.replay(link.take_log())!
+    var again = PluginHost.before_packs_with_inputs(swapper(dir, "load-back", "stuck"), mut back)
+    same_rows(told(mut again), ["on_load out_of_fuel false", "refused"], "its replay")
+    assert(again.clocks_summary() == (true, 0u64, 0usize))
+    again.shutdown()
+}
+
+// The old version's `on_unload` is stopped, so its instance is gone when the new one's `on_load`
+// is stopped too and the old one has to run on.
+fn stopped_reloads(dir: String) {
+    var host = started(swapper(dir, "reload", "old", 0))
+    same_rows(told(mut host), [], "the old version starts")
+    same_rows(call(mut host, true), ["task out_of_fuel false"], "a stopped call")
+    same_rows(call(mut host, false), ["old ran"], "the call after it")
+    same_rows(reloads(mut host, dir, "reload", "stuck"), ["on_unload out_of_fuel false", "on_load out_of_fuel false", "not reloaded"], "a reload stopped twice")
+    same_rows(call(mut host, false), ["old ran"], "the old version runs on")
+    same_rows(reloads(mut host, dir, "reload", "new"), ["on_unload out_of_fuel false", "reloaded"], "a reload whose unload is stopped")
+    same_rows(call(mut host, true), ["task out_of_fuel false"], "a stopped call of the new version")
+    same_rows(call(mut host, false), ["new ran"], "the new version")
+    host.shutdown()
+}
+
+// Each stop is one fault, so the limit still counts them, and at 0 none disables the plugin.
+fn limited(dir: String) {
+    var host = started(swapper(dir, "limit", "new"))
+    for n in 1..6 {
+        same_rows(call(mut host, true), ["task out_of_fuel {n == 5}"], "stop {n} of 5")
+        same_rows(call(mut host, false), if n < 5 { ["new ran"] } else { [] }, "after stop {n} of 5")
+    }
+    host.shutdown()
+    var spared = started(swapper(dir, "no-limit", "new", 0))
+    for n in 1..9 {
+        // The operator's told of the first few.
+        same_rows(call(mut spared, true), if n < 6 { ["task out_of_fuel false"] } else { [] }, "stop {n} with no limit")
+        assert(spared.plugins[spared.find("swapper")!].guard.faults == u64.wrap(n), "stop {n} is one fault")
+        same_rows(call(mut spared, false), ["new ran"], "after stop {n} with no limit")
+    }
+    spared.shutdown()
+}
+
+// A tape says whether its plugins got a new instance, and replays with the same calls faulting.
+fn tapes(dir: String) {
+    for broken in [false, true] {
+        var host = started(swapper(dir, "tape-{broken}", "new", 0, broken))
+        host.record_clocks()
+        var rows = List<String>()
+        for spins in [true, false, false] { rows.extend(call(mut host, spins)) }
+        same_rows(rows, if broken { ["task out_of_fuel false", "task panicked false", "task panicked false"] } else { ["task out_of_fuel false", "new ran", "new ran"] }, "three calls, broken for good {broken}")
+        let tape = host.take_clocks()
+        assert(tape[..2] == [CPU_MARK, FRESH_MARK], "the tape's marks: {tape}")
+        host.shutdown()
+        var back = PluginHost.start(swapper(dir, "tape-back-{broken}", "new", 0, broken), [])
+        back.replay_clocks(tape)
+        var again = List<String>()
+        for spins in [true, false, false] { again.extend(call(mut back, spins)) }
+        same_rows(again, rows, "their replay, broken for good {broken}")
+        assert(back.clocks_unmatched() == (0u64, 0usize))
+        back.shutdown()
+    }
+}
+
+// The numbers a plugin draws go on after a stop, where a new instance's own would begin again with
+// the first, and its replay draws the same.
+fn numbers(dir: String) {
+    var host = started(swapper(dir, "numbers", "new", 0))
+    host.record_clocks()
+    let calls: [u64; 5] = [2, 1, 2, 1, 2]
+    var rows = List<String>()
+    for target in calls { rows.extend(called(mut host, "swapper", target)) }
+    let tape = host.take_clocks()
+    host.shutdown()
+    let drawn = rows.filter(|row| u64.parse(row.copy()) != none)
+    assert(rows.len() == 5 and drawn.len() == 3, "three numbers and two stops: {rows}")
+    assert(drawn[0] != drawn[1] and drawn[0] != drawn[2] and drawn[1] != drawn[2], "a number came twice: {drawn}")
+    var back = PluginHost.start(swapper(dir, "numbers-back", "new", 0), [])
+    back.replay_clocks(tape)
+    var again = List<String>()
+    for target in calls { again.extend(called(mut back, "swapper", target)) }
+    same_rows(again, rows, "their replay")
+    back.shutdown()
+}
+
+// A module that keeps a counter in its memory from call to call, as a C or Rust plugin does in a
+// static, and no Calx plugin can. It's put together here, so no compiler has to be there for it.
+// The counter is the digit at the end of the text it logs, "count 0" as the module has it.
+// `on_load` sets it to 5, a call adds 1 and logs it, and `on_unload` logs it as it is. A call given
+// 1 never ends, and first grows the memory from one page to three.
+fn counter_guest() -> List<u8> {
+    let text: u8 = 16
+    let digit: u8 = text + 6
+    let level = u8.wrap(LOG_LEVEL_INFO)
+    // log(context, level, text, 7), whose status is the answer of the function it ends.
+    let logs: List<u8> = [0x20, 0, 0x41, level, 0x41, text, 0x41, 7, 0x10, 0, 0x0B]
+    let version: List<u8> = [0, 0x41, 0x80, 0x80, 0x04, 0x0B]
+    let load: List<u8> = [0, 0x41, digit, 0x41, 53, 0x3A, 0, 0, 0x41, 0, 0x0B]
+    // *digit += 1, then two more pages and a loop with no end where the target is 1.
+    let count: List<u8> = [0, 0x41, digit, 0x41, digit, 0x2D, 0, 0, 0x41, 1, 0x6A, 0x3A, 0, 0]
+    let spin: List<u8> = [0x20, 2, 0x42, 1, 0x51, 0x04, 0x40, 0x41, 2, 0x40, 0, 0x1A, 0x03, 0x40, 0x0C, 0, 0x0B, 0x0B]
+    var out: List<u8> = [0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+    // The types: log's, then those of the functions from `version` on, `on_load` and `on_unload`
+    // having one between them.
+    out.extend(section(1, [[4], [0x60, 4, 0x7E, 0x7F, 0x7F, 0x7F, 1, 0x7F], [0x60, 0, 1, 0x7F], [0x60, 1, 0x7E, 1, 0x7F], [0x60, 4, 0x7E, 0x7F, 0x7E, 0x7F, 1, 0x7F]]))
+    out.extend(section(2, [[1], counted("calcite_v1".to_bytes()), counted("log".to_bytes()), [0, 0]]))
+    out.extend(section(3, [[4, 1, 2, 2, 3]]))
+    out.extend(section(5, [[1, 0, 1]]))
+    var exports: List<List<u8>> = [[5], counted("memory".to_bytes()), [2, 0]]
+    for (i, name) in ["plugin_abi", "on_load", "on_unload", "on_call"].enumerate() {
+        exports.push(counted("calcite_v1_{name}".to_bytes()))
+        exports.push([0, u8.wrap(i + 1)])
+    }
+    out.extend(section(7, exports))
+    out.extend(section(10, [[4], counted(version), counted(load), counted(joined([[0], logs.copy()])), counted(joined([count, spin, logs]))]))
+    out.extend(section(11, [[1, 0, 0x41, text, 0x0B], counted("count 0".to_bytes())]))
+    return out
+}
+
+fn joined(parts: List<List<u8>>) -> List<u8> {
+    var out = List<u8>()
+    for part in parts { out.extend(part.copy()) }
+    return out
+}
+
+// `bytes`, fewer than 128, after their number.
+fn counted(bytes: List<u8>) -> List<u8> {
+    assert(bytes.len() < 128)
+    return joined([[u8.wrap(bytes.len())], bytes.copy()])
+}
+
+fn section(id: u8, parts: List<List<u8>>) -> List<u8> {
+    return joined([[id], counted(joined(parts))])
+}
+
+// What a guest kept in its own memory is gone after a stop, for `on_unload` as well. The heap the
+// screens show for it stays the most it has held.
+fn memory(dir: String) {
+    make_dir_all("{dir}/counter/plugins")!
+    write("{dir}/counter/plugins/counter.wasm", counter_guest())!
+    write_text("{dir}/counter/plugins/counter.toml", "id = \"counter\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = []\n")!
+    var host = started(swapper(dir, "memory", "counter"))
+    same_rows(told(mut host), [], "the counter starts")
+    same_rows(called(mut host, "counter", 0), ["count 6"], "the first call counts on from what `on_load` set")
+    same_rows(called(mut host, "counter", 0), ["count 7"], "the second call")
+    let at = host.find("counter")!
+    assert(host.rows()[at].heap == 65536, "one page before the stop: {host.rows()[at].heap} bytes")
+    same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "a stopped call")
+    same_rows(called(mut host, "counter", 0), ["count 1"], "the call after it begins at the first value")
+    assert(host.rows()[at].heap == 196608, "three pages in the stopped call: {host.rows()[at].heap} bytes")
+    same_rows(called(mut host, "counter", 0), ["count 2"], "the call after that goes on")
+    same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "another stopped call")
+    host.shutdown()
+    same_rows(told(mut host), ["count 0"], "`on_unload` in an instance no call ran in")
+    kept(dir.copy())
+    unmeasured(dir)
+}
+
+// A plugin that asks for `hold_tick`, as one converted from Java does, has all it knows in its own
+// memory, so it isn't given an empty one: its later calls fault until the limit disables it. An
+// operator who denies it the capability doesn't change that.
+fn kept(dir: String) {
+    for denied in [false, true] {
+        let build = if denied { "paper-denied" } else { "paper" }
+        make_dir_all("{dir}/{build}/plugins")!
+        write("{dir}/{build}/plugins/counter.wasm", counter_guest())!
+        write_text("{dir}/{build}/plugins/counter.toml", "id = \"counter\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"hold_tick\"]\n")!
+        if denied { write_text("{dir}/{build}/plugins/capabilities.toml", "[plugins.counter]\ndeny = [\"hold_tick\"]\n")! }
+        var settings = swapper(dir.copy(), String(build), build, 4)
+        settings.hold_ms = 10
+        var host = started(settings)
+        same_rows(told(mut host), [], "a plugin that asks for `hold_tick` starts, denied it {denied}")
+        assert(host.plugins[host.find("counter")!].guard.budgets.holds != denied, "denied {denied}")
+        same_rows(called(mut host, "counter", 0), ["count 6"], "its first call")
+        same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "a stopped call")
+        same_rows(called(mut host, "counter", 0), ["task panicked false"], "the call after it isn't given an empty instance")
+        same_rows(reloads(mut host, dir.copy(), build, build, "counter"), ["on_unload panicked false", "reloaded", "count 6"], "a reload loads it again and calls its `on_reload`")
+        assert(host.plugins[host.find("counter")!].guard.budgets.holds != denied, "denied {denied} after a reload")
+        same_rows(called(mut host, "counter", 0), ["count 7"], "the call after that")
+        same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "a stopped call of the reloaded one")
+        same_rows(called(mut host, "counter", 0), ["task panicked false"], "the call after it isn't given an empty instance either")
+        same_rows(called(mut host, "counter", 0), ["task panicked false"], "nor the next")
+        same_rows(called(mut host, "counter", 0), ["task panicked true"], "the fourth fault disables it")
+        same_rows(called(mut host, "counter", 0), [], "it's called no more")
+        host.shutdown()
+        same_rows(told(mut host), [], "nor as the server stops")
+    }
+}
+
+// A log with no tape keeps that the clock stopped a mob's `mob_ai` call, but not after how much
+// fuel. Its replay runs the call to its end, and its instance is broken all the same: the next call
+// faults as it did then, or begins at the first value where a stopped plugin gets a new instance.
+fn unmeasured(dir: String) {
+    for broken in [true, false] {
+        var host = PluginHost.start(swapper(dir, "unmeasured-{broken}", "counter", 5, broken), [])
+        host.replay_clocks(encode([Decision.Call(Clocked { ms: 50 }), Decision.Call(Clocked { ms: 50, fault: CLOCK_EPOCH }), Decision.Call(Clocked { ms: 50 })]))
+        same_rows(called(mut host, "counter", 0), ["count 6"], "the call before the stop")
+        same_rows(called(mut host, "counter", 0), ["count 7", "task over_budget false"], "a stop with no fuel recorded")
+        same_rows(called(mut host, "counter", 0), if broken { ["task panicked false"] } else { ["count 1"] }, "the call after it, broken for good {broken}")
+        assert(host.clocks_unmatched() == (0u64, 0usize))
+        host.shutdown()
+    }
+}
+
+// Where each fixture's built, under the test's folder.
+fn fixtures(wasm: bool) -> List<(String, String)> {
+    var out: List<(String, String)> = [(String("plugins"), String("fragile")), (String("plugins"), String("helper")), (String("plugins"), String("asker"))]
+    if wasm {
+        for (build, _, _) in BUILDS { out.push(("{build}/plugins", String("swapper"))) }
+    }
+    return out
+}
+
+fn build_all(dir: String, wasm: bool) {
+    assert(build_plugin(dir.copy(), "fragile", "{FRAGILE}{TRIP}", "\"commands\", \"events\", \"files\", \"messaging\", \"persistence\", \"providers\", \"registries\"", wasm), "building the stopped plugins needs calx")
+    assert(build_plugin(dir.copy(), "helper", "{HELPER}{JOBS}{TRIP}", "\"messaging\"", wasm), "building the helper needs calx")
+    assert(build_plugin(dir.copy(), "asker", "{ASKER}{JOBS}{TRIP}", "\"commands\", \"messaging\"", wasm), "building the asker needs calx")
+    if wasm {
+        for (build, load, unload) in BUILDS {
+            let code = String(SWAPPER).replace("@LOAD@", load).replace("@UNLOAD@", unload).replace("@NAME@", build)
+            assert(build_plugin("{dir}/{build}", "swapper", code, "", true), "building the swapper needs calx")
+        }
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_STOPPED_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_STOPPED_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_STOPPED_SWAPS") {
+        stopped_loads(dir.copy())
+        stopped_reloads(dir.copy())
+        limited(dir.copy())
+        tapes(dir.copy())
+        numbers(dir.copy())
+        memory(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_STOPPED_FIXTURES")
+    let publish = "CALCITE_BUILD_STOPPED_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["plugins/asker", "plugins/fragile", "plugins/helper"]) {
+        let wasm = runtime == "wasm"
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), dir.copy())!
+        } else {
+            build_all(dir.copy(), wasm)
+        }
+        if let root = variable(publish) {
+            for (folder, _) in fixtures(wasm) { copy_dir_all("{dir}/{folder}", "{root}/{runtime}/{folder}")! }
+            remove_dir_all(dir)!
+            continue
+        }
+        write_text("{dir}/plugins/capabilities.toml", String(GRANTS))!
+        make_dir_all("{dir}/plugins/fragile/files")!
+        for how in ["stall", "burn", "panic", "fine"] { write_text("{dir}/plugins/fragile/files/{how}.txt", String(how))! }
+        run_child(NAME, "CALCITE_STOPPED_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on(NAME, "CALCITE_STOPPED_REPLAY", dir.copy(), workers, true)
+        }
+        if wasm { run_child(NAME, "CALCITE_STOPPED_SWAPS", dir.copy(), true) }
+        remove_dir_all(dir)!
+        println("{runtime} calls stopped in every kind, 1 and 4 worker replay")
+    }
+    println("ok")
+}

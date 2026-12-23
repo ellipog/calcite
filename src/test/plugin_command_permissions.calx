@@ -37,9 +37,9 @@ import world.pos.{BlockPos}
 
 fn sdk_provider() -> String {
     return String(#"
-import calcite.{AbiError, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, TELEPORT_CAUSE_COMMAND, Vec3}
+import calcite.{AbiError, CALL_KIND_COMMAND, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, TELEPORT_CAUSE_COMMAND, Vec3}
 import calcite.attrs.{command, on, override, plugin}
-import calcite.kit.{Event, Text, to_bytes}
+import calcite.kit.{CommandInput, Event, Part, Text, arg_spec, arg_text, command_spec, reply, suggest, to_bytes}
 import std.bytes
 import std.nbt.{Tag}
 
@@ -53,11 +53,57 @@ pub struct Policy {
     reject: Reject
     preprocess: Preprocess
     teleporting: Teleporting
+    edits: Edits
+    wand: Wand
+}
+
+@command("/wand")
+pub fn wand(_ctx: GlobalCtx) -> Text { return Text.plain("the wand is yours") }
+
+/// `//edit set` and `//edit undo`, told apart by the call's `path`.
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for name in ["set", "undo"] {
+            let word = arg_spec("word", String("word"), LinkedMap<String, Tag>(), true)
+            _ = try ctx.command_register(command_spec([String("/edit"), String(name)], [word], -1, String(), "global"))
+        }
+        // An older server sends no path, and the name is then all there is.
+        var old = LinkedMap<String, Tag>()
+        old.insert("command", Tag.String("edit"))
+        let read = CommandInput.read(to_bytes(Tag.Compound(old)))!
+        assert(read.path.len() == 1 and read.path[0] == "edit", "an older server's path: {read.path}")
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_COMMAND { return none }
+        let cmd = CommandInput.read(data)!
+        if cmd.command != "/edit" { return none }
+        assert(cmd.path.len() == 2 and cmd.path[0] == "/edit", "the path {cmd.path}")
+        let second = cmd.path[1].copy()
+        let ctx = GlobalCtx { token: token }
+        if cmd.suggest != none {
+            suggest(ctx, ["{second}-more"])!
+        } else {
+            reply(ctx, Text.plain("{cmd.command} {second} ran with {arg_text(cmd, "word")!!}"), false)!
+        }
+        return some(0)
+    }
 }
 
 @on("command_preprocess")
 pub fn preprocess(token: u64, event: Event) ! AbiError {
     let Tag.String(line) = event.fields.find(String("command")) else return
+    // The second is no command's name with its slash.
+    for (from, to) in [("/edit set original", "/edit undo rewritten"), ("/edit set foreign", "/say foreign")] {
+        if line == from {
+            let ctx = GlobalCtx { token: token }
+            try ctx.event_set_field("command", to_bytes(Tag.String(String(to))))
+            return
+        }
+    }
     if event.player("player") == none {
         let ctx = GlobalCtx { token: token }
         if line == "say hook-console-original" {
@@ -516,7 +562,7 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
 
 // Every player has the `ranks.warps` nodes by default. The provider having no opinion leaves them
 // that, but one with no time left, or whose check fails, refuses them.
-fn unanswered(host: mut PluginHost, owner: usize, caller: usize, raw: u64, wasm: bool) {
+fn unanswered(host: mut PluginHost, owner: usize, caller: usize, raw: u64) {
     assert(asked(mut host, caller, raw, "ranks.warps.open") == some(1), "no opinion uses the default")
     let budget = host.plugins[owner].guard.budgets.tick_ms
     let calls = host.plugins[owner].guard.calls
@@ -526,18 +572,15 @@ fn unanswered(host: mut PluginHost, owner: usize, caller: usize, raw: u64, wasm:
     host.plugins[owner].guard.budgets.tick_ms = budget
     assert(asked(mut host, caller, raw, "ranks.warps.refused") == some(0), "a check returning an error refuses")
     assert(host.plugins[owner].enabled and host.plugins[owner].guard.calls == calls + 1, "it was asked once and stays enabled")
-    // A WASM plugin can't run again after a panic until it's reloaded.
-    if not wasm {
-        _ = host.take_notices()
-        assert(asked(mut host, caller, raw, "ranks.warps.broken") == some(0), "a check that panics refuses")
-        var faulted = false
-        for n in host.take_notices() {
-            if let Notice.Faulted(f) = n {
-                if f.handler == "permissions.check" { faulted = true }
-            }
+    _ = host.take_notices()
+    assert(asked(mut host, caller, raw, "ranks.warps.broken") == some(0), "a check that panics refuses")
+    var faulted = false
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n {
+            if f.handler == "permissions.check" { faulted = true }
         }
-        assert(faulted, "the panic is reported")
     }
+    assert(faulted, "the panic is reported")
     assert(asked(mut host, caller, raw, "ranks.warps.open_after") == some(1), "the next check with no opinion uses the default")
 }
 
@@ -650,7 +693,7 @@ fn exercise(scratch: String, wasm: bool, pinned: bool, gone: bool? = none) {
         assert(host.plugins[owner].guard.calls == before + 2, "one provider vote per node, no recursion")
         let dynamic = host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, [1])
         assert(dynamic.status == some(0) and dynamic.fault == none, "dynamic fallback and provider overrides: {dynamic.status}")
-        unanswered(mut host, owner, caller, raw, wasm)
+        unanswered(mut host, owner, caller, raw)
         let version = host.bindings.permission_version
         _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [10, 0])
         assert(host.bindings.permission_version > version, "the selected provider invalidated its answers")

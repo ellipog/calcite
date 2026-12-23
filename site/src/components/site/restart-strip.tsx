@@ -47,11 +47,13 @@ export interface StripNumbers {
 	vanillaLost: number;
 }
 
-/** A tick's milliseconds, and a lane in cells: a tick's bar and the cell after it, room over the bars for what's said of them, the bars, and the connection's line under them. */
-const SLOT = 50, PITCH = 4, BAR = 3, TOP = 13, BAR_H = 14, LANE = TOP + BAR_H + 2 + 6, CELL = 2;
+/** A tick's milliseconds, and a lane in cells: a tick's bar and the cell after it, the bars, and those with the connection's line under them. The room over the bars is `--top`, as a phone's has two lines: the lane's name, and what's said of a gap. */
+const SLOT = 50, PITCH = 4, BAR = 3, BAR_H = 14, FOOT = BAR_H + 2 + 6, CELL = 2;
 const NONE = 0, TICK = 1, LOST = 2, HELD = 3, DOWN = 4;
 /** The ticks the lanes are left alone before the page restarts them itself, and from that restart to its starting the lower lane again. */
 const IDLE = 180, REVIVE = 50;
+/** The ticks that the longest of what's said of a stop, a start and a crash runs over, in any language, and the pixels kept between two of them. */
+const STOP_ROOM = 19, START_ROOM = 20, CRASH_ROOM = 43, GAP = 8;
 const INK = 0xffd03818;
 
 interface Chip {
@@ -64,7 +66,7 @@ interface Chip {
 export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; numbers: StripNumbers; className?: string }) {
 	const box = useRef<HTMLDivElement>(null), cv = useRef<HTMLCanvasElement>(null);
 	const chipEls = useRef(new Map<number, HTMLSpanElement>());
-	const api = useRef<{ restart(user?: boolean): void; crash(): void; start(text?: string): void }>({ restart() {}, crash() {}, start() {} });
+	const api = useRef<{ restart(user?: boolean): void; crash(): void; start(text?: string): void; place(): void }>({ restart() {}, crash() {}, start() {}, place() {} });
 	const [busy, setBusy] = useState(false);
 	const [down, setDown] = useState(false);
 	const [chips, setChips] = useState<Chip[]>([]);
@@ -75,7 +77,7 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 		if (!el || !c) return;
 		const calm = still(), sec = (v: number) => v.toLocaleString(intl, { maximumFractionDigits: 2 });
 		const lanes: number[][] = [[], []], list: Chip[] = [];
-		let S: Surface | null = null, cap = 0, head = 0, hold = 0, vDown = false, vSince = 0, ids = 0;
+		let S: Surface | null = null, top = 0, cap = 0, head = 0, hold = 0, vDown = false, vSince = 0, ids = 0;
 		// left alone, the page restarts them itself now and then, and starts the lower lane again a while after
 		let raf = 0, on = false, due = 0, live = false, quiet = 0, revive = 0;
 
@@ -138,17 +140,21 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 				setDown(false);
 				if (text) say(1, text);
 			},
+			// the newest first: one that would run into what's said after it isn't shown
+			place() {
+				if (!S) return;
+				const cell = S.px / S.dpr, next = [Infinity, Infinity];
+				for (let i = list.length - 1; i >= 0; i--) {
+					const ch = list[i], e = chipEls.current.get(ch.id), x = (S.cols - (head - ch.slot) * PITCH) * cell;
+					if (!e) continue;
+					const fits = x + e.offsetWidth + GAP <= next[ch.lane];
+					if (fits) next[ch.lane] = x;
+					e.style.transform = `translateX(${x}px)`;
+					e.style.visibility = fits ? '' : 'hidden';
+				}
+			},
 		};
 		api.current = act;
-
-		const place = () => {
-			if (!S) return;
-			const cell = S.px / S.dpr;
-			for (const ch of list) {
-				const e = chipEls.current.get(ch.id);
-				if (e) e.style.transform = `translateX(${(S.cols - (head - ch.slot) * PITCH) * cell}px)`;
-			}
-		};
 		const draw = () => {
 			if (!S) return;
 			const { cols, rows, u32 } = S;
@@ -157,7 +163,7 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 				if (x >= 0 && x < cols && y < rows) u32[y * cols + x] = INK;
 			};
 			lanes.forEach((lane, l) => {
-				const y0 = l * LANE + TOP, line = y0 + BAR_H + 1;
+				const y0 = l * (top + FOOT) + top, line = y0 + BAR_H + 1;
 				for (let i = 0; i < lane.length; i++) {
 					const x0 = cols - (lane.length - i) * PITCH, s = lane[i];
 					if (x0 + PITCH <= 0 || s === NONE) continue;
@@ -168,24 +174,29 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 				}
 			});
 			S.flush();
-			place();
+			act.place();
 		};
 
 		// The lanes as the page opens: a restart a few seconds ago, and the lower lane started again
-		// since. Still, a crash after it too.
+		// since. Still, a crash after it too, and on a phone the crash alone. What's said of the last of
+		// them has room to its right, and of each before it up to the next.
 		const build = () => {
 			S = surface(c, CELL);
+			top = parseFloat(getComputedStyle(el).getPropertyValue('--top')) / CELL;
 			const want = Math.ceil(S.cols / PITCH) + 1;
 			if (want === cap) return draw();
 			cap = want;
 			lanes[0].length = lanes[1].length = list.length = 0;
 			head = hold = vSince = quiet = revive = 0;
 			vDown = live = false;
-			const at = (f: number) => Math.round(cap * f);
+			const at = (f: number, last: number) => Math.min(Math.round(cap * f), last);
+			const crash = calm ? at(0.7, cap - CRASH_ROOM) : cap;
+			const start = at(calm ? 0.4 : 0.72, crash - START_ROOM);
+			const restart = at(calm ? 0.25 : 0.55, start - STOP_ROOM);
 			for (let i = 0; i < cap; i++) {
-				if (i === at(calm ? 0.25 : 0.55)) act.restart();
-				if (i === at(calm ? 0.4 : 0.72)) act.start(copy.started);
-				if (calm && i === at(0.7)) act.crash();
+				if (i === restart) act.restart();
+				if (i === start) act.start(copy.started);
+				if (i === crash) act.crash();
 				push();
 			}
 			setChips([...list]);
@@ -229,8 +240,12 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 		};
 	}, [copy, numbers, intl]);
 
+	// once they're on the page: still lanes draw no frame that would place them
+	useEffect(() => api.current.place(), [chips]);
+
+	const lane = (l: number, px: string) => `calc((var(--top) + ${FOOT * CELL}px) * ${l} + ${px})`;
 	// a lane's name and what it's doing, in the room over its bars, on paper so what's said of a gap passes under it
-	const head = 'pointer-events-auto absolute left-0 flex items-center gap-2.5 bg-paper pr-4 pl-(--side) font-mono text-xs leading-none whitespace-nowrap';
+	const head = 'pointer-events-auto absolute left-0 flex h-6 items-center gap-2.5 bg-paper pr-4 pl-(--side) font-mono text-xs leading-none whitespace-nowrap';
 	return (
 		<figure className={cn('m-0', className)}>
 			<div className="mb-6 grid gap-y-5 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:items-end lg:gap-x-10">
@@ -244,9 +259,9 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 					</Button>
 				</div>
 			</div>
-			<div ref={box} className="bleed relative overflow-hidden rule-t">
-				<canvas ref={cv} role="img" aria-label={copy.label} className="block w-full" style={{ height: 2 * LANE * CELL }} />
-				<i className="pointer-events-none absolute inset-x-0 rule-t" style={{ top: LANE * CELL }} aria-hidden />
+			<div ref={box} className="bleed relative overflow-hidden rule-t [--top:44px] sm:[--top:26px]">
+				<canvas ref={cv} role="img" aria-label={copy.label} className="block w-full" style={{ height: lane(2, '0px') }} />
+				<i className="pointer-events-none absolute inset-x-0 rule-t" style={{ top: lane(1, '0px') }} aria-hidden />
 				{chips.map((ch) => (
 					<span
 						key={ch.id}
@@ -255,17 +270,17 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 							else chipEls.current.delete(ch.id);
 						}}
 						className="pointer-events-none absolute left-0 pl-0.5 font-mono text-[11px] leading-none whitespace-nowrap will-change-transform"
-						style={{ top: ch.lane * LANE * CELL + 8, transform: 'translateX(-200vw)' }}
+						style={{ top: lane(ch.lane, 'var(--top) - 18px'), transform: 'translateX(-200vw)' }}
 					>
 						{ch.text}
 					</span>
 				))}
 				<div className="pointer-events-none absolute inset-0">
-					<p className={head} style={{ top: 1, height: TOP * CELL - 2 }}>
+					<p className={head} style={{ top: 1 }}>
 						<b className="font-medium">{copy.calcite}</b>
 						<span>{busy ? copy.held : copy.ticking}</span>
 					</p>
-					<p className={head} style={{ top: LANE * CELL + 1, height: TOP * CELL - 2 }}>
+					<p className={head} style={{ top: lane(1, '1px') }}>
 						<b className="font-medium">{copy.vanilla}</b>
 						<span>{down ? copy.stopped : copy.ticking}</span>
 						{down && (

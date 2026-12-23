@@ -4,8 +4,8 @@
 /// signature cache, and the chunks a client has, through and back; the contract's parts that
 /// differ; a player's item cooldowns, the block they're breaking and their address, through and back,
 /// and blobs of the formats before read without the latter (CAL-1056); what the handshake said of a
-/// player whose connection a plugin translates, through and back; and the signals a holder
-/// passes on.
+/// player whose connection a plugin translates, through and back; where each client connected, through
+/// and back (CAL-2821); and the signals a holder passes on.
 module test.handoff
 
 import auth.profile.{GameProfile, ProfileProperty}
@@ -15,6 +15,7 @@ import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import nbt.tag.{Tag}
+import plugin.net_hooks.{HandshakeInfo}
 import resources.identifier.{Identifier}
 import server.chat.{Chain, LastSeenValidator, SignatureCache}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
@@ -202,6 +203,55 @@ fn claims() {
     }
 }
 
+// Where each player's client connected goes with them in the blob, and so in the record a child makes
+// of taking them over. One nothing is known of has none, and beside them a translated player keeps
+// their claim.
+fn hosts() {
+    let said = HandshakeInfo { protocol: 779, host: "play.example.org", typed_host: "example.org", port: 25570, intention: ClientIntent.Transfer, markers: ["FML3", ""], replaced: true }
+    var modded = player(12, 2)
+    modded.handshake = some(said.copy())
+    modded.client_protocol = 763
+    var plain = player(13, 3)
+    plain.transferred = false
+    plain.handshake = some(HandshakeInfo { protocol: 778, host: "192.0.2.7", typed_host: "192.0.2.7", port: 25565, intention: ClientIntent.Login, markers: [] })
+    let claim = HandedClaim { handshake: ClientIntention { protocol_version: 763, host_name: "old.example.org", port: 25571, intention: ClientIntent.Login }, plugin: "refract", state: [2, 251, 0] }
+    plain.claim = some(claim.copy())
+    let s = HandedServer { protocol: 778, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, players: [player(11, 1), modded, plain], used_nonces: [] }
+    let want = "none | 779 play.example.org example.org 25570 true [FML3, ] true 763 | 778 192.0.2.7 192.0.2.7 25565 false [] false 0"
+    let thirteen = s.to_blob()
+    check("{thirteen[1 + 15 + 3]}", "13", "a handoff that says where players connected")
+    match from_blob(thirteen.copy()) {
+        Received.Handed(back) => {
+            check(hosts_of(back.players), want, "where they connected")
+            check("{back.players[1].claim == none} {back.players[2].claim == some(claim.copy())}", "true true", "the claims beside them")
+            check(hex(back.to_blob()), hex(thirteen), "written again")
+        },
+        Received.Refused(r) => panic("format 13 refused: {r.reason}"),
+    }
+    let net = Net.new()!
+    var log = Link.record(net)
+    log.adoption(AdoptionStep.Stage(1000, s.players.copy()))
+    var replay = Link.replay(log.take_log())!
+    match replay.next_input()! {
+        Input.Adoption(AdoptionStep.Stage(_, players)) => {
+            check(hosts_of(players), want, "where they connected, in the record")
+            check("{players[1].claim == none} {players[2].claim == some(claim)}", "true true", "the claims beside them, in the record")
+        },
+        _ => panic("the record holds something else"),
+    }
+}
+
+fn hosts_of(players: List<HandedPlayer>) -> String {
+    var out = List<String>()
+    for p in players {
+        match p.handshake {
+            some(h) => out.push("{h.protocol} {h.host} {h.typed_host} {h.port} {h.intention == ClientIntent.Transfer} {h.markers} {h.replaced} {p.client_protocol}"),
+            none => out.push(String("none")),
+        }
+    }
+    return out.join(" | ")
+}
+
 // What a client encodes, as it'd go on the wire, decoded by `d` as it arrives.
 fn through(d: mut Decoder, bytes: List<u8>) -> List<List<u8>> {
     d.push(bytes)
@@ -317,6 +367,10 @@ fn contract() {
     check("{contract_changes(old.copy(), viewed.copy())} {needs_configuring(contract_changes(old.copy(), viewed.copy()))} {contract_detail(old.copy(), viewed.copy())}", "[view distance] false [view distance 10 to 32]", "a view distance change")
     let packed = "protocol=1\nview distance=10\nonline mode=false\nregistries=bbbb\nnew part=x\n".to_bytes()
     check("{needs_configuring(contract_changes(old.copy(), packed.copy()))} {change_tier(String("online mode")) == Tier.Kept} {change_tier(String("new part")) == Tier.Configure} {change_tier(String("tags")) == Tier.Game}", "true true true true", "the tiers")
+    // Anti-xray's line is there only where it's on, so a build from before it reads as one with it
+    // off. Its players' chunks are sent again; a build that doesn't know it configures them again.
+    let hidden = "protocol=1\nview distance=10\nonline mode=true\nregistries=aaaa\nanti-xray=decoys:veins raycast:false extra:\n".to_bytes()
+    check("{contract_changes(old.copy(), hidden.copy())} {contract_changes(hidden.copy(), old.copy())} {needs_configuring(contract_changes(old.copy(), hidden.copy()))} {change_tier(String("anti-xray")) == Tier.Game}", "[anti-xray] [anti-xray] false true", "anti-xray")
 }
 
 fn holder() {
@@ -498,6 +552,7 @@ fn saving_hold_barrier() {
 pub fn main() {
     blob()
     claims()
+    hosts()
     streams()
     chat()
     chunks()

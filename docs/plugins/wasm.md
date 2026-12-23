@@ -110,4 +110,4 @@ The server opens Wasmtime, a shared library, when the first WASM plugin loads. C
 - Import anything but the host's functions. The server refuses a module that imports from a module other than `calcite_v1`, apart from the hooks a Calx build adds itself.
 - Load a data pack. A bundle's `data/` pack loads only for a plugin running native, and with `require-trusted-plugins=true` only for a trusted one.
 
-It also runs differently from a native build: `usize` is 32 bits, `plugin-heap-mb` caps the memory of each of its instances, a call over its time budget is stopped where it is, and after a fault its later calls fault until it's reloaded. The [configuration guide](../guide/configuration.md#plugins) gives the details.
+It also runs differently from a native build: `usize` is 32 bits, `plugin-heap-mb` caps the memory of each of its instances, a call over its time budget is stopped where it is, and a call that's stopped or panics loses what the module kept in memory between calls ([Faults](capabilities-and-budgets.md#faults)). The [configuration guide](../guide/configuration.md#plugins) gives the details.

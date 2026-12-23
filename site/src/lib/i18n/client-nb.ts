@@ -135,7 +135,7 @@ export const CLIENT_NB: ClientDict = {
 		resume: 'Fortsett',
 	},
 	ground: {
-		label: 'Bakken under siden: gress og trær, jord, stein, deepslate og bedrock, med grotter og malm. Hold pekeren på en blokk for å mine den.',
+		label: 'Bakken under siden: gress og trær, jord, stein, dypskifer og bedrock, med grotter og malm. Hold pekeren på en blokk for å mine den.',
 		holdToMine: 'hold på en blokk for å mine den',
 		minedOne: '{n} blokk minet',
 		minedMany: '{n} blokker minet',
@@ -143,7 +143,7 @@ export const CLIENT_NB: ClientDict = {
 	genSteps: {
 		all: 'Alle trinn',
 		details: [
-			'Seeden bestemmer hvor strukturer som landsbyer kan begynne.',
+			'Seedet bestemmer hvor strukturer som landsbyer kan begynne.',
 			'Temperatur, fuktighet og andre klimaverdier bestemmer biomet på hvert sted.',
 			'Støyfunksjoner former terrenget og skiller fast stein fra luft og vann.',
 			'Overflatereglene dekker blottlagt stein med gress, sand eller andre blokker som passer til biomet.',

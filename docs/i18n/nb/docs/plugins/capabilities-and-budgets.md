@@ -70,7 +70,7 @@ Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må væ
 
 ### Hva budsjettet måler {#what-a-budget-measures}
 
-Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
+Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. På Linux regnes ikke tiden maskinen holder tråden igjen, med i den faktiske tiden, for eksempel når alle prosessorene er opptatt eller CPU-grensen til en container er brukt opp. Windows og macOS oppgir ikke hvor lenge det varte, så der regnes den med. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
 
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 
@@ -92,7 +92,16 @@ Et kall gir feil i disse tilfellene.
 - Kallet bruker opp kvoten eller overskrider budsjettet.
 - `on_call` returnerer negativ status. Unntaket er tjenester og håndterere for hendelser fra andre plugins. Der går statusen tilbake til den som kalte.
 
-Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<id>.txt` med samme oppsett som krasjrapportene i vanilla. Etter panikk, en felle eller et kall som er stoppet fordi det gikk over budsjettet, avviser WebAssembly-instansen alle senere kall. De gir feil til pluginen lastes inn på nytt, men trinnene i verdensgenereringen får en ny instans. I en native plugin kjører neste kall som vanlig.
+Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<id>.txt` med samme oppsett som krasjrapportene i vanilla.
+
+En feil koster pluginen bare det ene kallet, og neste kall kjører som vanlig. Etter panikk, en felle eller et kall som er stoppet fordi det gikk over budsjettet, får en WebAssembly-plugin en ny instans til neste kall:
+
+- Det hosten tar vare på, beholdes: postene, oppgavene, håndtererne, kommandoene, registreringene, tjenestene og handlene til pluginen, og alt den venter på, for eksempel en fil.
+- Det modulen hadde i sitt eget minne mellom kall, er borte. En Calx-plugin har noe der bare hvis den bruker `Global` fra `std.memory`, som da er tom. I en C- eller Rust-plugin går alle statiske variabler tilbake til startverdien, og `on_load` kjører ikke på nytt for å sette dem. Lagre det som må vare, i en [post](data-and-config.md), og la kode som trenger en mellomlagret verdi, lese den på nytt når den mangler. `on_unload` kjører også i den nye instansen. Hvis den lagrer statiske variabler, må den først sjekke at de er lest inn. Ellers overskriver den posten med startverdiene.
+
+En plugin som ber om [`hold_tick`](#plugins-that-may-be-slow), får ingen ny instans etter en feil. En som er konvertert fra Java, har alt den vet i det minnet, så i en ny instans ville den ikke gjort noe og heller ikke meldt om feil. I stedet feiler de neste kallene til du laster den inn på nytt eller feilgrensen slår den av.
+
+En plugin som [lagrer verdener](../../../../../docs/plugins/STORAGE.md), gjør det i en egen instans, atskilt fra de andre kallene sine. En feil i et lagringskall lukker den instansen, enten den er native eller WebAssembly, og serveren åpner en ny.
 
 Når en protokolloversetter feiler på en ramme, sier linjen i loggen og rapporten også hva den holdt på med: pakken, spilleren og størrelsen på innholdet i pakken, for eksempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. En pakke fra en eldre klient oppgis med nummeret den har i den klientens protokoll.
 
@@ -100,8 +109,8 @@ Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` 
 
 Sett `plugin-fault-limit=0` for aldri å slå av en plugin på grunn av feil, for eksempel en oversetter som alle spillere på en eldre versjon er avhengige av. For én enkelt plugin setter du `fault-limit` (0 til 1 000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gjelder da i stedet for serverens grense.
 
-Med grensen 0 blir et kall som gir feil, fortsatt stoppet, og en klient kobles fortsatt fra når oversetteren får feil på en av rammene. I hvert tidsrom får bare de 5 første feilene en linje i loggen og en krasjrapport. Deretter sier én linje hvor mange flere det var. En WebAssembly-plugin som har sluttet å svare etter en panikk, gir feil helt til den lastes på nytt.
+Med grensen 0 blir et kall som gir feil, fortsatt stoppet, og en klient kobles fortsatt fra når oversetteren får feil på en av rammene. I hvert tidsrom får bare de 5 første feilene en linje i loggen og en krasjrapport. Deretter sier én linje hvor mange flere det var.
 
 ## Karantene {#quarantine}
 
-Isolasjonen kan ikke fange opp alt en betrodd native plugin gjør. Et krasj i `unsafe`-koden, for eksempel en segmenteringsfeil, avslutter serveren. Hvert kall kjører med konteksten `plugin:<id>:<handler>`. Derfor står pluginens navn i krasjrapporten, og serveren setter den i [karantene](../hosting.md#the-crash-report-and-the-quarantine). Den lastes ikke ved neste oppstart før en operatør fjerner oppføringen med `quarantine release` og nummeret fra `quarantine list`.
+Isolasjonen kan ikke fange opp alt en klarert native plugin gjør. Et krasj i `unsafe`-koden, for eksempel en segmenteringsfeil, avslutter serveren. Hvert kall kjører med konteksten `plugin:<id>:<handler>`. Derfor står pluginens navn i krasjrapporten, og serveren setter den i [karantene](../hosting.md#the-crash-report-and-the-quarantine). Den lastes ikke ved neste oppstart før en operatør fjerner oppføringen med `quarantine release` og nummeret fra `quarantine list`.

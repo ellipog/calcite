@@ -133,7 +133,7 @@ export const SERVER_PT: ServerDict = {
 				done: 'todos os {total} em {s} s',
 				again: 'Gerar de novo',
 				clock: '{s} s',
-				caption: 'Cada quadrado mostra os {total} chunks do benchmark de um mundo visto de cima, um ponto por chunk, na taxa medida no mesmo {cpu} (mediana de {passes} execuções): Calcite e Pumpkin no Minecraft 26.4.1, servidores Java no 26.3.',
+				caption: 'Cada quadrado mostra os {total} chunks do benchmark de um mundo visto de cima, um ponto por chunk, na taxa medida no mesmo {cpu} (mediana de {passes} execuções): Calcite no Minecraft 26.4.1, Pumpkin no 26.4, servidores Java no 26.3.',
 				captionPacks: 'Cada quadrado mostra os {total} chunks do benchmark com Terralith e Terratonic no mesmo {cpu} com Minecraft 26.3 (mediana de {passes} execuções).',
 				aria: '{name}: {v} chunks por segundo em {threads}',
 			},
@@ -207,7 +207,7 @@ export const SERVER_PT: ServerDict = {
 			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'CPU do Calcite, s'],
 			memCol: 'Memória do Calcite, MiB',
 			pointsLeftVanilla: [
-				'Terreno vanilla sem datapacks, na seed do C2ME, {seed} (Linux, mediana de {passes} passadas alternadas, um servidor por vez). Calcite e Pumpkin rodaram no Minecraft 26.4.1; as referências Java são do 26.3 na mesma máquina.',
+				'Terreno vanilla sem datapacks, na seed do C2ME, {seed} (Linux, mediana de {passes} passadas alternadas, um servidor por vez). Calcite rodou no Minecraft 26.4.1 e Pumpkin no 26.4; as referências Java são do 26.3 na mesma máquina.',
 				'Cada execução começa em um mundo novo com um aquecimento de {warmup} blocos ao redor da origem, e depois mede um raio de {radius} blocos em torno de 1.000.000, 1.000.000: {chunks} chunks.',
 				'Os servidores Java rodam no JDK 25 com as flags do C2ME e um heap de 16 GiB pré-alocado, então o pico de memória deles não entra na comparação. O Calcite ficou entre 761 e 1.307 MiB RSS e o Pumpkin entre 668 e 1.079 MiB.',
 				'Em uma execução longa, o vanilla com Chunky enche o heap, então ele recebe o flush do save-all do próprio vanilla a cada 120 segundos, o que custa cerca de 8% de desempenho. O benchmark do C2ME dá ao vanilla um Chunky modificado que não foi publicado.',

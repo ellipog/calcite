@@ -668,6 +668,11 @@ impl MovementStates {
         return self.sweep[usize(state)] == 0u8 and f.block(state) != f.ids.moving_piston
     }
 
+    /// Whether `state`'s shape is a whole block, whatever moves.
+    pub fn is_whole(self, state: u32) -> bool {
+        return usize(state) < self.sweep.len() and self.sweep[usize(state)] & SWEEP_UNIT != 0u8
+    }
+
     /// `clip_collider_state_hits` where the block's shape needs nothing of the level: 1 where the
     /// clip from `from` to `to` hits it, 0 where it doesn't, and -1 where its shape needs the
     /// level, a shulker box's, a moving piston's or lava's.
@@ -987,6 +992,17 @@ impl MovementStates {
     /// The shapes of `blocks` near `b`, the box an entity sweeps as it moves, as `BlockCollisions`
     /// gives them for `mover`, each with its block.
     pub fn colliders<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, mover: Mover) -> Colliders {
+        return self.gather(f, blocks, b, mover, none)
+    }
+
+    /// Whether one of the shapes `colliders` gives is clear of `was`, as `isEntityCollidingWithAnythingNew`
+    /// looks for one: no block is read past the first (CAL-2897).
+    pub fn collides_anew<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, mover: Mover, was: Aabb) -> bool {
+        return adds_clear(self.gather(f, blocks, b, mover, some(was)), 0, some(was))
+    }
+
+    // `colliders`, up to the first that's clear of `was` where that's given.
+    fn gather<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, mover: Mover, was: Aabb?) -> Colliders {
         var out = Colliders.new()
         // `Shapes.create` makes nothing of a box thinner than 1.0E-7, which meets no shape but a
         // whole block.
@@ -1082,8 +1098,10 @@ impl MovementStates {
             return out
         }
         var box = Swept.new(x0, y0, z0, x1, y1, z1, SWEEP_FACE)
-        if not moving and self.sweep_at_once(blocks, mover, mut box) {
+        if not moving and self.read_at_once(blocks, mover, mut box) {
+            var last = (x1, y1, z1)
             _ = box.any(|x, y, z, state| {
+                let had = out.ends.len()
                 if self.sweep[usize(state)] & SWEEP_UNIT != 0u8 {
                     let (fx, fy, fz) = (f64(x), f64(y), f64(z))
                     if b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
@@ -1092,14 +1110,18 @@ impl MovementStates {
                         out.at.push((x, y, z))
                     }
                 } else {
-                    let had = out.ends.len()
                     self.add_shape(f, mut out, state, x, y, z, b, mover, sized)
                     if out.ends.len() > had {
                         out.at.push((x, y, z))
                     }
                 }
-                false
+                let clear = adds_clear(out, had, was)
+                if clear {
+                    last = (x, y, z)
+                }
+                clear
             })
+            blocks.ask_swept_to(box, last)
             return out
         }
         if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
@@ -1158,6 +1180,9 @@ impl MovementStates {
                             if out.ends.len() > had_moving {
                                 out.at.push((x, y, z))
                             }
+                            if adds_clear(out, had_moving, was) {
+                                return out
+                            }
                         }
                         continue
                     }
@@ -1170,6 +1195,7 @@ impl MovementStates {
                     if flags & (if edges == 0 { SWEEP_HIT } else { SWEEP_FACE }) == 0 {
                         continue
                     }
+                    let had = out.ends.len()
                     if flags & SWEEP_UNIT != 0 {
                         let fx = f64(x)
                         let fy = f64(y)
@@ -1179,9 +1205,11 @@ impl MovementStates {
                             out.ends.push(out.boxes.len())
                             out.at.push((x, y, z))
                         }
+                        if adds_clear(out, had, was) {
+                            return out
+                        }
                         continue
                     }
-                    let had = out.ends.len()
                     if flags & SWEEP_SHULKER != 0 {
                         self.add_lid(mut out, state, blocks.shulker_progress(x, y, z), x, y, z, b, sized)
                     } else if flags & SWEEP_LAVA != 0 {
@@ -1199,6 +1227,9 @@ impl MovementStates {
                     }
                     if out.ends.len() > had {
                         out.at.push((x, y, z))
+                    }
+                    if adds_clear(out, had, was) {
+                        return out
                     }
                 }
             }
@@ -1264,21 +1295,30 @@ impl MovementStates {
                 return DirectMove { mx: dx, my: dy, mz: dz }
             }
             let top = f64(flat_y_max + 1)
-            if all_unit and not has_skip and sized and (b.min_y == top or b.min_y >= top + 1.0e-7) and b.max_x - b.min_x > 1.0e-7 and b.max_z - b.min_z > 1.0e-7 {
-                var ry = dy
-                if dy < 0.0 {
+            if all_unit and not has_skip and sized and (b.min_y == top or b.min_y - top >= 1.0e-7) and b.max_x - b.min_x > 1.0e-7 and b.max_z - b.min_z > 1.0e-7 {
+                if area.min_y >= top {
+                    return DirectMove { mx: dx, my: dy, mz: dz }
+                }
+                // It meets the ground, so less than 1.0E-7 along any axis is nothing, as
+                // `Shapes.collide` has it once there's a shape at all (CAL-3027).
+                let rx = cut_tiny(dx)
+                let rz = cut_tiny(dz)
+                var ry = cut_tiny(dy)
+                if ry < 0.0 {
                     let gap = top - b.min_y
                     if gap > ry {
                         ry = gap
                     }
                 }
-                if try_support and dy < 0.0 and dy != ry {
+                // Over the edge of a chunk what it lands on is looked for by itself, as that asks for
+                // the chunks once more, `findSupportingBlock` (CAL-3031).
+                if try_support and dy < 0.0 and dy != ry and (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4) {
                     let asked = dx * dx + dy * dy + dz * dz
-                    let length = dx * dx + ry * ry + dz * dz
+                    let length = rx * rx + ry * ry + rz * rz
                     let moved_ok = length > 1.0e-7 or asked - length < 1.0e-7
-                    let px = if moved_ok { cur_x + dx } else { cur_x }
+                    let px = if moved_ok { cur_x + rx } else { cur_x }
                     let py = if moved_ok { cur_y + ry } else { cur_y }
-                    let pz = if moved_ok { cur_z + dz } else { cur_z }
+                    let pz = if moved_ok { cur_z + rz } else { cur_z }
                     let test = Aabb { min_x: px - half_w, min_y: py - 1.0e-6, min_z: pz - half_w, max_x: px + half_w, max_y: py, max_z: pz + half_w }
                     if half_w > 0.0 and test.min_x >= area.min_x and test.max_x <= area.max_x and test.min_y >= area.min_y and test.max_y <= area.max_y and test.min_z >= area.min_z and test.max_z <= area.max_z {
                         let ux = i32.saturate(px.floor())
@@ -1287,14 +1327,14 @@ impl MovementStates {
                         let fy = f64(flat_y_max)
                         let fz = f64(uz)
                         if test.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
-                            return DirectMove { mx: dx, my: ry, mz: dz, support_known: true, support: some((ux, flat_y_max, uz)) }
+                            return DirectMove { mx: rx, my: ry, mz: rz, support_known: true, support: some((ux, flat_y_max, uz)) }
                         }
                         if no_blocks {
-                            return DirectMove { mx: dx, my: ry, mz: dz, support_known: true, support: none }
+                            return DirectMove { mx: rx, my: ry, mz: rz, support_known: true, support: none }
                         }
                     }
                 }
-                return DirectMove { mx: dx, my: ry, mz: dz }
+                return DirectMove { mx: rx, my: ry, mz: rz }
             }
         }
         var met = Met.new()
@@ -1514,12 +1554,17 @@ impl MovementStates {
     /// nothing asked, where they have to be read each on its own: the level can't, `mover` passes through
     /// one, or there's one whose shape is asked of the level, a shulker box, or lava for what stands on it.
     pub fn sweep_at_once<B: CollisionBlocks>(self, blocks: B, mover: Mover, box: mut Swept) -> bool {
-        let asked = SWEEP_SHULKER | (if mover.stands_on_lava { SWEEP_LAVA } else { 0u8 })
-        if mover.skip_a != none or mover.skip_b != none or not box.fits() or not blocks.swept_box(self.sweep, mut box) or box.flags & asked != 0u8 {
+        if not self.read_at_once(blocks, mover, mut box) {
             return false
         }
         blocks.ask_swept(box)
         return true
+    }
+
+    // `sweep_at_once`, the chunk cache not asked yet.
+    fn read_at_once<B: CollisionBlocks>(self, blocks: B, mover: Mover, box: mut Swept) -> bool {
+        let asked = SWEEP_SHULKER | (if mover.stands_on_lava { SWEEP_LAVA } else { 0u8 })
+        return mover.skip_a == none and mover.skip_b == none and box.fits() and blocks.swept_box(self.sweep, mut box) and box.flags & asked == 0u8
     }
 
     // Adds to `met` the shape of the block at x, y, z with `flags`, one that isn't whole, where it
@@ -1745,6 +1790,8 @@ impl MovementStates {
         return best
     }
 
+    /// Whether any block's shape meets `b`, `noBlockCollision`'s other way round: none is read past the
+    /// first that does (CAL-2897).
     pub fn has_collider<B: CollisionBlocks>(self, f: Facts, blocks: B, b: Aabb, mover: Mover) -> bool {
         let x0 = i32.saturate((b.min_x - 1.0e-7).floor()) - 1
         let x1 = i32.saturate((b.max_x + 1.0e-7).floor()) + 1
@@ -1752,10 +1799,20 @@ impl MovementStates {
         let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
         let moving = blocks.has_moving()
+        // As `colliders` has it.
+        let sized = not (b.max_x - b.min_x < 1.0e-7) and not (b.max_y - b.min_y < 1.0e-7) and not (b.max_z - b.min_z < 1.0e-7)
         var box = Swept.new(x0, y0, z0, x1, y1, z1, SWEEP_FACE)
-        if not moving and self.sweep_at_once(blocks, mover, mut box) {
-            let sized = b.max_x - b.min_x > 1.0e-7 and b.max_y - b.min_y > 1.0e-7 and b.max_z - b.min_z > 1.0e-7
-            return box.any(|x, y, z, state| self.meets_shape(f, blocks, state, self.sweep[usize(state)], x, y, z, b, mover, sized))
+        if not moving and self.read_at_once(blocks, mover, mut box) {
+            var last = (x1, y1, z1)
+            let met = box.any(|x, y, z, state| {
+                let hit = self.meets_shape(f, blocks, state, self.sweep[usize(state)], x, y, z, b, mover, sized)
+                if hit {
+                    last = (x, y, z)
+                }
+                hit
+            })
+            blocks.ask_swept_to(box, last)
+            return met
         }
         if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
             return false
@@ -1765,9 +1822,7 @@ impl MovementStates {
         if not moving and one_chunk and y0 + 2 <= y1 and blocks.swept_air(x0, y0 + 2, z0, x1, y1, z1) {
             y_hi = y0 + 1
         }
-        let sized = b.max_x - b.min_x > 1.0e-7 and b.max_y - b.min_y > 1.0e-7 and b.max_z - b.min_z > 1.0e-7
         let has_skip = mover.skip_a != none or mover.skip_b != none
-        var found = false
         var has_last = false
         var last_cx = 0
         var last_cz = 0
@@ -1798,19 +1853,13 @@ impl MovementStates {
                     if state == 0u32 {
                         continue
                     }
-                    if found {
-                        continue
-                    }
                     if has_skip and (mover.skip_a == some((x, y, z)) or mover.skip_b == some((x, y, z))) {
                         continue
                     }
                     if moving and f.block(state) == f.ids.moving_piston {
                         if let pieces = blocks.moving_shape(x, y, z, mover.noclip) {
                             if self.moving_meets(pieces, x, y, z, b, sized) {
-                                if one_chunk {
-                                    return true
-                                }
-                                found = true
+                                return true
                             }
                         }
                         continue
@@ -1826,15 +1875,12 @@ impl MovementStates {
                         continue
                     }
                     if self.meets_shape(f, blocks, state, flags, x, y, z, b, mover, sized) {
-                        if one_chunk {
-                            return true
-                        }
-                        found = true
+                        return true
                     }
                 }
             }
         }
-        return found
+        return false
     }
 
     fn lid_meets(self, state: u32, progress: f32, x: i32, y: i32, z: i32, b: Aabb, sized: bool) -> bool {
@@ -2142,6 +2188,12 @@ fn pos_before(a: (i32, i32, i32), b: (i32, i32, i32)) -> bool {
     return ax < bx
 }
 
+/// How far `distance` goes past a shape that doesn't stop it, `VoxelShape.collideX`: less than 1.0E-7
+/// either way is nothing. For moves that meet a shape at all: one that meets none is whole.
+pub fn cut_tiny(distance: f64) -> f64 {
+    return if distance.abs() < 1.0e-7 { 0.0 } else { distance }
+}
+
 fn collide_units_y(ux: [i32; 32], uy: [i32; 32], uz: [i32; 32], n: usize, b: Aabb, distance: f64) -> f64 {
     var d = distance
     let x_hi = b.max_x - 1.0e-7
@@ -2268,6 +2320,23 @@ fn collide_units_z(ux: [i32; 32], uy: [i32; 32], uz: [i32; 32], n: usize, b: Aab
 /// Whether `a` overlaps `b` by more than 1.0E-7 on every axis, as their shapes join (D420).
 pub fn meets(a: Aabb, b: Aabb) -> bool {
     return overlap(a.min_x, a.max_x, b.min_x, b.max_x) and overlap(a.min_y, a.max_y, b.min_y, b.max_y) and overlap(a.min_z, a.max_z, b.min_z, b.max_z)
+}
+
+// Whether one of the shapes of `c` past the first `had` is clear of `was`, where that's given.
+fn adds_clear(c: Colliders, had: usize, was: Aabb?) -> bool {
+    let old = was else return false
+    for s in had..c.ends.len() {
+        var met = false
+        for k in (if s == 0 { 0usize } else { c.ends[s - 1] })..c.ends[s] {
+            if meets(c.boxes[k], old) {
+                met = true
+            }
+        }
+        if not met {
+            return true
+        }
+    }
+    return false
 }
 
 fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> bool {

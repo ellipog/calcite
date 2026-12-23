@@ -3,7 +3,8 @@
 /// time left to be asked, the fault window, and WASM calls the clock stopped, `mob_ai` ones too,
 /// native and WASM, on a machine of any speed. A recording with no plugin keeps no such record, and one made
 /// before there was one replays its calls on its own clock, as it did. What the clock decided of
-/// one call never carries over to the next, on the tape or in a `mob_ai` call's own record. A
+/// one call never carries over to the next, on the tape or in a `mob_ai` call's own record. One
+/// made before a stopped WASM plugin got a new instance replays with its instance left broken. A
 /// call isn't charged for the host's thread held up inside it, up to the backstop (CAL-1967).
 module test.plugin_clock_replay
 
@@ -11,7 +12,7 @@ import java.uuid.{Uuid as PlayerId}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
-import plugin.clocks.{CPU_MARK, Decision, encode}
+import plugin.clocks.{CPU_MARK, Decision, FRESH_MARK, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, LOAD_BUDGET_MS, NativeTiming, tick_cutoff_ns}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
@@ -302,9 +303,9 @@ fn rounds(wasm: bool) -> i64 {
 
 const STALL_ENTRY: i64 = 32
 
-// The tick budget of the scenes whose stalls go over it. On WASM a call the clock stops breaks its
-// instance, and every call after it fails, so the budget is a second: no call but a stall comes
-// near it, however slow or busy the machine, and none is stopped before its stall.
+// The tick budget of the scenes whose stalls go over it. On WASM the clock can stop a call
+// anywhere, so the budget is a second: no call but a stall comes near it, however slow or busy the
+// machine, and none is stopped before its stall.
 fn tight_ms(wasm: String?) -> i32 {
     return if wasm == none { 5 } else { 1000 }
 }
@@ -396,14 +397,14 @@ fn same_scene(recording: Scene, replay: Scene, what: str) {
 
 // The plugins of the set `set` in `fixtures`, started in a folder of their own as `name`, as
 // native libraries, or on the Wasmtime library `wasm`.
-fn scene_host(run: String, fixtures: String, set: String, name: str, wasm: String?, tick_ms: i32, fault_limit: i32, window: i32, replays: bool, wall: bool = false) -> PluginHost {
+fn scene_host(run: String, fixtures: String, set: String, name: str, wasm: String?, tick_ms: i32, fault_limit: i32, window: i32, replays: bool, wall: bool = false, broken: bool = false) -> PluginHost {
     let folder = join(run.copy(), "plugins-{name}")
     assert(not is_dir(folder.copy()), "two hosts named {name}")
     copy_dir_all(join(fixtures, set), folder.copy())!
     write_text(join(folder.copy(), "capabilities.toml"), String(GRANTS))!
     var settings = Settings {
         dir: folder, cache: join(run.copy(), "cache-{name}"), reports: join(run.copy(), "reports-{name}"), universe: join(run, "universe-{name}"),
-        fault_limit: fault_limit, fault_window_seconds: window, terrain_inputs: true, replays: replays, wall_clock: wall,
+        fault_limit: fault_limit, fault_window_seconds: window, terrain_inputs: true, replays: replays, wall_clock: wall, stay_broken: broken,
     }
     settings.budgets.tick_ms = tick_ms
     if let lib = wasm {
@@ -427,6 +428,8 @@ struct Plan {
     window: i32 = 60
     gap: u64 = 50000000
     native_entry_stop: i64 = -1
+    // Whether a stopped WASM plugin's instance stays broken, as before D2612.
+    broken: bool = false
 }
 
 // A scene recorded on the plugins of `plan`, `wasm` as for `scene_host`, or on none: Alex joins,
@@ -435,7 +438,7 @@ fn recorded(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?,
     let net = Net.new()!
     var server = open_server_on(v, Link.record(net), join(run.copy(), "world-{name}"), true)
     if plugins {
-        var host = scene_host(run, fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, false)
+        var host = scene_host(run, fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, false, broken: plan.broken)
         if plan.native_entry_stop > 0 {
             host.use_set_clock()
             for id in ["clocks", "keeper"] {
@@ -464,13 +467,16 @@ fn recorded(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?,
 // profiled: the replay's ticks close the plugins' as the server's loop does, so its profile's
 // plugin time adds up to its rows (CAL-1733). As the server does, it charges each call its wall
 // time where the log's tape has no CPU mark, made before calls were charged CPU time, `old`
-// (CAL-1967).
+// (CAL-1967), and leaves a stopped WASM plugin's instance broken where it has no mark for the new
+// one it would get, `plan.broken` (D2612).
 fn replayed(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?, plan: Plan, log: List<u8>, old: bool = false) -> Scene {
     let link = Link.replay(log.copy())!
-    let wall = not link.clocks_begin_with(CPU_MARK)
+    let wall = not link.clocks_begin_with([CPU_MARK])
+    let broken = not link.clocks_begin_with([CPU_MARK, FRESH_MARK])
     assert(wall == old, "{name}: replayed on the wall clock {wall}")
+    assert(broken == (plan.broken or old), "{name}: replayed with its instances left broken {broken}")
     var server = open_server_on(v, link, join(run.copy(), "world-{name}"), true, false)
-    server.install_plugins(scene_host(run.copy(), fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, true, wall))
+    server.install_plugins(scene_host(run.copy(), fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, true, wall, broken))
     if let d = server.driver.value {
         for p in d.host.plugins { assert(p.guard.call_on_wall() == wall, "{name}: {p.manifest.id} on the wall clock {not wall}") }
     }
@@ -549,14 +555,45 @@ fn profiled_live(v: Vanilla, run: String, fixtures: String) {
     assert(inside > 0 and around > 0, "the live profile: {inside} ns in the ticks, {around} around them")
 }
 
-// `log`'s records with the tag `tag`, and `log` without them.
-fn records(log: List<u8>, tag: u8) -> (usize, List<u8>) {
+// Where `log`'s first record begins.
+fn past_header(log: List<u8>) -> usize {
     var r = Reader.new(log.copy())
     _ = r.bytes("Calcite input log".len())!
     _ = r.varint()!
     _ = r.byte_array(256)!
+    return r.position()
+}
+
+// `log` as it was made before D2612: its tape has no mark for the new instance of a stopped WASM
+// plugin.
+fn before_fresh(log: List<u8>) -> List<u8> {
+    let start = past_header(log)
+    var r = Reader.new(log.copy())
+    _ = r.bytes(start)!
     var w = Writer.new()
-    for i in 0..r.position() { w.u8(log[i]) }
+    for b in log[..start] { w.u8(b) }
+    var marks = List<u8>()
+    while r.left() > 0 {
+        let t = r.u8()!
+        var body = r.byte_array_in_left()!
+        if t == PLUGIN_CLOCKS and marks.is_empty() {
+            marks = [body[0], body[1]]
+            _ = body.remove(1)
+        }
+        w.u8(t)
+        w.byte_array(body)
+    }
+    assert(marks == [CPU_MARK, FRESH_MARK], "the tape's marks: {marks}")
+    return w.into_bytes()
+}
+
+// `log`'s records with the tag `tag`, and `log` without them.
+fn records(log: List<u8>, tag: u8) -> (usize, List<u8>) {
+    let start = past_header(log)
+    var r = Reader.new(log.copy())
+    _ = r.bytes(start)!
+    var w = Writer.new()
+    for b in log[..start] { w.u8(b) }
     var count: usize = 0
     while r.left() > 0 {
         let t = r.u8()!
@@ -583,10 +620,9 @@ fn stalls(scene: Scene, prefix: str) -> List<i64> {
 }
 
 // A recording on the tight budget, where `slow`'s stalls go over it, or, on WASM, are stopped,
-// the `after` that follows each doesn't run, and the keeper's stalling vote leaves it no time, or
-// on WASM no working instance, to be asked the second node, replays the same with 20 seconds a
-// tick to spare; and one with 20 seconds a tick, where nothing faults, replays the same on the
-// tight budget.
+// natively the `after` that follows each doesn't run and the keeper's stalling vote leaves it no
+// time to be asked the second node, replays the same with 20 seconds a tick to spare; and one with
+// 20 seconds a tick, where nothing faults, replays the same on the tight budget.
 fn recorded_tight(v: Vanilla, run: String, fixtures: String, wasm: String?) -> Scene {
     // Only calls that enter a stall loop make this many ABI calls.
     let entry = if wasm == none { STALL_ENTRY } else { -1 }
@@ -597,16 +633,20 @@ fn recorded_tight(v: Vanilla, run: String, fixtures: String, wasm: String?) -> S
     let slows = stalls(tight, "clocks: slow")
     assert(not slows.is_empty(), "slow never stalled: {tight.logs}")
     for t in slows {
-        assert(not tight.logs.contains("clocks: after {t}"), "after ran on tick {t}, after slow's stall")
+        if wasm == none { assert(not tight.logs.contains("clocks: after {t}"), "after ran on tick {t}, after slow's stall") }
         // A call the clock stopped must not resume after its host-work loop.
         assert(not tight.logs.contains("clocks: slow {t}"), "slow's stall on tick {t} on WASM {wasm != none}: {tight.logs}")
     }
     let votes = stalls(tight, "keeper: vote")
     assert(not votes.is_empty(), "the keeper never stalled: {tight.logs}")
     for t in votes {
-        // The first vote faulted, and the keeper had no time left, or on WASM no working
-        // instance, to be asked the second.
-        assert(tight.logs.contains("asker: quick {t} false false"), "the asker on tick {t}: {tight.logs}")
+        // The first vote faulted, and natively the keeper had no time left to be asked the second.
+        assert(tight.logs.contains("asker: quick {t} false false") or (wasm != none and tight.logs.contains("asker: quick {t} false true")), "the asker on tick {t}: {tight.logs}")
+    }
+    // On WASM each went on in a new instance.
+    if wasm != none {
+        assert(tight.logs.any(|line| line.starts_with("clocks: after ") and i64.parse(line["clocks: after ".len()..].copy())! > slows[0]), "nothing ran after slow's stall: {tight.logs}")
+        assert(tight.logs.any(|line| line.starts_with("asker: quick ") and line.ends_with(" true true")), "the keeper granted nothing: {tight.logs}")
     }
     let (kept, _) = records(tight.log.copy(), PLUGIN_CLOCKS)
     assert(kept > 0, "the recording kept no record of its clock")
@@ -627,6 +667,15 @@ fn tight_and_easy(v: Vanilla, run: String, fixtures: String, wasm: String?) -> S
     let hurried = replayed(v, run, fixtures, "easy-back", wasm, Plan { tick_ms: tight_ms(wasm) }, easy.log.copy())
     same_scene(easy, hurried, "replayed in a hurry")
     return easy
+}
+
+// A recording made before a stopped WASM plugin got a new instance replays with its instance left
+// broken: every call after the first stop faulted, and does again.
+fn broken_logs(v: Vanilla, run: String, fixtures: String, wasm: String) {
+    let made = recorded(v, run.copy(), fixtures.copy(), "broken", some(wasm.copy()), Plan { tick_ms: tight_ms(some(wasm.copy())), broken: true })
+    assert(made.faults.contains("clocks task panicked false"), "the broken instance ran again: {made.faults}")
+    let back = replayed(v, run, fixtures, "broken-back", some(wasm.copy()), Plan { tick_ms: EASY_MS, broken: true }, before_fresh(made.log))
+    same_scene(made, back, "an old recording with a stopped plugin")
 }
 
 // A recording made before the clock's record was kept, the easy one without it, replays its
@@ -891,7 +940,7 @@ fn clocks_across_host_swap(run: String, fixtures: String) {
     assert(after.call(second, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, []).status == some(0))
     let second_call = after.take_clock(second)
     let tape = after.take_clocks()
-    var want: List<u8> = [CPU_MARK]
+    var want: List<u8> = [CPU_MARK, FRESH_MARK]
     want.extend(encode([Decision.Call(first_call), Decision.Call(second_call)]))
     assert(tape == want, "a host swap lost part of the recording")
     before.shutdown()
@@ -969,8 +1018,9 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
         let tape = host.take_clocks()
         if taped {
             let want: List<Decision> = [Decision.Call(first), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(second), Decision.Call(clean)]
-            // After the mark of a recording that charges CPU time (CAL-1967).
-            var marked: List<u8> = [CPU_MARK]
+            // After the marks of a recording that charges CPU time (CAL-1967) and gives a stopped
+            // WASM plugin a new instance (D2612).
+            var marked: List<u8> = [CPU_MARK, FRESH_MARK]
             marked.extend(encode(want))
             assert(tape == marked, "{name}: the tape doesn't keep each call's own verdict")
             var back = scene_host(run.copy(), fixtures.copy(), String("stall"), "stall-stop-replay", none, 5000, 1000, 60, true)
@@ -1171,7 +1221,7 @@ fn verdicts_clear_after_return(host: mut PluginHost, plugin: usize, name: str, s
         assert(mob_clean.ms == 50 and mob_clean.fault == CLOCK_NONE and mob_clean.fuel == -1, "{name}: the next tick's mob AI call must run cleanly")
         let tape = host.take_clocks()
         if taped {
-            var want: List<u8> = [CPU_MARK]
+            var want: List<u8> = [CPU_MARK, FRESH_MARK]
             want.extend(encode([Decision.Call(over), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(over), Decision.Call(clean)]))
             assert(tape == want, "{name}: the tape doesn't keep each call's own verdict")
         } else {
@@ -1232,6 +1282,7 @@ fn exercise(dir: String, runtime: String) {
     tick_import_deadline(run.copy(), fixtures.copy(), wasm.copy())
     let easy = tight_and_easy(v, run.copy(), fixtures.copy(), wasm)
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)
+    if let lib = wasm { broken_logs(v, run.copy(), fixtures.copy(), lib.copy()) }
     forced_gates(run.copy(), fixtures.copy(), wasm)
     held_up(run.copy(), fixtures.copy(), wasm)
     if let lib = wasm {

@@ -1,0 +1,594 @@
+/// What a plugin reads of players' inventories and NBT, which are made only as it asks for them
+/// (CAL-2911): in an event, in a command, in a task, as a piston moves and as a player leaves, and, with
+/// `whole_world`, in the events of the blocks' rules, whoever's turn or packet it is or what's done to
+/// them. They're the players as they are then, with what an earlier handler put in a slot, and what a
+/// player rides. The events of a piston's move read the mobs of its region too (CAL-3041). It comes out
+/// the same natively and on Wasmtime, on one worker and on four.
+module test.plugin_player_reads
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.disconnect_journal_save.{wait_saves}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes}
+import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+// Its handlers run first and change slots.
+const GIVER: str = #"
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "giver", api: "1.20")
+pub struct Giver {
+    on_move: OnMove
+    on_quit: OnQuit
+    on_hurt: OnHurt
+    on_physics: OnPhysics
+}
+
+fn put(ctx: RegionCtx, p: Player, item: String, slot: u32 = 8) ! AbiError {
+    let bag = try ctx.player_inventory(p)
+    try ctx.inventory_set(bag, slot, to_bytes(parse_snbt(item)!))
+}
+
+@on("player_move", priority: Priority.Early)
+pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try put(ctx, p, "\{id:'minecraft:diamond',count:3\}")
+}
+
+@on("player_quit", priority: Priority.Early)
+pub fn on_quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try put(ctx, p, "\{id:'minecraft:emerald',count:7\}")
+}
+
+// Bob gets gold as someone else is hurt and iron as Bob is, each in a slot of its own.
+@on("entity_damage", priority: Priority.Early)
+pub fn on_hurt(ctx: RegionCtx, e: Event) ! AbiError {
+    let bob = try ctx.player_by_name("Bob")
+    if e.get<u64>("entity") == some((try ctx.player_entity(bob)).raw) {
+        try put(ctx, bob, "\{id:'minecraft:iron_ingot',count:1\}", 7)
+    } else {
+        try put(ctx, bob, "\{id:'minecraft:gold_ingot',count:1\}", 6)
+    }
+}
+
+// Heard in the middle of a piston's move, between the events of that.
+@on("block_physics")
+pub fn on_physics(_ctx: RegionCtx, _e: Event) ! AbiError {}
+"#
+
+const READER: str = #"
+import calcite.{AbiError, BlockBox, Entity, LOG_LEVEL_INFO, Player, RegionCtx, World}
+import calcite.attrs.{Priority, command, on, plugin, task}
+import calcite.kit.{Event, Source, TaskOn, Text}
+import std.nbt.{Tag, decode_any}
+
+@plugin(id: "reader", api: "1.20")
+pub struct Reader {
+    peek: Peek
+    later: Later
+    look: Look
+    on_move: OnMove
+    on_quit: OnQuit
+    on_hurt: OnHurt
+    on_piston: OnPiston
+    on_pushed: OnPushed
+}
+
+fn compound(bytes: List<u8>) -> LinkedMap<String, Tag> ! AbiError {
+    var at: usize = 0
+    let ok(tag) = decode_any(bytes, mut at) else fail AbiError { code: -1 }
+    let Tag.Compound(data) = tag else fail AbiError { code: -1 }
+    return data
+}
+
+fn word(data: LinkedMap<String, Tag>, key: str) -> String {
+    if let Tag.String(s) = data.find(String(key)) { return s.copy() }
+    if let Tag.Int(n) = data.find(String(key)) { return "{n}" }
+    return "nothing"
+}
+
+fn stack(ctx: RegionCtx, p: Player, slot: u32) -> String ! AbiError {
+    let item = try ctx.inventory_get(try ctx.player_inventory(p), slot)
+    if item.is_empty() { return "nothing" }
+    let data = try compound(item)
+    return "{word(data, "count")} {word(data, "id")}"
+}
+
+// Slots 0 and 8 of `p`, and what their NBT says they've selected and ride.
+fn seen(ctx: RegionCtx, p: Player) -> String ! AbiError {
+    let data = try compound(try ctx.entity_nbt_read(try ctx.player_entity(p)))
+    var rides = String("nothing")
+    if let Tag.Compound(root) = data.find(String("RootVehicle")) {
+        if let Tag.Compound(ridden) = root.find(String("Entity")) { rides = word(ridden, "id") }
+    }
+    return "{try ctx.player_name(p)} has {try stack(ctx, p, 0)} and {try stack(ctx, p, 8)}, selects {word(data, "SelectedItemSlot")}, rides {rides}"
+}
+
+@command("peek")
+pub fn peek(ctx: RegionCtx, src: Source, target: Player) -> Text ! Text {
+    if src.player() == none { fail Text.plain("players only") }
+    let line = "command: {try seen(ctx, target)}"
+    try ctx.log(LOG_LEVEL_INFO, line.copy())
+    return Text.plain(line)
+}
+
+@task
+pub fn look(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let p = try ctx.player_by_name(String.from_utf8(captures.copy()) ?? "")
+    try ctx.log(LOG_LEVEL_INFO, "task: {try seen(ctx, p)}")
+}
+
+@command("later")
+pub fn later(ctx: RegionCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    _ = try Look.after(ctx, TaskOn.Player(me), 2, 0, (try ctx.player_name(target)).to_bytes())
+    return Text.plain("later")
+}
+
+@on("player_move", priority: Priority.Late)
+pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try ctx.log(LOG_LEVEL_INFO, "move: {try seen(ctx, p)}")
+}
+
+@on("player_quit", priority: Priority.Late)
+pub fn on_quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try ctx.log(LOG_LEVEL_INFO, "quit: {try stack(ctx, p, 0)} and {try stack(ctx, p, 8)}")
+}
+
+@on("entity_damage", priority: Priority.Late)
+pub fn on_hurt(ctx: RegionCtx, _e: Event) ! AbiError {
+    let bob = try ctx.player_by_name("Bob")
+    try ctx.log(LOG_LEVEL_INFO, "hurt: Bob has {try stack(ctx, bob, 6)} and {try stack(ctx, bob, 7)}")
+}
+
+// The mobs near the piston that `e` is about: the health of each, and whether its NBT says it has no AI.
+fn mobs(ctx: RegionCtx, e: Event) -> String ! AbiError {
+    let world: u64? = e.get("world")
+    let Tag.IntArray(p) = e.fields["pos"] else fail AbiError { code: -1 }
+    var out = List<String>()
+    for s in try ctx.entities_in_box(World { raw: world ?? 0 }, BlockBox { min_x: p[0] - 12, min_y: p[1] - 4, min_z: p[2] - 12, max_x: p[0] + 12, max_y: p[1] + 4, max_z: p[2] + 12 }) {
+        if s.flags & 128 != 0 { continue } // a player
+        let one = Entity { raw: s.entity }
+        let data = try compound(try ctx.entity_nbt_read(one))
+        let still = if let Tag.Byte(1) = data.find(String("NoAI")) { "still" } else { "moving" }
+        out.push("{still} with {(try ctx.entity_snapshot(one)).health:.0}")
+    }
+    return out.join(", ")
+}
+
+@on("piston_move")
+pub fn on_piston(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = try ctx.player_by_name("Bob")
+    try ctx.log(LOG_LEVEL_INFO, "piston: {try seen(ctx, p)}, near {try mobs(ctx, e)}")
+}
+
+@on("piston_committed")
+pub fn on_pushed(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = try ctx.player_by_name("Bob")
+    try ctx.log(LOG_LEVEL_INFO, "pushed: {try seen(ctx, p)}, near {try mobs(ctx, e)}")
+}
+"#
+
+// Granted `whole_world`, so it may read players in the events of the blocks' rules, which a region's
+// call may not.
+const WIDE: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, ServerCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag, decode_any}
+
+@plugin(id: "wide", api: "1.20")
+pub struct Wide {
+    on_physics: OnPhysics
+    on_wire: OnWire
+    on_pushed: OnPushed
+    on_mined: OnMined
+    on_result: OnResult
+}
+
+fn ridden(ctx: ServerCtx, name: String) -> String ! AbiError {
+    let p = try ctx.player_by_name(name.copy())
+    let ok(bytes) = ctx.entity_nbt_read(try ctx.player_entity(p)) else return "{name} can't be read"
+    var at: usize = 0
+    let ok(tag) = decode_any(bytes, mut at) else fail AbiError { code: -1 }
+    let Tag.Compound(data) = tag else fail AbiError { code: -1 }
+    if let Tag.Compound(root) = data.find(String("RootVehicle")) {
+        if let Tag.Compound(entity) = root.find(String("Entity")) {
+            if let Tag.String(id) = entity.find(String("id")) { return "{name} rides {id}" }
+        }
+    }
+    return "{name} walks"
+}
+
+fn tell(ctx: ServerCtx, what: String) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{what}: {try ridden(ctx, "Ann")}, {try ridden(ctx, "Bob")}")
+}
+
+@on("block_physics")
+pub fn on_physics(ctx: ServerCtx, _e: Event) ! AbiError {
+    try tell(ctx, "physics")
+}
+
+@on("redstone_change")
+pub fn on_wire(ctx: ServerCtx, _e: Event) ! AbiError {
+    try tell(ctx, "wire")
+}
+
+@on("piston_committed")
+pub fn on_pushed(ctx: ServerCtx, _e: Event) ! AbiError {
+    let bag = if let ok(_) = ctx.player_inventory(try ctx.player_by_name("Bob")) { "with" } else { "without" }
+    try tell(ctx, "pushed, {bag} an inventory")
+}
+
+// Mines the stone beside the one the player mined, for them.
+@on("player_mined")
+pub fn on_mined(ctx: ServerCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let Tag.Byte(secondary) = e.fields["secondary"] else return
+    if secondary != 0 { return }
+    let Tag.Long(raw) = e.fields["world"] else return
+    let Tag.IntArray(pos) = e.fields["pos"] else return
+    let Tag.Long(origin) = e.fields["origin"] else return
+    let world = World { raw: u64.wrap(raw) }
+    let beside = BlockPos { x: pos[0] + 1, y: pos[1], z: pos[2] }
+    _ = try ctx.try_break_as_player(p, world, beside, try ctx.block_get(world, beside), origin)
+}
+
+@on("player_break_result")
+pub fn on_result(ctx: ServerCtx, e: Event) ! AbiError {
+    let Tag.String(reason) = e.fields["reason"] else return
+    try tell(ctx, reason)
+}
+"#
+
+fn copy_plugins(from: String, home: String, ids: List<str>) {
+    let to = join(home.copy(), "plugins")
+    make_dir_all(to.copy())!
+    for id in ids {
+        for file in ["{id}.toml", "{id}.wasm", "{id}.{native_ext()}"] {
+            let one = join(from.copy(), file.copy())
+            if exists(one.copy()) { copy(one, join(to.copy(), file))! }
+        }
+    }
+}
+
+fn started(dir: String, runtime: String, ids: List<str>) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ids.map(|id| String(id)) }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == ids.len() and host.plugins.all(|p| p.runtime == runtime))
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    let world = join(dir, "world")
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    make_dir_all(files.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the plugins logged since the last time, oldest first.
+fn said(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn run(rig: mut Rig, at: usize, line: String) {
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+}
+
+// Ann, who walks, with two stones, and Bob, who rides a pig, with five apples.
+fn joined(rig: mut Rig) -> (usize, usize) {
+    rig.console("gamerule spawn_mobs false")
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    rig.console("tp Ann 0.5 -60 0.5")
+    rig.console("tp Bob 4.5 -60 0.5")
+    rig.console("item replace entity Ann hotbar.0 with minecraft:stone 2")
+    rig.console("item replace entity Bob hotbar.0 with minecraft:apple 5")
+    rig.console("summon minecraft:pig 4.5 -60 0.5 \{NoAI:1b\}")
+    rig.tick_n(3)
+    for c in [ann, bob] { rig.accept_pending(c) }
+    rig.tick_n(2)
+    let mounted = answer(mut rig, "ride Bob mount @e[type=pig,limit=1]")
+    assert(mounted.contains("started riding"), "Bob didn't mount: {mounted}")
+    rig.tick_n(2)
+    return (ann, bob)
+}
+
+fn finished(rig: mut Rig) {
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime, ["giver", "reader"])
+    let (ann, bob) = joined(mut rig)
+    _ = said(mut rig)
+
+    // A command reads another player, who rides.
+    run(mut rig, ann, "reader:peek Bob")
+    rig.tick()
+    let peeked = said(mut rig)
+    assert(peeked == ["command: Bob has 5 minecraft:apple and nothing, selects 0, rides minecraft:pig"], "a command: {peeked}")
+
+    // A task, in a phase of the tick.
+    run(mut rig, ann, "reader:later Bob")
+    rig.tick_n(5)
+    let task = said(mut rig)
+    assert(task == ["task: Bob has 5 minecraft:apple and nothing, selects 0, rides minecraft:pig"], "a task: {task}")
+
+    // A piston, while the level writes blocks and has the entities.
+    rig.console("setblock 8 -60 8 minecraft:piston[facing=up]")
+    rig.console("setblock 8 -59 8 minecraft:stone")
+    rig.console("setblock 9 -60 8 minecraft:redstone_block")
+    rig.tick_n(3)
+    let piston = said(mut rig)
+    let rider = "Bob has 5 minecraft:apple and nothing, selects 0, rides minecraft:pig, near still with 10"
+    assert(piston == ["piston: {rider}", "pushed: {rider}"], "a piston: {piston}")
+
+    // What an earlier handler put in a slot is there for a later one, and then the player's own.
+    // Of two moves in a tick, each is read as Ann is then, not as when the tick's first call was made.
+    let at = rig.clients[ann].at
+    rig.send(ann, packet(ServerboundMovePlayerPos { x: at.0 + 0.25, y: at.1, z: at.2, flags: 1u8 }, State.Play))
+    rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(ann, packet(ServerboundSetCarriedItem { slot: 3i16 }, State.Play))
+    rig.send(ann, packet(ServerboundMovePlayerPos { x: at.0 + 0.5, y: at.1, z: at.2, flags: 1u8 }, State.Play))
+    rig.tick_n(2)
+    let moved = said(mut rig)
+    let has = "move: Ann has 2 minecraft:stone and 3 minecraft:diamond"
+    assert(moved == ["{has}, selects 0, rides nothing", "{has}, selects 3, rides nothing"], "two moves: {moved}")
+    let held = answer(mut rig, "data get entity Ann Inventory[\{Slot:8b\}]")
+    assert(held.contains("minecraft:diamond") and held.contains("count: 3"), "slot 8: {held}")
+
+    // What a handler of an earlier event put in a slot is there too while it waits to be given: the gold
+    // Bob gets as Ann is hurt, beside the iron Bob gets as the same command hurts Bob.
+    rig.console("execute as @a run damage @s 1")
+    let hurt = said(mut rig)
+    let gold = "hurt: Bob has 1 minecraft:gold_ingot"
+    assert(hurt == ["{gold} and nothing", "{gold} and 1 minecraft:iron_ingot"], "two hits: {hurt}")
+
+    // The inventory of someone who's leaving is still read, with what the earlier handler put in,
+    // which they come back with.
+    closed(mut rig, bob)
+    rig.tick_n(2)
+    let left = said(mut rig)
+    assert(left == ["quit: 5 minecraft:apple and 7 minecraft:emerald"], "leaving: {left}")
+    wait_saves(mut rig)
+    _ = rig.join("Bob")
+    rig.tick_n(2)
+    let kept = answer(mut rig, "data get entity Bob Inventory[\{Slot:8b\}]")
+    assert(kept.contains("minecraft:emerald") and kept.contains("count: 7"), "back with slot 8: {kept}")
+    finished(mut rig)
+}
+
+// Ann starts to dig the stone at -1 -60 -2, or says it's broken, by `action`.
+fn dig(rig: mut Rig, at: usize, action: i32) {
+    rig.send(at, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: -1, y: -60, z: -2 }, direction: 1u8, sequence: 2 }, State.Play))
+}
+
+fn pressed(rig: mut Rig, x: i32, z: i32) {
+    let plate = answer(mut rig, "execute if block {x} -60 {z} minecraft:stone_pressure_plate[powered=true]")
+    let at = answer(mut rig, "data get entity Ann Pos")
+    assert(plate.contains("passed"), "Ann isn't on the plate at {x} {z}: {plate}, {at}")
+}
+
+fn use_on(rig: mut Rig, at: usize, x: i32, y: i32, z: i32) {
+    rig.send(at, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+}
+
+// Notes in `wrong` what `wide` said of `what` where one of `events` is missing or didn't read both
+// players.
+fn heard(rig: mut Rig, what: str, events: List<str>, wrong: mut List<String>) {
+    let both = "Ann walks, Bob rides minecraft:pig"
+    let lines = said(mut rig)
+    if not events.all(|e| lines.contains("{e}: {both}")) or not lines.all(|l| l.ends_with(both)) { wrong.push("{what}: {lines}") }
+}
+
+// With `wide` alone, what the events of the blocks' rules read of the players: from a command, while
+// the level writes blocks, and while Ann is out of the list, for her own packet and for what's done to
+// her outside one.
+fn rules(dir: String, runtime: String) {
+    var rig = started(dir, runtime, ["wide"])
+    let (ann, _) = joined(mut rig)
+    var wrong = List<String>()
+    rig.console("setblock 2 -60 2 minecraft:redstone_wire")
+    rig.tick()
+    _ = said(mut rig)
+    rig.console("setblock 3 -60 2 minecraft:redstone_block")
+    rig.tick()
+    heard(mut rig, "a wire", ["physics", "wire"], mut wrong)
+    use_on(mut rig, ann, 1, -61, 2)
+    rig.tick_n(2)
+    heard(mut rig, "beside a placed stone", ["physics"], mut wrong)
+
+    // She walks onto a pressure plate.
+    rig.console("setblock 0 -60 1 minecraft:stone_pressure_plate")
+    rig.console("setblock -1 -60 1 minecraft:redstone_wire")
+    rig.tick()
+    _ = said(mut rig)
+    rig.send(ann, packet(ServerboundMovePlayerPos { x: 0.5, y: -60.0, z: 1.25, flags: 1u8 }, State.Play))
+    rig.tick_n(2)
+    pressed(mut rig, 0, 1)
+    heard(mut rig, "a plate she walks onto", ["physics", "wire"], mut wrong)
+
+    // A piston's own event, after those of the blocks it moved.
+    rig.console("setblock 8 -60 8 minecraft:piston[facing=up]")
+    rig.console("setblock 8 -59 8 minecraft:stone")
+    rig.console("setblock 9 -60 8 minecraft:redstone_block")
+    rig.tick_n(3)
+    heard(mut rig, "a piston", ["physics", "pushed, with an inventory"], mut wrong)
+
+    // Ann mines a stone, and `wide` the one beside it for her, outside her packet.
+    rig.console("item replace entity Ann hotbar.0 with minecraft:diamond_pickaxe")
+    rig.console("attribute Ann minecraft:block_break_speed base set 1024")
+    for x in [-1, 0] { rig.console("setblock {x} -60 -3 minecraft:redstone_wire") }
+    for x in [-1, 0] { rig.console("setblock {x} -60 -2 minecraft:stone") }
+    rig.tick()
+    _ = said(mut rig)
+    dig(mut rig, ann, START_DESTROY_BLOCK)
+    rig.tick_n(3)
+    heard(mut rig, "beside a stone mined, and one mined for her", ["physics", "mined"], mut wrong)
+
+    // At her own pace, she says one is broken before it is, so it breaks in her tick.
+    rig.console("attribute Ann minecraft:block_break_speed base set 1")
+    for x in [-1, 0] { rig.console("setblock {x} -60 -2 minecraft:stone") }
+    rig.tick()
+    _ = said(mut rig)
+    dig(mut rig, ann, START_DESTROY_BLOCK)
+    rig.tick_n(2)
+    dig(mut rig, ann, STOP_DESTROY_BLOCK)
+    rig.tick()
+    let whole = answer(mut rig, "execute if block -1 -60 -2 minecraft:stone")
+    assert(whole.contains("passed"), "the stone broke at once: {whole}")
+    rig.tick_n(6)
+    let gone = answer(mut rig, "execute unless block -1 -60 -2 minecraft:stone")
+    let stands = answer(mut rig, "data get entity Ann OnGround")
+    assert(gone.contains("passed"), "the stone didn't break: {gone}, {stands}")
+    heard(mut rig, "beside a stone that breaks later", ["physics"], mut wrong)
+
+    // A barrel she has open closes in her tick, as she's taken out of its reach.
+    rig.console("setblock 2 -60 -2 minecraft:barrel")
+    rig.console("setblock 3 -60 -2 minecraft:redstone_wire")
+    use_on(mut rig, ann, 2, -60, -2)
+    rig.tick_n(2)
+    let open = answer(mut rig, "execute if block 2 -60 -2 minecraft:barrel[open=true]")
+    assert(open.contains("passed"), "the barrel didn't open: {open}")
+    rig.console("tp Ann 12.5 -60 0.5")
+    _ = said(mut rig)
+    rig.tick()
+    rig.accept_pending(ann)
+    let shut = answer(mut rig, "execute if block 2 -60 -2 minecraft:barrel[open=false]")
+    assert(shut.contains("passed"), "the barrel didn't close: {shut}")
+    heard(mut rig, "beside a barrel left open", ["physics"], mut wrong)
+
+    // She kills a pig, whose death a sculk catalyst hears. Her blow comes after her packet.
+    rig.console("setblock 13 -60 4 minecraft:sculk_catalyst")
+    rig.console("setblock 12 -60 4 minecraft:redstone_wire")
+    rig.console("summon minecraft:pig 13.5 -60 2.5 \{NoAI:1b,Health:1f\}")
+    rig.tick_n(20)
+    let pig = rig.clients[ann].seen[rig.clients[ann].seen.len() - 1]
+    _ = said(mut rig)
+    rig.send(ann, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    rig.tick_n(2)
+    let bloom = answer(mut rig, "execute if block 13 -60 4 minecraft:sculk_catalyst[bloom=true]")
+    assert(bloom.contains("passed"), "the catalyst didn't hear the pig die: {bloom}")
+    // The level's entities are out for the blow, so what Bob rides is left out.
+    let bloomed = said(mut rig)
+    if bloomed.is_empty() or not bloomed.all(|l| l == "physics: Ann walks, Bob walks") { wrong.push("beside a catalyst that hears her kill: {bloomed}") }
+
+    // A piston pushes Ann onto a pressure plate.
+    rig.console("setblock -3 -60 3 minecraft:piston[facing=east]")
+    rig.console("setblock -1 -60 3 minecraft:stone_pressure_plate")
+    rig.console("setblock -1 -60 4 minecraft:redstone_wire")
+    rig.console("tp Ann -1.35 -60 3.5")
+    rig.tick()
+    rig.accept_pending(ann)
+    rig.tick()
+    _ = said(mut rig)
+    rig.console("setblock -4 -60 3 minecraft:redstone_block")
+    rig.tick_n(3)
+    pressed(mut rig, -1, 3)
+    heard(mut rig, "a plate she's pushed onto", ["physics", "wire", "pushed, with an inventory"], mut wrong)
+
+    // Ann sleeps, and is taken from her bed.
+    rig.console("time set midnight")
+    rig.console("setblock 1 -60 -3 minecraft:white_bed[facing=east,part=foot]")
+    rig.console("setblock 2 -60 -3 minecraft:white_bed[facing=east,part=head]")
+    rig.console("setblock 3 -60 -3 minecraft:redstone_wire")
+    rig.console("tp Ann 1.5 -60 -1.5")
+    rig.tick()
+    rig.accept_pending(ann)
+    use_on(mut rig, ann, 1, -60, -3)
+    rig.tick_n(2)
+    let asleep = answer(mut rig, "data get entity Ann sleeping_pos")
+    assert(asleep.contains("-60"), "Ann doesn't sleep: {asleep}")
+    _ = said(mut rig)
+    rig.console("tp Ann 0.5 -60 0.5")
+    heard(mut rig, "beside the bed she's taken from", ["physics"], mut wrong)
+    assert(wrong.is_empty(), wrong.join("\n"))
+    finished(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PLAYER_READS_DIR") {
+        let runtime = variable("CALCITE_PLAYER_READS_RUNTIME")!
+        let workers = case_workers()
+        set_workers(workers)
+        exercise(dir.copy(), runtime.copy())
+        rules(join(dir, "rules"), runtime.copy())
+        println("{runtime} reads of players, {workers} workers")
+        return
+    }
+    let prebuilt = variable("CALCITE_PLAYER_READS_FIXTURES")
+    let publish = "CALCITE_BUILD_PLAYER_READS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["giver", "reader", "wide"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), "giver", String(GIVER), "\"events\", \"world_write\"", wasm, "1.20"), "building giver needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(READER), "\"commands\", \"events\"", wasm, "1.20"), "building reader needs calx")
+            assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"events\", \"whole_world\", \"mine_as_player\"", wasm, "1.20"), "building wide needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for workers in [1, 4] {
+                let home = temp_dir()!
+                copy_plugins(plugins, home, ["giver", "reader"])
+                copy_plugins(plugins, join(home.copy(), "rules"), ["wide"])
+                let child = Command.new(current_exe()).arg("plugin_player_reads").env("CALCITE_PLAYER_READS_DIR", home.copy()).env("CALCITE_PLAYER_READS_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+                print(child.text())
+                remove_dir_all(home)!
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

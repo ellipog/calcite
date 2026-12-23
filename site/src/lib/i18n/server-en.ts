@@ -358,7 +358,7 @@ export const SERVER_EN: ServerDict = {
 				done: 'all {total} in {s} s',
 				again: 'Generate again',
 				clock: '{s} s',
-				caption: 'Each dot is one of {total} chunks. The maps replay measured speeds on an {cpu} (median of {passes} runs): Calcite and Pumpkin on Minecraft 26.4.1, Java servers on 26.3.',
+				caption: 'Each dot is one of {total} chunks. The maps replay measured speeds on an {cpu} (median of {passes} runs): Calcite on Minecraft 26.4.1, Pumpkin on 26.4, Java servers on 26.3.',
 				captionPacks: 'Each dot is one of {total} chunks. The maps replay measured speeds with Terralith and Terratonic on an {cpu} running Minecraft 26.3 (median of {passes} runs).',
 				aria: '{name}: {v} chunks a second on {threads}',
 			},
@@ -432,7 +432,7 @@ export const SERVER_EN: ServerDict = {
 			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'Calcite CPU, s'],
 			memCol: "Calcite's memory, MiB",
 			pointsLeftVanilla: [
-				"Vanilla terrain with no data packs, on C2ME's seed, {seed} (Linux, median of {passes} rotating passes, one server at a time). Calcite and Pumpkin ran on Minecraft 26.4.1; Java baselines are from 26.3 on the same machine.",
+				"Vanilla terrain with no data packs, on C2ME's seed, {seed} (Linux, median of {passes} rotating passes, one server at a time). Calcite ran on Minecraft 26.4.1 and Pumpkin on 26.4; Java baselines are from 26.3 on the same machine.",
 				'Each launch starts on a new world with a {warmup}-block warm-up around the origin, then measures a {radius}-block radius around 1,000,000, 1,000,000: {chunks} chunks.',
 				'The Java servers run on JDK 25 with C2ME’s flags and a 16 GiB heap touched up front, so their peak memory is that heap and isn’t compared. Calcite peaked at 761 to 1,307 MiB RSS and Pumpkin at 668 to 1,079 MiB.',
 				'On a long run, vanilla with Chunky fills its heap, so it’s given vanilla’s own save-all flush every 120 seconds, which costs it about 8%. C2ME’s benchmark gives vanilla a patched Chunky that isn’t published.',

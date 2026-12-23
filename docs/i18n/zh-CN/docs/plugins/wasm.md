@@ -110,4 +110,4 @@ WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规
 - 导入宿主函数以外的任何东西。除了 Calx 构建自己添加的钩子外，服务器会拒绝从 `calcite_v1` 以外的模块导入的模块。
 - 加载数据包。包中的 `data/` 只会为以原生方式运行的插件加载；设为 `require-trusted-plugins=true` 时，还必须是受信任的插件。
 
-它的运行方式也与原生构建不同：`usize` 是 32 位，`plugin-heap-mb` 限制它每个实例的内存，超出时间预算的调用会在当前位置被停止，出现故障后，它之后的调用都会失败，直到重新加载。详情见 [配置指南](../guide/configuration.md#plugins)。
+它的运行方式也与原生构建不同：`usize` 是 32 位，`plugin-heap-mb` 限制它每个实例的内存，超出时间预算的调用会在当前位置被停止，调用被停止或发生 panic 时，模块在调用之间保留在内存中的内容会丢失（见[故障](capabilities-and-budgets.md#faults)）。详情见 [配置指南](../guide/configuration.md#plugins)。

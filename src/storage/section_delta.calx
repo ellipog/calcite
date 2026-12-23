@@ -126,6 +126,7 @@ impl SectionEntry {
             fail "too many section entries"
         }
         var bytes = List<u8>()
+        bytes.reserve(self.encoded_size())
         put_u64_le(mut bytes, self.base)
         put_u64_le(mut bytes, self.revision)
         put_u32_le(mut bytes, u32.wrap(self.sections.len()))
@@ -181,6 +182,75 @@ impl SectionReader {
         self.at = end
         return some(value)
     }
+}
+
+pub fn validate_section_entry(bytes: List<u8>, snapshot: bool) -> (u64, u64) ! String {
+    if bytes.len() < 16 { fail "truncated section revisions" }
+    let base = u64_le(bytes, 0)
+    let revision = u64_le(bytes, 8)
+    if revision <= base or (base == 0 and not snapshot) {
+        fail "invalid section revisions"
+    }
+    var at = 16usize
+    if bytes.len() - at < 4 { fail "truncated section word" }
+    let sections = u32_le(bytes, at)
+    at += 4
+    var has_prev = false
+    var prev_slot = 0u32
+    for _ in 0..sections {
+        if bytes.len() - at < 8 { fail "truncated section word" }
+        let slot = u32_le(bytes, at)
+        let size = u32_le(bytes, at + 4)
+        at += 8
+        if has_prev and slot <= prev_slot {
+            if slot == prev_slot { fail "duplicate section slot" }
+            let entry = try decode_section_entry(bytes.copy(), snapshot)
+            return (entry.base, entry.revision)
+        }
+        has_prev = true
+        prev_slot = slot
+        if size == CLEAR {
+            if snapshot { fail "a section snapshot cannot contain clears" }
+        } else {
+            if usize(size) > bytes.len() - at { fail "truncated section value" }
+            at += usize(size)
+        }
+    }
+    if bytes.len() - at < 4 { fail "truncated section word" }
+    let fields = u32_le(bytes, at)
+    at += 4
+    var seen = Set<String>()
+    for _ in 0..fields {
+        if bytes.len() - at < 4 { fail "truncated section word" }
+        let klen = u32_le(bytes, at)
+        at += 4
+        if klen == CLEAR { fail "a metadata key cannot be cleared" }
+        if klen == 0 or usize(klen) > bytes.len() - at {
+            if klen == 0 { fail "invalid or duplicate metadata key" }
+            fail "truncated section value"
+        }
+        let key = String.from_utf8(bytes[at..at + usize(klen)].copy()) else fail "a metadata key is not UTF-8"
+        at += usize(klen)
+        if seen.contains(key) { fail "invalid or duplicate metadata key" }
+        seen.insert(key)
+        if bytes.len() - at < 4 { fail "truncated section word" }
+        let vlen = u32_le(bytes, at)
+        at += 4
+        if vlen == CLEAR {
+            if snapshot { fail "a section snapshot cannot contain clears" }
+        } else {
+            if usize(vlen) > bytes.len() - at { fail "truncated section value" }
+            at += usize(vlen)
+        }
+    }
+    if at != bytes.len() { fail "trailing bytes in section entry" }
+    return (base, revision)
+}
+
+pub fn validate_section_snapshot(bytes: List<u8>) -> u64 ! String {
+    let (base, revision) = try validate_section_entry(bytes, true)
+    if base != 0 { fail "a read snapshot cannot name a base" }
+    return revision
 }
 
 pub fn decode_section_entry(bytes: own List<u8>, snapshot: bool) -> SectionEntry ! String {
@@ -273,6 +343,65 @@ impl SectionState {
     }
 }
 
+// Whether `validate_section_entry` says of `bytes` what reading them says.
+fn agrees(bytes: List<u8>, snapshot: bool) -> bool {
+    return match validate_section_entry(bytes, snapshot) {
+        ok((base, revision)) => match decode_section_entry(bytes.copy(), snapshot) {
+            ok(entry) => entry.base == base and entry.revision == revision,
+            err(_) => false,
+        },
+        err(_) => match decode_section_entry(bytes.copy(), snapshot) {
+            ok(_) => false,
+            err(_) => true,
+        },
+    }
+}
+
+@test
+fn a_check_of_the_bytes_says_what_reading_them_says() ! String {
+    let whole = SectionEntry { base: 0, revision: 1, snapshot: true, sections: [(1u32, some([7u8, 8u8])), (3u32, some(List<u8>()))], metadata: [(String("ab"), some([9u8])), (String("ac"), some(List<u8>()))] }
+    let change = SectionEntry { base: 2, revision: 3, snapshot: false, sections: [(1u32, some([7u8])), (3u32, none)], metadata: [(String("ab"), none), (String("é"), some([1u8, 2u8]))] }
+    var unsorted = whole.copy()
+    unsorted.sections.reverse()
+    unsorted.metadata.reverse()
+    for entry in [whole, change, unsorted] {
+        let bytes = try entry.encode()
+        assert(try validate_section_entry(bytes, entry.snapshot) == (entry.base, entry.revision))
+        for snapshot in [false, true] {
+            for cut in 0..bytes.len() { assert(agrees(bytes[..cut].copy(), snapshot)) }
+            for i in 0..bytes.len() {
+                // Each bit turned makes two slots or keys the same, a clear, a key that isn't UTF-8,
+                // and lengths and counts that are off; 255 makes a length the clear's, a byte at a time.
+                for bit in 0..8u32 {
+                    var other = bytes.copy()
+                    other[i] = other[i] ^ u8.wrap(1u32 << bit)
+                    assert(agrees(other, snapshot))
+                }
+                if i + 4 <= bytes.len() {
+                    var clear = bytes.copy()
+                    for k in i..i + 4 { clear[k] = 255 }
+                    assert(agrees(clear, snapshot))
+                }
+            }
+            var more = bytes.copy()
+            more.push(0)
+            assert(agrees(more, snapshot))
+        }
+    }
+    // Slots out of order, the last of them one that came before the one before it.
+    var twice = List<u8>()
+    put_u64_le(mut twice, 0)
+    put_u64_le(mut twice, 1)
+    put_u32_le(mut twice, 3)
+    for slot in [2u32, 5, 2] {
+        put_u32_le(mut twice, slot)
+        put_u32_le(mut twice, 0)
+    }
+    put_u32_le(mut twice, 0)
+    assert(agrees(twice, true))
+    assert(match validate_section_entry(twice, true) { ok(_) => false, err(_) => true })
+}
+
 @test
 fn change_keeps_unedited_sections_out_of_the_delta() ! String {
     var before = SectionState { revision: 1 }
@@ -299,7 +428,15 @@ fn change_keeps_unedited_sections_out_of_the_delta() ! String {
     assert(changed.matches(before) and not metadata.matches(before))
     assert(try before.apply(metadata) == SectionResult.Applied)
     let snapshot = try SectionState().change(before, 3, true)
-    let loaded = try read_section_state(try snapshot.encode())
+    let encoded_snap = try snapshot.encode()
+    assert((try validate_section_snapshot(encoded_snap)) == 3u64)
+    let encoded_delta = try changed.encode()
+    assert((try validate_section_entry(encoded_delta, false)) == (1u64, 2u64))
+    var bad_trailing = encoded_snap.copy()
+    bad_trailing.push(0u8)
+    assert(match validate_section_snapshot(bad_trailing) { ok(_) => false, err(_) => true })
+    assert(match validate_section_snapshot(encoded_delta) { ok(_) => false, err(_) => true })
+    let loaded = try read_section_state(encoded_snap)
     assert(loaded == before and metadata.matches(loaded) and snapshot.matches(loaded))
     assert(section_revision(wire_section_revision(0xfedcba9800000123)) == some(0xfedcba9800000123u64))
     assert(section_revision([0; 16]) == none and section_revision([7; 16]) == none)

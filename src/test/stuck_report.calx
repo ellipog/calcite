@@ -1,0 +1,311 @@
+/// What the reports on a stuck server say, and how (CAL-2903):
+/// - a call's line keeps no path outside the server's folder, a command somebody typed is only its
+///   name, and no line of theirs names something the next start would keep out of the world;
+/// - what the hang guard's responder tells the supervisor comes back as it was, line breaks and
+///   separators in it too, a cut-off answer still has the server thread's calls as places with the
+///   build's ID, and a line of a kind that isn't known is passed over;
+/// - an entity thread asked how much it has left to do answers ahead of what was asked before, and
+///   changes nothing;
+/// - threads that don't answer hold up the report for one wait between them, and are said not to
+///   have; one that's ended is said to have, and an unloaded world isn't there;
+/// - the hang guard's responder says the server thread's calls as places first, then what it was
+///   working on and what the server had to do, and only then what takes the names.
+module test.stuck_report
+
+import java.uuid.{Uuid}
+import server.crash.{CrashReport, LevelPlace, ReportKind, culprit_of, frames_in, what_ran}
+import server.crash_keeper.{Flush, Kept, ServerLoad}
+import server.entity_io.{Ask, EntityDone, EntityFlush, EntityIoDiag, EntityIoState, open_entity_io_state, step_entity_io}
+import server.light_service.{LightAsk, LightProbe}
+import server.profile_facts.{BuildFacts, Fact, FactValue}
+import server.stuck.{HangAnswer, QueueAsks, calcite_details, doing, part_line, public_trace, said_line}
+import server.supervisor.{error_line}
+import server.watchdog.{HangDiagCmd, HangResponder}
+import std.env.{os}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.panic.{Context, pop_context, push_context_values}
+import std.path.{join}
+import std.stacks.{thread_id}
+import std.text.utf8.{decode_lossy}
+import std.time.{Instant, Timestamp}
+import storage.region.{Compression}
+import storage.store.{RecordKind, RecordStore, StoreId}
+import world.pos.{ChunkPos}
+
+fn same(got: String, want: String, what: str) {
+    assert(got == want, "{what}: {got}\nnot {want}")
+}
+
+fn paths() {
+    for (line, want) in [
+        ("\tat server.level.Level.tick(src/server/level.calx:12)", "\tat server.level.Level.tick(src/server/level.calx:12)"),
+        ("\tat server.level.Level.tick(/home/somebody/calcite/src/server/level.calx:12)", "\tat server.level.Level.tick(src/server/level.calx:12)"),
+        ("\tat server.level.Level.tick(C:\\Users\\Some Body\\src\\calcite\\src\\server\\level.calx:12)", "\tat server.level.Level.tick(src/server/level.calx:12)"),
+        ("\tat homes.on_call(../../somebody/homes/homes.calx:7)", "\tat homes.on_call(homes.calx:7)"),
+        ("\tat std.list.List.push(/home/some (body)/.calx/std/list.calx:40)", "\tat std.list.List.push(list.calx:40)"),
+        ("\tat C::run(int (*)(char*))(/srv/x/plugin.cpp:3)", "\tat C::run(int (*)(char*))(plugin.cpp:3)"),
+        ("\tat pthread_cond_wait(libc.so.6+0x9b2d5)", "\tat pthread_cond_wait(libc.so.6+0x9b2d5)"),
+        ("\tat calcite+0x12f0", "\tat calcite+0x12f0"),
+        ("\t... more", "\t... more"),
+    ] {
+        same(public_trace("{line}\n"), "{want}\n", "a call's line")
+    }
+    let long = public_trace("\tat {"n".repeat(5000)}(a.cpp:1)\n\tat b(b.cpp:2)\n")
+    assert(long.len() < 500 and long.ends_with("...\n\tat b(b.cpp:2)\n"), "a long name: {long}")
+}
+
+fn words() {
+    let entity = Context { what: "entity minecraft:cow", values: [1, 2, 3, 4] }
+    let level = Context { what: "level", values: [0] }
+    let typed = Context { what: "command /login hunter2 hunter2", values: [1] }
+    let placed = Context { what: "command say hello", values: [4] }
+    same(doing([entity.copy(), level.copy()]), "entity minecraft:cow 1 2 3 4 in level 0", "an entity's tick")
+    same(doing([typed.copy(), level.copy()]), "command /login ... in level 0", "a player's command")
+    same(doing([placed.copy()]), "command say hello", "a command block's command")
+
+    let levels: List<LevelPlace> = [LevelPlace { name: "minecraft:overworld", min_y: -64, max_y: 319 }]
+    for (whole, want) in [(true, "/login hunter2 hunter2"), (false, "/login ...")] {
+        let ran = what_ran(culprit_of([typed.copy(), level.copy()]), levels, [], whole)
+        let (title, details) = ran.category ?? panic("no category for a command")
+        same(title, "Command being run", "a command's title")
+        same(details[1].1.copy(), want, "a command's text")
+        same(ran.level!.name.copy(), "minecraft:overworld", "a command's level")
+    }
+
+    // A panic's report quarantines the entity; the same words in a stuck server's name nothing.
+    assert(culprit_of(frames_in("while: entity minecraft:cow 1 2 3 4\nwhile: level 0")) != none, "a panic's frames aren't read")
+    var answer = HangAnswer()
+    answer.take("trace", ["\tat a.b(src/a.calx:1)\n"])
+    answer.take("part", ["Calcite", "Threads", "3"])
+    answer.take("part", ["Server thread", "Working on", doing([entity.copy(), level.copy()])])
+    answer.take("thread", ["\"main\" Id=7\n\tworking on {doing([entity.copy(), level.copy()])}\n\tat a.b(src/a.calx:1)"])
+    var report = CrashReport.new("Watching Server", "calx.Hang: no tick{answer.calls()}", 8)
+    answer.add_parts(mut report)
+    answer.add_threads(mut report, true)
+    let now = Timestamp { unix_ms: 1766000000000 }
+    let text = report.friendly(ReportKind.Crash, now.date_time(0), 7)
+    assert(culprit_of(frames_in(text)) == none, "a stuck server's report names something to quarantine:\n{text}")
+    for part in ["calx.Hang: no tick\n\tat a.b(src/a.calx:1)\n", "-- Server thread --\nDetails:\n\tWorking on: entity minecraft:cow 1 2 3 4 in level 0\n", "-- Thread Dump --\nDetails:\n\tThreads: \"main\" Id=7\n"] {
+        assert(text.contains(part), "the report has no {part}:\n{text}")
+    }
+    assert(text.find("-- Server thread --")! < text.find("-- Calcite --")!, "what the server had to do comes before what it was doing:\n{text}")
+}
+
+// A line as the supervisor reads it: its kind, then its fields, without the probe's number.
+fn sent(answer: mut HangAnswer, line: String) {
+    assert(line.ends_with("\n") and line.split("\n").len() == 2, "not one line: {line}")
+    let parts = line.trim_end().split("\u{1F}")
+    let head = parts[0].split(" ")
+    assert(head.len() == 2 and head[1] == "4", "the line's head: {parts[0]}")
+    answer.take(head[0].copy(), parts[1..])
+}
+
+fn wire() {
+    var a = HangAnswer()
+    sent(mut a, said_line("places", "4", ["abc123", "\tat calcite+0x1\n\tat libc.so.6+0x2\n"]))
+    let cut = a.copy()
+    sent(mut a, said_line("trace", "4", ["\tat x.y(src/x.calx:1)\n\tat x.z(src/x.calx:2)\n"]))
+    sent(mut a, part_line("4", "Calcite", [("Version", "26.4\u{1F}of\ntwo lines"), ("Players", "")]))
+    sent(mut a, said_line("thread", "4", ["\"worker 1\" Id=9\n\tat x.w(src/x.calx:3)"]))
+    let known = a.copy()
+    sent(mut a, said_line("mood", "4", ["fine"]))
+    sent(mut a, said_line("part", "4", ["Odd", "a name without a value"]))
+    assert(a == known, "a line that isn't known changed the answer")
+    same(a.calls(), "\n\tat x.y(src/x.calx:1)\n\tat x.z(src/x.calx:2)", "the calls by name")
+    assert(a.parts.len() == 1 and a.parts[0].1 == [("Version", "26.4 of\ntwo lines"), ("Players", "")], "the part's details")
+    assert(a.threads == ["\"worker 1\" Id=9\n\tat x.w(src/x.calx:3)"], "the thread's entry")
+
+    // Killed before the names came.
+    same(cut.calls(), "\n\tat calcite+0x1\n\tat libc.so.6+0x2", "the calls as places")
+    var report = CrashReport.new("Watching Server", "calx.Hang", 8)
+    cut.add_parts(mut report)
+    cut.add_threads(mut report, false)
+    let text = report.friendly(ReportKind.Crash, Timestamp { unix_ms: 1766000000000 }.date_time(0), 7)
+    assert(text.contains("-- Places --") and text.contains("Build ID: abc123"), "the cut-off report has no places:\n{text}")
+    assert(text.contains("-- Thread Dump --\nDetails:\n\tAnswer: not all of it came before the server was killed\n"), "the cut-off report doesn't say it is:\n{text}")
+    same(HangAnswer().calls(), "", "no answer's calls")
+}
+
+fn asked_now(flush: mut EntityFlush, state: mut EntityIoState, asks: mut Receiver<Ask>) -> EntityIoDiag {
+    var reply = flush.ask_diag()
+    state.drain_asks(mut asks)
+    return reply.next() ?? panic("the entity thread didn't answer")
+}
+
+fn entity_thread() {
+    let dir = join(temp_dir()!, "stuck_{Uuid.random().to_string()}")
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Entities, dir.copy(), true)
+    var (state, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    state.clock_override = some(1000u64)
+    var flush = EntityFlush { to: to_asks.copy() }
+    assert(asked_now(mut flush, mut state, mut asks) == EntityIoDiag(), "an idle thread has something to do")
+    for i in 0..5 {
+        to_asks.send(Ask.Write(ChunkPos { x: i, z: 0 }, none, 1))
+    }
+    to_asks.send(Ask.Read(ChunkPos { x: 40, z: 0 }))
+    // Asked last, answered first.
+    let got = asked_now(mut flush, mut state, mut asks)
+    assert(got == EntityIoDiag { queued: 6, reads: 1 }, "what's left: {got.queued} asks, {got.reads} reads, {got.writes} writes")
+    assert(done.next() == none, "the question had it do something")
+    // The read goes ahead of the writes, as it did, and the question between changes nothing.
+    var steps = 0
+    while state.inbox_len() > 0 {
+        assert(step_entity_io(mut state, mut asks, false), "no step with {state.inbox_len()} asks left")
+        steps += 1
+        assert(steps < 100, "the asks never end")
+    }
+    var read = 0
+    while let item = done.next() {
+        if let EntityDone.Decoded(at, _, _, _) = item {
+            assert(at.x == 40, "the chunk read")
+            read += 1
+        }
+    }
+    assert(read == 1, "{read} chunks read")
+    let after = asked_now(mut flush, mut state, mut asks)
+    assert(after == EntityIoDiag { writes: 5 }, "held to write: {after.queued} asks, {after.reads} reads, {after.writes} writes")
+    assert(state.writes.len() == 5, "the question changed what's held")
+
+    // A save is answered once what's held is written, a region at a time, and counts till then.
+    var saved = flush.ask()
+    assert(step_entity_io(mut state, mut asks, false), "the save wasn't taken up")
+    let saving = asked_now(mut flush, mut state, mut asks)
+    assert(saving == EntityIoDiag { queued: 1, writes: 5 }, "as a save begins: {saving.queued} asks, {saving.writes} writes")
+    steps = 0
+    var answer: bool? = none
+    while answer == none {
+        assert(step_entity_io(mut state, mut asks, false), "no step while the save isn't answered")
+        steps += 1
+        assert(steps < 100, "the save is never answered")
+        answer = saved.next()
+    }
+    assert(answer == some(true), "the save failed")
+    assert(asked_now(mut flush, mut state, mut asks) == EntityIoDiag(), "something's left after the save")
+    remove_dir_all(dir)!
+}
+
+fn silent_threads() {
+    // Queues whose threads are stuck: held, and never read.
+    let entities = Receiver<Ask>()
+    let light = Receiver<Deque<LightAsk>>()
+    var kept = Kept()
+    for dimension in ["overworld", "the_nether", "the_end"] {
+        let name = "minecraft:{dimension}"
+        kept.levels.push(LevelPlace { name: name.copy(), min_y: 0, max_y: 255 })
+        kept.flushers.push(("entities of {name}", Flush.Entities(EntityFlush { to: entities.sender() })))
+        kept.flushers.push(("points of interest of {name}", Flush.Entities(EntityFlush { to: entities.sender() })))
+        kept.lights.push((name, LightProbe { to: [light.sender(), light.sender()] }))
+    }
+    let began = unsafe { Instant.now() }
+    var asks = QueueAsks.new(kept)
+    let details = asks.details(100)
+    let took = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    assert(took >= 90 and took < 1000, "three levels' silent threads took {took} ms")
+    assert(details.len() == 3 and details[2].0 == "minecraft:the_end", "{details.len()} levels")
+    for (_, said) in details {
+        same(said, "light=no answer in 100 ms, entities=no answer in 100 ms, poi=no answer in 100 ms", "a silent level")
+    }
+
+    // The first world's been unloaded, and the second's entity thread has ended.
+    kept.load = ServerLoad { levels: [("", 0), ("minecraft:the_nether", 2), ("minecraft:the_end", 0)] }
+    let gone = Receiver<Ask>().sender()
+    kept.flushers[2] = ("entities of minecraft:the_nether", Flush.Entities(EntityFlush { to: gone }))
+    kept.lights = []
+    _ = kept.flushers.remove(3)
+    var left = QueueAsks.new(kept)
+    let said = left.details(100)
+    assert(said.len() == 2 and said[0].0 == "minecraft:the_nether" and said[1].0 == "minecraft:the_end", "{said.len()} levels without the unloaded one")
+    same(said[0].1, "entities=its thread has ended", "a level whose thread has ended")
+    same(detail(kept, "Changed chunks not handed over to be saved")!, "minecraft:the_nether 2, minecraft:the_end 0", "the changed chunks")
+
+    var none_told = QueueAsks.new(Kept())
+    assert(none_told.details(100).is_empty(), "a server that told nothing has levels")
+}
+
+// What the "Calcite" part has as `name`.
+fn detail(kept: Kept, name: str) -> String? {
+    for (k, v) in calcite_details(kept, 1) {
+        if k == name {
+            return some(v.copy())
+        }
+    }
+    return none
+}
+
+// The build and the settings: those the server started with, then those that can change.
+fn settings() {
+    var kept = Kept()
+    assert(detail(kept, "Settings") == none, "a server that told nothing has settings")
+    assert(detail(kept, "Version")!.starts_with("development build (dev), "), "a build that doesn't say its commit: {detail(kept, "Version")!}")
+    kept.built = BuildFacts { commit: "0123456789abcdef", changed: true }
+    kept.settings = [Fact { name: "sync-chunk-writes", value: FactValue.Flag(true) }, Fact { name: "chunk-send-boost", value: FactValue.Part(2.5) }]
+    assert(detail(kept, "Version")!.starts_with("development build (0123456 with changes), "), "the version: {detail(kept, "Version")!}")
+    same(detail(kept, "Settings")!, "sync-chunk-writes=true, chunk-send-boost=2.5", "the settings before the first tick")
+    kept.load = ServerLoad { levels: [("minecraft:overworld", 0)], settings: [Fact { name: "difficulty", value: FactValue.Word("hard") }, Fact { name: "pause-when-empty-seconds", value: FactValue.Whole(60) }] }
+    same(detail(kept, "Settings")!, "sync-chunk-writes=true, chunk-send-boost=2.5, difficulty=hard, pause-when-empty-seconds=60", "the settings")
+}
+
+// What this thread says it's working on, and the responder's answer to a probe about it, as the
+// supervisor gets it.
+fn answered() {
+    let net = Net.new()!
+    let (conn, theirs) = net.pair()!
+    let cmds = Receiver<HangDiagCmd>()
+    // Held till the answer's here, as the server holds it.
+    var tell = cmds.sender()
+    unsafe {
+        _ = Thread.spawn(HangResponder { channel: theirs, cmds: cmds, server: thread_id() })
+    }
+    push_context_values("command /login hunter2", [1])
+    net.write(conn, "probe 7\n".to_bytes())
+    net.flush()
+    let began = unsafe { Instant.now() }
+    var bytes = List<u8>()
+    var events = List<Event>()
+    while not decode_lossy(bytes, 0, bytes.len()).ends_with("end 7\n") {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "no whole answer in a minute")
+        net.poll(1000, mut events)
+        _ = net.read(conn, mut bytes)
+    }
+    pop_context()
+    tell.send(HangDiagCmd.Stop)
+    let text = decode_lossy(bytes, 0, bytes.len())
+    var kinds = List<String>()
+    for line in text.trim_end().split("\n") {
+        let parts = line.split("\u{1F}")
+        let kind = parts[0].split(" ")[0].copy()
+        let shown = if kind == "part" { parts[1].copy() } else { kind }
+        // Its threads, however many they are.
+        if shown != "thread" or kinds[kinds.len() - 1] != "thread" {
+            kinds.push(shown)
+        }
+    }
+    same(kinds.join(", "), "places, Command being run, Server thread, Calcite, trace, Server thread, thread, end", "the answer's order")
+    assert(text.contains("command /login ...") and not text.contains("hunter2"), "the command somebody typed: {text}")
+    assert(text.contains("test.stuck_report.answered(src/test/stuck_report.calx:"), "this thread's calls: {text}")
+    net.free()
+}
+
+fn error_output() {
+    same(error_line("while: command /login hunter2 1"), "while: command /login ...", "a command in the error output")
+    same(error_line("while: level 0"), "while: level 0", "another line of it")
+}
+
+pub fn main() {
+    paths()
+    words()
+    error_output()
+    if os() == "windows" {
+        println("skipped the responder's answer: the supervisor it talks to has no hang guard on Windows")
+    } else {
+        answered()
+    }
+    wire()
+    entity_thread()
+    silent_threads()
+    settings()
+    println("ok")
+}
