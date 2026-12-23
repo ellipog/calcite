@@ -11001,10 +11001,9 @@ pub struct Network {
     // at none (CAL-2075).
     fake_entities_shown: bool = false
     dialog_sequence: u64 = 0
-    // How far the mobs riding each vehicle of the groups read together since the trackers were
-    // last looked at are seen, by the vehicle's ID, `group_rider_ranges`, counted as it's added
-    // before they are (CAL-742).
-    group_ranges: List<(i32, i32)> = List<(i32, i32)>()
+    // How far the mobs riding each vehicle of the group being added are seen, by the vehicle's ID,
+    // `group_rider_ranges`, counted as it's added before they are (CAL-742). Empty but while one is (CAL-2912).
+    group_ranges: Map<i32, i32> = Map<i32, i32>()
     // The mob whose hit on a player is being dealt, lent out, `mob_attack`'s, where the player's
     // shield finds it, `Ravager.blockedByItem` (CAL-214).
     striking: Mob? = none
@@ -15998,9 +15997,8 @@ impl Network {
             }
             _ = self.quarantine.release(id)
             var lines = List<Entry>()
-            for e in self.entities_with_riders(d, tag, mut lines) {
-                self.add_read(d, e)
-            }
+            let all = self.entities_with_riders(d, tag, mut lines)
+            self.add_group(d, all, true)
             for e in lines {
                 self.logs.push(e.copy())
             }
@@ -24411,8 +24409,6 @@ impl Network {
             }
         }
         var es_bx = self.take_entities_box(d)
-        // What rides the groups read since is in the level now (CAL-742).
-        self.group_ranges.clear()
         var slow_order = List<(i32, bool)>()
         if let es = mut es_bx.value {
             // How far what rides each entity is seen, as the trackers are looked at next (CAL-705).
@@ -44727,11 +44723,7 @@ impl Network {
             self.logs.push(Entry.warn(String("Couldn't reattach entity to player")))
             return
         }
-        for e in group {
-            if read_id(e) != none {
-                self.add_read(d, e.copy())
-            }
-        }
+        self.add_group(d, group, false)
         if con.prepare.rerouted { return }
         let attach = uuid_of(root, "Attach")
         let es = self.take_entities(d)
@@ -67933,7 +67925,6 @@ impl Network {
         } else {
             group[0] = (ReadEntity.Mob(main.copy()), none)
             let all = linked(group)
-            self.note_group(all)
             for one in all {
                 if let ob = read_body(one) {
                     if self.uuid_loaded(d, ob.uuid) {
@@ -67941,11 +67932,7 @@ impl Network {
                     }
                 }
             }
-            for one in all {
-                if read_id(one) != none {
-                    self.add_read(d, one.copy())
-                }
-            }
+            self.add_group(d, all, false)
         }
         let flame = if ominous { 1 } else { 0 }
         self.levels[d].mob_level_event(3011, x, y, z, flame)
@@ -68035,7 +68022,6 @@ impl Network {
             }
         }
         let all = linked(group)
-        self.note_group(all)
         for one in all {
             if let body = read_body(one) {
                 if self.uuid_loaded(d, body.uuid) {
@@ -68043,11 +68029,7 @@ impl Network {
                 }
             }
         }
-        for one in all {
-            if read_id(one) != none {
-                self.add_read(d, one.copy())
-            }
-        }
+        self.add_group(d, all, false)
         let flame = if ominous { 1 } else { 0 }
         self.levels[d].mob_level_event(3011, x, y, z, flame)
         self.levels[d].mob_level_event(3012, bx, by, bz, flame)
@@ -70015,7 +69997,6 @@ impl Network {
             // loaded, `tryAddFreshEntityWithPassengers` (CAL-413).
             group[0] = (ReadEntity.Mob(made[main_at].copy()), none)
             let all = linked(group)
-            self.note_group(all)
             for one in all {
                 if let ob = read_body(one) {
                     if self.uuid_loaded(d, ob.uuid) {
@@ -70024,11 +70005,7 @@ impl Network {
                 }
             }
             main = made[main_at].living.body.id
-            for one in all {
-                if read_id(one) != none {
-                    self.add_read(d, one.copy())
-                }
-            }
+            self.add_group(d, all, false)
         }
         self.levels[d].mob_level_event(2004, x, y, z, 0)
         self.send_level_events(d)
@@ -70130,7 +70107,6 @@ impl Network {
             group[0] = (read_with_body(root_read.copy(), nb), root_under)
         }
         let all = linked(group)
-        self.note_group(all)
         for one in all {
             if let body = read_body(one) {
                 if self.uuid_loaded(d, body.uuid) {
@@ -70138,11 +70114,7 @@ impl Network {
                 }
             }
         }
-        for one in all {
-            if read_id(one) != none {
-                self.add_read(d, one.copy())
-            }
-        }
+        self.add_group(d, all, false)
         self.levels[d].mob_level_event(2004, x, y, z, 0)
         self.send_level_events(d)
         // Its `entity_place`, by the first of its group, at the middle of the block it was placed in.
@@ -85599,23 +85571,39 @@ impl Network {
         }
     }
 
-    // The groups read together noted, `group_rider_ranges` (CAL-742).
+    // The group read together that's added next noted, `group_rider_ranges` (CAL-742), till `groups_in`.
     fn note_group(mut self, all: List<ReadEntity>) {
-        for r in group_rider_ranges(all) {
-            self.group_ranges.push(r)
+        for (v, r) in group_rider_ranges(all) { self.group_ranges.insert(v, r) }
+    }
+
+    // The groups noted are in the level `d` now, so how far what rides them is seen goes by the level's own
+    // riders, as each look after has it. Left noted, they'd keep every player's quick look off, `items_see`,
+    // till the trackers are next gone over (CAL-2912).
+    fn groups_in(mut self, d: usize) {
+        if self.group_ranges.is_empty() { return }
+        var es = self.take_entities(d)
+        for (v, _) in self.group_ranges {
+            let range = riders_range(es, v)
+            if let tr = mut es.trackers.find(v) { tr.riders = range }
         }
+        self.put_entities(d, es)
+        self.group_ranges.clear()
+    }
+
+    // Adds what was read together, `all`, to the level `d`, each seen as far as what rides it is before that's
+    // in too (CAL-742); those kept as they were read only with `kept`.
+    fn add_group(mut self, d: usize, all: List<ReadEntity>, kept: bool) {
+        self.note_group(all)
+        for one in all {
+            if kept or read_id(one) != none { self.add_read(d, one) }
+        }
+        self.groups_in(d)
     }
 
     // How far the mobs riding the vehicle `id`, read with it and maybe not in its level yet, are
     // seen, 0 where none are, `group_ranges` (CAL-742).
     fn group_range(self, id: i32) -> i32 {
-        var most = 0
-        for (v, r) in self.group_ranges {
-            if v == id {
-                most = most.max(r)
-            }
-        }
-        return most
+        return self.group_ranges.get(id) ?? 0
     }
 
     // `updatePlayer` of the item `id`'s tracker in the level `d` for the player `con`.
@@ -88982,11 +88970,7 @@ impl Network {
                 roots.reverse()
                 while let root = roots.pop() {
                     self.reading_at = root.reporter
-                    let all = linked(self.entities_placed_in(d, root, mut lines))
-                    self.note_group(all)
-                    for e in all {
-                        entities.push(e.copy())
-                    }
+                    entities.extend(linked(self.entities_placed_in(d, root, mut lines)))
                 }
                 self.reading_at = 0
                 let problems = self.read_problems.take() ?? chunk.problems.copy()
@@ -89210,7 +89194,6 @@ impl Network {
             }
         }
         let all = linked(placed)
-        self.note_group(all)
         for e in all {
             if let b = read_body(e) {
                 if self.uuid_loaded(d, b.uuid) {
@@ -89218,6 +89201,7 @@ impl Network {
                 }
             }
         }
+        self.note_group(all)
         for e in all {
             // An item discarded as it was read isn't added, `addEntity`, which logs it, but what
             // rode it was seated on it, and gets off as it ticks (CAL-996).
@@ -89238,6 +89222,7 @@ impl Network {
                 self.add_read(d, e.copy())
             }
         }
+        self.groups_in(d)
         if not quiet {
             self.success(source, Component.translatable("commands.summon.success", [shown]), true)
         }
@@ -89246,9 +89231,7 @@ impl Network {
 
     // `entities_placed` of `tag`, linked, each riding what it rides, before any's added (D708).
     fn entities_with_riders(mut self, d: usize, tag: own JavaHashMap<String, Tag>, lines: mut List<Entry>) -> List<ReadEntity> {
-        let all = linked(self.entities_placed(d, tag, mut lines))
-        self.note_group(all)
-        return all
+        return linked(self.entities_placed(d, tag, mut lines))
     }
 
     // The entity `tag` saves, as the level `d` reads it in, `EntityType.loadEntityRecursive`
@@ -91286,9 +91269,8 @@ impl Network {
             if let u = uuid_of(data, "UUID") {
                 uuids.push(u)
             }
-            for got in self.entities_with_riders(d, data, mut lines) {
-                self.add_read(d, got.copy())
-            }
+            let all = self.entities_with_riders(d, data, mut lines)
+            self.add_group(d, all, true)
         }
         if not uuids.is_empty() {
             var es = self.take_entities(d)
@@ -91315,9 +91297,8 @@ impl Network {
         var lines = List<Entry>()
         for tag in tags {
             let Tag.Compound(m) = tag else continue
-            for got in self.entities_with_riders(d, m.copy(), mut lines) {
-                self.add_read(d, got.copy())
-            }
+            let all = self.entities_with_riders(d, m.copy(), mut lines)
+            self.add_group(d, all, true)
         }
         for e in lines {
             self.logs.push(e.copy())
@@ -92331,9 +92312,7 @@ impl Network {
         var came = List<i64>()
         for chunk in inbox {
             let k = chunk.pos.pack()
-            for each in chunk.entities {
-                self.add_read(d, each)
-            }
+            self.add_group(d, chunk.entities, true)
             var after = self.take_entities_keep_compact(d)
             after.loads.insert(k, true)
             if after.journal_unloaded.remove(k) != none {
@@ -170871,7 +170850,7 @@ struct Opened {
 // How far, in chunks, the mobs riding each vehicle among `all`, a group read together, directly or
 // not, are seen, `clientTrackingRange`, by the vehicle's ID, for `getEffectiveRange` before they're
 // added after it (CAL-742).
-fn group_rider_ranges(all: List<ReadEntity>) -> List<(i32, i32)> {
+fn group_rider_ranges(all: List<ReadEntity>) -> Map<i32, i32> {
     var vehicles = JavaHashMap<i32, i32>()
     for e in all {
         let b = read_body(e) else continue
@@ -170879,7 +170858,7 @@ fn group_rider_ranges(all: List<ReadEntity>) -> List<(i32, i32)> {
             vehicles.insert(b.id, v)
         }
     }
-    var out = List<(i32, i32)>()
+    var out = Map<i32, i32>()
     for e in all {
         let ReadEntity.Mob(m) = e else continue
         let range = m.tracking_range()
@@ -170887,7 +170866,7 @@ fn group_rider_ranges(all: List<ReadEntity>) -> List<(i32, i32)> {
         var steps = 0
         while vehicles.contains(at) and steps < i32.wrap(all.len()) {
             at = vehicles[at]
-            out.push((at, range))
+            out.insert(at, range.max(out.get(at) ?? 0))
             steps += 1
         }
     }
