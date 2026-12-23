@@ -414,12 +414,23 @@ impl ItemCodecs {
 
     /// Every item's default components read now, as `read_item_defaults` reads them, so a
     /// component a stack's patch doesn't set is looked up in them, not read from the defaults' JSON
-    /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). Left as
-    /// it was where they don't read. The ones every item shares are kept once, and past them only
-    /// what each item's own patch says (#32, CAL-2683).
+    /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). The ones
+    /// every item shares are kept once, and past them only what each item's own patch says (#32,
+    /// CAL-2683).
     pub fn bind_defaults(mut self) {
         self.codecs.shared_defaults = some(Shared(read_shared_defaults(self.codecs, self.registries.value)))
         self.codecs.own_defaults = Shared(read_own_defaults(self.codecs, self.registries.value))
+    }
+
+    /// For tests: how many items' own default components `bind_defaults` has read.
+    pub fn own_defaults_for_test(self) -> usize {
+        var read = 0usize
+        for (_, one) in self.codecs.own_defaults.value {
+            if one.reads {
+                read += 1
+            }
+        }
+        return read
     }
 
     /// Takes the default components `from` has read, whose registries must be the same ones.
@@ -436,8 +447,11 @@ impl ItemCodecs {
         let mine = self.codecs.own_defaults.value.find(item_id) else return (false, none)
         for (k, v) in mine.patch.value {
             if k == name {
-                return (true, v.copy())
+                return (mine.reads, v.copy())
             }
+        }
+        if not mine.reads and (name == "minecraft:item_model" or name == "minecraft:item_name") {
+            return (false, none)
         }
         if name == "minecraft:item_model" {
             return (true, some(Tag.Str(item_id.copy())))
@@ -1902,6 +1916,9 @@ fn bound_defaults_of(c: Codecs, item_id: String) -> JavaHashMap<String, Tag>? {
     let read = c.shared_defaults else return none
     let Tag.Compound(shared) = read.value else return none
     let mine = c.own_defaults.value.find(item_id) else return none
+    if not mine.reads {
+        return none
+    }
     let patch = mine.patch.copy()
     var out = JavaHashMap<String, Tag>()
     for (k, v) in shared {
@@ -2016,8 +2033,7 @@ fn read_shared_defaults(c: Codecs, r: Registries) -> Tag {
 }
 
 // What each item's own patch of the shared default components says, by the item's ID, its values read
-// with the component map as `defaults_at` reads them, each patch once (#32, CAL-2683). An item whose
-// patch doesn't read isn't there.
+// with the component map as `defaults_at` reads them, each patch once (#32, CAL-2683).
 fn read_own_defaults(c: Codecs, r: Registries) -> Map<String, OwnDefaults> {
     var out = Map<String, OwnDefaults>()
     let at = c.find(String("component map")) else return out
@@ -2025,7 +2041,7 @@ fn read_own_defaults(c: Codecs, r: Registries) -> Map<String, OwnDefaults> {
     let patches = item_patches()
     let blocks = block_named_items()
     var next_block: usize = 0
-    var seen = Map<String, Shared<List<(String, Tag?)>>?>()
+    var seen = Map<String, (Shared<List<(String, Tag?)>>, bool)?>()
     for i in 0..r.builtin[b].entries.len().min(patches.len()) {
         let block_named = next_block < blocks.len() and usize(blocks[next_block]) == i
         if block_named {
@@ -2033,19 +2049,20 @@ fn read_own_defaults(c: Codecs, r: Registries) -> Map<String, OwnDefaults> {
         }
         let raw = String(patches[i])
         if not seen.contains(raw) {
-            let read: Shared<List<(String, Tag?)>>? = if let one = read_own_patch(c, at, r, raw) { some(Shared(one)) } else { none }
+            let read: (Shared<List<(String, Tag?)>>, bool)? = if let (one, reads) = read_own_patch(c, at, r, raw) { some((Shared(one), reads)) } else { none }
             seen.insert(raw.copy(), read)
         }
-        if let patch = seen[raw] {
-            out.insert(r.builtin[b].entries[i].to_string(), OwnDefaults { block_named: block_named, patch: patch.copy() })
+        if let (patch, reads) = seen[raw] {
+            out.insert(r.builtin[b].entries[i].to_string(), OwnDefaults { block_named: block_named, patch: patch.copy(), reads: reads })
         }
     }
     return out
 }
 
 // The patch `raw` of the shared default components, each component it names with its value, none for
-// one it takes away, or none where it doesn't read.
-fn read_own_patch(c: Codecs, at: usize, r: Registries, raw: String) -> List<(String, Tag?)>? {
+// one it takes away, and whether it reads: where it doesn't, as where it names a tag that isn't there,
+// only the names. None where it's no JSON object.
+fn read_own_patch(c: Codecs, at: usize, r: Registries, raw: String) -> (List<(String, Tag?)>, bool)? {
     let Json.Object(members) = parse(raw.copy()) ?? Json.Null else return none
     var given = List<Member>()
     for m in members {
@@ -2056,20 +2073,24 @@ fn read_own_patch(c: Codecs, at: usize, r: Registries, raw: String) -> List<(Str
     let input = if c.nbt { Tag.from_json(Json.Object(given)).to_typed_json() } else { Json.Object(given) }
     var refs = Refs.new()
     var got = c.read(at, input, r, mut refs)
-    if got.error != none {
-        return none
+    let reads = got.error == none
+    let values = match got.value.take() {
+        some(Tag.Compound(one)) => one,
+        _ => JavaHashMap<String, Tag>(),
     }
-    let Tag.Compound(values) = got.value.take() ?? Tag.End else return none
     var out = List<(String, Tag?)>()
     for m in members {
         if m.key.starts_with("!") {
             out.push((m.key[1..].copy(), none))
             continue
         }
-        let v = values.find(m.key) else return none
-        out.push((m.key.copy(), some(v.copy())))
+        let value: Tag? = if let v = values.find(m.key) { some(v.copy()) } else { none }
+        if reads and value == none {
+            return none
+        }
+        out.push((m.key.copy(), if reads { value } else { none }))
     }
-    return some(out)
+    return some((out, reads))
 }
 
 fn patch_max_stack(patch: str) -> i32? {
