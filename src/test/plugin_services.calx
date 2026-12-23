@@ -21,7 +21,7 @@ import plugin.abi_v1.{
     STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
 }
-import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, VanillaParsers, read_suggestions}
+import plugin.commands.{Call, CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, VanillaParsers, read_suggestions}
 import plugin.host.{Bindings, EFFECT_BYTES, HostBox, MobCall, MobView, collect_effects}
 import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
@@ -819,6 +819,72 @@ fn replaced_commands() {
     }
 }
 
+// The spec of the command `path` under `namespace`.
+fn under(words: List<str>, namespace: Tag) -> List<u8> {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(spec(words, [("args", "greedy_string", true)], 0, "", "global"), mut at)! else panic("not a compound")
+    var out = m.copy()
+    out.insert(String("namespace"), namespace.copy())
+    return nbt(Tag.Compound(out))
+}
+
+// Registers a command of a plugin whose folders are Vault, Shop and My.Shop.
+fn add(reg: mut CommandRegistry, handle: u64, data: List<u8>) -> (i32, String?) {
+    return reg.register_with("bundle", handle, data, VanillaParsers {}, false, ["vault", "shop", "my.shop"])
+}
+
+// What a call says of the command it's for: the handle, the name it was registered under and the one
+// typed.
+fn told(call: Call?) -> String {
+    let c = call else return "nothing"
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(c.input, mut at)! else panic("a call's input isn't a compound")
+    var words = List<String>()
+    for key in ["command", "label"] {
+        if let Tag.String(s) = m[String(key)] { words.push(s.copy()) }
+    }
+    return "{c.plugin} {c.handle} {words.join(" ")}"
+}
+
+// Commands of several of Paper's plugins in one, each under its own plugin's name (CAL-2835).
+fn namespaced_commands() {
+    var reg = CommandRegistry.new()
+
+    for (bad, status) in [(Tag.String("other"), STATUS_DENIED), (Tag.String("Shop"), STATUS_DENIED), (Tag.String("minecraft"), STATUS_DENIED), (Tag.Int(1), STATUS_BAD_LAYOUT)] {
+        let (got, why) = add(mut reg, 1, under(["balance"], bad.copy()))
+        check(got == status and why != none and reg.len() == 0, "the namespace {bad}: {got} {why}")
+    }
+    same(reg.register("bundle", 1, under(["balance"], Tag.String("shop"))).0, STATUS_DENIED, "a namespace without its folder")
+    same(add(mut reg, 1, under(["balance"], Tag.String("shop"))).0, STATUS_OK, "shop's /balance")
+    same(add(mut reg, 2, under(["balance"], Tag.String("vault"))).0, STATUS_OK, "vault's /balance")
+    same(add(mut reg, 3, under(["balance"], Tag.String("shop"))).0, STATUS_CONFLICT, "shop's /balance again")
+    same(add(mut reg, 4, under(["pay"], Tag.String("my.shop"))).0, STATUS_OK, "a name with a dot")
+    // One path's literal and another's argument share a name, and not a command.
+    same(add(mut reg, 5, under(["balance", "args"], Tag.String("vault"))).0, STATUS_CONFLICT, "vault's literal by its argument's name")
+    same(add(mut reg, 5, under(["pay", "args"], Tag.String("vault"))).0, STATUS_OK, "vault's literal by another's argument's name")
+    // The plugin's own ID is what one without a namespace has.
+    same(add(mut reg, 6, under(["mine"], Tag.String("bundle"))).0, STATUS_OK, "its own ID")
+    same(add(mut reg, 7, spec(["mine"], [], -1, "", "global")).0, STATUS_CONFLICT, "the same without saying so")
+    same(reg.register("alpha", 8, spec(["pay"], [], -1, "", "global")).0, STATUS_OK, "another plugin's /pay")
+
+    let merged = reg.merge(Tree.vanilla())
+    let player = Source.Player(pl(1), Set<String>())
+    let names = root_names(merged.packet_for(0, Set<String>())).filter(|n| n.contains("balance") or n.contains("pay") or n.contains("mine"))
+    check(names == [String("pay"), "alpha:pay", "balance", "shop:balance", "vault:balance", "my.shop:pay", "vault:pay", "mine", "bundle:mine"], "the names: {names}")
+    for (line, want) in [
+        ("balance", "bundle 1 balance balance"), ("shop:balance Steve", "bundle 1 balance shop:balance"), ("vault:balance", "bundle 2 balance vault:balance"),
+        ("my.shop:pay x", "bundle 4 pay my.shop:pay"), ("vault:pay args", "bundle 5 pay vault:pay"), ("pay", "alpha 8 pay pay"), ("bundle:mine", "bundle 6 mine bundle:mine"),
+    ] {
+        for from in [player.copy(), Source.Console] {
+            let got = told(merged.call(parsed(merged.tree, line, 0), line, from, Names {}))
+            check(got == want, "/{line} is {got}, not {want}")
+        }
+    }
+    let node = parsed(merged.tree, "vault:balance St", 0).command ?? panic("/vault:balance doesn't run")
+    let asked = told(merged.suggest_call(node, "St", player))
+    check(asked == "bundle 2 balance vault:balance", "who completes /vault:balance: {asked}")
+}
+
 fn commands() {
     // Specs that don't read.
     for (bad, why) in [
@@ -929,7 +995,7 @@ fn commands() {
     check(call.plugin == "homes" and call.handle == 101 and not call.global, String("the call's plugin and command"))
     var at: usize = 0
     let sent = decode_any(call.input, mut at)!
-    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
+    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",label:"homes:home",player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
     if let ok(_) = finish(parse(merged.tree, String("homes:home base 11"), 0, entity_types())) {
         panic("an integer past its max parses")
     }
@@ -2361,6 +2427,7 @@ pub fn main() {
     resource_arguments()
     commands()
     replaced_commands()
+    namespaced_commands()
     sibling_kinds()
     message_argument_names()
     deterministic()

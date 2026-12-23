@@ -136,6 +136,8 @@ En plugin som är skriven för Calcite klarar sig bättre med posterna och konfi
 
 Namnet är 1 till 64 bokstäver, siffror, `_`, `-` och `.`, stavat som mappen heter. En plugin läses inte in om mappen tillhör en annan plugin eller innehåller en plugins källkod, oavsett stora och små bokstäver. Om två pluginer anger samma mapp läses ingen av dem in. Ta bort en av dem, eller lägg `data_folder` under `deny` för en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` måste operatören bevilja behörigheten eller lita på pluginen.
 
+`data_folder` kan också vara en lista, till exempel `["Vault", "Shop"]`, för en plugin som var flera Java-pluginer. Varje namn följer samma regler, och en sökväg börjar då med mappens namn: `Vault/config.yml`. `data_folder_rename` kan flytta en fil från en mapp till en annan. En loggrad som börjar med `[Vault] ` visas med det namnet i stället för pluginens id, och ett kommando kan ha en mapps namn framför sig: se [kommandon](commands-and-permissions.md).
+
 | Anrop | Gör |
 | --- | --- |
 | `data_folder_read(path)` | Läser en hel fil på upp till 16 MiB. |

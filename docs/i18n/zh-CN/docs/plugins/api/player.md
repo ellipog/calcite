@@ -1215,3 +1215,99 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | 音高，1 为正常。 |
 
 成功时返回 0。
+
+## player_select_slot
+
+让玩家手持快捷栏的另一个栏位。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `slot` | `i32` | 栏位，0 到 8。 |
+
+成功时返回 0。
+
+## player_cooldown
+
+玩家要等多久才能再次使用一组物品。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `group` | `str` | 组：物品的 ID，或其 `use_cooldown` 中的组。 |
+
+返回数量。 游戏刻数，无需等待则为 0。
+
+## player_set_cooldown
+
+设置玩家要等多久才能再次使用一组物品。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `group` | `str` | 组：物品的 ID，或其 `use_cooldown` 中的组。 |
+| `ticks` | `i32` | 游戏刻数，0 表示结束等待。 |
+
+成功时返回 0。
+
+## recipe_book_read
+
+玩家配方书中的配方。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： `bytes`. 一个 NBT 列表，按加入的顺序列出每个配方的 ID。
+
+## recipe_book_change
+
+将配方加入玩家的配方书，或从中移除。不属于任何配方的 ID 会被跳过。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `recipes` | `bytes` | 一个 NBT 列表，包含各配方的 ID。 |
+| `learn` | `bool` | 是否加入。 |
+
+结果： `i32`. 有多少个配方发生了变化。

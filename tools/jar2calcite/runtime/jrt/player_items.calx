@@ -1,0 +1,488 @@
+module jrt.player_items
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bags.{Bag}
+import jrt.classes.{CRAFT_ENTITY_EQUIPMENT, CRAFT_PLAYER, GIVE_RESULT, ILLEGAL_ARGUMENT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.enums_bukkit.{constant_name, is_item, key_text, whole_key}
+import jrt.equipment.{slot_name}
+import jrt.game.{elements, need}
+import jrt.inventories.{PLAYER_SIZE, add_stack, ender_inventory, player_inventory}
+import jrt.items.{item_array}
+import jrt.outside.{Uuid}
+import jrt.players.{entity_ref, uuid_of}
+import jrt.slots.{GEAR, HOLDER, KIND, MOST, OWNER, PLAYER, SIZE, item_in, new_item, put_in, stack_of, stacks_in}
+import jrt.stack.{Stack, compound, text_in}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The items of players and other entities: their inventories, what they hold and wear, giving and
+// dropping, and how long until they can use something again.
+
+//@ org/bukkit/entity/HumanEntity.getInventory()Lorg/bukkit/inventory/PlayerInventory;
+//@ org/bukkit/entity/HumanEntity.getInventory()Lorg/bukkit/inventory/Inventory;
+pub fn get_inventory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return player_inventory(mut vm, this)
+}
+
+//@ org/bukkit/entity/HumanEntity.getEnderChest()Lorg/bukkit/inventory/Inventory;
+pub fn get_ender_chest(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return ender_inventory(mut vm, this)
+}
+
+/// A player's is their inventory, which is Bukkit's for both.
+//@ org/bukkit/entity/LivingEntity.getEquipment()Lorg/bukkit/inventory/EntityEquipment;
+pub fn get_equipment(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, CRAFT_PLAYER) {
+        return player_inventory(mut vm, this)
+    }
+    let o = vm.new_object(CRAFT_ENTITY_EQUIPMENT)
+    vm.put_i(o, KIND, GEAR)
+    vm.put_i(o, SIZE, 8)
+    vm.put_i(o, MOST, 99)
+    vm.put_r(o, OWNER, this)
+    vm.put_r(o, HOLDER, this)
+    return o
+}
+
+//@ org/bukkit/entity/HumanEntity.getItemInHand()Lorg/bukkit/inventory/ItemStack;
+pub fn get_item_in_hand(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let inventory = try get_inventory(mut vm, this)
+    return try main_hand(mut vm, inventory)
+}
+
+fn main_hand(vm: mut Vm, inventory: Ref) -> Ref ! Thrown {
+    let owner = vm.peek_r(inventory, OWNER)
+    let at = vm.host.bags.hand(try uuid_of(vm, owner))
+    let item = item_in(mut vm, inventory, at)
+    return if item == NULL { new_item(mut vm, Stack()) } else { item }
+}
+
+//@ org/bukkit/entity/HumanEntity.setItemInHand(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_item_in_hand(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let inventory = try get_inventory(mut vm, this)
+    let at = vm.host.bags.hand(try uuid_of(vm, this))
+    let s: Stack? = if item == NULL { none } else { some(try stack_of(vm, item)) }
+    put_in(mut vm, inventory, at, s)
+}
+
+// How long until they can use something again. Items share a wait by their `use_cooldown`'s group.
+
+fn group_of(vm: mut Vm, s: Stack) -> String {
+    if let given = text_in(compound(s.part("use_cooldown")), "cooldown_group") {
+        return if given.contains(":") { given } else { "minecraft:{given}" }
+    }
+    if s.has("use_cooldown") {
+        return s.id.copy()
+    }
+    let usual = compound(vm.host.bags.default(s.id, "use_cooldown"))
+    return text_in(usual, "cooldown_group") ?? s.id.copy()
+}
+
+fn material_group(vm: mut Vm, material: Ref) -> String ! Thrown {
+    try need(mut vm, material, "Material cannot be null")
+    let id = try key_text(vm, material)
+    if not try is_item(vm, material) {
+        let name = try constant_name(vm, material)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Material {name} is not an item")
+    }
+    return id
+}
+
+fn item_group(vm: mut Vm, item: Ref) -> String ! Thrown {
+    try need(mut vm, item, "Item cannot be null")
+    let s = try stack_of(vm, item)
+    return group_of(mut vm, s)
+}
+
+fn wait_for(vm: Vm, this: Ref, group: String) -> i32 ! Thrown {
+    return vm.host.bags.cooldown(try uuid_of(vm, this), group)
+}
+
+fn set_wait(vm: mut Vm, this: Ref, group: String, ticks: i32) ! Thrown {
+    if ticks < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot have negative cooldown")
+    }
+    let who = try uuid_of(vm, this)
+    vm.host.bags.set_cooldown(who, group, ticks)
+}
+
+//@ org/bukkit/entity/HumanEntity.hasCooldown(Lorg/bukkit/Material;)Z
+pub fn has_cooldown(vm: mut Vm, this: Ref, material: Ref) -> bool ! Thrown {
+    let group = try material_group(mut vm, material)
+    return (try wait_for(vm, this, group)) > 0
+}
+
+//@ org/bukkit/entity/HumanEntity.getCooldown(Lorg/bukkit/Material;)I
+pub fn get_cooldown(vm: mut Vm, this: Ref, material: Ref) -> i32 ! Thrown {
+    let group = try material_group(mut vm, material)
+    return try wait_for(vm, this, group)
+}
+
+//@ org/bukkit/entity/HumanEntity.setCooldown(Lorg/bukkit/Material;I)V
+pub fn set_cooldown(vm: mut Vm, this: Ref, material: Ref, ticks: i32) ! Thrown {
+    let group = try material_group(mut vm, material)
+    try set_wait(mut vm, this, group, ticks)
+}
+
+//@ org/bukkit/entity/HumanEntity.hasCooldown(Lorg/bukkit/inventory/ItemStack;)Z
+pub fn has_item_cooldown(vm: mut Vm, this: Ref, item: Ref) -> bool ! Thrown {
+    let group = try item_group(mut vm, item)
+    return (try wait_for(vm, this, group)) > 0
+}
+
+//@ org/bukkit/entity/HumanEntity.getCooldown(Lorg/bukkit/inventory/ItemStack;)I
+pub fn get_item_cooldown(vm: mut Vm, this: Ref, item: Ref) -> i32 ! Thrown {
+    let group = try item_group(mut vm, item)
+    return try wait_for(vm, this, group)
+}
+
+//@ org/bukkit/entity/HumanEntity.setCooldown(Lorg/bukkit/inventory/ItemStack;I)V
+pub fn set_item_cooldown(vm: mut Vm, this: Ref, item: Ref, ticks: i32) ! Thrown {
+    let group = try item_group(mut vm, item)
+    try set_wait(mut vm, this, group, ticks)
+}
+
+//@ org/bukkit/entity/HumanEntity.getCooldown(Lnet/kyori/adventure/key/Key;)I
+pub fn get_group_cooldown(vm: Vm, this: Ref, group: Ref) -> i32 ! Thrown {
+    return try wait_for(vm, this, try whole_key(vm, group))
+}
+
+//@ org/bukkit/entity/HumanEntity.setCooldown(Lnet/kyori/adventure/key/Key;I)V
+pub fn set_group_cooldown(vm: mut Vm, this: Ref, group: Ref, ticks: i32) ! Thrown {
+    let name = try whole_key(vm, group)
+    try set_wait(mut vm, this, name, ticks)
+}
+
+// Dropping. What's dropped is an item in the world, which nobody picks up at once.
+
+/// Drops a stack where a player is, and gives its entity or null.
+pub fn toss(vm: mut Vm, player: Ref, s: Stack, randomly: bool) -> Ref ! Thrown {
+    let who = try uuid_of(vm, player)
+    if s.is_empty() or not vm.host.is_online(who) {
+        return NULL
+    }
+    let made = vm.host.bags.toss(who, s, randomly) else return NULL
+    return entity_ref(mut vm, made)
+}
+
+fn toss_from(vm: mut Vm, this: Ref, slot: i32, amount: i32, randomly: bool) -> Ref ! Thrown {
+    let inventory = try get_inventory(mut vm, this)
+    if slot < 0 or slot >= PLAYER_SIZE {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Slot {slot} is not a valid inventory slot.")
+    }
+    let there = stacks_in(mut vm, inventory)[usize.wrap(slot)].copy() ?? Stack()
+    if amount < 1 or there.is_empty() {
+        return NULL
+    }
+    var gone = there.copy()
+    gone.count = there.count.min(amount)
+    var left = there
+    left.count -= gone.count
+    put_in(mut vm, inventory, slot, if left.count > 0 { some(left) } else { none })
+    return try toss(mut vm, this, gone, randomly)
+}
+
+const EVERYTHING: i32 = 2147483647
+
+//@ org/bukkit/entity/HumanEntity.dropItem(Z)Z
+pub fn drop_held(vm: mut Vm, this: Ref, all: bool) -> bool ! Thrown {
+    let at = vm.host.bags.hand(try uuid_of(vm, this))
+    let inventory = try get_inventory(mut vm, this)
+    let had = stacks_in(mut vm, inventory)[usize.wrap(at)] != none
+    _ = try toss_from(mut vm, this, at, if all { EVERYTHING } else { 1 }, false)
+    return had
+}
+
+//@ org/bukkit/entity/HumanEntity.dropItem(I)Lorg/bukkit/entity/Item;
+pub fn drop_slot(vm: mut Vm, this: Ref, slot: i32) -> Ref ! Thrown {
+    return try toss_from(mut vm, this, slot, EVERYTHING, false)
+}
+
+//@ org/bukkit/entity/HumanEntity.dropItem(II)Lorg/bukkit/entity/Item;
+pub fn drop_some(vm: mut Vm, this: Ref, slot: i32, amount: i32) -> Ref ! Thrown {
+    return try toss_from(mut vm, this, slot, amount, false)
+}
+
+fn worn_place(vm: mut Vm, this: Ref, slot: Ref) -> i32 ! Thrown {
+    try need(mut vm, slot, "Slot cannot be null")
+    return match try slot_name(vm, slot) {
+        "mainhand" => vm.host.bags.hand(try uuid_of(vm, this)),
+        "offhand" => 40,
+        "feet" => 36,
+        "legs" => 37,
+        "chest" => 38,
+        "head" => 39,
+        "body" => 41,
+        _ => 42,
+    }
+}
+
+//@ org/bukkit/entity/HumanEntity.dropItem(Lorg/bukkit/inventory/EquipmentSlot;)Lorg/bukkit/entity/Item;
+pub fn drop_worn(vm: mut Vm, this: Ref, slot: Ref) -> Ref ! Thrown {
+    let at = try worn_place(mut vm, this, slot)
+    return try toss_from(mut vm, this, at, EVERYTHING, false)
+}
+
+//@ org/bukkit/entity/HumanEntity.dropItem(Lorg/bukkit/inventory/EquipmentSlot;I)Lorg/bukkit/entity/Item;
+pub fn drop_some_worn(vm: mut Vm, this: Ref, slot: Ref, amount: i32) -> Ref ! Thrown {
+    let at = try worn_place(mut vm, this, slot)
+    return try toss_from(mut vm, this, at, amount, false)
+}
+
+//@ org/bukkit/entity/HumanEntity.dropItem(Lorg/bukkit/inventory/ItemStack;)Lorg/bukkit/entity/Item;
+pub fn drop_item(vm: mut Vm, this: Ref, item: Ref) -> Ref ! Thrown {
+    try need(mut vm, item, "Cannot drop a null ItemStack")
+    let s = try stack_of(vm, item)
+    return try toss(mut vm, this, s, false)
+}
+
+// Giving.
+
+fn give_all(vm: mut Vm, this: Ref, items: List<Ref>, drops: bool) -> Ref ! Thrown {
+    let inventory = try get_inventory(mut vm, this)
+    var slots = stacks_in(mut vm, inventory)
+    slots.truncate(36)
+    var left: List<Ref> = []
+    var dropped: List<Ref> = []
+    for item in items {
+        try need(mut vm, item, "ItemStack cannot be null")
+        let s = try stack_of(vm, item)
+        if s.is_empty() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot give empty itemstacks")
+        }
+        let rest = add_stack(mut vm, inventory, mut slots, s)
+        if rest == 0 {
+            continue
+        }
+        var over = s.copy()
+        over.count = rest
+        left.push(new_item(mut vm, over.copy()))
+        if drops {
+            let made = try toss(mut vm, this, over, false)
+            if made != NULL {
+                dropped.push(made)
+            }
+        }
+    }
+    let result = vm.new_object(GIVE_RESULT)
+    let leftovers = vm.new_list(left)
+    vm.put_r(result, 0, leftovers)
+    let entities = vm.new_list(dropped)
+    vm.put_r(result, 1, entities)
+    return result
+}
+
+//@ org/bukkit/entity/Player.give([Lorg/bukkit/inventory/ItemStack;)Lio/papermc/paper/entity/PlayerGiveResult;
+pub fn give(vm: mut Vm, this: Ref, items: Ref) -> Ref ! Thrown {
+    var all: List<Ref> = []
+    for i in 0..try vm.array_length(items) {
+        all.push(try vm.load_r(items, i))
+    }
+    return try give_all(mut vm, this, all, true)
+}
+
+//@ org/bukkit/entity/Player.give(Ljava/util/Collection;)Lio/papermc/paper/entity/PlayerGiveResult;
+pub fn give_listed(vm: mut Vm, this: Ref, items: Ref) -> Ref ! Thrown {
+    let all = try elements(mut vm, items)
+    return try give_all(mut vm, this, all, true)
+}
+
+//@ org/bukkit/entity/Player.give(Ljava/util/Collection;Z)Lio/papermc/paper/entity/PlayerGiveResult;
+pub fn give_unless_full(vm: mut Vm, this: Ref, items: Ref, drops: bool) -> Ref ! Thrown {
+    let all = try elements(mut vm, items)
+    return try give_all(mut vm, this, all, drops)
+}
+
+// What another entity wears and holds. An item from it is a copy, and the slots go by their names.
+
+const GEAR_SLOTS: str = "mainhand offhand feet legs chest head body saddle"
+
+fn gear_place(name: String) -> i32 {
+    return i32.wrap(GEAR_SLOTS.split(" ").position(|n| name == n) ?? 0)
+}
+
+// A player's inventory is their equipment too, whose slots are elsewhere.
+fn own_place(vm: Vm, inventory: Ref, place: i32) -> i32 ! Thrown {
+    return match place {
+        0 => vm.host.bags.hand(try uuid_of(vm, vm.peek_r(inventory, OWNER))),
+        1 => 40,
+        6 | 7 => 35 + place,
+        _ => 34 + place,
+    }
+}
+
+fn gear_at(vm: mut Vm, this: Ref, place: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, KIND) == PLAYER {
+        let at = try own_place(vm, this, place)
+        let item = item_in(mut vm, this, at)
+        return if item == NULL { new_item(mut vm, Stack()) } else { item }
+    }
+    let there = stacks_in(mut vm, this)[usize.wrap(place)].copy() ?? Stack()
+    return new_item(mut vm, there)
+}
+
+// `silent` leaves out the sound an entity makes as it's equipped.
+fn set_gear_at(vm: mut Vm, this: Ref, place: i32, item: Ref, silent: bool) ! Thrown {
+    try vm.not_null(this)
+    let s: Stack? = if item == NULL { none } else { some(try stack_of(vm, item)) }
+    if vm.peek_i(this, KIND) == PLAYER {
+        let at = try own_place(vm, this, place)
+        put_in(mut vm, this, at, s)
+    } else if silent {
+        let who = try uuid_of(vm, vm.peek_r(this, HOLDER))
+        vm.host.bags.put(Bag.QuietGear(who), place, s)
+    } else {
+        put_in(mut vm, this, place, s)
+    }
+}
+
+//@ org/bukkit/inventory/EntityEquipment.getItem(Lorg/bukkit/inventory/EquipmentSlot;)Lorg/bukkit/inventory/ItemStack;
+pub fn get_gear(vm: mut Vm, this: Ref, slot: Ref) -> Ref ! Thrown {
+    try need(mut vm, slot, "slot must not be null")
+    let name = try slot_name(vm, slot)
+    return try gear_at(mut vm, this, gear_place(name))
+}
+
+//@ org/bukkit/inventory/EntityEquipment.setItem(Lorg/bukkit/inventory/EquipmentSlot;Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_gear(vm: mut Vm, this: Ref, slot: Ref, item: Ref) ! Thrown {
+    try set_gear_quietly(mut vm, this, slot, item, false)
+}
+
+//@ org/bukkit/inventory/EntityEquipment.setItem(Lorg/bukkit/inventory/EquipmentSlot;Lorg/bukkit/inventory/ItemStack;Z)V
+pub fn set_gear_quietly(vm: mut Vm, this: Ref, slot: Ref, item: Ref, silent: bool) ! Thrown {
+    try need(mut vm, slot, "slot must not be null")
+    let name = try slot_name(vm, slot)
+    try set_gear_at(mut vm, this, gear_place(name), item, silent)
+}
+
+//@ org/bukkit/inventory/EntityEquipment.getItemInMainHand()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/EntityEquipment.getItemInHand()Lorg/bukkit/inventory/ItemStack; = 0
+//@ org/bukkit/inventory/EntityEquipment.getItemInOffHand()Lorg/bukkit/inventory/ItemStack; = 1
+//@ org/bukkit/inventory/EntityEquipment.getBoots()Lorg/bukkit/inventory/ItemStack; = 2
+//@ org/bukkit/inventory/EntityEquipment.getLeggings()Lorg/bukkit/inventory/ItemStack; = 3
+//@ org/bukkit/inventory/EntityEquipment.getChestplate()Lorg/bukkit/inventory/ItemStack; = 4
+//@ org/bukkit/inventory/EntityEquipment.getHelmet()Lorg/bukkit/inventory/ItemStack; = 5
+pub fn named_gear(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try gear_at(mut vm, this, i32.parse(String(which)) ?? 0)
+}
+
+//@ org/bukkit/inventory/EntityEquipment.setItemInMainHand(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/EntityEquipment.setItemInHand(Lorg/bukkit/inventory/ItemStack;)V = 0
+//@ org/bukkit/inventory/EntityEquipment.setItemInOffHand(Lorg/bukkit/inventory/ItemStack;)V = 1
+//@ org/bukkit/inventory/EntityEquipment.setBoots(Lorg/bukkit/inventory/ItemStack;)V = 2
+//@ org/bukkit/inventory/EntityEquipment.setLeggings(Lorg/bukkit/inventory/ItemStack;)V = 3
+//@ org/bukkit/inventory/EntityEquipment.setChestplate(Lorg/bukkit/inventory/ItemStack;)V = 4
+//@ org/bukkit/inventory/EntityEquipment.setHelmet(Lorg/bukkit/inventory/ItemStack;)V = 5
+pub fn set_named_gear(vm: mut Vm, which: str, this: Ref, item: Ref) ! Thrown {
+    try set_gear_at(mut vm, this, i32.parse(String(which)) ?? 0, item, false)
+}
+
+//@ org/bukkit/inventory/EntityEquipment.setItemInMainHand(Lorg/bukkit/inventory/ItemStack;Z)V = 0
+//@ org/bukkit/inventory/EntityEquipment.setItemInOffHand(Lorg/bukkit/inventory/ItemStack;Z)V = 1
+//@ org/bukkit/inventory/EntityEquipment.setBoots(Lorg/bukkit/inventory/ItemStack;Z)V = 2
+//@ org/bukkit/inventory/EntityEquipment.setLeggings(Lorg/bukkit/inventory/ItemStack;Z)V = 3
+//@ org/bukkit/inventory/EntityEquipment.setChestplate(Lorg/bukkit/inventory/ItemStack;Z)V = 4
+//@ org/bukkit/inventory/EntityEquipment.setHelmet(Lorg/bukkit/inventory/ItemStack;Z)V = 5
+pub fn set_named_gear_quietly(vm: mut Vm, which: str, this: Ref, item: Ref, silent: bool) ! Thrown {
+    try set_gear_at(mut vm, this, i32.parse(String(which)) ?? 0, item, silent)
+}
+
+// How likely what an entity has is to drop when it dies.
+
+/// What a mob's own things have, unless something set another.
+const USUAL_CHANCE: f32 = 0.085
+
+// Whose equipment it is, or `none` for a player, an armor stand or a mannequin, which have no chances.
+fn mob_with(vm: Vm, this: Ref) -> Uuid? ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(this, KIND) == PLAYER {
+        return none
+    }
+    let who = try uuid_of(vm, vm.peek_r(this, HOLDER))
+    let info = vm.host.entity(who) else return none
+    return if ["minecraft:player", "minecraft:armor_stand", "minecraft:mannequin"].any(|k| info.kind == k) { none } else { some(who) }
+}
+
+fn chance_at(vm: Vm, this: Ref, place: i32) -> f32 ! Thrown {
+    let who = try mob_with(vm, this) else return 1.0
+    let names = GEAR_SLOTS.split(" ")
+    return match vm.host.bags.drop_chances(who).get(names[usize.wrap(place)]) ?? Tag.End {
+        Float(c) => c,
+        Double(c) => f32.nearest(c),
+        _ => USUAL_CHANCE,
+    }
+}
+
+fn set_chance_at(vm: mut Vm, this: Ref, place: i32, chance: f32) ! Thrown {
+    let who = try mob_with(vm, this) else {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Only a mob's equipment has drop chances")
+    }
+    vm.host.bags.set_drop_chance(who, GEAR_SLOTS.split(" ")[usize.wrap(place)].copy(), chance)
+}
+
+/// 1 for what's no mob.
+//@ org/bukkit/inventory/EntityEquipment.getDropChance(Lorg/bukkit/inventory/EquipmentSlot;)F
+pub fn drop_chance(vm: mut Vm, this: Ref, slot: Ref) -> f32 ! Thrown {
+    try need(mut vm, slot, "slot must not be null")
+    let name = try slot_name(vm, slot)
+    return try chance_at(vm, this, gear_place(name))
+}
+
+//@ org/bukkit/inventory/EntityEquipment.setDropChance(Lorg/bukkit/inventory/EquipmentSlot;F)V
+pub fn set_drop_chance(vm: mut Vm, this: Ref, slot: Ref, chance: f32) ! Thrown {
+    try need(mut vm, slot, "slot must not be null")
+    let name = try slot_name(vm, slot)
+    try set_chance_at(mut vm, this, gear_place(name), chance)
+}
+
+//@ org/bukkit/inventory/EntityEquipment.getItemInMainHandDropChance()F = 0
+//@ org/bukkit/inventory/EntityEquipment.getItemInHandDropChance()F = 0
+//@ org/bukkit/inventory/EntityEquipment.getItemInOffHandDropChance()F = 1
+//@ org/bukkit/inventory/EntityEquipment.getBootsDropChance()F = 2
+//@ org/bukkit/inventory/EntityEquipment.getLeggingsDropChance()F = 3
+//@ org/bukkit/inventory/EntityEquipment.getChestplateDropChance()F = 4
+//@ org/bukkit/inventory/EntityEquipment.getHelmetDropChance()F = 5
+pub fn named_chance(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
+    return try chance_at(vm, this, i32.parse(String(which)) ?? 0)
+}
+
+//@ org/bukkit/inventory/EntityEquipment.setItemInMainHandDropChance(F)V = 0
+//@ org/bukkit/inventory/EntityEquipment.setItemInHandDropChance(F)V = 0
+//@ org/bukkit/inventory/EntityEquipment.setItemInOffHandDropChance(F)V = 1
+//@ org/bukkit/inventory/EntityEquipment.setBootsDropChance(F)V = 2
+//@ org/bukkit/inventory/EntityEquipment.setLeggingsDropChance(F)V = 3
+//@ org/bukkit/inventory/EntityEquipment.setChestplateDropChance(F)V = 4
+//@ org/bukkit/inventory/EntityEquipment.setHelmetDropChance(F)V = 5
+pub fn set_named_chance(vm: mut Vm, which: str, this: Ref, chance: f32) ! Thrown {
+    try set_chance_at(mut vm, this, i32.parse(String(which)) ?? 0, chance)
+}
+
+/// The feet first, as a player's.
+//@ org/bukkit/inventory/EntityEquipment.getArmorContents()[Lorg/bukkit/inventory/ItemStack;
+pub fn get_armor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var out: List<Ref> = []
+    for place in 2..6 {
+        out.push(try gear_at(mut vm, this, place))
+    }
+    return item_array(mut vm, out)
+}
+
+//@ org/bukkit/inventory/EntityEquipment.setArmorContents([Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_armor(vm: mut Vm, this: Ref, items: Ref) ! Thrown {
+    try need(mut vm, items, "items cannot be null")
+    let n = try vm.array_length(items)
+    for i in 0..4 {
+        let item = if i < n { try vm.load_r(items, i) } else { NULL }
+        try set_gear_at(mut vm, this, 2 + i, item, false)
+    }
+}
+
+//@ org/bukkit/inventory/EntityEquipment.getHolder()Lorg/bukkit/entity/Entity;
+pub fn get_gear_holder(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HOLDER)
+}

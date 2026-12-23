@@ -131,6 +131,4 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | `stale_handle` |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 
-まだホストにないもの：`id_in_tag`。`unsupported` を返します。
-
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

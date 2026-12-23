@@ -38,7 +38,7 @@ import world.bundle_weight.{Weight, content_weight, item_weight, most_to_add, st
 import world.crafting.{Input, crafting_index, find as find_crafting, made_by, matches_recipe, remaining as left_in_grid}
 import world.equal.{same_patch, same_value}
 import world.inventory.{Inventory, MENU_SLOTS, OFFHAND, armor as armor_slot, kept_pick, pick_marked, pick_unmarked}
-import world.recipes.{Placing, RecipeBook, Recipes}
+import world.recipes.{Placing, RecipeBook, Recipes, stack_key}
 import world.stacked.{Stacked}
 
 /// `ContainerInput`'s IDs: what kind of click it is.
@@ -158,6 +158,9 @@ pub struct Slots {
     pub kind: i32 = INVENTORY_MENU
     /// An ender chest uses the chest menu but saves in the player file.
     pub ender: bool = false
+    /// The first of the container's slots that has nothing behind it, as a player's 41 leave four
+    /// of the 45 that show them (CAL-2835).
+    pub shut_from: usize = 256
     pub passenger_depth: i32 = 0
     /// The recipes a crafting grid is matched against as it changes, none for a world without
     /// them, whose grids make nothing (CAL-147).
@@ -1713,7 +1716,7 @@ fn merchant_take(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
     }
     let (left_a, left_b) = paid else return
     fx.push(Effect.Traded(s.active))
-    s.offers[at] = used(s.offers[at])
+    s.offers[at] = offer_used(s.offers[at])
     put(mut s, 0, left_a)
     update_sell(mut s, items, mut fx)
     put(mut s, 1, left_b)
@@ -1810,8 +1813,8 @@ fn sold(offer: Tag) -> Tag {
     return field(compound(offer), "sell")
 }
 
-// The offer with its uses up one, `increaseUses`.
-fn used(offer: Tag) -> Tag {
+/// The offer with its uses up one, `increaseUses`.
+pub fn offer_used(offer: Tag) -> Tag {
     var m = compound(offer)
     let uses = number(m, "uses", 0)
     m.insert(String("uses"), Tag.Int(uses + 1))
@@ -3026,6 +3029,25 @@ fn set(s: mut Slots, n: usize, stack: Tag?, items: ItemCodecs, fx: mut List<Effe
     changed(mut s, n, items, mut fx)
 }
 
+/// Slot `n` of the menu holding `stack`, as a plugin puts it there (CAL-2835): what the menu makes of
+/// its slots follows, but what's put in a result stays until they change.
+pub fn set_slot(s: mut Slots, n: usize, stack: Tag?, items: ItemCodecs, fx: mut List<Effect>) {
+    if is_result(s, n) and s.kind != FURNACE_MENU {
+        put(mut s, n, stack.copy())
+        return
+    }
+    let was = get(s, n)
+    set_by_player(mut s, n, stack, was, items, mut fx)
+}
+
+/// What a click can do in slot `n` with `stack` in hand (CAL-2835): whether the slot takes it,
+/// whether the player may take what's there, and how many of the stack fit.
+pub fn slot_rules(s: Slots, n: usize, stack: Tag?, items: ItemCodecs, who: Clicker) -> (bool, bool, i32) {
+    let gives = may_pickup(s, n, items, who)
+    let held = stack.copy() else return (false, gives, 0)
+    return (may_place(s, n, held, items), gives, max_for(s, n, held, items))
+}
+
 // Whether slot `n` is the crafting result, the inventory menu's or a crafting table's slot 0
 // (CAL-147), what a merchant's trade gives, its slot 2 (CAL-160), or a furnace's result, its
 // slot 2 (CAL-336), or a stonecutter's, its slot 1, or a grindstone's, its slot 2 (CAL-338).
@@ -3719,6 +3741,8 @@ fn unpicked_effect(e: Effect) -> Effect {
 // trade gives, `MerchantResultSlot` (CAL-160); in the inventory menu, nothing in the result,
 // armor only where it's equippable there; anything else anywhere else.
 fn may_place(s: Slots, n: usize, stack: Tag, items: ItemCodecs) -> bool {
+    // A place in a plugin's menu that nothing's behind (CAL-2835).
+    if n >= s.shut_from and n < s.container.len() { return false }
     if s.kind != INVENTORY_MENU {
         if not s.fits_slot(n, stack, items) {
             return false
@@ -3827,7 +3851,7 @@ fn may_pickup(s: Slots, n: usize, items: ItemCodecs, who: Clicker) -> bool {
     if s.kind == ANVIL_MENU and n == 2 {
         // `AnvilMenu.mayPickup` (CAL-338): a cost, and the levels for it unless the player has
         // infinite materials.
-        return (who.infinite or who.levels >= s.anvil.cost) and s.anvil.cost > 0
+        return (who.infinite or who.levels >= s.anvil.cost) and (s.anvil.cost > 0 or (s.anvil.set_by_plugin and s.anvil.cost == 0))
     }
     if s.kind == MERCHANT_MENU and n == 2 {
         // `MerchantResultSlot.mayPickup` (CAL-160): an offer the payments buy, which they pay
@@ -4257,17 +4281,17 @@ fn placed_on(s: mut Slots, placing: Placing, recipe: usize, fits: bool, use_max:
     }
     var available = Stacked()
     for i in 0usize..36 {
-        account_usable(mut available, s.inv.menu_slot(menu_of(i)), items)
+        account_usable(mut available, s.inv.menu_slot(menu_of(i)), placing, items)
     }
     // `fillCraftSlotsStackedContents`: a grid's usable stacks, a furnace's every one, its fuel
     // and its result too.
     if s.kind == FURNACE_MENU {
         for n in 0usize..3 {
-            account_stack(mut available, get(s, n), items)
+            account_stack(mut available, get(s, n), placing, items)
         }
     } else {
         for n in inputs {
-            account_usable(mut available, get(s, n), items)
+            account_usable(mut available, get(s, n), placing, items)
         }
     }
     if available.can_pick(placing.ingredients, 1) {
@@ -4307,9 +4331,7 @@ fn place_found(s: mut Slots, placing: Placing, recipe: usize, available: mut Sta
     // `clampToMaxStackSize`, by each item's own most to a stack.
     var adjusted = amount
     for item in picked {
-        var plain = JavaHashMap<String, Tag>()
-        plain.insert(String("id"), Tag.Str(item.copy()))
-        adjusted = min(adjusted, items.max_stack_size(Tag.Compound(plain)))
+        adjusted = min(adjusted, items.max_stack_size(counted_stack(s, item)))
     }
     if adjusted != amount {
         picked.clear()
@@ -4406,12 +4428,40 @@ fn ingredient_slot(inv: Inventory, item: String, existing: Tag?, items: ItemCode
     for i in 0..36 {
         let here = inv.menu_slot(menu_of(usize.wrap(i)))
         if let stack = here.copy() {
-            if item_of(here) == item and usable_for_crafting(stack, items) and (existing == none or same_components(existing, here)) {
+            let wanted = if item.contains(" ") { stack_key(stack) == item } else { item_of(here) == item and usable_for_crafting(stack, items) }
+            if wanted and (existing == none or same_components(existing, here)) {
                 return i
             }
         }
     }
     return -1
+}
+
+// A stack of what the recipe book counted as `item`: for one of a recipe's exact stacks, the
+// player's own (CAL-2835).
+fn counted_stack(s: Slots, item: String) -> Tag {
+    if item.contains(" ") {
+        for i in 0usize..36 {
+            if let stack = s.inv.menu_slot(menu_of(i)) {
+                if stack_key(stack) == item { return stack }
+            }
+        }
+    }
+    var plain = JavaHashMap<String, Tag>()
+    plain.insert(String("id"), Tag.Str(if let at = item.find(" ") { item[..at].copy() } else { item.copy() }))
+    return Tag.Compound(plain)
+}
+
+// What one of `placing`'s exact ingredients takes `stack` as, or none where none takes it.
+fn exact_name(placing: Placing, stack: Tag) -> String? {
+    var key: String? = none
+    for ingredient in placing.ingredients {
+        let keys = ingredient.exact else continue
+        let own_key = key ?? stack_key(stack)
+        if keys.contains(own_key) { return some(own_key) }
+        key = some(own_key)
+    }
+    return none
 }
 
 // `Inventory.isUsableForCrafting`: not damaged, not enchanted and not named.
@@ -4426,18 +4476,18 @@ fn usable_for_crafting(stack: Tag, items: ItemCodecs) -> bool {
 }
 
 // `accountSimpleStack`: a stack counted where it's usable for crafting.
-fn account_usable(available: mut Stacked, stack: Tag?, items: ItemCodecs) {
+fn account_usable(available: mut Stacked, stack: Tag?, placing: Placing, items: ItemCodecs) {
     if let s = stack.copy() {
-        if usable_for_crafting(s, items) {
-            account_stack(mut available, stack, items)
+        if usable_for_crafting(s, items) or exact_name(placing, s) != none {
+            account_stack(mut available, stack, placing, items)
         }
     }
 }
 
 // `accountStack`: a stack counted, as many as it holds, up to its most to a stack.
-fn account_stack(available: mut Stacked, stack: Tag?, items: ItemCodecs) {
+fn account_stack(available: mut Stacked, stack: Tag?, placing: Placing, items: ItemCodecs) {
     let s = stack.copy() else return
-    available.account(item_of(stack), min(items.max_stack_size(s), count_of(stack)))
+    available.account(exact_name(placing, s) ?? item_of(stack), min(items.max_stack_size(s), count_of(stack)))
 }
 
 // `clearGrid`: each of the slots it puts back, `slotsToClear`, put back in the inventory, unsent,

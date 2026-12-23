@@ -264,6 +264,78 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 Solicita `commands`, `events`, `persistence`, `virtual` y `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica más sobre las fases y sobre cómo `"inventory_click"` puede detener antes un clic. Un segundo clic enviado antes de que el cliente viera el resultado del primero no se pasa al plugin: en su lugar, el servidor vuelve a enviar la pantalla.
 
+## Menús sobre cualquier cosa {#menus-over-anything}
+
+Una llamada en el [ámbito del servidor](calling-the-host.md) puede abrir un menú sobre cualquier cosa con ranuras: el inventario o el cofre de Ender de un jugador, un cofre del mundo, o ranuras que se invente el plugin. Es un menú normal, así que los clics mueven objetos, los jugadores que abren el mismo lo comparten, y un manejador de `"container_open"` puede impedirlo. `/bin` abre un cofre en el que todos meten cosas:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Solicita `commands`, `world_write` y `whole_world`. Lo que tiene desaparece cuando el último jugador lo cierra. `"container_close"` trae las ranuras, para un plugin que las guarde.
+
+| Llamada | Qué hace |
+| --- | --- |
+| `menu_open`, `menu_close` | Abre un menú cuando termina la llamada, y cierra el que tenga el jugador. Un yunque, una mesa de trabajo y otros menús que funcionan por sí mismos no necesitan estar sobre nada, y el de un comerciante recibe `offers`. |
+| `menu_info` | El menú que un jugador tiene abierto. |
+| `menu_set_title`, `menu_refresh` | Cambia su título, y envía de nuevo al jugador todo lo que contiene. |
+| `menu_property`, `menu_set_property` | Un número que muestra, como el coste de un yunque. |
+| `menu_set_offers` | Lo que vende el menú de un comerciante que abrió el plugin. |
+| `inventory_find`, `inventory_read` | El inventario de cualquier cosa que tenga uno, y todas sus ranuras en una llamada. |
+| `container_revision` | Si un contenedor del plugin ha cambiado desde que lo miró por última vez. |
+| `player_select_slot` | Hace que un jugador sostenga otra ranura de la barra rápida. |
+| `player_cooldown`, `player_set_cooldown` | Cuánto falta para que un jugador pueda volver a usar un objeto. |
+| `item_upgrade` | Un objeto guardado por una versión anterior del juego, tal como lo guarda esta. |
+| `tag_entries` | Lo que hay en una etiqueta, como todos los troncos. |
+
+Estos eventos llegan antes de que ocurra algo en un menú o a un objeto, y un manejador puede impedirlo o cambiarlo:
+
+| Evento | Cuándo |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | Un jugador arrastra sobre ranuras, pone un objeto en una ranura en modo creativo, o elige la oferta de un comerciante. |
+| `"menu_result"` | Una cuadrícula, un yunque, una piedra de afilar o una mesa de herrería ha hecho algo. |
+| `"inventory_close"`, `"swap_hands"` | Un jugador cierra su propio inventario, o intercambia lo que lleva en las manos. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Un objeto se desgasta, se rompe o se repara con experiencia. |
+| `"item_move"`, `"hopper_pickup"` | Una tolva, un soltador o un fabricador mueve un objeto, o una tolva recoge uno del suelo. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | Un horno enciende su combustible, empieza con un objeto o lo termina, o un jugador saca lo que hizo. |
+| `"brew_fuel"` | Un soporte para pociones toma polvo de blaze. |
+| `"enchant_offers"`, `"enchant_item"` | Una mesa de encantamientos muestra sus ofertas, o un jugador elige una. |
+
+## Recetas mientras el servidor funciona {#recipes-while-the-server-runs}
+
+Los [registros](registries.md) añaden recetas al cargar un plugin. Una llamada en el ámbito del servidor también puede cambiarlas después, y el libro de recetas de cada jugador se actualiza. Duran hasta que el servidor se detiene o se recargan sus paquetes de datos.
+
+| Llamada | Qué hace |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Añade una receta, escrita como en un paquete de datos, o quita cualquiera. |
+| `recipe_reset` | Vuelve a las de los paquetes de datos. |
+| `recipe_names`, `recipe_read` | El ID de todas las recetas, y una de ellas. |
+| `recipe_match` | Lo que hace una cuadrícula de objetos. |
+| `recipe_book_read`, `recipe_book_change` | Las recetas que conoce un jugador. |
+
 ## Entregar un kit completo {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` da a un jugador varios stacks, o ninguno si no caben todos. Solo funciona en un comando que el jugador ejecuta en su propia región (`denied` en cualquier otro caso) y requiere `world_write`.

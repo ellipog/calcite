@@ -264,6 +264,78 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。
 
+## 何にでも開けるメニュー {#menus-over-anything}
+
+[サーバースコープ](calling-the-host.md)の呼び出しでは、スロットを持つものなら何の上にでもメニューを開けます。プレイヤーのインベントリやエンダーチェスト、ワールドのチェスト、プラグインが作ったスロットなどです。普通のメニューなので、クリックするとアイテムが動き、同じものを開いたプレイヤーは中身を共有し、`"container_open"` のハンドラーで止められます。`/bin` は、だれでも物を入れられるチェストを開きます。
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+このプラグインは `commands`、`world_write`、`whole_world` を要求します。 中身は、最後のプレイヤーが閉じると消えます。残しておくプラグインのために、`"container_close"` にはスロットが入っています。
+
+| 呼び出し | 内容 |
+| --- | --- |
+| `menu_open`、`menu_close` | 呼び出しが終わるとメニューを開きます。また、プレイヤーが開いているものを閉じます。金床や作業台のようにそれだけで動くメニューには、開く対象は要りません。商人のメニューには `offers` を渡します。 |
+| `menu_info` | プレイヤーが開いているメニュー。 |
+| `menu_set_title`、`menu_refresh` | タイトルを変えます。また、中身をすべてプレイヤーに送り直します。 |
+| `menu_property`、`menu_set_property` | 金床のコストなど、メニューが表示する数値。 |
+| `menu_set_offers` | プラグインが開いた商人のメニューで売るもの。 |
+| `inventory_find`、`inventory_read` | インベントリを持つものすべてのインベントリと、その全スロットを1回で読む呼び出し。 |
+| `container_revision` | プラグインのコンテナが前に見たときから変わったかどうか。 |
+| `player_select_slot` | プレイヤーにホットバーの別のスロットを持たせます。 |
+| `player_cooldown`、`player_set_cooldown` | プレイヤーがアイテムをまた使えるようになるまでの時間。 |
+| `item_upgrade` | 古いバージョンのゲームが保存したアイテムを、このバージョンの形にしたもの。 |
+| `tag_entries` | すべての原木など、タグの中身。 |
+
+次のイベントは、メニューやアイテムに何かが起こる前に届き、ハンドラーで止めたり変えたりできます。
+
+| イベント | いつ |
+| --- | --- |
+| `"menu_drag"`、`"creative_slot"`、`"trade_select"` | プレイヤーがスロットの上をドラッグするとき、クリエイティブモードでスロットにアイテムを置くとき、商人の取引を選ぶとき。 |
+| `"menu_result"` | クラフトのマス、金床、砥石、鍛冶台が何かを作ったとき。 |
+| `"inventory_close"`、`"swap_hands"` | プレイヤーが自分のインベントリを閉じるとき、両手の持ち物を入れ替えるとき。 |
+| `"item_damage"`、`"item_break"`、`"item_mend"` | アイテムが傷むとき、壊れるとき、経験値で修理されるとき。 |
+| `"item_move"`、`"hopper_pickup"` | ホッパー、ドロッパー、クラフターがアイテムを動かすとき、ホッパーが地面から拾うとき。 |
+| `"furnace_burn"`、`"furnace_start"`、`"furnace_smelt"`、`"furnace_extract"` | かまどが燃料に火をつけるとき、アイテムを焼き始めるとき、焼き終わるとき、プレイヤーができたものを取るとき。 |
+| `"brew_fuel"` | 醸造台がブレイズパウダーを使うとき。 |
+| `"enchant_offers"`、`"enchant_item"` | エンチャントテーブルが選択肢を示すとき、プレイヤーがその1つを選ぶとき。 |
+
+## サーバーの動作中のレシピ {#recipes-while-the-server-runs}
+
+[レジストリ](registries.md)では、プラグインの読み込み時にレシピを追加します。サーバースコープの呼び出しなら後からも変えられ、各プレイヤーのレシピブックにも反映されます。変更は、サーバーが止まるかデータパックが再読み込みされるまで続きます。
+
+| 呼び出し | 内容 |
+| --- | --- |
+| `recipe_add`、`recipe_remove` | データパックと同じ形で書いたレシピを追加します。また、どのレシピでも取り除けます。 |
+| `recipe_reset` | データパックのレシピに戻します。 |
+| `recipe_names`、`recipe_read` | すべてのレシピのIDと、そのうちの1つ。 |
+| `recipe_match` | 並べたアイテムからできるもの。 |
+| `recipe_book_read`、`recipe_book_change` | プレイヤーが知っているレシピ。 |
+
 ## キットをまとめて渡す {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` は、プレイヤーに複数のスタックを渡します。全部が入りきらない場合は、何も渡しません。プレイヤーが自分のリージョンで実行したコマンドの中でのみ動作し（それ以外では `denied`）、`world_write` が必要です。

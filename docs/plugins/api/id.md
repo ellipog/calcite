@@ -48,7 +48,7 @@ Result: `str`. The ID.
 
 ## id_in_tag
 
-Whether a registry entry is in a tag, as data packs define it now. Not in the host yet: it returns `unsupported`.
+Whether a registry entry is in a tag, as data packs define it now. No entry is in a tag that isn't there.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +100,22 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | The runtime block-state ID. |
 
 Result: `str`. The state, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## tag_entries
+
+The entries of a tag, as data packs define it now. `not_found` if there's no such tag.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | The registry it's a tag of. |
+| `tag` | `str` | The tag, such as `minecraft:logs`, without the `#`. |
+
+Result: `bytes`. An NBT list with the ID of each, in the tag's order.

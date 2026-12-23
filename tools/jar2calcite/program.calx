@@ -2,7 +2,7 @@ module tools.jar2calcite.program
 
 import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ClassFile, Member, signature}
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate, unsupported}
-import tools.jar2calcite.library.{Lib, LibFn}
+import tools.jar2calcite.library.{Bringer, Lib, LibFn, word_parts}
 import tools.jar2calcite.loaders.{Found, Source, World, shown_text}
 
 // Finds the part of a plugin that can run, from its main class and the methods the server calls.
@@ -183,7 +183,8 @@ pub struct Program {
     pub missing: SortedMap<String, String> = SortedMap()
     /// Which of them only a library's code needs, and none of a plugin's.
     pub only_libraries: Set<String> = Set()
-
+    /// The names of Bukkit's methods it calls.
+    pub calls: Set<String> = Set()
     /// Whether it registers a listener by an event's class as it runs, so what it listens to can't be
     /// told from its handlers.
     pub registers_by_class: bool = false
@@ -201,8 +202,9 @@ pub struct Program {
     pub waiting_entries: Set<String> = Set()
     /// Whether each of the library's hooks is one that something calls. The rest of `virtuals` always are.
     pub live: List<bool> = []
-    /// The library's functions it gets to, by their nodes in `Lib.reach`.
+    /// The library's functions it gets to, by their nodes in `Lib.reach`, and those that bring it events.
     used: List<bool> = []
+    brought: Set<String> = Set()
     /// Calls to a library type that has nothing for them itself, with the method that makes each.
     unsure: List<(usize, String, bool)> = []
     /// The calls on any class by the number of their owner, and the classes that are there by the number
@@ -293,6 +295,47 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
 }
 
 impl Program {
+    /// Whether the plugin hears of what `b` brings: it listens to one of its classes, or to one above or
+    /// below them, or calls a method that needs to know of it.
+    pub fn hears(self, b: Bringer) -> bool {
+        if self.registers_by_class or b.calls.any(|name| self.calls.contains(name)) {
+            return true
+        }
+        return self.handlers.any(|h| b.classes.any(|c| self.is_related(h.event, c)))
+    }
+
+    /// Whether an event that the library makes of its class `name` can be one that a listener for `event`
+    /// hears, or the other way round: a class can bring one of those below it.
+    pub fn is_related(self, event: i32, name: String) -> bool {
+        var at = event
+        while at >= 0 {
+            if self.classes[usize.wrap(at)].name == name {
+                return true
+            }
+            at = self.classes[usize.wrap(at)].parent
+        }
+        let listens = self.classes[usize.wrap(event)].name.copy()
+        var up = name.copy()
+        while let i = self.lib.by_name.get(up) {
+            if up == listens {
+                return true
+            }
+            up = self.lib.classes[i].super_name.copy()
+        }
+        return false
+    }
+
+    // The library's functions that the plugin's main module calls to bring it what it hears of.
+    fn use_bringers(mut self) {
+        for i in 0..self.lib.bringers.len() {
+            let name = "{self.lib.bringers[i].module_name}.{self.lib.bringers[i].name}"
+            if not self.brought.contains(name) and self.hears(self.lib.bringers[i]) {
+                self.brought.insert(name.copy())
+                self.use_by_name(name)
+            }
+        }
+    }
+
     /// Reads every method that something has come to need.
     pub fn follow_all(mut self) ! String {
         // What the generated code has a call on such an object go through.
@@ -307,7 +350,11 @@ impl Program {
             } else if let next = self.queue.pop() {
                 try self.follow(next)
             } else {
-                break
+                // A new listener hears of more, and what brings that can call more of the plugin.
+                self.use_bringers()
+                if self.queue.is_empty() and self.lambda_queue.is_empty() {
+                    break
+                }
             }
             if not self.trouble.is_empty() {
                 fail self.trouble.copy()
@@ -466,6 +513,11 @@ impl Program {
     // library's own jar, so nothing finds it.
     fn kept_name(self, name: String) -> String {
         return if self.world.is_from_whole_jar(name) { "calx:{name}" } else { name.copy() }
+    }
+
+    /// The number of the runtime's class `name`.
+    pub fn library_class(self, name: String) -> i32 {
+        return self.class_ids.get(self.kept_name(name)) ?? 0
     }
 
     // Adds a class file, and links its class to what it extends once the ones before it are.
@@ -742,16 +794,17 @@ impl Program {
         return v >= self.live.len() or self.live[v]
     }
 
-    // The library's function gets used, with all it leads to.
+    // The library's function gets used, with all it leads to and the class its line gives it.
     fn use_library(mut self, f: LibFn) {
-        if let node = self.lib.reach.place("{f.module_name}.{f.name}") {
-            if node >= self.used.len() or not self.used[node] {
-                self.follow_library([node])
-            }
+        let (class, _) = word_parts(f.word)
+        if let name = class {
+            let id = self.library_class(name)
+            self.bring(id)
         }
+        self.use_by_name("{f.module_name}.{f.name}")
     }
 
-    // The same for one the generated code calls itself, by `module.function`.
+    // The same for one by `module.function`, as what the generated code calls itself.
     fn use_by_name(mut self, name: String) {
         if let node = self.lib.reach.place(name) {
             if node >= self.used.len() or not self.used[node] {
@@ -1494,6 +1547,10 @@ impl Program {
         if not m.owner.starts_with("[") {
             _ = self.found_class(m.owner)
         }
+
+        if m.owner.starts_with("org/bukkit/") {
+            self.calls.insert(m.name.copy())
+        }
         if m.owner == "org/bukkit/plugin/PluginManager" and m.name == "registerEvent" {
             self.registers_by_class = true
         }
@@ -1906,7 +1963,7 @@ fn method_key(file: usize, method: usize) -> usize {
 pub fn same(a: Target, b: Target) -> bool {
     return match (a.copy(), b.copy()) {
         (Function(x), Function(y)) => x == y,
-        (Library(x), Library(y)) => x.name == y.name and x.module_name == y.module_name,
+        (Library(x), Library(y)) => x.name == y.name and x.module_name == y.module_name and x.word == y.word,
         (Lambda(x), Lambda(y)) => x == y,
         _ => false,
     }

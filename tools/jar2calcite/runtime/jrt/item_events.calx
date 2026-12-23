@@ -1,0 +1,283 @@
+module jrt.item_events
+
+import jrt.bags.{Bag}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{EQUIPMENT_SLOT, EVENT_RESULT, PLAYER_ITEM_BREAK_EVENT, PLAYER_ITEM_CONSUME_EVENT, PLAYER_ITEM_DAMAGE_EVENT, PLAYER_ITEM_HELD_EVENT, PLAYER_ITEM_MEND_EVENT, PLAYER_SWAP_HAND_ITEMS_EVENT}
+import jrt.enums_bukkit.{constant_name, is_block, known}
+import jrt.events.{SUBJECT}
+
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{player_inventory, stack_or_none}
+import jrt.materials.{material_ref}
+
+import jrt.player_events.{about, tell}
+import jrt.players.{entity_ref, uuid_of}
+import jrt.slots.{item_in, new_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The player's item events, and the item of the events about blocks. An item that's in the player's
+// inventory is a mirror of its slot there, as Paper gives it, so changing it changes theirs.
+//
+// Dropping one isn't here: `PlayerDropItemEvent` has the item as an entity, which `Item` is for.
+
+/// The places in these events: an item, or the first of two, and what's after it.
+const ITEM: usize = 2
+const AMOUNT: usize = 2
+
+/// Where a `PlayerInteractEvent` has its hand, and the item a plugin made it with.
+const CLICK_HAND: usize = 5
+const CLICK_ITEM: usize = 8
+/// Where a `BlockPlaceEvent` has its player and its hand.
+const PLACER: usize = 3
+const PLACE_HAND: usize = 4
+
+// The item in a slot of a player's inventory, or air.
+fn item_at(vm: mut Vm, player: Ref, slot: i32) -> Ref {
+    let inventory = player_inventory(mut vm, player)
+    let item = if slot < 0 { NULL } else { item_in(mut vm, inventory, slot) }
+    return if item == NULL { new_item(mut vm, Stack()) } else { item }
+}
+
+// An item as a field has it, or air.
+fn given(vm: mut Vm, tag: Tag?) -> Ref {
+    return new_item(mut vm, Stack.from_nbt(tag ?? Tag.End))
+}
+
+fn stack_at(vm: Vm, event: Ref, at: usize) -> Stack {
+    return if let ok(s) = stack_or_none(vm, vm.peek_r(event, at)) { s ?? Stack() } else { Stack() }
+}
+
+// Tells the server of an item a listener changed.
+fn answer(reply: mut Reply, name: str, was: Stack, now: Stack) {
+    if now != was {
+        reply.set(name, now.to_nbt() ?? Tag.End)
+    }
+}
+
+//@on player_slot_change org/bukkit/event/player/PlayerItemHeldEvent
+pub fn held(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_ITEM_HELD_EVENT) else return
+    vm.put_i(event, 2, e.int("old_slot") ?? 0)
+    vm.put_i(event, 3, e.int("new_slot") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on swap_hands org/bukkit/event/player/PlayerSwapHandItemsEvent
+pub fn swapped(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_SWAP_HAND_ITEMS_EVENT) else return
+    let main = given(mut vm, e.tag("main"))
+    vm.put_r(event, 2, main)
+    let off = given(mut vm, e.tag("off"))
+    vm.put_r(event, 3, off)
+    let before = (stack_at(vm, event, 2), stack_at(vm, event, 3))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    answer(mut reply, "main", before.0, stack_at(vm, event, 2))
+    answer(mut reply, "off", before.1, stack_at(vm, event, 3))
+}
+
+//@on item_consumed org/bukkit/event/player/PlayerItemConsumeEvent
+pub fn consumed(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_ITEM_CONSUME_EVENT) else return
+    let who = e.player(vm, "player") else return
+    let item = given(mut vm, e.tag("item"))
+    vm.put_r(event, ITEM, item)
+    let is_off = e.int("hand") == some(1)
+    let hand = known(mut vm, EQUIPMENT_SLOT, if is_off { "OFF_HAND" } else { "HAND" })
+    vm.put_r(event, 3, hand)
+    let before = stack_at(vm, event, ITEM)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = stack_at(vm, event, ITEM)
+    if now.is_empty() {
+        // Air has no effect, and is what's left in the hand.
+        reply.cancel()
+        let slot = if is_off { 40 } else { vm.host.bags.hand(who) }
+        vm.host.bags.put(Bag.Player(who), slot, none)
+        return
+    }
+    answer(mut reply, "item", before, now)
+    if vm.peek_r(event, 4) != NULL {
+        reply.set("replacement", stack_at(vm, event, 4).to_nbt() ?? Tag.Compound(LinkedMap()))
+    }
+}
+
+/// A copy each time.
+//@ org/bukkit/event/player/PlayerItemConsumeEvent.getItem()Lorg/bukkit/inventory/ItemStack;
+pub fn get_consumed(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = (try stack_or_none(vm, try vm.get_r(this, ITEM))) ?? Stack()
+    return new_item(mut vm, s)
+}
+
+//@ org/bukkit/event/player/PlayerItemConsumeEvent.setItem(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_consumed(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let s = (try stack_or_none(vm, item)) ?? Stack()
+    let copied = new_item(mut vm, s)
+    try vm.set_r(this, ITEM, copied)
+}
+
+//@on item_break org/bukkit/event/player/PlayerItemBreakEvent
+pub fn broke(vm: mut Vm, e: Happening) {
+    let event = about(mut vm, e, PLAYER_ITEM_BREAK_EVENT) else return
+    let player = vm.peek_r(event, SUBJECT)
+    let item = item_at(mut vm, player, e.int("slot") ?? -1)
+    vm.put_r(event, ITEM, item)
+    _ = tell(mut vm, event)
+}
+
+//@on item_damage org/bukkit/event/player/PlayerItemDamageEvent
+pub fn damaged(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_ITEM_DAMAGE_EVENT) else return
+    let player = vm.peek_r(event, SUBJECT)
+    let item = item_at(mut vm, player, e.int("slot") ?? -1)
+    vm.put_r(event, ITEM, item)
+    let amount = e.int("amount") ?? 0
+    vm.put_i(event, AMOUNT, amount)
+    vm.put_i(event, 3, e.int("asked") ?? amount)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_i(event, AMOUNT)
+    if now != amount {
+        reply.set("amount", Tag.Int(now))
+    }
+}
+
+//@ org/bukkit/event/player/PlayerItemDamageEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/inventory/ItemStack;I)V
+pub fn init_damage(vm: mut Vm, this: Ref, player: Ref, item: Ref, damage: i32) ! Thrown {
+    try init_damage_with(mut vm, this, player, item, damage, damage)
+}
+
+//@ org/bukkit/event/player/PlayerItemDamageEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/inventory/ItemStack;II)V
+pub fn init_damage_with(vm: mut Vm, this: Ref, player: Ref, item: Ref, damage: i32, original: i32) ! Thrown {
+    try vm.set_r(this, SUBJECT, player)
+    vm.put_r(this, ITEM, item)
+    vm.put_i(this, AMOUNT, damage)
+    vm.put_i(this, 3, original)
+}
+
+/// The names of the slots an item can be mended in, by their places in a player's inventory.
+fn slot_named(slot: i32) -> str {
+    return match slot {
+        36 => "FEET",
+        37 => "LEGS",
+        38 => "CHEST",
+        39 => "HEAD",
+        40 => "OFF_HAND",
+        _ => "HAND",
+    }
+}
+
+//@on item_mend org/bukkit/event/player/PlayerItemMendEvent
+pub fn mended(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, PLAYER_ITEM_MEND_EVENT) else return
+    let player = vm.peek_r(event, SUBJECT)
+    let slot = e.int("slot") ?? -1
+    let item = item_at(mut vm, player, slot)
+    vm.put_r(event, ITEM, item)
+    let worn = known(mut vm, EQUIPMENT_SLOT, slot_named(slot))
+    vm.put_r(event, 3, worn)
+    if let orb = e.entity(vm, "orb") {
+        let entity = entity_ref(mut vm, orb)
+        vm.put_r(event, 4, entity)
+    }
+    let amount = e.int("amount") ?? 0
+    vm.put_i(event, AMOUNT, amount)
+    vm.put_i(event, 3, e.int("points") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_i(event, AMOUNT)
+    if now != amount {
+        reply.set("amount", Tag.Int(now))
+    }
+}
+
+/// Half of what's mended, as Mending has it.
+//@ org/bukkit/event/player/PlayerItemMendEvent.getConsumedExperience()I
+pub fn get_consumed_experience(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, AMOUNT)) / 2
+}
+
+// The item of a click and of a placed block.
+
+fn hand_item(vm: mut Vm, player: Ref, hand: Ref) -> Ref ! Thrown {
+    if player == NULL or hand == NULL {
+        return NULL
+    }
+    let who = try uuid_of(vm, player)
+    let slot = if (try constant_name(vm, hand)) == "OFF_HAND" { 40 } else { vm.host.bags.hand(who) }
+    let inventory = player_inventory(mut vm, player)
+    return item_in(mut vm, inventory, slot)
+}
+
+/// Null for an empty hand.
+//@ org/bukkit/event/player/PlayerInteractEvent.getItem()Lorg/bukkit/inventory/ItemStack;
+pub fn click_item(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let made_with = try vm.get_r(this, CLICK_ITEM)
+    if made_with != NULL {
+        return made_with
+    }
+    let player = vm.peek_r(this, SUBJECT)
+    let hand = vm.peek_r(this, CLICK_HAND)
+    return try hand_item(mut vm, player, hand)
+}
+
+//@ org/bukkit/event/player/PlayerInteractEvent.hasItem()Z
+pub fn click_has_item(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try click_item(mut vm, this)) != NULL
+}
+
+//@ org/bukkit/event/player/PlayerInteractEvent.getMaterial()Lorg/bukkit/Material;
+pub fn click_material(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let item = try click_item(mut vm, this)
+    let id = if item == NULL { String("minecraft:air") } else { (try stack_of(vm, item)).id }
+    return material_ref(mut vm, id)
+}
+
+//@ org/bukkit/event/player/PlayerInteractEvent.isBlockInHand()Z
+pub fn click_with_block(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if not try click_has_item(mut vm, this) {
+        return false
+    }
+    let material = try click_material(mut vm, this)
+    return try is_block(vm, material)
+}
+
+//@ org/bukkit/event/player/PlayerInteractEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/event/block/Action;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/block/Block;Lorg/bukkit/block/BlockFace;)V
+pub fn init_click(vm: mut Vm, this: Ref, player: Ref, action: Ref, item: Ref, block: Ref, face: Ref) ! Thrown {
+    let hand = known(mut vm, EQUIPMENT_SLOT, "HAND")
+    try init_click_by(mut vm, this, player, action, item, block, face, hand)
+}
+
+//@ org/bukkit/event/player/PlayerInteractEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/event/block/Action;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/block/Block;Lorg/bukkit/block/BlockFace;Lorg/bukkit/inventory/EquipmentSlot;)V
+pub fn init_click_by(vm: mut Vm, this: Ref, player: Ref, action: Ref, item: Ref, block: Ref, face: Ref, hand: Ref) ! Thrown {
+    try vm.set_r(this, SUBJECT, player)
+    for (at, o) in [(2usize, action), (3, block), (4, face), (CLICK_HAND, hand), (CLICK_ITEM, item)] {
+        vm.put_r(this, at, o)
+    }
+    let of_block = known(mut vm, EVENT_RESULT, if block == NULL { "DENY" } else { "ALLOW" })
+    vm.put_r(this, 6, of_block)
+    let of_item = known(mut vm, EVENT_RESULT, "DEFAULT")
+    vm.put_r(this, 7, of_item)
+}
+
+/// What they placed the block with, before it's one less.
+//@ org/bukkit/event/block/BlockPlaceEvent.getItemInHand()Lorg/bukkit/inventory/ItemStack;
+pub fn placed_item(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try vm.get_r(this, PLACER)
+    let hand = vm.peek_r(this, PLACE_HAND)
+    let item = try hand_item(mut vm, player, hand)
+    let s = if item == NULL { Stack() } else { try stack_of(vm, item) }
+    return new_item(mut vm, s)
+}

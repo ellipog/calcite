@@ -257,3 +257,230 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Ett NBT-compound från upp till 32 id:n med namnrymd till listor med upp till 16 ordagranna strängar, 256 UTF-8-byte per rad och 8192 byte totalt. En tom lista döljer beskrivningen. Tomma bytes rensar alla den här pluginens åsidosättningar för betraktaren. |
 
 Returnerar 0 vid framgång.
+
+## menu_info
+
+Menyn en spelare har öppen, med det som det här anropet har ändrat i den. Spelarens eget inventarie är också en, med talet 0.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+
+Resultat: `bytes`. En NBT-samling: `number`, ett nytt för varje öppning, `menu`, menytypens ID, `inventory` för spelarens eget eller `mount` för ett djurs, `size`, platserna ovanför spelarens egna, `slots`, alla, och `title`. De den har: `container`, pluginens egen, `world` och `pos` för blocket, `entity`, `of`, blockets eller entitetstypens ID, `name`, det som är skrivet i ett städ, och `offers`, det en köpman säljer.
+
+## inventory_find
+
+Inventariet för allt som har ett. Det som läggs i det gäller när anropet är klart. `not_found` om det inte finns.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `holder` | `bytes` | En NBT-samling med en av de här, en referens: `player`, `ender_chest` för en spelare, `menu` för en spelare, som har alla platser i det spelaren har öppet och muspekaren sist, `entity`, `equipment` för en entitet, 8 platser från huvudhanden till sadeln, eller `quiet_equipment`, samma platser, där ingen hör det som tas på. Eller `container`, talet för en av pluginens egna som någon har öppen, eller `block`, positionen, med `world`. |
+
+Resultat: [`handle:inventory`](README.md#handles). Inventariet, för det här anropet.
+
+## inventory_read
+
+Alla platser i ett inventarie på en gång.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet. |
+
+Resultat: `bytes`. En NBT-lista med en föremålsstapel för varje plats, och en tom samling för en som är tom.
+
+## menu_open
+
+Öppnar en meny för en spelare när anropet är klart, om inte en `container_open`-hanterare avbryter det. Klick flyttar föremål i den som i alla andra. Spelare som öppnar samma behållare delar den, och den är borta när den sista stänger den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `menu` | `str` | Menytypens ID, eller tomt för att gå efter blocket eller entiteten. |
+| `title` | `bytes` | Titeln som en NBT-textkomponent, eller tomt för menyns egen. |
+| `over` | `bytes` | Vad den visar, som för `inventory_find`: `player`, `ender_chest`, `entity`, `block` eller `container`, med ett tal som pluginen väljer för en ny. Tomt för en meny som fungerar av sig själv, som ett städs. `station`, en position i spelarens värld, är samma sak vid det blocket, och den stängs långt därifrån om inte `stay` är 1. `offers`, en lista som `menu_set_offers` tar, är menyn hos en köpman som säljer dem. |
+| `items` | `bytes` | Det en ny behållare eller en meny som fungerar av sig själv börjar med, så som `inventory_read` ger det, eller tomt för ingenting. |
+
+Resultat: `i64`. Menyns tal, som `menu_info` har när den är öppen.
+
+## menu_close
+
+Stänger menyn en spelare har öppen när anropet är klart.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+
+Returnerar 0 vid framgång.
+
+## menu_set_title
+
+Ändrar titeln på menyn en spelare har öppen, som skickas till spelaren igen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `title` | `bytes` | Titeln, som en NBT-textkomponent. |
+
+Returnerar 0 vid framgång.
+
+## menu_refresh
+
+Skickar en spelare allt i inventariet och menyn de har öppen igen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+
+Returnerar 0 vid framgång.
+
+## menu_property
+
+Ett av talen en meny visar utöver föremålen, till exempel hur långt pilen i en ugn har kommit.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `property` | `i32` | Platsen, som i protokollet. Ett städ har tre till: 1 är hur många föremål reparationen tar, 2 den lägsta kostnaden som är för hög, och 3 om förtrollningar får gå över sin högsta nivå. |
+
+Resultat: `i32`. Talet, 0 om menyn inte har något där.
+
+## menu_set_property
+
+Ändrar ett av de talen. I en meny som behåller det, som kostnaden i ett städ, sidan på en läspulpet eller platserna i en tillverkare, gäller det. I andra ser bara spelaren det, tills servern nästa gång skickar sitt eget.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `property` | `i32` | Platsen, som `menu_property` har den. |
+| `value` | `i32` | Talet. |
+
+Returnerar 0 vid framgång.
+
+## container_revision
+
+Säger om en av pluginens behållare har ändrats, utan att läsa den. `not_found` om ingen har den öppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `container` | `i64` | Behållarens tal. |
+
+Resultat: `i64`. Ett tal som växer med varje ändring.
+
+## item_upgrade
+
+En föremålsstapel som en äldre version av Minecraft sparade, så som den här sparar den. `bad_argument` för en som inte kan läsas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | `bytes` | Föremålsstapeln som NBT, i den form den versionen hade. |
+| `version` | `i32` | Den versionens dataversion, till exempel 3700 för 1.20.4. |
+
+Resultat: `bytes`. Föremålsstapeln som NBT.
+
+## menu_set_offers
+
+Ändrar vad en köpmans meny säljer, där pluginen öppnade den med `offers`. `unsupported` för alla andra.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `offers` | `bytes` | En NBT-lista med erbjudanden, vart och ett som en bybos sparas. |
+| `show` | `bool` | Om spelaren ser dem nu. Betalningen kontrolleras mot dem i vilket fall. |
+
+Returnerar 0 vid framgång.

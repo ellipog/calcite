@@ -119,6 +119,8 @@ import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_RAID_WAVE}
 import plugin.spawning.{RAID_CHAIN, SPAWNING_OPS, spawning_handler, spawning_routes}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
 import plugin.loot.{LOOT_OPS}
+import plugin.live_recipes.{RecipeOp}
+import plugin.menus.{MenuOp}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -1995,6 +1997,7 @@ impl ProviderFrame {
         b.whole = false
         b.event = none
         b.menu_owner = none
+        b.bag_owner = none
         b.menu_serial = 0
         b.plugin = b.permissions!
         let input = permission_input(player, node)
@@ -2719,6 +2722,7 @@ impl Router {
         b.lent = true
         b.whole = false
         b.menu_owner = none
+        b.bag_owner = none
         b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
         if layer { frame.value.act_failed = false }
@@ -3800,6 +3804,11 @@ pub struct PluginHost {
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
     pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
+    /// What calls did to menus and to inventories other than players' own, for the server to do in
+    /// this order (CAL-2835).
+    pub menu_ops: List<MenuOp> = []
+    /// What the calls so far did to the recipes, for the server to do (CAL-2835).
+    pub recipe_ops: List<RecipeOp> = []
     pub permission_tick: u64 = 0
     pub brew_policy_epoch: u64 = 0
     pub permission_conflict: Notice? = none
@@ -4128,6 +4137,12 @@ impl PluginHost {
     pub fn bind_language(mut self, language: own Language) {
         if let s = mut self.services { s.value.language = language.copy() }
         self.language = some(language)
+    }
+
+    /// The registries as `/reload` left them, the same entries with the tags data packs have now
+    /// (CAL-2835).
+    pub fn retag(mut self, registries: Shared<Registries>) {
+        if self.bindings.vanilla != none { self.bindings.vanilla = some(registries.copy()) }
     }
 
     pub fn bind_registries(mut self, registries: Shared<Registries>) {
@@ -4540,7 +4555,7 @@ impl PluginHost {
                 if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
                     self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
                 }
-                if let folder = c.manifest.data_folder { s.value.folders.open(id, folder) }
+                if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -5656,7 +5671,7 @@ impl PluginHost {
         }
         for report in reports {
             for line in report.logs {
-                self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), line.level, line.text.copy()))
+                self.notices.push(logged(self.plugins[i].manifest, line.level, line.text))
             }
             if let fault = report.fault {
                 self.plugins[i].guard.count_told(fault)
@@ -5959,17 +5974,20 @@ impl PluginHost {
         if not self.watches.is_empty() {
             for (key, _) in self.watches { if key.0 == id { self.bindings.watching.push(key.1) } }
         }
-        // A service or permission provider called by the owner cannot act on its views.
-        if (fired_in == SCOPE_REGION or whole) and self.hooks.has(EVENT_VIRTUAL_MENU) and
-            (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
+        // A service or permission provider called by the owner cannot act on its views. A call in the
+        // server scope can open menus of any kind, whatever made it (CAL-2835).
+        if (whole or (fired_in == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
+            (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)))) and
             not self.bindings.lent and not self.bindings.serving and self.bindings.subject == none {
-            let epoch = self.plugins[i].reload_epoch
-            if self.menu_serial < 0x7fffffffffff and self.menu_owner_live(i, epoch) {
-                self.menu_serial += 1
-                self.bindings.menu_serial = self.menu_serial << 16
-                self.bindings.menu_owner = some((u32.wrap(i), epoch))
+                let epoch = self.plugins[i].reload_epoch
+                let views = self.menu_owner_live(i, epoch)
+                if self.menu_serial < 0x7fffffffffff and (whole or views) {
+                    self.menu_serial += 1
+                    self.bindings.menu_serial = self.menu_serial << 16
+                    if views { self.bindings.menu_owner = some((u32.wrap(i), epoch)) }
+                    if whole { self.bindings.bag_owner = some((u32.wrap(i), epoch)) }
+                }
             }
-        }
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen
         let since = if holds { some(self.held_stamp()) } else { none }
         self.calling = true
@@ -5978,6 +5996,7 @@ impl PluginHost {
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
         self.bindings.menu_owner = none
+        self.bindings.bag_owner = none
         self.bindings.menu_serial = 0
         self.bindings.mining = none
         self.bindings.batch_mining = none
@@ -6019,6 +6038,8 @@ impl PluginHost {
                 if let target = change.tracked { self.bindings.pending_views.insert(target.view) }
             }
             self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
+            self.menu_ops.extend(out.effects.menus)
+            self.recipe_ops.extend(out.effects.recipes)
             for request in out.effects.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
             }
@@ -6119,6 +6140,8 @@ impl PluginHost {
         self.bindings.whole = false
         self.bindings.placed = none
         self.bindings.ordered = none
+        self.bindings.menu_ops = none
+        self.bindings.recipe_ops = none
         return out
     }
 
@@ -6161,6 +6184,8 @@ impl PluginHost {
         for change in self.waiting_moves { self.bindings.project_player(change) }
         self.bindings.placed = none
         self.bindings.ordered = if self.entity_orders.is_empty() { none } else { some(Shared(self.entity_orders.copy())) }
+        self.bindings.menu_ops = if self.menu_ops.is_empty() { none } else { some(Shared(self.menu_ops.copy())) }
+        self.bindings.recipe_ops = if self.recipe_ops.is_empty() { none } else { some(Shared(self.recipe_ops.copy())) }
         if self.block_writes.is_empty() {
             self.waiting_blocks = none
             return
@@ -6466,6 +6491,13 @@ impl PluginHost {
     }
 
     /// A view belongs to the plugin instance that opened it, even across an in-place reload.
+    /// Whether the plugin in the load order's slot `owner` still runs as it was loaded at `epoch`.
+    /// Its containers and merchants close once it doesn't (CAL-2835).
+    pub fn bag_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
+            self.calls_run(owner) and not self.plugins[owner].guard.disabled
+    }
+
     pub fn menu_owner_live(self, owner: usize, epoch: u64) -> bool {
         return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
             self.calls_run(owner) and not self.plugins[owner].guard.disabled and
@@ -8607,8 +8639,19 @@ fn drain_logs_into(notices: mut List<Notice>, p: mut Plugin) {
         _ => [],
     }
     for l in lines {
-        notices.push(Notice.Log(p.manifest.id.copy(), l.level, l.text.copy()))
+        notices.push(logged(p.manifest, l.level, l.text))
     }
+}
+
+// A line plugin `m` logged. One made of several of Paper's plugins starts it with the name of the one
+// that says it, `[Vault] `, and the log shows that name, not the plugin's ID (D2574).
+fn logged(m: Manifest, level: u32, text: String) -> Notice {
+    if m.names_folders and text.starts_with("[") {
+        if let (name, rest) = text[1..].split_once("] ") {
+            if m.data_folders.contains(name) { return Notice.Log(name, level, rest) }
+        }
+    }
+    return Notice.Log(m.id.copy(), level, text.copy())
 }
 
 fn cache_hash(name: String) -> bool {
@@ -8983,7 +9026,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     let status_faults = entry == Entry.Call and statuses_fault
     // A call that routes no services has no clock of its own to keep the time of data folder calls
     // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839).
-    let service_clock = if bindings.service_clock == 0 and (p.manifest.data_folder != none or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
+    let service_clock = if bindings.service_clock == 0 and (not p.manifest.data_folders.is_empty() or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
@@ -9188,24 +9231,23 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     return out
 }
 
-// Why candidate `i` can't have the data folder it names, or none: it's the folder of another plugin
+// Why candidate `i` can't have a data folder it names, or none: it's the folder of another plugin
 // in `plugins/`, loaded or not, or of its sources, whatever the case of its letters, as some disks
 // take one for the other. Two plugins that name one folder are both refused, since which was first
 // would decide whose old data the other gets (CAL-2839). A plugin that isn't granted the capability
 // has no folder, so an operator settles it with `deny`.
 fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>) -> Problem? {
     let mask = 1u64 << u64(CAP_DATA_FOLDER)
-    let mine = all[i].manifest.data_folder else return none
     if all[i].granted & mask == 0 { return none }
-    let folded = mine.to_lower_root()
-    if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
-    for a in found {
-        if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
-    }
-    for (j, other) in all.enumerate() {
-        if j == i or other.granted & mask == 0 { continue }
-        if let theirs = other.manifest.data_folder {
-            if theirs.to_lower_root() == folded { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
+    for mine in all[i].manifest.data_folders {
+        let folded = mine.to_lower_root()
+        if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
+        for a in found {
+            if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
+        }
+        for (j, other) in all.enumerate() {
+            if j == i or other.granted & mask == 0 { continue }
+            if other.manifest.data_folders.any(|theirs| theirs.to_lower_root() == folded) { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
         }
     }
     return none
@@ -10060,7 +10102,7 @@ impl PluginHost {
             return some(Problem.ReloadCapabilities)
         }
         // Only a start checks it against every other plugin's.
-        if m.data_folder != self.plugins[i].manifest.data_folder { return some(Problem.ReloadRestart) }
+        if m.data_folders != self.plugins[i].manifest.data_folders or m.names_folders != self.plugins[i].manifest.names_folders { return some(Problem.ReloadRestart) }
         if a.data_hash != self.plugins[i].artifact.data_hash {
             return some(Problem.ReloadPacks)
         }

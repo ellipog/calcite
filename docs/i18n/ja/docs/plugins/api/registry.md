@@ -66,3 +66,110 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | データパック形式のJSONで、上限は8192バイトです。完成品とクラフト枠の素材には、バニラのアイテムのほか、このプラグインがバニラのアイテムを基に登録したアイテムも使えます。クラフト枠の `{item, components}` は、アイテムの既定値も含めて、指定した各コンポーネントの値が完全に一致する場合に限り適合します。このレシピはレシピ本に表示されません。完成品とクラフト枠の条件には、名前、説明文、アイテムモデル、カスタムモデルデータ、`minecraft:potion_contents`、`minecraft:potion_duration_scale`（浮動小数点数で0～64）を指定できます。バニラのポーションに最大32個のカスタム効果（持続時間1～1000000ティック、増幅値0～255）を組み合わせられます。各設備の素材にはバニラのIDか空でないIDリストを使います。加熱と石切りでは `ingredient` を1つ指定します。加熱には `cookingtime`（1～32767ティック）が必要です。任意の `experience` は0～32767で、焚き火では0に限ります。醸造の `input` と `reagent` は `item` を含むオブジェクトで、`potion_contents.potions` でベースのポーションを絞り込めます。条件に合う瓶1本につき `output` は1個です。鍛冶では `base` が必須で、`template` と `addition` は省略できます。`result` は1個です。変換では `input` と `material` に重複のないバニラの ID またはそのリストを指定します。入力のコンポーネントの変更を上書きせずに別のバニラの `result` 1 個に引き継ぎます。`material_count` は 1 ～ 8 スロットの固定値で、既定は 1 です。醸造では `potion_contents.effects` を `contains`、`count`、`size` で絞り込めます。各テストでは効果 ID ごとに `duration` と `amplifier` の範囲、`ambient` と `visible` の真偽値を指定できます。各リストとテストは 1～32 項目です。`potions` と `effects` を両方指定すると両方を照合します。 |
 
 成功時は 0 を返します。
+
+## recipe_add
+
+サーバーの実行中にレシピを追加します。`/reload`、再起動、または`recipe_remove`まで残ります。同じIDのものがあれば`conflict`、レシピでなければ`bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | レシピのID。どの名前空間でもかまいません。 |
+| `recipe` | `bytes` | データパックのレシピと同じフィールドを持つNBT複合タグ。結果はコンポーネントを自由に持てるアイテムスタックそのものです。材料には、アイテムスタックのリスト`calcite:exact`を持つ複合タグも使え、その場合はそれらだけを受け付けます。 |
+
+成功時は 0 を返します。
+
+## recipe_remove
+
+`/reload`または再起動までレシピを取り除きます。データパックのものも対象です。そのレシピがなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | レシピのID。 |
+
+成功時は 0 を返します。
+
+## recipe_reset
+
+レシピをデータパックのとおりに戻すか、すべて取り除きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `empty` | `bool` | すべてのレシピを取り除くかどうか。 |
+
+成功時は 0 を返します。
+
+## recipe_names
+
+すべてのレシピのID。サーバーが照合する順です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 文字列のNBTリスト。
+
+## recipe_read
+
+レシピ。`recipe_add`が受け取る形です。そのレシピがなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | レシピのID。 |
+
+結果: `bytes`. レシピのフィールドを持つNBT複合タグ。
+
+## recipe_match
+
+クラフトグリッドで何ができるかを、クラフトせずに調べます。呼び出しが始まった時点のレシピを使います。何もできなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `width` | `i32` | グリッドの幅。1から3。 |
+| `height` | `i32` | グリッドの高さ。1から3。 |
+| `items` | `bytes` | スロットごとのアイテムスタックを持つNBT複合タグ。スロットは0から行順に数えます。空のスロットは省きます。 |
+
+結果: `bytes`. NBT複合タグ。`recipe`はレシピのID、`result`はできるアイテムスタック、`remaining`は空のバケツなど、グリッドに残るスタックをスロットごとに持ちます。

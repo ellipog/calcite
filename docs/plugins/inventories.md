@@ -264,6 +264,78 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 It requests `commands`, `events`, `persistence`, `virtual` and `world_write`. [Events](events.md#blocks-items-and-inventories) has more on the phases, and on how `"inventory_click"` can stop a click first. A second click sent before the client saw the first one's result isn't passed on: the server resends the screen instead.
 
+## Menus over anything
+
+A call in the [server scope](calling-the-host.md) can open a menu over anything with slots: a player's inventory or ender chest, a chest in the world, or slots the plugin makes up. It's an ordinary menu, so clicks move items, players who open the same one share it, and a `"container_open"` handler can stop it. `/bin` opens a chest that everyone puts things in:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+It requests `commands`, `world_write` and `whole_world`. What's in it is gone once the last player closes it. `"container_close"` has the slots, for a plugin that keeps them.
+
+| Call | Does |
+| --- | --- |
+| `menu_open`, `menu_close` | Opens a menu when the call returns, and closes the one a player has. An anvil, a workbench and other menus that work by themselves need nothing to be over, and a merchant's takes `offers`. |
+| `menu_info` | The menu a player has open. |
+| `menu_set_title`, `menu_refresh` | Changes its title, and sends the player everything in it again. |
+| `menu_property`, `menu_set_property` | A number it shows, such as an anvil's cost. |
+| `menu_set_offers` | What a merchant's menu the plugin opened sells. |
+| `inventory_find`, `inventory_read` | The inventory of anything that has one, and all its slots in one call. |
+| `container_revision` | Whether a container of the plugin's changed since it last looked. |
+| `player_select_slot` | Has a player hold another hotbar slot. |
+| `player_cooldown`, `player_set_cooldown` | How long a player can't use an item again. |
+| `item_upgrade` | An item saved by an older version of the game, as this one saves it. |
+| `tag_entries` | What's in a tag, such as every log. |
+
+These events come before something happens in a menu or to an item, and a handler can stop it or change it:
+
+| Event | When |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | A player drags over slots, puts an item in a slot in creative mode, or picks a merchant's offer. |
+| `"menu_result"` | A grid, an anvil, a grindstone or a smithing table has made something. |
+| `"inventory_close"`, `"swap_hands"` | A player closes their own inventory, or swaps what's in their hands. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | An item wears, breaks or is mended by experience. |
+| `"item_move"`, `"hopper_pickup"` | A hopper, a dropper or a crafter moves an item, or a hopper takes one off the ground. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | A furnace lights its fuel, starts on an item or is done with it, or a player takes what it made. |
+| `"brew_fuel"` | A brewing stand takes blaze powder. |
+| `"enchant_offers"`, `"enchant_item"` | An enchanting table shows its offers, or a player takes one. |
+
+## Recipes while the server runs
+
+[Registries](registries.md) add recipes as a plugin loads. A call in the server scope can change them later too, and every player's recipe book follows. They last until the server stops or its data packs reload.
+
+| Call | Does |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Adds a recipe, written as in a data pack, or takes any away. |
+| `recipe_reset` | Back to the data packs' own. |
+| `recipe_names`, `recipe_read` | Every recipe's ID, and one of them. |
+| `recipe_match` | What a grid of items makes. |
+| `recipe_book_read`, `recipe_book_change` | The recipes a player knows. |
+
 ## Giving a whole kit
 
 `player_grant_items(player, sequence, items)` gives a player several stacks, or none if they don't all fit. It works only in a command the player runs in their own region (`denied` elsewhere) and needs `world_write`.

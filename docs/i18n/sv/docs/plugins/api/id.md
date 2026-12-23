@@ -48,7 +48,7 @@ Resultat: `str`. Id:t.
 
 ## id_in_tag
 
-Om en registerpost finns i en tagg, som datapaketen definierar den nu. Saknas ännu i värden: den returnerar `unsupported`.
+Om en registerpost är i en tagg, så som datapaketen definierar den nu. Ingen post är i en tagg som inte finns.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +100,22 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | Blocktillståndets id vid körning. |
 
 Resultat: `str`. Tillståndet, som `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## tag_entries
+
+Posterna i en tagg, så som datapaketen definierar den nu. `not_found` om taggen inte finns.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | Registret den är en tagg i. |
+| `tag` | `str` | Taggen, till exempel `minecraft:logs`, utan `#`. |
+
+Resultat: `bytes`. En NBT-lista med ID:t för varje, i taggens ordning.

@@ -48,7 +48,7 @@ Resultat: `str`. ID-en.
 
 ## id_in_tag
 
-Om en registeroppføring er med i en tagg slik gjeldende datapacks definerer den. Finnes ikke i hosten ennå, så kallet gir `unsupported`.
+Om en registeroppføring er i en tagg, slik datapakkene definerer den nå. Ingen oppføring er i en tagg som ikke finnes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +100,22 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | Blokktilstandens kjøretids-ID. |
 
 Resultat: `str`. Tilstanden, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## tag_entries
+
+Oppføringene i en tagg, slik datapakkene definerer den nå. `not_found` hvis taggen ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | Registeret den er en tagg i. |
+| `tag` | `str` | Taggen, for eksempel `minecraft:logs`, uten `#`. |
+
+Resultat: `bytes`. En NBT-liste med ID-en til hver, i taggens rekkefølge.

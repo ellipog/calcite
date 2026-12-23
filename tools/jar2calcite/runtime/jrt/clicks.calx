@@ -1,0 +1,388 @@
+module jrt.clicks
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{CLICK_TYPE, EVENT_RESULT, INVENTORY_ACTION, SLOT_TYPE}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.events.{CANCELLED, SUBJECT}
+import jrt.inventories.{stack_or_none}
+import jrt.items.{most_of}
+import jrt.menus.{VIEWER, cursor_of, get_item, inventory_at, local_slot, set_cursor_of, set_item, slot_type_of}
+import jrt.object.{box_int, table_put}
+import jrt.sets.{new_linked_hash_set}
+import jrt.boxes.{int_value}
+import jrt.game.{need}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack, listed_tags}
+import jrt.vm.{Vm, int}
+
+// A click in a menu as Bukkit tells of it: which it was, what it would do, and what a listener can say
+// to it. The server says which slot, button and kind of click it was, and what the slot takes, and
+// what would come of it follows from that and from what's in the slot and on the cursor.
+
+/// The places of an event's own: what was said of it, and a click's slots.
+const RESULT: usize = 2
+const RAW: usize = 3
+const SLOT: usize = 4
+const HOTBAR: usize = 5
+const SLOT_KIND: usize = 2
+const CLICK: usize = 3
+const ACTION: usize = 4
+
+const DEFAULT: i32 = 0
+const ALLOW: i32 = 1
+const DENY: i32 = 2
+
+/// The kinds of click there are to the server, which are Minecraft's.
+const PICKUP: i32 = 0
+const QUICK_MOVE: i32 = 1
+const SWAP: i32 = 2
+const CLONE: i32 = 3
+const THROW: i32 = 4
+const PICKUP_ALL: i32 = 6
+
+const OUTSIDE: i32 = -999
+const OFF_HAND_BUTTON: i32 = 40
+
+/// What the server says of a click.
+pub struct Clicked {
+    pub kind: i32
+    pub button: i32
+    pub slot: i32
+    /// What's in the slot, on the cursor, and in the hotbar's slot a swap is with.
+    pub there: Stack = Stack()
+    pub held: Stack = Stack()
+    pub other: Stack = Stack()
+    /// Whether the slot takes what the click would put there, and how many of it.
+    pub accepts: bool = false
+    pub most: i32 = 0
+    /// Whether the player may take what's in the slot, and how many of it one slot holds.
+    pub gives: bool = true
+    pub stack_size: i32 = 64
+    pub creative: bool = false
+    /// How many of the one fit in the other, where either's a bundle.
+    pub room: i32 = 0
+}
+
+/// The `ClickType` of a click.
+pub fn click_name(c: Clicked) -> str {
+    let right = c.button == 1
+    if c.button != 0 and not right and c.kind != SWAP and c.kind != CLONE {
+        return "UNKNOWN"
+    }
+    return match c.kind {
+        PICKUP => if c.slot == -1 {
+            if right { "WINDOW_BORDER_RIGHT" } else { "WINDOW_BORDER_LEFT" }
+        } else if right { "RIGHT" } else { "LEFT" },
+        QUICK_MOVE => if right { "SHIFT_RIGHT" } else { "SHIFT_LEFT" },
+        SWAP => if c.button == OFF_HAND_BUTTON { "SWAP_OFFHAND" } else if c.button >= 0 and c.button < 9 { "NUMBER_KEY" } else { "UNKNOWN" },
+        CLONE => "MIDDLE",
+        THROW => if c.slot == OUTSIDE {
+            if right { "RIGHT" } else { "LEFT" }
+        } else if right { "CONTROL_DROP" } else { "DROP" },
+        PICKUP_ALL => "DOUBLE_CLICK",
+        _ => "UNKNOWN",
+    }
+}
+
+/// The `InventoryAction` of a click: what would come of it if nobody says otherwise.
+pub fn action_name(c: Clicked) -> str {
+    if click_name(c) == "UNKNOWN" {
+        return "UNKNOWN"
+    }
+    let has = not c.there.is_empty()
+    let holds = not c.held.is_empty()
+    return match c.kind {
+        PICKUP => pickup_action(c),
+        QUICK_MOVE => if has and c.gives { "MOVE_TO_OTHER_INVENTORY" } else { "NOTHING" },
+        SWAP => {
+            let brings = not c.other.is_empty()
+            let goes = if has { c.gives and (not brings or c.accepts) } else { brings and c.accepts }
+            if goes { "HOTBAR_SWAP" } else { "NOTHING" }
+        },
+        CLONE => if c.creative and has and not holds { "CLONE_STACK" } else { "NOTHING" },
+        THROW => if c.slot < 0 or not has or holds or not c.gives { "NOTHING" } else if c.button == 1 { "DROP_ALL_SLOT" } else { "DROP_ONE_SLOT" },
+        PICKUP_ALL => if holds and (not has or not c.gives) { "COLLECT_TO_CURSOR" } else { "NOTHING" },
+        _ => "UNKNOWN",
+    }
+}
+
+fn pickup_action(c: Clicked) -> str {
+    let has = not c.there.is_empty()
+    let holds = not c.held.is_empty()
+    let right = c.button == 1
+    if c.slot < 0 {
+        return if c.slot != OUTSIDE or not holds { "NOTHING" } else if right { "DROP_ONE_CURSOR" } else { "DROP_ALL_CURSOR" }
+    }
+    // A bundle takes and gives stacks of its own, whichever of the two it is.
+    if has and is_bundle(c.there) and holds and not right {
+        return if c.room >= c.held.count { "PLACE_ALL_INTO_BUNDLE" } else if c.room > 0 { "PLACE_SOME_INTO_BUNDLE" } else { "NOTHING" }
+    }
+    if has and is_bundle(c.there) and not holds and right {
+        return if c.there.part("bundle_contents") == none { "NOTHING" } else { "PICKUP_FROM_BUNDLE" }
+    }
+    if holds and is_bundle(c.held) {
+        if has and not right {
+            return if c.room >= c.there.count { "PICKUP_ALL_INTO_BUNDLE" } else if c.room > 0 { "PICKUP_SOME_INTO_BUNDLE" } else { "NOTHING" }
+        }
+        if not has and right {
+            return if c.held.part("bundle_contents") == none { "NOTHING" } else { "PLACE_FROM_BUNDLE" }
+        }
+    }
+    if not has {
+        return if holds and c.accepts { place_action(c, c.most) } else { "NOTHING" }
+    }
+    if not c.gives {
+        return "NOTHING"
+    }
+    if not holds {
+        return if right { "PICKUP_HALF" } else if c.there.count > c.stack_size { "PICKUP_SOME" } else { "PICKUP_ALL" }
+    }
+    let same = c.there.is_like(c.held)
+    if c.accepts {
+        if same {
+            return place_action(c, c.most - c.there.count)
+        }
+        return if c.held.count <= c.most { "SWAP_WITH_CURSOR" } else { "NOTHING" }
+    }
+    // What a result slot gives goes onto what's on the cursor, all of it or nothing.
+    return if same and c.there.count + c.held.count <= c.stack_size { "PICKUP_ALL" } else { "NOTHING" }
+}
+
+fn place_action(c: Clicked, room: i32) -> str {
+    let n = room.min(if c.button == 1 { 1 } else { c.held.count })
+    if n <= 0 {
+        return "NOTHING"
+    }
+    if c.button == 1 {
+        return "PLACE_ONE"
+    }
+    return if n == c.held.count { "PLACE_ALL" } else if n == 1 { "PLACE_ONE" } else { "PLACE_SOME" }
+}
+
+pub fn is_bundle(s: Stack) -> bool {
+    return s.id == "minecraft:bundle" or s.id.ends_with("_bundle")
+}
+
+/// How many of `s` fit in a bundle: it has room for one stack's worth in all, where an item counts by
+/// how many of it stack.
+pub fn room_in(vm: mut Vm, bundle: Stack, s: Stack) -> i32 {
+    var used = 0.0
+    for one in listed_tags(bundle.part("bundle_contents")) {
+        let held = Stack.from_nbt(one)
+        used += if is_bundle(held) { 1.0 / 16.0 } else { f64(held.count) / f64(most_of(mut vm, held)) }
+    }
+    let each = if is_bundle(s) { 1.0 / 16.0 } else { 1.0 / f64(most_of(mut vm, s)) }
+    return i32.saturate((1.0 - used) / each + 0.0001)
+}
+
+/// Puts what a click is in an event of it.
+pub fn fill_click(vm: mut Vm, event: Ref, c: Clicked) ! Thrown {
+    let view = vm.peek_r(event, SUBJECT)
+    let kind = try slot_type_of(vm, view, c.slot)
+    let slot_kind = known(mut vm, SLOT_TYPE, kind)
+    vm.put_r(event, SLOT_KIND, slot_kind)
+    let click = known(mut vm, CLICK_TYPE, click_name(c))
+    vm.put_r(event, CLICK, click)
+    let action = known(mut vm, INVENTORY_ACTION, action_name(c))
+    vm.put_r(event, ACTION, action)
+    vm.put_i(event, RAW, c.slot)
+    let slot = try local_slot(vm, view, c.slot)
+    vm.put_i(event, SLOT, slot)
+    vm.put_i(event, HOTBAR, if c.kind == SWAP and c.button < 9 { c.button } else { -1 })
+}
+
+// What the event answers.
+
+//@ org/bukkit/event/inventory/InventoryInteractEvent.getWhoClicked()Lorg/bukkit/entity/HumanEntity;
+pub fn who_clicked(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, SUBJECT), VIEWER)
+}
+
+//@ org/bukkit/event/inventory/InventoryInteractEvent.getResult()Lorg/bukkit/event/Event$Result;
+pub fn get_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match try vm.get_i(this, RESULT) {
+        DENY => "DENY",
+        ALLOW => "ALLOW",
+        _ => "DEFAULT",
+    }
+    return known(mut vm, EVENT_RESULT, name)
+}
+
+//@ org/bukkit/event/inventory/InventoryInteractEvent.setResult(Lorg/bukkit/event/Event$Result;)V
+pub fn set_result(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "newResult cannot be null")
+    let result = match try constant_name(vm, to) {
+        "DENY" => DENY,
+        "ALLOW" => ALLOW,
+        _ => DEFAULT,
+    }
+    try vm.set_i(this, RESULT, result)
+    vm.put_i(this, CANCELLED, int(result == DENY))
+}
+
+//@ org/bukkit/event/inventory/InventoryInteractEvent.setCancelled(Z)V
+pub fn set_cancelled(vm: mut Vm, this: Ref, cancel: bool) ! Thrown {
+    try vm.set_i(this, RESULT, if cancel { DENY } else { ALLOW })
+    vm.put_i(this, CANCELLED, int(cancel))
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.getCursor()Lorg/bukkit/inventory/ItemStack;
+pub fn get_cursor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try who_clicked(vm, this)
+    return try cursor_of(mut vm, player)
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.setCursor(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_cursor(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let player = try who_clicked(vm, this)
+    try set_cursor_of(mut vm, player, item)
+}
+
+/// Null for an empty slot and for a click outside the window.
+//@ org/bukkit/event/inventory/InventoryClickEvent.getCurrentItem()Lorg/bukkit/inventory/ItemStack;
+pub fn get_current_item(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let raw = try vm.get_i(this, RAW)
+    let view = vm.peek_r(this, SUBJECT)
+    return try get_item(mut vm, view, raw)
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.setCurrentItem(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_current_item(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let raw = try vm.get_i(this, RAW)
+    let view = vm.peek_r(this, SUBJECT)
+    try set_item(mut vm, view, raw, item)
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.getClickedInventory()Lorg/bukkit/inventory/Inventory;
+pub fn get_clicked_inventory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let raw = try vm.get_i(this, RAW)
+    let view = vm.peek_r(this, SUBJECT)
+    return try inventory_at(mut vm, view, raw)
+}
+
+// `ClickType`'s questions, for it and for the event.
+
+fn is_among(vm: Vm, click: Ref, names: str) -> bool ! Thrown {
+    let name = try constant_name(vm, click)
+    return names.split(" ").any(|n| name == n)
+}
+
+const RIGHT: str = "RIGHT SHIFT_RIGHT"
+const LEFT: str = "LEFT SHIFT_LEFT DOUBLE_CLICK CREATIVE"
+const SHIFT: str = "SHIFT_LEFT SHIFT_RIGHT"
+const KEYBOARD: str = "NUMBER_KEY DROP CONTROL_DROP SWAP_OFFHAND"
+const CREATIVE: str = "MIDDLE CREATIVE"
+const MOUSE: str = "DOUBLE_CLICK LEFT RIGHT MIDDLE WINDOW_BORDER_LEFT SHIFT_LEFT SHIFT_RIGHT WINDOW_BORDER_RIGHT"
+
+//@ org/bukkit/event/inventory/ClickType.isRightClick()Z
+pub fn is_right(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_among(vm, this, RIGHT)
+}
+
+//@ org/bukkit/event/inventory/ClickType.isLeftClick()Z
+pub fn is_left(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_among(vm, this, LEFT)
+}
+
+//@ org/bukkit/event/inventory/ClickType.isShiftClick()Z
+pub fn is_shift(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_among(vm, this, SHIFT)
+}
+
+//@ org/bukkit/event/inventory/ClickType.isKeyboardClick()Z
+pub fn is_keyboard(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_among(vm, this, KEYBOARD)
+}
+
+//@ org/bukkit/event/inventory/ClickType.isMouseClick()Z
+pub fn is_mouse(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_among(vm, this, MOUSE)
+}
+
+//@ org/bukkit/event/inventory/ClickType.isCreativeAction()Z
+pub fn is_creative(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_among(vm, this, CREATIVE)
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.isRightClick()Z
+pub fn event_is_right(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_right(vm, try vm.get_r(this, CLICK))
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.isLeftClick()Z
+pub fn event_is_left(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_left(vm, try vm.get_r(this, CLICK))
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.isShiftClick()Z
+pub fn event_is_shift(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_shift(vm, try vm.get_r(this, CLICK))
+}
+
+// Making one, as a plugin does to ask others what they'd say of a click.
+
+//@ org/bukkit/event/inventory/InventoryInteractEvent.<init>(Lorg/bukkit/inventory/InventoryView;)V
+//@ org/bukkit/event/inventory/InventoryEvent.<init>(Lorg/bukkit/inventory/InventoryView;)V
+//@ org/bukkit/event/inventory/InventoryOpenEvent.<init>(Lorg/bukkit/inventory/InventoryView;)V
+pub fn init_view(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
+    try vm.set_r(this, SUBJECT, view)
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.<init>(Lorg/bukkit/inventory/InventoryView;Lorg/bukkit/event/inventory/InventoryType$SlotType;ILorg/bukkit/event/inventory/ClickType;Lorg/bukkit/event/inventory/InventoryAction;)V
+pub fn init_click(vm: mut Vm, this: Ref, view: Ref, kind: Ref, raw: i32, click: Ref, action: Ref) ! Thrown {
+    try init_click_with(mut vm, this, view, kind, raw, click, action, -1)
+}
+
+//@ org/bukkit/event/inventory/InventoryClickEvent.<init>(Lorg/bukkit/inventory/InventoryView;Lorg/bukkit/event/inventory/InventoryType$SlotType;ILorg/bukkit/event/inventory/ClickType;Lorg/bukkit/event/inventory/InventoryAction;I)V
+pub fn init_click_with(vm: mut Vm, this: Ref, view: Ref, kind: Ref, raw: i32, click: Ref, action: Ref, key: i32) ! Thrown {
+    try vm.set_r(this, SUBJECT, view)
+    try vm.not_null(view)
+    vm.put_r(this, SLOT_KIND, kind)
+    vm.put_r(this, CLICK, click)
+    vm.put_r(this, ACTION, action)
+    vm.put_i(this, RAW, raw)
+    let slot = try local_slot(vm, view, raw)
+    vm.put_i(this, SLOT, slot)
+    vm.put_i(this, HOTBAR, key)
+}
+
+// A drag.
+
+const DRAG_OLD: usize = 4
+const DRAG_ITEMS: usize = 5
+
+//@ org/bukkit/event/inventory/InventoryDragEvent.getOldCursor()Lorg/bukkit/inventory/ItemStack;
+pub fn get_old_cursor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try stack_or_none(vm, try vm.get_r(this, DRAG_OLD))
+    return new_item(mut vm, held ?? Stack())
+}
+
+fn dragged_over(vm: mut Vm, this: Ref, local: bool) -> Ref ! Thrown {
+    let items = try vm.get_r(this, DRAG_ITEMS)
+    let view = vm.peek_r(this, SUBJECT)
+    var slots: List<i32> = []
+    if let Table(t) = vm.objects[items.page()].value[items.slot()].data {
+        var node = t.start()
+        while node >= 0 {
+            slots.push(try int_value(vm, t.key(node)))
+            node = t.following(node)
+        }
+    }
+    let out = try new_linked_hash_set(mut vm, 16)
+    for raw in slots {
+        let slot = if local { try local_slot(vm, view, raw) } else { raw }
+        let boxed = box_int(mut vm, slot)
+        _ = try table_put(mut vm, out, boxed, boxed)
+    }
+    return out
+}
+
+//@ org/bukkit/event/inventory/InventoryDragEvent.getRawSlots()Ljava/util/Set;
+pub fn get_raw_slots(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try dragged_over(mut vm, this, false)
+}
+
+//@ org/bukkit/event/inventory/InventoryDragEvent.getInventorySlots()Ljava/util/Set;
+pub fn get_inventory_slots(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try dragged_over(mut vm, this, true)
+}

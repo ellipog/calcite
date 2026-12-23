@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound med `path` (de faste ordene), `args` (argumentene med tilhørende Brigadier-parsere), `optional_from` (indeksen til det første valgfrie argumentet), `permission` (noden) og `scope` (`region` for spillere, eller `global` hvis konsollen også skal kunne kjøre kommandoen). I tillegg `replace` (en bool, for å ta et navn vanilla har, som krever `whole_world`). |
+| `spec` | `bytes` | En NBT-compound med `path` (de faste ordene), `args` (argumentene med tilhørende Brigadier-parsere), `optional_from` (indeksen til det første valgfrie argumentet), `permission` (noden) og `scope` (`region` for spillere, eller `global` hvis konsollen også skal kunne kjøre kommandoen). I tillegg `replace` (en bool, for å ta et navn vanilla har, som krever `whole_world`) og `namespace` (en av pluginens datamapper med små bokstaver, som står foran navnet i stedet for pluginens ID). |
 
 Resultat: [`handle:command`](README.md#handles). Kommandoen.
 

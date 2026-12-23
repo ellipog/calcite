@@ -48,7 +48,7 @@ int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_
 
 ## id_in_tag
 
-現在のデータパックの定義に従い、レジストリのエントリがタグに含まれるか判定します。まだホストになく、`unsupported` を返します。
+レジストリの項目がタグに入っているか。データパックが今定義しているとおりです。存在しないタグにはどの項目も入っていません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +100,22 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | 実行時のブロック状態 ID。 |
 
 結果: `str`. `minecraft:chest[facing=north,type=single,waterlogged=false]` などのブロック状態。
+
+## tag_entries
+
+タグの項目。データパックが今定義しているとおりです。そのタグがなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | そのタグのレジストリ。 |
+| `tag` | `str` | `minecraft:logs`のようなタグ。`#`は付けません。 |
+
+結果: `bytes`. タグの順に並んだ、それぞれのIDのNBTリスト。

@@ -19,6 +19,38 @@ import tools.repo.{root}
 // static field of a class, given its name. A `//@` line in `struct Hooks` names a method of the
 // plugin's that the runtime calls.
 //
+// One function can answer for many methods that only differ in a word. It takes that word as a `str`
+// before the object, and each line says its own after ` = `:
+//
+//     //@ org/bukkit/entity/Pig.hasSaddle()Z = saddle
+//     pub fn is_there(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+//
+// The word can be a class, `#org/bukkit/entity/Pose`, or `#` for the one the line is about. Then the
+// function takes the class's number, an `i32`. With words after the class it takes those too, as a
+// `str` after the number.
+//
+// An event's class has `list` in its line in `classes/` if Bukkit gives it a `HandlerList` of its own.
+// That's its `getHandlerList()`, and all a listener needs. What brings it is a
+// function with the server's event and Bukkit's classes for it in a line above it, in any module:
+//
+//     //@on player_kick org/bukkit/event/player/PlayerKickEvent
+//     pub fn kicked(vm: mut Vm, e: Happening, reply: mut Reply) {
+//
+// `jrt.happenings` has both types, and one that has nothing to say back leaves out the reply. The
+// converted plugin then hears that server event if it listens to
+// one of the classes, or to one above or below them. `.` in the server's place is for the classes the
+// library tells of itself. A word with a `+` before it is a method of Bukkit's by its name: a plugin
+// that calls it hears the event too, for what the library has to know of it, whoever listens.
+//
+// A method that only gets, sets or fills in what an event or the like holds is a line under its class's,
+// with two spaces before it, the function in `jrt.event_parts` that does it, and that function's word:
+//
+//     class org/bukkit/event/player/PlayerLocaleChangeEvent : org/bukkit/event/player/PlayerEvent list refs 1
+//       getLocale()Ljava/lang/String; get 2
+//
+// An enum with nothing but its constants is one line there, `class NAME : java/lang/Enum words ONE TWO`,
+// which gives it those, `values()` and `valueOf()`.
+//
 // The runtime can import Calcite's own `java.*` modules, from `src/java`, and those it uses are
 // written beside it. They import each other and `std`, nothing else.
 //
@@ -31,7 +63,6 @@ const JAVA: str = "src/java"
 
 /// Where the files are that make the runtime the server's, over the stand-in's or beside them.
 pub const REAL: str = "tools/jar2calcite/runtime/real"
-pub const SERVER_FILES: [str; 3] = ["host", "server", "wire"]
 
 /// What a function there does with `vm`.
 pub enum VmUse { Unused, Reads, Changes }
@@ -43,6 +74,8 @@ pub struct LibFn {
     pub fails: bool
     /// What it can wait for, by its place in `Lib.waits`, or -1 if it can't.
     pub waits: i32 = -1
+    /// The word its `//@` line gives it, if it takes one.
+    pub word: String?
     /// How many values it takes besides `vm`, its object included.
     pub takes: usize
 }
@@ -57,9 +90,27 @@ pub struct LibClass {
     /// How many references and numbers the runtime keeps in each of its objects.
     pub refs: i32
     pub prims: i32
+    /// Whether it's an event with a `HandlerList` of its own.
+    pub has_list: bool = false
+    /// An enum's constants, in order.
+    pub words: List<String> = []
     /// If it isn't empty, a plugin only gets such an object from the library's methods that have a
     /// class starting with one of these in their own name or type.
     pub comes_with: List<String>
+}
+
+/// What brings the plugin an event.
+pub struct Bringer {
+    /// The server's event, or empty where the library itself brings it.
+    pub event: String
+    /// Bukkit's classes for it.
+    pub classes: List<String>
+    /// The names of Bukkit's methods that need it, whatever the plugin listens to.
+    pub calls: List<String> = []
+    pub module_name: String
+    pub name: String
+    /// Whether the server's told something back.
+    pub replies: bool = false
 }
 
 /// A method of the plugin's that the runtime calls, and the field of `Hooks` that holds it.
@@ -75,6 +126,9 @@ pub struct Lib {
     pub by_name: Map<String, usize>
     pub functions: Map<String, LibFn>
     pub hooks: List<Hook>
+    pub bringers: List<Bringer> = []
+    // The methods in `classes/` that `jrt.event_parts` does: where, the method, the function and its word.
+    parts: List<(String, String, String, String)> = []
     /// The runtime's own files, by their path in it, with their text.
     pub files: List<(String, String)>
     /// What functions that can wait wait for, and the place of each by `module.function`, also of those
@@ -92,11 +146,14 @@ pub fn read_library(dir: String) -> Lib ! Error {
         try lib.read_classes(name, try text_of(path.join(path.join(dir, "classes"), name)))
     }
     try lib.check_classes()
+    lib.add_lists()
+    lib.add_enums()
     for name in try files_in(path.join(dir, "jrt"), ".calx") {
         let text = try text_of(path.join(path.join(dir, "jrt"), name))
         try lib.read_module(name.trim_suffix(".calx").copy(), text).context("jrt/{name}")
         lib.files.push(("jrt/{name}", text))
     }
+    try lib.add_parts()
     try lib.read_waits()
     try lib.read_uses()
     // The list grows as each file adds what it imports.
@@ -188,10 +245,10 @@ impl Lib {
     // The server's own modules lead to the library too, and they aren't among the files yet.
     fn read_uses(mut self) ! Error {
         var texts = self.files.map(|f| (f.0[4..].trim_suffix(".calx").copy(), f.1.copy()))
-        for name in SERVER_FILES {
-            let text = try text_of(path.join(path.join(root(), REAL), "{name}.calx"))
+        let folder = path.join(root(), REAL)
+        for name in try files_in(folder, ".calx") {
             // The host is there twice, for the server and in its stand-in, and each counts.
-            texts.push((String(name), text))
+            texts.push((name.trim_suffix(".calx").copy(), try text_of(path.join(folder.copy(), name))))
         }
         var constants: Map<String, String> = Map()
         var names = Set<String>()
@@ -202,12 +259,21 @@ impl Lib {
         self.reach = read_reach(texts, constants, names)
     }
 
-    // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [refs N] [prims N]`, or `interface` or `array`.
+    // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [list] [refs N] [prims N] [words ...]`, or
+    // `interface` or `array`.
     fn read_classes(mut self, file: String, text: String) ! Error {
+        var last = String()
         var comes_with: List<String> = []
         for (i, line) in text.lines().enumerate() {
             let words = line.split_whitespace()
             if words.is_empty() or words[0].starts_with("#") {
+                continue
+            }
+            if line.starts_with("  ") {
+                if words.len() < 3 or not words[0].contains("(") {
+                    fail "{file}:{i + 1}: expected `  METHOD FUNCTION WORD` under its class"
+                }
+                self.parts.push(("{file}:{i + 1}", "{last}.{words[0]}", words[1].copy(), words[2..].join(" ")))
                 continue
             }
             // `with java/beans/` is for the classes after it, up to the next `with`.
@@ -234,6 +300,12 @@ impl Lib {
                     c.refs = i32.parse(next) ?? 0
                 } else if word == "prims" {
                     c.prims = i32.parse(next) ?? 0
+                } else if word == "list" {
+                    c.has_list = true
+                    at -= 1
+                } else if word == "words" {
+                    c.words = words[at + 1..].copy()
+                    break
                 } else if word == "<" {
                     while at + 1 < words.len() and words[at + 1].contains("/") {
                         c.interfaces.push(words[at + 1].copy())
@@ -252,6 +324,7 @@ impl Lib {
                 fail "{file}:{i + 1}: another class is called {c.constant}, so name this one with `as`"
             }
             self.by_name.insert(c.name.copy(), self.classes.len())
+            last = c.name.copy()
             self.classes.push(c)
         }
     }
@@ -270,10 +343,103 @@ impl Lib {
         }
     }
 
+    // The methods that have a line under their class's, from the functions of `jrt.event_parts`.
+    fn add_parts(mut self) ! Error {
+        if self.parts.is_empty() {
+            return
+        }
+        let i = self.files.position(|f| f.0 == "jrt/event_parts.calx") else fail "there's no jrt/event_parts.calx"
+        let lines = self.files[i].1.lines()
+        for (where_at, key, function, word) in self.parts {
+            let line = lines.position(|l| l.starts_with("pub fn {function}(")) else fail "{where_at}: jrt.event_parts has no {function}"
+            try check_types(key, lines[line], some(word.copy())).context("{where_at}")
+            if self.functions.contains(key) {
+                fail "{where_at}: {key} is there twice"
+            }
+            let one = try read_function("event_parts", lines[line]).context("{where_at}")
+            self.functions.insert(key.copy(), with_word(one, word))
+        }
+    }
+
+    // The constants, `values()` and `valueOf()` of the enums that have their `words` in their line, and
+    // the module that has them.
+    fn add_enums(mut self) {
+        var names: List<String> = []
+        var arms = String()
+        for c in self.classes.copy() {
+            if c.words.is_empty() {
+                continue
+            }
+            names.push(c.constant.copy())
+            arms.push_str("        {c.constant} => \"{c.words.join(" ")}\",\n")
+            for (key, function, fails, takes) in [(".*:L{c.name};", "constant", true, 1usize), (".values()[L{c.name};", "each_of", false, 0usize), (".valueOf(Ljava/lang/String;)L{c.name};", "value_of", true, 1usize)] {
+                self.functions.insert("{c.name}{key}", LibFn { module_name: "enums_bukkit", name: String(function), vm: VmUse.Changes, fails: fails, word: some("#{c.name}"), takes: takes })
+            }
+        }
+        self.files.push(("jrt/enum_lines.calx", "module jrt.enum_lines\n\nimport jrt.classes.\{{names.join(", ")}\}\n\n/// The constants of an enum whose line in `classes/` has them.\npub fn line_words(class: i32) -> str \{\n    return match class \{\n{arms}        _ => \"\",\n    \}\n\}\n"))
+    }
+
+    // `getHandlerList()` of the events that have a list, and the module that tells the runtime which
+    // they are, those furthest down first.
+    fn add_lists(mut self) {
+        var all: List<(i32, usize)> = []
+        for (i, c) in self.classes.enumerate() {
+            if c.has_list {
+                var depth = 0
+                var up = c.super_name.copy()
+                while let k = self.by_name.get(up) {
+                    depth += 1
+                    up = self.classes[k].super_name.copy()
+                }
+                all.push((-depth, i))
+            }
+        }
+        all.sort()
+        var names: List<String> = []
+        for (_, i) in all {
+            let c = self.classes[i].copy()
+            names.push(c.constant.copy())
+            self.functions.insert("{c.name}.getHandlerList()Lorg/bukkit/event/HandlerList;", LibFn { module_name: "events", name: "list_of", vm: VmUse.Changes, fails: false, word: some("#{c.name}"), takes: 0 })
+        }
+        // A Calx array holds at least one.
+        self.files.push(("jrt/event_lists.calx", "module jrt.event_lists\n\nimport jrt.classes.\{{names.join(", ")}\}\n\n/// The events with a `HandlerList` of their own, those furthest down first.\npub const WITH_LISTS: [i32; {names.len()}] = [\n{names.map(|n| "    {n},\n").join("")}]\n"))
+    }
+
     fn read_module(mut self, module_name: String, text: String) ! Error {
         var waiting: List<String> = []
         for (i, raw) in text.lines().enumerate() {
             let line = raw.trim()
+            if line.starts_with("//@on ") {
+                let words = line[6..].split_whitespace()
+                if words.len() < 2 {
+                    fail "line {i + 1}: expected `//@on EVENT CLASS...`"
+                }
+                var classes: List<String> = []
+                var calls: List<String> = []
+                for word in words[1..] {
+                    if word.starts_with("+") {
+                        calls.push(word[1..].copy())
+                    } else if self.by_name.contains(word) {
+                        classes.push(word.copy())
+                    } else {
+                        fail "line {i + 1}: there's no class {word}"
+                    }
+                }
+                // The function is the next one, and its own `//@` lines can come between.
+                self.bringers.push(Bringer { event: if words[0] == "." { "" } else { words[0].copy() }, classes: classes, calls: calls, module_name: module_name.copy(), name: "" })
+                continue
+            }
+            if line.starts_with("pub fn ") {
+                for b in 0..self.bringers.len() {
+                    if self.bringers[b].module_name == module_name and self.bringers[b].name.is_empty() {
+                        self.bringers[b].name = line[7..line.find("(") ?? 7].copy()
+                        self.bringers[b].replies = line.contains("(vm: mut Vm, e: Happening, reply: mut Reply)")
+                        if not self.bringers[b].event.is_empty() and not self.bringers[b].replies and not line.contains("(vm: mut Vm, e: Happening)") {
+                            fail "line {i + 1}: what brings an event takes (vm: mut Vm, e: Happening, reply: mut Reply), or that without the reply"
+                        }
+                    }
+                }
+            }
             if line.starts_with("//@ ") {
                 waiting.push(line[4..].trim().copy())
                 continue
@@ -283,12 +449,23 @@ impl Lib {
             }
             if line.starts_with("pub fn ") {
                 let f = try read_function(module_name, line).context("line {i + 1}")
-                for key in waiting {
-                    try check_types(key, line).context("line {i + 1}")
+                for given in waiting {
+                    var key = given.copy()
+                    var one = f.copy()
+                    if let (name, word) = given.split_once(" = ") {
+                        key = name.trim().copy()
+                        one = with_word(f, if word.trim() == "#" { "#{key[..key.find(".") ?? 0]}" } else { word.trim().copy() })
+                    }
+                    try check_types(key, line, one.word).context("line {i + 1}")
+                    if let (some(class), _) = word_parts(one.word) {
+                        if not self.by_name.contains(class) {
+                            fail "line {i + 1}: there's no class {class}"
+                        }
+                    }
                     if self.functions.contains(key) {
                         fail "line {i + 1}: {key} is there twice"
                     }
-                    self.functions.insert(key.copy(), f.copy())
+                    self.functions.insert(key, one)
                 }
             } else if line.starts_with("pub ") and line.contains(": fn(") {
                 let (owner, name, desc) = try split_key(waiting[0]).context("line {i + 1}")
@@ -360,6 +537,18 @@ impl Lib {
     }
 }
 
+/// The class and the text in what a `//@` line has after ` = `.
+pub fn word_parts(word: String?) -> (String?, String?) {
+    let all = word else return (none, none)
+    if not all.starts_with("#") {
+        return (none, some(all.copy()))
+    }
+    if let (class, rest) = all.split_once(" ") {
+        return (some(class[1..].copy()), some(rest.trim().copy()))
+    }
+    return (some(all[1..].copy()), none)
+}
+
 fn split_key(key: String) -> (String, String, String) ! String {
     let open = key.find("(") else fail "{key} isn't a method"
     let dot = key[..open].find_last(".") else fail "{key} has no class"
@@ -388,7 +577,16 @@ fn read_function(module_name: String, line: String) -> LibFn ! String {
         }
     }
     let takes = if vm == VmUse.Unused { params.len() } else { params.len() - 1 }
-    return LibFn { module_name: module_name.copy(), name: line[7..open].copy(), vm: vm, fails: line.contains(" ! Thrown"), takes: takes }
+    return LibFn { module_name: module_name.copy(), name: line[7..open].copy(), vm: vm, fails: line.contains(" ! Thrown"), word: none, takes: takes }
+}
+
+// The function with the word its line gives it, which isn't among the values Java passes.
+fn with_word(f: LibFn, word: String) -> LibFn {
+    let (class, text) = word_parts(some(word.copy()))
+    var one = f.copy()
+    one.word = some(word.copy())
+    one.takes -= (if class == none { 0usize } else { 1usize }) + (if text == none { 0usize } else { 1usize })
+    return one
 }
 
 /// The Calx type the runtime uses for a Java one.
@@ -407,13 +605,23 @@ pub fn library_type(desc: String) -> str {
     }
 }
 
-// Checks that a function's types are the ones its Java name has.
-fn check_types(key: String, line: String) ! String {
+// Checks that a function's types are the ones its Java name has, and that it gets a word if it takes
+// one.
+fn check_types(key: String, line: String, word: String?) ! String {
     var given: List<String> = []
     for p in try parameters(line) {
         let kind = p[(p.find(": ") ?? 0) + 2..]
         if kind != "Vm" and kind != "mut Vm" {
             given.push(kind.copy())
+        }
+    }
+    let (class, text) = word_parts(word)
+    for (is_there, kind) in [(class != none, "i32"), (text != none, "str")] {
+        if is_there {
+            if given.is_empty() or given[0] != kind {
+                fail "{key} has ` = {word.copy() ?? ""}`, and the function doesn't take a `{kind}` for it"
+            }
+            _ = given.remove(0)
         }
     }
     let arrow = line.find(") -> ")

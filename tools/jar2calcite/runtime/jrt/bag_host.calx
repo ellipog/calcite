@@ -1,0 +1,457 @@
+module jrt.bag_host
+
+import jrt.bags.{Bag, Keeper, Made, MenuInfo, Station}
+import jrt.outside.{Uuid}
+import jrt.stack.{Stack}
+import std.nbt.{Tag}
+
+// The part of the host that has inventories, menus and items: the stand-in for tests, which keeps
+// them in memory. `real/bag_host.calx` has the same functions on Calcite's plugin SDK.
+
+pub struct BagHost {
+    /// What the plugin did, a line each, for tests to compare.
+    pub done: List<String> = []
+    /// What each has in its slots, by `key_of`.
+    pub held: Map<String, List<Stack?>> = Map()
+    /// The menu each player has open, by their UUID as text. One that isn't there has their own.
+    pub menus: Map<String, MenuInfo> = Map()
+    /// The hotbar slot each player holds.
+    pub hands: Map<String, i32> = Map()
+    /// The components items have of their own, by `minecraft:bread food`.
+    pub defaults: Map<String, Tag> = Map()
+    pub cooldowns: Map<String, i32> = Map()
+    /// What plugins keep on entities, worlds, chunks and blocks.
+    pub data: Map<String, LinkedMap<String, Tag>> = Map()
+    /// The skins players have: a texture's value and its signature.
+    pub skins: Map<String, (String, String?)> = Map()
+    /// The plugin's containers a click changed since the plugin last looked.
+    pub changed: Set<i64> = Set()
+    /// What's in tags, by `block minecraft:logs`.
+    pub tags: Map<String, List<String>> = Map()
+    pub tags_asked: i32 = 0
+    pub defaults_asked: i32 = 0
+    /// What villagers sell, by their UUID, and who's at one.
+    pub villagers: Map<String, List<Tag>> = Map()
+    pub at_villager: Uuid? = none
+    /// How likely an entity's things are to drop, by its UUID.
+    pub chances: Map<String, LinkedMap<String, Tag>> = Map()
+    /// The numbers menus have, by the player's UUID and the number's place.
+    pub numbers: Map<String, i32> = Map()
+    /// The server's recipes, by their whole IDs.
+    pub recipes: LinkedMap<String, Tag> = LinkedMap()
+    /// The names blocks were given, as JSON, by `minecraft:overworld 1 2 3`.
+    pub block_names: Map<String, String> = Map()
+    /// What the next grid makes, whatever is in it.
+    pub makes: Made? = none
+    /// The recipes in a player's book, by their UUID as text.
+    pub books: Map<String, List<String>> = Map()
+
+    menus_opened: i64 = 0
+}
+
+/// What a bag goes by in `held`.
+pub fn key_of(bag: Bag) -> String {
+    return match bag {
+        Player(who) => "player {who.text()}",
+        Ender(who) => "ender {who.text()}",
+        Menu(who) => "menu {who.text()}",
+        Block(world, x, y, z) => "block {world} {x} {y} {z}",
+        Entity(who) => "entity {who.text()}",
+        Gear(who) => "gear {who.text()}",
+        QuietGear(who) => "quiet gear {who.text()}",
+        Container(number) => "container {number}",
+    }
+}
+
+fn name_of(k: Keeper) -> String {
+    return match k {
+        Entity(who) => "entity {who.text()}",
+        World(id) => "world {id}",
+        Chunk(id, x, z) => "chunk {id} {x} {z}",
+        Block(id, x, y, z) => "block {id} {x} {y} {z}",
+    }
+}
+
+fn empty(size: usize) -> List<Stack?> {
+    var out: List<Stack?> = []
+    for _ in 0..size {
+        out.push(none)
+    }
+    return out
+}
+
+fn shown(stack: Stack?) -> String {
+    let s = stack.copy() ?? Stack()
+    return if s.is_empty() { "nothing" } else { "{s.written()}" }
+}
+
+impl BagHost {
+    /// Gives something `size` empty slots, for a test to set up.
+    pub fn make(mut self, bag: Bag, size: i32) {
+        self.held.insert(key_of(bag), empty(usize.wrap(size)))
+    }
+
+    // A player always has their own slots.
+    fn slots_of(self, bag: Bag) -> List<Stack?>? {
+        if let all = self.held.find(key_of(bag)) {
+            return some(all.copy())
+        }
+        return match bag {
+            Player(_) => some(empty(41)),
+            Ender(_) => some(empty(27)),
+            Gear(_) => some(empty(8)),
+            QuietGear(who) => self.slots_of(Bag.Gear(who)),
+            // The player's own menu: the crafting result and grid, what they wear, the rest, the
+            // hotbar, the off hand, and the cursor.
+            Menu(_) => some(empty(47)),
+            _ => none,
+        }
+    }
+
+    /// The name a block with things in it was given, as JSON, or `none`.
+    pub fn block_name(self, world: String, x: i32, y: i32, z: i32) -> String? {
+        return if let name = self.block_names.find("{world} {x} {y} {z}") { some(name.copy()) } else { none }
+    }
+
+    pub fn size(self, bag: Bag) -> i32? {
+        let all = self.slots_of(bag) else return none
+        return some(i32.wrap(all.len()))
+    }
+
+    pub fn slot(self, bag: Bag, at: i32) -> Stack? {
+        let all = self.slots_of(bag) else return none
+        return if usize.wrap(at) < all.len() { all[usize.wrap(at)].copy() } else { none }
+    }
+
+    pub fn slots(self, bag: Bag) -> List<Stack?> {
+        return self.slots_of(bag) ?? []
+    }
+
+    /// What a villager sells, each trade as it's saved.
+    pub fn trades(self, who: Uuid) -> List<Tag> {
+        return if let all = self.villagers.find(who.text()) { all.copy() } else { [] }
+    }
+
+    pub fn set_trades(mut self, who: Uuid, offers: List<Tag>) {
+        self.villagers.insert(who.text(), offers.copy())
+    }
+
+    /// The player at a villager's menu.
+    pub fn customer(self, villager: Uuid) -> Uuid? {
+        for (_, info) in self.menus {
+            if info.entity == some(villager) and info.menu == "minecraft:merchant" {
+                return self.at_villager
+            }
+        }
+        return none
+    }
+
+    /// Opens a villager's menu for a player. Whether it did.
+    pub fn trade_with(mut self, who: Uuid, villager: Uuid) -> bool {
+        self.menus_opened += 1
+        self.at_villager = some(who)
+        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, menu: "minecraft:merchant", size: 3, entity: some(villager), offers: self.trades(villager) })
+        self.done.push("trade {who.text()} {villager.text()}")
+        return true
+    }
+
+    /// Changes what a plugin's merchant sells to a player at it, who only sees it if `show`.
+    pub fn sell(mut self, who: Uuid, offers: List<Tag>, show: bool) {
+        if let info = mut self.menus.find(who.text()) {
+            info.offers = offers.copy()
+        }
+        self.done.push("sell {who.text()} {offers.len()} {show}")
+    }
+
+    /// The chances an entity has by its slots' names, but for those that are as usual.
+    pub fn drop_chances(self, who: Uuid) -> Tag {
+        return if let all = self.chances.find(who.text()) { Tag.Compound(all.copy()) } else { Tag.End }
+    }
+
+    pub fn set_drop_chance(mut self, who: Uuid, slot: String, chance: f32) {
+        var all: LinkedMap<String, Tag> = LinkedMap()
+        if let had = self.chances.find(who.text()) {
+            all = had.copy()
+        }
+        all.insert(slot.copy(), Tag.Float(chance))
+        self.chances.insert(who.text(), all)
+    }
+
+    pub fn put(mut self, bag: Bag, at: i32, stack: Stack?) {
+        if let QuietGear(who) = bag {
+            self.done.push("quietly")
+            self.put(Bag.Gear(who), at, stack)
+            return
+        }
+        let had = self.slots_of(bag) else return
+        var all = had
+        if usize.wrap(at) >= all.len() {
+            return
+        }
+        all[usize.wrap(at)] = stack.copy()
+        self.held.insert(key_of(bag), all)
+        self.done.push("{key_of(bag)} {at} {shown(stack)}")
+    }
+
+    /// The menu a player has open, or `none` for someone who isn't there.
+    pub fn menu(self, who: Uuid) -> MenuInfo? {
+        if let m = self.menus.find(who.text()) {
+            return some(m.copy())
+        }
+        return some(MenuInfo { number: 0, menu: "inventory", size: 5 })
+    }
+
+    /// Opens a menu of the type `menu` over the slots of `bag`, and gives its number, or 0 if it can't.
+    /// A plugin's own container starts with `slots`, unless someone has it open already.
+    pub fn open(mut self, who: Uuid, bag: Bag, menu: String, title: String, slots: List<Stack?>) -> i64 {
+        self.menus_opened += 1
+        var info = MenuInfo { number: self.menus_opened, menu: menu.copy(), title: title.copy(), size: i32.wrap(slots.len()) }
+        if let Container(number) = bag {
+            info.container = number
+            if not self.held.contains(key_of(bag)) {
+                self.held.insert(key_of(bag), slots.copy())
+            }
+        }
+        self.menus.insert(who.text(), info)
+        self.done.push("open {who.text()} {menu} {title} {key_of(bag)}")
+        return self.menus_opened
+    }
+
+    /// Opens one of the server's own menus, and gives its number, or 0 if it can't.
+    pub fn open_station(mut self, who: Uuid, station: Station) -> i64 {
+        self.menus_opened += 1
+        let size = i32.wrap(station.slots.len().max(1))
+        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, menu: station.menu.copy(), title: station.title.copy() ?? "\"\"", size, block: station.block.copy(), entity: station.entity, offers: station.offers.copy() ?? [] })
+        var slots = station.slots.copy()
+        slots.extend(empty(37))
+        self.held.insert("menu {who.text()}", slots)
+        let at = if let (_, x, y, z) = station.block.copy() { " at {x} {y} {z}" } else { String() }
+        self.done.push("station {who.text()} {station.menu}{at}{if station.strict { " near" } else { "" }}{if station.title == none { "" } else { " titled" }}")
+        return self.menus_opened
+    }
+
+    /// What's on a player's cursor.
+    pub fn cursor(self, who: Uuid) -> Stack? {
+        let all = self.slots(Bag.Menu(who))
+        return if all.is_empty() { none } else { all[all.len() - 1].copy() }
+    }
+
+    pub fn set_cursor(mut self, who: Uuid, stack: Stack?) {
+        let last = self.slots(Bag.Menu(who)).len()
+        if last > 0 {
+            self.put(Bag.Menu(who), i32.wrap(last - 1), stack)
+        }
+    }
+
+    /// Changes one of a menu's numbers, such as how far a furnace's arrow is.
+    pub fn set_property(mut self, who: Uuid, which: i32, value: i32) {
+        self.numbers.insert("{who.text()} {which}", value)
+        self.done.push("property {who.text()} {which} {value}")
+    }
+
+    pub fn property(self, who: Uuid, which: i32) -> i32 {
+        return self.numbers.get("{who.text()} {which}") ?? 0
+    }
+
+    /// Has a player drop an item that isn't in their inventory, and gives its entity.
+    pub fn toss(mut self, who: Uuid, stack: Stack, randomly: bool) -> Uuid? {
+        self.done.push("toss {who.text()} {shown(some(stack.copy()))} {randomly}")
+        return none
+    }
+
+    pub fn close(mut self, who: Uuid) {
+        if self.menus.remove(who.text()) != none {
+            self.done.push("close {who.text()}")
+        }
+    }
+
+    /// The title of the menu they have open.
+    pub fn retitle(mut self, who: Uuid, title: String) {
+        if let m = mut self.menus.find(who.text()) {
+            m.title = title.copy()
+        }
+        self.done.push("title {who.text()} {title}")
+    }
+
+    /// Sends a player their menu again.
+    pub fn resend(mut self, who: Uuid) {
+        self.done.push("resend {who.text()}")
+    }
+
+    /// What a plugin's container has now, if it changed since this was last asked, or `none`.
+    pub fn changes(mut self, number: i64) -> List<Stack?>? {
+        if not self.changed.contains(number) {
+            return none
+        }
+        self.changed.remove(number)
+        return self.slots_of(Bag.Container(number))
+    }
+
+    /// Who has a bag open.
+    pub fn viewers(self, bag: Bag) -> List<Uuid> {
+        let Container(number) = bag else return []
+        var out: List<Uuid> = []
+        for (who, m) in self.menus {
+            if m.container == number {
+                if let id = read_uuid(who) {
+                    out.push(id)
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn hand(self, who: Uuid) -> i32 {
+        return self.hands.get(who.text()) ?? 0
+    }
+
+    pub fn set_hand(mut self, who: Uuid, slot: i32) {
+        self.hands.insert(who.text(), slot)
+        self.done.push("hand {who.text()} {slot}")
+    }
+
+    /// What plugins keep on something, by each key's whole text.
+    pub fn kept(self, by: Keeper) -> LinkedMap<String, Tag> {
+        let all = self.data.find(name_of(by)) else return LinkedMap()
+        return all.copy()
+    }
+
+    pub fn keep(mut self, by: Keeper, values: LinkedMap<String, Tag>) {
+        self.data.insert(name_of(by), values.copy())
+        self.done.push("keep {name_of(by)} {Tag.Compound(values.copy())}")
+    }
+
+    /// The skin a player who's online is seen with: the texture's value and its signature.
+    pub fn skin(self, who: Uuid) -> (String, String?)? {
+        let s = self.skins.find(who.text()) else return none
+        return some(s.copy())
+    }
+
+    pub fn set_skin(mut self, who: Uuid, to: (String, String?)?) {
+        if let (value, signature) = to {
+            self.skins.insert(who.text(), (value.copy(), signature.copy()))
+            self.done.push("skin {who.text()} {value}")
+        } else {
+            _ = self.skins.remove(who.text())
+            self.done.push("skin {who.text()} none")
+        }
+    }
+
+    /// An item as an older version of Minecraft wrote it, as this one has it, or `none` where the
+    /// server can't tell. The stand-in only takes the count's new name.
+    pub fn upgrade(_self: BagHost, item: Tag, _from: i32) -> Tag? {
+        let Compound(old) = item else return none
+        var m = old.copy()
+        if let n = m.remove("Count") {
+            m.insert("count", Tag.Int(i32.wrap(n.as_int() ?? 1)))
+        }
+        return some(Tag.Compound(m))
+    }
+
+    /// The IDs in a tag of a registry, `block` for one, or `none` if there's no such tag.
+    pub fn tagged(self, registry: String, tag: String) -> List<String>? {
+        let all = self.tags.find("{registry} {tag}") else return none
+        return some(all.copy())
+    }
+
+    pub fn is_tagged(mut self, registry: String, tag: String, id: String) -> bool {
+        self.tags_asked += 1
+        let all = self.tagged(registry, tag) else return false
+        return all.contains(id)
+    }
+
+    /// Adds a recipe. Why it can't, or `none`: `there` where there's one with its ID.
+    pub fn add_recipe(mut self, name: String, recipe: Tag) -> String? {
+        if self.recipes.contains(name) {
+            return some("there")
+        }
+        self.recipes.insert(name.copy(), recipe.copy())
+        self.done.push("recipe {name} {recipe}")
+        return none
+    }
+
+    /// Takes a recipe away, one of the server's own too. Whether there was one.
+    pub fn remove_recipe(mut self, name: String) -> bool {
+        if self.recipes.remove(name) == none {
+            return false
+        }
+        self.done.push("no recipe {name}")
+        return true
+    }
+
+    /// Takes every recipe away, or puts the server's own back.
+    pub fn reset_recipes(mut self, empty_all: bool) {
+        self.recipes.clear()
+        self.done.push(if empty_all { "clear recipes" } else { "reset recipes" })
+    }
+
+    /// The recipes' whole IDs, in the order the server tries them.
+    pub fn recipe_names(self) -> List<String> {
+        var out: List<String> = []
+        for (name, _) in self.recipes {
+            out.push(name.copy())
+        }
+        return out
+    }
+
+    pub fn recipe(self, name: String) -> Tag? {
+        let t = self.recipes.find(name) else return none
+        return some(t.copy())
+    }
+
+    /// What a grid of 9 would make, or `none` for nothing.
+    pub fn match_grid(self, _grid: List<Stack?>) -> Made? {
+        return self.makes.copy()
+    }
+
+    /// The recipes in a player's book, by their whole IDs.
+    pub fn known_recipes(self, who: Uuid) -> List<String> {
+        let all = self.books.find(who.text()) else return []
+        return all.copy()
+    }
+
+    /// Puts recipes in a player's book, or takes them out, and gives how many that changed.
+    pub fn learn_recipes(mut self, who: Uuid, names: List<String>, put_in: bool) -> i32 {
+        var known = self.known_recipes(who)
+        var changed: i32 = 0
+        for name in names {
+            if not self.recipes.contains(name) or known.contains(name) == put_in {
+                continue
+            }
+            changed += 1
+            if put_in {
+                known.push(name.copy())
+            } else {
+                known.retain(|n| n != name)
+            }
+        }
+        self.books.insert(who.text(), known)
+        return changed
+    }
+
+    /// A component an item has of its own.
+    pub fn default(mut self, id: String, component: String) -> Tag? {
+        self.defaults_asked += 1
+        let t = self.defaults.find("{id} {component.trim_prefix("minecraft:")}") else return none
+        return some(t.copy())
+    }
+
+    pub fn cooldown(self, who: Uuid, group: String) -> i32 {
+        return self.cooldowns.get("{who.text()} {group}") ?? 0
+    }
+
+    pub fn set_cooldown(mut self, who: Uuid, group: String, ticks: i32) {
+        self.cooldowns.insert("{who.text()} {group}", ticks)
+        self.done.push("cooldown {who.text()} {group} {ticks}")
+    }
+}
+
+fn read_uuid(text: String) -> Uuid? {
+    let hex = text.replace("-", "")
+    if hex.len() != 32 {
+        return none
+    }
+    let high = u64.parse_radix(hex[..16].copy(), 16) else return none
+    let low = u64.parse_radix(hex[16..].copy(), 16) else return none
+    return some(Uuid { most: i64.wrap(high), least: i64.wrap(low) })
+}
