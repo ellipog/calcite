@@ -645,6 +645,10 @@ pub const READ_TIMEOUT_NS: u64 = 30000000000
 /// logins still waiting at the server's door.
 const EXTRA_CLIENTS: usize = 256
 
+// The most of a dimension's light steps the server's thread takes in before it looks at what else
+// has come.
+const LIGHT_STEPS_A_WAKE: usize = 64
+
 /// How many ticks a login may take before it's closed, as vanilla's `MAX_TICKS_BEFORE_LOGIN`.
 pub const MAX_LOGIN_TICKS: i32 = 600
 
@@ -14889,6 +14893,18 @@ impl Network {
                 }
             }
             out.push("{self.world.dims[d].id.to_string()}: {self.levels[d].loopback_work_for_test()}, entity_reads={entity_reads}")
+        }
+        return out
+    }
+
+    /// What asks each dimension's light how much it has left to do, by the dimension's name.
+    pub fn light_probes_for_test(self) -> List<(String, LightProbe)> {
+        var out = List<(String, LightProbe)>()
+        for d in 0..self.levels.len() {
+            let probe = self.levels[d].light_probe()
+            if not probe.to.is_empty() {
+                out.push((self.world.dims[d].id.to_string(), probe))
+            }
         }
         return out
     }
@@ -142867,6 +142883,12 @@ impl Network {
         self.levels[d].park_light(parked)
     }
 
+    /// Has the level `d` lit by `shards` threads, as a bulk pregeneration does, or by its own again
+    /// with 0.
+    pub fn split_light_for_test(mut self, d: usize, shards: usize) {
+        self.levels[d].split_light_for_test(shards)
+    }
+
     pub fn light_at_for_test(self, d: usize, pos: BlockPos) -> (i32, i32) {
         return (self.levels[d].light_at(true, pos.x, pos.y, pos.z), self.levels[d].light_at(false, pos.x, pos.y, pos.z))
     }
@@ -162505,7 +162527,7 @@ impl Network {
         }
         var any = false
         var drained: usize = 0
-        while drained < 64 {
+        while drained < LIGHT_STEPS_A_WAKE {
             let d = self.levels[dim].take_light() else break
             if batch {
                 _ = self.levels[dim].take_light_in(d)
@@ -162526,11 +162548,19 @@ impl Network {
             drained += 1
         }
         if batch {
-            while drained < 64 {
+            while drained < LIGHT_STEPS_A_WAKE {
                 let sd = self.levels[dim].take_shard_light() else break
                 _ = self.levels[dim].take_shard_light_in(sd)
                 any = true
                 drained += 1
+            }
+        }
+        // The wakes light gave before the poll came as one, so steps left over have none of their
+        // own, and would wait for whatever wakes the server next (CAL-3068). With `rig-gate` it isn't
+        // looked whether there are any, as one that's found would count as held, `hold_light_steps`.
+        if drained == LIGHT_STEPS_A_WAKE and (self.world.settings.rig_gate or self.levels[dim].light_step_waits()) {
+            if let ok(waker) = self.link.waker() {
+                waker.wake()
             }
         }
         if any {
