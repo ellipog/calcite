@@ -1675,3 +1675,33 @@ En spelare väljer ett erbjudande i en köpmans meny, vilket flyttar in betalnin
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
 | `index` | `i32` | nej | Erbjudandets plats, från 0. Det kan vara ett som inte finns. |
+
+## lectern_take
+
+En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Läspulpeten. |
+| `item` | `item` | nej | Boken. |
+
+## book_edit
+
+En spelare har skrivit i en bok eller signerat den, och servern är på väg att spara det. Avbryts händelsen blir boken som den var.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen i snabbfältet där boken ligger, från 0, eller 40 för den andra handen. |
+| `before` | `item` | nej | Boken som den är. |
+| `after` | `item` | ja | Boken som den blir. |
+| `signing` | `bool` | nej | Om spelaren signerade den, vilket gör den till en skriven bok. |

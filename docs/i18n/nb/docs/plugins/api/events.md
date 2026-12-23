@@ -1675,3 +1675,33 @@ En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
 | `index` | `i32` | nei | Plassen til tilbudet, fra 0. Det kan være et som ikke finnes. |
+
+## lectern_take
+
+En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir den liggende.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Lesepulten. |
+| `item` | `item` | nei | Boken. |
+
+## book_edit
+
+En spiller har skrevet i en bok eller signert den, og serveren er i ferd med å lagre det. Avbrytes hendelsen, blir boken som den var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Plassen i hurtiglinjen der boken ligger, fra 0, eller 40 for den andre hånden. |
+| `before` | `item` | nei | Boken slik den er. |
+| `after` | `item` | ja | Boken slik den blir. |
+| `signing` | `bool` | nei | Om spilleren signerte den, som gjør den til en skrevet bok. |

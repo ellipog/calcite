@@ -1675,3 +1675,33 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
 | `index` | `i32` | 否 | 交易的位置，从 0 开始。可能是不存在的交易。 |
+
+## lectern_take
+
+玩家正要从讲台上取走书。取消后书会留在原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 讲台。 |
+| `item` | `item` | 否 | 书。 |
+
+## book_edit
+
+玩家在书中写了内容或署了名，服务器即将保存。取消后书会保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `slot` | `i32` | 否 | 书所在的快捷栏槽位，从 0 开始，副手为 40。 |
+| `before` | `item` | 否 | 书现在的样子。 |
+| `after` | `item` | 是 | 书将变成的样子。 |
+| `signing` | `bool` | 否 | 是否署名。署名后会变成成书。 |

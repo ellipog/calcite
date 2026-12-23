@@ -1675,3 +1675,33 @@ Um jogador está escolhendo uma oferta no menu de um comerciante, o que move o p
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `info` | `nbt` | não | O que `menu_info` diz do menu. |
 | `index` | `i32` | não | O lugar da oferta, a partir de 0. Pode ser uma que não existe. |
+
+## lectern_take
+
+Um jogador está tirando o livro de um atril. Cancelar o deixa lá.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O atril. |
+| `item` | `item` | não | O livro. |
+
+## book_edit
+
+Um jogador escreveu em um livro ou o assinou, e o servidor está prestes a guardar isso. Cancelar deixa o livro como estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O espaço da barra rápida onde o livro está, a partir de 0, ou 40 para a mão secundária. |
+| `before` | `item` | não | O livro como está. |
+| `after` | `item` | sim | O livro como ficará. |
+| `signing` | `bool` | não | Se o assinou, o que o torna um livro escrito. |

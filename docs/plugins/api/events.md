@@ -1675,3 +1675,33 @@ A player is picking an offer in a merchant's menu, which moves the payment in fr
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `info` | `nbt` | no | What `menu_info` says of the menu. |
 | `index` | `i32` | no | The offer's place, from 0. It can be one there isn't. |
+
+## lectern_take
+
+A player is taking the book out of a lectern. Cancelling leaves it there.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The lectern. |
+| `item` | `item` | no | The book. |
+
+## book_edit
+
+A player has written in a book or signed it, and the server is about to keep that. Cancelling leaves the book as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot of the hotbar the book is in, from 0, or 40 for the off hand. |
+| `before` | `item` | no | The book as it is. |
+| `after` | `item` | yes | The book as it will be. |
+| `signing` | `bool` | no | Whether they signed it, which makes it a written book. |

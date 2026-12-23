@@ -1675,3 +1675,33 @@ Un jugador está eligiendo una oferta en el menú de un comerciante, lo que muev
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
 | `index` | `i32` | no | El lugar de la oferta, desde 0. Puede ser una que no existe. |
+
+## lectern_take
+
+Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El atril. |
+| `item` | `item` | no | El libro. |
+
+## book_edit
+
+Un jugador ha escrito en un libro o lo ha firmado, y el servidor está a punto de guardarlo. Si se cancela, el libro queda como estaba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La ranura de la barra rápida donde está el libro, desde 0, o 40 para la mano secundaria. |
+| `before` | `item` | no | El libro tal como está. |
+| `after` | `item` | sí | El libro tal como quedará. |
+| `signing` | `bool` | no | Si lo firmó, lo que lo convierte en un libro escrito. |

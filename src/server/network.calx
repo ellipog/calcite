@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_BOOK_EDIT, EVENT_FALLING_BLOCK_LAND, EVENT_LECTERN_TAKE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -53486,6 +53486,7 @@ impl Network {
         if button != 3 or not con.player.abilities.may_build or self.barred(mut con, ACT_OPEN, x, y, z) {
             return false
         }
+        if not self.lectern_let(mut con, x, y, z) { return false }
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         let book = match take_lectern_book(f, mut self.levels[d], x, y, z) {
@@ -53509,6 +53510,21 @@ impl Network {
             }
         }
         return true
+    }
+
+    // Whether plugins let a player take the book from the lectern at `x y z` (`lectern_take`), which is
+    // still the same one and open to them after that.
+    fn lectern_let(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_LECTERN_TAKE) { return true }
+        let d = con.player.dim
+        let book = lectern_book(self.levels[d].block_entity_tag(x, y, z)) else return true
+        let menu = menu_identity(con)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("item"), book.copy())
+        let outcome = self.client_player_event(mut con, EVENT_LECTERN_TAKE, fields)
+        if outcome.cancelled or con.closing or con.gone or con.player.dim != d or menu_identity(con) != menu { return false }
+        return lectern_book(self.levels[d].block_entity_tag(x, y, z)) == some(book)
     }
 
     // A grindstone's result taken (CAL-338): its experience, `amount`, halved, rounded up, and as
@@ -126667,7 +126683,7 @@ impl Network {
                 self.update_sign_text(mut con, s, results)
                 self.levels[d].end_cause(was)
             },
-            Then.Book(b) => edit_book(mut con, b, results),
+            Then.Book(b) => self.book_edited(mut con, b, results),
             Then.Command(_, _, _) => {},
             Then.Session(_) => {},
         }
@@ -127536,6 +127552,33 @@ impl Network {
         }
     }
 
+    // `edit_book`, once plugins have seen the book as it is and as it will be (`book_edit`). What they leave of
+    // the second is what the player has then, if the first is still in its place.
+    fn book_edited(mut self, con: mut Connection, p: ServerboundEditBook, contents: List<FilteredText>) {
+        let id = if p.slot == 40 { 99 } else { p.slot }
+        let before = con.player.inventory.slot(id, con.player.selected)
+        edit_book(mut con, p, contents)
+        if not self.plugins_listen(EVENT_BOOK_EDIT) { return }
+        let after = con.player.inventory.slot(id, con.player.selected)
+        let was = before else return
+        let now = after else return
+        if was == now { return }
+        con.player.inventory.set_slot(id, con.player.selected, some(was.copy()))
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("slot"), Tag.Int(p.slot))
+        fields.insert(String("before"), was.copy())
+        fields.insert(String("after"), now.copy())
+        fields.insert(String("signing"), Tag.Byte(if p.title != none { 1i8 } else { 0i8 }))
+        let outcome = self.client_player_event(mut con, EVENT_BOOK_EDIT, fields)
+        if con.player.inventory.slot(id, con.player.selected) != some(was) { return }
+        if not outcome.cancelled {
+            let left = if outcome.changed("after") { outcome.field("after") ?? now } else { now }
+            con.player.inventory.set_slot(id, con.player.selected, if is_empty_stack(left) { none } else { some(left) })
+        }
+        // The client shows what it wrote already.
+        if outcome.cancelled or outcome.changed("after") { self.send_inventory(mut con) }
+    }
+
     // `handleSignUpdate` with no text filter, run as a server task between ticks (CAL-1421).
     fn sign_task(mut self, conn: Conn, s: ServerboundSignUpdate, lines: List<FilteredText>) {
         if not self.owns(conn) {
@@ -127565,7 +127608,7 @@ impl Network {
         let slot = conn.slot()
         var con = self.take_conn(slot) else return
         if not con.closing and not con.gone and con.phase == Phase.Play {
-            edit_book(mut con, p, contents)
+            self.book_edited(mut con, p, contents)
         }
         self.put_conn(slot, con)
     }
@@ -174272,6 +174315,13 @@ fn moded_state(f: Facts, state: u32, mode: String) -> u32? {
         ok(s) => some(s),
         err(_) => none,
     }
+}
+
+// The book on a lectern, by what it saves.
+fn lectern_book(saved: own Tag?) -> Tag? {
+    let Tag.Compound(m) = saved ?? Tag.End else return none
+    let book = m.find("Book") else return none
+    return if is_empty_stack(book) { none } else { some(book.copy()) }
 }
 
 // `updateBookContents` or `signBook` of the book in the packet's slot, with its title, where
