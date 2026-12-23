@@ -149,6 +149,9 @@ pub struct Pois {
     /// one slot each for the 24 sections of every chunk, about 170 bytes a slot, came to 10 GB
     /// after a pregen of 1.56 million chunks.
     stored: Map<i64, PoiSection?> = Map<i64, PoiSection?>()
+    /// The chunks with a section in `stored`, so a search of many looks at the sections of those
+    /// alone (CAL-2848). A chunk stays till it's unloaded, as its sections do.
+    holding: Set<i64> = Set<i64>()
     /// The chunks whose sections are all known, `loadedChunks`.
     loaded: Set<i64> = Set<i64>()
     unavailable: Set<i64> = Set<i64>()
@@ -325,6 +328,7 @@ impl Pois {
             }
         }
         self.loaded.remove(k)
+        self.holding.remove(k)
         self.empty_read.remove(k)
         for i in 0..self.sections {
             let key = section_key(pos.x, self.min_section + i, pos.z)
@@ -409,6 +413,7 @@ impl Pois {
                     self.set_dirty(pos)
                 }
                 self.stored.insert(key, some(s))
+                self.holding.insert(pos.pack())
                 // `onSectionLoad`.
                 self.recheck(key)
             }
@@ -441,6 +446,7 @@ impl Pois {
                 self.recheck(key)
             } else if s.may {
                 self.stored.insert(key, some(PoiSection.new(true)))
+                self.holding.insert(pos.pack())
                 for r in s.points {
                     _ = self.add(r.pos, i32.wrap(r.kind), mut lines)
                 }
@@ -539,6 +545,7 @@ impl Pois {
         }
         let added = section.add(PoiRecord { pos: pos, kind: u32.wrap(kind), free_tickets: max_tickets(kind) }, mut lines)
         self.stored.insert(key, some(section))
+        self.holding.insert(chunk.pack())
         if added {
             self.set_dirty(chunk)
             self.recheck(key)
@@ -593,6 +600,9 @@ impl Pois {
     pub fn in_chunk(mut self, wanted: List<bool>, pos: ChunkPos, occupancy: Occupancy) -> List<PoiRecord> {
         self.ensure_loaded(pos)
         var out = List<PoiRecord>()
+        if not self.holding.contains(pos.pack()) {
+            return out
+        }
         for i in 0..self.sections {
             let key = section_key(pos.x, self.min_section + i, pos.z)
             if let opt = self.stored.find(key) {
@@ -630,7 +640,7 @@ impl Pois {
         var out = List<PoiRecord>()
         for z in (c.z - r)..(c.z + r + 1) {
             for x in (c.x - r)..(c.x + r + 1) {
-                for record in self.in_chunk(wanted.copy(), ChunkPos { x: x, z: z }, occupancy) {
+                for record in self.in_chunk(wanted, ChunkPos { x: x, z: z }, occupancy) {
                     if (record.pos.x - center.x).abs() <= radius and (record.pos.z - center.z).abs() <= radius {
                         out.push(record)
                     }
@@ -806,6 +816,9 @@ impl Pois {
     /// it, as far as 5; past that 6 where it's been within 5 of one, else 7.
     pub fn sections_to_village(mut self, x: i32, y: i32, z: i32) -> i32 {
         self.run_villages()
+        if self.buckets.is_empty() {
+            return if self.ever_near.contains(section_key(x, y, z)) { 6 } else { 7 }
+        }
         var best = 6
         for bx in ((x - 5) >> 4)..(((x + 5) >> 4) + 1) {
             for by in ((y - 5) >> 4)..(((y + 5) >> 4) + 1) {
@@ -834,6 +847,82 @@ impl Pois {
             return best
         }
         return if self.ever_near.contains(section_key(x, y, z)) { 6 } else { 7 }
+    }
+
+    // The villages' centers within `reach` sections of the one at `x`, `y`, `z` each way.
+    fn centers_near(self, x: i32, y: i32, z: i32, reach: i32) -> List<(i32, i32, i32)> {
+        var out = List<(i32, i32, i32)>()
+        if self.buckets.is_empty() {
+            return out
+        }
+        for bx in ((x - reach) >> 4)..=((x + reach) >> 4) {
+            for by in ((y - reach) >> 4)..=((y + reach) >> 4) {
+                for bz in ((z - reach) >> 4)..=((z + reach) >> 4) {
+                    let bucket = section_key(bx, by, bz)
+                    if not self.buckets.contains(bucket) {
+                        continue
+                    }
+                    for key in self.buckets[bucket] {
+                        let (cx, cy, cz) = unpack_section(key)
+                        if (cx - x).abs() <= reach and (cy - y).abs() <= reach and (cz - z).abs() <= reach {
+                            out.push((cx, cy, cz))
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Of the sections within 2 of the one at `x`, `y`, `z` each way, `SectionPos.cube`, x fastest,
+    /// then y, then z, the first of those nearest a village, `sectionsToVillage`, where that's
+    /// nearer than its own. The centers near any of them are looked up once (CAL-2848).
+    pub fn toward_village(mut self, x: i32, y: i32, z: i32) -> (i32, i32, i32)? {
+        self.run_villages()
+        let centers = self.centers_near(x, y, z, 7)
+        if centers.is_empty() and self.ever_near.is_empty() {
+            return none
+        }
+        var best = self.sections_to_village(x, y, z)
+        var to: (i32, i32, i32)? = none
+        for sz in (z - 2)..=(z + 2) {
+            for sy in (y - 2)..=(y + 2) {
+                for sx in (x - 2)..=(x + 2) {
+                    var d = 6
+                    for (cx, cy, cz) in centers {
+                        d = d.min((cx - sx).abs().max((cy - sy).abs()).max((cz - sz).abs()))
+                    }
+                    if d == 6 and best == 7 and not self.ever_near.contains(section_key(sx, sy, sz)) {
+                        d = 7
+                    }
+                    if d < best {
+                        best = d
+                        to = some((sx, sy, sz))
+                    }
+                }
+            }
+        }
+        return to
+    }
+
+    /// Those of the same sections that are a village's center, `sectionsToVillage` 0, in the same
+    /// order.
+    pub fn centers_about(mut self, x: i32, y: i32, z: i32) -> List<(i32, i32, i32)> {
+        self.run_villages()
+        var out = List<(i32, i32, i32)>()
+        if self.centers_near(x, y, z, 2).is_empty() {
+            return out
+        }
+        for sz in (z - 2)..=(z + 2) {
+            for sy in (y - 2)..=(y + 2) {
+                for sx in (x - 2)..=(x + 2) {
+                    if self.centers.contains(section_key(sx, sy, sz)) {
+                        out.push((sx, sy, sz))
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /// `isCloseToVillage`: whether the section holding `pos` is within `sections` of a village's

@@ -77,7 +77,7 @@ If the server owner has set `plugin-resource-pack-url`, every address starts wit
 | `not_found` | The plugin has no pack by that name, or it isn't up yet |
 | `denied` | The address can't be known, because the server is behind Velocity forwarding or the client sent a host that isn't a plain name or IP address. The owner has to set `plugin-resource-pack-url` |
 
-The address holds the pack's SHA-1, so a changed pack gets a new address and a client never takes an old copy for the new one. An address isn't a secret. Anyone who has it can download the pack, so leave out what players mustn't see.
+The address holds the pack's SHA-1, so a changed pack gets a new address and a client never takes an old copy for the new one. A request with an HTTP `Range` gets that part of the pack. An address isn't a secret. Anyone who has it can download the pack, so leave out what players mustn't see.
 
 Calcite offers a published pack to nobody. The plugin decides who gets the address and how.
 

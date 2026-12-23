@@ -177,7 +177,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `protect_mining` | 22 | no | Veto player mining before a block is removed. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
 | `action_audit` | 23 | no | Inspect block entity and inventory data in action records and veto mining before simulation. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
 | `udp_listen` | 24 | no | Listen for live UDP datagrams and reply to recent peers. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
-| `mine_from_origin` | 25 | no | Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins. |
+| `mine_from_origin` | 25 | no | Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest, or as far as the operator set for the plugin. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins. |
 | `mining_observer` | 26 | no | Read bounded observations of mining and nearby block presentations. In strict mode, even trusted plugins need an explicit grant. |
 | `visibility_control` | 27 | no | Manage temporary stricter visibility for a local player. In strict mode, even trusted plugins need an explicit grant. |
 | `whole_world` | 28 | no | Reach every player, block and entity on the server from any call. The plugin's events, commands, tasks, messages and async results run in the `server` scope, on one thread while no region ticks. |

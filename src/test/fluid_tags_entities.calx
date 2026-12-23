@@ -1,0 +1,215 @@
+/// Checks that boats and dismounting read the fluid tags `minecraft:water` and
+/// `minecraft:lava`, as vanilla's `FluidState.is(FluidTags.WATER)` and
+/// `FluidState.is(FluidTags.LAVA)` do, rather than the fluid's type ID: a boat's status
+/// (`AbstractBoat.isUnderwater`, `checkInWater`, `getWaterLevelAbove`), a rider's dismount from
+/// a boat (`Level.isWaterAt` in `AbstractBoat.getDismountLocationForPassenger`), and a
+/// strider's dismount (`Strider.getDismountLocationForPassenger`).
+module test.fluid_tags_entities
+
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry, Tag as RegistryTag}
+import resources.identifier.{Identifier}
+import world.boat.{Boat}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.damage.{DamageTypes}
+import world.dismount.{boat_dismount, strider_dismount}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.movement.{MovementStates, Mover}
+import worldgen.facts.{Facts}
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: String) -> Registry {
+    var r = Registry.new(full(name), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn make_tag(r: Registry, name: str, members: List<str>) -> RegistryTag {
+    var values = List<i32>()
+    for member in members {
+        let id = r.id_named(String(member)) else panic("registry has no {member}")
+        values.push(id)
+    }
+    return RegistryTag { name: Identifier { namespace: String("minecraft"), path: String(name) }, values: values }
+}
+
+// Facts whose fluid tag `tag` has only `members`, replacing the built-in one.
+fn facts_with_fluid_tag(tag: str, members: List<str>) -> Facts {
+    let blocks = registry(5, "block")
+    var fluids = registry(2, "fluid")
+    fluids.tags.push(make_tag(fluids, tag, members))
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn state(f: Facts, name: str) -> u32 {
+    let block = f.block_named(String(name)) ?? panic("no {name}")
+    return f.default_state(block)
+}
+
+const WIDE: (f64, f64, f64, f64) = (-100.0, -100.0, 100.0, 100.0)
+
+// A world with stone at y < floor_y and the block `special` at `(sx, sy, sz)`, air elsewhere.
+struct OneBlock {
+    stone: u32
+    special: u32
+    sx: i32
+    sy: i32
+    sz: i32
+    floor_y: i32
+}
+
+impl CollisionBlocks for OneBlock {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if x == self.sx and y == self.sy and z == self.sz {
+            return some(self.special)
+        }
+        if y < self.floor_y {
+            return some(self.stone)
+        }
+        return some(0)
+    }
+}
+
+// A strider at 0.5, 1.0, 0.5 taking a rider off: the first candidate is the block at (0, 1, 1)
+// and, once that is skipped, the one at (1, 1, 1), on the stone floor at y 1.
+fn strider_from(f: Facts, special: u32) -> String {
+    let m = MovementStates.new(f)
+    let w = OneBlock { stone: state(f, "minecraft:stone"), special: special, sx: 0, sy: 1, sz: 1, floor_y: 1 }
+    return match strider_dismount(f, m, w, WIDE, 0.5, 0.5, 1.0, 2.7, 0.9f32, 0.0f32, 0.6f32, [1.8f32], Mover.empty()) {
+        some(((x, y, z), pose)) => "{x} {y} {z} {pose}",
+        none => String("none"),
+    }
+}
+
+// A boat at 0.5, 0.5 with its top at y 2, a rider getting off at the block (0, 1, 1), which is the
+// block below the one at its top there, on stone at y < 1.
+fn boat_from(f: Facts, special: u32) -> bool {
+    let m = MovementStates.new(f)
+    let w = OneBlock { stone: state(f, "minecraft:stone"), special: special, sx: 0, sy: 1, sz: 1, floor_y: 1 }
+    return boat_dismount(f, m, w, WIDE, 0.5, 0.5, 2.0, 1.375f32, 0.0f32, 0.6f32, [1.8f32], Mover.empty()) != none
+}
+
+// Whether a boat at 0.5, 1.0, 0.5 in the block `special` is under water, as `Boat.tick_status`
+// finds it.
+fn boat_under_water(f: Facts, special: u32) -> bool {
+    let m = MovementStates.new(f)
+    let w = OneBlock { stone: state(f, "minecraft:stone"), special: special, sx: 0, sy: 1, sz: 0, floor_y: -10000 }
+    var b = Boat.placed(1, 1i64, 0.5, 1.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    _ = b.tick_status(f, m, w)
+    return b.under_water()
+}
+
+// The fluid `fluid` below y 64, and air above it.
+struct Sea {
+    fluid: u32
+}
+
+impl CollisionBlocks for Sea {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = x + z
+        return some(if y < 64 { self.fluid } else { 0u32 })
+    }
+}
+
+impl Rain for Sea {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Gateways for Sea {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+}
+
+// Where a boat ends its tick that was in the air the tick before and now has its bottom at 63.3875,
+// under the top of the fluid `special`, 63 and 8/9, and its own top above it: set on it where it's
+// water to the boat, `getWaterLevelAbove`, else falling on.
+fn boat_come_down(f: Facts, special: u32) -> f64 {
+    let m = MovementStates.new(f)
+    let sea = Sea { fluid: special }
+    var b = Boat.placed(1, 1i64, 0.5, 66.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    _ = b.tick_status(f, m, sea)
+    b.body.y = 63.3875
+    _ = b.tick_status(f, m, sea)
+    var sounds = List<EntitySound>()
+    b.tick_rest(f, m, BodyFacts.new(f), DamageTypes.vanilla(), sea, false, none, mut sounds)
+    return b.body.y
+}
+
+// `#minecraft:lava` holds water and not lava: strider dismounting skips water, not lava.
+fn strider_lava_tag() {
+    let f = facts_with_fluid_tag("lava", ["water"])
+    let water = state(f, "minecraft:water")
+    let lava = state(f, "minecraft:lava")
+    check(strider_from(f, water) == "1.5 1.0 1.5 0", "strider dismounted into a fluid in #minecraft:lava")
+    check(strider_from(f, lava) == "0.5 1.0 1.5 0", "strider skipped a fluid not in #minecraft:lava")
+    println("strider: fluid tags")
+}
+
+// `#minecraft:water` holds lava and not water: a boat treats lava there as water and water not.
+fn boat_water_tag() {
+    let f = facts_with_fluid_tag("water", ["lava"])
+    let water = state(f, "minecraft:water")
+    let lava = state(f, "minecraft:lava")
+    check(boat_from(f, water), "boat dismount was refused over water not in #minecraft:water")
+    check(not boat_from(f, lava), "boat dismount was allowed over lava in #minecraft:water")
+    check(boat_under_water(f, lava), "boat in lava in #minecraft:water wasn't under water")
+    check(not boat_under_water(f, water), "boat in water not in #minecraft:water was under water")
+    let set = boat_come_down(f, lava)
+    if (set - (63.0 + 8.0 / 9.0 - 0.5625 + 0.101)).abs() >= 1.0e-6 {
+        panic("a boat come down on lava in #minecraft:water is at {set}")
+    }
+    let fell = boat_come_down(f, water)
+    if fell >= 63.3875 {
+        panic("a boat come down on water not in #minecraft:water is at {fell}")
+    }
+    println("boat: fluid tags")
+}
+
+pub fn main() {
+    strider_lava_tag()
+    boat_water_tag()
+    println("ok")
+}

@@ -41,6 +41,7 @@ Só uma reversão reinicia o servidor sozinha. Para o resto, use `/restart` quan
 
 - **Os outros plugins de que ele precisa** são instalados junto, em versões compatíveis entre si, e citados antes. Se não houver versões que sirvam para o seu servidor e sejam compatíveis entre si, nada é instalado.
 - **O que ele pede** é informado antes de o arquivo entrar. Em uma atualização, só é citado o que a sua versão não pedia.
+- **Uma versão que precisa de um Calcite mais recente** não é instalada. O servidor avisa e usa a versão mais nova que o seu Calcite aceita, se houver uma. Use `/update` para ter um Calcite mais recente.
 - **Com `require-trusted-plugins=true`**, o servidor avisa se o plugin não vai carregar até você colocá-lo em `trusted-plugins`, ou quais capacidades você precisa dar a ele. Veja [Plugins](configuration.md#plugins).
 
 Tudo vem da loja oficial. O servidor confere a assinatura da loja e o SHA-256 do arquivo antes de colocar um plugin, e não dá para pular isso. Se você configurou um [diretório de plugins](configuration.md#the-plugin-directory) próprio, `/plugin` não instala dele. Use `/update --plugins`.

@@ -778,6 +778,68 @@ fn positional_files(root: own String) {
     same(files.sync(nested_file), STATUS_OK, "sync file and its newly created parents")
     same(files.read_at(nested_file, 0, 2, mut bytes), STATUS_OK, "read synced nested file")
     check(bytes == [0u8, 5], String("nested file keeps the positional write"))
+
+    // Files are kept open between calls, and never past what their name stands for.
+    check(files.open_names() == [String("records"), String(nested_file)], String("the files used stay open"))
+    same(files.replace("records", [9u8, 8, 7]), STATUS_OK, "replace an open file")
+    bytes.clear()
+    same(files.read("records", mut bytes), STATUS_OK, "read after replace sees new contents")
+    check(bytes == [9u8, 8, 7], String("read after replace returned stale handle contents"))
+    same(files.write_at("records-moved", 0, [1u8]), STATUS_OK, "open the target of a rename")
+    same(files.rename("records", "records-moved"), STATUS_OK, "rename an open file onto another")
+    bytes.clear()
+    same(files.read("records-moved", mut bytes), STATUS_OK, "read moved file")
+    check(bytes == [9u8, 8, 7], String("moved file contents match"))
+    same(files.remove("records-moved"), STATUS_OK, "remove an open file")
+    same(files.read("records-moved", mut bytes), STATUS_NOT_FOUND, "removed file is not found")
+    other_spellings(mut files)
+
+    for i in 0..40usize {
+        same(files.write_at("lru-{i}.bin", 0, [u8.wrap(i)]), STATUS_OK, "lru write")
+    }
+    check(files.open_names().len() == 32 and files.open_names()[0] == "lru-8.bin", "the last 32 files used stay open: {files.open_names()}")
+    bytes.clear()
+    same(files.read("lru-8.bin", mut bytes), STATUS_OK, "read the file used longest ago")
+    same(files.write_at("lru-0.bin", 1, [40u8]), STATUS_OK, "write to a closed file")
+    check(not files.open_names().contains("lru-9.bin") and files.open_names()[30..] == [String("lru-8.bin"), String("lru-0.bin")], "a file used again stays open: {files.open_names()}")
+    bytes.clear()
+    same(files.sync("lru-0.bin"), STATUS_OK, "sync a file opened again")
+    check(read("{files.root}/lru-0.bin")! == [0u8, 40], String("a file closed in between keeps both writes"))
+
+    // A file that may only be read is, without being kept open.
+    let sealed = "{files.root}/sealed"
+    write(sealed, [1u8, 2, 3])!
+    set_mode(sealed, 0o400)!
+    bytes.clear()
+    same(files.read("sealed", mut bytes), STATUS_OK, "read a read-only file")
+    same(files.read_at("sealed", 1, 2, mut bytes), STATUS_OK, "read part of a read-only file")
+    check(bytes == [1u8, 2, 3, 2, 3], String("a read-only file's contents"))
+    set_mode(sealed, 0o600)!
+}
+
+// Where the file system takes two spellings for one file, as Windows does two cases, a write by
+// either still goes to the file there after the other's was replaced, removed or moved. Where it
+// takes them for two files, the write goes to its own.
+fn other_spellings(files: mut StorageFiles) {
+    for (name, other) in [("spelled", "SPELLED"), ("caf\u{e9}", "cafe\u{301}")] {
+        let path = "{files.root}/{name}"
+        for step in ["replace", "remove", "rename"] {
+            check(files.write_at(name, 0, [1u8]) == STATUS_OK, "write before a {step}")
+            check(files.replace(other, [2u8]) == STATUS_OK, "write by the other name before a {step}")
+            check(not files.open_names().contains(String(name)), "{name} is still open after {other} was replaced")
+            if step != "replace" {
+                check(files.write_at(name, 0, [3u8]) == STATUS_OK, "open {name} before a {step}")
+                let status = if step == "remove" { files.remove(other) } else { files.rename(other, "spelled-moved") }
+                check(status == STATUS_OK, "{step} by the other name")
+                check(not files.open_names().contains(String(name)), "{name} is still open after a {step} of {other}")
+            }
+            check(files.write_at(name, 0, [4u8]) == STATUS_OK, "write after a {step}")
+            check(read(path)! == [4u8], "a write to {name} after a {step} of {other} went elsewhere")
+            check(files.remove(name) == STATUS_OK, "clear {name}")
+            if exists("{files.root}/{other}") { check(files.remove(other) == STATUS_OK, "clear {other}") }
+        }
+        check(read("{files.root}/spelled-moved")! != [4u8], String("the moved file has a write meant for another"))
+    }
 }
 
 pub fn main() {
