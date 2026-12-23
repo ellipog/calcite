@@ -780,7 +780,7 @@ typedef struct CalciteV1BlockLook {
     float temperature;
     float downfall;
     uint32_t stands;
-    uint32_t reserved;
+    uint32_t working;
 } CalciteV1BlockLook;
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockLook) == 48, "CalciteV1BlockLook is 48 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, biome) == 0, "CalciteV1BlockLook.biome is at 0");
@@ -793,7 +793,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, direct_power) == 28, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, temperature) == 32, "CalciteV1BlockLook.temperature is at 32");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, downfall) == 36, "CalciteV1BlockLook.downfall is at 36");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, stands) == 40, "CalciteV1BlockLook.stands is at 40");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, reserved) == 44, "CalciteV1BlockLook.reserved is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, working) == 44, "CalciteV1BlockLook.working is at 44");
 
 /* The chunk stage a worldgen invocation works on. */
 typedef struct CalciteV1StageInfo {

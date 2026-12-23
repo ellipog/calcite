@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen, i den här regionen. |
-| `act` | `bytes` | En NBT-compound vars `act` säger vad. `break` slår sönder blocket med föremålet `tool`, som kan utelämnas, och lämnar kvar vätskan det höll: med det blocket släpper för verktyget om `drop` är 1, dess partiklar och ljud om `effect` är det, och dess erfarenhet om `experience` är det. `meal` använder benmjöl på sidan `face`: 0 ner, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster. `tick`, `random_tick` och `fluid_tick` tickar det. `data` ger blockentiteten all data i `data` i stället för den den har. `event` visar nivåhändelsen `event` där, med `data` till den, eller med låten på skivan `record`. `biome` ger det biomet vars registerpost är `biome`. |
+| `act` | `bytes` | En NBT-compound vars `act` säger vad. `break` slår sönder blocket med föremålet `tool`, som kan utelämnas, och lämnar kvar vätskan det höll: med det blocket släpper för verktyget om `drop` är 1, dess partiklar och ljud om `effect` är det, och dess erfarenhet om `experience` är det. `meal` använder benmjöl på sidan `face`: 0 ner, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster. `tick`, `random_tick` och `fluid_tick` tickar det. `data` ger blockentiteten all data i `data` i stället för den den har. `event` visar nivåhändelsen `event` där, med `data` till den, eller med låten på skivan `record`. `biome` ger det biomet vars registerpost är `biome`. `lid` håller locket på en kista, tunna eller shulkerlåda öppet om `open` är 1, som om en spelare till hade den öppen, och släpper det om det är 0. |
 
 Returnerar 0 vid framgång.
 

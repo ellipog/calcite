@@ -777,7 +777,7 @@ What a block is like where it is, besides its state. 48 bytes, aligned to 8.
 | `temperature` | `f32` | 32 | How warm it is there, which falls with height. |
 | `downfall` | `f32` | 36 | How wet the biome is. |
 | `stands` | `u32` | 40 | 1 if the state asked about can stay there, or else 0. |
-| `reserved` | `u32` | 44 | Zero. |
+| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. 0 for any other block. |
 
 ### StageInfo
 

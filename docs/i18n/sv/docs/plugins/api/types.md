@@ -777,7 +777,7 @@ Hur ett block är där det står, förutom sitt tillstånd. 48 byte, justerat ti
 | `temperature` | `f32` | 32 | Hur varmt det är där. Det blir kallare med höjden. |
 | `downfall` | `f32` | 36 | Hur vått biomet är. |
 | `stands` | `u32` | 40 | 1 om tillståndet det frågades om kan stå där, annars 0. |
-| `reserved` | `u32` | 44 | Noll. |
+| `working` | `u32` | 44 | För en behållare med lock, hur många spelare som har den öppen, och 65536 till medan ett plugin håller den öppen. För en flödare, 1 medan den är aktiv. 0 för alla andra block. |
 
 ### StageInfo
 

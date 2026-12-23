@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
-| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`break` 用物品 `tool`（可省略）破坏方块，并留下它所含的流体：`drop` 为 1 时按该工具掉落物品，`effect` 为 1 时有粒子和声音，`experience` 为 1 时掉落经验。`meal` 对 `face` 面使用骨粉：0 下、1 上、2 北、3 南、4 西、5 东。`tick`、`random_tick` 和 `fluid_tick` 使其进行一次刻。`data` 用 `data` 中的全部数据替换方块实体现有的数据。`event` 在该处显示世界事件 `event`，并以 `data` 或音乐唱片 `record` 的曲目作为其数据。`biome` 把它设为注册表条目为 `biome` 的生物群系。 |
+| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`break` 用物品 `tool`（可省略）破坏方块，并留下它所含的流体：`drop` 为 1 时按该工具掉落物品，`effect` 为 1 时有粒子和声音，`experience` 为 1 时掉落经验。`meal` 对 `face` 面使用骨粉：0 下、1 上、2 北、3 南、4 西、5 东。`tick`、`random_tick` 和 `fluid_tick` 使其进行一次刻。`data` 用 `data` 中的全部数据替换方块实体现有的数据。`event` 在该处显示世界事件 `event`，并以 `data` 或音乐唱片 `record` 的曲目作为其数据。`biome` 把它设为注册表条目为 `biome` 的生物群系。`lid` 在 `open` 为 1 时使箱子、木桶或潜影盒的盖子保持打开，如同又有一名玩家打开了它，为 0 时则放开。 |
 
 成功时返回 0。
 

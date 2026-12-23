@@ -777,7 +777,7 @@ Como é um bloco onde ele está, além do estado. 48 bytes, com alinhamento de 8
 | `temperature` | `f32` | 32 | A temperatura ali, que cai com a altura. |
 | `downfall` | `f32` | 36 | O quanto o bioma é úmido. |
 | `stands` | `u32` | 40 | 1 se o estado perguntado pode ficar ali; senão, 0. |
-| `reserved` | `u32` | 44 | Zero. |
+| `working` | `u32` | 44 | Para um recipiente com tampa, quantos jogadores estão com ele aberto, e mais 65536 enquanto um plugin o mantém aberto. Para um canalizador, 1 enquanto está ativo. 0 para qualquer outro bloco. |
 
 ### StageInfo
 
