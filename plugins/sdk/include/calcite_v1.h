@@ -761,6 +761,33 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, biomes) == 16384, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, non_air) == 16640, "CalciteV1ChunkSection.non_air is at 16640");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ChunkSection, reserved) == 16644, "CalciteV1ChunkSection.reserved is at 16644");
 
+/* What a block is like where it is, besides its state. */
+typedef struct CalciteV1BlockLook {
+    uint64_t biome;
+    int32_t light;
+    int32_t sky_light;
+    int32_t block_light;
+    uint32_t power;
+    uint32_t around;
+    int32_t direct_power;
+    float temperature;
+    float downfall;
+    uint32_t stands;
+    uint32_t reserved;
+} CalciteV1BlockLook;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockLook) == 48, "CalciteV1BlockLook is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, biome) == 0, "CalciteV1BlockLook.biome is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, light) == 8, "CalciteV1BlockLook.light is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, sky_light) == 12, "CalciteV1BlockLook.sky_light is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, block_light) == 16, "CalciteV1BlockLook.block_light is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, power) == 20, "CalciteV1BlockLook.power is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, around) == 24, "CalciteV1BlockLook.around is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, direct_power) == 28, "CalciteV1BlockLook.direct_power is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, temperature) == 32, "CalciteV1BlockLook.temperature is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, downfall) == 36, "CalciteV1BlockLook.downfall is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, stands) == 40, "CalciteV1BlockLook.stands is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, reserved) == 44, "CalciteV1BlockLook.reserved is at 44");
+
 /* The chunk stage a worldgen invocation works on. */
 typedef struct CalciteV1StageInfo {
     uint64_t world;
@@ -1630,7 +1657,17 @@ typedef struct CalciteHostV1 {
     int32_t (*world_entities)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*entity_act)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_355[45];
+    void* reserved_355[25];
+    int32_t (*block_table)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_facts)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+    int32_t (*block_drops)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_change)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+    int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_389[11];
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -3253,6 +3290,56 @@ CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint
  * which only looks. The entities guide lists what each needs. (ID 354)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+/* Every block with its states and their properties, to read once: with it a plugin can work with
+ * state numbers itself. A state's number is its block's first one plus, for each property, its
+ * value's place times the number of states the properties after it make. (ID 380)
+ */
+CALCITE_V1_IMPORT("block_table") int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* What every block state is like, wherever it is, to read once. (ID 381) */
+CALCITE_V1_IMPORT("block_facts") int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The biome, the light, the redstone signals and the climate of a block, and whether a state could
+ * stay there. It's as the world is while the call runs, so what the call did to blocks isn't in
+ * it. Returns what `block_get` does where it can't read the block, and above and below the world
+ * too. (ID 382)
+ */
+CALCITE_V1_IMPORT("block_look") int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* Does something to a block as the game does it, when the step that made the call ends, in turn
+ * with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something
+ * else than what's here. (ID 383)
+ */
+CALCITE_V1_IMPORT("block_act") int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+/* What a block would drop if it were broken, without breaking it. What's left to chance is drawn
+ * anew each time. Returns what `block_get` does where it can't read the block, `budget_exceeded`
+ * for more than fits, and `bad_argument` for a state that isn't one. (ID 384)
+ */
+CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads one part of a loaded world, with what this call and those before it did to it counted in.
+ * `time` has `time`, its clock's ticks, or 0 without one, `game_time`, `fixed` where the day
+ * stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has
+ * `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder`
+ * still last. `rules` has the server's game rules, a flag as a byte. `settings` has `seed`,
+ * `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`,
+ * `ambient_light`, `sky_light`, `ceiling`, `flat` and `weather`, which is 1 where it can rain.
+ * `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in
+ * ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it
+ * at, where the world was given none. `chunks` has the chunks that are `loaded` and those that are
+ * `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part. (ID
+ * 385)
+ */
+CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+/* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
+ * has it at once. Returns `not_found` for a game rule there isn't, `unsupported` for a clock or
+ * weather the world hasn't, and `bad_argument` for anything else that can't be. (ID 386)
+ */
+CALCITE_V1_IMPORT("world_change") int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
+/* What a feature, as a tree, would set at a place, without setting it. It comes out another way
+ * each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where
+ * it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one
+ * with more blocks than fit. (ID 387)
+ */
+CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+/* What a chunk is like as it stands, without loading it. (ID 388) */
+CALCITE_V1_IMPORT("chunk_look") int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */

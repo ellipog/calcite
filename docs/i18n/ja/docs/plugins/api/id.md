@@ -119,3 +119,31 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, uint32_t registry, const uint8_t* t
 | `tag` | `str` | `minecraft:logs`のようなタグ。`#`は付けません。 |
 
 結果: `bytes`. タグの順に並んだ、それぞれのIDのNBTリスト。
+
+## block_table
+
+すべてのブロックとその状態とプロパティ。一度だけ読めば、プラグインは状態の番号を自分で扱えます。状態の番号は、ブロックの最初の番号に、プロパティごとに、値の位置とその後のプロパティが作る状態の数の積を足したものです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. NBTコンパウンド。ブロックごとにID順で、`blocks`は名前、整数配列`first`と`default`は最初の状態とデフォルトの状態、`class`はバニラでのJavaクラスの`classes`内の位置、1つ多い`starts`は整数配列`of`の中でプロパティが始まる位置です。`of`には`properties`内の位置が入り、`properties`は`name`と`values`を持つコンパウンドのリストです。`states`は状態の総数です。
+
+## block_facts
+
+置かれた場所に関係なく、それぞれのブロック状態がどのようなものか。一度だけ読みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. NBTコンパウンド。状態ごとに、バイト配列`light`、`map_color`、`sound`(`sounds`内の位置)、整数配列`shape`(`shapes`内の位置)、整数配列`flags`。ブロックごとに、`hardness`、`resistance`、`push_reaction`(0 通常、1 壊れる、2 動かない、3 無視、4 押すだけ)、`item`。形は箱ごとの最小と最大の角のリストで、箱1つにつき数字6つです。フラグは、1 固体、2 置き換え可能、4 当たり判定なし、8 立方体全体の当たり判定、16 液体、32 溶岩で燃える、64 レッドストーンを伝える、128 ランダムティック、256 隣の面を隠せる、512 液体を含む、1024 ブロックエンティティを持つ、2048 正しい道具でないと何も落とさない、4096 窒息させるかを自分で決める、8192 窒息させる。ビット14からは6ビットずつ、下、上、北、南、西、東の面が、全体を支えるもの、中央を支えるもの、硬いものを支えるものの順です。
