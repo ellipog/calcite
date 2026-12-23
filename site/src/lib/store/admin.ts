@@ -13,6 +13,8 @@ export type Named = Account & { login?: string; verified?: boolean };
 
 export interface Session {
 	account: Account;
+	/** The GitHub login the account last signed in with, when the directory has one. */
+	login?: string | null;
 	form_token: string;
 	admin: boolean;
 	verified?: boolean;

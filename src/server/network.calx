@@ -213,7 +213,7 @@ import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGa
 import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BARRIER, STEP_BE_END, STEP_BE_START, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CONNECTIONS, STEP_CONSOLE, STEP_DEBUG_VIEWS, STEP_DRAGON, STEP_ENCODED, STEP_ENTITIES_WAIT, STEP_ENTITY_CHANGES, STEP_ENTITY_CHUNKS, STEP_ENTITY_END, STEP_ENTITY_LOOP, STEP_ENTITY_START, STEP_FISHING_HOOKS, STEP_FLUSH, STEP_FORWARD_TERRAIN, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LAY_OUT, STEP_LEVEL_EVENTS, STEP_LEVEL_SETUP, STEP_LISTENERS, STEP_LOCATES, STEP_PLAYER_LIST, STEP_PLAYER_TICKS, STEP_PLUGIN_BARRIER, STEP_PLUGIN_REQUESTS, STEP_PLUGIN_TURNS, STEP_PREGEN, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, STEP_TICK_START, ServerSnapshot, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
-import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, format_version_line_in, format_health_xray_in, format_mspt_xray_in, format_xray_lines_in, parse_start_options_in, parse_stop_options_in}
+import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, format_version_line_in, format_health_xray_in, format_mspt_xray_in, OverloadCause, format_xray_lines_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, Owners, Regions, WholeTick}
 import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan, barrier_order}
@@ -336,7 +336,7 @@ import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
-import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
+import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
 import world.drops.{award_experience, checked_roll, clone_with_block_entity, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
@@ -6595,6 +6595,27 @@ fn entity_chunk_unread(es: LevelEntities, k: i64) -> bool {
     return es.loads.get(k) != some(true) and not es.unreadable.contains(k) and entity_chunk_holds(es, k)
 }
 
+// What a pregen made in the chunk at `k`, taken: its structures' entities, then its mobs, as vanilla's
+// chunk has them.
+fn take_made(es: mut LevelEntities, k: i64) -> List<Tag> {
+    var made = es.pregen_structures.remove(k) ?? List<Tag>()
+    if let mobs = es.generated.remove(k) { made.extend(mobs) }
+    return made
+}
+
+// The chunks with something a pregen made that wait for their own entities to be read, or have been read,
+// before it's saved with them (CAL-2913).
+fn made_and_asked(es: LevelEntities) -> List<i64> {
+    var out = List<i64>()
+    for (k, _) in es.pregen_structures {
+        if es.loads.contains(k) { out.push(k) }
+    }
+    for (k, _) in es.generated {
+        if es.loads.contains(k) and not es.pregen_structures.contains(k) { out.push(k) }
+    }
+    return out
+}
+
 impl LevelEntities {
     // The players the owner `k`'s turns are given, `now` where its own are.
     fn owner_players(mut self, k: usize, now: List<Follower>) -> List<Follower> {
@@ -8677,7 +8698,6 @@ struct CommandResult {
 
 // Every command, and the entity types a selector may name (CAL-165).
 struct CommandSet {
-    vanilla_types: Registry
     original: List<DispatchNode>? = none
     tree: Tree
     types: Registry
@@ -9805,6 +9825,9 @@ pub struct Network {
     queued: Deque<Queued> = Deque<Queued>()
     // Every command, made the first time one's read (CAL-165).
     commands: CommandSet? = none
+    // Vanilla's entity types, made the first time one's summoned. Apart from `commands`, which a
+    // reload lets go of till a command's read, as a plugin spawns entities without one (CAL-2924).
+    summon_types: Registry? = none
     // Whether the commands' feature check couldn't be made, and isn't tried again, `feature_check`.
     no_feature_check: bool = false
     // The dry run under way, where one is (CAL-1685).
@@ -12047,7 +12070,8 @@ impl Network {
     }
 
     // Whether an entity's in a chunk of the level `d` that can't be saved, as its own entities aren't read
-    // yet, which are asked for where nobody has, as `/tp` can put an entity in any chunk (CAL-1902).
+    // yet, which are asked for where nobody has, as `/tp` can put an entity in any chunk (CAL-1902); or what a
+    // pregen made waits for them (CAL-2913).
     fn unread_chunks_asked(mut self, d: usize) -> bool {
         if d >= self.entities.len() { return false }
         let es = self.take_entities(d)
@@ -12056,9 +12080,10 @@ impl Network {
             if entity_chunk_unread(es, pos.pack()) { unread.push(pos) }
         }
         let to_ask = unread.filter(|pos| not es.loads.contains(pos.pack()))
+        let made_waits = made_and_asked(es).any(|k| es.loads.get(k) == some(false) and not es.unreadable.contains(k))
         self.put_entities(d, es)
         for pos in to_ask { self.ask_entities(d, pos) }
-        return not unread.is_empty()
+        return made_waits or not unread.is_empty()
     }
 
     // Whether an entity came into a chunk of the level `d` since the last batch whose own entities are asked
@@ -15426,11 +15451,7 @@ impl Network {
         self.rpc_notify("server/saving", none)
         // Each store whose last flush fails from here keeps the journal (CAL-1882).
         self.journal_unflushed = List<(String, String)>()
-        if self.journal_every > 0 {
-            self.journal_now()
-            self.wait_saves()
-            self.prune_journal_unloaded()
-        }
+        self.journal_last()
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()
             self.logs.push(Entry.info("Saving chunks for level 'ServerLevel[{self.level_name}]'/{id}").calcite(Look.Quiet))
@@ -16254,6 +16275,16 @@ impl Network {
         }
     }
 
+    // A stopping server's last journal batch, before its stores are closed, with the saves a store
+    // kept in memory alone while its provider refused them (CAL-2828).
+    fn journal_last(mut self) {
+        if self.journal_every <= 0 { return }
+        self.journal_now()
+        if let s = mut self.saving { s.settle_providers() }
+        self.wait_saves()
+        self.prune_journal_unloaded()
+    }
+
     /// Number of chunk snapshots currently staged across dimensions waiting for the next atomic
     /// rescue-journal commit (CAL-1761).
     pub fn journal_staged_chunks(self) -> usize {
@@ -16772,10 +16803,8 @@ impl Network {
                             if es.kept.contains(id) {
                                 items.push(DeferredEntityItem.Ready(es.kept[id].copy()))
                             }
-                        } else if es.list.saved_by_itself(id) {
-                            if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) and not es.list.one_player_rides(id) {
-                                items.push(es.list.journal_deferred_item(id))
-                            }
+                        } else if let item = es.list.journal_deferred_item(id) {
+                            items.push(item)
                         }
                     }
                     if not items.is_empty() {
@@ -17957,7 +17986,7 @@ impl Network {
         for es_opt in mut self.entities {
             if let es_bx = mut es_opt {
                 if let es = mut es_bx.value {
-                    es.waypoints.value.begin_tick()
+                    es.waypoints.value.check = es.list.check_entities
                 }
             }
         }
@@ -19959,7 +19988,7 @@ impl PeerLookup for Network {
         if c.player.dim != dim {
             return none
         }
-        return some(PeerView { x: c.player.x, y: c.player.y, z: c.player.z, center_x: c.player.center_x, center_z: c.player.center_z, view: c.player.view })
+        return some(peer_view_of(c))
     }
 
     fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)? {
@@ -25153,6 +25182,14 @@ impl Network {
         self.note_player_tracking(con)
         self.expand_waypoint_bounds(d, con)
         if not con.player.based or con.player.removed or not self.world.locator_bar {
+            // The others' looks still go by where they are.
+            if d < self.entities.len() {
+                if let cx_eb = mut self.entities[d] {
+                    if let es = mut cx_eb.value {
+                        es.waypoints.value.stands_at(con.player.entity_id, peer_view_of(con))
+                    }
+                }
+            }
             return false
         }
         let block_dist = (now_bx - was_bx).abs() + (now_by - was_by).abs() + (now_bz - was_bz).abs()
@@ -25244,7 +25281,7 @@ impl Network {
                                     (u, st, col)
                                 },
                             }
-                            let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                            let me_view = peer_view_of(con)
                             var es_bx = self.take_entities_box(d)
                             var batches = List<ToldBatch>()
                             var done = false
@@ -25265,7 +25302,7 @@ impl Network {
                             some(p) => (p.id.most, p.id.least),
                             none => (0i64, 0i64),
                         }
-                        let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                        let me_view = peer_view_of(con)
                         var es_bx = self.take_entities_box(d)
                         var batches = List<ToldBatch>()
                         var done = false
@@ -25335,7 +25372,7 @@ impl Network {
                 return
             }
             if can_fast and self.all_default_waypoints(d, con) {
-                let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                let me_view = peer_view_of(con)
                 var es_bx = self.take_entities_box(d)
                 var batches = List<ToldBatch>()
                 var done = false
@@ -29150,6 +29187,12 @@ impl Network {
             }
         }
         return total
+    }
+
+    pub fn anything_rides_for_test(self, d: usize) -> bool {
+        let bx = self.entities[d] else return false
+        let es = bx.value else return false
+        return es.list.has_any_riders()
     }
 
     pub fn entity_region_count_for_test(self, d: usize) -> usize {
@@ -51780,6 +51823,13 @@ impl Network {
         if self.items != none {
             return true
         }
+        // Lent out, as to a level while its blocks tick: the same ones, as those made anew would be
+        // let go of when these come back (CAL-2873).
+        let lent = self.packet_items.copy()
+        if lent != none {
+            self.items = lent
+            return true
+        }
         let shared = match self.world.registries {
             some(r) => r.copy(),
             none => return false,
@@ -52709,9 +52759,7 @@ impl Network {
         if con.player.dim < self.entities.len() {
             if let cx_eb_39402 = mut self.entities[con.player.dim] {
                 if let es = mut cx_eb_39402.value {
-                    let pcx = i32.saturate(con.player.x.floor()) >> 4
-                    let pcz = i32.saturate(con.player.z.floor()) >> 4
-                    es.waypoints.value.invalidate_receiver_view(con.player.entity_id, old_view != view, center.x, center.z, view, pcx, pcz)
+                    es.waypoints.value.invalidate_receiver_view(con.player.entity_id, old_view != view, peer_view_of(con))
                 }
             }
         }
@@ -56446,6 +56494,24 @@ impl Network {
         return out
     }
 
+    // Read only blocks already present. A missing block or a possible portal needs the
+    // normal preview, which resolves destinations before the entity moves.
+    fn clear_throw(self, d: usize, list: Entities, row: usize, id: i32, f: Facts, t: BodyFacts) -> bool {
+        // The full path first makes entities of the compact falling blocks, so a throw meets them in
+        // the order they came.
+        if list.has_compact_falling() { return false }
+        let b = list.thrown_sweep(row, id) else return false
+        for y in i32.saturate(b.min_y.floor())..=i32.saturate(b.max_y.floor()) {
+            for z in i32.saturate(b.min_z.floor())..=i32.saturate(b.max_z.floor()) {
+                for x in i32.saturate(b.min_x.floor())..=i32.saturate(b.max_x.floor()) {
+                    let state = self.levels[d].state_here(x, y, z) else return false
+                    if t.inside.is_portal(f.block(state)) { return false }
+                }
+            }
+        }
+        return true
+    }
+
     // Hoisted fast entity-tick loop extracted into its own stack frame so its locals are popped
     // before `tick_one` or `finish_tick_one` runs on the deepest Windows call paths.
     fn tick_items_fast(mut self, d: usize, before: u64, f: Facts, min_y: i32, fast: bool, players: List<Follower>) -> (bool, bool, i32?, List<EntitySound>, List<GhastSync>) {
@@ -56674,7 +56740,7 @@ impl Network {
                 var p_ent_info: (i32, i32, i32)? = none
                 var p_ent_t0: u64 = 0
                 if let (id, slow, ekind, ecx, ecz, row_idx) = fast_es.list.skip_and_peek_fast(before, self.levels[d], players, self.profiler.active, codecs) {
-                    if slow or (trips_here and fast_es.list.may_enter_portal(id)) {
+                    if (trips_here and fast_es.list.may_enter_portal(id)) or (slow and not self.clear_throw(d, fast_es.list, row_idx, id, f, t)) {
                         yielded_for_slow = true
                         break
                     }
@@ -90448,22 +90514,26 @@ impl Network {
         }
     }
 
-    // Flushes `es.pregen_structures` and `es.generated` entries whose chunks unloaded before
+    // Has `es.pregen_structures` and `es.generated` entries saved whose chunks unloaded before
     // `entity_visibility` processed `FullChange.Came` (e.g. fast pregen refill unloading a newly
-    // spawned chunk immediately), saving `[structures..., generated...]` in ProtoChunk order to
-    // `entities/` and freeing the NBT tags (CAL-593). Called from pregen so normal gameplay keeps
+    // spawned chunk immediately), as `[structures..., generated...]` in ProtoChunk order, and their NBT
+    // tags freed (CAL-593). Called from pregen so normal gameplay keeps
     // Vanilla's exact `postLoadProtoChunk` promotion behavior.
+    //
+    // An entity can be in such a chunk, or saved in it, from before it was made, as `/tp` puts one in any
+    // chunk. So its entities are read first, as those of a chunk that comes to be full are, and it's
+    // unloaded once they're in, saved with what the pregen made and what was there (CAL-2913).
     pub fn flush_unloaded_generated(mut self, d: usize) {
         self.flush_generated_entities(d, false)
     }
 
     fn flush_generated_entities(mut self, d: usize, include_loaded: bool) {
-        if d >= self.entities.len() or d >= self.levels.len() or self.link.replaying() {
+        if d >= self.entities.len() or d >= self.levels.len() {
             return
         }
         if let cx_eb_71947 = self.entities[d] {
             let es_ref = cx_eb_71947.value else panic("empty es")
-            if (es_ref.generated.is_empty() and es_ref.pregen_structures.is_empty()) or es_ref.jobs == none {
+            if (es_ref.generated.is_empty() and es_ref.pregen_structures.is_empty()) or (es_ref.jobs == none and not self.entities_logged) {
                 return
             }
         } else {
@@ -90471,42 +90541,23 @@ impl Network {
         }
         var es = self.take_entities(d)
         var gone = List<i64>()
-        var seen = OpenHashSet<i64>()
         for (k, _) in es.pregen_structures {
-            if (include_loaded or not self.levels[d].has_column(k)) and not es.visible.contains(k) and not es.loads.contains(k) {
-                seen.insert(k)
+            if (include_loaded or not self.levels[d].has_column(k)) and not es.visible.contains(k) {
                 gone.push(k)
             }
         }
         for (k, _) in es.generated {
-            if not seen.contains(k) and (include_loaded or not self.levels[d].has_column(k)) and not es.visible.contains(k) and not es.loads.contains(k) {
+            if not es.pregen_structures.contains(k) and (include_loaded or not self.levels[d].has_column(k)) and not es.visible.contains(k) {
                 gone.push(k)
             }
         }
-        if not gone.is_empty() {
-            if let held = es.jobs.take() {
-                var j = held
-                j.begin_write_group()
-                for k in gone {
-                    var tags = es.pregen_structures.remove(k) ?? List<Tag>()
-                    if let mobs = es.generated.remove(k) {
-                        if tags.is_empty() {
-                            tags = mobs
-                        } else {
-                            tags.extend(mobs)
-                        }
-                    }
-                    if not tags.is_empty() {
-                        let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
-                        es.empty.remove(k)
-                        j.write_at(pos, write_entities(pos, some(tags)), u64.wrap(self.world.game_time))
-                    }
-                }
-                j.end_write_group()
-                es.jobs = some(j)
-            }
+        var to_ask = List<ChunkPos>()
+        for k in gone {
+            es.to_unload.insert(k)
+            if not es.loads.contains(k) { to_ask.push(chunk_at(k)) }
         }
         self.put_entities(d, es)
+        if not to_ask.is_empty() { self.ask_hidden_batch(d, to_ask) }
     }
 
     fn prepare_world_save(mut self, close_tickets: bool) {
@@ -90970,7 +91021,8 @@ impl Network {
     // to have none. A chunk whose entities are asked for can't be saved yet, nor one with entities
     // whose entities weren't read, which are asked for. Those saved, by ID, or `none` if it wasn't:
     // what rides something is saved with it, not by itself, `shouldBeSaved`, and goes with it,
-    // before it, as `getPassengersAndSelf` has them (D708).
+    // before it, as `getPassengersAndSelf` has them (D708). What a pregen made in it comes first, as
+    // vanilla's chunk adds that before its saved entities come in (CAL-2913).
     fn store_entity_chunk_in(self, es: mut LevelEntities, k: i64, unloading: bool = false) -> (List<i32>?, ChunkPos?) {
         let fresh = not es.loads.contains(k)
         if not fresh and not es.loads[k] {
@@ -90979,7 +91031,8 @@ impl Network {
         let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
         let found = es.list.in_chunk(pos)
         var ids = List<i32>()
-        var tags = List<Tag>()
+        var tags = if fresh { List<Tag>() } else { take_made(mut es, k) }
+        let made = not tags.is_empty()
         var counted = 0
         for id in found {
             if id < 0 {
@@ -91005,7 +91058,7 @@ impl Network {
         let shared = es.shared_checkpoint
         let tick = u64.wrap(self.world.game_time)
         let entity_tick = tick.max(self.journal_entity_tick ?? tick)
-        if counted == 0 {
+        if counted == 0 and not made {
             if not fresh {
                 if (unloading or (shared and not es.empty.contains(k))) and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none, 0u64))
@@ -91027,16 +91080,19 @@ impl Network {
         if fresh {
             return (none, some(pos))
         }
+        // What a pregen made, alone in a chunk with nothing saved before, moved from nowhere, so it needn't
+        // wait for the journal's batch, nor take a place in it from a chunk that has to.
+        let alone = counted == 0 and es.empty.contains(k) and not es.journal_unloaded.contains(k) and not es.journal_reloaded.contains(k)
         es.empty.remove(k)
         let encoded = write_entities(pos, some(tags))
-        if (unloading or shared) and self.journal_every > 0 {
+        if (shared or (unloading and not alone)) and self.journal_every > 0 {
             es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
             cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
         }
         if not shared {
             if let held = es.jobs.take() {
                 var jobs = held
-                jobs.write_gated(pos, encoded, entity_tick, need_seq)
+                jobs.write_gated(pos, encoded, entity_tick, if alone { 0u64 } else { need_seq })
                 es.jobs = some(jobs)
             }
         }
@@ -91152,6 +91208,12 @@ impl Network {
                 chunks.push(k)
             }
         }
+        for k in made_and_asked(es) {
+            if not seen.contains(k) {
+                seen.insert(k)
+                chunks.push(k)
+            }
+        }
         self.put_entities(d, es)
         // Phase 1: finish all prerequisite reads before publishing any write so a move whose
         // destination chunk is still fresh cannot publish the source clear alone.
@@ -91259,7 +91321,9 @@ impl Network {
         if let jobs = after.jobs {
             away = jobs.reads_away()
         }
-        if away == 0 {
+        // Several reads can come back at once, and each is saved as it's taken in, so not before the last is
+        // (CAL-2913).
+        if away == 0 and after.reading == 0 {
             after.closed = true
             if let held = after.jobs.take() {
                 var jobs = held
@@ -99056,7 +99120,12 @@ impl Network {
                     body.value.body.reset_fall()
                 }
                 let entered = i.state
-                touched.push((body.value.touch(f, i, mut c), entered, i))
+                let met = if let t = self.item_facts {
+                    body.value.touch(f, t.inside, i, mut c)
+                } else {
+                    touch_block(f, i, mut c, true, false, body.value.body.on_ground, body.value.body.y)
+                }
+                touched.push((met, entered, i))
             }
             if i.fluid {
                 c.advance(i.step)
@@ -123424,7 +123493,7 @@ impl Network {
                     t.blocks = some(Shared(BlockNames { states: states, entities: entities, tags: tags }))
                 }
             }
-            self.commands = some(CommandSet { tree: t, types: self.selector_types(), vanilla_types: entity_types() })
+            self.commands = some(CommandSet { tree: t, types: self.selector_types() })
         }
         let unchecked = match self.commands {
             some(set) => set.tree.features == none,
@@ -124159,7 +124228,7 @@ impl Network {
         self.cached_watery = none
         self.cached_tnt_block = none
         self.cached_falling_block = none
-        if self.items != none {
+        if self.items != none or self.packet_items != none {
             let items = codecs_of(registries.copy(), self.lang)
             self.install_item_codecs(items)
         }
@@ -125760,6 +125829,14 @@ impl Network {
             xray: self.xray_report(Locale.En),
             run: self.run_facts(),
         }
+    }
+
+    /// Why the server fell behind over its last `ticks` ticks, or between two where that's 0, for the
+    /// overload warning (CAL-2929).
+    pub fn overload_cause(self, ticks: u64) -> OverloadCause {
+        var chunks: usize = 0
+        for level in self.levels { chunks += level.chunk_count().0 }
+        return OverloadCause { between: ticks == 0, slowest: self.profiler.slowest_part(usize.wrap(ticks)), chunks: chunks, rss: unsafe { process_memory() } }
     }
 
     // `/tps` command (CAL-1546).
@@ -139176,10 +139253,8 @@ impl Network {
     // ID; with `quiet`, as `execute summon` summons it, `createEntity`, no one's told (CAL-165).
     fn summon_command(mut self, source: Source, kind: own Identifier, at: own Coordinates?, nbt: own Tag?, quiet: bool) -> i32 ! Failure {
         let name = kind.to_string()
-        var type_id: i32? = none
-        if let set = self.commands {
-            type_id = set.vanilla_types.id(kind)
-        }
+        if self.summon_types == none { self.summon_types = some(entity_types()) }
+        let type_id = self.summon_types!.id(kind)
         // A plugin's type is summoned where it says it may be, and on peaceful too (CAL-1592).
         var flags = SUMMON | PEACEFUL
         if type_id == none {
@@ -162226,6 +162301,11 @@ fn beacon_of(con: Connection, team_color: i32?) -> Beacon {
     return Beacon { id: con.player.entity_id, uuid: uuid, x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view, spectator: con.player.mode == GameType.Spectator, first_tick: not con.player.based, transmit: transmit, receive: receive, style: style, color: color }
 }
 
+// Where the player is and what they see, as the locator bar's quick ways look at them.
+fn peer_view_of(con: Connection) -> PeerView {
+    return PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+}
+
 // `FishingHook.pullEntity` of the player `con` by x, y, z, `setDeltaMovement`, their motion on
 // the server, which a player simulates there, `AUTHORITATIVE_SIDE_AND_SERVER`, none of it sent,
 // as it marks no hurt (CAL-1369).
@@ -168987,27 +169067,14 @@ fn riders_range(es: LevelEntities, id: i32) -> i32 {
 // Sets how far what rides each tracker's entity in `es` is seen, `riders_range`, as the trackers
 // are about to be looked at (CAL-705). Only what's ridden has its riders looked through.
 fn riders_ranges(es: mut LevelEntities) {
-    if not es.list.has_any_riders() {
-        var any_prev = false
-        for (_, tr) in es.trackers {
-            if tr.riders != 0 {
-                any_prev = true
-                break
-            }
-        }
-        if not any_prev {
-            return
+    for id in es.list.carrying() {
+        let r = riders_range(es, id)
+        if let tr = mut es.trackers.find(id) {
+            tr.riders = r
         }
     }
-    var ranges = List<(i32, i32)>()
-    for (id, tr) in es.trackers {
-        if tr.riders != 0 or es.list.has_passengers(id) {
-            ranges.push((id, riders_range(es, id)))
-        }
-    }
-    for (id, r) in ranges {
-        es.trackers[id].riders = r
-    }
+    // Only now, with the trackers of what's no longer ridden told so (CAL-2697).
+    es.list.forget_carriers()
 }
 
 // The templates `files`' packs have: walked now where it keeps its packs, `templates_now`, what
@@ -169345,11 +169412,7 @@ impl Network {
         self.rpc_notify("server/saving", none)
         // Each store whose last flush fails from here keeps the journal (CAL-1882).
         self.journal_unflushed = List<(String, String)>()
-        if self.journal_every > 0 {
-            self.journal_now()
-            self.wait_saves()
-            self.prune_journal_unloaded()
-        }
+        self.journal_last()
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()
             self.logs.push(Entry.info("Saving chunks for level 'ServerLevel[{self.level_name}]'/{id}").calcite(Look.Quiet))
@@ -169866,10 +169929,14 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
     return out
 }
 
-// Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
-// `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
-// `fake_add` where it spawns an entity with one of their IDs, noted on every connection
-// (CAL-2156).
+fn write_motion(w: mut Writer, id: i32, x: f64, y: f64, z: f64) -> i32 {
+    let pid = ClientboundSetEntityMotion.id(State.Play)
+    w.varint(pid)
+    w.varint(id)
+    lp_vec3(mut w, x, y, z)
+    return pid
+}
+
 fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own List<u8>, f: mut List<u8>) -> (i32, List<u8>) {
     f.clear()
     var last_pid: i32 = -1
@@ -169895,14 +169962,8 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
                 pid = ClientboundRotateHead.id(State.Play)
                 write_packet(ClientboundRotateHead { entity_id: id, y_head_rot: h }, State.Play, mut w)
             },
-            Sent.Motion(x, y, z) => {
-                pid = ClientboundSetEntityMotion.id(State.Play)
-                write_packet(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }, State.Play, mut w)
-            },
-            Sent.Velocity(x, y, z) => {
-                pid = ClientboundSetEntityMotion.id(State.Play)
-                write_packet(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }, State.Play, mut w)
-            },
+            Sent.Motion(x, y, z) => pid = write_motion(mut w, id, x, y, z),
+            Sent.Velocity(x, y, z) => pid = write_motion(mut w, id, x, y, z),
             Sent.Sync(x, y, z, yr, xr, yhr, ground) => {
                 pid = ClientboundEntityPositionSync.id(State.Play)
                 write_packet(ClientboundEntityPositionSync { entity_id: id, kind: 0, x: x, y: y, z: z, y_rot: yr, x_rot: xr, y_head_rot: yhr, on_ground: ground }, State.Play, mut w)
@@ -169922,6 +169983,10 @@ fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own
     return (last_pid, w.into_bytes())
 }
 
+// Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
+// `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
+// `fake_add` where it spawns an entity with one of their IDs, noted on every connection
+// (CAL-2156).
 fn packet_can_fake(pid: i32, fake_add: bool) -> bool {
     if fake_add { return true }
     let play = State.Play

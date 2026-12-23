@@ -392,6 +392,7 @@ export const STORE_ZH: StoreDict = {
 			commands: '命令',
 			trailer: '视频',
 			authors: '原作者',
+			maintainers: '移植维护者',
 			description: '描述',
 		},
 		problems: {
@@ -402,6 +403,7 @@ export const STORE_ZH: StoreDict = {
 			tags: '最多 {n} 个标签',
 			commands: '最多 {n} 条命令',
 			link: '{field}必须是指向网页的 https:// 链接，且不含 ? 或 #',
+			license: '{field}必须是 SPDX 表达式，例如 MIT 或 Apache-2.0 OR MIT',
 			hidden: '{field}含有隐藏字符，例如某些表情符号中的字符',
 		},
 		chooseCategory: '选择分类',

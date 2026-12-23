@@ -9,6 +9,7 @@
 module test.poi
 
 import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
@@ -222,6 +223,138 @@ fn refreshed_order() {
     check("{got != places(fresh.records())} {section.len()} {lines.is_empty()}", "true 20 true", "a new table's order differs")
 }
 
+// The records of a chunk as its sections hold them, each looked at from the bottom.
+fn section_by_section(p: Pois, pos: ChunkPos, wanted: List<bool>, occupancy: Occupancy) -> List<PoiRecord> {
+    var out = List<PoiRecord>()
+    for held in p.chunk(pos).sections {
+        if let section = held {
+            for r in section.records_of(wanted) {
+                let counted = match occupancy {
+                    Occupancy.HasSpace => r.free_tickets > 0,
+                    Occupancy.IsOccupied => r.free_tickets != max_tickets(i32.wrap(r.kind)),
+                    Occupancy.Any => true,
+                }
+                if counted {
+                    out.push(r)
+                }
+            }
+        }
+    }
+    return out
+}
+
+// A search finds what each section of each chunk holds, in the same order, however its records came
+// and went: added, removed, taken, given back, scanned from the blocks, saved, let go of and read
+// again (CAL-2848).
+fn searches_miss_nothing() {
+    let wants: List<List<bool>> = [wanting([HOME]), wanting([MEETING, BEEHIVE, BEE_NEST]), wanting([HOME, MEETING, BEEHIVE, BEE_NEST, LIGHTNING_ROD])]
+    let kinds: List<i32> = [HOME, MEETING, BEEHIVE, BEE_NEST, LIGHTNING_ROD]
+    var found = 0usize
+    var (nearer, once, several) = (0, 0, 0)
+    for seed in 0i64..40 {
+        var random = LegacyRandom.new(seed)
+        var p = Pois.new(-4, 24)
+        var lines = List<Entry>()
+        var saved = Map<i64, PoiChunk>()
+        for x in -3..4 {
+            for z in -3..4 {
+                p.load(ChunkPos { x: x, z: z }, none)
+            }
+        }
+        for step in 0..150 {
+            // Over the whole height, or by turns close together, so there are villages next to each other.
+            let pos = at(random.next_int_below(112) - 48, random.next_int_below(if seed % 2 == 0 { 384 } else { 48 }) - 64, random.next_int_below(112) - 48)
+            let kind = kinds[usize.wrap(random.next_int_below(5))]
+            let chunk = pos.chunk()
+            let op = random.next_int_below(12)
+            if op < 5 {
+                _ = p.add(pos, kind, mut lines)
+            } else if op == 5 {
+                let near = p.in_range(wants[2], pos, 48, Occupancy.Any)
+                if not near.is_empty() {
+                    p.remove(near[0].pos, mut lines)
+                }
+            } else if op == 6 {
+                _ = p.take(wants[2], none, pos, 40)
+            } else if op == 7 {
+                let near = p.in_range(wants[2], pos, 48, Occupancy.IsOccupied)
+                if not near.is_empty() {
+                    _ = p.release(near[0].pos)
+                }
+            } else if op == 8 {
+                p.check(chunk, [Scanned { y: pos.y >> 4, may: true, points: [PoiRecord { pos: pos, kind: u32.wrap(kind), free_tickets: max_tickets(kind) }] }], mut lines)
+            } else if op == 9 {
+                _ = p.take_dirty_at(chunk)
+                let kept = p.chunk(chunk)
+                if p.unload(chunk) {
+                    saved.insert(chunk.pack(), kept)
+                }
+            } else if op == 10 {
+                for (k, held) in saved.copy() {
+                    p.load(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }, some(held.copy()))
+                    _ = saved.remove(k)
+                }
+            }
+            let wanted = wants[usize.wrap(random.next_int_below(3))].copy()
+            let occupancy = match random.next_int_below(3) {
+                0 => Occupancy.HasSpace,
+                1 => Occupancy.IsOccupied,
+                _ => Occupancy.Any,
+            }
+            var want = List<PoiRecord>()
+            for z in -3..4 {
+                for x in -3..4 {
+                    for r in section_by_section(p, ChunkPos { x: x, z: z }, wanted, occupancy) {
+                        want.push(r)
+                    }
+                }
+            }
+            // All of the chunks there are, whose blocks are at most 56 off.
+            let got = p.in_square(wanted, at(8, 0, 8), 56, occupancy)
+            if places(got) != places(want) {
+                panic("seed {seed}, step {step}: a search found {places(got)}, where its chunks' sections hold {places(want)}")
+            }
+            found += got.len()
+            // A section within 2 of one of the records', or within 8, by turns; else of any place.
+            let by = if got.is_empty() { pos } else { got[usize.wrap(random.next_int_below(i32.wrap(got.len())))].pos }
+            let off = if step % 2 == 0 { 8 } else { 2 }
+            let (x, y, z) = ((by.x >> 4) + random.next_int_below(2 * off + 1) - off, (by.y >> 4) + random.next_int_below(2 * off + 1) - off, (by.z >> 4) + random.next_int_below(2 * off + 1) - off)
+            var nearest = p.sections_to_village(x, y, z)
+            var to: (i32, i32, i32)? = none
+            var centers = List<(i32, i32, i32)>()
+            for sz in (z - 2)..=(z + 2) {
+                for sy in (y - 2)..=(y + 2) {
+                    for sx in (x - 2)..=(x + 2) {
+                        let d = p.sections_to_village(sx, sy, sz)
+                        if d < nearest {
+                            nearest = d
+                            to = some((sx, sy, sz))
+                        }
+                        if d == 0 {
+                            centers.push((sx, sy, sz))
+                        }
+                    }
+                }
+            }
+            if p.toward_village(x, y, z) != to or p.centers_about(x, y, z) != centers {
+                panic("seed {seed}, step {step}: about section {x}, {y}, {z} another is nearest a village")
+            }
+            if to != none {
+                nearer += 1
+            }
+            if nearest == 6 and to != none {
+                once += 1
+            }
+            if centers.len() > 1 {
+                several += 1
+            }
+        }
+    }
+    if found < 20000 or nearer < 1000 or once < 20 or several < 50 {
+        panic("the searches found only {found} records, {nearer} sections nearer a village, {once} that were near one once and {several} times several centers")
+    }
+}
+
 // Where `pos` is, as `x,y,z`, or `none`.
 fn shown(pos: BlockPos?) -> String {
     let p = pos else return String("none")
@@ -431,6 +564,7 @@ pub fn main() {
     check(shown(bells.take(wanting([HOME]), none, at(0, 0, 0), 4)), "1,0,0", "the bed claimed where it's no village's")
     check("{bells.sections_to_village(0, 0, 0)}", "7", "a claimed bed a village where `#village` is the bell's alone")
     refreshed_order()
+    searches_miss_nothing()
     on_demand_disk_load()
     println("ok")
 }

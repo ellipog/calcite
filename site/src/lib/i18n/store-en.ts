@@ -310,7 +310,7 @@ export interface StudioDict {
 	replace: string;
 	trailerProblems: Record<'type' | 'size' | 'length' | 'frame', string>;
 	fields: Record<DraftField | 'kind', string>;
-	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string; link: string; hidden: string };
+	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string; link: string; license: string; hidden: string };
 	chooseCategory: string;
 	translations: string;
 	tagsPlaceholder: string;
@@ -764,6 +764,7 @@ export const STORE_EN: StoreDict = {
 			commands: 'Commands',
 			trailer: 'Video',
 			authors: 'Original authors',
+			maintainers: 'Port maintainers',
 			description: 'Description',
 		},
 		problems: {
@@ -774,6 +775,7 @@ export const STORE_EN: StoreDict = {
 			tags: 'At most {n} tags',
 			commands: 'At most {n} commands',
 			link: '{field} must be an https:// link to a page, with no ? or #',
+			license: '{field} must be an SPDX expression, such as MIT or Apache-2.0 OR MIT',
 			hidden: '{field} has a hidden character, such as the one in some emoji',
 		},
 		chooseCategory: 'Choose category',
