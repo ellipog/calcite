@@ -31,6 +31,8 @@ pub struct Host {
     pub falls: List<Tag> = []
     /// The state of what's replaced where a player places a block.
     pub replaced: i32 = 0
+    /// The boxes a state is outlined with, where those are more than what there is to bump into.
+    pub outlines: Map<i32, List<f64>> = Map()
     /// Paths from the server's folder, such as `plugins/SetHome/homes.yml`.
     pub files: SortedMap<String, List<u8>> = SortedMap()
     pub folders: SortedMap<String, bool> = SortedMap()
@@ -410,6 +412,11 @@ pub struct FakeWorld {
     /// The chunks the world lists as loaded, and what its parts have, by the part's name and the field's.
     pub loaded: List<(i32, i32)> = [(0, 0)]
     pub parts: Map<String, Tag> = Map()
+    /// What a test says of a chunk, by its part's name and the field's, and who has it in their client.
+    pub chunks: Map<(i32, i32), Map<String, Tag>> = Map()
+    pub viewers: Map<(i32, i32), List<Uuid>> = Map()
+    /// The chunks the plugin asked to have loaded, until `arrive`.
+    pub coming: List<(i32, i32)> = []
     /// How often a part of it was asked about.
     pub asked: i32 = 0
     /// Whether it has no clock of its own, as the Nether.
@@ -424,6 +431,48 @@ impl Host {
         let id = Uuid { most: i64(name.java_hash()) << 32 | 0x4000, least: i64.wrap(self.players.len()) + 1 | i64.MIN }
         self.players.push(FakePlayer { id: id, name: name.copy(), place: Place { world: "minecraft:overworld", x: x, y: y, z: z } })
         return id
+    }
+
+    /// Loads the chunks the plugin asked for, as the server does while it goes on.
+    pub fn arrive(mut self) {
+        for i in 0..self.worlds.len() {
+            while let (x, z) = self.worlds[i].coming.pop() {
+                self.worlds[i].unloaded.remove((x, z))
+            }
+        }
+    }
+
+    // Does to a chunk what an act of `change_world` says, and says whether it was one for a chunk.
+    fn change_chunk(mut self, at: usize, what: String, given: LinkedMap<String, Tag>) -> bool {
+        let (x, z) = (i32.wrap(field_of(given, "x")), i32.wrap(field_of(given, "z")))
+        match what {
+            "load" => self.worlds[at].coming.push((x, z)),
+            "ticket" => {
+                if field_of(given, "held") != 0 {
+                    self.worlds[at].coming.push((x, z))
+                }
+            },
+            "inhabited" => {
+                var said = self.worlds[at].chunks.remove((x, z)) ?? Map<String, Tag>()
+                said.insert("state inhabited", Tag.Long(field_of(given, "ticks")))
+                self.worlds[at].chunks.insert((x, z), said)
+            },
+            "force" => {
+                let key = (i64(x) & 0xFFFFFFFF) | (i64(z) << 32)
+                var all: List<i64> = []
+                if let LongArray(had) = self.worlds[at].parts.find("chunks forced") {
+                    all = had.filter(|k| k != key)
+                }
+                if field_of(given, "forced") != 0 {
+                    all.push(key)
+                    self.worlds[at].unloaded.remove((x, z))
+                }
+                self.worlds[at].parts.insert("chunks forced", Tag.LongArray(all))
+            },
+            "resend" | "save" => {},
+            _ => return false,
+        }
+        return true
     }
 
     pub fn add_world(mut self, id: String, min_y: i32, height: i32) {
@@ -1038,6 +1087,9 @@ impl Host {
         if what == "time" and self.worlds[at].timeless {
             return false
         }
+        if self.change_chunk(at, what, given) {
+            return true
+        }
         if what == "rule" {
             let String(rule) = given.find("rule") else return false
             if let v = given.find("value") {
@@ -1070,23 +1122,6 @@ impl Host {
         }
         let log = self.blocks.table().value.parse("minecraft:oak_log") ?? 0
         return some([x, y, z, log, x, y + 1, z, log])
-    }
-
-    /// What a chunk is like as it stands, as `chunk_look` has it.
-    pub fn chunk_says(self, id: String, x: i32, z: i32) -> Tag {
-        let at = self.world_at(id) else return Tag.End
-        var places: List<i32> = []
-        for (k, _) in self.worlds[at].tiles {
-            if k.0 >> 4 == x and k.2 >> 4 == z {
-                places.extend([k.0, k.1, k.2])
-            }
-        }
-        var out: LinkedMap<String, Tag> = LinkedMap()
-        out.insert("loaded", Tag.Byte(if self.chunk_loaded(id, x, z) { 1 } else { 0 }))
-        out.insert("forced", Tag.Byte(0))
-        out.insert("inhabited", Tag.Long(0))
-        out.insert("block_entities", Tag.IntArray(places))
-        return Tag.Compound(out)
     }
 
     /// Plays a sound to everyone near a place.
@@ -1138,4 +1173,9 @@ impl Host {
         self.done.push("run {line}")
         return true
     }
+}
+
+// A whole number of what an act was given, 0 for none.
+fn field_of(given: LinkedMap<String, Tag>, name: str) -> i64 {
+    return if let v = given.find(name) { v.as_int() ?? 0 } else { 0 }
 }
