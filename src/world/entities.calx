@@ -2586,7 +2586,9 @@ pub struct Entities {
     pub place_dirty: bool = true
     /// Monotonic generation bumped whenever an Item, Minecart, Boat, or chunk accessibility changes.
     pub hopper_gen: u64 = 1
-    any_riders: bool = false
+    // What something rides, and what something rode when `forget_carriers` last looked: every
+    // entity here with passengers is in it (CAL-2697).
+    carriers: List<i32> = List<i32>()
     // When each entity and player here came, by ID, counted up as they came, as vanilla's
     // `EntityLookup` keeps them in the order they were added, which selectors go through
     // (CAL-165).
@@ -5024,7 +5026,7 @@ impl Entities {
             self.by_uuid.insert(p.body.uuid, id)
         }
         if not p.body.passengers.is_empty() {
-            self.any_riders = true
+            self.now_carries(id)
         }
         var hot_entry = hot_from_body(p.body, FALLING, p.body.needs_sync, p.body.portal_process == none)
         hot_entry.falling_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
@@ -5182,7 +5184,7 @@ impl Entities {
     /// Ticks consecutive `ItemEntity` entries in `tick_list` before `before` (and before any
     /// earlier `CompactFalling`) without per-item round-trips to `Network`.
     pub fn tick_item_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, codecs: S, blocks: mut B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> (usize, i32, i32, i32, i32?) {
-        if self.cut_active or self.frozen or self.any_riders or not self.riding_players.is_empty() or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() or not self.iso_done.is_empty() {
+        if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() or not self.iso_done.is_empty() {
             return (0usize, -1, 0, 0, none)
         }
         if let done = self.ticking.take() {
@@ -5213,6 +5215,12 @@ impl Entities {
             if not h.valid or h.kind_bit != 1 or h.removed or not h.fast_not_slow {
                 break
             }
+            // One that rides something ticks after it, and what rides one ticks after that. A player
+            // riding something else is no reason to stop: no item's tick gives a mob an effect they'd
+            // be told of (CAL-2697).
+            if h.has_vehicle or (not self.carriers.is_empty() and self.has_passengers(cand_id)) {
+                break
+            }
             if h.entered >= before or self.has_compact_before(h.entered) {
                 break
             }
@@ -5236,7 +5244,7 @@ impl Entities {
             sounds.clear()
             self.tick_item_box(row, taken, f, m, t, types, codecs, blocks, min_y, fast_lava, mut sounds)
             ran += 1
-            if not sounds.is_empty() or not self.is_quiet_after_tick(some(cand_id)) or not self.entity_asks.is_empty() or not blocks.item_streak_clean() {
+            if not sounds.is_empty() or self.left_by_ticks() or self.has_listener(cand_id) or not self.entity_asks.is_empty() or not blocks.item_streak_clean() {
                 return (ran, entity_type_index("minecraft:item"), last_ccx, last_ccz, some(cand_id))
             }
         }
@@ -8231,12 +8239,14 @@ impl Entities {
                         t.jockey = true
                         if rider >= 0 {
                             t.living.body.passengers.push(rider)
-                            self.any_riders = true
                         }
                     },
                     _ => {},
                 }
             }
+        }
+        if rider >= 0 {
+            self.now_carries(vehicle)
         }
     }
 
@@ -8650,7 +8660,7 @@ impl Entities {
             self.by_uuid.insert(p.body.uuid, id)
         }
         if not p.body.passengers.is_empty() {
-            self.any_riders = true
+            self.now_carries(id)
         }
         var hot_entry = hot_from_body(p.body, FALLING, p.body.needs_sync, p.body.portal_process == none)
         hot_entry.falling_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
@@ -9443,7 +9453,7 @@ impl Entities {
         }
         let new_body = body_of(e)
         if not new_body.passengers.is_empty() {
-            self.any_riders = true
+            self.now_carries(id)
         }
         // Keep `collider_ids` and `any_boats` live immediately on insertion so mid-tick spawned or
         // loaded Boats, Shulkers, and Happy Ghasts participate in collision/teleport checks before
@@ -11999,13 +12009,12 @@ impl Entities {
 
     /// Whether `Network.put_entities` has deferred work to drain from this list (CAL-589).
     pub fn has_put_work(self) -> bool {
-        if not self.requeued.is_empty() or not self.unseated.is_empty() or not self.dismounts.is_empty() or not self.visibility_changes.is_empty() {
-            return true
-        }
-        if not self.riding_players.is_empty() {
-            return true
-        }
-        return false
+        return self.has_put_lists() or not self.riding_players.is_empty()
+    }
+
+    // `has_put_work`, but for what players ride, whose effects they're told of.
+    fn has_put_lists(self) -> bool {
+        return not self.requeued.is_empty() or not self.unseated.is_empty() or not self.dismounts.is_empty() or not self.visibility_changes.is_empty()
     }
 
     /// Whether an entity's tick left post-tick callbacks (`shown`, `gone`, `player_ride`,
@@ -12013,7 +12022,12 @@ impl Entities {
     /// `push_after`, `player_pushes`, `thrown_picked`, `players_off`, or `put_entities` work)
     /// that require returning `LevelEntities` / facts to `Network` (CAL-589).
     pub fn has_post_tick_work(self) -> bool {
-        return not self.gone.is_empty() or not self.shown.is_empty() or self.player_ride != none or not self.poi_asks.is_empty() or not self.pearl_tickets.is_empty() or not self.job_type_asks.is_empty() or not self.said.is_empty() or not self.synced.is_empty() or not self.knots_away.is_empty() or not self.unscored.is_empty() or self.push_after != none or not self.player_pushes.is_empty() or not self.thrown_picked.is_empty() or not self.players_off.is_empty() or self.has_put_work()
+        return self.left_by_ticks() or not self.riding_players.is_empty()
+    }
+
+    // `has_post_tick_work`, but for what players ride, whose effects they're told of.
+    fn left_by_ticks(self) -> bool {
+        return not self.gone.is_empty() or not self.shown.is_empty() or self.player_ride != none or not self.poi_asks.is_empty() or not self.pearl_tickets.is_empty() or not self.job_type_asks.is_empty() or not self.said.is_empty() or not self.synced.is_empty() or not self.knots_away.is_empty() or not self.unscored.is_empty() or self.push_after != none or not self.player_pushes.is_empty() or not self.thrown_picked.is_empty() or not self.players_off.is_empty() or self.has_put_lists()
     }
 
     /// Kind tag of entity `id` (`1..20`), or `0` if absent or currently lent.
@@ -12651,9 +12665,43 @@ impl Entities {
         return not self.cat_ids.is_empty() or not self.cart_ids.is_empty()
     }
 
-    /// Whether any entity in this level has ever carried passengers since creation.
+    fn now_carries(mut self, vehicle: i32) {
+        if not self.carriers.contains(vehicle) {
+            self.carriers.push(vehicle)
+        }
+    }
+
+    /// Everything here that something rides, and what something rode when `forget_carriers` last
+    /// looked (CAL-2697).
+    pub fn carrying(self) -> List<i32> {
+        return self.carriers.copy()
+    }
+
+    /// Lets go of the carriers nothing rides any more. One that's lent stays, as its passengers
+    /// can't be read, and a cut's rows show who rode what as the tick began, so there all stay.
+    pub fn forget_carriers(mut self) {
+        if self.cut_active {
+            return
+        }
+        var kept: usize = 0
+        for k in 0..self.carriers.len() {
+            let id = self.carriers[k]
+            var lent = false
+            if let i = self.at.get(id) {
+                lent = self.stores[self.home[i]].rows[self.offset[i]] == none
+            }
+            if lent or self.has_passengers(id) {
+                self.carriers[kept] = id
+                kept += 1
+            }
+        }
+        self.carriers.truncate(kept)
+    }
+
+    /// Whether anything here may carry passengers: still so where the last of them left since
+    /// `forget_carriers` looked.
     pub fn has_any_riders(self) -> bool {
-        return self.any_riders
+        return not self.carriers.is_empty()
     }
 
     /// Whether there is any pending entity tick work (resuming, pending rider, or tick-list entry
@@ -13226,7 +13274,7 @@ impl Entities {
         var vb = self.riding_body(vehicle) else return false
         let was_empty = vb.passengers.is_empty()
         vb.passengers.push(rider)
-        self.any_riders = true
+        self.now_carries(vehicle)
         self.put_riding_body(vehicle, vb)
         self.share_riders(vehicle)
         self.ghast_rides(vehicle, true, was_empty)
@@ -13682,7 +13730,7 @@ impl Entities {
         } else {
             vb.passengers.push(player)
         }
-        self.any_riders = true
+        self.now_carries(vehicle)
         self.put_riding_body(vehicle, vb)
         self.share_riders(vehicle)
         self.riding_players.push((player, vehicle, uuid))
@@ -17112,7 +17160,7 @@ impl Entities {
     }
 
     pub fn has_riders(self) -> bool {
-        return self.any_riders
+        return not self.carriers.is_empty()
     }
 
     /// `PotentSulfurBlockEntity.LAUNCH_ENTITY_TICKER` of what's in `b`, an erupting geyser's
