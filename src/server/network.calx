@@ -12204,6 +12204,7 @@ impl Network {
         // What its handshake said, which the server that crashed had read (CAL-2805).
         let said = ClientIntention { protocol_version: resume.protocol, host_name: resume.host.copy(), port: resume.port, intention: if resume.transferred { ClientIntent.Transfer } else { ClientIntent.Login } }
         con.hooks.handshake = some(HandshakeInfo.of(said))
+        con.hooks.client_protocol = resume.protocol
         con.rejoin.host = ConnectionDetails.from_intent(resume.host.copy(), i32(resume.port)).host
         con.rejoin.port = resume.port
         // Back where they were, as a hot restart's players come back, with no word to anyone.
@@ -28900,6 +28901,11 @@ impl Network {
             _ = self.levels[d].take_broadcast_order()
             if has_lights {
                 _ = self.broadcast_light(d, OpenHashSet<i64>())
+            }
+            // Dropped too, so they don't wait for the first player to come (CAL-3029). First, as the
+            // marks of a section's hidden blocks go with the last of its changes.
+            if has_held {
+                _ = self.levels[d].take_held_changes(OpenHashSet<i64>())
             }
             if self.levels[d].has_broadcast_chunks() {
                 _ = self.levels[d].take_watched_changes(OpenHashSet<i64>())
@@ -175372,7 +175378,7 @@ fn an_address_has_so_many_connections_before_its_players_join() {
 }
 
 @test
-fn a_client_held_through_a_crash_no_longer_counts() {
+fn a_client_held_through_a_crash_is_carried_on() {
     let net = Net.new()!
     var server = network_for_test(Link.live(net))
     let port = net.listen("127.0.0.1", 0)!
@@ -175382,6 +175388,14 @@ fn a_client_held_through_a_crash_no_longer_counts() {
     GameProfile.offline("Alice").write(mut profile)
     let held = Resume { decoder: Decoder.new().handed(), encoder: Encoder.new().handed(), profile: profile.into_bytes(), information: List<u8>(), protocol: PROTOCOL_VERSION, host: String("play.example"), port: 25565, transferred: false, peer: String("203.0.113.7 4000") }
     assert(server.resume_held(c, held, 0) and server.open() == 1 and server.unjoined_for_test() == 0)
+    // Plugins read what they did of the connection before the crash, and a hot restart hands the
+    // protocol on (CAL-3099).
+    let con = server.take_conn(c.slot())!
+    let seen = server.conn_snapshot(con)
+    let handed = con.hooks.client_protocol
+    assert(seen.protocol == PROTOCOL_VERSION and handed == PROTOCOL_VERSION, "protocol {seen.protocol}, handed on as {handed}")
+    assert(seen.host == "play.example" and seen.typed_host == "play.example" and seen.port == 25565, "{seen.host} {seen.typed_host} {seen.port}")
+    server.put_conn(c.slot(), con)
     net.free()
 }
 
@@ -178394,6 +178408,21 @@ fn replay_keeps_block_updates_from_an_empty_dimension() {
     }
 }
 
+// CAL-3029: a block set where no one's in the level, in a chunk that doesn't tick, is dropped as
+// the level's changes are sent, as vanilla never marks it, not held for the first player to come.
+@test
+fn blocks_set_with_no_one_there_are_dropped() {
+    let net = Net.new()!
+    let (joined, _, _) = connected_server(net)
+    var server = joined
+    server.levels[1].track_broadcasts = true
+    assert(not server.levels[1].sendable(ChunkPos { x: 2, z: -2 }))
+    server.levels[1].block_updated_from_air(32, 38, -31)
+    assert(server.levels[1].has_held_changes())
+    server.broadcast_changes(1)
+    assert(not server.levels[1].has_held_changes(), "a block set with no one there waits for the first to come")
+}
+
 @test
 fn transfers_translated_clients_that_can_be() {
     // 1.20.4's client has no transfer, 1.20.5's does, and so does one nobody translates for.
@@ -180293,15 +180322,9 @@ impl Network {
         self.live_no_fits.remove(plugin)
         let asks = if let recipes = self.world.recipes { recipes.value.asks } else { false }
         if asks { self.forget_crafts() }
-        // What these calls read of the levels, which their first ticks give them otherwise: chunks that
-        // are kept loaded and a hot restart's players are there before those.
-        for d in 0..self.levels.len() {
-            if self.levels[d].has_env() or self.levels[d].chunk_count().0 == 0 { continue }
-            let previous = self.sequences_at
-            self.sequences_to(d)
-            self.give_env(d)
-            self.restore_sequences(previous)
-        }
+        // Chunks that are kept loaded and a hot restart's players are there before the levels' first
+        // ticks.
+        for d in 0..self.levels.len() { self.live_env(d) }
         if self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_START), []) == none {
             _ = self.live_on.remove(plugin)
             return false
@@ -180569,6 +180592,16 @@ impl Network {
         if self.levels[d].custom_block_entities == none { self.levels[d].custom_block_entities = self.world.block_entity_registries() }
     }
 
+    // Gives the level `d` what live calls read of its blocks, `give_env`, where its first tick hasn't
+    // yet: a portal's search too has chunks come to a level nobody was in.
+    fn live_env(mut self, d: usize) {
+        if self.levels[d].has_env() or self.levels[d].chunk_count().0 == 0 { return }
+        let previous = self.sequences_at
+        self.sequences_to(d)
+        self.give_env(d)
+        self.restore_sequences(previous)
+    }
+
     // The input of `chunk_load` and `chunk_unload` for plugin `plugin`: the world, the chunk and
     // the plugin's block entities in it; none where it has none there.
     fn live_chunk(self, d: usize, pos: ChunkPos, plugin: u32) -> List<u8>? {
@@ -180600,6 +180633,7 @@ impl Network {
         }
         self.live_late_chunks()
         self.know_custom_block_entities(d)
+        if loaded { self.live_env(d) }
         for (p, _) in self.live_on.copy() {
             let input = self.live_chunk(d, pos, p) else continue
             _ = self.live_call(p, CALL_KIND_LIVE, u64(if loaded { LIVE_CALL_CHUNK_LOAD } else { LIVE_CALL_CHUNK_UNLOAD }), input)
