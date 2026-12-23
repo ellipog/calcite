@@ -49,7 +49,7 @@ Där Calcite skiljer sig:
 - **`test`** kör funktionstester och blockbaserade tester, vanillas två sorter. Ett test av någon annan sort misslyckas som ett som Calcite inte kör ännu.
 - **`version`** avslutas med en rad om Calcite: vilken utgåva det är eller att det är en utvecklarversion, dess commit och plattformen.
 
-Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `dimension`, `language`, `tps`, `mspt` och `health` kräver behörighetsnivå 2, `profile` nivå 3, och `pregen`, `restart`, `update`, `upgrade`, `quarantine` och `plugin` nivå 4:
+Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `dimension`, `language`, `tps`, `mspt` och `health` kräver behörighetsnivå 2, `profile` nivå 3, och `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` och `plugin` nivå 4:
 
 | Kommando | Vad det gör |
 | --- | --- |
@@ -58,6 +58,7 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `mspt` | Percentiler för ticktid (snitt, p50, p95, p99, max) över 10 s, 1 min och 5 min, plus de tyngsta tickfaserna |
 | `health` | Ögonblicksbild av serverns hälsa: TPS, MSPT, CPU, RAM, antal per dimension, arbetarköer och toppar |
 | `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering](profiling.md)) |
+| `diag [full]` | Skriver en enda fil med det som behövs för att undersöka ett problem: versionen, maskinen, inställningarna, tickarna, de senaste kraschrapporterna, slutet av loggen och en profil ([En fil att lämna över](profiling.md#a-file-to-hand-over)) |
 | `pregen ...` | Genererar ett område i förväg ([Förgenerera chunkar](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Startar om servern, och spelarna förblir anslutna där det går. Bara konsolen kan använda `restart into`, och RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerar den senaste versionen för samma Minecraft-version, säger om det finns en, eller går tillbaka till versionen före ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |

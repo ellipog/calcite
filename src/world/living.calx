@@ -43,7 +43,7 @@ import world.event_source.{EventSource}
 import registry.components.{ItemCodecs}
 import world.block_facts.{block_sound_set_keys, fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, step_sound_names}
 import world.placing.{sound_id_of}
-import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, bool_or, int_or, short_or}
+import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, SavedBody, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
 import world.vibrations.{post_chunk_reads}
@@ -1502,6 +1502,8 @@ pub struct LivingFacts {
     pub strider_warm: BlockSet
     /// The blocks a happy ghast won't fly near, `#happy_ghast_avoids` (CAL-384).
     pub happy_ghast_avoids: BlockSet
+    /// By state, 1 where it's of those or has a fluid in it, for `none_marked` (CAL-2858).
+    pub happy_ghast_minds: Shared<List<u8>>
     pub crystal: BlockSet
     pub inside_step: BlockSet
     pub combination_step: BlockSet
@@ -1531,6 +1533,10 @@ pub struct LivingFacts {
     /// (CAL-201).
     pub supports_crops: BlockSet
     pub carrots: u32
+    /// The blocks a fox may eat berries of, a sweet berry bush and cave vines, by class (CAL-201).
+    pub berry_blocks: BlockSet
+    /// Water and lava, the `LiquidBlock`s.
+    pub liquid_blocks: BlockSet
     ladder: u32
     pub powder_snow: u32
     scaffolding: u32
@@ -1762,6 +1768,21 @@ pub struct Hurt {
     /// `SulfurCube`, `EnderDragon` on cooldown, `Ghast` reflected fireball) can return `true`
     /// without `LivingEntity.hurtServer` completing (CAL-1496).
     pub living_hurt: bool = false
+    /// Whether plugins cancelled it, so it never came: nothing its kind or its level does after a
+    /// hurt, or after one that comes to nothing, is done of it (CAL-2822).
+    pub cancelled: bool = false
+}
+
+// By state, 1 where a happy ghast minds it though it may have no shape: of `#happy_ghast_avoids`, or with
+// water or lava in it.
+fn minded_by_ghasts(f: Facts) -> List<u8> {
+    let avoids = f.tag_or_empty(String("minecraft:happy_ghast_avoids"))
+    var out = List<u8>()
+    out.reserve(usize(f.codec.total()))
+    for s in 0u32..f.codec.total() {
+        out.push(if not f.is_air(s) and (f.in_set(s, avoids) or f.is_water(s) or f.is_lava(s)) { 1u8 } else { 0u8 })
+    }
+    return out
 }
 
 impl LivingFacts {
@@ -1810,7 +1831,15 @@ impl LivingFacts {
         step_kinds.reserve(n_blocks)
         fall_kinds.reserve(n_blocks)
         block_flags.reserve(n_blocks)
+        var berry_blocks = BlockSet.empty(f.block_count)
+        var liquid_blocks = BlockSet.empty(f.block_count)
         for bid in 0..f.block_count {
+            if f.is_a_str(bid, "LiquidBlock") {
+                liquid_blocks.add(bid)
+            }
+            if f.is_a_str(bid, "SweetBerryBushBlock") or f.is_a_str(bid, "CaveVinesBlock") or f.is_a_str(bid, "CaveVinesPlantBlock") {
+                berry_blocks.add(bid)
+            }
             let sk = if f.is_a(bid, String("MagmaBlock")) {
                 STEP_MAGMA
             } else if f.is_a(bid, String("SlimeBlock")) {
@@ -1891,6 +1920,7 @@ impl LivingFacts {
             dolphin_jump_blocks: f.tag_or_empty(String("minecraft:blocks_dolphin_jump")),
             strider_warm: f.tag_or_empty(String("minecraft:strider_warm_blocks")),
             happy_ghast_avoids: f.tag_or_empty(String("minecraft:happy_ghast_avoids")),
+            happy_ghast_minds: Shared(minded_by_ghasts(f)),
             crystal: f.tag_or_empty(String("minecraft:crystal_sound_blocks")),
             inside_step: f.tag_or_empty(String("minecraft:inside_step_sound_blocks")),
             combination_step: f.tag_or_empty(String("minecraft:combination_step_sound_blocks")),
@@ -1908,6 +1938,8 @@ impl LivingFacts {
             furnace: f.block_named(String("minecraft:furnace")) ?? u32.MAX,
             supports_crops: f.tag_or_empty(String("minecraft:supports_crops")),
             carrots: f.block_named(String("minecraft:carrots")) ?? u32.MAX,
+            berry_blocks: berry_blocks,
+            liquid_blocks: liquid_blocks,
             ladder: ladder,
             powder_snow: snow,
             scaffolding: f.block_named(String("minecraft:scaffolding")) ?? u32.MAX,
@@ -3105,6 +3137,12 @@ impl Living {
         }
     }
 
+    /// Whether a heal does anything for it: it has health left, and less than its most.
+    pub fn healable(self, lf: LivingFacts) -> bool {
+        let now = self.health()
+        return now > 0.0f32 and now < self.max_health(lf)
+    }
+
     /// `isAlive`: not gone and with health left.
     pub fn alive(self) -> bool {
         return not self.body.removed and self.health() > 0.0f32
@@ -3179,7 +3217,53 @@ impl Living {
         }
     }
 
-    pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
+    /// `amount` of the damage `d` of `types` as `hurtServer` has it hit this, before any cooldown or
+    /// armor: no less than none, five times as much of freezing to a kind in
+    /// `#freeze_hurts_extra_types`, a quarter less of what damages a helmet where it wears something
+    /// on its head, and the most there is for what's no number.
+    fn hit_damage(self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32) -> f32 {
+        var damage = if amount < 0.0f32 { 0.0f32 } else { amount }
+        if types.is(d.kind, IS_FREEZING) and lf.freeze_hurts_extra.contains(self.kind) {
+            damage = damage * 5.0f32
+        }
+        if types.is(d.kind, DAMAGES_HELMET) and 5 < self.equipment.len() and self.equipment[5] != none {
+            // `hurtHelmet` does nothing but for a player's (CAL-641).
+            damage = damage * 0.75f32
+        }
+        if damage.is_nan() or damage == f32.INFINITY or damage == f32.NEG_INFINITY {
+            damage = f32.MAX
+        }
+        return damage
+    }
+
+    /// What its cooldown makes of a hit of `damage`, `hit_damage`, by `d` of `types`: vanilla's
+    /// rule, or plugins' `combat` `invulnerability` op's answer where a claim on its type asks it
+    /// (CAL-2186).
+    fn hit_cooldown<B: Warding>(self, types: DamageTypes, d: Damage, damage: f32, blocks: B) -> (u32, i32) {
+        if blocks.combat_asks(self.kind, COMBAT_COOLDOWN) {
+            if let answer = blocks.combat_cooldown(self.victim(), d, types, damage, self.last_hurt, self.damage_cooldown) { return answer }
+        }
+        return cooldown_rule(damage, self.last_hurt, self.damage_cooldown, types.is(d.kind, BYPASSES_COOLDOWN))
+    }
+
+    /// The hit of `amount` by `d` of `types` on this, the mob at `mob`, as plugins' `entity_damage`
+    /// leaves it, for `hurt_server` to deal: none where one cancels it (CAL-2822). They're asked
+    /// before anything of the hit is done, about what it's to deal before its armor and how hard
+    /// it's to push it; but not about a hit its cooldown has come to nothing.
+    pub fn ask_hit<B: Warding>(self, mob: u64, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, blocks: B) -> AskedHit? {
+        let damage = self.hit_damage(lf, types, d, amount)
+        let (rule, cooldown) = self.hit_cooldown(types, d, damage, blocks)
+        if rule == HIT_IGNORE {
+            return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: 0.0f32, push: 0.0 })
+        }
+        let full = rule == HIT_FULL
+        let deals = if full { damage } else { damage - self.last_hurt }
+        let push = if full and not types.is(d.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
+        let (left, pushed) = blocks.ask_hurt(mob, self.victim(), d, deals, push) else return none
+        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left, push: pushed })
+    }
+
+    pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>, asked: AskedHit? = none) -> Hurt {
         self.wolf_armor_broke = false
         self.sync_tags(lf)
         var out = Hurt()
@@ -3190,46 +3274,27 @@ impl Living {
         if types.is(d.kind, IS_FIRE) and fire_resistant {
             return out
         }
-        var damage = if amount < 0.0f32 { 0.0f32 } else { amount }
-        out.dealt = damage
-        if types.is(d.kind, IS_FREEZING) and lf.freeze_hurts_extra.contains(self.kind) {
-            // Five times as much to a kind in `#freeze_hurts_extra_types`.
-            damage = damage * 5.0f32
+        out.dealt = if amount < 0.0f32 { 0.0f32 } else { amount }
+        // Where plugins were asked about it, the hit as it came to them (CAL-2822).
+        let damage = if let a = asked { a.damage } else { self.hit_damage(lf, types, d, amount) }
+        let hit = if let a = asked { (a.rule, a.cooldown) } else { self.hit_cooldown(types, d, damage, blocks) }
+        if hit.0 == HIT_IGNORE {
+            return Hurt()
         }
-        if types.is(d.kind, DAMAGES_HELMET) and 5 < self.equipment.len() and self.equipment[5] != none {
-            // A quarter less where it wears something on its head, `hurtHelmet` doing nothing but
-            // for a player's (CAL-641).
-            damage = damage * 0.75f32
-        }
-        if damage.is_nan() or damage == f32.INFINITY or damage == f32.NEG_INFINITY {
-            damage = f32.MAX
-        }
-        out.taken = damage
-        out.full = true
-        // Vanilla's cooldown rule, or plugins' `combat` `invulnerability` op's answer where a claim
-        // on its type asks it (CAL-2186).
-        var hit = cooldown_rule(damage, self.last_hurt, self.damage_cooldown, types.is(d.kind, BYPASSES_COOLDOWN))
-        if blocks.combat_asks(self.kind, COMBAT_COOLDOWN) {
-            if let answer = blocks.combat_cooldown(self.victim(), d, types, damage, self.last_hurt, self.damage_cooldown) { hit = answer }
-        }
-        if hit.0 != HIT_FULL {
-            if hit.0 == HIT_IGNORE {
-                return Hurt()
-            }
-            let more = damage - self.last_hurt
-            let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, more, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
-            out.resisted = resisted
-            out.absorbed = absorbed
-            out.actually = ran
-            self.last_hurt = damage
-            out.full = false
-        } else {
-            self.last_hurt = damage
+        out.full = hit.0 == HIT_FULL
+        let comes = if out.full { damage } else { damage - self.last_hurt }
+        // What they left of it is dealt, but the hits after are held against it as it came.
+        let deals = if let a = asked { a.deals } else { comes }
+        out.taken = if deals == comes { damage } else { damage - comes + deals }
+        self.last_hurt = damage
+        if out.full {
             self.damage_cooldown = hit.1
-            let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, damage, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
-            out.resisted = resisted
-            out.absorbed = absorbed
-            out.actually = ran
+        }
+        let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, deals, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
+        out.resisted = resisted
+        out.absorbed = absorbed
+        out.actually = ran
+        if out.full {
             self.hurt_time = 10
         }
         if self.still_on_hurt and not self.dead_or_dying() {
@@ -3248,27 +3313,26 @@ impl Living {
             out.still_draws = some((a, b))
         }
         _ = self.blame(lf, types, d)
-        if out.full {
-            if not types.is(d.kind, NO_IMPACT) {
-                self.body.sync_velocity = true
+        if out.full and not types.is(d.kind, NO_IMPACT) {
+            self.body.sync_velocity = true
+        }
+        let push = if let a = asked { a.push } else if out.full and not types.is(d.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
+        if push != 0.0 {
+            // `dealDefaultKnockback`: along a projectile's way, else toward where it came
+            // from (CAL-159), a sulfur cube's holding a block its own, by the damage taken,
+            // `knockback_from` (CAL-1138).
+            var xd = 0.0
+            var zd = 0.0
+            if let way = d.knock {
+                let (kx, kz) = way
+                xd = -kx
+                zd = -kz
+            } else if let at = d.at {
+                let (x, _, z) = at
+                xd = x - self.body.x
+                zd = z - self.body.z
             }
-            if not types.is(d.kind, NO_KNOCKBACK) {
-                // `dealDefaultKnockback`: along a projectile's way, else toward where it came
-                // from (CAL-159), a sulfur cube's holding a block its own, by the damage taken,
-                // `knockback_from` (CAL-1138).
-                var xd = 0.0
-                var zd = 0.0
-                if let way = d.knock {
-                    let (kx, kz) = way
-                    xd = -kx
-                    zd = -kz
-                } else if let at = d.at {
-                    let (x, _, z) = at
-                    xd = x - self.body.x
-                    zd = z - self.body.z
-                }
-                self.knockback_from(lf, f64(0.4f32), xd, zd, d, damage, false, KNOCK_HURT, blocks, mut sounds)
-            }
+            self.knockback_from(lf, push, xd, zd, d, out.taken, false, KNOCK_HURT, blocks, mut sounds)
         }
         if self.dead_or_dying() {
             if self.death_protection(lf, types, d, totem, mut sounds, mut missing) {
@@ -4459,11 +4523,12 @@ impl Living {
     /// `tickServer` of its effect at `i` up to its act, `applyEffectTick` (CAL-163), `inverted`
     /// where healing harms it and harming heals, `isInvertedHealAndHarm`: false where it has no
     /// time left; else where its kind acts now, `shouldApplyEffectTickThisTick` of its time left,
-    /// or of its tick count where it lasts for ever, its act: regeneration's heal of 1 below its
-    /// most and instant health's of 4 doubled each level, which it does, and absorption's end once
-    /// its absorption's gone; and the hurts of poison while it has more than 1, of wither and of
-    /// instant damage, 6 doubled each level, which it gives back, `MAGIC_HURT` or `WITHER_HURT`
-    /// and the amount, for its kind to deal, as `hurtServer`.
+    /// or of its tick count where it lasts for ever, its act: absorption's end once its
+    /// absorption's gone; and, which it gives back, regeneration's heal of 1 below its most and
+    /// instant health's of 4 doubled each level, `NO_HURT` and the amount, for its kind to heal it,
+    /// and the hurts of poison while it has more than 1, of wither and of instant damage, 6 doubled
+    /// each level, `MAGIC_HURT` or `WITHER_HURT` and the amount, for its kind to deal, as
+    /// `hurtServer`.
     pub fn effect_act(mut self, lf: LivingFacts, i: usize, inverted: bool) -> (bool, i32, f32) {
         let e = self.effects[i].copy()
         if not e.remaining() {
@@ -4478,7 +4543,7 @@ impl Living {
         let kind = lf.effects[at].ticks
         if kind == HEALS {
             if self.health() < self.max_health(lf) {
-                self.heal(lf, 1.0f32)
+                return (true, NO_HURT, 1.0f32)
             }
         } else if kind == POISONS {
             if self.health() > 1.0f32 {
@@ -4488,8 +4553,7 @@ impl Living {
             return (true, WITHER_HURT, 1.0f32)
         } else if kind == HEALS_NOW or kind == HARMS_NOW {
             if (kind == HARMS_NOW) == inverted {
-                let amount = (4 << (amp & 31)).max(0)
-                self.heal(lf, f32.nearest(amount))
+                return (true, NO_HURT, f32.nearest((4 << (amp & 31)).max(0)))
             } else {
                 return (true, MAGIC_HURT, f32.nearest(6 << (amp & 31)))
             }
@@ -4530,7 +4594,8 @@ impl Living {
     pub fn tick_effects_unhurt(mut self, lf: LivingFacts) {
         var i: usize = 0
         while i < self.effects.len() {
-            let (kept, _, _) = self.effect_act(lf, i, false)
+            let (kept, hurt, amount) = self.effect_act(lf, i, false)
+            if hurt == NO_HURT and amount > 0.0f32 { self.heal(lf, amount) }
             if self.effect_end(lf, i, kept) {
                 i += 1
             }
@@ -6660,7 +6725,13 @@ impl Living {
     /// death times, absorption, impulse, attributes, fall flying and an empty brain, with what it
     /// keeps where vanilla puts it.
     pub fn save_into(self, t: mut JavaHashMap<String, Tag>, kind: str) {
-        var body = self.body.copy()
+        self.to_save().save_into(mut t, kind)
+    }
+
+    /// What `save_into` writes of it, as it is now, for another thread to put together (CAL-1781).
+    /// Its attributes are copied with one count where they're shared, `Attributes.share`.
+    pub fn to_save(self) -> SavedLiving {
+        var body = self.body.to_save()
         body.air = self.air()
         if self.invulnerable_time > 0 {
             body.extras.insert(String("invulnerable_time"), Tag.Int(self.invulnerable_time))
@@ -6669,8 +6740,58 @@ impl Living {
         if frozen > 0 {
             body.extras.insert(String("TicksFrozen"), Tag.Int(frozen))
         }
-        body.save_into(mut t, kind)
-        t.insert(String("Health"), Tag.Float(self.health()))
+        var worn = List<(usize, Tag)>()
+        for slot in 0..self.equipment.len() {
+            if let stack = self.equipment[slot] {
+                worn.push((slot, stack.copy()))
+            }
+        }
+        return SavedLiving {
+            body: body,
+            health: self.health(),
+            hurt_time: self.hurt_time,
+            death_time: self.death_time,
+            absorption: self.absorption,
+            impulse_grace: self.impulse_grace,
+            impulse_at: self.impulse_at,
+            attributes: self.attributes.copy(),
+            effects: self.effects.copy(),
+            fall_flying: i32(self.data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0,
+            sleeping: self.sleeping,
+            hurt_by_player: match self.hurt_by_player { some(who) => some((who, self.hurt_by_player_memory)), none => none },
+            hurt_by_mob: match self.hurt_by_mob { some(who) => some((who, self.body.tick_count - self.hurt_by_mob_stamp)), none => none },
+            worn: worn,
+            icon: if self.kept.contains("locator_bar_icon") { some(self.kept["locator_bar_icon"].copy()) } else { none },
+        }
+    }
+}
+
+/// What a living entity's saved with before its type's own, as it was in one tick (CAL-1781).
+pub struct SavedLiving {
+    body: SavedBody
+    health: f32
+    hurt_time: i32
+    death_time: i32
+    absorption: f32
+    impulse_grace: i32
+    impulse_at: (f64, f64, f64)?
+    attributes: Attributes
+    effects: List<ActiveEffect>
+    fall_flying: bool
+    sleeping: (i32, i32, i32)?
+    // Who last hurt it, a player with how much longer that's kept, a mob with how long ago it was.
+    hurt_by_player: ((i64, i64), i32)?
+    hurt_by_mob: ((i64, i64), i32)?
+    // What it wears and holds, by its slot.
+    worn: List<(usize, Tag)>
+    icon: Tag?
+}
+
+impl SavedLiving {
+    /// Puts it in `t` in the order vanilla puts it, as `Living.save_into` says.
+    pub fn save_into(self, t: mut JavaHashMap<String, Tag>, kind: str) {
+        self.body.save_into(mut t, kind)
+        t.insert(String("Health"), Tag.Float(self.health))
         t.insert(String("HurtTime"), Tag.Short(i16.wrap(self.hurt_time)))
         t.insert(String("DeathTime"), Tag.Short(i16.wrap(self.death_time)))
         t.insert(String("AbsorptionAmount"), Tag.Float(self.absorption))
@@ -6688,7 +6809,7 @@ impl Living {
             }
             t.insert(String("active_effects"), Tag.List(saved))
         }
-        t.insert(String("FallFlying"), flag(i32(self.data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0))
+        t.insert(String("FallFlying"), flag(self.fall_flying))
         if let at = self.sleeping {
             let (x, y, z) = at
             t.insert(String("sleeping_pos"), Tag.IntArray([x, y, z]))
@@ -6696,30 +6817,24 @@ impl Living {
         var brain = JavaHashMap<String, Tag>()
         brain.insert(String("memories"), Tag.Compound(JavaHashMap<String, Tag>()))
         t.insert(String("Brain"), Tag.Compound(brain))
-        if let who = self.hurt_by_player {
+        if let (who, left) = self.hurt_by_player {
             t.insert(String("last_hurt_by_player"), uuid_tag(who))
-            t.insert(String("last_hurt_by_player_memory_time"), Tag.Int(self.hurt_by_player_memory))
+            t.insert(String("last_hurt_by_player_memory_time"), Tag.Int(left))
         }
-        if let who = self.hurt_by_mob {
+        if let (who, since) = self.hurt_by_mob {
             t.insert(String("last_hurt_by_mob"), uuid_tag(who))
-            t.insert(String("ticks_since_last_hurt_by_mob"), Tag.Int(self.body.tick_count - self.hurt_by_mob_stamp))
+            t.insert(String("ticks_since_last_hurt_by_mob"), Tag.Int(since))
         }
-        let names = slot_names()
-        var worn = JavaHashMap<String, Tag>()
-        for slot in 0..names.len() {
-            if let stack = self.equipment[slot] {
+        if not self.worn.is_empty() {
+            let names = slot_names()
+            var worn = JavaHashMap<String, Tag>()
+            for (slot, stack) in self.worn {
                 worn.insert(names[slot].copy(), stack.copy())
             }
-        }
-        if not worn.is_empty() {
             t.insert(String("equipment"), Tag.Compound(worn))
         }
-        self.put_kept(mut t, "locator_bar_icon")
-    }
-
-    fn put_kept(self, t: mut JavaHashMap<String, Tag>, key: str) {
-        if self.kept.contains(key) {
-            t.insert(String(key), self.kept[key].copy())
+        if let icon = self.icon {
+            t.insert(String("locator_bar_icon"), icon.copy())
         }
     }
 }
@@ -7268,7 +7383,7 @@ impl ArmorStand {
             self.living.tell_met(told.before(i), sounds.len())
             if i.block {
                 c.advance(i.step)
-                if i.center_inside and forgets_fall(lf, f, i.state, self.living.body.player, self.living.body.portal) {
+                if forgets_fall(lf, f, i.state, i.center_inside, self.living.body.player, self.living.body.portal) {
                     self.living.body.reset_fall()
                 }
                 match self.living.touch(f, t.inside, i, mut c) {
@@ -8107,6 +8222,25 @@ pub const COMBAT_KNOCKBACK: u32 = 3
 /// ticks on the server's thread (CAL-2186). Claims ask only the ops the server runs.
 pub const WORKER_COMBAT_OPS: u32 = (1u32 << COMBAT_DAMAGE) | (1u32 << COMBAT_COOLDOWN) | (1u32 << COMBAT_KNOCKBACK)
 
+/// What a level's plugins are asked about in the middle of a living entity's turn, as bits
+/// (CAL-2822): a hurt and a heal. No mob ticks on a worker while there are any.
+pub const HEARS_DAMAGE: u32 = 1
+pub const HEARS_HEAL: u32 = 2
+
+/// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
+pub const HURT_PUSH: f64 = 0.4000000059604645
+
+/// A hit plugins' `entity_damage` was asked about, `Living.ask_hit` (CAL-2822): what it deals and
+/// how its cooldown takes it, a `HIT_*` and the cooldown a full one starts, as it came; and what
+/// they left of what it deals before armor, and of how hard it pushes, 0 for not at all.
+pub struct AskedHit {
+    pub damage: f32
+    pub rule: u32
+    pub cooldown: i32
+    pub deals: f32
+    pub push: f64
+}
+
 /// What a hit does against its victim's damage cooldown, the ABI's `HitCooldown` (CAL-2186):
 /// nothing, only its damage past the hit that began the cooldown, or all of it, starting a new
 /// cooldown.
@@ -8276,6 +8410,8 @@ pub interface CombatCalls {
     fn damage(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32?
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
+    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
+    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
 }
 
 /// The ops plugins' `combat` claims ask of hurts in a level this tick, by the victim's entity type
@@ -8400,6 +8536,22 @@ pub interface Warding {
     fn combat_knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
         return none
     }
+    /// Whether plugins are asked about `what`, `HEARS_DAMAGE` or `HEARS_HEAL`, here this tick
+    /// (CAL-2822).
+    fn hears_of(self, what: u32) -> bool {
+        return false
+    }
+    /// What plugins' `entity_damage` leaves of a hit by `d` on `victim`, the mob at the address
+    /// `mob`, that's to deal it `amount` and push it by `push`: none where one cancels it
+    /// (CAL-2822).
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
+        return some((amount, push))
+    }
+    /// What plugins' `entity_heal` leaves of a heal of `amount` of `victim`, the mob at the address
+    /// `mob`, `reason` why: none where one cancels it (CAL-2822).
+    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+        return some(amount)
+    }
 }
 
 /// The wear of a living entity's body armor a hurt showed, `Living.take_body_wear`: so much, as
@@ -8469,6 +8621,17 @@ pub struct Ward {
     /// How it gets up where it sleeps, which its hurt wakes it, `hurtServer`'s `stopSleeping`
     /// (CAL-701); none where nothing could tell.
     pub wake: Wake? = none
+    /// Whether plugins' `entity_damage` has been asked about the hit already, `Mob.asked_early`, and
+    /// what they left of it, none where one cancelled it (CAL-2822).
+    pub asked: bool = false
+    pub hit: AskedHit? = none
+}
+
+impl Ward {
+    /// Whether plugins cancelled the hit it's for.
+    pub fn refused(self) -> bool {
+        return self.asked and self.hit == none
+    }
 }
 
 /// `CombatRules.getDamageAfterAbsorb` of `damage` against `armor` and `toughness`, in floats, with
@@ -8723,11 +8886,12 @@ pub fn same_worn(a: List<Tag?>, b: List<Tag?>) -> bool {
     return true
 }
 
-/// Whether being inside `state` forgets a fall: a block in `#fall_damage_resetting`,
-/// `Entity.onInsideBlock`, or, for a player, `ServerPlayer.isFallDamageResettingPortal` (26.4):
-/// an end portal or gateway, or a nether portal where it takes no wait, `portal`.
-pub fn forgets_fall(lf: LivingFacts, f: Facts, state: u32, player: bool, portal: bool) -> bool {
-    if f.in_set(state, lf.fall_resetting) {
+/// Whether being inside `state` forgets a fall: a block in `#fall_damage_resetting` that the middle
+/// went through, `center`, `Entity.onInsideBlock`, or, for a player whose box is in it anywhere,
+/// `ServerPlayer.isFallDamageResettingPortal` (26.4): an end portal or gateway, or a nether portal
+/// where it takes no wait, `portal`.
+pub fn forgets_fall(lf: LivingFacts, f: Facts, state: u32, center: bool, player: bool, portal: bool) -> bool {
+    if center and f.in_set(state, lf.fall_resetting) {
         return true
     }
     if not player {

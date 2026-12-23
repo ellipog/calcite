@@ -7,7 +7,7 @@ description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i pl
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.19 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.20 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -57,6 +57,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Protokoll og tilkoblinger](net.md) | Råpakker, håndtrykk, egendefinerte datakanaler, konfigurasjonsoppgaver, omtilordning av register-ID-er og avgjørelser ved innlogging. Råpakkefunksjoner er bundet til protokollversjonen. |
 | [RPC for administrasjon](rpc.md) | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API, og som klientene kan kalle. |
 | [Ressurspakker](resource_pack.md) | Pakker en plugin publiserer mens serveren kjører, og adressen en spiller laster hver av dem ned fra. |
+| [Datamappe](data_folder.md) | Én mappe i `plugins/`, lest og skrevet med én gang. Stier er relative til den, med `/` mellom navnene. Et kall som mislykkes, gir `not_found` når filen eller en mappe på veien ikke finnes, `denied` for en sti utenfor mappen eller en systemet nekter, `budget_exceeded` over grensene for kall og byte, og `io_error` for alt annet. `last_error` sier så hvorfor i klartekst. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter. |
 | [Hendelser](events.md) | Alle hendelser med kontekster og felt. |
 | [Leverandører](providers.md) | Alle utskiftbare spillsystemer og operasjonene deres. |
 | [Typer](types.md) | Enum-typer og minneoppsett for poster som overføres i bolker. |
@@ -96,10 +97,11 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | `worldgen` | 3 | `WorldgenCtx` | En arbeidstråd for chunker utfører et genereringstrinn eller et kall til chunklageret. Kallene er tilstandsløse og får seed basert på verdenens seed, plugin, chunk og trinn. Dermed kan de kjøre parallelt og i vilkårlig rekkefølge. |
 | `net` | 4 | `NetCtx` | Nettverkshåndtering for en tilkobling før eller utenfor regionens tick. Dette omfatter statusping, innlogging, konfigurasjon, råpakker og egendefinerte nyttelaster. |
 | `storage` | 5 | `StorageCtx` | Lagringstråden til en fast tilordnet leverandørinstans. Handlet til lageret er bare gyldig i det aktuelle kallet. |
+| `server` | 6 | `ServerCtx` | Hele serveren, på én tråd mens ingen region ticker: hver hendelse, kommando, oppgave, melding og hvert asynkrone resultat for en plugin som har fått `whole_world`, i stedet for region- eller global-konteksten. Alle påloggede spillere, blokker og entiteter, i alle regioner og verdener, regnes som i denne regionen. Et kalls egne endringer vises når det leser senere, og utføres når det returnerer, hvis det lykkes. Innlasting, avlasting, leverandører og tjenester beholder sine vanlige kontekster. Kom i 1.20. |
 
 ## Konteksttokener {#context-tokens}
 
-Hosten oppretter et konteksttoken av typen `u64` for hvert kall. Bit 0–31 angir plassen til kallet, bit 32–55 serienummeret, bit 56–59 konteksten (1 region, 2 global, 3 worldgen, 4 net, 5 storage) og bit 60–63 flaggene. Bit 60 markerer innlastingsfasen. Alle funksjoner tar tokenet først. Hvis tokenet ikke er nøyaktig det hosten opprettet for et aktivt kall, får du `stale_context`.
+Hosten oppretter et konteksttoken av typen `u64` for hvert kall. Bit 0–31 angir plassen til kallet, bit 32–55 serienummeret, bit 56–59 konteksten (1 region, 2 global, 3 worldgen, 4 net, 5 storage, 6 server) og bit 60–63 flaggene. Bit 60 markerer innlastingsfasen. Alle funksjoner tar tokenet først. Hvis tokenet ikke er nøyaktig det hosten opprettet for et aktivt kall, får du `stale_context`.
 
 ## Handles {#handles}
 
@@ -142,6 +144,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `plugin_events` | 10 | 1.0 | Hendelser som én plugin definerer og utløser, og som andre plugins abonnerer på. Dette støttes av native plugins og WebAssembly-plugins. Det støttes ikke i andre kjøremiljøer. |
 | `management_rpc` | 11 | 1.0 | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Ressurspakker en plugin publiserer mens serveren kjører, og som spillerne laster ned fra serverens egen port eller fra adressen driftsansvarlig har satt. |
+| `data_folder` | 13 | 1.20 | Én mappe i `plugins/` som en plugin leser og skriver med én gang, for eksempel den den hadde som Java-plugin. |
 
 ## Rettigheter {#capabilities}
 
@@ -174,9 +177,12 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `protect_mining` | 22 | nei | Stopp spillerens utvinning før blokken fjernes. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `action_audit` | 23 | nei | Les data om blokkentiteter og inventar i handlingslogger og stans utvinning før simulering. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `udp_listen` | 24 | nei | Motta UDP-datagrammer i sanntid og svare nylige avsendere. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
-| `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken. Krever også `mine_as_player`. Med `require-trusted-plugins=true` må begge rettighetene gis eksplisitt, også til klarerte plugins. |
+| `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken, eller så langt servereieren har satt for pluginen. Krever også `mine_as_player`. Med `require-trusted-plugins=true` må begge rettighetene gis eksplisitt, også til klarerte plugins. |
 | `mining_observer` | 26 | nei | Les en avgrenset historikk over utvinning og blokker vist i nærheten. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
 | `visibility_control` | 27 | nei | Styr midlertidig strengere synlighet for en spiller i regionen. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
+| `whole_world` | 28 | nei | Nå alle spillere, blokker og entiteter på serveren fra alle kall. Hendelsene, kommandoene, oppgavene, meldingene og de asynkrone resultatene til pluginen kjører i `server`-konteksten, på én tråd mens ingen region ticker. |
+| `hold_tick` | 30 | nei | Bruke opptil 5 sekunder på en tick, slik kode skrevet for Paper kan, der en annen plugin ville blitt stoppet ved tickbudsjettet sitt. Serveren venter på den, og loggen sier fra når det skjedde. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
+| `data_folder` | 29 | nei | Lese og skrive mappen `data_folder` navngir i `plugin.toml`, `plugins/<data_folder>/`, med kall som svarer med én gang. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
@@ -186,7 +192,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
@@ -210,6 +216,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 
 ## Eksporter {#exports}
 

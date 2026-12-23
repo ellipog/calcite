@@ -1057,7 +1057,7 @@ The `shelf-hollow` configuration is `end`'s world, a north-facing chiseled books
 
 The `damage-unliving` configuration is `end`'s world, the bot running `damage` on what isn't living: an item, twice, the second time destroying it; an experience orb; a boat, twice, the second time breaking it; a minecart, in creative mode; an item frame holding an apple, which drops it and then breaks; a fixed frame, which only `out_of_world` breaks; a leash knot; an arrow, a falling block and a marker, which take nothing; a shulker bullet, which is destroyed; and, with `mob_griefing` off, an item a husk hurts; and a TNT minecart dealt it by a burning arrow, which blows up (CAL-611).
 
-The `spectator-chunks` configuration is `end`'s world, the bot in spectator mode with `spectators_generate_chunks` off teleporting 300 and then 340 blocks east, where nothing loads, then turning creative, where it does, and spectator again (CAL-614).
+The `spectator-chunks` configuration is `end`'s world, the bot in spectator mode with `spectators_generate_chunks` off teleporting 300 and then 340 blocks east, where nothing loads, then turning creative, where it does, and spectator again (CAL-614). Then, 400 blocks south, it goes a block across, which loads nothing, and down, which loads the chunks it goes down in, so it ticks there and its speed effect runs (CAL-2962).
 
 The `forgive-death` configuration is `end`'s world, a wolf and a zombified piglin without AI angry at the bot, which a lit creeper then kills in survival mode, so both forget it as it dies in the creeper's tick (CAL-614).
 
@@ -1206,6 +1206,8 @@ The `rider-effects` configuration is `end`'s world: the bot rides a tame horse w
 The `spectator-portals` configuration is `end`'s world: the bot, a spectator, uses a nether portal with no portal in the Nether to lead to, and is told `spectator.cannot_teleport`; then a portal's built in the Nether and the bot uses it again and is taken there (CAL-734). The Nether's chunks differ after the trip, as every Nether arrival does.
 
 The `broadcast-riders` configuration is `end`'s world at an `entity-broadcast-range-percentage` of 10: an item, seen from 9.6 blocks, summoned 12 blocks south with a pig riding it, seen from 16. The item's seen as it's added, by the pig's range (CAL-742).
+
+The `riders-loaded` configuration loads [`riders-loaded.txt`](fixtures/riders-loaded.txt)'s world, four minecarts 200 blocks east with a villager in each, at the same tenth. The bot's teleported 14 blocks from them, further than a minecart's seen and nearer than a villager is. Their chunk loads for it, and both servers have them in the level before the bot has the chunk, so none is sent yet. Then the bot's teleported away and back, and they come in the order of the level's map of entities, each minecart by its villager's range (CAL-2912).
 
 The `hurt-wards` configuration is `end`'s world with a pack of `rig:breach`, a weapon's whose `armor_effectiveness` draws a `random_chance`, and `rig:guard`, armor's whose `damage_protection` draws one, taped (CAL-807, CAL-805). The bot hits a tame horse in iron horse armor of unbreaking III four times with a sword of `rig:breach`, the last twice in a tick, the second refused by its cooldown; then a zombie in a chestplate of `rig:guard` stands on magma for 5 seconds. Inside each hurt the armor's unbreaking draws, then breach's requirement, then guard's, as `actuallyHurt` draws them, and the refused hit draws neither.
 

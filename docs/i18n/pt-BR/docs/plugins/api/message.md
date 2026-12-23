@@ -15,7 +15,7 @@ Envia uma mensagem para uma das instâncias do próprio plugin, entregue na barr
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 92 | 1.0 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
@@ -37,7 +37,7 @@ Envia uma mensagem à instância global de outro plugin. A entrega ocorre na bar
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 93 | 1.0 | region, global | `messaging` | `core` | independente da versão do protocolo |
+| 93 | 1.0 | region, global, server | `messaging` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len);
