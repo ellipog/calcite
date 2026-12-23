@@ -470,13 +470,13 @@ Estas no funcionan, y tienen en su lugar una función live:
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` y otras llamadas sobre las entidades de una región | `wrong_phase` o `unsupported` | `live_entity_spawn` y las demás |
-| `entity_by_uuid` | `wrong_phase` | `live_entity_by_uuid` |
+| `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 
 Un comando que ejecuta `command_run_console` también llega después de la llamada, así que su efecto no se puede leer en la misma llamada.
 
 Lo que se registra durante la carga, como `registry_register`, `command_register` y `event_subscribe`, no tiene método en `LiveCtx`.
 
-Un plugin puede tener además [`whole_world`](calling-the-host.md#the-whole-world). Sus eventos, comandos y tareas llegan entonces a todo el mundo con las funciones normales, y tienen la memoria de la instancia. Sus llamadas live siguen igual, y en ellas `chunk_load` y `player_has_played` dan `wrong_phase`. Cuando el `chunk_load` de otro plugin hace que se carguen o descarguen chunks, la instancia se entera al terminar la llamada de ese plugin.
+Un plugin puede tener además [`whole_world`](calling-the-host.md#the-whole-world). Sus eventos, comandos y tareas llegan entonces a todo el mundo con las funciones normales, y tienen la memoria de la instancia. Sus llamadas live siguen igual, y en ellas `chunk_load` y `player_has_played` dan `wrong_scope`. Cuando el `chunk_load` de otro plugin hace que se carguen o descarguen chunks, la instancia se entera al terminar la llamada de ese plugin.
 
 ## Más tarde {#later}
 

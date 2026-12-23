@@ -470,13 +470,13 @@ live 呼び出しの中では、リージョンとグローバルのスコープ
 | --- | --- | --- |
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` など、リージョンのエンティティへの呼び出し | `wrong_phase` または `unsupported` | `live_entity_spawn` など |
-| `entity_by_uuid` | `wrong_phase` | `live_entity_by_uuid` |
+| `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 
 `command_run_console` が実行するコマンドも呼び出しの後に来るので、その効果を同じ呼び出しの中では読み取れません。
 
 `registry_register`、`command_register`、`event_subscribe` のように読み込み時に登録するものには、`LiveCtx` のメソッドはありません。
 
-プラグインは [`whole_world`](calling-the-host.md#the-whole-world) も一緒に持てます。その場合、イベント、コマンド、タスクは通常の関数でワールド全体に届き、インスタンスのメモリも使えます。live 呼び出しは変わらず、その中では `chunk_load` と `player_has_played` は `wrong_phase` を返します。別のプラグインの `chunk_load` でチャンクが読み込まれたりアンロードされたりしたときは、そのプラグインの呼び出しが終わってからインスタンスに知らされます。
+プラグインは [`whole_world`](calling-the-host.md#the-whole-world) も一緒に持てます。その場合、イベント、コマンド、タスクは通常の関数でワールド全体に届き、インスタンスのメモリも使えます。live 呼び出しは変わらず、その中では `chunk_load` と `player_has_played` は `wrong_scope` を返します。別のプラグインの `chunk_load` でチャンクが読み込まれたりアンロードされたりしたときは、そのプラグインの呼び出しが終わってからインスタンスに知らされます。
 
 ## 後で実行する {#later}
 

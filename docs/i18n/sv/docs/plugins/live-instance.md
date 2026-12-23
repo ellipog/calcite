@@ -470,13 +470,13 @@ De här fungerar inte, och har en livefunktion i stället:
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` och andra anrop på en regions entiteter | `wrong_phase` eller `unsupported` | `live_entity_spawn` och de andra |
-| `entity_by_uuid` | `wrong_phase` | `live_entity_by_uuid` |
+| `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 
 Ett kommando som `command_run_console` kör kommer också efter anropet, så dess effekt kan inte läsas i samma anrop.
 
 Det som registreras vid laddningen, som `registry_register`, `command_register` och `event_subscribe`, har ingen metod på `LiveCtx`.
 
-En plugin kan ha [`whole_world`](calling-the-host.md#the-whole-world) också. Dess händelser, kommandon och uppgifter når då hela världen med de vanliga funktionerna, och har instansens minne. Liveanropen är som förut, och `chunk_load` och `player_has_played` ger `wrong_phase` i dem. När en annan plugins `chunk_load` gör att chunkar laddas in eller ur får instansen veta det när den pluginens anrop är klart.
+En plugin kan ha [`whole_world`](calling-the-host.md#the-whole-world) också. Dess händelser, kommandon och uppgifter når då hela världen med de vanliga funktionerna, och har instansens minne. Liveanropen är som förut, och `chunk_load` och `player_has_played` ger `wrong_scope` i dem. När en annan plugins `chunk_load` gör att chunkar laddas in eller ur får instansen veta det när den pluginens anrop är klart.
 
 ## Senare {#later}
 
