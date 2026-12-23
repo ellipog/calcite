@@ -2710,7 +2710,10 @@ CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(
 /* Reads a page of the changes kept for a watched world, oldest first, without using them up for
  * another plugin. Asking for changes from a number on says this plugin is done with those before
  * it, which the server forgets once every plugin watching the world is. It keeps at most 262,144
- * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed.
+ * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed. A new
+ * log begins when the server starts, when the world is loaded again and when a plugin starts
+ * watching a world none was watching. A number from an earlier log gives a page from the oldest
+ * change kept and 9,223,372,036,854,775,807 missed, as nobody counted what changed in between.
  * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
  * can't read the world. (ID 259)
  */
