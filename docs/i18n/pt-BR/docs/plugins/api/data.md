@@ -15,7 +15,7 @@ Lê um registro armazenado. O host mantém os bytes, que acompanham o dono entre
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 85 | 1.0 | region, global | `persistence` | `core` | independente da versão do protocolo |
+| 85 | 1.0 | region, global, server | `persistence` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -36,7 +36,7 @@ Grava um registro. Ele acompanha o salvamento automático do mundo e é registra
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 86 | 1.0 | region, global | `persistence` | `core` | independente da versão do protocolo |
+| 86 | 1.0 | region, global, server | `persistence` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -58,7 +58,7 @@ Remove um registro armazenado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 87 | 1.0 | region, global | `persistence` | `core` | independente da versão do protocolo |
+| 87 | 1.0 | region, global, server | `persistence` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len);
@@ -79,7 +79,7 @@ Lê um registro persistente do jogador pertencente ao plugin que fez a chamada, 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | global | `persistence` | `core` | independente da versão do protocolo |
+| 178 | 1.0 | global, server | `persistence` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -98,7 +98,7 @@ Grava um registro persistente do jogador pertencente ao plugin que fez a chamada
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.0 | global | `persistence` | `core` | independente da versão do protocolo |
+| 179 | 1.0 | global, server | `persistence` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);

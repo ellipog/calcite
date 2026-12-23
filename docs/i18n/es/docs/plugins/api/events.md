@@ -377,7 +377,7 @@ Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún n
 
 ## entity_damage
 
-Una entidad está a punto de recibir daño. El servidor aún no dispara este evento.
+Un jugador está a punto de recibir daño, después de la invulnerabilidad, la pausa entre daños y la dificultad, y antes del bloqueo y la armadura. Cancelar lo deja ileso. El servidor aún no dispara este evento para mobs ni otras entidades.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

@@ -86,7 +86,7 @@ capabilities = ["files", "net_http"]
 
 By default a plugin gets every capability it requests, unless the operator lists it under `deny` in `plugins/capabilities.toml`.
 
-With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 28 capabilities are granted on request, such as `files`. The other 19, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 31 capabilities are granted on request, such as `files`. The other 22, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]

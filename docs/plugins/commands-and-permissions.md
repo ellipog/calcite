@@ -96,7 +96,7 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 | `arg_parsed<T>(cmd, name)` | A plugin argument, read by `T.parse_arg`. |
 | `need(value, name)` | The value, or the failure "missing argument" for a required one that's absent. |
 | `reply(ctx, text, failure)` | Sends `text` to the sender, in red when `failure` is true. |
-| `suggest(ctx, options)` | Answers a completion request. The first 256 options are sent. |
+| `suggest(ctx, options)` | Answers a completion request. The first 256 options are sent, and replace the whole argument. To complete a later word of a `greedy` one, set the output to a compound of `options` and `from`, the UTF-16 units before that word. |
 | `command_spec(path, args, optional_from, permission, scope)` | Builds the spec `command_register` takes. `arg_spec` builds each argument. |
 
 The `arg_` helpers return `none` for an argument that wasn't given, and fail with a `Text` for one that doesn't read as the type.
@@ -112,6 +112,9 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `optional_from` | The index of the first argument that may be left out, or the number of arguments for none. |
 | `permission` | The node it needs, or an empty string. |
 | `scope` | `"region"` for players only, in their region, or `"global"` for the global instance, the console and RCON too. |
+| `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
+
+A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
 
 Each argument has a `name`, a `parser`, optional `props` and, with `suggest: "ask_server"`, completions from the plugin. The parsers are vanilla's: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` and `word`.
 

@@ -131,6 +131,9 @@ export const STORE_ES: StoreDict = {
 		mine_from_origin: 'Sigue minando en nombre de un jugador que se ha alejado, hasta a 16 bloques del primero si no fijas otra distancia',
 		mining_observer: 'Lee lo que minan los jugadores y lo que el anti-xray les muestra cerca',
 		visibility_control: 'Hace más estricto el anti-xray para un jugador durante un tiempo',
+		whole_world: 'Llega a todos los jugadores, bloques y entidades desde cualquier llamada',
+		data_folder: 'Lee y escribe una carpeta de plugins, como la que usaba en Java',
+		hold_tick: 'Puede detener el servidor hasta 5 segundos seguidos',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

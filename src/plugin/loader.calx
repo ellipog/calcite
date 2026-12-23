@@ -28,7 +28,8 @@ module plugin.loader
 
 import chat.component.{Component}
 import chat.language.{Language}
-import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE}
+import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER}
+import plugin.abi_v1.{CAP_DATA_FOLDER, EVENT_PLAYER_LEVEL_CHANGE, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
@@ -43,7 +44,7 @@ import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
-import plugin.service_host.{Broadcast, Departures, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
+import plugin.service_host.{Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
@@ -67,7 +68,7 @@ import std.bytes.{put_u32_le, put_u64_le, u64_le}
 import std.net.{Net}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
-import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
+import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange}
@@ -81,7 +82,8 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.data_folder.{TICK_WAIT_NS}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
@@ -130,7 +132,7 @@ import server.world_opens.{OpenRequest}
 import std.env.{os}
 import std.fs.{FileLock, kind as file_kind, list, make_dir_all, read_text, remove_dir_all, temp_dir, write}
 import std.panic.{Panic, isolate, pop_context}
-import std.path.{join}
+import std.path.{file_name, join}
 import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -172,6 +174,14 @@ pub struct Settings {
     pub budgets: Budgets = Budgets {}
     pub terrain_ticket_limit: usize = DEFAULT_TERRAIN_TICKETS
     pub terrain_ready_ticks: u64 = 100
+    /// How many milliseconds a plugin with `hold_tick` has in a tick, `isolation.hold_tick_ms` of
+    /// `crash-hang-seconds` (CAL-2839).
+    pub hold_ms: i32 = HOLD_TICK_MS
+    /// How long such plugins may have held a tick up before none of them starts another call in it,
+    /// and how long a tick may wait for plugins' files and chunks: `isolation.hold_start_ns` and
+    /// `tick_wait_ns` of the same.
+    pub hold_start_ns: u64 = HOLD_START_NS
+    pub tick_wait_ns: u64 = TICK_WAIT_NS
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
     pub fault_limit: i32 = 5
     pub fault_window_seconds: i32 = 60
@@ -272,6 +282,10 @@ pub enum Problem {
     Duplicate(String)
     /// Another plugin, by ID, uses the same native library mapping.
     DuplicateLibrary(String)
+    /// The data folder it names is another plugin's, given with that plugin's ID (CAL-2839).
+    FolderTaken(String, String)
+    /// The data folder it names is one in `plugins/` that a source plugin is built from.
+    FolderBuilt(String)
     /// It was built for this `calcite_v1` major and minor version.
     Api(u32, u32)
     /// Its declared protocols don't include the server's.
@@ -402,6 +416,13 @@ pub enum Notice {
     Log(String, u32, String)
     /// A fault in a plugin's call.
     Faulted(Fault)
+    /// A plugin with `hold_tick` held the server up for a tick or more (CAL-2839): its ID, for how many
+    /// ticks since the last such line, the milliseconds they took in all, and the handler that took
+    /// longest with its milliseconds. At most once in ten seconds per plugin.
+    HeldTick(String, u64, u64, String, u64)
+    /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
+    /// stops it.
+    MayStop(String, i32)
     /// How many more faults a plugin that's never disabled had in the window, past those with lines of
     /// their own.
     MoreFaults(String, u64)
@@ -503,7 +524,22 @@ pub struct Plugin {
     cache_entry: String
 }
 
+// The calls a plugin granted `whole_world` has in the server scope (CAL-2839). Its providers,
+// services, loading and network calls keep the scopes any plugin's have.
+fn whole_kind(kind: u32) -> bool {
+    return match kind {
+        CALL_KIND_EVENT | CALL_KIND_COMMAND | CALL_KIND_TASK | CALL_KIND_MESSAGE | CALL_KIND_ASYNC => true,
+        CALL_KIND_CALLBACK | CALL_KIND_DIALOG | CALL_KIND_RPC | CALL_KIND_RELOAD => true,
+        _ => false,
+    }
+}
+
 impl Plugin {
+    /// Whether it's granted `whole_world` (CAL-2839).
+    pub fn whole(self) -> bool {
+        return self.granted & (1u64 << CAP_WHOLE_WORLD) != 0
+    }
+
     pub fn replay_hash(self) -> String {
         return if self.artifact.kind == Kind.Source { self.cache_entry.copy() } else { self.artifact.hash.copy() }
     }
@@ -550,7 +586,7 @@ impl Plugin {
                     var guard = made_guard
                     if let s = scope { guard.use_worker(s.copy()) } else { guard.as_worker() }
                     guard.ahead()
-                    var host = HostBox.new(self.manifest.id.copy(), self.granted, features)
+                    var host = HostBox.new(self.manifest.id.copy(), self.granted, features, self.guard.budgets.limits(native))
                     host.restore_targets(targets.copy())
                     // Only a native library calls the host through a table.
                     let table = if native { native_table(host.addr(), features) } else { List<u64>() }
@@ -719,6 +755,7 @@ fn ahead_bindings(b: own Bindings, clock: AheadCall) -> Bindings {
     out.event = none
     out.region_entities = none
     out.service_clock = 0
+    out.folder_clock = 0
     out.nest = 0
     out.clocks = 0
     out.load_clocks = 0
@@ -753,7 +790,7 @@ fn ahead_in_turn(p: Plugin, bindings: Bindings, input: List<u8>, claim: u64, ms:
     var guard = made
     guard.as_worker()
     guard.ahead()
-    var host = HostBox.new(p.manifest.id.copy(), p.granted, features)
+    var host = HostBox.new(p.manifest.id.copy(), p.granted, features, p.guard.budgets.limits(false))
     host.restore_targets(targets)
     let services = unsafe { services_at(bindings.services) }
     let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms }
@@ -1713,7 +1750,7 @@ impl TerrainSlot {
             StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
             StageRunner.Wasm(_) => guard.as_worker(),
         }
-        var host = HostBox.new(self.id.copy(), self.granted, self.features)
+        var host = HostBox.new(self.id.copy(), self.granted, self.features, self.budgets.limits(self.native()))
         host.restore_targets(self.targets.copy())
         // Only a native library calls the host through a table.
         let words = if self.native() { native_table(host.addr(), self.features) } else { List<u64>() }
@@ -1955,6 +1992,7 @@ impl ProviderFrame {
             }
         }
         b.subject = some(subject)
+        b.whole = false
         b.event = none
         b.menu_owner = none
         b.menu_serial = 0
@@ -1989,8 +2027,12 @@ fn plugin_output(p: Plugin) -> List<u8> {
 }
 
 // The deepest a chain of service calls goes (CAL-1760). Each WASM service in the chain runs in
-// its own store with its own 512 KiB stack on the tick thread's 8 MiB.
+// its own store with its own `WASM_STACK` on the tick thread's 8 MiB.
 const MAX_SERVICE_DEPTH: u32 = 4
+// How much of the thread's stack the calls so far may have used when another starts in them. Of the
+// 8 MiB that leaves the new one its own, 1 MiB for the host's work in it, and 2 MiB for what the
+// server had used before the first. Only calls that recurse for long come near it (CAL-2839).
+const NESTED_STACK: u64 = 5 * 1048576 - u64(WASM_STACK)
 
 // What a caller keeps of its time and fuel when it calls a service, to go on with once the call
 // returns (CAL-1760): a caller with less left is refused, and the service runs on the rest.
@@ -2049,6 +2091,8 @@ struct ServiceFrame {
     bindings_at: u64
     service_clock: u64
     depth: u32 = 0
+    // Where the thread's stack was as the first of the calls started. It grows down from there.
+    stack_at: u64 = 0
     faults: List<(usize, Fault)> = []
     // When the call that runs now must end, in nanoseconds of charged time: since `began` on
     // `call_clock`, which times every call routed here, less what the service clock holds, and no
@@ -2362,6 +2406,8 @@ struct Lending {
 fn may_lend(frame: ServiceFrame, found: usize?) -> i32? {
     let k = found else return some(STATUS_DENIED)
     if frame.depth >= MAX_SERVICE_DEPTH or not frame.available(k) { return some(STATUS_DENIED) }
+    var here: u64 = 0
+    if frame.stack_at.saturating_sub(unsafe { u64(addr_of(mut here).addr()) }) > NESTED_STACK { return some(STATUS_DENIED) }
     let p = unsafe { frame.plugins.at(k) }
     var refused: i32? = none
     if let Backend.Foreign(_, _) = p.value.backend { refused = some(STATUS_DENIED) }
@@ -2551,8 +2597,16 @@ fn frame_act_failed(at: u64) -> bool {
 impl Router {
     // Runs `lending`, the call of the plugin lent at `k` of `frame`, `owner`, handed `given`, from
     // the call whose token with the services is `parent`: what it came to (CAL-1760, CAL-1800).
-    fn run_lent(self, frame: own Box<ServiceFrame>, k: usize, scope: u32, lending: Lending, given: List<u8>, parent: CtxToken, owner: String) -> Routed {
+    fn run_lent(self, frame: own Box<ServiceFrame>, k: usize, called_in: u32, lending: Lending, given: List<u8>, parent: CtxToken, owner: String) -> Routed {
         let cell: [u64; 1] = [self.at]
+        // What a call in the server scope calls runs in the region that call is for, or the global
+        // scope where it's for none, as the plugin called may not have asked for more (CAL-2839).
+        let scope = if called_in == SCOPE_SERVER {
+            let bound = unsafe { frame.value.bindings() }
+            let region = bound.value.region
+            unsafe { _ = bound.into_ptr() }
+            if region != 0 { SCOPE_REGION } else { SCOPE_GLOBAL }
+        } else { called_in }
         // A layer's time is its own, on its own tick budget, never its caller's (CAL-1800).
         let layer = lending.mob != none
         let parent_act_failed = frame.value.act_failed
@@ -2663,6 +2717,7 @@ impl Router {
         b.act_service = lending.act_service
         if query != none { b.voter = none }
         b.lent = true
+        b.whole = false
         b.menu_owner = none
         b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
@@ -2868,6 +2923,22 @@ impl Router {
         return routed
     }
 }
+
+// How a plugin with `hold_tick` holds the server up (CAL-2839): what its calls took in this tick, the
+// ticks since it was last told of that it held for as long as a tick or more, what those took, the
+// call that took longest and its handler, and the tick it was told of.
+struct HeldUp {
+    plugin: String
+    tick_ns: u64 = 0
+    ticks: u64 = 0
+    all_ns: u64 = 0
+    longest_ns: u64 = 0
+    handler: String = String()
+    told: u64? = none
+}
+
+// How many times the usual fuel for a millisecond such a plugin has.
+const HOLD_FUEL: u64 = 8
 
 // A plugin on its way through the checks, before it's loaded.
 struct Candidate {
@@ -3805,6 +3876,18 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    // The time plugins with `hold_tick` have held this tick up, and how each has (CAL-2839).
+    held_ns: u64 = 0
+    // What that was when the hang guard last heard from the server, till the next tick starts.
+    held_heard: u64? = none
+    held_up: SortedMap<String, HeldUp> = SortedMap<String, HeldUp>()
+    // The plugins granted `whole_world` that a reload put in place, by ID, with the version each
+    // replaced, till their `on_reload` is called (CAL-2839).
+    entering: List<(String, String)> = []
+    /// The moves calls in the server scope asked for since the last barrier, which makes them.
+    pub waiting_moves: List<PlayerChange> = []
+    // The states among the first of them, as calls in the server scope read them (CAL-2839).
+    waiting_blocks: (usize, Shared<Map<(u64, i32, i32, i32), u32>>)? = none
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<TerrainTicket> = []
     terrain_held_cache: Shared<Set<TerrainRequest>>? = none
@@ -3869,6 +3952,10 @@ pub struct PluginHost {
     // The wall time of the plugin calls nested in the one running, in a box of its own so the
     // address `bindings.nest` holds stays put (CAL-1733).
     nest: Box<[u64; 1]>? = none
+    // Whether a plugin's call is under way, which `call` made.
+    calling: bool = false
+    // The service clock `Bindings.folder_clock` points at, laid out as `invoke_routed` has its own.
+    folder_clock: Box<[u64; 5]>? = none
     // The clock calls are timed on, which each guard has a copy of, a set clock's time and thread
     // CPU time, and the last reading of the CPU clock, each in a box of its own so the address the
     // copies read stays put (CAL-2049, CAL-1967).
@@ -4081,7 +4168,7 @@ impl PluginHost {
         var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.replays = host.settings.replays or tape.tape_replays()
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS) | (1u64 << FEATURE_DATA_FOLDER)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -4092,6 +4179,9 @@ impl PluginHost {
             let p = Box([0u64]).into_ptr()
             host.bindings.nest = u64(p.addr())
             host.nest = some(p.to_box())
+            let f = Box([0u64, 0, 0, 0, 0]).into_ptr()
+            host.bindings.folder_clock = u64(f.addr())
+            host.folder_clock = some(f.to_box())
             let m = Box([0u64, 0]).into_ptr()
             host.call_clock = host.call_clock.marked(u64(m.addr()))
             host.cpu_mark = some(m.to_box())
@@ -4256,7 +4346,11 @@ impl PluginHost {
             if not d.denied.is_empty() or not d.unknown.is_empty() {
                 self.notices.push(Notice.Denied(m.id.copy(), d.denied.copy(), d.unknown.copy()))
             }
+            if d.denied.contains("hold_tick") { self.notices.push(Notice.MayStop(m.id.copy(), policy.budgets(m.id.copy()).tick_ms)) }
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, auto_elevated: d.auto_elevated.copy(), wasm_missed: pick == WasmPick.Native })
+        }
+        for i in 0..out.len() {
+            if let p = folder_problem(i, out, seen, found) { out[i].problem = some(p) }
         }
         if peek_native {
             for id in self.settings.wasm_only {
@@ -4337,6 +4431,7 @@ impl PluginHost {
         if let (cached, ms) = c.compiled {
             self.notices.push(Notice.Compiled(id.copy(), cached, ms))
         }
+        let budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
         // Only the selected owner takes an open heap. Release it before its guard
         // claims a slot, so the last slot always goes to the first ready plugin.
         var native: NativeLib? = none
@@ -4344,7 +4439,7 @@ impl PluginHost {
         if let mapped = c.mapped.take() {
             if self.settings.live_terrain and mapped.supports_terrain() { features |= 1u64 << FEATURE_WORLDGEN }
             let start = unsafe { Instant.now() }
-            match mapped.start(c.granted, features) {
+            match mapped.start(c.granted, features, budgets.limits(true)) {
                 ok(lib) => native = some(lib),
                 err(e) => {
                     self.notices.push(Notice.Refused(id.copy(), open_problem(e)))
@@ -4353,7 +4448,6 @@ impl PluginHost {
             }
             c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
         }
-        let budgets = policy.budgets(id.copy())
         var guard = Guard.new(id.copy(), budgets, policy.fault_limit(id.copy(), self.settings.fault_limit), self.settings.fault_window_seconds, native != none) else {
             self.notices.push(Notice.Refused(id.copy(), Problem.HeapUnavailable))
             return false
@@ -4366,7 +4460,10 @@ impl PluginHost {
         }
         guard.reports_out = self.reports_out.copy()
         if native != none and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
-        unsafe { guard.use_call_clock(self.call_clock) }
+        unsafe {
+            guard.use_call_clock(self.call_clock)
+            guard.use_folder_clock(self.bindings.folder_clock)
+        }
         if self.clocks != none or self.settings.terrain_inputs { guard.input_time(self.tick_ns) }
         var backend = Backend.None
         var runtime = String("native")
@@ -4398,7 +4495,7 @@ impl PluginHost {
                 if self.settings.live_terrain { features |= 1u64 << FEATURE_WORLDGEN }
                 match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
-                        backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features))
+                        backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features, budgets.limits(false)))
                         loaded = true
                     },
                     err(e) => {
@@ -4443,6 +4540,7 @@ impl PluginHost {
                 if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
                     self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
                 }
+                if let folder = c.manifest.data_folder { s.value.folders.open(id, folder) }
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -4592,7 +4690,10 @@ impl PluginHost {
     // which tests lower to run a store down. On the wall clock, its start and every call outside
     // `invoke_backend`'s are charged their wall time too (CAL-1967).
     fn wasm_limits(self, budgets: Budgets) -> WasmLimits {
-        let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
+        var rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
+        // A fast machine burns several times the usual fuel in a millisecond, so a plugin that may be
+        // slow has enough for its time to run out first (CAL-2839).
+        if budgets.holds { rate = rate.saturating_mul(HOLD_FUEL) }
         return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
     }
 
@@ -5504,10 +5605,27 @@ impl PluginHost {
     }
 
     /// Settles what the terrain providers' calls came to, live. Recording or replaying, they
-    /// settle only at logged boundaries, `settle_terrain` (CAL-1689).
+    /// settle only at logged boundaries, `settle_terrain` (CAL-1689). A chunk pass in the middle of a
+    /// plugin's call leaves them for after it, as settling a fault can disable that plugin
+    /// (CAL-2839).
     pub fn collect_terrain(mut self) {
-        if self.settings.terrain_inputs { return }
+        if self.settings.terrain_inputs or self.calling { return }
         self.drain_terrain(false)
+    }
+
+    /// How long this tick may still wait for plugins' files and for chunks their calls load, and how
+    /// long one of those took.
+    pub fn wait_left_ns(self) -> u64 {
+        return if let s = self.services { s.value.folders.wait_left_ns() } else { 0 }
+    }
+
+    pub fn waited(mut self, ns: u64) {
+        if let s = mut self.services { s.value.folders.waited(ns) }
+    }
+
+    /// Tests only: a tick waits `ns` for them at most, from now on.
+    pub fn limit_waits(mut self, ns: u64) {
+        if let s = mut self.services { s.value.folders.wait_limit_ns = ns }
     }
 
     fn drain_terrain(mut self, final_drain: bool) {
@@ -5550,7 +5668,7 @@ impl PluginHost {
     /// Whether terrain providers' calls settle where the input log keeps them: the
     /// server records or replays one, and a provider was selected for a dimension (CAL-1689).
     pub fn records_terrain(self) -> bool {
-        if not self.settings.terrain_inputs { return false }
+        if not self.settings.terrain_inputs or self.calling { return false }
         for p in self.plugins {
             if p.pool != none { return true }
         }
@@ -5773,10 +5891,20 @@ impl PluginHost {
         return shared
     }
 
-    pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
-        if i >= self.plugins.len() or not self.calls_run(i) {
+    pub fn call(mut self, i: usize, handler: String, fired_in: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
+        // While one plugin's call loads a chunk, what the chunk sets off calls none: what they'd do
+        // would be made under that call's hands, and it's vanilla's rules till it returns (CAL-2839).
+        if self.calling or i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
         }
+        // A plugin granted `whole_world` has these calls in the server scope, whichever region or
+        // phase they're made in (CAL-2839). A region's call keeps what the region gives it, such as
+        // the player it's for.
+        let whole = (fired_in == SCOPE_REGION or fired_in == SCOPE_GLOBAL) and whole_kind(kind) and self.plugins[i].whole()
+        let scope = if whole { SCOPE_SERVER } else { fired_in }
+        self.bindings.whole = whole
+        let directory = self.bindings.online.copy()
+        if whole { self.bind_waiting() }
         self.bindings.plugin = u32.wrap(i)
         self.bindings.terrain_ticket_limit = self.settings.terrain_ticket_limit
         self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
@@ -5797,7 +5925,7 @@ impl PluginHost {
         if for_client { self.plugins[i].guard.client = self.client }
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         let saved_cutoff = if tick_limited { 0u64 } else { self.plugins[i].guard.swap_tick_cutoff(0) }
-        if scope == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
+        if fired_in == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
             (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
                 (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_PLAYER_MINED and not self.bindings.secondary_break)) and
             self.subscribed_to(i, EVENT_PLAYER_MINED) {
@@ -5812,14 +5940,14 @@ impl PluginHost {
         // this tick runs and results not yet told among them, a call has no room, and fails with
         // `budget_exceeded`.
         let restorer = (1u64 << CAP_ACTION_AUDIT) | (1u64 << CAP_WORLD_WRITE)
-        if scope == SCOPE_REGION and self.plugins[i].granted & restorer == restorer and kind != CALL_KIND_PROVIDER and
+        if (fired_in == SCOPE_REGION or whole) and self.plugins[i].granted & restorer == restorer and kind != CALL_KIND_PROVIDER and
             self.subscribed_to(i, EVENT_WORLD_RESTORE_RESULT) {
             let waiting = self.restores.len() + self.ready_restores.len() + self.restore_results.len() + self.restores_in_hand
             let room = if waiting < 256 { 256usize - waiting } else { 0usize }
             self.bindings.restoring = some((id.copy(), room))
         }
         self.bindings.edit_serial = 0
-        if self.plugins[i].granted & (1u64 << CAP_WORLD_WRITE) != 0 and (scope == SCOPE_REGION or scope == SCOPE_GLOBAL) and kind != CALL_KIND_PROVIDER {
+        if self.plugins[i].granted & (1u64 << CAP_WORLD_WRITE) != 0 and (fired_in == SCOPE_REGION or fired_in == SCOPE_GLOBAL) and kind != CALL_KIND_PROVIDER {
             self.bindings.edit_serial = self.edit_serial
             self.edit_serial += i64.wrap(MAX_CALL_EDITS)
         }
@@ -5832,7 +5960,7 @@ impl PluginHost {
             for (key, _) in self.watches { if key.0 == id { self.bindings.watching.push(key.1) } }
         }
         // A service or permission provider called by the owner cannot act on its views.
-        if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
+        if (fired_in == SCOPE_REGION or whole) and self.hooks.has(EVENT_VIRTUAL_MENU) and
             (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
             not self.bindings.lent and not self.bindings.serving and self.bindings.subject == none {
             let epoch = self.plugins[i].reload_epoch
@@ -5842,7 +5970,11 @@ impl PluginHost {
                 self.bindings.menu_owner = some((u32.wrap(i), epoch))
             }
         }
+        let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen
+        let since = if holds { some(self.held_stamp()) } else { none }
+        self.calling = true
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        self.calling = false
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
         self.bindings.menu_owner = none
@@ -5850,6 +5982,10 @@ impl PluginHost {
         self.bindings.mining = none
         self.bindings.batch_mining = none
         self.bindings.restoring = none
+        if let start = since {
+            let (wall, held) = self.held_since(start, out.nanos)
+            self.note_held(i, handler, wall, held)
+        }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -5953,11 +6089,14 @@ impl PluginHost {
                 self.bindings.world_opens = some(Shared(opens))
             }
         }
+        if whole { self.bindings.online = directory }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
             // A command can reply with a failure even when its ABI call succeeded.
             if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.replies.position(|r| r.1) != none) { continue }
-            self.bindings.project_player(change)
+            // The barrier makes it, and only calls in the server scope see it till then.
+            let moves = if let PlayerChange.Handoff(_, _) = change { whole } else { false }
+            if moves { self.waiting_moves.push(change.copy()) } else { self.bindings.project_player(change) }
             self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
@@ -5977,7 +6116,74 @@ impl PluginHost {
             }
         }
         self.resolve_after_disables(claims)
+        self.bindings.whole = false
+        self.bindings.placed = none
+        self.bindings.ordered = none
         return out
+    }
+
+    /// Whether an enabled plugin's calls run in the server scope, so the server lends every call it
+    /// makes what that scope reads (CAL-2839).
+    pub fn whole_world(self) -> bool {
+        for p in self.plugins {
+            if p.enabled and p.whole() { return true }
+        }
+        return false
+    }
+
+    /// Where the players' saved data is, for `player_has_played`.
+    pub fn know_players(mut self, folder: own String) {
+        if let s = mut self.services { s.value.players_folder = some(folder) }
+    }
+
+    /// What the server says of itself (CAL-2839).
+    pub fn know_facts(mut self, facts: own ServerFacts) {
+        if let s = mut self.services { s.value.facts = some(Shared(facts)) }
+    }
+
+    /// Whether the player `id` is known to have been here before.
+    pub fn visited(self, id: Uuid) -> bool {
+        return if let s = self.services { s.value.visited.contains(id) } else { false }
+    }
+
+    /// The blocks the calls so far set, for the server to set.
+    pub fn take_block_writes(mut self) -> List<BlockWrite> {
+        let writes = self.block_writes.copy()
+        self.block_writes.clear()
+        self.waiting_blocks = none
+        return writes
+    }
+
+    // Lends the next call the blocks and entity orders of those before it that the server hasn't
+    // made yet (CAL-2839), and shows it the players where the barrier will move them. The server
+    // makes the rest once the calls it's making together are done.
+    fn bind_waiting(mut self) {
+        for change in self.waiting_moves { self.bindings.project_player(change) }
+        self.bindings.placed = none
+        self.bindings.ordered = if self.entity_orders.is_empty() { none } else { some(Shared(self.entity_orders.copy())) }
+        if self.block_writes.is_empty() {
+            self.waiting_blocks = none
+            return
+        }
+        // `take_block_writes` forgets what was read, so a longer list goes on from it.
+        var read = 0usize
+        var states = Map<(u64, i32, i32, i32), u32>()
+        if let (count, kept) = self.waiting_blocks.copy() {
+            if count == self.block_writes.len() {
+                self.bindings.placed = some(kept.copy())
+                return
+            }
+            if count < self.block_writes.len() {
+                read = count
+                states = kept.value.copy()
+            }
+        }
+        for w in self.block_writes[read..] {
+            if w.loot == none and w.nbt == none and w.biomes == none { states.insert((w.world, w.x, w.y, w.z), w.state) }
+        }
+        let shared = Shared(states)
+        self.waiting_blocks = some((self.block_writes.len(), shared.copy()))
+        self.bindings.placed = some(shared)
     }
 
     // Whether plugin `i`'s calls run: it's enabled, and so is the account of its terrain pool
@@ -6404,7 +6610,10 @@ impl PluginHost {
         // client did is refused where a handler that could cancel it didn't run, so a flood
         // can't get past a check (CAL-2019).
         let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_KICK or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
-        let load_call = if let n = notice { n.loading } else { false }
+        // A plugin sets itself up in `server_started`, before any player can join, and puts itself
+        // away in `server_stopping`, each once in a run, so they have the time a load has (CAL-2839).
+        let once = event == EVENT_SERVER_STARTED or event == EVENT_SERVER_STOPPING
+        let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
@@ -6415,6 +6624,8 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                // A tick ends once for the whole server, not once for each region (CAL-2839).
+                if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
                     // No self notification. During reverse shutdown, later plugins
                     // have already run on_unload and cannot be called again.
@@ -6448,7 +6659,7 @@ impl PluginHost {
                         },
                     }
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
                 if chunk != none {
@@ -6818,9 +7029,12 @@ impl PluginHost {
             for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
         }
         self.waiting_clients.clear()
+        self.tell_held()
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
+        let waits = self.held_ns >= self.settings.hold_start_ns
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
+            if waits and p.guard.budgets.holds { p.guard.waits = true }
             if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
         }
@@ -6833,6 +7047,76 @@ impl PluginHost {
 
     pub fn leave_tick(mut self) {
         for p in mut self.plugins { p.guard.leave_tick() }
+    }
+
+    // The time now, the thread's CPU time, and what plugins have waited for so far with none of it:
+    // their files, and chunks being read or made.
+    fn held_stamp(self) -> (u64, u64, u64) {
+        let waits = self.bindings.folder_clock
+        return (self.call_clock.now(), self.call_clock.cpu_now(), clock_ns(waits).saturating_sub(clock_ns(fault_cpu_clock(waits))))
+    }
+
+    // How long a call that began at `start` took, and how much of that it held the server's thread
+    // up: its CPU time and what it waited for. Time the thread had no processor on a busy machine
+    // isn't the plugin's doing (CAL-1967). On a set clock both are the call's own time, `ns`.
+    fn held_since(self, start: (u64, u64, u64), ns: u64) -> (u64, u64) {
+        if self.bindings.folder_clock == 0 { return (ns, ns) }
+        let (now, cpu, waited) = self.held_stamp()
+        let wall = now.saturating_sub(start.0)
+        return (wall, (cpu.saturating_sub(start.1) + waited.saturating_sub(start.2)).min(wall))
+    }
+
+    // Notes that a call of `handler` in plugin `i`, which may hold the tick up, took `wall`, its
+    // files included, of which `ns` is its doing. No other such plugin starts a call once they've
+    // taken long enough together (CAL-2839).
+    fn note_held(mut self, i: usize, handler: String, wall: u64, ns: u64) {
+        self.held_ns += wall
+        let id = self.plugins[i].manifest.id.copy()
+        var h = self.held_up.remove(id) ?? HeldUp { plugin: id.copy() }
+        h.tick_ns += ns
+        if ns > h.longest_ns {
+            h.longest_ns = ns
+            h.handler = handler.copy()
+        }
+        self.held_up.insert(id, h)
+        if self.held_ns < self.settings.hold_start_ns { return }
+        for p in mut self.plugins {
+            if p.guard.budgets.holds { p.guard.waits = true }
+        }
+    }
+
+    /// Says the hang guard has heard from the server, or is about to with no plugin called before. The
+    /// limits on how long plugins may hold it up count from here to the next time, so a command from
+    /// RCON between two ticks and the tick after it share them (CAL-2839). Where nobody says so, they
+    /// count from tick to tick.
+    pub fn tick_heard(mut self) {
+        self.held_heard = some(self.held_ns)
+        if let s = mut self.services { s.value.folders.heard() }
+    }
+
+    // As a tick starts, says which plugins held the last one up, or more of them since each was last
+    // said to.
+    fn tell_held(mut self) {
+        self.held_ns = if let before = self.held_heard.take() { self.held_ns.saturating_sub(before) } else { 0 }
+        if self.held_up.is_empty() { return }
+        var due = List<Notice>()
+        for h in mut self.held_up.values() {
+            if h.tick_ns >= HELD_UP_NS {
+                h.ticks += 1
+                h.all_ns += h.tick_ns
+            } else if h.ticks == 0 {
+                h.longest_ns = 0
+            }
+            h.tick_ns = 0
+            let recent = if let at = h.told { self.permission_tick.wrapping_sub(at) < 200 } else { false }
+            if h.ticks == 0 or recent { continue }
+            due.push(Notice.HeldTick(h.plugin.copy(), h.ticks, h.all_ns / 1000000, h.handler.copy(), h.longest_ns / 1000000))
+            h.told = some(self.permission_tick)
+            h.ticks = 0
+            h.all_ns = 0
+            h.longest_ns = 0
+        }
+        self.notices.extend(due)
     }
 
     /// Whether what `client` sent waits for the next tick: a raw hook's call for it in this tick
@@ -7022,6 +7306,7 @@ impl PluginHost {
                 self.bindings.plugin = u32.wrap(i)
                 let id = self.plugins[i].manifest.id.copy()
                 let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
+                if let s = mut self.services { s.value.folders.begin_load(id, final_stop) }
                 var bindings = self.bindings.copy()
                 bindings.unrouted = true
                 bindings.worlds = worlds.copy()
@@ -7147,6 +7432,8 @@ impl PluginHost {
         }
         if let l = self.language { services.language = l.copy() }
         services.player_files = tape.player_file_tape()
+        services.folders.tape = tape.data_folder_tape()
+        services.folders.wait_limit_ns = self.settings.tick_wait_ns
         var clock = List<u8>()
         // Keep ordinary starts byte-identical. A replay has no parent or control socket.
         if not replay {
@@ -7372,6 +7659,7 @@ impl PluginHost {
         var token: CtxToken? = none
         if let s = mut self.services {
             token = some(s.value.begin(id, scope, region, load, input, some(self.bindings.region_player), command))
+            if load { s.value.folders.begin_load(id) }
         }
         let t = token else return none
         self.bindings.services = self.services_at
@@ -7445,6 +7733,7 @@ impl PluginHost {
         active[0] = i
         var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy() }
         let lent_at = unsafe { u64(addr_of(mut frame).addr()) }
+        frame.stack_at = lent_at
         var provider: Box<ProviderFrame>? = none
         if let owner = voter {
             var bindings = self.bindings.copy()
@@ -7635,6 +7924,7 @@ impl PluginHost {
             if self.present.get(id) != some(handle) { came.push(id) }
         }
         self.present = now
+        let whole = self.whole_world()
         var problems = List<String>()
         if let s = mut self.services {
             s.value.set_world(world.copy())
@@ -7654,6 +7944,7 @@ impl PluginHost {
                 self.carried_due.retain(|f| f.follows != Follows.Player(id))
             }
             for id in came {
+                if whole { s.value.visited.insert(id) }
                 problems.extend(s.value.joined_with_inputs(Owner.Player(id), mut tape))
             }
         }
@@ -7890,6 +8181,8 @@ impl PluginHost {
         if let s = mut self.services {
             link.keep_player_files(s.value.player_files.kept)
             s.value.player_files.kept.clear()
+            link.keep_data_folders(s.value.folders.tape.kept)
+            s.value.folders.tape.kept.clear()
         }
     }
 
@@ -7902,7 +8195,7 @@ impl PluginHost {
                 return some("the replay did not read plugin player file {replay[next].key}")
             }
         }
-        return none
+        return s.value.folders.problem()
     }
 
     fn route_tape(mut self) {
@@ -7975,7 +8268,13 @@ impl PluginHost {
             self.set_time = some(p.to_box())
         }
         self.call_clock.forget()
-        for p in mut self.plugins { unsafe { p.guard.use_call_clock(self.call_clock) } }
+        self.bindings.folder_clock = 0
+        for p in mut self.plugins {
+            unsafe {
+                p.guard.use_call_clock(self.call_clock)
+                p.guard.use_folder_clock(0)
+            }
+        }
     }
 
     /// On a set clock, has the host's thread wait `stall_ns` to run as each call into plugin `id`
@@ -8008,6 +8307,12 @@ impl PluginHost {
         }
         if let s = mut self.services { return s.value.cut(mut tape) }
         return []
+    }
+
+    /// Tests only: has the disk take `ns` over each data folder call from now on.
+    pub fn slow_data_folders_for_test(mut self, ns: u64) {
+        let s = mut self.services else panic("no plugin services")
+        s.value.folders.slow_ns = ns
     }
 
     pub fn pause_io_worker_for_test(mut self) -> Sender<bool> {
@@ -8676,9 +8981,12 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
         }
     }
     let status_faults = entry == Entry.Call and statuses_fault
+    // A call that routes no services has no clock of its own to keep the time of data folder calls
+    // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839).
+    let service_clock = if bindings.service_clock == 0 and (p.manifest.data_folder != none or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
-    let clock = if budget == Budget.Service { routed_clock(bindings.service_clock) } else { bindings.service_clock }
+    let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
     return match mut p.backend {
         Backend.Native(lib) => {
             let state = lib.attach(bindings, p.reload_epoch)
@@ -8687,14 +8995,14 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let out = match entry {
                 Entry.Load => {
                     let at = lib.load_entry()
-                    p.guard.run(handler, budget, status_faults, || run_entry(at, token), state, loading: true)
+                    p.guard.run(handler, budget, status_faults, || run_entry(at, token), state, loading: true, service_clock: service_clock)
                 },
                 Entry.Unload => {
                     let at = lib.unload_entry()
                     if at == 0 {
                         Outcome { status: some(0), fault: none, micros: 0 }
                     } else {
-                        p.guard.run(handler, budget, status_faults, || run_entry(at, token), state)
+                        p.guard.run(handler, budget, status_faults, || run_entry(at, token), state, service_clock: service_clock)
                     }
                 },
                 Entry.Call => {
@@ -8702,7 +9010,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                     let frame = if scope == SCOPE_NET and kind == CALL_KIND_FRAME and bindings.net.connection_heap and lib.frame_root != 0 {
                         some(FrameCall { connection: bindings.net.connection, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call })
                     } else { none }
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -8726,11 +9034,12 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             push_plugin_context(p.manifest.id, handler)
             let start = p.guard.begin_call(budget)
             let nested = clock_ns(clock)
-            let cpu_clock = fault_cpu_clock(bindings.service_clock)
+            let cpu_clock = fault_cpu_clock(service_clock)
             let cpu_before = clock_ns(cpu_clock)
+            wasm.limits.folder_clock = bindings.folder_clock
             // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
             wasm.limits.cpu_floor = if p.guard.call_on_wall() { u64.MAX } else { start.cpu }
-            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else if budget == Budget.Frame or budget == Budget.InboundFrame { p.guard.backstop_left_ns(budget) } else { 0u64 }
+            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else if p.guard.budgets.holds and budget != Budget.Load { p.guard.call_limits(budget, ms).1 } else if budget == Budget.Frame or budget == Budget.InboundFrame { p.guard.backstop_left_ns(budget) } else { 0u64 }
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
             wasm.limits.fault_cpu_clock = cpu_clock
@@ -8770,6 +9079,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.cpu_floor = wall_floor(p.guard.call_on_wall())
             wasm.limits.backstop_ns = 0
             wasm.limits.tick_cutoff_ns = 0
+            wasm.limits.folder_clock = 0
             wasm.limits.replay_import = -1
             wasm.limits.replay_cutoff = false
             wasm.limits.trace_timing = false
@@ -8876,6 +9186,29 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
     return out
+}
+
+// Why candidate `i` can't have the data folder it names, or none: it's the folder of another plugin
+// in `plugins/`, loaded or not, or of its sources, whatever the case of its letters, as some disks
+// take one for the other. Two plugins that name one folder are both refused, since which was first
+// would decide whose old data the other gets (CAL-2839). A plugin that isn't granted the capability
+// has no folder, so an operator settles it with `deny`.
+fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>) -> Problem? {
+    let mask = 1u64 << u64(CAP_DATA_FOLDER)
+    let mine = all[i].manifest.data_folder else return none
+    if all[i].granted & mask == 0 { return none }
+    let folded = mine.to_lower_root()
+    if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
+    for a in found {
+        if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
+    }
+    for (j, other) in all.enumerate() {
+        if j == i or other.granted & mask == 0 { continue }
+        if let theirs = other.manifest.data_folder {
+            if theirs.to_lower_root() == folded { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
+        }
+    }
+    return none
 }
 
 // How a plugin's stats count a call that ended with `fault`.
@@ -9098,7 +9431,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     r.mining_radius = policy.mining_radius(id.copy())
     r.bad_mining_radius = policy.bad_mining_radius(id.copy())
     r.trusted = c.trusted
-    r.budgets = policy.budgets(id.copy())
+    r.budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
     r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()
@@ -9338,7 +9671,7 @@ impl PluginHost {
                 err(e) => return self.refused(r, from, open_problem(e)),
             }
             if self.settings.live_terrain and mapped.supports_terrain() { features |= 1u64 << FEATURE_WORLDGEN }
-            match mapped.start(r.granted, features) {
+            match mapped.start(r.granted, features, r.budgets.limits(true)) {
                 ok(lib) => backend = Backend.Native(lib),
                 err(e) => return self.not_reloaded(id, from, open_problem(e)),
             }
@@ -9346,7 +9679,7 @@ impl PluginHost {
         } else if r.foreign and self.settings.wasm != none {
             runtime = String("wasm")
             match self.open_compiled_or_wasm(a, id, precompiled, r.granted, r.budgets) {
-                ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features)),
+                ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features, r.budgets.limits(false))),
                 err(e) => return self.not_reloaded(id, from, Problem.LoadFailed(e)),
             }
         } else {
@@ -9359,7 +9692,10 @@ impl PluginHost {
         guard.reports = self.settings.reports.copy()
         guard.reports_out = self.reports_out.copy()
         if native and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
-        unsafe { guard.use_call_clock(self.call_clock) }
+        unsafe {
+            guard.use_call_clock(self.call_clock)
+            guard.use_folder_clock(self.bindings.folder_clock)
+        }
         if self.call_clock.is_set() { guard.keep_call_times(self.plugins[i].guard) }
         if self.clocks != none or self.settings.terrain_inputs { guard.input_time(self.tick_ns) }
 
@@ -9626,8 +9962,29 @@ impl PluginHost {
         // The old version is only gone now, after the replacement committed.
         self.queue_change(i, PluginChange.Reload)
         self.queue_change(i, PluginChange.Enabled)
-        _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
+        // One whose calls reach the whole world waits for the server to lend it (CAL-2839).
+        if self.plugins[i].whole() {
+            self.entering.push((id, from))
+        } else {
+            _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
+        }
         return true
+    }
+
+    /// Whether a plugin granted `whole_world` was put in place and hasn't had its `on_reload`.
+    pub fn has_entering(self) -> bool {
+        return not self.entering.is_empty()
+    }
+
+    /// Calls `on_reload` of the plugins granted `whole_world` that a reload put in place, with the
+    /// server's worlds and players lent (CAL-2839).
+    pub fn enter_reloaded(mut self) {
+        let waiting = self.entering.copy()
+        self.entering.clear()
+        for (id, from) in waiting {
+            let i = self.find(id) else continue
+            _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
+        }
     }
 
     // Why the new version `r` can't take plugin `i`'s place live, or none. A plugin that depends
@@ -9702,6 +10059,8 @@ impl PluginHost {
         if r.granted != self.plugins[i].granted or r.trusted != self.plugins[i].trusted {
             return some(Problem.ReloadCapabilities)
         }
+        // Only a start checks it against every other plugin's.
+        if m.data_folder != self.plugins[i].manifest.data_folder { return some(Problem.ReloadRestart) }
         if a.data_hash != self.plugins[i].artifact.data_hash {
             return some(Problem.ReloadPacks)
         }
@@ -9736,6 +10095,7 @@ impl PluginHost {
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
+        if let s = mut self.services { s.value.folders.begin_load(id) }
         var bindings = self.bindings.copy()
         bindings.unrouted = true
         if not self.dimensions.is_empty() { bindings.worlds = some(Shared(self.dimensions.copy())) }

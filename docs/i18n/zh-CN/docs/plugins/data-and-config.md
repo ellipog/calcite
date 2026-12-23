@@ -120,6 +120,48 @@ greeting = "Welcome back"
 | `config_read()` | 本游戏刻 `config.toml` 的文本。区域或全局实例。 | |
 | `config_write_default(toml)` | 如果还没有文件，将 `toml` 写为配置；否则补上文件缺少的键。文件在加载成功时写入。`@config` 会调用它。仅限全局实例的加载阶段。 | `toml` 不是 TOML 时返回 `bad_argument`。现有文件无法读取时返回 `io_error`。无法写入文件时会记录日志。加载之后调用返回 `wrong_phase`。 |
 
+## 数据文件夹 {#the-data-folder}
+
+原本是 Java 插件的插件，文件位于 `plugins/<Name>/`，并在代码执行过程中直接读写。在 Calcite 上也可以照旧。`plugin.toml` 中的 `data_folder` 指定 `plugins/` 中的一个文件夹，下面的调用在其中工作并即时返回结果，`on_load` 中也一样：
+
+```toml
+id = "sethome"
+version = "1.0.0"
+api_version = "1.0"
+capabilities = ["data_folder"]
+data_folder = "SetHome"
+```
+
+专为 Calcite 编写的插件更适合使用上文的记录和配置，或使用不会拖住 tick 的 [`async_file`](async-io.md)。
+
+名称为 1 到 64 个字母、数字、`_`、`-` 和 `.`，写法与文件夹一致。如果该文件夹属于另一个插件，或是某个插件的源代码文件夹，则无论大小写如何，插件都不会加载。如果两个插件指定同一个文件夹，两者都不会加载：请移除其中一个，或在 `plugins/capabilities.toml` 中把 `data_folder` 加入其中一个的 `deny`。设为 `require-trusted-plugins=true` 时，需要管理员授予该能力或信任该插件。
+
+| 调用 | 作用 |
+| --- | --- |
+| `data_folder_read(path)` | 读取整个文件，最多 16 MiB。 |
+| `data_folder_write(path, data)` | 替换或新建文件，最多 16 MiB。内容先写在文件旁边，再重命名覆盖，因此服务器崩溃后留下的要么是旧文件，要么是新文件。 |
+| `data_folder_append(path, data)` | 在文件末尾追加内容，或新建文件。 |
+| `data_folder_stat(path)` | 一个 `DataFolderStat`：是文件还是文件夹、大小以及最后修改时间。 |
+| `data_folder_list(path)` | 文件夹中的名称，已排序，以零字节分隔。 |
+| `data_folder_make(path)` | 创建文件夹以及途经的缺失文件夹。新建返回 1，已存在返回 0。 |
+| `data_folder_remove(path)` | 删除文件或空文件夹。 |
+| `data_folder_rename(from, to)` | 移动文件或文件夹。文件会替换目标处的文件。 |
+
+这些调用可在区域、全局实例和 `NetCtx` 中使用。路径相对于该文件夹，名称之间用 `/` 分隔，最长 512 字节。对 `stat`、`list` 和 `make` 来说，空路径表示文件夹本身。`write`、`append` 和 `rename` 不会创建文件所在的文件夹。调用失败时，`last_error` 会说明原因，例如 `plugins/SetHome/homes.yml: not found`：
+
+| 状态 | 情形 |
+| --- | --- |
+| `not_found` | 文件或途经的文件夹不存在。 |
+| `denied` | 路径越出文件夹或经过链接、被系统拒绝、文件为只读，或是直接位于文件夹中的 `plugin.toml`。 |
+| `io_error` | 其他情况：磁盘已满、应为文件处是文件夹、文件夹非空，或文件超过 16 MiB。 |
+| `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时会更短。在 `on_load` 和 `on_unload` 中为 65,536 次和 1 GiB，服务器启动和停止期间没有时间限制。 |
+
+服务器会像 Paper 一样等待磁盘，因此磁盘慢时 tick 也会变慢。这段时间不算在插件头上：不计入其[预算](capabilities-and-budgets.md#what-a-budget-measures)，也不会使调用出错。
+
+调用写入的内容会保留，即使该调用随后失败。在[重载](reloading.md)加载新版本期间，或热重启的新进程处于试运行期间，更改保存在内存中，插件自己的调用可以看到，待其接管后再写入磁盘。录制会保留每次调用的结果，包括文件内容；回放则完全不读写磁盘。
+
+如果文件夹名称与插件自身的 ID 相同（不区分大小写），则不会从 `plugins/<id>/data/` 读取数据包。
+
 插件数据与世界区块的存放位置相互独立。插件也可以存储用 `world_create` 创建的世界的区块：见[创建世界](worlds-and-blocks.md#storage)和[世界存储提供者约定](../../../../../docs/plugins/STORAGE.md)。
 
-参考文档（英文）：[data](../../../../../docs/plugins/api/data.md)、[config](../../../../../docs/plugins/api/config.md)。
+参考文档（英文）：[data](../../../../../docs/plugins/api/data.md)、[config](../../../../../docs/plugins/api/config.md)、[数据文件夹](../../../../../docs/plugins/api/data_folder.md)。
