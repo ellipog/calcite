@@ -50,15 +50,29 @@ pub enum Value {
 
 pub enum Taken: u8 { Same = 0, Objects = 1, Above = 2, AboveObjects = 3 }
 
-/// The most texts a place has before it's any text, the most a joined one can be, and how long one
-/// can be: a name is shorter.
-const MOST_TEXTS: usize = 200
+/// The most texts a place has before it's any text, which only a jar that's made for it gets to: which
+/// ones come before the limit is luck. Then the most that a changed or a joined one can be, and how
+/// long one can be: a name is shorter.
+const MOST_TEXTS: usize = 2000
+const MOST_CHANGED: usize = 200
 const MOST_JOINED: usize = 64
+/// The most values all places can have together, which is several times what the largest plugins come
+/// to, and how many one can have by itself once they do. After that it's any of its kind.
+const MOST_HELD: usize = 3000000
+const FEW: usize = 16
+/// How many names with something unknown in them are looked for by what's known of them.
+const MOST_PATTERNS: usize = 2000
+/// How often joined and changed texts are put together before they're any text.
+const MOST_JOINS: usize = 100000
 const MOST_BYTES: usize = 400
 /// The most classes of the library's that an object can be of for their names to be known.
 const MOST_BEHIND: usize = 8
 /// The most classes a name with something unknown in it can find.
 const MOST_BETWEEN: usize = 40
+
+/// Where a node's values are from, if that's not one other node: nowhere yet, or more than one place.
+const NOTHING: i32 = -1
+const MORE: i32 = -2
 
 /// What the plugin asks of a class.
 pub enum Asks {
@@ -147,7 +161,7 @@ struct Step {
 }
 
 /// What an edge lets by. The library's texts aren't kept apart, so none go in.
-enum Lets { All, Classes, Texts, NoTexts }
+enum Lets: u8 { All = 0, Classes = 1, Texts = 2, NoTexts = 3 }
 
 /// What a node is needed for.
 const FOR_TEXTS: u8 = 1
@@ -169,6 +183,50 @@ struct Held {
     sent: usize = 0
 }
 
+/// Numbers, of which the highest comes first.
+struct Queue {
+    heap: List<usize> = []
+}
+
+impl Queue {
+    fn push(mut self, n: usize) {
+        self.heap.push(n)
+        var at = self.heap.len() - 1
+        while at > 0 and self.heap[(at - 1) / 2] < self.heap[at] {
+            let up = (at - 1) / 2
+            let moved = self.heap[up]
+            self.heap[up] = self.heap[at]
+            self.heap[at] = moved
+            at = up
+        }
+    }
+
+    fn pop(mut self) -> usize? {
+        let last = self.heap.pop() else return none
+        if self.heap.is_empty() {
+            return some(last)
+        }
+        let first = self.heap[0]
+        self.heap[0] = last
+        var at: usize = 0
+        loop {
+            var next = at
+            for down in [at * 2 + 1, at * 2 + 2] {
+                if down < self.heap.len() and self.heap[down] > self.heap[next] {
+                    next = down
+                }
+            }
+            if next == at {
+                return some(first)
+            }
+            let moved = self.heap[next]
+            self.heap[next] = self.heap[at]
+            self.heap[at] = moved
+            at = next
+        }
+    }
+}
+
 pub struct Flow {
     values: List<Value> = []
     text_ids: Map<String, i32> = Map()
@@ -176,14 +234,30 @@ pub struct Flow {
     /// Each node's place in `sets`, or -1 while it has nothing, and its first edge or -1.
     set_of: List<i32> = []
     first_edge: List<i32> = []
+    /// The node each one has the values of, once `join_nodes` has found those that have the same.
+    same_as: List<usize> = []
     needs: List<u8> = []
     sets: List<Held> = []
+    /// How many values they have together.
+    held_by_all: usize = 0
+    /// The number of `Object`.
+    object: i32 = 0
+    /// How many names with something unknown in them have been looked for.
+    patterns: usize = 0
     edges: List<Edge> = []
     steps: List<Step> = []
     /// The steps that read a node.
     steps_at: Map<usize, List<usize>> = Map()
-    waiting: List<usize> = []
+    /// The nodes with something to pass on, by their place in `ranks`: what's nearer to where values come
+    /// from goes first, so a node gets all it can before it passes anything on. Then the joined and
+    /// changed texts to put together again, once no node has anything.
+    waiting: Queue = Queue()
     is_waiting: Set<usize> = Set()
+    ranks: List<usize> = []
+    rank_of: List<usize> = []
+    joins_waiting: List<usize> = []
+    is_join_waiting: Set<usize> = Set()
+    joins_done: usize = 0
     /// Where each function's nodes start: its temporaries, then its locals and then its slots.
     base: List<usize> = []
     locals: List<usize> = []
@@ -213,6 +287,8 @@ pub struct Flow {
     pub calls: Set<String> = Set()
     /// The method that looks for a class by the name at a node.
     asked_at: Map<usize, Asker> = Map()
+    /// `classes_behind`'s answers, by its class.
+    behind: Map<i32, List<i32>> = Map()
     /// The class file whose code is being read.
     file: usize = 0
     /// The classes whose names are texts in the code, once something looks for one by a name that isn't
@@ -363,7 +439,7 @@ fn result_of(desc: String) -> String {
 
 /// Follows the constants over every method of the program that can run.
 pub fn follow(p: mut Program, server: Names) -> Flow {
-    var f = Flow {}
+    var f = Flow { object: p.object_class() }
     f.library = f.node()
     f.types = f.node()
     f.owners = f.node()
@@ -448,7 +524,13 @@ impl Flow {
         return self.needs[node] & bit != 0
     }
 
-    fn add_id(mut self, node: usize, id: i32) {
+    // The node that has a node's values.
+    fn one(self, node: usize) -> usize {
+        return if node < self.same_as.len() { self.same_as[node] } else { node }
+    }
+
+    fn add_id(mut self, for_node: usize, id: i32) {
+        let node = self.one(for_node)
         if not self.matters(node, id) {
             return
         }
@@ -466,11 +548,15 @@ impl Flow {
                 new_id = self.value(Value.AnyText)
             }
         }
+        if self.held_by_all >= MOST_HELD and self.sets[set].ids.len() >= FEW {
+            new_id = self.any_like(new_id)
+        }
         let many = self.sets[set].ids.len() > 16
         if (many and self.sets[set].known.contains(new_id)) or (not many and self.sets[set].ids.contains(new_id)) {
             return
         }
         self.sets[set].ids.push(new_id)
+        self.held_by_all += 1
         if self.is_text(id) {
             self.sets[set].texts += 1
         }
@@ -481,9 +567,22 @@ impl Flow {
         } else if many {
             self.sets[set].known.insert(new_id)
         }
-        if not self.is_waiting.contains(node) {
+        // `join_nodes` goes over them all once more, so until then none has to wait.
+        if not self.rank_of.is_empty() and not self.is_waiting.contains(node) {
             self.is_waiting.insert(node)
-            self.waiting.push(node)
+            self.waiting.push(self.rank_of[node])
+        }
+    }
+
+    // What stands for anything of a value's kind.
+    fn any_like(mut self, id: i32) -> i32 {
+        let object = self.object
+        return match self.values[usize.wrap(id)] {
+            Text(_) | Between(_, _) | AnyText => self.value(Value.AnyText),
+            Class(_) | Below(_) | Near(_) | Over(_) => self.value(Value.Below(object)),
+            Exact(_) | Kin(_) => self.value(Value.Kin(object)),
+            Count(_) => self.value(Value.Count(-1)),
+            From(_, _) => id,
         }
     }
 
@@ -520,13 +619,20 @@ impl Flow {
 
     fn add_step(mut self, s: own Step) {
         let i = self.steps.len()
-        for n in s.reads {
-            if not self.steps_at.contains(n) {
-                self.steps_at.insert(n, [])
-            }
-            self.steps_at[n].push(i)
+        for at in s.reads {
+            self.reads_at(at, i)
         }
         self.steps.push(s)
+    }
+
+    fn reads_at(mut self, node: usize, step: usize) {
+        let n = self.one(node)
+        if not self.steps_at.contains(n) {
+            self.steps_at.insert(n, [])
+        }
+        if self.steps_at[n].is_empty() or self.steps_at[n][self.steps_at[n].len() - 1] != step {
+            self.steps_at[n].push(step)
+        }
     }
 
     // A step from the one place in `from`, if it's followed.
@@ -590,8 +696,15 @@ impl Flow {
         return out
     }
 
+    // How much can be at a place, without copying it.
+    fn count_at(self, node: usize) -> usize {
+        let set = self.set_of[self.one(node)]
+        return if set < 0 { 0 } else { self.sets[usize.wrap(set)].ids.len() }
+    }
+
     /// What can be at a place.
-    pub fn at(self, node: usize) -> List<Value> {
+    pub fn at(self, for_node: usize) -> List<Value> {
+        let node = self.one(for_node)
         if self.set_of[node] < 0 {
             return []
         }
@@ -1818,33 +1931,235 @@ impl Flow {
         self.needs = needs
     }
 
-    fn run(mut self, p: mut Program, server: Names) {
-        self.find_needs()
-        while let n = self.waiting.pop() {
-            self.is_waiting.remove(n)
-            let set = usize.wrap(self.set_of[n])
-            let fresh = self.sets[set].ids[self.sets[set].sent..].filter(|id| self.matters(n, id))
-            self.sets[set].sent = self.sets[set].ids.len()
+    // Nodes that pass all they have to each other in a circle end up with the same values, and so does
+    // one that only gets what another has. Each lot of them is made into one node, so a value is passed
+    // on once and not to each: a library's own code can have thousands in one circle.
+    fn join_nodes(mut self) {
+        let count = self.set_of.len()
+        var same = self.find_circles()
+        self.rank_of = [0; count]
+        for (rank, n) in self.ranks.enumerate() {
+            self.rank_of[n] = rank
+        }
+        // What gets to each circle: the one other node it's all from, or more, or something else.
+        var from: List<i32> = [NOTHING; count]
+        for n in 0..count {
+            if self.set_of[n] >= 0 {
+                from[same[n]] = MORE
+            }
             var e = self.first_edge[n]
             while e >= 0 {
-                let to = self.edges[usize.wrap(e)].to
-                let lets = self.edges[usize.wrap(e)].lets
-                for id in fresh {
-                    if self.lets_by(lets, id) {
-                        self.add_id(to, id)
-                    } else if lets == Lets.Texts and self.is_shared(id) {
-                        // The library's texts aren't kept apart.
-                        self.add(to, Value.AnyText)
+                let edge = usize.wrap(e)
+                let to = same[self.edges[edge].to]
+                e = self.edges[edge].next
+                if to == same[n] {
+                    continue
+                }
+                let is_all = self.edges[edge].lets == Lets.All
+                from[to] = if is_all and (from[to] == NOTHING or from[to] == i32.wrap(same[n])) { i32.wrap(same[n]) } else { MORE }
+            }
+        }
+        for s in self.steps {
+            from[same[s.to]] = MORE
+        }
+        // Back to where it's all from. There's no way round in a circle here, as those are one node.
+        for n in 0..count {
+            var at = same[n]
+            var way = [n].to_list()
+            loop {
+                if same[at] != at {
+                    at = same[at]
+                } else if from[at] >= 0 {
+                    way.push(at)
+                    at = usize.wrap(from[at])
+                } else {
+                    break
+                }
+            }
+            for w in way {
+                same[w] = at
+            }
+        }
+        self.same_as = same
+        // Everything that's kept by a node, by the new ones.
+        let sets = self.sets.copy()
+        let set_of = self.set_of.copy()
+        self.sets = []
+        self.set_of = [-1; count]
+        self.held_by_all = 0
+        for n in 0..count {
+            if set_of[n] >= 0 {
+                for id in sets[usize.wrap(set_of[n])].ids {
+                    self.add_id(n, id)
+                }
+            }
+        }
+        let edges = self.edges.copy()
+        let first_edge = self.first_edge.copy()
+        self.edges = []
+        self.first_edge = [-1; count]
+        var had = Set<(usize, usize, u8)>()
+        for n in 0..count {
+            var e = first_edge[n]
+            while e >= 0 {
+                let edge = usize.wrap(e)
+                let (start, to, lets) = (self.one(n), self.one(edges[edge].to), edges[edge].lets)
+                e = edges[edge].next
+                if start == to or self.needs[to] == 0 or had.contains((start, to, u8(lets))) {
+                    continue
+                }
+                had.insert((start, to, u8(lets)))
+                self.edge_for(start, to, lets)
+            }
+        }
+        self.steps_at = Map()
+        for i in 0..self.steps.len() {
+            for n in self.steps[i].reads.copy() {
+                self.reads_at(n, i)
+            }
+        }
+    }
+
+    // One node for each circle of them, by Tarjan's way of finding them, with a list for a stack: a
+    // circle can be longer than the stack is deep. A circle is done after all it leads to, which gives
+    // the order in `ranks`.
+    fn find_circles(mut self) -> List<usize> {
+        let count = self.set_of.len()
+        var same: List<usize> = [0; count]
+        var order: List<i32> = [-1; count]
+        var lowest: List<i32> = [0; count]
+        var is_open: List<bool> = [false; count]
+        var next_edge = self.first_edge.copy()
+        var open: List<usize> = []
+        var way: List<usize> = []
+        var seen: i32 = 0
+        for start in 0..count {
+            if order[start] >= 0 {
+                continue
+            }
+            way.push(start)
+            while not way.is_empty() {
+                let n = way[way.len() - 1]
+                if order[n] < 0 {
+                    order[n] = seen
+                    lowest[n] = seen
+                    seen += 1
+                    open.push(n)
+                    is_open[n] = true
+                }
+                var deeper = false
+                while next_edge[n] >= 0 {
+                    let edge = usize.wrap(next_edge[n])
+                    let to = self.edges[edge].to
+                    if self.edges[edge].lets == Lets.All {
+                        if order[to] < 0 {
+                            // It's looked at again once that one's done.
+                            way.push(to)
+                            deeper = true
+                            break
+                        }
+                        if is_open[to] {
+                            lowest[n] = lowest[n].min(lowest[to])
+                        }
+                    }
+                    next_edge[n] = self.edges[edge].next
+                }
+                if deeper {
+                    continue
+                }
+                _ = way.pop()
+                if lowest[n] == order[n] {
+                    self.ranks.push(n)
+                    while let m = open.pop() {
+                        is_open[m] = false
+                        same[m] = n
+                        if m == n {
+                            break
+                        }
                     }
                 }
-                e = self.edges[usize.wrap(e)].next
             }
-            var steps: List<usize> = []
-            if let all = self.steps_at.find(n) {
-                steps = all.copy()
+        }
+        return same
+    }
+
+    fn run(mut self, p: mut Program, server: Names) {
+        self.find_needs()
+        self.join_nodes()
+        loop {
+            if let rank = self.waiting.pop() {
+                let n = self.ranks[rank]
+                self.pass_on(mut p, server, n)
+            } else if let s = self.joins_waiting.pop() {
+                self.is_join_waiting.remove(s)
+                self.put_together(s)
+            } else {
+                break
             }
-            for s in steps {
-                self.take(mut p, server, s, fresh)
+        }
+    }
+
+    // Hands what's new at a node to the ones after it, and to the steps that read it.
+    fn pass_on(mut self, p: mut Program, server: Names, n: usize) {
+        self.is_waiting.remove(n)
+        let set = usize.wrap(self.set_of[n])
+        let had = self.sets[set].sent
+        let fresh = self.sets[set].ids[had..].filter(|id| self.matters(n, id))
+        self.sets[set].sent = self.sets[set].ids.len()
+        var e = self.first_edge[n]
+        while e >= 0 {
+            let to = self.edges[usize.wrap(e)].to
+            let lets = self.edges[usize.wrap(e)].lets
+            for id in fresh {
+                if self.lets_by(lets, id) {
+                    self.add_id(to, id)
+                } else if lets == Lets.Texts and self.is_shared(id) {
+                    // The library's texts aren't kept apart.
+                    self.add(to, Value.AnyText)
+                }
+            }
+            e = self.edges[usize.wrap(e)].next
+        }
+        var steps: List<usize> = []
+        if let all = self.steps_at.find(n) {
+            steps = all.copy()
+        }
+        for s in steps {
+            // These need all there is. Once it was too much to tell apart, more makes no difference.
+            let enough = match self.steps[s].does {
+                Join => MOST_JOINED,
+                Replace => MOST_CHANGED,
+                _ => {
+                    self.take(mut p, server, s, fresh)
+                    continue
+                },
+            }
+            if had <= enough and not self.is_join_waiting.contains(s) {
+                self.is_join_waiting.insert(s)
+                self.joins_waiting.push(s)
+            }
+        }
+    }
+
+    // A text made of others, from all that's known of those.
+    fn put_together(mut self, i: usize) {
+        let does = self.steps[i].does
+        let reads = self.steps[i].reads.copy()
+        let to = self.steps[i].to
+        if self.needs[to] & does.gives() == 0 {
+            return
+        }
+        self.joins_done += 1
+        if self.joins_done > MOST_JOINS {
+            self.add(to, Value.AnyText)
+        } else if does == Does.Join {
+            let pieces = self.steps[i].pieces.copy()
+            self.join(pieces, to)
+        } else if self.count_at(reads[0]) * self.count_at(reads[1]) * self.count_at(reads[2]) > MOST_CHANGED {
+            self.add(to, Value.AnyText)
+        } else {
+            for v in self.at(reads[0]) {
+                self.replace(v, reads[1], reads[2], to)
             }
         }
     }
@@ -1854,22 +2169,6 @@ impl Flow {
         let reads = self.steps[i].reads.copy()
         let to = self.steps[i].to
         if does != Does.ToClass and self.needs[to] & does.gives() == 0 {
-            return
-        }
-        if does == Does.Join {
-            let pieces = self.steps[i].pieces.copy()
-            self.join(pieces, to)
-            return
-        }
-        if does == Does.Replace {
-            let all = self.at(reads[0])
-            if all.len() * self.at(reads[1]).len() * self.at(reads[2]).len() > MOST_TEXTS {
-                self.add(to, Value.AnyText)
-                return
-            }
-            for v in all {
-                self.replace(v, reads[1], reads[2], to)
-            }
             return
         }
         for id in fresh {
@@ -1937,21 +2236,10 @@ impl Flow {
         if let Plugin(_) = p.classes[usize.wrap(c)].origin {
             return false
         }
-        var all: List<i32> = []
-        for (i, x) in p.classes.enumerate() {
-            let id = i32.wrap(i)
-            if x.is_interface or not p.is_a(id, c) {
-                continue
-            }
-            if let Library(_) = x.origin {
-                all.push(id)
-            } else if x.made {
-                return false
-            }
-            if all.len() > MOST_BEHIND {
-                return false
-            }
+        if not self.behind.contains(c) {
+            self.behind.insert(c, classes_behind(p, c))
         }
+        let all = self.behind[c].copy()
         for id in all {
             self.take_class(p, does, id, to)
         }
@@ -2063,6 +2351,10 @@ impl Flow {
     fn join(mut self, pieces: List<Piece>, to: usize) {
         var made: List<String> = [String()]
         for (i, x) in pieces.enumerate() {
+            // Nothing's known of the pieces before this one yet, or they've been seen to with the rest.
+            if made.is_empty() {
+                return
+            }
             var next: List<String> = []
             match x {
                 Fixed(s) => {
@@ -2071,19 +2363,30 @@ impl Flow {
                     }
                 },
                 At(n) => {
-                    // Nothing gets here yet, and then `next` stays empty.
-                    for v in self.at(n) {
-                        if let Text(s) = v {
-                            for m in made {
-                                next.push("{m}{s}")
+                    // How what isn't known here can start. With too much to tell apart that's any way,
+                    // and what's around it still says something.
+                    var starts: List<String> = []
+                    if self.count_at(n) * made.len() > MOST_JOINED {
+                        starts.push(String())
+                    } else {
+                        for v in self.at(n) {
+                            match v {
+                                Text(s) => {
+                                    for m in made {
+                                        next.push("{m}{s}")
+                                    }
+                                },
+                                Between(first, _) => starts.push(first.copy()),
+                                _ => starts.push(String()),
                             }
-                            continue
                         }
-                        let start = if let Between(first, _) = v { first.copy() } else { String() }
+                    }
+                    if not starts.is_empty() {
                         for end in self.ends_of(pieces, i) {
-                            self.add_between(made.map(|m| "{m}{start}"), end, to)
+                            for start in starts {
+                                self.add_between(made.map(|m| "{m}{start}"), end, to)
+                            }
                         }
-                        return
                     }
                 },
             }
@@ -2119,12 +2422,11 @@ impl Flow {
             match pieces[i] {
                 Fixed(s) => out = out.map(|o| "{s}{o}"),
                 At(n) => {
-                    let all = self.at(n)
-                    if all.len() * out.len() > MOST_JOINED {
+                    if self.count_at(n) * out.len() > MOST_JOINED {
                         return out
                     }
                     var next: List<String> = []
-                    for v in all {
+                    for v in self.at(n) {
                         match v {
                             Text(s) => {
                                 for o in out {
@@ -2171,18 +2473,29 @@ impl Flow {
                 }
             },
             Between(start, end) => {
+                self.patterns += 1
+                if self.patterns > MOST_PATTERNS {
+                    self.find_class(mut p, server, Value.AnyText, from, to)
+                    return
+                }
                 let a = start.replace(".", "/")
                 let b = end.replace(".", "/")
                 self.by_unknown_name.insert(asker.where_at.copy(), in_library)
-                if a.len() <= 3 and b.len() <= 3 {
-                    return
-                }
-                let all = p.world.names_like(a, b, MOST_BETWEEN + 1)
-                if all.len() <= MOST_BETWEEN {
+                let says_much = a.len() > 3 or b.len() > 3
+                let all = if says_much { p.world.names_like(a, b, MOST_BETWEEN + 1) } else { [] }
+                if says_much and all.len() <= MOST_BETWEEN {
                     for name in all {
                         if let id = p.class_for(loader, name) {
                             self.found(mut p, id, to, asker)
                         }
+                    }
+                    return
+                }
+                // Too many to have them all, so it's those that are in the code by name.
+                for id in self.classes_in_texts(mut p, loader) {
+                    let name = shown_class(p.classes[usize.wrap(id)].name)
+                    if name.len() >= a.len() + b.len() and name.starts_with(a) and name.ends_with(b) {
+                        self.found(mut p, id, to, asker)
                     }
                 }
             },
@@ -2311,6 +2624,26 @@ impl Flow {
         }
         return if found.is_empty() { object } else { found }
     }
+}
+
+// The library's classes that are behind one of its interfaces, or none if that isn't known.
+fn classes_behind(p: Program, c: i32) -> List<i32> {
+    var all: List<i32> = []
+    for (i, x) in p.classes.enumerate() {
+        let id = i32.wrap(i)
+        if x.is_interface or not p.is_a(id, c) {
+            continue
+        }
+        if let Library(_) = x.origin {
+            all.push(id)
+        } else if x.made {
+            return []
+        }
+        if all.len() > MOST_BEHIND {
+            return []
+        }
+    }
+    return all
 }
 
 // What's between the brackets of a method's signature.

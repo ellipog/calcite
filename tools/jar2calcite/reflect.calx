@@ -98,6 +98,7 @@ fn with_reflection(start: own Program, server: Names) -> Program ! String {
     for round in 0..MOST_ROUNDS {
         let before = size_of(p.reflected, p)
         p.reflected.notes.clear()
+        p.reflected.missed.clear()
         var f = follow(mut p, names)
         var is_open = false
         for (name, _) in f.undecided {
@@ -159,6 +160,8 @@ struct Who {
 /// The names at a place.
 struct Called {
     names: List<String> = []
+    /// The same, to look one up.
+    known: Set<String> = Set()
     ends: List<(String, String)> = []
     is_any: bool = false
 }
@@ -351,17 +354,22 @@ impl Keeper {
         let at = node else return Called { is_any: true }
         for v in self.flow.at(at) {
             match v {
-                Text(s) => out.names.push(s.copy()),
+                Text(s) => {
+                    out.names.push(s.copy())
+                    out.known.insert(s.copy())
+                },
                 Between(a, b) => out.ends.push((a.copy(), b.copy())),
                 AnyText => out.is_any = true,
                 _ => {},
             }
         }
+        // They're listed, and which one was found first says nothing.
+        out.names.sort()
         return out
     }
 
     fn fits(self, name: String, wanted: Called) -> bool {
-        return wanted.names.contains(name) or wanted.ends.any(|e| name.len() >= e.0.len() + e.1.len() and name.starts_with(e.0) and name.ends_with(e.1)) or (wanted.is_any and self.flow.texts.contains(name))
+        return wanted.known.contains(name) or wanted.ends.any(|e| name.len() >= e.0.len() + e.1.len() and name.starts_with(e.0) and name.ends_with(e.1)) or (wanted.is_any and self.flow.texts.contains(name))
     }
 
     // How many parameters the member can have, or none if that isn't known.
@@ -667,6 +675,7 @@ impl Keeper {
             return
         }
         var missing: List<String> = []
+        var left: usize = 0
         var constants: List<String> = []
         for name in wanted.names {
             var is_there = false
@@ -706,6 +715,8 @@ impl Keeper {
             }
             if not is_there and missing.len() < MOST_MISSING {
                 missing.push(name.copy())
+            } else if not is_there {
+                left += 1
             }
         }
         // The types it's asked of, for an object's class, or the class itself.
@@ -720,8 +731,12 @@ impl Keeper {
         let what = if kind == ":" { "field" } else { "method" }
         // A helper that looks for names on classes may never look for this one on that one.
         if owners.len() > 3 {
-            note(mut p, "{dotted(where_at)} looks for a {what} by its name on any of {owners.len()} of the library's classes, and none of them has {missing.join(", ")}")
+            let more = if left > 0 { " and {left} more" } else { String() }
+            note(mut p, "{dotted(where_at)} looks for a {what} by its name on any of {owners.len()} of the library's classes, and none of them has {missing.join(", ")}{more}")
             return
+        }
+        if left > 0 {
+            note(mut p, "{dotted(where_at)} looks for {left} more {what}s of {dotted(owners.join(" or "))} by their names that aren't there than what's listed")
         }
         for name in missing {
             let in_library = p.reflected.in_library
@@ -750,11 +765,11 @@ impl Keeper {
             return
         }
         for m in 0..p.files[k].methods.len() {
-            let method = p.files[k].methods[m].copy()
+            let method = head_of(p, k, m)
             if method.name.starts_with("<") or method.flags & ACC_SYNTHETIC != 0 or not (all or is_marked(p, k, m)) {
                 continue
             }
-            _ = p.need_callable(class, method.name, method.desc, method.is_static())
+            _ = p.need_callable(class, method.name, method.desc, method.flags & ACC_STATIC != 0)
         }
     }
 
@@ -772,7 +787,7 @@ impl Keeper {
                 let k = plugin_file(p, up) else continue
                 keep_bits(mut p, up, METHODS)
                 for m in 0..p.files[k].methods.len() {
-                    let method = p.files[k].methods[m].copy()
+                    let method = head_of(p, k, m)
                     let is_own = method.flags & ACC_PUBLIC != 0 and method.flags & (ACC_STATIC | ACC_SYNTHETIC) == 0
                     if self.can_run and is_own and is_accessor(method.name, method.desc) and (is_likely or is_marked(p, k, m)) {
                         _ = p.need_callable(up, method.name, method.desc, false)
@@ -812,13 +827,13 @@ impl Keeper {
     fn keep_called(self, p: mut Program, class: i32, wanted: Called, counts: List<i32>?) {
         let k = plugin_file(p, class) else return
         for m in 0..p.files[k].methods.len() {
-            let method = p.files[k].methods[m].copy()
+            let method = head_of(p, k, m)
             if method.name.starts_with("<") or not self.fits(method.name, wanted) {
                 continue
             }
             keep_bits(mut p, class, METHODS)
             if self.can_run and takes_one_of(method.desc, counts) {
-                _ = p.need_callable(class, method.name, method.desc, method.is_static())
+                _ = p.need_callable(class, method.name, method.desc, method.flags & ACC_STATIC != 0)
             }
         }
     }
@@ -845,12 +860,15 @@ impl Keeper {
         if not self.can_make or not can_be_made(p, class) or p.files[k].flags & ACC_ENUM != 0 {
             return
         }
-        let count = p.files[k].methods.filter(|m| m.name == "<init>").len()
+        var count = 0
+        for m in p.files[k].methods {
+            count += if m.name == "<init>" { 1 } else { 0 }
+        }
         for m in 0..p.files[k].methods.len() {
-            let method = p.files[k].methods[m].copy()
-            if method.name != "<init>" or not takes_one_of(method.desc, counts) {
+            if p.files[k].methods[m].name != "<init>" or not takes_one_of(p.files[k].methods[m].desc, counts) {
                 continue
             }
+            let method = head_of(p, k, m)
             if all or method.desc == "()V" or count == 1 or is_marked(p, k, m) {
                 _ = p.need_callable(class, "<init>", method.desc, false)
                 set_up(mut p, class)
@@ -1031,11 +1049,22 @@ fn kin_of(p: Program, t: i32) -> List<i32> {
     var out: List<i32> = []
     for i in 0..p.classes.len() {
         let id = i32.wrap(i)
-        if p.can_be(id) and p.is_a(id, t) {
+        if p.is_a(id, t) and p.can_be(id) {
             out.push(id)
         }
     }
     return out
+}
+
+/// What's asked of a method here, without its code, which takes long to copy.
+struct Head {
+    name: String
+    desc: String
+    flags: u16
+}
+
+fn head_of(p: Program, file: usize, m: usize) -> Head {
+    return Head { name: p.files[file].methods[m].name.copy(), desc: p.files[file].methods[m].desc.copy(), flags: p.files[file].methods[m].flags }
 }
 
 fn can_be_made(p: Program, class: i32) -> bool {

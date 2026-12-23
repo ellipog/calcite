@@ -98,6 +98,8 @@ pub struct Virtual {
     pub owner: String
     pub name: String
     pub desc: String
+    /// The owner's number, or -1 until a class is looked at for it.
+    owner_id: i32 = -1
     /// The functions and the lambdas it can end up at.
     pub functions: List<usize> = []
     pub lambdas: List<usize> = []
@@ -129,6 +131,9 @@ pub struct Reflected {
     /// What the owner of a server should know of: things that depend on what the plugin works out, each
     /// with whether only a library's code does.
     pub notes: SortedMap<String, bool> = SortedMap()
+    /// What's looked for by its name and isn't there, with where that is and whether that's in a library.
+    /// Like the notes it's from the last time everything was looked at, as less was known before.
+    pub missed: SortedMap<String, (String, bool)> = SortedMap()
     /// Whether what's being decided now is for a library's code.
     pub in_library: bool = false
 }
@@ -259,6 +264,10 @@ impl Program {
     /// Says what the calls end up at, once everything is found.
     pub fn finish(mut self) {
         self.link_arrays()
+        for (what, (where_at, in_library)) in self.reflected.missed.copy() {
+            self.in_library = in_library
+            self.miss(what, where_at)
+        }
         for (v, where_at, in_library) in self.unsure.copy() {
             if self.is_missing(v) {
                 self.in_library = in_library
@@ -628,13 +637,13 @@ impl Program {
         while at >= 0 {
             if let Plugin(k) = self.classes[usize.wrap(at)].origin {
                 for m in 0..self.files[k].methods.len() {
-                    let method = self.files[k].methods[m].copy()
-                    let key = "{method.name}{method.desc}"
+                    let key = "{self.files[k].methods[m].name}{self.files[k].methods[m].desc}"
                     if seen.contains(key) {
                         continue
                     }
                     seen.insert(key)
-                    if method.flags & ADDED != 0 or (at != class and method.flags & ACC_PUBLIC == 0) {
+                    let flags = self.files[k].methods[m].flags
+                    if flags & ADDED != 0 or (at != class and flags & ACC_PUBLIC == 0) {
                         continue
                     }
                     self.add_handler(class, k, m)
@@ -665,8 +674,8 @@ impl Program {
     }
 
     fn add_handler(mut self, class: i32, file: usize, m: usize) {
+        let a = self.files[file].methods[m].annotations.position(|x| x.desc == "Lorg/bukkit/event/EventHandler;") else return
         let method = self.files[file].methods[m].copy()
-        let a = method.annotations.position(|x| x.desc == "Lorg/bukkit/event/EventHandler;") else return
         let takes = match signature(method.desc) {
             ok(sig) => sig.params,
             err(_) => return,
@@ -725,11 +734,18 @@ impl Program {
         return Target.Nothing
     }
 
+    // Every class that's made and every such call are looked at together, so what most of them do is
+    // only to tell that they have nothing to do with each other.
     fn reach(mut self, class: i32, v: usize) {
-        let call = self.virtuals[v].copy()
-        let owner = self.class_id(call.owner)
-        if self.is_a(class, owner) {
-            let t = self.resolve(class, call.name, call.desc)
+        if self.virtuals[v].owner_id < 0 {
+            let owner = self.virtuals[v].owner.copy()
+            let id = self.class_id(owner)
+            self.virtuals[v].owner_id = id
+        }
+        if self.is_a(class, self.virtuals[v].owner_id) {
+            let name = self.virtuals[v].name.copy()
+            let desc = self.virtuals[v].desc.copy()
+            let t = self.resolve(class, name, desc)
             match self.need_target(t) {
                 Function(i) => {
                     if not self.virtuals[v].functions.contains(i) {
@@ -1161,8 +1177,13 @@ impl Program {
 
     /// Notes something that code finds by its name as it runs and that isn't there.
     pub fn miss_by_name(mut self, what: String, where_at: String, in_library: bool) {
-        self.in_library = in_library
-        self.miss(what, where_at)
+        // A plugin's own need comes first.
+        if let had = self.reflected.missed.find(what) {
+            if in_library or not had.1 {
+                return
+            }
+        }
+        self.reflected.missed.insert(what.copy(), (where_at.copy(), in_library))
     }
 
     // Notes something the plugin needs that isn't there, and the method that needs it.
@@ -1260,7 +1281,7 @@ impl Program {
         var is_answered = self.is_proxied(owner)
         for (i, c) in self.classes.enumerate() {
             let id = i32.wrap(i)
-            if not self.can_be(id) or not self.is_a(id, owner) {
+            if not self.is_a(id, owner) or not self.can_be(id) {
                 continue
             }
             if not is_nothing(self.resolve(id, call.name, call.desc)) {
