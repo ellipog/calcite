@@ -8,8 +8,9 @@ module test.cal_2804
 // Every packet, entity and block is the same on 1, 2, 4 and 8 workers, while regions join and part
 // and through a thunderstorm and full mob caps, after which the workers go on with the terrain they
 // had. With nothing for the workers to do it's all as it is with the setting off, and so is a server
-// with everyone in one region, however much there is in it. A recording replays as it was made,
-// whatever the setting says by then, and a hot restart can change it.
+// with everyone in one region, however much there is in it and whatever areas are forceloaded away
+// from them (D2616). A recording replays as it was made, whatever the setting says by then, and a
+// hot restart can change it.
 
 import protocol.codec.{Codec}
 import protocol.ids.{packet_names}
@@ -144,8 +145,9 @@ fn served(v: Vanilla, link: own Link, net: Net, way: Way, now: u64 = 0, wipe: bo
     return Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
 }
 
-// Writes down the entities of both dimensions and the blocks around the sites, and counts the former.
-fn take_stock(rig: Rig, name: String, entities: mut String, blocks: mut String) -> usize {
+// Writes down the entities of both dimensions and the blocks around the `sites`, each a dimension
+// and an x, and counts the former.
+fn take_stock(rig: Rig, name: String, sites: List<(usize, i32)>, entities: mut String, blocks: mut String) -> usize {
     var count = 0usize
     for d in 0usize..2 {
         for (p, owner, _, vehicle, _) in rig.server.entity_turns(d) {
@@ -153,8 +155,8 @@ fn take_stock(rig: Rig, name: String, entities: mut String, blocks: mut String) 
             entities.push_str("{d} {p.id} {p.kind} {vehicle} {p.x} {p.y} {p.z} {p.x_rot} {p.y_rot}\n")
             count += 1
         }
-        for x in [0, FAR] { blocks.push_str("{rig.server.block_box_snapshot(d, x - 48, -61, -48, x + 63, -55, 63).0}\n") }
     }
+    for (d, x) in sites { blocks.push_str("{rig.server.block_box_snapshot(d, x - 48, -61, -48, x + 63, -55, 63).0}\n") }
     return count
 }
 
@@ -201,7 +203,8 @@ fn run(v: Vanilla, way: Way, records: bool = false) -> (Seen, List<u8>) {
     var entities = String()
     var blocks = String()
     // Not in a recording: reading a chunk's blocks holds it for a moment, which a replay doesn't do.
-    let count = if records { 0usize } else { take_stock(rig, name.copy(), mut entities, mut blocks) }
+    let sites: List<(usize, i32)> = [(0, 0), (0, FAR), (1, 0), (1, FAR)]
+    let count = if records { 0usize } else { take_stock(rig, name.copy(), sites, mut entities, mut blocks) }
     let holders = rig.server.spawn_terrain_holders_for_test(0)
     check((holders > 1) == (split and way.chunk_work), "{name}: {holders} hold terrain for the workers")
     if not way.crowd {
@@ -230,7 +233,7 @@ fn run(v: Vanilla, way: Way, records: bool = false) -> (Seen, List<u8>) {
 
     var bytes = List<List<(i32, List<u8>)>>()
     for i in 0..places.len() { bytes.push(rig.clients[i].play_bytes.take() ?? List<(i32, List<u8>)>()) }
-    _ = take_stock(rig, name.copy(), mut entities, mut blocks)
+    _ = take_stock(rig, name.copy(), sites, mut entities, mut blocks)
     println("{name}: {count} entities, {bytes[0].len()} and {bytes[1].len()} packets, border={border} letters={sent} stale={stale} failed={failed} stopped={deferred} terrain={after}")
     var log = List<u8>()
     if records {
@@ -239,6 +242,129 @@ fn run(v: Vanilla, way: Way, records: bool = false) -> (Seen, List<u8>) {
     }
     stopped(mut rig)
     return (Seen { bytes: bytes, entities: entities, blocks: blocks, spawned: count }, log)
+}
+
+// Ten ticks more, after which natural spawning goes by `overworld` regions there and `nether` in the
+// other dimension, by none with the setting off.
+fn goes_by(rig: mut Rig, way: Way, what: str, overworld: usize, nether: usize) {
+    rig.tick_n(10)
+    let wanted = if way.on { (overworld, nether) } else { (0usize, 0usize) }
+    let by = regions(rig)
+    check(by == wanted, "{way.name}: with {what}, natural spawning goes by {by} regions, not {wanted}")
+    for (d, n) in [(0usize, by.0), (1usize, by.1)] {
+        let holders = rig.server.spawn_terrain_holders_for_test(d)
+        check(n > 0 or holders == 0, "{way.name}: with {what}, {holders} hold terrain for the workers in dimension {d}")
+    }
+}
+
+// The player `at` disconnects.
+fn left(rig: mut Rig, at: usize) {
+    let conn = rig.clients[at].conn
+    rig.net.close(conn)
+    rig.clients[at].closed = true
+    rig.settle()
+}
+
+fn seen(rig: Rig, way: Way, sites: List<(usize, i32)>) -> Seen {
+    var bytes = List<List<(i32, List<u8>)>>()
+    for c in rig.clients { bytes.push(c.play_bytes.copy() ?? List<(i32, List<u8>)>()) }
+    var entities = String()
+    var blocks = String()
+    let count = take_stock(rig, way.name.copy(), sites, mut entities, mut blocks)
+    return Seen { bytes: bytes, entities: entities, blocks: blocks, spawned: count }
+}
+
+// How many ticks a dimension went by its regions, by the server's own count.
+fn apart_ticks(server: Network) -> i32 {
+    let report = server.live_actor_report() else return 0
+    return i32.parse(report.split("apart-ticks=")[1].split(",")[0])!
+}
+
+// What's seen of a server that goes by `way` with areas of both dimensions forceloaded away from its
+// players, while they stand together, and by the end, once they've parted and met, left and joined,
+// and all gone (D2616). Then how many ticks a dimension went by its regions, and the recording.
+fn forced(v: Vanilla, way: Way, records: bool = false) -> (List<Seen>, i32, List<u8>) {
+    let net = Net.new()!
+    var rig = served(v, if records { Link.record(net) } else { Link.live(net) }, net, way)
+    rig.console("gamerule spawn_mobs false")
+    for i in 0usize..2 { _ = rig.join(String(NAMES[i]), some(100 * (i32.wrap(i) + 1))) }
+    if not records {
+        rig.server.seed_entities(28040)
+        rig.server.reseed_levels(0, 2804)
+    }
+    moved(mut rig, 0, "", 0)
+    moved(mut rig, 1, "", NEAR)
+    rig.console("effect give @a resistance infinite 4 true")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("time set midnight")
+    rig.console("weather rain")
+    for within in ["", OTHER] {
+        for x in [FAR, 3 * FAR] { put(mut rig, "{within}forceload add {x - 48} -48 {x + 63} 63", "force loaded") }
+    }
+    rig.tick_n(20)
+    for (within, x) in [("", 0), ("", FAR), (OTHER, FAR)] { site(mut rig, within, x) }
+    for i in 0usize..2 { rig.clients[i].play_bytes = some(List<(i32, List<u8>)>()) }
+    rig.console("gamerule spawn_mobs true")
+    rig.console("gamerule random_tick_speed 300")
+    let actors = rig.server.live_actor_count()
+    check(actors == (if way.on { 5 } else { 1 }), "{way.name}: {actors} regions with everyone together and four areas forceloaded")
+    rig.tick_n(40)
+    goes_by(mut rig, way, "everyone together", 0, 0)
+    check(not rig.server.shares_mob_facts() and rig.server.weather_border_for_test(0) == (0, 0, 0), "{way.name}: workers ticked chunks or spawned mobs with everyone together")
+    var stock = List<Seen>()
+    // Not in a recording: reading a chunk's blocks holds it for a moment, which a replay doesn't do.
+    if not records { stock.push(seen(rig, way, [(0, 0), (0, FAR), (1, FAR)])) }
+
+    moved(mut rig, 1, "", 2 * FAR)
+    goes_by(mut rig, way, "two apart", 5, 0)
+    check(rig.server.shares_mob_facts() == way.on, "{way.name}: workers spawned mobs with two apart: {not way.on}")
+    let border = rig.server.weather_border_for_test(0).0
+    check((border > 0) == way.on, "{way.name}: workers ticked {border} border chunks with two apart")
+    moved(mut rig, 1, "", NEAR)
+    goes_by(mut rig, way, "the two together again", 0, 0)
+    moved(mut rig, 1, "", FAR)
+    goes_by(mut rig, way, "one in a forceloaded area", 4, 0)
+    left(mut rig, 1)
+    goes_by(mut rig, way, "that one gone", 0, 0)
+    moved(mut rig, 0, "", 2 * FAR)
+    goes_by(mut rig, way, "the only player away from where others join", 0, 0)
+    let now = rig.game_time()
+    let third = rig.join(String(NAMES[2]), some(now + 100))
+    rig.clients[third].play_bytes = some(List<(i32, List<u8>)>())
+    goes_by(mut rig, way, "another who joined", 5, 0)
+    moved(mut rig, third, OTHER, 0)
+    goes_by(mut rig, way, "a player in each dimension", 0, 0)
+    moved(mut rig, 0, OTHER, FAR)
+    goes_by(mut rig, way, "the two apart in the other dimension and no one in the Overworld", 0, 4)
+    left(mut rig, third)
+    goes_by(mut rig, way, "one player", 0, 0)
+    left(mut rig, 0)
+    goes_by(mut rig, way, "no players", 0, 0)
+    if not records { stock.push(seen(rig, way, [(0, FAR), (1, FAR)])) }
+    let apart = apart_ticks(rig.server)
+    check((apart > 30) == way.on, "{way.name}: a dimension went by its regions for {apart} ticks")
+    println("{way.name}: forceloaded areas, by region for {apart} ticks")
+    var log = List<u8>()
+    if records {
+        _ = rig.server.take_logs()
+        log = rig.server.take_log()
+    }
+    stopped(mut rig)
+    return (stock, apart, log)
+}
+
+// A recording of players coming and going beside forceloaded areas, made with the setting `on`,
+// replays the same on `threads` with it the other way.
+fn forced_replayed(v: Vanilla, on: bool, records: usize, threads: usize) {
+    let (_, apart, log) = forced(v, Way { name: "forced-recorded-{on}", threads: records, on: on }, records: true)
+    set_workers(threads)
+    var server: Network = open_server_on(v, Link.replay(log)!, "{WORLDS}/cal2804-forced-replay", true, false)
+    _ = server.use_parallel_regions(not on)
+    let report = server.replay_all()
+    check(report.same() and report.compared > 0, "forceloaded areas recorded with the setting {on} on {records}, replayed on {threads}: {report.to_string()}")
+    let by = apart_ticks(server)
+    check(by == apart, "recorded with the setting {on}, a dimension went by its regions for {apart} ticks, and for {by} in the replay")
+    println("ok forceloaded areas recorded with the setting {on} on {records}, replayed on {threads}")
 }
 
 fn packet(p: (i32, List<u8>)) -> String {
@@ -341,6 +467,15 @@ pub fn main() {
     same(crowd, run(v, Way { name: "crowd-on", threads: 4, on: true, crowd: true }).0, "one region with the setting off and on")
     replayed(v, true, 4, 1)
     replayed(v, false, 1, 4)
+    let (without, _, _) = forced(v, Way { name: "forced-off", threads: 4, on: false })
+    let (alone, by, _) = forced(v, Way { name: "forced-on-1", threads: 1, on: true })
+    let (several, by_four, _) = forced(v, Way { name: "forced-on-4", threads: 4, on: true })
+    same(without[0], alone[0], "everyone together beside forceloaded areas with the setting off and on")
+    same(alone[0], several[0], "everyone together beside forceloaded areas on 1 worker and 4")
+    same(alone[1], several[1], "players coming and going beside forceloaded areas on 1 worker and 4")
+    check(by == by_four, "a dimension went by its regions for {by} ticks on 1 worker and {by_four} on 4")
+    forced_replayed(v, true, 4, 1)
+    forced_replayed(v, false, 1, 4)
     restarted(v, false, true)
     restarted(v, true, false)
     set_workers(original)
