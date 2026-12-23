@@ -3354,7 +3354,8 @@ CALCITE_V1_IMPORT("world_change") int32_t calcite_v1_world_change(uint64_t ctx, 
 /* What a feature, as a tree, would set at a place, without setting it. It comes out another way
  * each time. Chunks around it that aren't loaded count as air. Returns what `block_get` does where
  * it can't read the block, `not_found` for a feature there isn't, and `budget_exceeded` for one
- * with more blocks than fit. (ID 387)
+ * with more blocks than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
+ * (ID 387)
  */
 CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
 /* Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`,
@@ -3364,7 +3365,8 @@ CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, 
  * `viewers` has `players`, the handles of the players whose clients have it. `structures` has
  * `structures`, a list of the structures that reach into it, each with its `id`, the chunk `x`,
  * `z` it starts in, and `pieces`, the lowest and highest corner of each piece, six numbers each.
- * Returns `bad_argument` for another part. (ID 388)
+ * Returns `bad_argument` for another part. A native plugin gets `unsupported` for the `state` of a
+ * chunk that isn't loaded. (ID 388)
  */
 CALCITE_V1_IMPORT("chunk_look") int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* The blocks, the biomes or the light of a whole loaded chunk in one call. Returns `not_found`
