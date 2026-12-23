@@ -497,6 +497,31 @@ pub struct RiderTaken {
     pub to: (f64, f64, f64, f32, f32)
 }
 
+/// Riders of one entity still to be given their share of its fall, the last first (CAL-3050): how far it fell, the
+/// modifier and whether it's a stalagmite's.
+pub struct FallShare {
+    pub riders: List<i32>
+    pub fell: f64
+    pub modifier: f32
+    pub stalagmite: bool
+}
+
+impl FallShare {
+    pub fn new(riders: own List<i32>, fell: f64, modifier: f32, stalagmite: bool) -> FallShare {
+        var last_first = riders
+        last_first.reverse()
+        return FallShare { riders: last_first, fell: fell, modifier: modifier, stalagmite: stalagmite }
+    }
+}
+
+// What's left of taking a group along, `command_moved`: what rides an entity, then the entity itself, to an X,
+// Y, Z, yaw and pitch, and a player among them.
+enum MoveLeft {
+    Riders(i32, (f64, f64, f64, f32, f32))
+    Itself(i32, (f64, f64, f64, f32, f32))
+    Player(RiderTaken)
+}
+
 /// What a command's teleport of an entity that isn't a player did (CAL-165): where it is, how it
 /// moves, how it's turned and whether it's on the ground as `teleportSetPosition` left it, which
 /// those that see it are told at once where `told`, `sendTeleportTransitionToPlayers`; whether
@@ -16307,25 +16332,46 @@ impl Entities {
     // a projectile or primed TNT, of what has no update interval, a cloud, an end crystal or a
     // leash knot, and of an ender dragon dying. None where it isn't here or is gone.
     fn command_moved(mut self, id: i32, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32) -> CommandTaken? {
-        let v = self.body_at(id) else return none
-        if v.removed {
-            return none
-        }
-        for p in v.passengers {
-            let r = self.body_at(p) else {
-                // A player riding it, whose body the network keeps, taken along by it (CAL-492).
-                if self.riding_player(p) != none {
-                    self.riders_taken.push(RiderTaken { player: p, from: (v.x, v.y, v.z, v.y_rot, v.x_rot), to: (x, y, z, y_rot, x_rot) })
-                }
-                continue
+        var taken: CommandTaken? = none
+        // What's left to do, the next one last: a call for each rider on top of the other would run out of
+        // stack in a tall stack (CAL-3050).
+        var left = List<MoveLeft>()
+        left.push(MoveLeft.Riders(id, (x, y, z, y_rot, x_rot)))
+        while let next = left.pop() {
+            match next {
+                MoveLeft.Riders(at, to) => {
+                    let v = self.body_at(at) else continue
+                    if v.removed { continue }
+                    left.push(MoveLeft.Itself(at, to))
+                    for k in 0..v.passengers.len() {
+                        let p = v.passengers[v.passengers.len() - 1 - k]
+                        let r = self.body_at(p) else {
+                            // A player riding it, whose body the network keeps, taken along by it (CAL-492).
+                            if self.riding_player(p) != none {
+                                left.push(MoveLeft.Player(RiderTaken { player: p, from: (v.x, v.y, v.z, v.y_rot, v.x_rot), to: to }))
+                            }
+                            continue
+                        }
+                        let (tx, ty, tz, t_y_rot, t_x_rot) = to
+                        let p_y_rot = t_y_rot + (if relatives & 8 != 0 { 0.0f32 } else { r.y_rot - v.y_rot })
+                        let p_x_rot = t_x_rot + (if relatives & 16 != 0 { 0.0f32 } else { r.x_rot - v.x_rot })
+                        let px = tx + (if relatives & 1 != 0 { 0.0 } else { r.x - v.x })
+                        let py = ty + (if relatives & 2 != 0 { 0.0 } else { r.y - v.y })
+                        let pz = tz + (if relatives & 4 != 0 { 0.0 } else { r.z - v.z })
+                        left.push(MoveLeft.Riders(p, (px, py, pz, p_y_rot, p_x_rot)))
+                    }
+                },
+                MoveLeft.Player(rider) => self.riders_taken.push(rider),
+                // The last one is `id` itself.
+                MoveLeft.Itself(at, to) => taken = self.moved_alone(at, to, relatives),
             }
-            let p_y_rot = y_rot + (if relatives & 8 != 0 { 0.0f32 } else { r.y_rot - v.y_rot })
-            let p_x_rot = x_rot + (if relatives & 16 != 0 { 0.0f32 } else { r.x_rot - v.x_rot })
-            let px = x + (if relatives & 1 != 0 { 0.0 } else { r.x - v.x })
-            let py = y + (if relatives & 2 != 0 { 0.0 } else { r.y - v.y })
-            let pz = z + (if relatives & 4 != 0 { 0.0 } else { r.z - v.z })
-            _ = self.command_moved(p, px, py, pz, relatives, p_y_rot, p_x_rot)
         }
+        return taken
+    }
+
+    // `command_moved` of the entity `id` alone, to `to`, its X, Y, Z, yaw and pitch.
+    fn moved_alone(mut self, id: i32, to: (f64, f64, f64, f32, f32), relatives: i32) -> CommandTaken? {
+        let (x, y, z, y_rot, x_rot) = to
         let i = self.at[id]
         let e_bx = self.take_live_row(i) else return none
         let e = unbox_entity(e_bx)
@@ -34060,7 +34106,7 @@ impl Entities {
                         kept.clear()
                         kept_after.clear()
                     }
-                    self.shove_pass_fall(lf, f, mut blocks, codecs, riders, pf, pm, ps, mut sounds, leave_bed)
+                    self.shove_pass_fall(lf, f, mut blocks, codecs, FallShare.new(riders.copy(), pf, pm, ps), mut sounds, leave_bed)
                     continue
                 }
             }
@@ -34087,9 +34133,16 @@ impl Entities {
 
     // Synchronous `propagateFallToPassengers` for non-player passengers during `Entities.shove`
     // (CAL-1464), so fall sounds play at the passenger's pre-shove position before subsequent
-    // pushed entities move in the same `piston_push`/`lid_push` loop.
-    fn shove_pass_fall<B: CollisionBlocks + Warding, S: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: mut B, codecs: S, riders: List<i32>, fell: f64, modifier: f32, stalagmite: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
-        for rider in riders {
+    // pushed entities move in the same `piston_push`/`lid_push` loop. What's left is kept in a list, as a
+    // call for each on top of the other would run out of stack in a tall group (CAL-3050).
+    fn shove_pass_fall<B: CollisionBlocks + Warding, S: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: mut B, codecs: S, share: own FallShare, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
+        var left = List<FallShare>()
+        left.push(share)
+        while let next = left.pop() {
+            var rest = next
+            let rider = rest.riders.pop() else continue
+            let (fell, modifier, stalagmite) = (rest.fell, rest.modifier, rest.stalagmite)
+            left.push(rest)
             if not self.at.contains(rider) {
                 continue
             }
@@ -34132,9 +34185,7 @@ impl Entities {
                     if is_cat {
                         self.place_dirty = true
                     }
-                    for (pf, pm, ps) in sub_falls {
-                        self.shove_pass_fall(lf, f, mut blocks, codecs, sub_riders, pf, pm, ps, mut sounds, leave_bed)
-                    }
+                    while let (pf, pm, ps) = sub_falls.pop() { left.push(FallShare.new(sub_riders.copy(), pf, pm, ps)) }
                 },
                 Entity.Stand(__sb438) => {
                     let s_held = unbox_stand(__sb438)
@@ -34160,14 +34211,12 @@ impl Entities {
                     stand.living.shown = kept
                     stand.living.shown_after = kept_after
                     self.stores[self.home[ri]].rows[self.offset[ri]] = some(box_entity(Entity.Stand(box_stand(stand))))
-                    for (pf, pm, ps) in sub_falls {
-                        self.shove_pass_fall(lf, f, mut blocks, codecs, sub_riders, pf, pm, ps, mut sounds, leave_bed)
-                    }
+                    while let (pf, pm, ps) = sub_falls.pop() { left.push(FallShare.new(sub_riders.copy(), pf, pm, ps)) }
                 },
                 other => {
                     let sub_riders = body_of(other).passengers.copy()
                     self.stores[self.home[ri]].rows[self.offset[ri]] = some(box_entity(other))
-                    self.shove_pass_fall(lf, f, mut blocks, codecs, sub_riders, fell, modifier, stalagmite, mut sounds, leave_bed)
+                    left.push(FallShare.new(sub_riders, fell, modifier, stalagmite))
                 },
             }
         }
