@@ -6,7 +6,8 @@
 /// file's SHA-256 and size, and only then gives the folder its name. A folder without that list
 /// is never used. The folders it copies are only read, so a failure leaves them as they were.
 /// Plugins go on writing meanwhile. Where they may, the server makes the copy of each plugin's
-/// `plugin.sqlite` (CAL-3019), and a file that's gone by the time it's copied is left out.
+/// `plugin.sqlite` (CAL-3019), and a file that's gone by the time it's copied is left out. SQLite
+/// reads the database for that, and may first finish what a crash left beside it.
 ///
 /// **Install.** `install` takes releases the way a verified selection hands them over, each an ID,
 /// a literal version, the expected SHA-256 and the bytes, and refuses any whose bytes aren't that
@@ -31,7 +32,7 @@
 /// undone at the next boot from what the pending record says.
 module server.plugin_set
 
-import plugin.db_copy.{CopyAsk, CopyEnd, DATABASE, FILES, copy_files}
+import plugin.db_copy.{CopyAsk, CopyAsks, CopyEnd, DATABASE, FILES, copy_files}
 import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, MANIFEST, ReadError, discover, may_have_plugins, read_bundle_bytes}
 import plugin.directory_index.{VerifiedFile}
 import plugin.directory_review.{submission}
@@ -81,7 +82,7 @@ pub struct PluginPaths {
     /// `plugins-data/`, beside the world's folder.
     pub data: String
     /// Who copies the plugins' databases for a snapshot, where plugins may have them open.
-    pub databases: Sender<CopyAsk>? = none
+    pub databases: CopyAsks? = none
 }
 
 impl PluginPaths {
@@ -431,12 +432,12 @@ fn checked_record(dir: String) -> Record ! SetProblem {
 // Has the server copy the database of the plugin whose file `rel` is, in `src`, to `to`, and lists
 // what it made: the database, and the files beside it where SQLite couldn't read it. Nothing where
 // it's gone.
-fn copy_database(asks: mut Sender<CopyAsk>, src: String, root: str, rel: String, to: String, run: mut Run) -> List<Item> ! SetProblem {
+fn copy_database(asks: mut CopyAsks, src: String, root: str, rel: String, to: String, run: mut Run) -> List<Item> ! SetProblem {
     try run.hit("copy")
     let from = under(src.copy(), rel.copy())
     let back = Receiver<CopyEnd>()
     let (plugin, _) = rel.split_once("/") ?? (rel.copy(), String())
-    asks.send(CopyAsk { plugins: src.copy(), plugin: plugin, to: to.copy(), back: back.sender() })
+    asks.ask(CopyAsk { plugins: src.copy(), plugin: plugin, to: to.copy(), back: back.sender() })
     var answer = back
     match answer.wait() {
         some(CopyEnd.Made) => {},
@@ -475,7 +476,7 @@ fn synced(file: String) ! FsError {
 // Makes `items` of `root` under `base` from `src`, the folder they're read from: folders, links,
 // and files whose bytes are checked against `want` (the SHA-256 a list says) where it's given.
 // `databases` copies the plugins' databases where there is one.
-fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check_list: bool, databases: Sender<CopyAsk>?, run: mut Run) ! SetProblem {
+fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check_list: bool, databases: CopyAsks?, run: mut Run) ! SetProblem {
     if let err(e) = make_dir_all(base.copy()) {
         fail SetProblem.Write(base.copy(), fs_words(e))
     }
@@ -507,14 +508,20 @@ fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check
                     }
                 }
                 let from = under(src.copy(), rel.copy())
-                // Plugins write their files while a snapshot is made. The list was made a moment ago.
-                if let ok(none) = kind(from.copy()) {
-                    if not check_list {
-                        _ = items.remove(i)
-                        continue
-                    }
+                let bytes = match read_checked(from.copy()) {
+                    ok(b) => b,
+                    err(e) => {
+                        // Plugins write their files while a snapshot is made. The list was made a moment
+                        // ago.
+                        if let ok(none) = kind(from.copy()) {
+                            if not check_list {
+                                _ = items.remove(i)
+                                continue
+                            }
+                        }
+                        fail e
+                    },
                 }
-                let bytes = try read_checked(from.copy())
                 let digest = hex(sha256(bytes))
                 if check_list and (digest != items[i].sha256 or u64(bytes.len()) != items[i].size) {
                     fail SetProblem.Damaged(src.copy(), "{root}/{rel}")

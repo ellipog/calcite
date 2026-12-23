@@ -52,6 +52,7 @@ import std.sqlite.{Database}
 import std.net.{Net}
 import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
+import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest}
 import storage.held.{Contents}
 import storage.players.{PlayerFiles}
@@ -1457,28 +1458,36 @@ fn run_startup(startup: String) -> (bool, bool, String) {
 }
 
 // `/plugin remove` on a real server backs up plugins/ first. The updater's thread waits for the server's
-// loop to have each plugin's database copied, or to say that no plugin has it open, as here (CAL-3019).
+// loop to have each plugin's database copied (CAL-3019). Another program has this one open, with a row in
+// its log that isn't in the database itself yet, so a copy made of its files would have the log beside it.
+// Nobody's on, so the loop sleeps up to 30 seconds at a time, and has to be woken for each copy.
 fn backed_up_while_running(dir: String) {
     let startup = join(dir, "production-backup")
     give_vanilla(startup)
     make_dir_all(join(startup, "plugins/homes"))!
     let database = Database.open(join(startup, "plugins/homes/plugin.sqlite"))!
+    _ = database.query("PRAGMA journal_mode = wal")!
     database.execute_script("CREATE TABLE homes (name TEXT); INSERT INTO homes VALUES ('spawn')")!
-    database.close()!
     write_text(join(startup, "plugins/other.calcite"), "not a plugin")!
     write_text(join(startup, "eula.txt"), "eula=true\n")!
-    write_text(join(startup, "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
+    write_text(join(startup, "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\npause-when-empty-seconds=1\n")!
     write_text(join(startup, "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\n")!
     var child = real_server(startup).spawn()!
     var logs = List<String>()
     var removed = false
+    var asked = unsafe { Instant.now() }
+    var took = 0.0
     while let line = child.read_line(SERVER_MS) {
         logs.push(line.copy())
         if line.contains("Done (") {
+            // It has paused by then, as nobody has been on for a second.
+            unsafe { sleep(3000000000) }
+            asked = unsafe { Instant.now() }
             if let err(_) = child.write_text("plugin remove other\n") { break }
         }
         if line.contains("Removed other") {
             removed = true
+            took = unsafe { Instant.now() }.secs_since(asked)
             break
         }
     }
@@ -1488,14 +1497,16 @@ fn backed_up_while_running(dir: String) {
     if child.wait_timeout(SERVER_MS) == none { child.kill() }
     let result = child.wait()
     check(removed and result.status.success(), "a plugin wasn't removed while the server ran:\n{logs.join(String("\n"))}\n{result.text()}")
+    check(took < 20.0, "an idle server took {took} s to remove a plugin:\n{logs.join(String("\n"))}")
     var copies = List<String>()
     for entry in walk(startup.copy())! {
-        if entry.path.contains("backups") and entry.path.ends_with("plugin.sqlite") { copies.push(entry.path.copy()) }
+        if entry.path.contains("backups") and entry.path.contains("plugin.sqlite") { copies.push(entry.path.copy()) }
     }
-    check(copies.len() == 1, "the backup has {copies.len()} databases: {copies}")
+    check(copies.len() == 1 and copies[0].ends_with("plugin.sqlite"), "the backup has these of the database: {copies}")
     let copied = Database.open_read(copies[0].copy())!
     check(copied.query("SELECT name FROM homes")!.len() == 1, "the backup's database is without its row")
     copied.close()!
+    database.close()!
 }
 
 fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>, opens: bool) {

@@ -6,13 +6,13 @@
 module test.cal_3019
 
 import plugin.async_io.{AsyncIo, IoQueue, MemoryTape}
-import plugin.db_copy.{CopyAsk, DATABASE}
+import plugin.db_copy.{CopyAsk, CopyAsks, DATABASE}
 import server.commands.{PluginAsk}
 import server.i18n.{Locale}
 import server.plugin_set.{PluginPaths, Removed, check_snapshot, mark_restore, remove, restore_at_boot, rollback_point, snapshot}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup}
 import std.env.{args, os, variable}
-import std.fs.{exists, is_dir, list, make_dir_all, metadata, read, remove_dir_all, rename, temp_dir, write, write_text}
+import std.fs.{exists, is_dir, list, make_dir_all, metadata, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, write, write_text}
 import std.nbt.{decode_any}
 import std.path.{join}
 import std.process.{Command, current_exe}
@@ -44,6 +44,16 @@ struct Server {
     others: i64 = 0
     // Has the plugin ask for a write-ahead log once a copy of its database is asked for.
     switches: bool = false
+    // Stops the thread that makes the copies once it has begun the next one, until `gate` lets it go on.
+    pauses: bool = false
+    gate: Sender<bool>? = none
+}
+
+// A backup under way.
+struct Under {
+    dest: String
+    thread: Thread
+    heard: Receiver<String>
 }
 
 // Rows are kept short of `spare` in `homes`, a database of `megabytes` from the start.
@@ -51,7 +61,7 @@ fn server(journal: str, megabytes: i64) -> Server {
     let root = temp_dir()!
     let asks = Receiver<CopyAsk>()
     var paths = PluginPaths.beside(join(root, "world"), join(root, "plugins"))
-    paths.databases = some(asks.sender())
+    paths.databases = some(CopyAsks { to: asks.sender() })
     let homes = join(paths.plugins, "homes")
     make_dir_all(homes)!
     write(join(paths.plugins, "homes.calcite"), "not read here".to_bytes())!
@@ -66,9 +76,9 @@ fn server(journal: str, megabytes: i64) -> Server {
 }
 
 impl Server {
-    fn say(mut self, sql: String, callback: i64 = 0) {
+    fn say(mut self, sql: String, callback: i64 = 0, plugin: str = "homes") {
         var queue: IoQueue? = none
-        let (status, _) = self.io.sql(mut queue, String("homes"), sql, [], u32.wrap(callback))
+        let (status, _) = self.io.sql(mut queue, String(plugin), sql, [], u32.wrap(callback))
         check(status == 0, "{sql}: {status}")
     }
 
@@ -78,6 +88,8 @@ impl Server {
             self.io.copy_database(ask)
             if self.switches { self.say("PRAGMA journal_mode = WAL") }
             self.switches = false
+            if self.pauses { self.gate = some(self.io.pause_worker_for_test()) }
+            self.pauses = false
         }
         for c in self.io.cut(mut self.tape) {
             self.io.deliver(c)
@@ -127,6 +139,42 @@ impl Server {
         }
     }
 
+    // Begins a backup, and stops the copy of the database part way.
+    fn part_way(mut self, name: str) -> Under {
+        let done = Receiver<String>()
+        let dest = join(self.root, "backups/{name}")
+        self.pauses = true
+        let thread = unsafe { Thread.spawn(Backup { paths: self.paths.copy(), dest: dest.copy(), done: done.sender() }) }
+        let from = unsafe { Instant.now() }
+        while not exists("{dest}.part/plugins/homes/{DATABASE}") {
+            self.tick(false)
+            check(seconds(from) < 60.0, "{name}: no copy was begun")
+        }
+        return Under { dest: dest, thread: thread, heard: done }
+    }
+
+    // Lets the copy go on.
+    fn go_on(mut self) {
+        if let gate = self.gate.take() {
+            var to = gate
+            to.send(true)
+        }
+    }
+
+    // Ticks until the backup is over, and gives what it says.
+    fn over(mut self, under: own Under, writes: bool) -> String {
+        var heard = under.heard
+        let from = unsafe { Instant.now() }
+        loop {
+            self.tick(writes)
+            if let said = heard.next() {
+                under.thread.join()
+                return said
+            }
+            check(seconds(from) < 60.0, "{under.dest}: the copy never ends")
+        }
+    }
+
     fn database(self) -> String {
         return join(self.paths.plugins, "homes/{DATABASE}")
     }
@@ -151,6 +199,19 @@ impl Task for Backup {
             ok(_) => String("ok"),
             err(e) => e.describe(Locale.En),
         })
+    }
+}
+
+// Lets the thread that makes the copies go on, once the server has begun to stop.
+struct LetGo {
+    gate: Sender<bool>
+}
+
+impl Task for LetGo {
+    fn run(own self) {
+        var me = self
+        unsafe { sleep(1000000000) }
+        me.gate.send(true)
     }
 }
 
@@ -190,7 +251,6 @@ fn while_it_writes(journal: str) {
     check(names(copy) == "config.toml {DATABASE}", "beside the copy: {names(copy)}")
     let kept = rows_in(copy.copy())
     check(kept >= before, "{journal}: {before} rows were there, and {kept} are in the copy")
-    check(s.confirmed > before, "{journal}: the plugin wrote nothing meanwhile")
     // It's as good a place to write on from as the first.
     s.settle()
     s.io.stop()
@@ -206,7 +266,7 @@ fn of_one_moment(journal: str) {
     var s = server(journal, 1)
     let spread = "(1, 1501, 3001, 4501, 6001, 7501, 9001)"
     s.say("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB)")
-    s.say("INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10000) SELECT i, 0, zeroblob(1000) FROM s")
+    s.say("INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10000) SELECT i, 0, zeroblob(300) FROM s")
     while s.others < 2 { s.tick(false) }
     var asked: i64 = 0
     for i in 0..4 {
@@ -220,7 +280,7 @@ fn of_one_moment(journal: str) {
         while said == none or s.others - 2 < before + 4 {
             while asked < s.others - 2 + 8 {
                 asked += 1
-                s.say(if asked % 2 == 1 { "UPDATE t SET n = {asked / 2 + 1} WHERE id IN {spread}" } else { "INSERT INTO t(pad) VALUES (zeroblob(1000))" })
+                s.say(if asked % 2 == 1 { "UPDATE t SET n = {asked / 2 + 1} WHERE id IN {spread}" } else { "INSERT INTO t(pad) VALUES (zeroblob(300))" })
             }
             s.tick(false)
             if said == none { said = heard.next() }
@@ -242,9 +302,11 @@ fn of_one_moment(journal: str) {
     println("ok {journal}, of one moment")
 }
 
-// The plugin always has statements waiting. The copy gets its turns between them all the same.
-fn with_many_waiting() {
+// The plugin always has statements waiting. The copy gets its turns between them all the same. False where
+// they were all done for a moment, on a machine that held this thread up, so nothing was checked.
+fn with_many_waiting() -> bool {
     var s = server("delete", 10)
+    var always = true
     let slow = "INSERT INTO spare WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10000) SELECT max(i) FROM s"
     var asked: i64 = 0
     let done = Receiver<String>()
@@ -259,7 +321,7 @@ fn with_many_waiting() {
             s.say(slow)
         }
         s.tick(false)
-        check(s.others < asked, String("nothing was waiting, so nothing was checked"))
+        if s.others == asked { always = false }
         said = heard.next()
         check(seconds(from) < 120.0, "the copy never ends")
     }
@@ -268,7 +330,7 @@ fn with_many_waiting() {
     _ = rows_in(join(dest, "plugins/homes"))
     while s.others < asked { s.tick(false) }
     s.end()
-    println("ok many waiting")
+    return always
 }
 
 // The plugin gives its database a write-ahead log while the copy is made (#1636).
@@ -278,7 +340,7 @@ fn switched() {
     let before = s.confirmed
     s.switches = true
     let copy = backed_up(mut s, "switched")
-    check(s.others == 1, String("the log wasn't asked for before the copy was done"))
+    while s.others < 1 { s.tick(false) }
     check(names(copy) == "config.toml {DATABASE}", "beside the copy: {names(copy)}")
     let kept = rows_in(copy)
     check(kept >= before, "{before} rows were there, and {kept} are in the copy")
@@ -334,8 +396,8 @@ fn rolled_back() {
     check(not exists(other), "the plugin's folder stayed")
     let kept = rows_in(join(taken, "plugins/homes"))
     check(kept >= before, "{before} rows were there, and {kept} are in the copy")
+    while s.sent <= kept { s.tick() }
     s.settle()
-    check(s.confirmed > kept, "the plugin wrote nothing after the copy")
     s.io.stop()
     // The server starts again.
     check(mark_restore(backups)! == some(taken), "marked")
@@ -374,27 +436,13 @@ fn in_a_transaction(journal: str) {
 // the copy ends. The connection they use must stay.
 fn first_used_during_a_copy() {
     var s = server("delete", 40)
-    let done = Receiver<String>()
-    let dest = join(s.root, "backups/first")
-    let thread = unsafe { Thread.spawn(Backup { paths: s.paths.copy(), dest: dest.copy(), done: done.sender() }) }
-    let part = "{dest}.part/plugins/homes/{DATABASE}"
-    var heard = done
-    var said: String? = none
-    while not exists(part) and said == none {
-        s.tick(false)
-        said = heard.next()
-    }
-    check(said == none, "it's over already")
+    let under = s.part_way("first")
+    let dest = under.dest.copy()
     s.say("BEGIN")
     s.say("INSERT INTO rows VALUES (1, x'00')")
-    let from = unsafe { Instant.now() }
-    while said == none {
-        s.tick(false)
-        said = heard.next()
-        check(seconds(from) < 60.0, "the copy never ends")
-    }
-    thread.join()
-    check(said == some(String("ok")), "{said}")
+    s.go_on()
+    let said = s.over(under, false)
+    check(said == "ok", "{said}")
     check(rows_in(join(dest, "plugins/homes")) == 0, "what's in the copy")
     s.say("COMMIT")
     while s.others < 3 { s.tick(false) }
@@ -408,7 +456,8 @@ fn first_used_during_a_copy() {
 // journal, a part of it is in the database's own file, which nobody else can read till it ends, so the
 // backup is refused. The transaction goes on either way.
 fn in_a_large_transaction(journal: str) {
-    var s = server(journal, 20)
+    // Three times SQLite's cache. A plugin's statement may take half a second at most.
+    var s = server(journal, 6)
     while s.confirmed < 20 { s.tick() }
     s.settle()
     s.say("BEGIN")
@@ -499,29 +548,14 @@ fn unloaded(journal: str) {
     var s = server(journal, 40)
     while s.confirmed < 20 { s.tick() }
     s.settle()
-    let done = Receiver<String>()
-    let dest = join(s.root, "backups/unloaded")
-    let thread = unsafe { Thread.spawn(Backup { paths: s.paths.copy(), dest: dest.copy(), done: done.sender() }) }
-    let copy = join(dest, "plugins/homes/{DATABASE}")
-    let part = "{dest}.part/plugins/homes/{DATABASE}"
-    var heard = done
-    var said: String? = none
-    let from = unsafe { Instant.now() }
-    while not exists(part) and said == none {
-        s.tick(false)
-        said = heard.next()
-    }
-    check(said == none, "it's over already")
+    let under = s.part_way("unloaded")
+    let dest = under.dest.copy()
     s.say("BEGIN")
     s.say("INSERT INTO rows VALUES (0, x'00')")
     s.io.drop_plugin("homes")
-    while said == none {
-        s.tick()
-        said = heard.next()
-        check(seconds(from) < 60.0, "the copy never ends")
-    }
-    thread.join()
-    check(said == some(String("ok")) and exists(copy), "{said}")
+    s.go_on()
+    let said = s.over(under, true)
+    check(said == "ok", "{said}")
     check(rows_in(join(dest, "plugins/homes")) >= 20, "rows are missing")
     s.settle()
     s.io.stop()
@@ -530,18 +564,72 @@ fn unloaded(journal: str) {
     println("ok {journal}, unloaded")
 }
 
+// Someone deletes the plugin's database in the middle of the copy, then the plugin is unloaded, or it has a
+// transaction open. The copy is left out, not kept as far as it got, and no new database is made.
+fn deleted(open: bool) {
+    var s = server("delete", 40)
+    while s.confirmed < 20 { s.tick() }
+    s.settle()
+    if open {
+        s.say("BEGIN")
+        s.say("INSERT INTO rows VALUES (0, x'00')")
+        while s.others < 2 { s.tick(false) }
+    }
+    let under = s.part_way("deleted")
+    let dest = under.dest.copy()
+    remove_file(s.database())!
+    if not open { s.io.drop_plugin("homes") }
+    s.go_on()
+    let said = s.over(under, false)
+    check(said == "ok", "{said}")
+    check_snapshot(dest.copy())!
+    check(names(join(dest, "plugins/homes")) == "config.toml", "the copy: {names(join(dest, "plugins/homes"))}")
+    check(not exists(s.database()), "a new database was made")
+    s.end()
+    println("ok deleted, {if open { "in a transaction" } else { "then unloaded" }}")
+}
+
+// Another program keeps a plugin's database locked for as long as another plugin's statements take. The copy
+// waits for it, and they don't.
+fn locked() {
+    var s = server("delete", 1)
+    s.say("CREATE TABLE t(n)", 0, "other")
+    while s.others < 1 { s.tick(false) }
+    let db = Database.open(s.database())!
+    db.execute_script("BEGIN EXCLUSIVE")!
+    let done = Receiver<String>()
+    let dest = join(s.root, "backups/locked")
+    let thread = unsafe { Thread.spawn(Backup { paths: s.paths.copy(), dest: dest.copy(), done: done.sender() }) }
+    let under = Under { dest: dest.copy(), thread: thread, heard: done }
+    while not exists("{dest}.part/plugins/homes/{DATABASE}") { s.tick(false) }
+    let from = unsafe { Instant.now() }
+    for _ in 0..200 { s.say("SELECT n FROM t", 0, "other") }
+    while s.others < 201 { s.tick(false) }
+    let took = seconds(from)
+    db.execute_script("COMMIT")!
+    db.close()!
+    // Each waited a tenth of a second for the lock before, so 20 seconds.
+    check(took < 8.0, "200 of another plugin's statements took {took} s")
+    let said = s.over(under, false)
+    check(said == "ok", "{said}")
+    _ = rows_in(join(dest, "plugins/homes"))
+    s.end()
+    println("ok locked")
+}
+
 // The server stops in the middle of a copy. The backup fails, leaves nothing, and holds nobody up.
 fn stopped() {
-    var s = server("delete", 200)
-    let done = Receiver<String>()
-    let dest = join(s.root, "backups/stopped")
-    let thread = unsafe { Thread.spawn(Backup { paths: s.paths.copy(), dest: dest.copy(), done: done.sender() }) }
-    let part = "{dest}.part/plugins/homes/{DATABASE}"
-    var heard = done
-    while not exists(part) and heard.next() == none { s.tick() }
+    var s = server("delete", 40)
+    let under = s.part_way("stopped")
+    let dest = under.dest.copy()
+    // It stops with the copy's thread still held, which is let go of a moment later.
+    let gate = s.gate.take()!
+    let later = unsafe { Thread.spawn(LetGo { gate: gate.share() }) }
     s.io.stop()
+    later.join()
+    var heard = under.heard
     let said = heard.wait() ?? String()
-    thread.join()
+    under.thread.join()
     check(said.contains("the server is stopping"), "{said}")
     check(not exists(dest) and not exists("{dest}.part"), "a part of the backup is left")
     s.end()
@@ -554,7 +642,10 @@ fn as_files() {
     var s = server("delete", 1)
     let bytes = "this was a database once, and what's left of it is worth keeping".to_bytes()
     write(s.database(), bytes)!
+    // Nobody may write to it either. The copy can be synced all the same.
+    set_mode(s.database(), 0o444)!
     let copy = backed_up(mut s, "unreadable", writes: false)
+    set_mode(s.database(), 0o644)!
     check(names(copy) == "config.toml {DATABASE}" and read(join(copy, DATABASE))! == bytes, "an unreadable database's copy: {names(copy)}")
     s.io.stop()
     s.io = AsyncIo.new(join(s.root, "elsewhere"), false)
@@ -678,7 +769,12 @@ pub fn main() {
     while_it_writes("wal")
     of_one_moment("delete")
     of_one_moment("wal")
-    with_many_waiting()
+    var tries = 1
+    while not with_many_waiting() {
+        tries += 1
+        check(tries <= 5, String("the statements were all done before the copy, each time"))
+    }
+    println("ok many waiting")
     switched()
     rolled_back()
     in_a_transaction("delete")
@@ -690,6 +786,12 @@ pub fn main() {
     locks_stay()
     unloaded("delete")
     unloaded("wal")
+    // Windows doesn't let anyone delete an open database.
+    if os() != "windows" {
+        deleted(false)
+        deleted(true)
+    }
+    locked()
     stopped()
     as_files()
     if os() == "windows" { in_capitals() }

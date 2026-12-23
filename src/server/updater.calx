@@ -11,7 +11,7 @@ module server.updater
 
 import plugin.bundle.{Artifact, discover, target as plugin_target, wasm_bytes}
 import plugin.capabilities.{CAPABILITIES_FILE, Policy}
-import plugin.db_copy.{CopyAsk}
+import plugin.db_copy.{CopyAsk, CopyAsks}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, stage_release as stage_plugin_release}
 import plugin.directory_index.{Directory, Index, VerifiedFile, official_directory}
 import plugin.directory_setting.{DirectorySettings, SettingProblem}
@@ -53,6 +53,7 @@ import std.fs.{copy, is_dir, is_file, make_dir_all, metadata, read, read_text, r
 import std.hash.{sha256}
 import std.http.{Header, Version, get, head}
 import std.json.{Json, parse}
+import std.net.waker.{Waker}
 import std.path
 import std.process.{Command, current_exe}
 import std.tar.{Kind as TarKind, Tar}
@@ -1695,6 +1696,8 @@ pub struct UpdaterSetup {
     /// Whether a server runs beside it that may have the plugins' databases open, and makes the
     /// copies of them that `Updater.next_copy` gives.
     pub copies_databases: bool = false
+    /// Wakes that server's loop once there's something for it, as it may sleep long while nobody's on.
+    pub waker: Waker? = none
 }
 
 impl UpdaterSetup {
@@ -1722,7 +1725,7 @@ struct UpdaterWorker {
     inbox: Receiver<UpdateMsg>
     out: Sender<UpdateEvent>
     // Who copies the plugins' databases for a backup.
-    copies: Sender<CopyAsk>?
+    copies: CopyAsks?
     permit: Receiver<bool>
     release: Sender<bool>
     staged_tag: String = String()
@@ -2755,6 +2758,7 @@ impl Task for UpdaterWorker {
                 let now = unsafe { Timestamp.now() }.unix_ms
                 if now >= next_auto_ms {
                     me.run_auto_tick()
+                    me.wake()
                     next_auto_ms = unsafe { Timestamp.now() }.unix_ms + i64.wrap(me.setup.check_interval_ms)
                     me.inbox.next()
                 } else {
@@ -2784,11 +2788,16 @@ impl Task for UpdaterWorker {
                     }
                 },
             }
+            me.wake()
         }
     }
 }
 
 impl UpdaterWorker {
+    fn wake(self) {
+        if let w = self.setup.waker { w.wake() }
+    }
+
     // Does what `m` asks; false where it's `Stop`.
     fn serve(mut self, m: own UpdateMsg) -> bool {
         match m {
@@ -2836,7 +2845,7 @@ impl Updater {
 
     /// Spawns the background updater thread with default endpoints, `locale`, and the plugin
     /// directory that calcite.properties' settings in `plugins` pick.
-    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none) -> Updater {
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none, waker: Waker? = none) -> Updater {
         let setup = UpdaterSetup {
             manifest_url: if let port = test_port { "http://127.0.0.1:{port}/api/releases.json" } else { String(DEFAULT_MANIFEST_URL) },
             release_base: if let port = test_port { "http://127.0.0.1:{port}/releases/download" } else { String(DEFAULT_RELEASE_BASE) },
@@ -2854,6 +2863,7 @@ impl Updater {
             plugin_settings: plugin_settings.copy(),
             plugin_state_dir: plugin_state_beside(world_dir),
             copies_databases: true,
+            waker: waker,
         }
         return Updater.start_with(setup.with_plugin_directory(plugins), restarting)
     }
@@ -2865,7 +2875,7 @@ impl Updater {
         let from = Receiver<UpdateEvent>()
         let out = from.sender()
         let copies = Receiver<CopyAsk>()
-        let copier: Sender<CopyAsk>? = if setup.copies_databases { some(copies.sender()) } else { none }
+        let copier: CopyAsks? = if setup.copies_databases { some(CopyAsks { to: copies.sender(), waker: setup.waker }) } else { none }
         let permit = Receiver<bool>()
         var release = permit.sender()
         if not restarting { release.send(true) }

@@ -6,7 +6,8 @@
 module plugin.db_copy
 
 import plugin.local_sql.{Database}
-import std.fs.{FsError, Kind, copy as copy_file, kind, remove_file, rename}
+import std.fs.{FsError, Kind, copy as copy_file, kind, remove_file, rename, set_mode}
+import std.net.waker.{Waker}
 import std.sqlite.{Backup, SqliteError}
 import std.time.{Instant}
 
@@ -22,8 +23,8 @@ pub const FILES: [str; 3] = ["", "-journal", "-wal"]
 // looks at the clock.
 const TURN_NS: u64 = 2000000
 const PAGES: i32 = 64
-// Writes by another program make a copy start over. After this many, the rest goes in one go, which
-// holds them up.
+// Writes by another program make a copy start over, and so does a transaction the plugin rolls back
+// where there's a log. After this many, the rest goes in one go, which holds them all up.
 const MOST_RESTARTS: usize = 3
 // A plugin may keep a transaction open for long. After each of these waits, what was there before it
 // is copied in one go, and after the last the copy fails.
@@ -48,6 +49,20 @@ pub struct CopyAsk {
     /// The new file the copy goes in.
     pub to: String
     pub back: Sender<CopyEnd>
+}
+
+/// Where a copy is asked for.
+pub struct CopyAsks {
+    pub to: Sender<CopyAsk>
+    /// Wakes the server's loop, which hands the asks on. It may sleep long while nobody's on.
+    pub waker: Waker? = none
+}
+
+impl CopyAsks {
+    pub fn ask(mut self, ask: own CopyAsk) {
+        self.to.send(ask)
+        if let w = self.waker { w.wake() }
+    }
 }
 
 struct Copying {
@@ -141,8 +156,23 @@ fn drop_copy(c: mut Copying) {
     }
 }
 
+// Removes what there is of the copy, as one that was dropped leaves a part of itself.
+fn clear(c: Copying) ! String {
+    if let err(e) = remove_file(c.to) {
+        if let ok(none) = kind(c.to) { return }
+        fail "{e}"
+    }
+}
+
+// The database is gone, and so is what there was of its copy.
+fn gone(c: mut Copying) -> Turn {
+    drop_copy(mut c)
+    return Turn.End(if let err(why) = clear(c) { CopyEnd.Failed(why) } else { CopyEnd.Made })
+}
+
 fn go_on(c: mut Copying, dbs: mut Map<String, Database>) -> Turn {
     if c.copy == none {
+        if let err(why) = clear(c) { return Turn.End(CopyEnd.Failed(why)) }
         if not dbs.contains(c.file) {
             if let ok(none) = kind(c.file) { return Turn.End(CopyEnd.Made) }
             match Database.open(c.file) {
@@ -151,31 +181,36 @@ fn go_on(c: mut Copying, dbs: mut Map<String, Database>) -> Turn {
             }
             c.opened = true
         }
-        // One that was dropped left a part of itself.
-        if let err(_) = remove_file(c.to) {}
         match dbs[c.file].start_copy(c.to) {
             ok(b) => c.copy = some(b),
             err(e) => return Turn.End(CopyEnd.Failed(e.message.copy())),
         }
     }
+    // The other plugins' statements wait meanwhile, so it doesn't wait for another program's lock.
+    dbs[c.file].wait_for_locks(false)
+    let turn = steps(mut c)
+    dbs[c.file].wait_for_locks(true)
+    if let t = turn { return t }
+    drop_copy(mut c)
+    if let db = dbs.remove(c.file) { db.close() }
+    return as_files(c)
+}
+
+// Copies for a turn. None where it isn't a database, or one that can't be opened or read: as SQLite
+// can't change it either, its files stay as they are while they're read.
+fn steps(c: mut Copying) -> Turn? {
     let began = unsafe { Instant.now() }
     loop {
         match step(mut c) {
             ok(true) => {},
-            ok(false) => return Turn.End(CopyEnd.Made),
+            ok(false) => return some(Turn.End(CopyEnd.Made)),
             err(e) => match e.code & 0xff {
-                5 | 6 => return held(mut c),
-                // Not a database, or one that can't be opened or read: as SQLite can't change it
-                // either, its files stay as they are while they're read.
-                8 | 11 | 14 | 26 => {
-                    drop_copy(mut c)
-                    if let db = dbs.remove(c.file) { db.close() }
-                    return as_files(c)
-                },
-                _ => return Turn.End(CopyEnd.Failed(e.message.copy())),
+                5 | 6 => return some(held(mut c)),
+                8 | 11 | 14 | 26 => return none,
+                _ => return some(Turn.End(CopyEnd.Failed(e.message.copy()))),
             },
         }
-        if unsafe { Instant.now() }.nanos_since(began) >= TURN_NS { return Turn.More }
+        if unsafe { Instant.now() }.nanos_since(began) >= TURN_NS { return some(Turn.More) }
     }
 }
 
@@ -188,7 +223,7 @@ fn step(c: mut Copying) -> bool ! SqliteError {
         more = try b.step(pages)
         done = b.pages() - b.remaining()
     }
-    if done < c.done { c.restarts += 1 }
+    if done <= c.done and c.done > 0 { c.restarts += 1 }
     c.done = done
     c.held = none
     c.holds = 0
@@ -204,6 +239,8 @@ fn held(c: mut Copying) -> Turn {
     if now.nanos_since(since) < HELD_NS { return Turn.Held }
     c.held = some(now)
     c.holds += 1
+    // Someone deleted it with the transaction open. Opening it would make a new one.
+    if let ok(none) = kind(c.file) { return gone(mut c) }
     // The part that's copied is kept until then, as the transaction may end first.
     let whole = "{c.to}.whole"
     if let err(why) = at_once(c.file, whole) {
@@ -233,10 +270,13 @@ fn as_files(c: Copying) -> Turn {
     })
 }
 
-/// Copies the files the database at `file` is in, which nobody may have open.
+/// Copies the files the database at `file` is in, which nobody may have open. The copies can be written
+/// to, also where the files can't.
 pub fn copy_files(file: String, to: String) ! FsError {
     for end in FILES {
         if let err(_) = remove_file("{to}{end}") {}
-        if try kind("{file}{end}") == some(Kind.File) { try copy_file("{file}{end}", "{to}{end}") }
+        if try kind("{file}{end}") != some(Kind.File) { continue }
+        try copy_file("{file}{end}", "{to}{end}")
+        try set_mode("{to}{end}", 0o644)
     }
 }
