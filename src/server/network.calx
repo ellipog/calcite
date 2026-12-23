@@ -98,6 +98,7 @@ import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.live_recipes.{LiveRecipes, RecipeOp}
+import world.hopper_reach.{ItemMove, MovePlace, MoveSaid}
 import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
@@ -121,7 +122,7 @@ import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
-import plugin.abi_v1.{EVENT_CREATIVE_SLOT, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS}
+import plugin.abi_v1.{EVENT_CREATIVE_SLOT, EVENT_HOPPER_PICKUP, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_ITEM_MOVE, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -3601,6 +3602,102 @@ impl BlockRuleCalls for RuleCaller {
         unsafe { _ = slot.into_ptr() }
         return power
     }
+
+    fn item_moving(self, here: u64, move: ItemMove) -> MoveSaid {
+        if unsafe { count_at(self.loans) } != self.loan { return MoveSaid.Go }
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            let said = dispatch_item_move(mut turn.value.driver, self, here, move)
+            unsafe { _ = turn.into_ptr() }
+            return said
+        }
+        var slot = unsafe { driver_at(self.at) }
+        var said = MoveSaid.Go
+        if let dr = mut slot.value { said = dispatch_item_move(mut dr, self, here, move) }
+        unsafe { _ = slot.into_ptr() }
+        return said
+    }
+
+    fn item_sucked(self, here: u64, hopper: BlockPos, id: i32, stack: Tag) -> bool {
+        if unsafe { count_at(self.loans) } != self.loan { return true }
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            let goes = dispatch_item_sucked(mut turn.value.driver, self, here, hopper, id, stack)
+            unsafe { _ = turn.into_ptr() }
+            return goes
+        }
+        var slot = unsafe { driver_at(self.at) }
+        var goes = true
+        if let dr = mut slot.value { goes = dispatch_item_sucked(mut dr, self, here, hopper, id, stack) }
+        unsafe { _ = slot.into_ptr() }
+        return goes
+    }
+}
+
+// A container as `item_move` names it.
+fn place_tag(place: MovePlace) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    match place {
+        MovePlace.Block(x, y, z) => { out.insert(String("pos"), Tag.IntArray([x, y, z])) },
+        MovePlace.Entity(id) => { out.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id)))) },
+    }
+    return Tag.Compound(out)
+}
+
+fn dispatch_item_move(dr: mut Driver, c: RuleCaller, here: u64, move: ItemMove) -> MoveSaid {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("from"), place_tag(move.from))
+    fields.insert(String("to"), place_tag(move.to))
+    fields.insert(String("item"), move.stack.copy())
+    fields.insert(String("pushes"), Tag.Byte(if move.pushes { 1i8 } else { 0i8 }))
+    // An entity's own place isn't known here. One of the two is always a block's, or near one.
+    let at = match (move.from, move.to) {
+        (MovePlace.Block(x, y, z), _) => BlockPos { x: x, y: y, z: z },
+        (_, MovePlace.Block(x, y, z)) => BlockPos { x: x, y: y, z: z },
+        _ => BlockPos { x: 0, y: 0, z: 0 },
+    }
+    let outcome = dispatch_in_level(mut dr, c, here, EVENT_ITEM_MOVE, at, fields) else return MoveSaid.Go
+    if outcome.cancelled { return MoveSaid.Stop }
+    if outcome.changed("item") {
+        let now = outcome.field("item") else return MoveSaid.Stop
+        if not now.java_equals(move.stack) { return if is_empty_stack(now) { MoveSaid.Stop } else { MoveSaid.Give(now) } }
+    }
+    return MoveSaid.Go
+}
+
+fn dispatch_item_sucked(dr: mut Driver, c: RuleCaller, here: u64, hopper: BlockPos, id: i32, stack: Tag) -> bool {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("pos"), Tag.IntArray([hopper.x, hopper.y, hopper.z]))
+    fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+    fields.insert(String("item"), stack.copy())
+    let outcome = dispatch_in_level(mut dr, c, here, EVENT_HOPPER_PICKUP, hopper, fields) else return true
+    return not outcome.cancelled
+}
+
+// Fires an event about the level `c` calls for, at `pos`, in the middle of its own work.
+fn dispatch_in_level(dr: mut Driver, c: RuleCaller, here: u64, event: u32, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> EventOutcome? {
+    if dr.host.bindings.service_ctx != 0 { return none }
+    let world = c.frame.worlds.value[c.d].0
+    if world == 0 { return none }
+    var said = fields
+    said.insert(String("world"), Tag.Long(i64.wrap(world)))
+    let ok(input) = frame_event(said) else return none
+    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
+    dr.host.bindings.region_world = world
+    dr.host.bindings.worlds = some(c.frame.worlds.copy())
+    dr.host.bindings.levels = some(LentLevels { at: here, count: 1, first: c.d })
+    dr.host.bindings.in_level = true
+    dr.host.bindings.terrain_levels = some(c.terrain_levels(here))
+    dr.host.bindings.owners = c.frame.owners.copy()
+    dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
+    dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    let client = dr.host.client
+    dr.host.client = 0
+    let outcome = dr.host.dispatch_fields(event, SCOPE_REGION, input)
+    dr.host.client = client
+    unbind_mob_ai(mut dr.host)
+    return some(outcome)
 }
 
 fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, state: u32, origin: BlockPos) -> bool {
@@ -37423,6 +37520,12 @@ impl Network {
         self.frame_protection()
         let physics = self.plugins_listen(EVENT_BLOCK_PHYSICS)
         let wire_power = self.plugins_listen(EVENT_REDSTONE_CHANGE)
+        let moves = self.plugins_listen(EVENT_ITEM_MOVE)
+        let pickups = self.plugins_listen(EVENT_HOPPER_PICKUP)
+        for level in mut self.levels {
+            level.item_moves = moves
+            level.item_pickups = pickups
+        }
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
         if let driver = self.driver.value {
             if driver.host.has_block_rules() { listed = driver.host.block_rule_chains() }
@@ -37451,6 +37554,7 @@ impl Network {
                 }
             }
         }
+        let hoppers = moves or pickups
         if ops.is_empty() and not physics and not wire_power {
             for d in 0..self.levels.len() {
                 if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
@@ -37458,6 +37562,8 @@ impl Network {
                 if self.levels[d].wire_power_events { self.levels[d].set_wire_power_events(false) }
             }
             if not self.rule_hooked.is_empty() { self.rehook(List<u32>()) }
+            // What's asked of hoppers reads no mobs, which are the most of a frame.
+            if hoppers { self.frame_rules(Shared(chains), states, combat_framed, plain: true) }
             return
         }
         let rules = if ops.is_empty() { BlockRules {} } else { BlockRules.of(ops) }
@@ -37476,7 +37582,8 @@ impl Network {
     // they are now, taken from its combat frame with `combat_framed`, where `frame_combat` just
     // made one, and read afresh without, as a reload or a restart's save has the entities moved on
     // since the tick's frames were made.
-    fn frame_rules(mut self, chains: Shared<Map<u32, List<List<(usize, u64)>>>>, states: u32, combat_framed: bool) {
+    // Without them where only hoppers ask, `plain`.
+    fn frame_rules(mut self, chains: Shared<Map<u32, List<List<(usize, u64)>>>>, states: u32, combat_framed: bool, plain: bool = false) {
         var combat = List<CombatFrame?>()
         for d in 0..self.levels.len() {
             var found: CombatFrame? = none
@@ -37502,7 +37609,7 @@ impl Network {
         }
         let (directory, conn_snaps, owners, worlds, profiles) = reads ?? panic("the players were just read")
         for d in 0..self.levels.len() {
-            let (seen, index) = if let f = combat[d] { (f.mobs.copy(), f.index.copy()) } else { self.mob_frame(d, owners.copy()) }
+            let (seen, index) = if let f = combat[d] { (f.mobs.copy(), f.index.copy()) } else if plain { (Shared(List<MobView>()), Shared(Map<u64, usize>())) } else { self.mob_frame(d, owners.copy()) }
             self.rule_frames.insert(d, RuleFrame {
                 chains: chains.copy(), mobs: seen, index: index, directory: directory.copy(), conn_snapshots: conn_snaps.copy(), owners: owners.copy(), worlds: worlds.copy(),
                 profiles: profiles.copy(), states: states,
@@ -37543,7 +37650,7 @@ impl Network {
         let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
         let levels = LentLevels.of(self.levels)
         for d in 0..self.levels.len() {
-            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events { continue }
+            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].item_moves and not self.levels[d].item_pickups { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue

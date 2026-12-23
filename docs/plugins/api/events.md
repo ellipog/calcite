@@ -1351,3 +1351,34 @@ What's in a crafting grid, an anvil, a smithing table, a grindstone, a cartograp
 | `slot` | `i32` | no | The result's slot in the menu. |
 | `result` | `item` | yes | What it makes, left out for nothing. Optional. |
 | `recipe` | `str` | no | The recipe's ID, for a crafting grid or a smithing table that makes something. Optional. |
+
+## item_move
+
+A hopper, a hopper minecart, a dropper or a crafter is about to move an item from one container to another. Cancelling leaves it, and a hopper waits before it tries again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `from` | `nbt` | no | The container it leaves: a block's `pos`, the first half's for a large chest, or an `entity`. |
+| `to` | `nbt` | no | The container it goes into, likewise. |
+| `item` | `item` | yes | What moves. Something else put here goes in instead, and the container it would have left keeps its own. |
+| `pushes` | `bool` | no | Whether the container it leaves moves it, and not the one it goes into. |
+
+## hopper_pickup
+
+A hopper is about to take in an item lying on it or above it. Cancelling leaves the item, and the hopper asks again the next time it tries.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The hopper. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
+| `item` | `item` | no | Its stack. |

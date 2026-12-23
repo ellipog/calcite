@@ -1351,3 +1351,34 @@ Ha cambiado lo que hay en una cuadrícula de fabricación, un yunque, una mesa d
 | `slot` | `i32` | no | La casilla del resultado en el menú. |
 | `result` | `item` | sí | Lo que hace, omitido si no hace nada. Opcional. |
 | `recipe` | `str` | no | El ID de la receta, para una cuadrícula de fabricación o una mesa de herrería que hace algo. Opcional. |
+
+## item_move
+
+Una tolva, una vagoneta con tolva, un soltador o un fabricador está a punto de mover un objeto de un contenedor a otro. Si se cancela, se queda donde está, y una tolva espera antes de volver a intentarlo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `from` | `nbt` | no | El contenedor que deja: `pos` para un bloque, la primera mitad si es un cofre grande, o una `entity`. |
+| `to` | `nbt` | no | El contenedor al que va, de la misma forma. |
+| `item` | `item` | sí | Lo que se mueve. Otra cosa puesta aquí entra en su lugar, y el contenedor que habría dejado conserva lo suyo. |
+| `pushes` | `bool` | no | Si lo mueve el contenedor que deja, y no el que lo recibe. |
+
+## hopper_pickup
+
+Una tolva está a punto de recoger un objeto que está sobre ella o encima de ella. Si se cancela, el objeto se queda, y la tolva vuelve a preguntar la próxima vez que lo intenta.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | La tolva. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad de objeto. |
+| `item` | `item` | no | Su pila. |

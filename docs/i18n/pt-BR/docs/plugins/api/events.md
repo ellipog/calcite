@@ -1351,3 +1351,34 @@ Mudou o que há em uma grade de fabricação, uma bigorna, uma mesa de ferraria,
 | `slot` | `i32` | não | O espaço do resultado no menu. |
 | `result` | `item` | sim | O que ele faz, omitido se não fizer nada. Opcional. |
 | `recipe` | `str` | não | O ID da receita, para uma grade de fabricação ou uma mesa de ferraria que faz algo. Opcional. |
+
+## item_move
+
+Um funil, um carrinho com funil, um liberador ou um fabricador está prestes a mover um item de um recipiente para outro. Cancelar deixa o item onde está, e um funil espera antes de tentar de novo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `from` | `nbt` | não | O recipiente que ele deixa: `pos` para um bloco, a primeira metade no caso de um baú grande, ou uma `entity`. |
+| `to` | `nbt` | não | O recipiente para onde ele vai, da mesma forma. |
+| `item` | `item` | sim | O que é movido. Outra coisa colocada aqui entra no lugar, e o recipiente que ele deixaria fica com o seu. |
+| `pushes` | `bool` | não | Se quem move é o recipiente que ele deixa, e não o que o recebe. |
+
+## hopper_pickup
+
+Um funil está prestes a recolher um item que está sobre ele ou acima dele. Cancelar deixa o item, e o funil pergunta de novo na próxima tentativa.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O funil. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade do item. |
+| `item` | `item` | não | A pilha dela. |

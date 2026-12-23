@@ -1351,3 +1351,34 @@ Det som ligger i ett tillverkningsrutnät, ett städ, ett smidesbord, en slipste
 | `slot` | `i32` | nej | Resultatets plats i menyn. |
 | `result` | `item` | ja | Vad den ger, utelämnat för ingenting. Valfritt. |
 | `recipe` | `str` | nej | Receptets ID, för ett tillverkningsrutnät eller ett smidesbord som ger något. Valfritt. |
+
+## item_move
+
+En tratt, en gruvvagn med tratt, en utmatare eller en tillverkningsmaskin är på väg att flytta ett föremål från en behållare till en annan. Att avbryta låter det ligga kvar, och en tratt väntar innan den försöker igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `from` | `nbt` | nej | Behållaren det lämnar: `pos` för ett block, den första halvan för en stor kista, eller en `entity`. |
+| `to` | `nbt` | nej | Behållaren det går in i, på samma sätt. |
+| `item` | `item` | ja | Det som flyttas. Något annat som sätts här går in i stället, och behållaren det skulle ha lämnat behåller sitt. |
+| `pushes` | `bool` | nej | Om det är behållaren det lämnar som flyttar det, och inte den det går in i. |
+
+## hopper_pickup
+
+En tratt är på väg att ta in ett föremål som ligger på den eller ovanför den. Att avbryta låter föremålet ligga, och tratten frågar igen nästa gång den försöker.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Tratten. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
+| `item` | `item` | nej | Dess stapel. |

@@ -1351,3 +1351,34 @@ Det som ligger i et håndverksrutenett, en ambolt, et smibord, en slipestein, et
 | `slot` | `i32` | nei | Plassen til resultatet i menyen. |
 | `result` | `item` | ja | Det den lager, utelatt for ingenting. Valgfritt. |
 | `recipe` | `str` | nei | ID-en til oppskriften, for et håndverksrutenett eller et smibord som lager noe. Valgfritt. |
+
+## item_move
+
+En trakt, en gruvevogn med trakt, en utmater eller en håndverksmaskin er i ferd med å flytte en gjenstand fra én beholder til en annen. Avbryting lar den ligge, og en trakt venter før den prøver igjen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `from` | `nbt` | nei | Beholderen den forlater: `pos` for en blokk, den første halvdelen for en stor kiste, eller en `entity`. |
+| `to` | `nbt` | nei | Beholderen den går inn i, på samme måte. |
+| `item` | `item` | ja | Det som flyttes. Noe annet som settes her, går inn i stedet, og beholderen det ville forlatt, beholder sitt. |
+| `pushes` | `bool` | nei | Om det er beholderen den forlater som flytter den, og ikke den den går inn i. |
+
+## hopper_pickup
+
+En trakt er i ferd med å ta inn en gjenstand som ligger på den eller over den. Avbryting lar gjenstanden ligge, og trakten spør igjen neste gang den prøver.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Trakten. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Gjenstandsenheten. |
+| `item` | `item` | nei | Stabelen dens. |
