@@ -1,6 +1,6 @@
-// Tests which commit nightly.yml picks, how its workflow files are kept until its release, and when
-// rig-deep-retry.yml starts it (CAL-2790). The scripts run as they are in the workflows, against a
-// `gh` and a `curl` that answer from files.
+// Tests which commit nightly.yml picks, how its workflow files are kept until its release, that the
+// release gets a Docker image, and when rig-deep-retry.yml starts it (CAL-2790). The scripts run as
+// they are in the workflows, against a `gh` and a `curl` that answer from files.
 
 import std.env.{variable}
 import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
@@ -198,6 +198,57 @@ jq -Rn '[inputs | split(" ") | {ref: "refs/heads/workflow-files/main/\(.[0])", o
     let ran = run("{history}\n{step("nightly.yml", "Delete the workflow files kept for older commits")}", [])
     assert(ran.code == 0, ran.said)
     assert(ran.changes() == ["DELETE git/refs/heads/workflow-files/main/oldest", "DELETE git/refs/heads/workflow-files/main/older"], ran.changes().join("\n"))
+}
+
+@test
+fn each_release_starts_one_build_of_its_docker_image() {
+    // Whoever starts the nightly. A workflow_run came only after the runs that no workflow had
+    // started, and after those it would be a second build now.
+    assert(not read_text(".github/workflows/docker.yml")!!.contains("workflow_run"))
+    let sums = "{"1".repeat(64)}  calcite-linux-x64.tar.gz\n{"2".repeat(64)}  calcite-linux-arm64.tar.gz\n"
+    for (tag, branch, line) in [("nightly-2026-01-02.2", "main", "nightly"), ("26.4-2026-01-02", "26.4", "26.4")] {
+        let started = run("export TAG={tag}\n{step("nightly.yml", "Start the release's Docker image")}", [])
+        assert(started.code == 0, started.said)
+        assert(started.changes() == ["POST actions/workflows/docker.yml/dispatches ref=main inputs[tag]={tag}"], started.changes().join("\n"))
+        // What docker.yml then makes of that tag.
+        let kind = if branch == "main" { "nightly" } else { "maintenance" }
+        let info = "\{\"kind\":\"{kind}\",\"branch\":\"{branch}\",\"commit\":\"{NEWER}\",\"glibc\":\"2.35\"\}"
+        let given = "export EVENT=workflow_dispatch REF=refs/heads/main WANTED={tag}\n"
+        let ran = run("{given}{step("docker.yml", "Pick the release")}", [(String("log_nightly.json"), info), (String("log_SHA256SUMS"), sums.copy())])
+        assert(ran.code == 0, ran.said)
+        for said in ["\ntag={tag}\n", "\ncommit={NEWER}\n", "\nline={line}\n", "\npublish=true\n"] {
+            assert(ran.said.contains(said), "{said} in {ran.said}")
+        }
+    }
+}
+
+/// Starts a release's image, where GitHub refuses the first `refused` tries.
+fn start_image(refused: i32) -> Ran {
+    let before = ##"
+export TAG=nightly-2026-01-02
+sleep() { :; }
+gh() {
+    if [ "$(wc -l < "$FAKE/calls")" -lt REFUSED ]; then
+        echo "POST refused" >> "$FAKE/calls"
+        echo "gh: Server Error (HTTP 500)" >&2
+        return 1
+    fi
+    command gh "$@"
+}
+"##
+    return run("{before.replace("REFUSED", "{refused}")}\n{step("nightly.yml", "Start the release's Docker image")}", [])
+}
+
+@test
+fn docker_image_that_cannot_be_started_fails_the_nightly() {
+    let late = start_image(2)
+    assert(late.code == 0 and late.changes().len() == 3 and late.calls[2].contains("docker.yml/dispatches"), "{late.said}\n{late.calls}")
+    let failed = start_image(3)
+    assert(failed.code == 1 and failed.changes().len() == 3, "{failed.said}\n{failed.calls}")
+    assert(failed.said.contains("::error::nightly-2026-01-02 is out but has no Docker image"), failed.said)
+    // The run has to end red, or nobody sees it. It's the last step, so nothing else is skipped.
+    let job = read_text(".github/workflows/nightly.yml")!!.split("\n  publish:\n")[1].split("- name: Start the release's Docker image\n")[1].copy()
+    assert(not job.contains("continue-on-error") and not job.contains("\n      - "), job)
 }
 
 /// Whether the end of an unsuccessful deep run starts main's nightly, after these runs of it.
