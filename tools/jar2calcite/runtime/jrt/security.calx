@@ -1,11 +1,12 @@
 module jrt.security
 
 import jrt.aes.{Aes, Mode, open as open_sealed, run as run_aes, seal}
+import jrt.old_ciphers.{OldKey, blowfish_key, des_key, rc4, run as run_old, with_parity}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_integer.{held, new_big, random_prime}
 import jrt.charsets.{byte_array, new_byte_array, signed, unsigned}
 import jrt.chars.{chars_at, from_units}
-import jrt.classes.{AEADBAD_TAG_EXCEPTION, BAD_PADDING_EXCEPTION, CHAR_ARRAY, CIPHER, CODE_SOURCE, GCMPARAMETER_SPEC, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_BLOCK_SIZE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_ALGORITHM_PARAMETER_EXCEPTION, BAD_KEY_EXCEPTION, INVALID_KEY_SPEC_EXCEPTION, INVALID_PARAMETER_EXCEPTION, IV_PARAMETER_SPEC, KEY, KEY_FACTORY, KEY_GENERATOR, KEY_PAIR, KEY_PAIR_GENERATOR, MAC, MESSAGE_DIGEST, NO_SUCH_ALGORITHM_EXCEPTION, NO_SUCH_METHOD_ERROR, NO_SUCH_PROVIDER_EXCEPTION, NULL_POINTER_EXCEPTION, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, PROTECTION_DOMAIN, PROVIDER, PROVIDER_ARRAY, RSAPRIVATE_CRT_KEY_IMPL, RSAPRIVATE_KEY_SPEC, RSAPUBLIC_KEY_IMPL, RSAPUBLIC_KEY_SPEC, SECRET_KEY_FACTORY, SECRET_KEY_SPEC, SECURE_RANDOM, SEEDED_RANDOM, SHORT_BUFFER_EXCEPTION, SIGNATURE, SIGNATURE_EXCEPTION, X509_ENCODED_KEY_SPEC}
+import jrt.classes.{AEADBAD_TAG_EXCEPTION, BAD_PADDING_EXCEPTION, CHAR_ARRAY, CIPHER, CODE_SOURCE, DESEDE_KEY_SPEC, DESKEY_SPEC, GCMPARAMETER_SPEC, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_BLOCK_SIZE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_ALGORITHM_PARAMETER_EXCEPTION, BAD_KEY_EXCEPTION, INVALID_KEY_SPEC_EXCEPTION, INVALID_PARAMETER_EXCEPTION, IV_PARAMETER_SPEC, KEY, KEY_FACTORY, KEY_GENERATOR, KEY_PAIR, KEY_PAIR_GENERATOR, MAC, MESSAGE_DIGEST, NO_SUCH_ALGORITHM_EXCEPTION, NO_SUCH_METHOD_ERROR, NO_SUCH_PROVIDER_EXCEPTION, NULL_POINTER_EXCEPTION, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, PROTECTION_DOMAIN, PROVIDER, PROVIDER_ARRAY, RSAPRIVATE_CRT_KEY_IMPL, RSAPRIVATE_KEY_SPEC, RSAPUBLIC_KEY_IMPL, RSAPUBLIC_KEY_SPEC, SECRET_KEY_FACTORY, SECRET_KEY_SPEC, SECURE_RANDOM, SEEDED_RANDOM, SHORT_BUFFER_EXCEPTION, SIGNATURE, SIGNATURE_EXCEPTION, X509_ENCODED_KEY_SPEC}
 import jrt.data.{Data}
 import jrt.hashes.{HashKind, hash_named}
 
@@ -425,6 +426,13 @@ pub fn random_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     }
 }
 
+//@ java/security/SecureRandom.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/SecureRandom;
+//@ java/security/SecureRandom.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/SecureRandom;
+pub fn random_from(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try random_named(mut vm, name)
+}
+
 //@ java/security/SecureRandom.getInstanceStrong()Ljava/security/SecureRandom;
 pub fn random_strong(vm: mut Vm) -> Ref {
     return vm.new_object(SECURE_RANDOM)
@@ -486,15 +494,25 @@ pub fn random_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn generator_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     let text = try name_given(mut vm, name)
     let hash = mac_hash(text)
-    if hash == none and text.to_upper_root() != "AES" {
-        if ["DES", "DESEDE", "BLOWFISH", "RC2", "ARCFOUR", "RC4", "CHACHA20"].any(|k| text.to_upper_root() == k) {
+    let family = family_of(text)
+    if hash == none and family == none {
+        if ["RC2", "CHACHA20"].any(|k| text.to_upper_root() == k) {
             fail not_here(mut vm, "javax.crypto.KeyGenerator of {text}")
         }
         fail no_algorithm(mut vm, "{text} KeyGenerator not available")
     }
     let o = vm.new_object(KEY_GENERATOR)
     vm.put_r(o, 0, name)
-    vm.put_i(o, 0, if let h = hash { i32.wrap(h.len()) * 8 } else { 256 })
+    vm.put_i(o, 0, if let h = hash {
+        i32.wrap(h.len()) * 8
+    } else {
+        match family ?? AES {
+            DES => 56,
+            TRIPLE_DES => 168,
+            BLOWFISH | RC4 => 128,
+            _ => 256,
+        }
+    })
     return o
 }
 
@@ -503,6 +521,19 @@ pub fn generator_init(vm: mut Vm, this: Ref, bits: i32) ! Thrown {
     let name = (try vm.text(try vm.get_r(this, 0))).to_upper_root()
     if name == "AES" and bits != 128 and bits != 192 and bits != 256 {
         fail vm.raise(INVALID_PARAMETER_EXCEPTION, "Wrong keysize: must be equal to 128, 192 or 256")
+    }
+    let family = family_of(name) ?? AES
+    if family == DES and bits != 56 {
+        fail vm.raise(INVALID_PARAMETER_EXCEPTION, "Wrong keysize: must be equal to 56")
+    }
+    if family == TRIPLE_DES and bits != 112 and bits != 168 {
+        fail vm.raise(INVALID_PARAMETER_EXCEPTION, "Wrong keysize: must be equal to 112 or 168")
+    }
+    if family == BLOWFISH and (bits % 8 != 0 or bits < 32 or bits > 448) {
+        fail vm.raise(INVALID_PARAMETER_EXCEPTION, "Keysize must be multiple of 8, and can only range from 32 to 448 (inclusive)")
+    }
+    if family == RC4 and (bits < 40 or bits > 1024) {
+        fail vm.raise(INVALID_PARAMETER_EXCEPTION, "Key length must be between 40 and 1024 bits")
     }
     vm.put_i(this, 0, bits)
 }
@@ -521,6 +552,16 @@ pub fn generator_init_only_random(vm: Vm, this: Ref, _random: Ref) ! Thrown {
 pub fn generator_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let name = try vm.text(try vm.get_r(this, 0))
     let bits = vm.peek_i(this, 0)
+    let family = family_of(name) ?? AES
+    if family == DES or family == TRIPLE_DES {
+        var bytes = with_parity(random_bytes(mut vm, if bits == 56 { 8 } else if bits == 112 { 16 } else { 24 }))
+        if bits == 112 {
+            // The third key is the first again.
+            let first = bytes[..8].copy()
+            bytes.extend(first)
+        }
+        return new_secret(mut vm, name, bytes)
+    }
     let bytes = random_bytes(mut vm, usize.wrap((bits + 7) / 8))
     return new_secret(mut vm, name, bytes)
 }
@@ -533,8 +574,9 @@ fn stretching(name: String) -> HashKind? {
 //@ javax/crypto/SecretKeyFactory.getInstance(Ljava/lang/String;)Ljavax/crypto/SecretKeyFactory;
 pub fn factory_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     let text = try name_given(mut vm, name)
-    if stretching(text) == none {
-        if text.to_upper_root().starts_with("PBE") or text.to_upper_root().starts_with("DES") {
+    let family = family_of(text) ?? AES
+    if stretching(text) == none and family != DES and family != TRIPLE_DES {
+        if text.to_upper_root().starts_with("PBE") {
             fail not_here(mut vm, "javax.crypto.SecretKeyFactory of {text}")
         }
         fail no_algorithm(mut vm, "{text} SecretKeyFactory not available")
@@ -547,6 +589,15 @@ pub fn factory_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
 //@ javax/crypto/SecretKeyFactory.generateSecret(Ljava/security/spec/KeySpec;)Ljavax/crypto/SecretKey;
 pub fn factory_secret(vm: mut Vm, this: Ref, spec: Ref) -> Ref ! Thrown {
     let name = try vm.text(try vm.get_r(this, 0))
+    let family = family_of(name) ?? AES
+    if family == DES or family == TRIPLE_DES {
+        let is_right = vm.is_a(spec, if family == DES { DESKEY_SPEC } else { DESEDE_KEY_SPEC })
+        if not is_right and not vm.is_a(spec, SECRET_KEY_SPEC) {
+            fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "Inappropriate key specification")
+        }
+        let given = if is_right { try byte_array(vm, vm.peek_r(spec, 0)) } else { try encoded(mut vm, spec) }
+        return new_secret(mut vm, if family == DES { "DES" } else { "DESede" }, with_parity(given))
+    }
     if not vm.is_a(spec, PBEKEY_SPEC) {
         fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "Only PBEKeySpec is accepted")
     }
@@ -606,6 +657,47 @@ pub fn pbe_init_all(vm: mut Vm, this: Ref, password: Ref, salt: Ref, rounds: i32
 pub fn pbe_clear(vm: mut Vm, this: Ref) ! Thrown {
     let none_left = vm.new_with(CHAR_ARRAY, Data.Chars([]))
     try vm.set_r(this, 0, none_left)
+}
+
+// What a DES key is made of: the first 8 bytes of an array, or 24 for Triple DES.
+
+fn des_spec(vm: mut Vm, this: Ref, bytes: Ref, from: i32, count: i32) ! Thrown {
+    if bytes == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null key")
+    }
+    let all = try byte_array(vm, bytes)
+    if from < 0 or i64.wrap(all.len()) - i64(from) < i64(count) {
+        fail vm.raise(BAD_KEY_EXCEPTION, "Wrong key size")
+    }
+    let kept = new_byte_array(mut vm, all[usize.wrap(from)..usize.wrap(from + count)].copy())
+    try vm.set_r(this, 0, kept)
+}
+
+//@ javax/crypto/spec/DESKeySpec.<init>([B)V
+pub fn des_spec_init(vm: mut Vm, this: Ref, bytes: Ref) ! Thrown {
+    try des_spec(mut vm, this, bytes, 0, 8)
+}
+
+//@ javax/crypto/spec/DESKeySpec.<init>([BI)V
+pub fn des_spec_init_at(vm: mut Vm, this: Ref, bytes: Ref, from: i32) ! Thrown {
+    try des_spec(mut vm, this, bytes, from, 8)
+}
+
+//@ javax/crypto/spec/DESedeKeySpec.<init>([B)V
+pub fn triple_spec_init(vm: mut Vm, this: Ref, bytes: Ref) ! Thrown {
+    try des_spec(mut vm, this, bytes, 0, 24)
+}
+
+//@ javax/crypto/spec/DESedeKeySpec.<init>([BI)V
+pub fn triple_spec_init_at(vm: mut Vm, this: Ref, bytes: Ref, from: i32) ! Thrown {
+    try des_spec(mut vm, this, bytes, from, 24)
+}
+
+//@ javax/crypto/spec/DESKeySpec.getKey()[B
+//@ javax/crypto/spec/DESedeKeySpec.getKey()[B
+pub fn des_spec_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try byte_array(vm, try vm.get_r(this, 0))
+    return new_byte_array(mut vm, bytes)
 }
 
 // RSA. refs of a public key: the modulus and the exponent, BigIntegers. A private one has its own exponent
@@ -940,6 +1032,33 @@ const MODE: usize = 1
 const PADS: usize = 2
 const TAG_BITS: usize = 3
 const USED_UP: usize = 4
+const FAMILY: usize = 5
+
+// A cipher's families, by the numbers `FAMILY` has.
+const FAMILIES: [str; 5] = ["AES", "DES", "DESEDE", "BLOWFISH", "RC4"]
+const AES: i32 = 0
+const DES: i32 = 1
+const TRIPLE_DES: i32 = 2
+const BLOWFISH: i32 = 3
+const RC4: i32 = 4
+
+fn family_of(name: String) -> i32? {
+    let upper = name.to_upper_root()
+    if upper == "TRIPLEDES" {
+        return some(TRIPLE_DES)
+    }
+    if upper == "ARCFOUR" {
+        return some(RC4)
+    }
+    let at = FAMILIES.position(|f| upper == f) else return none
+    return some(i32.wrap(at))
+}
+
+/// A key of one of these in `jrt.aes` or `jrt.old_ciphers`.
+enum BlockKey {
+    New(Aes)
+    Old(OldKey)
+}
 
 const ENCRYPT: i32 = 1
 
@@ -984,16 +1103,26 @@ pub fn cipher_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
         vm.put_i(o, MODE, RSA)
         return o
     }
-    if parts[0] != "AES" {
-        if ["DES", "DESEDE", "BLOWFISH", "RC2", "ARCFOUR", "RC4", "CHACHA20", "CHACHA20-POLY1305"].any(|k| parts[0] == k) or parts[0].starts_with("PBE") or parts[0].starts_with("AES_") {
+    let family = family_of(parts[0]) ?? -1
+    if family < 0 {
+        if ["RC2", "CHACHA20", "CHACHA20-POLY1305"].any(|k| parts[0] == k) or parts[0].starts_with("PBE") or parts[0].starts_with("AES_") {
             fail not_here(mut vm, "javax.crypto.Cipher of {text}")
         }
         fail no_algorithm(mut vm, "Cannot find any provider supporting {text}")
     }
-    let wanted = if mode == "CFB128" { String("CFB") } else if mode == "OFB128" { "OFB" } else { mode }
+    vm.put_i(o, FAMILY, family)
+    if family == RC4 {
+        if parts.len() > 1 and (mode != "ECB" or padding != "NOPADDING") {
+            fail no_algorithm(mut vm, "Cannot find any provider supporting {text}")
+        }
+        vm.put_i(o, MODE, CTR)
+        return o
+    }
+    let whole = if family == AES { "128" } else { "64" }
+    let wanted = if mode == "CFB{whole}" { String("CFB") } else if mode == "OFB{whole}" { "OFB" } else { mode }
     let at = MODES[..7].position(|m| wanted == m) else fail no_algorithm(mut vm, "Cannot find any provider supporting {text}")
     let pads = padding == "PKCS5PADDING" or padding == "PKCS7PADDING"
-    if (not pads and padding != "NOPADDING") or padding == "PKCS7PADDING" or (pads and (at == 2 or at == 6)) {
+    if (not pads and padding != "NOPADDING") or padding == "PKCS7PADDING" or (pads and (at == 2 or at == 6)) or (at == 6 and family != AES) {
         fail no_algorithm(mut vm, "Cannot find any provider supporting {text}")
     }
     vm.put_i(o, MODE, i32.wrap(at))
@@ -1047,12 +1176,24 @@ fn start_cipher(vm: mut Vm, this: Ref, purpose: i32, key: Ref, spec: Ref) ! Thro
             fail vm.raise(BAD_KEY_EXCEPTION, "No installed provider supports this key: (null)")
         }
         let bytes = try encoded(mut vm, key)
-        if Aes.new(bytes) == none {
-            fail vm.raise(BAD_KEY_EXCEPTION, "Invalid AES key length: {bytes.len()} bytes")
+        let family = vm.peek_i(this, FAMILY)
+        if family == RC4 {
+            if bytes.len() < 5 or bytes.len() > 128 {
+                fail vm.raise(BAD_KEY_EXCEPTION, "Key length must be between 40 and 1024 bit")
+            }
+            if spec != NULL {
+                fail bad_parameter(mut vm, "Parameters not supported")
+            }
+        } else {
+            _ = try block_key(mut vm, family, bytes)
         }
+        let size = block_size(family)
         var iv: List<u8> = []
         var tag_bits = 128
-        if mode == 0 {
+        if family == RC4 {
+            // What of its stream is used up is counted in the IV's place.
+            iv = [0, 0, 0, 0]
+        } else if mode == 0 {
             if spec != NULL {
                 fail bad_parameter(mut vm, "ECB mode cannot use IV")
             }
@@ -1060,7 +1201,7 @@ fn start_cipher(vm: mut Vm, this: Ref, purpose: i32, key: Ref, spec: Ref) ! Thro
             if not encrypting {
                 fail vm.raise(BAD_KEY_EXCEPTION, "Parameters missing")
             }
-            iv = random_bytes(mut vm, if mode == GCM { 12 } else { 16 })
+            iv = random_bytes(mut vm, if mode == GCM { 12 } else { size })
         } else if mode == GCM {
             if not vm.is_a(spec, GCMPARAMETER_SPEC) {
                 fail bad_parameter(mut vm, "Unsupported parameter: only GCMParameterSpec is accepted")
@@ -1075,8 +1216,8 @@ fn start_cipher(vm: mut Vm, this: Ref, purpose: i32, key: Ref, spec: Ref) ! Thro
                 fail bad_parameter(mut vm, "Wrong parameter type: IV expected")
             }
             iv = try byte_array(vm, vm.peek_r(spec, 0))
-            if iv.len() != 16 {
-                fail bad_parameter(mut vm, "Wrong IV length: must be 16 bytes long")
+            if iv.len() != size {
+                fail bad_parameter(mut vm, "Wrong IV length: must be {size} bytes long")
             }
         }
         let first = new_byte_array(mut vm, iv)
@@ -1108,6 +1249,45 @@ fn aes_of(vm: mut Vm, this: Ref) -> Aes ! Thrown {
     return key
 }
 
+fn block_size(family: i32) -> usize {
+    return if family == AES { 16 } else { 8 }
+}
+
+fn block_key(vm: mut Vm, family: i32, bytes: List<u8>) -> BlockKey ! Thrown {
+    if family == AES {
+        let key = Aes.new(bytes) else fail vm.raise(BAD_KEY_EXCEPTION, "Invalid AES key length: {bytes.len()} bytes")
+        return BlockKey.New(key)
+    }
+    let wanted = if family == DES { bytes.len() == 8 } else { bytes.len() == 24 }
+    if family == BLOWFISH {
+        if let key = blowfish_key(bytes) {
+            return BlockKey.Old(key)
+        }
+    } else if wanted {
+        if let key = des_key(bytes) {
+            return BlockKey.Old(key)
+        }
+    }
+    fail vm.raise(BAD_KEY_EXCEPTION, if family == BLOWFISH { "Key too long (> 448 bits)" } else { "Wrong key size" })
+}
+
+// Goes over a piece with whichever cipher it is.
+fn run_blocks(vm: mut Vm, this: Ref, mode: i32, encrypting: bool, iv: mut List<u8>, data: List<u8>) -> List<u8> ! Thrown {
+    let used = vm.peek_r(this, KEY_USED)
+    let bytes = try encoded(mut vm, used)
+    let family = vm.peek_i(this, FAMILY)
+    if family == RC4 {
+        let past = u32(iv[0]) << 24 | u32(iv[1]) << 16 | u32(iv[2]) << 8 | u32(iv[3])
+        let now = past + u32.wrap(data.len())
+        iv = [u8.wrap(now >> 24), u8.wrap(now >> 16), u8.wrap(now >> 8), u8.wrap(now)]
+        return rc4(bytes, usize(past), data)
+    }
+    return match try block_key(mut vm, family, bytes) {
+        New(key) => run_aes(key, mode_at(mode), encrypting, mut iv, data),
+        Old(key) => run_old(key, mode_at(mode), encrypting, mut iv, data),
+    }
+}
+
 // The next piece: what comes out of all that's there but what has to wait for more.
 fn next_piece(vm: mut Vm, this: Ref, more: List<u8>) -> List<u8> ! Thrown {
     try cipher_ready(mut vm, this)
@@ -1120,25 +1300,29 @@ fn next_piece(vm: mut Vm, this: Ref, more: List<u8>) -> List<u8> ! Thrown {
         return []
     }
     let encrypting = vm.peek_i(this, PURPOSE) % 2 == 1
-    let key = try aes_of(mut vm, this)
+    let family = vm.peek_i(this, FAMILY)
+    let size = block_size(family)
     var iv = try byte_array(vm, vm.peek_r(this, NOW_IV))
     var out: List<u8> = []
-    if mode == CTR {
+    if family == RC4 {
+        out = try run_blocks(mut vm, this, mode, true, mut iv, data)
+        keep_bytes(mut vm, this, [])
+    } else if mode == CTR {
         // What waits here has gone out already. It's gone over again for where in its block it is.
-        let whole = data.len() / 16 * 16
-        out.extend(run_aes(key, Mode.Ctr, true, mut iv, data[..whole]))
+        let whole = data.len() / size * size
+        out.extend(try run_blocks(mut vm, this, mode, true, mut iv, data[..whole].copy()))
         var after = iv.copy()
-        out.extend(run_aes(key, Mode.Ctr, true, mut after, data[whole..]))
+        out.extend(try run_blocks(mut vm, this, mode, true, mut after, data[whole..].copy()))
         out = out[had..].copy()
         keep_bytes(mut vm, this, data[whole..])
     } else {
-        let step: usize = if mode == 4 { 1 } else { 16 }
+        let step = if mode == 4 { 1usize } else { size }
         var whole = data.len() / step * step
         // The last block may be padding, which only the end tells.
-        if not encrypting and vm.peek_i(this, PADS) != 0 and whole == data.len() and whole > 0 and step == 16 {
-            whole -= 16
+        if not encrypting and vm.peek_i(this, PADS) != 0 and whole == data.len() and whole > 0 and step > 1 {
+            whole -= step
         }
-        out = run_aes(key, mode_at(mode), encrypting, mut iv, data[..whole])
+        out = try run_blocks(mut vm, this, mode, encrypting, mut iv, data[..whole].copy())
         keep_bytes(mut vm, this, data[whole..])
     }
     let now = new_byte_array(mut vm, iv)
@@ -1206,8 +1390,8 @@ fn last_piece(vm: mut Vm, this: Ref, more: List<u8>) -> List<u8> ! Thrown {
         keep_bytes(mut vm, this, [])
         return try run_rsa(mut vm, this, data, encrypting)
     }
-    let key = try aes_of(mut vm, this)
     if mode == GCM {
+        let key = try aes_of(mut vm, this)
         let iv = try byte_array(vm, vm.peek_r(this, FIRST_IV))
         let signed_only = vm.peek_r(this, SIGNED_ONLY)
         let aad = try bytes_or_none(vm, signed_only)
@@ -1228,20 +1412,21 @@ fn last_piece(vm: mut Vm, this: Ref, more: List<u8>) -> List<u8> ! Thrown {
         let pads = vm.peek_i(this, PADS) != 0
         var iv = try byte_array(vm, vm.peek_r(this, NOW_IV))
         let is_stream = mode == 3 or mode == 5
+        let size = block_size(vm.peek_i(this, FAMILY))
         if encrypting and pads {
-            let count = 16 - data.len() % 16
+            let count = size - data.len() % size
             for _ in 0..count {
                 data.push(u8.wrap(count))
             }
         }
-        if data.len() % 16 != 0 and not (is_stream and not pads) {
+        if data.len() % size != 0 and not (is_stream and not pads) {
             try cipher_restart(mut vm, this)
-            fail vm.raise(ILLEGAL_BLOCK_SIZE_EXCEPTION, if encrypting { "Input length not multiple of 16 bytes" } else if pads { "Input length must be multiple of 16 when decrypting with padded cipher" } else { "Input length not multiple of 16 bytes" })
+            fail vm.raise(ILLEGAL_BLOCK_SIZE_EXCEPTION, if not encrypting and pads { "Input length must be multiple of {size} when decrypting with padded cipher" } else { "Input length not multiple of {size} bytes" })
         }
-        let rest = run_aes(key, mode_at(mode), encrypting, mut iv, data)
+        let rest = try run_blocks(mut vm, this, mode, encrypting, mut iv, data)
         if not encrypting and pads and not rest.is_empty() {
             let count = usize(rest[rest.len() - 1])
-            if count == 0 or count > 16 or not rest[rest.len() - count..].all(|b| usize(b) == count) {
+            if count == 0 or count > size or not rest[rest.len() - count..].all(|b| usize(b) == count) {
                 try cipher_restart(mut vm, this)
                 fail vm.raise(BAD_PADDING_EXCEPTION, "Given final block not properly padded. Such issues can arise if a bad key is used during decryption.")
             }
@@ -1333,7 +1518,7 @@ pub fn cipher_all_at(vm: mut Vm, this: Ref, bytes: Ref, from: i32, count: i32, i
 //@ javax/crypto/Cipher.getIV()[B
 pub fn cipher_iv(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let iv = try vm.get_r(this, FIRST_IV)
-    if iv == NULL {
+    if iv == NULL or vm.peek_i(this, FAMILY) == RC4 {
         return NULL
     }
     let bytes = try byte_array(vm, iv)
@@ -1342,7 +1527,8 @@ pub fn cipher_iv(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ javax/crypto/Cipher.getBlockSize()I
 pub fn cipher_block(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return if (try vm.get_i(this, MODE)) == RSA { 0 } else { 16 }
+    let family = try vm.get_i(this, FAMILY)
+    return if vm.peek_i(this, MODE) == RSA or family == RC4 { 0 } else { i32.wrap(block_size(family)) }
 }
 
 //@ javax/crypto/Cipher.getOutputSize(I)I
@@ -1358,7 +1544,8 @@ pub fn cipher_room(vm: mut Vm, this: Ref, more: i32) -> i32 ! Thrown {
         let tag = vm.peek_i(this, TAG_BITS) / 8
         return if encrypting { all + tag } else { (all - tag).max(0) }
     }
-    return if encrypting and vm.peek_i(this, PADS) != 0 { all / 16 * 16 + 16 } else { all }
+    let size = i32.wrap(block_size(vm.peek_i(this, FAMILY)))
+    return if encrypting and vm.peek_i(this, PADS) != 0 { all / size * size + size } else { all }
 }
 
 //@ javax/crypto/Cipher.wrap(Ljava/security/Key;)[B

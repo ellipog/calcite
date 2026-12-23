@@ -164,6 +164,8 @@ Det et kall skriver, blir værende selv om kallet deretter mislykkes. Mens en [o
 
 Hvis mappen heter det samme som pluginens egen ID, uansett store og små bokstaver, leses det ingen datapack fra `plugins/<id>/data/`.
 
+Siden 1.21 gir den samme tillatelsen en plugin SQLite-databaser i datamappen, som `homes.db` den hadde på Paper, med [databasekallene](api/database.md). De er for kode som har med sin egen databasedriver. En plugin skrevet for Calcite er bedre tjent med [`async_sql`](async-io.md). De følger mappens regler for stier og grensene for byte og tid, men telles ikke blant kallene. En setning som fortsatt kjører når tiden i ticken er brukt opp, ender med `interrupted` fra SQLite, og en i `on_load` eller `on_unload` mens serveren starter eller stopper, har 10 minutter. SQLite skriver filen selv, så det en ny versjon endrer mens den lastes inn eller er på prøve, holdes ikke i minnet: Det står i filen med en gang, også hvis den versjonen ikke overtar. Databasene til den gamle versjonen lukkes når den nye overtar.
+
 Plugindata lagres separat fra chunkene i verdenen. En plugin kan også lagre chunkene i verdener som er laget med `world_create`. Se [å opprette verdener](worlds-and-blocks.md#storage) og [kontrakten for lagring av verdener](../../../../../docs/plugins/STORAGE.md).
 
 Se referansen for [data](../../../../../docs/plugins/api/data.md), [konfigurasjon](../../../../../docs/plugins/api/config.md) og [datamappen](api/data_folder.md).

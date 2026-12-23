@@ -1,0 +1,126 @@
+/// Checks that dropped items and falling blocks load no chunk by their quick ticks (CAL-3031). A tick
+/// first looks at the chunks about it without loading them, so an item or a falling block with nothing else
+/// in its chunk leaves no ticket there, and goes with the chunk as the last player leaves. And that a
+/// sculk sensor hears sand land, whose event asks for chunks as well.
+///
+/// Two servers take the same commands, one of which has a player who watches what entities move through,
+/// which has every tick made step by step, as vanilla makes them. The tickets that reads leave are the
+/// same, tick by tick. `quick_ticks` checks one tick at a time.
+module test.cal_3031
+
+import protocol.play.{DEBUG_ENTITY_BLOCK_INTERSECTIONS, ServerboundDebugSubscriptionRequest}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_3031: {what}")
+    }
+}
+
+// When a read's ticket comes to a chunk about the spawn or goes from it, as sand and items fall in chunks
+// with nothing else in them, over their corners too, come to rest, and are left behind as the player goes
+// far away: some in the air, some at rest. Each tick made step by step where `whole`. The other tickets,
+// and those where the player goes, come as fast as the chunks there load, which no two runs share.
+fn left_behind(v: Vanilla, whole: bool) -> List<String> {
+    let (made, alice) = one_player(v, RsaKey.generate(1024), "cal3031-{whole}", String("Alice"), disable_spawns: true)
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "random_tick_speed 0"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("op Alice"))
+    rig.console(String("tp Alice 0 -60 0"))
+    rig.send(alice, packet(ServerboundDebugSubscriptionRequest { subscriptions: if whole { [DEBUG_ENTITY_BLOCK_INTERSECTIONS] } else { List<i32>() } }, State.Play))
+    rig.tick_n(40)
+    // The tickets are among what's traced of the mobs' controls.
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    for wait in [90, 30, 6] {
+        // Sand over a corner of four chunks and inside one, and items by themselves in others.
+        rig.console(String("fill 60 -20 60 68 -20 68 minecraft:sand"))
+        rig.console(String("fill -56 -10 40 -54 -10 42 minecraft:sand"))
+        for (x, y, z) in [(40.5, -30.0, -40.5), (47.9, -40.0, -72.0), (-79.9, -50.0, -48.1), (-40.5, -60.0, -40.5), (72.3, -58.0, -8.5)] {
+            rig.console("summon minecraft:item {x} {y} {z} \{Item:\{id:\"minecraft:stone\",count:1\},Motion:[0.05,0.1,-0.04]\}")
+        }
+        rig.tick_n(wait)
+    }
+    rig.console(String("tp Alice 3000 -60 0"))
+    rig.tick_n(60)
+    let trace = rig.server.take_trace()
+    stopped(mut rig)
+    var with_one = Set<String>()
+    var out = List<String>()
+    for line in trace.split("\n") {
+        // `K`, the game time, the level, the chunk, and its tickets, or `holder` and how it's held.
+        let parts = line.split(" ")
+        if not line.starts_with("K ") or parts[4] == "holder" {
+            continue
+        }
+        let at = parts[3].copy()
+        let comma = at.find(",") ?? panic("no chunk in {line}")
+        if i32.parse(at[..comma])!.abs() > 10 or i32.parse(at[comma + 1..])!.abs() > 10 {
+            continue
+        }
+        let has = line.contains("minecraft:unknown")
+        if has == with_one.contains(at) {
+            continue
+        }
+        if has {
+            with_one.insert(at.copy())
+        } else {
+            with_one.remove(at)
+        }
+        let how = if has { "comes" } else { "goes" }
+        out.push("{parts[1]} {at} {how}")
+    }
+    return out
+}
+
+// How many ticks after sand is put 10 blocks up a sculk sensor hears it land. Each tick made step by step
+// where `whole`.
+fn heard_after(v: Vanilla, whole: bool) -> i32 {
+    let (made, alice) = one_player(v, RsaKey.generate(1024), "cal3031-heard-{whole}", String("Alice"), disable_spawns: true)
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "random_tick_speed 0"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("op Alice"))
+    rig.console(String("tp Alice 0 -60 -6"))
+    rig.send(alice, packet(ServerboundDebugSubscriptionRequest { subscriptions: if whole { [DEBUG_ENTITY_BLOCK_INTERSECTIONS] } else { List<i32>() } }, State.Play))
+    rig.tick_n(20)
+    rig.console(String("setblock 3 -60 0 minecraft:sculk_sensor"))
+    rig.tick_n(5)
+    rig.console(String("setblock 0 -50 0 minecraft:sand"))
+    var after = 0
+    for i in 1..80 {
+        rig.tick_step()
+        if answer(mut rig, String("execute if block 3 -60 0 minecraft:sculk_sensor[sculk_sensor_phase=active]")).contains("Test passed") {
+            after = i
+            break
+        }
+    }
+    check(after > 20, "a sensor hears sand land after {after} ticks, too soon or never")
+    stopped(mut rig)
+    return after
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let want = left_behind(v, true)
+    let got = left_behind(v, false)
+    // The commands leave some of their own.
+    check(want.len() > 10, "only {want.len()} changes of tickets")
+    for i in 0..want.len().min(got.len()) {
+        check(got[i] == want[i], "change {i} of the tickets is {got[i]}, and {want[i]} with each tick step by step")
+    }
+    check(got.len() == want.len(), "{got.len()} changes of tickets, {want.len()} with each tick step by step")
+    println("{want.len()} changes the same")
+    let heard = heard_after(v, true)
+    let heard_quick = heard_after(v, false)
+    check(heard == heard_quick, "a sensor hears sand land after {heard_quick} ticks, and after {heard} with each tick step by step")
+    println("sand heard as it lands, after {heard} ticks")
+    println("ok")
+}
