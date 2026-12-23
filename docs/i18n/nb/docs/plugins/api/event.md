@@ -34,7 +34,7 @@ Avbryter den aktive hendelsen eller opphever avbrytelsen. Hendelsen forblir avbr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 75 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Om den aktive hendelsen er avbrutt så langt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 76 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -66,7 +66,7 @@ Endrer et skrivbart felt i den aktive hendelsen. Senere håndterere ser endringe
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 77 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Utløser en hendelse pluginen har definert. Abonnentene kjører i denne kontekst
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | versjonsuavhengig |
+| 79 | 1.0 | region, global, server | `messaging` | `plugin_events` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -142,7 +142,7 @@ Hva håndtereren kan gjøre med den aktive hendelsen: om den kan avbryte den ell
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.17 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 275 | 1.17 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);

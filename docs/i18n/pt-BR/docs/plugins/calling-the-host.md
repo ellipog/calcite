@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | A versão da ABI do host, `major << 16 \| minor`. | |
 | `has_feature` | Se o host oferece um recurso, como `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Se o plugin recebeu uma capacidade, como `CAP_FILES`. | |
+| `plugin_limits` | Quanta memória o plugin pode ter e quanto da pilha uma chamada pode usar, ambos em bytes. A pilha é 0 para um plugin nativo. | |
 | `last_error` | Por que a última chamada que falhou neste handler falhou, por extenso, ou uma string vazia. | |
 | `log` | Escreve uma linha no log do servidor com o ID do plugin, em um nível `LOG_LEVEL_*`. | `budget_exceeded` acima de 128 linhas ou 64 KiB em um handler. |
 | `plugin_id` | O ID do plugin em `plugin.toml`. | |
@@ -82,6 +83,54 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
 | `text_plain` | O texto simples de um componente, com as traduções em inglês, como o servidor as escreve no log. Uma chave que o vanilla não tem dá o texto alternativo do componente, ou a própria chave. Enquanto os plugins carregam na inicialização, os textos do vanilla ainda não foram lidos, então uma tradução sempre dá o texto alternativo ou a chave dela. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
 
-Ainda não estão no host: `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
+## O mundo inteiro {#the-whole-world}
+
+As chamadas de um plugin rodam em uma região, ou no escopo global sem nenhuma, e alcançam o resto do servidor por [mensagens](tasks-and-messages.md#messages). Código escrito para um servidor de uma só thread, como um plugin do Bukkit convertido, precisa alcançar qualquer jogador, bloco ou entidade a partir de qualquer chamada. Para isso, ele pede `whole_world` em `plugin.toml`:
+
+```toml
+api_version = "1.20"
+capabilities = ["commands", "events", "world_write", "whole_world"]
+```
+
+Seus eventos, comandos, tarefas, mensagens, resultados assíncronos, diálogos, callbacks e métodos RPC passam a rodar no escopo do servidor e recebem um `ServerCtx`, que tem as chamadas de `RegionCtx` e de `GlobalCtx`. Onde a referência diz "nesta região", vale qualquer região e mundo. Carregamento, descarregamento, provedores e serviços mantêm seus escopos habituais. As chamadas rodam na thread do servidor enquanto nenhuma região é processada, e entre elas as regiões continuam sendo processadas em paralelo.
+
+```calx
+import calcite.{AbiError, Location, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
+pub struct VisitPlugin {
+    visit: Visit
+}
+
+@command("visit")
+pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can visit.")
+    let entity = try ctx.player_entity(target)
+    let there = try ctx.entity_snapshot(entity)
+    let world = try ctx.entity_world(entity)
+    try ctx.player_teleport(me, Location { world: world.raw, x: there.x, y: there.y, z: there.z, yaw: there.yaw, pitch: there.pitch })
+    return Text.plain("Visiting {try ctx.player_name(target)} in {try ctx.world_name(world)}.")
+}
+```
+
+Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela os moveu, blocos que colocou, entidades que criou ou removeu, e os itens, modos de jogo, habilidades, comida e experiência que definiu. Dano, cura, efeitos, dados de entidades de bloco e mapas de altura aparecem em chamadas posteriores. O host aplica as mudanças quando a chamada retorna, se ela teve sucesso, e move os jogadores no fim do tick, depois de carregar os chunks aonde eles chegam.
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `server_worlds` | Um `WorldInfo` para cada mundo carregado: seu identificador, menor Y e altura. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `chunk_loaded` | Se um chunk está carregado, em qualquer mundo. Também nos escopos de região e global. [`terrain_request`](worlds-and-blocks.md) pede um que não está, que chega alguns ticks depois. | `stale_handle` para um mundo que não está carregado. |
+| `entity_world` | O mundo em que uma entidade está. Também no escopo de região. | `stale_handle` |
+| `entity_by_uuid` | Uma entidade carregada, ou a de um jogador online, pelo UUID. Só no escopo do servidor. | `not_found` |
+| `player_has_played` | Se um jogador já esteve no servidor. Só no escopo do servidor. | |
+| `chunk_load` | Carrega um chunk antes de retornar, e o gera se ele não existir. O servidor espera por ele, sem contar nos orçamentos do plugin. 0 quando não pode esperar, como no meio do tick de uma entidade, ou depois que este tick esperou 15 segundos pelos [arquivos](data-and-config.md) e chunks dos plugins. O chunk pode estar lá em um tick posterior. Exige `world_write`. Só no escopo do servidor. | `stale_handle` para um mundo que não está carregado. `bad_argument` além da borda do mundo. `unsupported` em um plugin nativo, para um chunk que não está carregado. |
+| `world_uuid` | O UUID próprio de um mundo, o mesmo depois de reiniciar. Vem do `uid.dat` do Bukkit na pasta do mundo, quando existe. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. `stale_handle` |
+| `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |
+| `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+
+Ainda não estão no host: `id_in_tag`. Ela retorna `unsupported`.
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).

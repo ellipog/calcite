@@ -56,6 +56,25 @@ Outros subcomandos de `/profile`:
 
 O `/perf start|stop` do vanilla usa o mesmo profiler e escreve a análise hierárquica completa em `server/profiling.txt` e `server/profile.json`, dentro de `debug/profiling/*.zip` (que pode ser arrastado direto para `calcitemc.com/profile`).
 
+## Um arquivo para entregar {#a-file-to-hand-over}
+
+Quando um servidor está com lag, trava ou crashou, o `/diag` grava um único arquivo de texto para quem for investigar. Ele exige nível de permissão 4 e também funciona pelo console. O comando perfila o servidor por 10 segundos, grava `debug/diag/diag-<time>.txt` na pasta do servidor e diz qual parte dos ticks demorou mais. Nada é enviado.
+
+O arquivo contém:
+
+- a versão, a máquina, a memória, as threads e as configurações e regras de jogo que um perfil inclui
+- os tempos dos ticks, os últimos picos de lag, as entidades e os chunks mais movimentados com suas coordenadas, e o tempo de cada plugin
+- os três últimos crash reports dos últimos 30 dias
+- os três últimos snapshots de um tick longo dos últimos 30 dias
+- os últimos avisos e erros do log, até 500 linhas, e os do log anterior se o servidor iniciou há menos de meia hora
+- o perfil, que abre no visualizador se você salvar essa parte em um arquivo separado
+
+Se já houver outro perfilamento rodando, o arquivo é gravado na hora, sem perfil.
+
+Ele não inclui nomes, UUIDs nem endereços dos jogadores, chat, comandos, a semente do mundo nem caminhos fora da pasta do servidor. Do log, ele mostra só as linhas que o Calcite sabe que podem ser compartilhadas. Qualquer outro aviso, como o de um plugin, aparece com o horário e com `[left out]` no lugar do texto, para você encontrá-lo no log do próprio servidor. Quando uma linha repete uma configuração que não é compartilhada, como uma senha, aparece `[setting]`. Leia o arquivo antes de compartilhar.
+
+O `/diag full` mantém todas as linhas do log, com os nomes, os endereços, o chat, os comandos e os caminhos que houver nelas. A semente e o que as configurações contêm continuam de fora.
+
 ## Plugins {#plugins}
 
 Toda chamada a um plugin é cronometrada, sempre, com ou sem um perfil em andamento. O tempo de um plugin é só o dele: quando o handler chama o serviço de outro plugin, o tempo do serviço vai para a linha do provedor, não para a de quem chamou. Isso difere de `plugin-tick-budget-ms`, que cobra de quem chama o tempo dos serviços que ele espera, já que foi ele que decidiu chamá-los. Etapas em threads de trabalho, como a geração do mundo, rodam fora do tick e são contadas à parte.
@@ -107,6 +126,8 @@ Assim como no vanilla, o Calcite emite um aviso quando o loop de ticks atrasa ma
 Por causa dessa janela de 300 ticks, uma sobrecarga contínua relata o atraso acumulado na janela inteira, e não uma travada única: com média de 85 ms/tick, 300 ticks levam cerca de 25,5 s de tempo real enquanto avançam 15 s de tempo de jogo, gerando um aviso de ~10.500 ms (~210 ticks) a cada ~25 s. Em `console-style=calcite`, o aviso mostra a duração da janela e o tempo médio por tick diretamente (por exemplo, `10500 ms de atraso acumulado nos últimos 25 s (média 85 ms/tick), pulando 210 ticks`). Use `/mspt` ou `/profile spikes` para diferenciar sobrecarga contínua de travadas isoladas.
 
 O aviso também diz o que tomou o tempo: a parte do tick que mais demorou enquanto o servidor se atrasava e sua porcentagem, o tick mais longo, os chunks carregados e a memória que o servidor usa. A parte e o tick mais longo são dos últimos 600 ticks, no máximo. Em `logs/latest.log` e com `console-style=vanilla`, isso é uma linha própria logo depois da linha do vanilla, por exemplo `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. Com `console-style=calcite`, fica no fim da mesma linha. `The delay came between two ticks` significa que a maior parte do atraso aconteceu enquanto nenhum tick rodava, por exemplo porque a máquina estava pausada.
+
+Quando um tick leva 5 segundos ou mais e o servidor sai dele, o Calcite também grava `debug/snapshots/stall-<time>.txt` e avisa no log. O arquivo tem o tempo de cada parte desse tick e dos 100 anteriores, tirado do gravador que está sempre ligado, então não é preciso provocar o problema de novo com um perfil rodando. No máximo um é gravado por minuto, e os cinco mais recentes são mantidos. Um tick do qual o servidor nunca sai fica no crash report do watchdog.
 
 ## Profiling nativo de CPU com o `perf` do Linux {#native-cpu-profiling-with-linux-perf}
 
