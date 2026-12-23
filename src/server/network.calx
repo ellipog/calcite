@@ -241,7 +241,8 @@ import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_entities_unread, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
-import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_restart_unclaimed, plugin_invalid_provider_starts}
+import server.saved_guards.{read_saved_guards}
+import server.i18n.{log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_restart_unclaimed, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -447,7 +448,7 @@ import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
-import world.guards.{Guards, guards_id, load_guards}
+import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_WARP, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import world.ticks.{ScheduledTick}
@@ -41846,12 +41847,9 @@ impl Network {
         }
         self.logs.extend(lines)
         lines = []
-        if let data = self.dynamic_saved(files, guards_id(), mut lines) {
-            var unread = List<String>()
-            dim.guards = load_guards(data, mut unread)
-            let world = dim.id.to_string()
-            for id in unread { lines.push(Entry.error(log_boxes_unread(Locale.En, id, world)).calcite(Look.Words(log_boxes_unread(self.locale, id, world)))) }
-        }
+        dim.guards = read_saved_guards(files, dim.id.to_string(), self.locale, mut self.link, mut lines)
+        self.logs.extend(lines)
+        lines = []
         if let data = self.dynamic_saved(files, raids_id(), mut lines) { dim.raids = Raids.load(data, mut lines, mut self.world.raid_seeds) }
         self.logs.extend(lines)
         return wanted
@@ -110487,8 +110485,7 @@ impl Network {
             }
             let there = self.block_at(d, f, x, y, z) ?? f.ids.air_state
             if self.half_barred(mut con, ACT_BREAK, f, there, x, y, z, false) {
-                self.send_block(mut con, f, x, y, z)
-                self.send_kept_entity(mut con, f, x, y, z)
+                self.dig_over(mut con, f, x, y, z)
                 return
             }
             if con.player.abilities.instabuild {
@@ -110529,7 +110526,14 @@ impl Network {
         } else if action == CHANGE_DESTROY_DIRECTION {
             con.player.digging.direction = direction
         } else if action == STOP_DESTROY_BLOCK {
-            if con.player.digging.stop_cancelled or x != con.player.digging.x or y != con.player.digging.y or z != con.player.digging.z {
+            if x != con.player.digging.x or y != con.player.digging.y or z != con.player.digging.z {
+                return
+            }
+            // Their client dug on where a guard or a plugin stopped it, and has the block back with the
+            // ack, but not what a sign there says.
+            if con.player.digging.stop_cancelled {
+                let kept = (d, BlockPos { x: x, y: y, z: z })
+                if not con.player.kept_entities.contains(kept) { con.player.kept_entities.push(kept) }
                 return
             }
             let spent = con.player.digging.ticks - con.player.digging.start
@@ -120557,6 +120561,21 @@ impl Network {
         if self.levels[con.player.dim].guards_idle(act) { return false }
         let (hx, hy, hz) = paired_half(f, state, x, y, z, opened) else return false
         return self.barred(mut con, act, hx, hy, hz)
+    }
+
+    // Ends the player's dig of the block at `x`, `y`, `z`, which a guard keeps: its cracks are taken off,
+    // their client is sent the block it may have broken already, its block entity after the ack, and a
+    // STOP that still comes breaks nothing.
+    fn dig_over(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32) {
+        let dig = con.player.digging
+        if dig.destroying { self.destruction(con.player.dim, con.player.entity_id, dig.x, dig.y, dig.z, -1) }
+        if dig.delayed and dig.delayed_x == x and dig.delayed_y == y and dig.delayed_z == z { self.destruction(con.player.dim, con.player.entity_id, x, y, z, -1) }
+        con.player.digging.x = x
+        con.player.digging.y = y
+        con.player.digging.z = z
+        self.reject_break(mut con, f, x, y, z, delayed: false)
+        self.send_block(mut con, f, x, y, z)
+        con.player.kept_entities.push((con.player.dim, BlockPos { x: x, y: y, z: z }))
     }
 
     // `barred`, with nothing shown them, for what they do without meaning to or many times over.
