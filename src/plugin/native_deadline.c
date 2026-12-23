@@ -27,7 +27,7 @@ typedef struct Deadline {
     struct Deadline *outer;
     Watch *watch;
     uint32_t interrupted;
-    uint64_t began_wall, began_cpu, limit, backstop, hard_limit, tick_cutoff, nested, nested_faulted;
+    uint64_t began_wall, began_cpu, limit, cpu_limit, backstop, hard_limit, tick_cutoff, nested, nested_faulted;
     const uint64_t *clock;
     const uint64_t *service_clock;
     uint64_t *timing, last_poll;
@@ -256,7 +256,17 @@ static uint64_t cpu_ns(const Deadline *d) {
 #endif
 }
 
-static void begin_cpu(Deadline *d) {
+// Whether a call's CPU time is counted from the runtime's own reading as it began. Only where that's
+// of the clock the ticker reads: on the others it's counted from a reading taken here.
+#if defined(_WIN32) || defined(__APPLE__)
+enum { RUNTIME_READINGS = 0 };
+#else
+enum { RUNTIME_READINGS = 1 };
+#endif
+
+// Counts the calling thread's CPU time from `reading`, one of its CPU clock no later than now, and
+// holds it to `limit` from there, or from a reading taken here to the call's own limit.
+static void begin_cpu(Deadline *d, uint64_t reading, uint64_t limit) {
 #if defined(_WIN32)
     HANDLE self = GetCurrentThread();
     d->cpu_clock = DuplicateHandle(GetCurrentProcess(), self, GetCurrentProcess(),
@@ -274,7 +284,8 @@ static void begin_cpu(Deadline *d) {
 #else
     d->cpu_clock = pthread_getcpuclockid(pthread_self(), &d->thread) == 0;
 #endif
-    d->began_cpu = cpu_ns(d);
+    d->began_cpu = RUNTIME_READINGS ? reading : cpu_ns(d);
+    d->cpu_limit = RUNTIME_READINGS ? limit : d->limit;
 }
 
 uint64_t calcite_deadline_clock_load(uint64_t at) {
@@ -312,7 +323,10 @@ static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
     if (elapsed - d->limit < credit) return NOT_EXPIRED;
     if (!d->cpu_clock) return WALL_LIMIT;
     uint64_t cpu = cpu_ns(d);
-    return cpu >= d->began_cpu && cpu - d->began_cpu >= d->limit + credit ? CPU_LIMIT : NOT_EXPIRED;
+    // A runtime's reading past the thread's own time is another thread's, which leaves the call its
+    // wall time.
+    if (cpu < d->began_cpu) return cpu && RUNTIME_READINGS ? WALL_LIMIT : NOT_EXPIRED;
+    return cpu - d->began_cpu >= d->cpu_limit + credit ? CPU_LIMIT : NOT_EXPIRED;
 }
 
 static enum Expiry expired(const Deadline *d, uint64_t wall) {
@@ -478,8 +492,8 @@ void calcite_deadline_watch_free(uint64_t watch) {
     free(w);
 }
 
-uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
-                              uint64_t backstop, uint64_t hard_limit, uint64_t tick_cutoff, uint64_t clock, uint64_t nested,
+uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t began_cpu, uint64_t limit,
+                              uint64_t cpu_limit, uint64_t backstop, uint64_t hard_limit, uint64_t tick_cutoff, uint64_t clock, uint64_t nested,
                               uint64_t service_clock, int wall, uint64_t timing_addr, uint64_t trace_addr) {
     Watch *w = (Watch *)(uintptr_t)watch;
     uint64_t *timing = (uint64_t *)(uintptr_t)timing_addr;
@@ -498,7 +512,7 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
     d->service_clock = (const uint64_t *)(uintptr_t)service_clock;
     d->nested_faulted = faulted_ns(d->service_clock);
     if (!wall) {
-        begin_cpu(d);
+        begin_cpu(d, began_cpu, cpu_limit);
         if (!d->cpu_clock) d->cpu_clock = -1;
     }
     lock(w);
