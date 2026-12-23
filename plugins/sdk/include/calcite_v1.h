@@ -213,6 +213,10 @@ extern "C" {
 #define CALCITE_V1_HEIGHTMAP_OCEAN_FLOOR 3u
 #define CALCITE_V1_HEIGHTMAP_MOTION_BLOCKING 4u
 #define CALCITE_V1_HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES 5u
+#define CALCITE_V1_CHUNK_LAYER_BIOMES 0u
+#define CALCITE_V1_CHUNK_LAYER_SKY_LIGHT 1u
+#define CALCITE_V1_CHUNK_LAYER_BLOCK_LIGHT 2u
+#define CALCITE_V1_CHUNK_LAYER_BLOCKS 3u
 #define CALCITE_V1_BLOCK_MIRROR_NONE 0u
 #define CALCITE_V1_BLOCK_MIRROR_LEFT_RIGHT 1u
 #define CALCITE_V1_BLOCK_MIRROR_FRONT_BACK 2u
@@ -537,6 +541,14 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 #define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
 #define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
+#define CALCITE_V1_EVENT_EXPLOSION_BLOCKS 80u
+#define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 81u
+#define CALCITE_V1_EVENT_ENTITY_SHOOT 82u
+#define CALCITE_V1_EVENT_PLAYER_TOGGLE 83u
+#define CALCITE_V1_EVENT_PLAYER_FOOD 84u
+#define CALCITE_V1_EVENT_PLAYER_FISH 86u
+#define CALCITE_V1_EVENT_ENTITY_SHEAR 87u
+#define CALCITE_V1_EVENT_PLAYER_BED 88u
 #define CALCITE_V1_EVENT_CLIENT_PAYLOAD 100u
 #define CALCITE_V1_EVENT_CLIENT_CHANNELS 101u
 #define CALCITE_V1_EVENT_UNKNOWN_COMMAND 102u
@@ -544,6 +556,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_CLIENT_OPTIONS 104u
 #define CALCITE_V1_EVENT_BUCKET_USE 105u
 #define CALCITE_V1_EVENT_PLAYER_HIT_BLOCK 106u
+#define CALCITE_V1_EVENT_PLAYER_DIG_ABORT 107u
+#define CALCITE_V1_EVENT_PLAYER_RELEASE_ITEM 108u
+#define CALCITE_V1_EVENT_PLAYER_STEP 109u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -562,6 +577,13 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENCHANT_OFFERS 135u
 #define CALCITE_V1_EVENT_ENCHANT_ITEM 136u
 #define CALCITE_V1_EVENT_TRADE_SELECT 137u
+#define CALCITE_V1_EVENT_BLOCK_IGNITE 150u
+#define CALCITE_V1_EVENT_BLOCK_BURN 151u
+#define CALCITE_V1_EVENT_BLOCK_SPREAD 152u
+#define CALCITE_V1_EVENT_BLOCK_FORM 153u
+#define CALCITE_V1_EVENT_BLOCK_FADE 154u
+#define CALCITE_V1_EVENT_BLOCK_GROW 155u
+#define CALCITE_V1_EVENT_FLUID_FLOW 156u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -773,7 +795,7 @@ typedef struct CalciteV1BlockLook {
     float temperature;
     float downfall;
     uint32_t stands;
-    uint32_t reserved;
+    uint32_t working;
 } CalciteV1BlockLook;
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockLook) == 48, "CalciteV1BlockLook is 48 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, biome) == 0, "CalciteV1BlockLook.biome is at 0");
@@ -786,7 +808,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, direct_power) == 28, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, temperature) == 32, "CalciteV1BlockLook.temperature is at 32");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, downfall) == 36, "CalciteV1BlockLook.downfall is at 36");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, stands) == 40, "CalciteV1BlockLook.stands is at 40");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, reserved) == 44, "CalciteV1BlockLook.reserved is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockLook, working) == 44, "CalciteV1BlockLook.working is at 44");
 
 /* The chunk stage a worldgen invocation works on. */
 typedef struct CalciteV1StageInfo {
@@ -1626,7 +1648,9 @@ typedef struct CalciteHostV1 {
     int32_t (*server_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_set_setting)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*players_known)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_315[10];
+    int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
+    int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_317[8];
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -1666,8 +1690,10 @@ typedef struct CalciteHostV1 {
     int32_t (*world_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_change)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
     int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_389[11];
+    int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_layer)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_outline)(void* host, uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_391[9];
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -3186,6 +3212,14 @@ CALCITE_V1_IMPORT("server_set_setting") int32_t calcite_v1_server_set_setting(ui
  * time isn't in it until they're saved. (ID 314)
  */
 CALCITE_V1_IMPORT("players_known") int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The number the game gives the format of its saved data, which goes up with each version: 5141
+ * for 26.4.1. (ID 315)
+ */
+CALCITE_V1_IMPORT("server_data_version") int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+/* Reads an item written as in a command, such as `minecraft:stick[max_stack_size=5]`. What comes
+ * after it isn't read. (ID 316)
+ */
+CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */
@@ -3338,8 +3372,24 @@ CALCITE_V1_IMPORT("world_change") int32_t calcite_v1_world_change(uint64_t ctx, 
  * with more blocks than fit. (ID 387)
  */
 CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
-/* What a chunk is like as it stands, without loading it. (ID 388) */
-CALCITE_V1_IMPORT("chunk_look") int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+/* Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`,
+ * `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of
+ * it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins
+ * that keep it loaded. `contents` has `block_entities`, X, Y and Z of each block entity in turn.
+ * `viewers` has `players`, the handles of the players whose clients have it. `structures` has
+ * `structures`, a list of the structures that reach into it, each with its `id`, the chunk `x`,
+ * `z` it starts in, and `pieces`, the lowest and highest corner of each piece, six numbers each.
+ * Returns `bad_argument` for another part. (ID 388)
+ */
+CALCITE_V1_IMPORT("chunk_look") int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
+/* The blocks, the biomes or the light of a whole loaded chunk in one call. Returns `not_found`
+ * where the chunk isn't loaded. (ID 389)
+ */
+CALCITE_V1_IMPORT("chunk_layer") int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+/* The outline of a block state, as a player who looks at it sees it. `block_facts` has what there
+ * is to bump into. (ID 390)
+ */
+CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */

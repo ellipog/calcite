@@ -288,3 +288,17 @@ int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, siz
 | `value` | `bytes` | O valor, como `server_settings` o dá. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## server_data_version
+
+O número que o jogo dá ao formato de seus dados salvos, que aumenta a cada versão: 5141 para 26.4.1.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+```
+
+Resultado: `i32`. O número.

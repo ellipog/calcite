@@ -258,6 +258,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Returnerar 0 vid framgång.
 
+## item_parse
+
+Läser ett föremål skrivet som i ett kommando, till exempel `minecraft:stick[max_stack_size=5]`. Det som kommer efter läses inte.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.21 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `text` | `str` | Texten. |
+
+Resultat: `bytes`. En NBT-samling: `item`, en stapel med ett, och `read`, hur många UTF-16-enheter av texten det tar upp, eller annars `error`, vad som är fel med det på engelska, så som ett kommando säger det.
+
 ## menu_info
 
 Menyn en spelare har öppen, med det som det här anropet har ändrat i den. Spelarens eget inventarie är också en, med talet 0.

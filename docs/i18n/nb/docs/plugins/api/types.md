@@ -79,6 +79,17 @@ Vanillas høydekarttyper.
 | `motion_blocking` | 4 | Høyeste blokk som hindrer bevegelse eller inneholder væske. |
 | `motion_blocking_no_leaves` | 5 | Som `motion_blocking`, men uten løv. |
 
+### ChunkLayer
+
+Hva `chunk_layer` leser av en chunk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `biomes` | 0 | Biomene. |
+| `sky_light` | 1 | Lyset fra himmelen. |
+| `block_light` | 2 | Lyset fra blokker. |
+| `blocks` | 3 | Blokkene. |
+
 ### BlockMirror
 
 Retningen et utvalg blokker speilvendes i før det roteres.
@@ -777,7 +788,7 @@ Hvordan en blokk er der den står, utenom tilstanden. 48 byte, justert til 8 byt
 | `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
 | `downfall` | `f32` | 36 | Hvor vått biomet er. |
 | `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
-| `reserved` | `u32` | 44 | Null. |
+| `working` | `u32` | 44 | For en beholder med lokk, hvor mange spillere som har den åpen, og 65536 i tillegg så lenge en plugin holder den åpen. For en kanaliserer, 1 så lenge den er aktiv. 0 for alle andre blokker. |
 
 ### StageInfo
 

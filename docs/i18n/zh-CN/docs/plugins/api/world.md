@@ -717,7 +717,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
-| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`rule` 把服务器的游戏规则 `rule` 设为 `value`，开关类规则为 1 或 0。`time` 把世界的时钟设为 `time` 刻。`weather` 设置 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`spawn` 用 `pos`、`yaw` 和 `pitch` 设置出生点，玩家只在主世界中出生于此。`border` 设置 `damage`、`buffer`、`warning_distance` 和 `warning_time`。`force` 在 `forced` 为 1 时让区块 `x`、`z` 保持加载，为 0 时将其释放。`weather` 和 `border` 中省略的内容保持不变。 |
+| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`rule` 把服务器的游戏规则 `rule` 设为 `value`，开关类规则为 1 或 0。`time` 把世界的时钟设为 `time` 刻。`weather` 设置 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`spawn` 用 `pos`、`yaw` 和 `pitch` 设置出生点，玩家只在主世界中出生于此。`border` 设置 `damage`、`buffer`、`warning_distance` 和 `warning_time`。`force` 在 `forced` 为 1 时让区块 `x`、`z` 保持加载，为 0 时将其释放。`ticket` 按 `held` 为该插件做同样的事，直到被释放或插件停止。`load` 在之后的刻中加载区块 `x`、`z`，不久后再释放：`chunk_loaded` 会说明它何时就绪。`inhabited` 把玩家在附近停留的刻数设为 `ticks`。`resend` 把它再次发送给拥有它的玩家。`save` 保存各个世界。`weather` 和 `border` 中省略的内容保持不变。 |
 
 成功时返回 0。
 
@@ -743,14 +743,14 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 ## chunk_look
 
-某个区块当前的情况，不会加载它。
+在不加载区块的情况下读取它当前状况的一部分。`state` 有 `loaded`、`generated`、`forced`、玩家在附近停留的刻数 `inhabited`，表示哪些部分会运行游戏刻的 `ticking`（0 为无，1 为方块，2 为实体也运行），以及让它保持加载的插件的 ID `tickets`。`contents` 有 `block_entities`，依次为每个方块实体的 X、Y 和 Z。`viewers` 有 `players`，即客户端拥有该区块的玩家的句柄。`structures` 有 `structures`，即延伸到其中的结构的列表，每个都有其 `id`、起始区块的 `x` 和 `z`，以及 `pieces`，即每个部件的最低角和最高角，每个六个数。对其他部分返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 388 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
@@ -758,5 +758,27 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `chunk_x` | `i32` | 区块的 X。 |
 | `chunk_z` | `i32` | 区块的 Z。 |
+| `part` | `str` | 哪一部分。 |
 
-结果： `bytes`. 一个 NBT compound：`loaded`、`forced`、玩家在附近的刻数 `inhabited`，以及依次列出每个方块实体的 X、Y 和 Z 的 `block_entities`。
+结果： `bytes`. 该部分，一个 NBT compound。
+
+## chunk_layer
+
+一次调用返回整个已加载区块的方块、生物群系或光照。区块未加载时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunk_x` | `i32` | 区块的 X。 |
+| `chunk_z` | `i32` | 区块的 Z。 |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | 读取哪一种。 |
+
+结果： `bytes`. 从最低处开始的各个区段。每个区段以一个字节开头：1 表示后面是整个区段共用的一个值，0 表示每个方块各有一个值，索引为 `(y * 16 + z) * 16 + x`。方块是小端 `u32`，即其状态，生物群系也是小端 `u32`，即其注册表编号，光照等级是一个字节。

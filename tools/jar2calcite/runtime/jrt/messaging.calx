@@ -10,6 +10,7 @@ import jrt.object.{new_table, same, table_put}
 import jrt.outside.{Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{everyone, player_ref, uuid_of}
+import jrt.scheduler.{plugin_name}
 import jrt.vm.{Vm}
 import jrt.worlds.{id_of}
 import std.nbt.{Tag}
@@ -17,8 +18,12 @@ import std.nbt.{Tag}
 // Plugin messages: what plugins and clients, or the proxy between them, tell each other in packets of
 // their own. The server has a channel open while some plugin of these has it, to send on or to hear.
 //
-// Bukkit's own name for the proxy's channel is `BungeeCord`, and the client's `bungeecord:main`. A
-// plugin hears of the one it registered.
+// The proxy's channel is `bungeecord:main` to clients, and `BungeeCord` to plugins since before channels had
+// such names. Each is turned into the other as a plugin gives it, so what's registered as `BungeeCord` is kept
+// by the client's name and hears it, and what's registered as `bungeecord:main` never hears a thing.
+
+const TO_PLUGINS: str = "BungeeCord"
+const TO_CLIENTS: str = "bungeecord:main"
 
 const OUT: usize = 0
 const IN: usize = 1
@@ -71,12 +76,15 @@ fn leave(vm: mut Vm, plugin: Ref) {
     drop_where(mut vm, this, IN, plugin, none, NULL)
 }
 
-// The channel by the name a client has for it, or why there can't be one.
+// The channel by the name it's kept by, or why there can't be one.
 fn checked(vm: mut Vm, channel: Ref) -> String ! Thrown {
     try need(mut vm, channel, "Channel cannot be null")
     let name = try vm.text(channel)
-    if name == "BungeeCord" {
-        return "bungeecord:main"
+    if name == TO_PLUGINS {
+        return TO_CLIENTS
+    }
+    if name == TO_CLIENTS {
+        return TO_PLUGINS
     }
     if name.utf16_len() > LONGEST_CHANNEL {
         fail vm.raise(CHANNEL_NAME_TOO_LONG_EXCEPTION, "Attempted to send a Plugin Message to a channel that was too large. The maximum length a channel may be is {LONGEST_CHANNEL} chars (attempted {name.utf16_len()} - '{name}).")
@@ -120,8 +128,19 @@ fn opened(vm: mut Vm, channel: Ref) -> String ! Thrown {
 }
 
 fn channel_of(vm: Vm, entry: Ref) -> String {
-    let name = if let ok(t) = vm.text(vm.peek_r(entry, CHANNEL)) { t } else { String() }
-    return if name == "BungeeCord" { "bungeecord:main" } else { name }
+    return if let ok(t) = vm.text(vm.peek_r(entry, CHANNEL)) { t } else { String() }
+}
+
+// `BungeeCord` is no name a client can have a channel by.
+fn open(vm: mut Vm, name: String, is_open: bool) {
+    if name != TO_PLUGINS {
+        vm.host.open_channel(name, is_open)
+    }
+}
+
+// What a plugin hears a client's channel called.
+fn heard_as(name: String) -> String {
+    return if name == TO_CLIENTS { String(TO_PLUGINS) } else { name.copy() }
 }
 
 fn is_used(vm: Vm, this: Ref, name: String) -> bool {
@@ -154,7 +173,7 @@ fn drop_where(vm: mut Vm, this: Ref, at: usize, plugin: Ref, channel: String?, l
     }
     for name in gone {
         if not is_used(vm, this, name) {
-            vm.host.open_channel(name, false)
+            open(mut vm, name, false)
         }
     }
 }
@@ -164,7 +183,7 @@ fn add(vm: mut Vm, this: Ref, at: usize, entry: Ref, name: String) {
     let list = vm.peek_r(this, at)
     add_to(mut vm, list, entry)
     if is_new and this == vm.single(STANDARD_MESSENGER) {
-        vm.host.open_channel(name, true)
+        open(mut vm, name, true)
     }
 }
 
@@ -184,7 +203,8 @@ pub fn register_outgoing(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref) ! Thr
     }
     let e = vm.new_object(OUTGOING_CHANNEL)
     vm.put_r(e, PLUGIN, plugin)
-    vm.put_r(e, CHANNEL, channel)
+    let kept = vm.new_text(name.copy())
+    vm.put_r(e, CHANNEL, kept)
     add(mut vm, this, OUT, e, name)
 }
 
@@ -224,7 +244,8 @@ pub fn register_incoming(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref, liste
     }
     let e = vm.new_object(PLUGIN_MESSAGE_LISTENER_REGISTRATION)
     vm.put_r(e, PLUGIN, plugin)
-    vm.put_r(e, CHANNEL, channel)
+    let kept = vm.new_text(name.copy())
+    vm.put_r(e, CHANNEL, kept)
     vm.put_r(e, LISTENER, listener)
     vm.put_r(e, 3, this)
     add(mut vm, this, IN, e, name)
@@ -387,17 +408,20 @@ pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
 pub fn dispatch_message(vm: mut Vm, this: Ref, player: Ref, channel: Ref, message: Ref) ! Thrown {
     try need(mut vm, player, "Player source cannot be null")
     try need(mut vm, message, "Message cannot be null")
-    let name = try checked(mut vm, channel)
-    for e in found(vm, this, IN, NULL, some(name)) {
+    // It's a client's message, whichever of its two names the channel has here.
+    let kept = try checked(mut vm, channel)
+    let name = if kept == TO_PLUGINS { String(TO_CLIENTS) } else { kept }
+    for e in found(vm, this, IN, NULL, some(name.copy())) {
         let listener = vm.peek_r(e, LISTENER)
-        let given = vm.peek_r(e, CHANNEL)
+        let given = vm.new_text(heard_as(name))
         if let err(why) = (vm.hooks.hear_message)(mut vm, listener, given, player, message) {
             if why == Thrown.Waiting {
                 fail why
             }
             let plugin = vm.peek_r(e, PLUGIN)
             let about = full_name(vm, plugin)
-            log_thrown(mut vm, "WARN", "Could not pass incoming plugin message to {about}", why)
+            let called = plugin_name(vm, plugin)
+            log_thrown(mut vm, "WARN", "[{called}] Plugin {about} generated an exception whilst handling plugin message", why)
         }
     }
 }
@@ -482,7 +506,7 @@ pub fn listening(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let out = new_table(mut vm, LINKED_HASH_SET, true)
     for who in try recipients(mut vm, this) {
         for name in vm.host.channels_of(who) {
-            let text = vm.new_text(name.copy())
+            let text = vm.new_text(heard_as(name))
             _ = try table_put(mut vm, out, text, NULL)
         }
     }
@@ -498,7 +522,7 @@ pub fn channels_changed(vm: mut Vm, e: Happening) {
     for name in e.texts("channels") {
         let player = player_ref(mut vm, who)
         let event = new_event(mut vm, class, player)
-        let text = vm.new_text(name.copy())
+        let text = vm.new_text(heard_as(name))
         vm.put_r(event, 2, text)
         _ = tell(mut vm, event)
     }

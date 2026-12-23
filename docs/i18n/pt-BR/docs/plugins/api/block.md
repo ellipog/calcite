@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
-| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `break` quebra o bloco com o item `tool`, que pode ser omitido, e deixa o fluido que ele continha: com o que ele solta para a ferramenta se `drop` for 1, as partículas e o som se `effect` for, e a experiência se `experience` for. `meal` usa farinha de osso no lado `face`: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. `tick`, `random_tick` e `fluid_tick` dão um tick nele. `data` dá à entidade de bloco todos os dados de `data` no lugar dos que ela tem. `event` mostra ali o evento de nível `event`, com `data` para ele, ou com a música do disco `record`. `biome` dá a ele o bioma cuja entrada de registro é `biome`. |
+| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `break` quebra o bloco com o item `tool`, que pode ser omitido, e deixa o fluido que ele continha: com o que ele solta para a ferramenta se `drop` for 1, as partículas e o som se `effect` for, e a experiência se `experience` for. `meal` usa farinha de osso no lado `face`: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. `tick`, `random_tick` e `fluid_tick` dão um tick nele. `data` dá à entidade de bloco todos os dados de `data` no lugar dos que ela tem. `event` mostra ali o evento de nível `event`, com `data` para ele, ou com a música do disco `record`. `biome` dá a ele o bioma cuja entrada de registro é `biome`. `lid` mantém aberta a tampa de um baú, barril ou caixa de shulker se `open` for 1, como se mais um jogador estivesse com ele aberto, e a solta se for 0. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | Um compound NBT: `tool`, o item com que ele é quebrado; `entity`, o identificador de quem o quebra; e `data`, os dados da entidade de bloco. Todos podem ser omitidos, e então os dados são os que estão ali, se o bloco estiver. |
 
 Resultado: `bytes`. Um compound NBT cujo `items` são os itens.
+
+## block_outline
+
+O contorno de um estado de bloco, como o vê um jogador que olha para ele. `block_facts` tem aquilo em que se esbarra.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `u32` | O estado. |
+| `x` | `i32` | O X do bloco, que desloca algumas plantas. |
+| `z` | `i32` | O Z do bloco. |
+
+Resultado: `bytes`. O canto mais baixo e o mais alto de cada uma das caixas dele dentro do bloco, seis `f64` little-endian cada.
