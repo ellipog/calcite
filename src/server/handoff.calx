@@ -25,10 +25,10 @@ module server.handoff
 
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
-import plugin.net_hooks.{MAX_CONN_STATE}
+import plugin.net_hooks.{HandshakeInfo, MAX_CONN_STATE}
 import protocol.chat.{ChatSession}
 import protocol.common.{ClientInformation}
-import protocol.handshake.{ClientIntention}
+import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.bytes.{find_byte, from_hex, hex}
 import std.c.{CLibrary}
@@ -47,16 +47,21 @@ import world.pos.{BlockPos}
 /// plugins' services carry (`plugin.carry`, CAL-1570), and format 9 each player's cancelled
 /// break guard (CAL-1711). Format 10 adds block entities waiting for the ack (CAL-1813).
 /// Format 11 adds the login check waived by a plugin (CAL-2036). Format 12 adds what a plugin needs
-/// to take up again each connection it translates (`HandedClaim`).
-pub const FORMAT: i32 = 12
+/// to take up again each connection it translates (`HandedClaim`), and format 13 where each player's
+/// client connected (CAL-2821).
+pub const FORMAT: i32 = 13
 
-/// The oldest format a child reads: format 7 is format 8 without the plugins' services, which
+/// The oldest format a child reads: format 12 is format 13 without where the clients connected, which
+/// is then unknown, format 7 is format 8 without the plugins' services, which
 /// then start empty, format 6 is format 7 without the listening socket's
 /// `server-ip`, which is then unknown, format 5 is format 6 without the server and player locales,
 /// format 4 is format 5 without each player's address, which is then their socket's alone, and
 /// format 3 is format 4 without each player's block breaking, which they then have none of, so a
 /// server of the builds before can restart into this one.
 pub const OLDEST_FORMAT: i32 = 3
+
+// The most characters of a host, `ClientIntention.host_name`'s.
+const HOST_MOST: i32 = 1024
 
 /// What a blob starts with.
 pub const MAGIC: str = "calcite-handoff"
@@ -121,6 +126,28 @@ impl HandedClaim {
     }
 }
 
+fn write_handshake(w: mut Writer, h: HandshakeInfo) {
+    w.i32(h.protocol)
+    w.string(h.host, HOST_MOST)
+    w.string(h.typed_host, HOST_MOST)
+    w.u16(h.port)
+    w.bool(h.intention == ClientIntent.Transfer)
+    write_count(mut w, h.markers.len())
+    for m in h.markers { w.string(m, HOST_MOST) }
+    w.bool(h.replaced)
+}
+
+fn read_handshake(r: mut Reader) -> HandshakeInfo ! DecodeError {
+    let protocol = try r.i32()
+    let host = try r.string(HOST_MOST)
+    let typed = try r.string(HOST_MOST)
+    let port = try r.u16()
+    let transfer = try r.bool()
+    var markers = List<String>()
+    for _ in 0..try read_count(mut r, usize.wrap(HOST_MOST)) { markers.push(try r.string(HOST_MOST)) }
+    return HandshakeInfo { protocol: protocol, host: host, typed_host: typed, port: port, intention: if transfer { ClientIntent.Transfer } else { ClientIntent.Login }, markers: markers, replaced: try r.bool() }
+}
+
 /// A player, as their client has them: what the child agrees with exactly.
 pub struct HandedPlayer {
     /// The socket the child inherits.
@@ -140,6 +167,11 @@ pub struct HandedPlayer {
     /// Where a plugin translates the connection and can take it up again in play, what the child has
     /// its own plugins claim it with.
     pub claim: HandedClaim? = none
+    /// What their client's handshake said, as the plugins left it, or none where nothing knows.
+    pub handshake: HandshakeInfo? = none
+    /// The protocol version their client speaks, as it said itself or a plugin that translates it did.
+    /// Handed over with `handshake`, whose own may be one a plugin put there.
+    pub client_protocol: i32 = 0
     pub profile: GameProfile
     pub information: ClientInformation
     /// The last keep-alive's challenge, how long ago it was sent in milliseconds, whether it's
@@ -246,6 +278,13 @@ impl HandedPlayer {
         if format >= 12 {
             w.bool(self.claim != none)
             if let claim = self.claim { claim.write(mut w) }
+        }
+        if format >= 13 {
+            w.bool(self.handshake != none)
+            if let h = self.handshake {
+                write_handshake(mut w, h)
+                w.i32(self.client_protocol)
+            }
         }
     }
 
@@ -418,7 +457,15 @@ impl HandedPlayer {
         if format >= 12 {
             if try r.bool() { claim = some(try HandedClaim.read(mut r)) }
         }
-        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, claim: claim, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
+        var handshake: HandshakeInfo? = none
+        var client_protocol = 0
+        if format >= 13 {
+            if try r.bool() {
+                handshake = some(try read_handshake(mut r))
+                client_protocol = try r.i32()
+            }
+        }
+        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, claim: claim, handshake: handshake, client_protocol: client_protocol, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
     }
 }
 
@@ -426,7 +473,7 @@ impl HandedServer {
     /// Keep writing the older formats when they can carry everything, so a restart into
     /// an older build still works.
     pub fn to_blob(self) -> List<u8> {
-        let format = if self.players.any(|p| p.claim != none) { 12 } else if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
+        let format = if self.players.any(|p| p.handshake != none) { 13 } else if self.players.any(|p| p.claim != none) { 12 } else if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
         var w = Writer.new()
         w.string(String(MAGIC), 64)
         w.i32(format)

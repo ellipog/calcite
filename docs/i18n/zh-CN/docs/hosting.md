@@ -153,7 +153,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 `level-seed`、`level-type`、`generator-settings`、`generate-structures`、`initial-enabled-packs` 和 `initial-disabled-packs` 仅在创建新世界时生效，对已有世界没有影响。`use-native-transport` 和 `enable-jmx-monitoring` 在 Calcite 中不起作用。
 
-只有在进程间完全无法移交连接时，服务端才会送走玩家：客户端协议版本不兼容（例如升级到新的游戏版本）、新进程无法解析交接数据格式、手动执行了 `restart transfer`、由存储插件保存的世界仍有待完成的恢复、运行在 Windows 平台，或开启了输入录制（`record-inputs`）。控制台会在重启日志中写明原因，随后玩家会通过转移数据包自动重连，或在 `accepts-transfers` 关闭时收到重连提示（见下文）。
+只有在进程间完全无法移交连接时，服务端才会送走玩家：客户端协议版本不兼容（例如升级到新的游戏版本）、新进程无法解析交接数据格式、手动执行了 `restart transfer`、由存储插件保存的世界仍有待完成的恢复、运行在 Windows 平台，或开启了输入录制（`record-inputs`）。控制台会在重启日志中写明原因，随后玩家会通过转移数据包自动重连，或在 `accepts-transfers` 关闭时收到重连提示（见下文）。旧版本往往无法读取新版本移交的数据，因此重启回旧版本时通常会送走玩家。
 
 ### 进程保持器 {#the-holder}
 
