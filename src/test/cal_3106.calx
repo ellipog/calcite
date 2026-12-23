@@ -1,0 +1,244 @@
+module test.cal_3106
+
+// CAL-3106: under a container's processor limit the generators leave the tick thread room. Covered:
+//
+// - the looks at what a group has used, over made-up groups and times: near its limit, not near it, near
+//   it on what was used before and not since, its limit lifted and set as the server runs, a limit of
+//   the group above, cgroup v1, and nothing to read;
+// - a worker's wait: no longer than its last job allows, over as the group has room again, and over at
+//   once where something goes first;
+// - a server whose group is always at its limit: its generator waits and every chunk still comes, but it
+//   doesn't wait while the levels are prepared, while a command waits for a search, or once the server
+//   stops.
+
+import server.cpu_room.{CpuRoom, LIMIT_NS, LOOK_NS, MOST_WAIT, Meter, NAP_NS}
+import server.link.{Link}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server_on, stopped}
+
+const NETHER: usize = 1
+const MS: u64 = 1000000
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+fn pause(ns: u64) {
+    unsafe { thread.sleep(ns) }
+}
+
+// A made-up v2 group at `dir`, which may use `quota` microseconds each 100 ms, any where that's `max`,
+// and has used `used` microseconds.
+fn group(dir: String, quota: str, used: u64) {
+    write_text("{dir}/cpu.max", "{quota} 100000\n")!
+    write_text("{dir}/cpu.stat", "usage_usec {used}\nuser_usec 1\nnr_periods 3\nnr_throttled 0\nthrottled_usec 0\n")!
+}
+
+// Looks at `ms` milliseconds: whether it's full, and that the next look is due when it should be.
+fn full_at(meter: mut Meter, ms: u64, due: u64 = LOOK_NS) -> bool {
+    let (is_full, next) = meter.look(ms * MS)
+    check(next == ms * MS + due, "at {ms} the next look is due at {next}")
+    return is_full
+}
+
+fn looks(base: String) {
+    let one = "{base}/one"
+    make_dir_all(one.copy())!
+    // One processor: 100 ms each 100 ms, near it from 90 ms on.
+    group(one, "100000", 5000000)
+    var meter = Meter.for_test(String("0::/\n"), one.copy())
+    check(not full_at(mut meter, 0), "full at the first look")
+    group(one, "100000", 5089000)
+    check(not full_at(mut meter, 50), "full at 89 of 100")
+    group(one, "100000", 5090000)
+    check(full_at(mut meter, 55), "not full at 90 of 100")
+    // Nothing used since: 90 lately at 100, 1 from the look at 50 on.
+    check(full_at(mut meter, 100), "not full at the end of the time counted")
+    check(not full_at(mut meter, 150), "full on what was used before")
+    // A look a little more than 100 ms ago counts for its share: 94 in 104 is 90.4 in 100.
+    group(one, "100000", 5184000)
+    check(full_at(mut meter, 204), "not full at 94 in 104")
+    // What was used in a long time without a look isn't taken for what was used lately, and what was
+    // used since isn't spread over that time.
+    group(one, "100000", 9000000)
+    check(not full_at(mut meter, 4900), "full after a long time")
+    group(one, "100000", 9095000)
+    check(full_at(mut meter, 4950), "not full just after a long time")
+
+    // Its limit lifted, then set again, each counted from the next time it's read.
+    group(one, "max", 9400000)
+    check(full_at(mut meter, 4990), "the limit read again too soon")
+    check(not full_at(mut meter, 5000, LIMIT_NS), "full with no limit")
+    group(one, "200000", 9900000)
+    check(not full_at(mut meter, 10000), "full at the first look with a limit again")
+    group(one, "200000", 9900000 + 179000)
+    check(not full_at(mut meter, 10050), "full at 179 of 200")
+    group(one, "200000", 9900000 + 180000)
+    check(full_at(mut meter, 10055), "not full at 180 of 200")
+
+    // The limit of the group above, whose other programs count too.
+    let inner = "{base}/above/server"
+    make_dir_all(inner.copy())!
+    group(inner, "max", 10)
+    group("{base}/above", "100000", 7000000)
+    group("{base}", "max", 0)
+    var above = Meter.for_test(String("0::/above/server\n"), base.copy())
+    check(not full_at(mut above, 0), "full at the first look, above")
+    group("{base}/above", "100000", 7090000)
+    check(full_at(mut above, 60), "not full at 90 of 100, above")
+
+    // cgroup v1, whose time is another controller's, in nanoseconds.
+    let old = "{base}/v1/cpu"
+    make_dir_all(old.copy())!
+    write_text("{old}/cpu.cfs_quota_us", String("50000\n"))!
+    write_text("{old}/cpu.cfs_period_us", String("100000\n"))!
+    write_text("{old}/cpu.stat", String("nr_periods 9\nnr_throttled 3\nthrottled_time 4500000\n"))!
+    write_text("{old}/cpuacct.usage", String("7000000000\n"))!
+    var first = Meter.for_test(String("4:cpu,cpuacct:/docker/abc\n0::/\n"), "{base}/v1")
+    check(not full_at(mut first, 0), "full at the first look, v1")
+    write_text("{old}/cpuacct.usage", String("7044000000\n"))!
+    check(not full_at(mut first, 60), "full at 44 of 50, v1")
+    write_text("{old}/cpuacct.usage", String("7045000000\n"))!
+    check(full_at(mut first, 70), "not full at 45 of 50, v1")
+
+    var nothing = Meter.for_test(String(), "{base}/none")
+    check(not full_at(mut nothing, 0, LIMIT_NS), "full with no groups")
+    println("ok looks")
+}
+
+// A group that's always at its limit: it may use a microsecond each 100 ms, and says nothing of what
+// it has used, so the process's own time counts.
+fn starved(base: String) -> CpuRoom {
+    let dir = "{base}/starved"
+    make_dir_all(dir.copy())!
+    write_text("{dir}/cpu.max", String("1 100000\n"))!
+    write_text("{dir}/cpu.stat", String("nr_periods 3\n"))!
+    var room = CpuRoom.for_test(Meter.for_test(String("0::/\n"), dir))
+    fills(mut room)
+    return room
+}
+
+// Works till the group is near its limit.
+fn fills(room: mut CpuRoom) {
+    let start = unsafe { Instant.now() }
+    while not room.full() { check(unsafe { Instant.now() }.secs_since(start) < 60.0, "the group never fills") }
+}
+
+struct Hurry {
+    room: CpuRoom
+}
+
+impl Task for Hurry {
+    fn run(own self) {
+        pause(20 * NAP_NS)
+        self.room.hurry()
+    }
+}
+
+// How long it says it waited.
+fn waited_in(room: mut CpuRoom, last: u64) -> u64 {
+    let before = room.waited_ns()
+    room.wait(last)
+    return room.waited_ns() - before
+}
+
+fn waits(base: String) {
+    var room = starved(base)
+    let ten = waited_in(mut room, 10 * MS)
+    check(ten >= MOST_WAIT * 10 * MS, "waited {ten} for a job of 10 ms")
+    check(waited_in(mut room, 0) == 0, "waited before its first job")
+
+    // Something goes first: not full, and a wait that has begun is over.
+    room.hurry()
+    room.hurry()
+    room.calm()
+    check(room.hurried() and not room.full() and waited_in(mut room, 1000 * MS) == 0, "waited though something goes first")
+    room.calm()
+    check(not room.hurried(), "still hurried")
+    fills(mut room)
+    let other = unsafe { Thread.spawn(Hurry { room: room.share() }) }
+    let cut = waited_in(mut room, 60000 * MS)
+    other.join()
+    check(cut > 0 and cut < 60000 * MS, "waited {cut} though something came first")
+
+    // The group has room again.
+    let dir = "{base}/again"
+    make_dir_all(dir.copy())!
+    var used: u64 = 1000
+    group(dir, "100000", used)
+    var again = CpuRoom.for_test(Meter.for_test(String("0::/\n"), dir.copy()))
+    while not again.full() {
+        used += 99000
+        group(dir, "100000", used)
+        pause(LOOK_NS)
+    }
+    let let_go = waited_in(mut again, 60000 * MS)
+    check(let_go < 60000 * MS, "waited {let_go} though there was room")
+    println("ok waits")
+}
+
+// Ticks till the console has heard `what`.
+fn hears(rig: mut Rig, what: str) {
+    let start = unsafe { Instant.now() }
+    loop {
+        rig.tick()
+        for e in rig.server.take_logs() {
+            if e.message.contains(what) { return }
+        }
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "never heard: {what}")
+    }
+}
+
+fn full_in(rig: Rig, side: i32) -> bool {
+    for x in 0..side {
+        for z in 0..side {
+            if not rig.server.chunk_full_for_test(NETHER, x, z) { return false }
+        }
+    }
+    return true
+}
+
+fn on_a_server(v: Vanilla, base: String) {
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), "{WORLDS}/cal3106", true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    let room = starved(base)
+    rig.server.share_room_for_test(room.share())
+    check(room.hurried(), "the workers wait while the levels are prepared")
+    while not rig.server.ready() { rig.tick() }
+    check(not room.hurried(), "the workers don't wait once they're prepared")
+
+    // Chunks come though the group is always at its limit, the generator waiting before its jobs.
+    rig.server.command("execute in minecraft:the_nether run forceload add 0 0 63 63")
+    let start = unsafe { Instant.now() }
+    while not full_in(rig, 4) {
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "the chunks never came")
+        rig.tick()
+    }
+    let waited = room.waited_ns()
+    check(waited > 0, "it never waited")
+
+    // A command that waits for what the generator makes: a search whose answer it stores.
+    rig.server.command("scoreboard objectives add far dummy")
+    rig.server.command("execute store result score #far far in minecraft:the_nether run locate structure minecraft:fortress")
+    hears(mut rig, "The nearest minecraft:fortress")
+    check(not room.hurried(), "still hurried after a search")
+
+    rig.server.halt()
+    check(room.hurried(), "the workers wait as the server stops")
+    stopped(mut rig)
+    println("ok server")
+}
+
+pub fn main() {
+    let base = "{temp_dir()!}/calcite-cal3106-{unsafe { Timestamp.now() }.unix_ms}"
+    looks(base)
+    waits(base)
+    on_a_server(load_vanilla_data(), base)
+    remove_dir_all(base)!
+    println("ok")
+}

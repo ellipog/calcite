@@ -226,6 +226,7 @@ import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, 
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
 import server.cpu_probe.{cpu_model, in_container}
+import server.cpu_room.{CpuRoom}
 import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
 import server.stall.{STALL_GAP_NS, STALL_NS, StallJob, TICKS_BEFORE, long_tick_line, write_stall}
 import server.written.{STOP_WAIT_NS, Writing, Written}
@@ -8850,6 +8851,8 @@ struct Pass {
     quiet: bool = false
     steps: u64
     chunk_wait: (usize, List<i64>, List<i64>)? = none
+    // Whether it has the generators' workers go on without leaving room (CAL-3106).
+    hurried: bool = false
 }
 
 impl Pass {
@@ -10881,6 +10884,11 @@ pub struct Network {
     tick_waits: TickWaits = TickWaits()
     // What the server was built from and the settings it started with, for a profile (CAL-2869).
     built: BuildFacts = BuildFacts()
+    // The room the levels' generators leave the tick thread under a processor limit, none till a
+    // level has some, and in a replay (CAL-3106). They leave none while `room_waits`: as the levels
+    // are prepared, and once the server stops.
+    cpu_room: CpuRoom? = none
+    room_waits: bool = false
     start_facts: List<Fact> = List<Fact>()
     profile_source: (Source, i32?)? = none
     monitor_source: (Source, i32?)? = none
@@ -15131,6 +15139,11 @@ impl Network {
                                 if let link = templates {
                                     j.share_templates(link.share())
                                 }
+                                if self.cpu_room == none {
+                                    self.cpu_room = CpuRoom.new()
+                                    if self.room_waits and self.cpu_room != none { self.cpu_room!.hurry() }
+                                }
+                                if let room = self.cpu_room { j.share_room(room.share()) }
                                 jobs = some(j)
                                 reads = true
                             } else {
@@ -18496,6 +18509,14 @@ impl Network {
         return self.levels[d].stall_chunk_io_for_test()
     }
 
+    /// For a test: the generators that haven't started leave the tick thread `room` in place of what
+    /// the process's own limit gives it (CAL-3106).
+    pub fn share_room_for_test(mut self, room: own CpuRoom) {
+        if self.room_waits { room.hurry() }
+        for d in 0..self.levels.len() { self.levels[d].share_room_for_test(room.share()) }
+        self.cpu_room = some(room)
+    }
+
     /// For a test: the level `d`'s chunks go to a storage provider from the rescue journal's batches,
     /// as a plugin's world's do (CAL-2901).
     pub fn checkpoint_chunks_for_test(mut self, d: usize) {
@@ -18906,7 +18927,17 @@ impl Network {
             self.preparing_total += i32.wrap(self.preparing[d].len())
         }
         self.levels_ready = false
+        self.room_waits_for(true)
         self.dispatch_all()
+    }
+
+    // Has the levels' generators leave the tick thread no room for now, `on`, or again.
+    fn room_waits_for(mut self, on: bool) {
+        if self.room_waits == on { return }
+        self.room_waits = on
+        if let room = self.cpu_room {
+            if on { room.hurry() } else { room.calm() }
+        }
     }
 
     // Lends the level `d` the item codecs it loads block entities read from region files with: the
@@ -19559,6 +19590,7 @@ impl Network {
         if not self.levels_ready {
             if self.prepared() {
                 self.levels_ready = true
+                self.room_waits_for(false)
                 // As `prepareLevels` ends (CAL-705).
                 self.update_effective_respawn()
             }
@@ -161284,6 +161316,11 @@ impl Network {
             p.quiet = true
         }
         self.pass_suspend(p)
+        // The generators' workers don't hold back for a tick that waits for what they make.
+        if let room = self.cpu_room {
+            room.hurry()
+            p.hurried = true
+        }
         return some(p)
     }
 
@@ -161446,6 +161483,9 @@ impl Network {
 
     // Closes the pass `p` (CAL-478): its levels back in their tick as they were.
     fn pass_close(mut self, p: own Pass) {
+        if p.hurried {
+            if let room = self.cpu_room { room.calm() }
+        }
         if self.tick_waits.on { self.tick_waits.end(WAIT_CHUNK, some(p.start)) }
         if let (d, light, generation) = p.chunk_wait {
             _ = self.levels[d].prioritize_chunk_wait(light.copy(), generation.copy())
@@ -171097,6 +171137,7 @@ impl Network {
     }
 
     fn server_stopping(mut self) {
+        self.room_waits_for(true)
         if self.started {
             self.server_lifecycle(EVENT_SERVER_STOPPING)
         }

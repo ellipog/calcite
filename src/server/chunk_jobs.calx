@@ -46,6 +46,7 @@ import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
+import server.cpu_room.{CpuRoom}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
 import server.i18n.{Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
@@ -6285,13 +6286,15 @@ struct GenWorker {
     to_io: Sender<Ask>
     worker_cache: bool = false
     bg_priority: bool = false
+    // The room it leaves the tick thread before each job, none where there's no limit to leave it in.
+    room: CpuRoom? = none
 }
 
 impl Task for GenWorker {
     fn run(own self) {
         thread_name("Worldgen")
         restore_full_affinity()
-        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io, worker_cache: worker_cache, bg_priority: bg_priority } = self
+        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io, worker_cache: worker_cache, bg_priority: bg_priority, room: given_room } = self
         if bg_priority {
             set_bg_worker_priority(5)
         }
@@ -6312,6 +6315,8 @@ impl Task for GenWorker {
         // A job's panic is contained (CAL-1046).
         var budget = Budget.new(Site.ChunkGen)
         var jobs_since_carve_clear: usize = 0
+        var room = given_room
+        var last_took: u64 = 0
         loop {
             var next: GenGiven? = none
             if held.is_empty() {
@@ -6406,6 +6411,21 @@ impl Task for GenWorker {
                     var finished_batch = List<(i32, i32, SavedChunk, u64, List<Entry>)>()
                     var ran_count: usize = 0
                     while not jobs.is_empty() {
+                        // Under a processor limit, the tick thread's room goes first (CAL-3106).
+                        // What's made isn't held back with the next.
+                        if let r = mut room {
+                            if r.full() {
+                                if not made_batch.is_empty() {
+                                    out.send(GenIn.MadeBatch(epoch, made_batch))
+                                    made_batch = List<(Made, u64)>()
+                                }
+                                if not finished_batch.is_empty() {
+                                    send_finished_batch(mut out, epoch, finished_batch)
+                                    finished_batch = List<(i32, i32, SavedChunk, u64, List<Entry>)>()
+                                }
+                                r.wait(last_took)
+                            }
+                        }
                         let job = jobs.remove(0)
                         ran_count += 1
                         // How long it takes is only told, for `--stage-times`: nothing made
@@ -6455,6 +6475,7 @@ impl Task for GenWorker {
                             let elapsed = unsafe { Instant.now() }.nanos_since(began)
                             made_batch.push((result, elapsed))
                         }
+                        last_took = unsafe { Instant.now() }.nanos_since(began)
                     }
                     if not made_batch.is_empty() {
                         out.send(GenIn.MadeBatch(epoch, made_batch))
@@ -6628,6 +6649,7 @@ struct GenThread {
     init_tx: Sender<bool>
     dispatch_tx: Sender<u8>?
     start_hold: Receiver<bool>?
+    room: CpuRoom?
 }
 
 pub const GEN_WAIT_ENTER: u8 = 0
@@ -6895,6 +6917,8 @@ struct GenState {
     registry_fence: GenRegistryFence? = none
     live_terrain: bool = false
     worker_cache: bool = false
+    // What its workers leave the tick thread room by, as `GenWorker.room`.
+    room: CpuRoom? = none
     terrain_workers: List<Thread> = []
     paused: bool = false
     pause_ack: Sender<bool>? = none
@@ -7205,10 +7229,11 @@ impl Task for GenThread {
     fn run(own self) {
         thread_name("Worldgen main")
         pin_coordinator_pcore()
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, late_left: late_left, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, late_left: late_left, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold, room: room } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, late_left: late_left, context: some(context) }
+        s.room = room
         s.live_terrain = setup.value.terrain_hook != none
         if let hook = setup.value.terrain_hook { s.worker_cache = hook.value.worker_cache() }
         // One setup, shared with what's made from it, not a copy each (CAL-1798).
@@ -9844,7 +9869,7 @@ fn ensure_gen_workers(s: mut GenState, want: usize) {
             if let back = sender {
                 let bg_priority = s.workers >= 16usize
                 while spawned < target {
-                    let thread = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share(), worker_cache: s.worker_cache, bg_priority: bg_priority }) }
+                    let thread = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share(), worker_cache: s.worker_cache, bg_priority: bg_priority, room: if let r = s.room { some(r.share()) } else { none } }) }
                     if s.worker_cache { s.terrain_workers.push(thread) }
                     spawned += 1
                 }
@@ -10848,6 +10873,9 @@ pub struct ChunkJobs {
     // The server's one templates' service, which its generator asks, or none for one of its own
     // (CAL-1000).
     templates: Sender<TemplateAsk>? = none
+    // What its generator's workers leave the tick thread room by, which every level's share, none
+    // where there's no processor limit to leave it in.
+    room: CpuRoom? = none
     // Whether idle bulk pregeneration is active (CAL-1512).
     bulk: bool = false
     gen_init_rx: Receiver<bool>
@@ -11086,6 +11114,7 @@ impl ChunkJobs {
     pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
         let more = reads_after(sought, reach)
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
+        self.hurry(true)
         var found = back.wait() ?? Nearest.nothing()
         // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
         // what it read of their saved starts (CAL-1190).
@@ -11097,6 +11126,7 @@ impl ChunkJobs {
                 }
             }
         }
+        self.hurry(false)
         return found
     }
 
@@ -11212,6 +11242,8 @@ impl ChunkJobs {
             return
         }
         self.bulk = active
+        // Nobody plays meanwhile.
+        self.hurry(active)
         if self.storage == none {
             self.to_asks.send(Ask.Bulk(active))
         }
@@ -11302,7 +11334,10 @@ impl ChunkJobs {
         var back = Receiver<PlaceBack>()
         g.send(GenIn.Place(PlaceAsk { job: job, reply: back.sender() }))
         self.to_gen = some(g)
-        return back.wait()
+        self.hurry(true)
+        let placed = back.wait()
+        self.hurry(false)
+        return placed
     }
 
     /// The biome source's biomes at the quarts `quarts`, by a worker, waited for (CAL-167); -1
@@ -11319,7 +11354,10 @@ impl ChunkJobs {
         var back = Receiver<List<i32>>()
         g.send(GenIn.Sample(SampleAsk { quarts: quarts.copy(), reply: back.sender() }))
         self.to_gen = some(g)
-        return back.wait() ?? none_there
+        self.hurry(true)
+        let got = back.wait() ?? none_there
+        self.hurry(false)
+        return got
     }
 
     /// Asks which chunks `region`'s file has.
@@ -11391,7 +11429,10 @@ impl ChunkJobs {
         }
         var reply = Receiver<Proto>()
         self.to_asks.send(Ask.ProtoNow(pos, reply.sender()))
-        return reply.wait() ?? Proto { started: true }
+        self.hurry(true)
+        let got = reply.wait() ?? Proto { started: true }
+        self.hurry(false)
+        return got
     }
 
     /// Reads the chunk at `pos` synchronously for `STRUCTURE_STARTS` when the IO thread and at
@@ -11403,7 +11444,10 @@ impl ChunkJobs {
         var reply = Receiver<Proto>()
         var asks = self.to_asks.share()
         asks.send(Ask.ProtoNow(pos, reply.sender()))
-        return some(reply.wait() ?? Proto { started: true })
+        self.hurry(true)
+        let got = reply.wait() ?? Proto { started: true }
+        self.hurry(false)
+        return some(got)
     }
 
     /// Ensures the IO thread and at least one chunk worker are running so synchronous
@@ -11621,6 +11665,19 @@ impl ChunkJobs {
     /// effect when the generator starts.
     pub fn share_templates(mut self, link: own Sender<TemplateAsk>) {
         self.templates = some(link)
+    }
+
+    /// Has the generator's workers leave the tick thread `room` under a processor limit, which every
+    /// level's share (CAL-3106). It takes effect when the generator starts.
+    pub fn share_room(mut self, room: own CpuRoom) {
+        self.room = some(room)
+    }
+
+    // While the server's thread waits for what a worker makes, `waits`, none of them leaves it room.
+    fn hurry(self, waits: bool) {
+        if let r = self.room {
+            if waits { r.hurry() } else { r.calm() }
+        }
     }
 
     /// Tells the generator what the server wants of the chunk at `pos` short of full, `what`, as
@@ -12172,7 +12229,7 @@ impl ChunkJobs {
             var g = to_gen.share()
             g.send(GenIn.Time(pending))
         }
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, late_left: self.late_left, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, late_left: self.late_left, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take(), room: if let r = self.room { some(r.share()) } else { none } }) }
     }
 
     // The context the threads started from here share, made once, and again after a registry
