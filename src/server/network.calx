@@ -10165,7 +10165,7 @@ pub struct Network {
     // Dedicated dimension rotation cursor for budgeted chunk staging, advanced only on eligible
     // chunk-draining steps (CAL-1761).
     journal_dim: usize = 0
-    journal_by_chunks_for_test: bool = false
+    journal_pace: CopyPace? = none
     // Staged chunk snapshots accumulated across ticks until every dirty chunk across all
     // dimensions has been snapshotted, so players, entities, level.dat and chunks commit together
     // in one atomic rescue-journal batch (CAL-1761).
@@ -10797,16 +10797,43 @@ pub const AUTOSAVE_TICKS: i32 = 6000
 // every 30 seconds (CAL-1039). Spread across batches via `journal_progress_share` (CAL-1761).
 const JOURNAL_PROGRESS_TICKS: i32 = 600
 
-// Per-tick budget for live rescue-journal chunk staging (CAL-1761): at most 16 chunks and ~2 ms
-// on the tick thread per step (always processing at least 1 queued chunk when any are dirty).
-// Chunks are staged across ticks until all dirty chunks across all dimensions are snapshotted,
-// then committed together with players, entities and level.dat in one atomic batch. A safety cap
-// of `JOURNAL_STAGE_MAX_TICKS` forces a full atomic drain under sustained >16-chunk/tick bursts.
-// `journal_now()` (stop, save-all, freeze) and `save_player_as()` (disconnect) always drain all
-// remaining dirty chunks immediately into one atomic batch.
-const JOURNAL_LIVE_CHUNK_BUDGET: usize = 16
-const JOURNAL_LIVE_TIME_BUDGET_NS: u64 = 2000000
+// How long the rescue journal copies changed chunks in one tick (CAL-1761, D2604): 2 ms in the tick
+// a batch is due, 2 ms more in each tick it's overdue, and never more than 10 ms, a fifth of a
+// tick, but always at least one chunk. The batch goes out in the first tick that leaves no changed
+// chunk uncopied, with the players, entities and level.dat as that tick left them. A chunk that
+// changes while others are still to be copied is copied again, so a limit that spreads a batch
+// over many ticks makes it dearer as well as later. After `JOURNAL_STAGE_MAX_TICKS` the rest is
+// copied at once, however long it takes, as `journal_now()` (stop, save-all, freeze) and
+// `save_player_as()` (disconnect) always do.
+const JOURNAL_COPY_NS: u64 = 2000000
+const JOURNAL_COPY_MOST_NS: u64 = 10000000
 const JOURNAL_STAGE_MAX_TICKS: i32 = 60
+
+/// How long the rescue journal may copy changed chunks in a tick, `late` ticks after the one its
+/// batch was due in (D2604).
+pub fn journal_copy_ns(late: u64) -> u64 {
+    return if late >= JOURNAL_COPY_MOST_NS / JOURNAL_COPY_NS { JOURNAL_COPY_MOST_NS } else { JOURNAL_COPY_NS * (late + 1) }
+}
+
+// What ends a tick's copying for the rescue journal in a test, instead of the clock, so the speed of
+// the machine decides nothing.
+pub enum CopyPace {
+    // So many chunks in every tick, however late the batch is.
+    Chunks(usize)
+    // What `journal_copy_ns` gives, with each chunk taking so many nanoseconds.
+    Takes(u64)
+}
+
+/// The most chunks the rescue journal copies in a tick `late` ticks after the one its batch was due
+/// in, and the most nanoseconds, 0 for no clock. With no `pace`, as on every server, only the time
+/// ends it, so the chunks are more than there can be (D2604).
+pub fn journal_copy_limits(pace: CopyPace?, late: u64) -> (usize, u64) {
+    return match pace {
+        none => (usize(u32.MAX), journal_copy_ns(late)),
+        some(CopyPace.Chunks(n)) => (n, 0u64),
+        some(CopyPace.Takes(ns)) => (usize.wrap(journal_copy_ns(late) / ns.max(1u64)).max(1usize), 0u64),
+    }
+}
 
 // How often the rescue journal's batches hold every entity chunk, not just those around the
 // players and those entities moved between, in ticks: every 10 seconds; and how far around each
@@ -16485,8 +16512,15 @@ impl Network {
         return self.journal_dim
     }
 
+    /// Has the rescue journal copy 16 chunks in every tick, whatever the clock says, for the tests
+    /// of a batch that takes several ticks.
     pub fn journal_budget_by_chunks_for_test(mut self) {
-        self.journal_by_chunks_for_test = true
+        self.journal_pace = some(CopyPace.Chunks(16))
+    }
+
+    /// Has the rescue journal copy as much in a tick as if each chunk took `ns` nanoseconds.
+    pub fn journal_copy_takes_for_test(mut self, ns: u64) {
+        self.journal_pace = some(CopyPace.Takes(ns))
     }
 
     /// Holds the background saver so queued batches wait until `release_saving` (for deterministic
@@ -16649,11 +16683,11 @@ impl Network {
         }
     }
 
-    // Live budgeted journal step: stages up to `JOURNAL_LIVE_CHUNK_BUDGET` chunks (within
-    // `JOURNAL_LIVE_TIME_BUDGET_NS`) and commits one atomic batch only once every dirty chunk
-    // across all dimensions has been snapshotted (or the staging safety cap is reached). Returns
+    // Live budgeted journal step: stages dirty chunks for as long as `journal_copy_ns` gives and
+    // commits one atomic batch only once every dirty chunk across all dimensions has been
+    // snapshotted (or the staging safety cap is reached), most often in the tick it's due. Returns
     // `true` when an atomic batch was committed, `false` when more staging or saver catch-up is
-    // needed on the next tick (CAL-1761).
+    // needed on the next tick (CAL-1761, D2604).
     fn journal_snapshot_live(mut self) -> bool {
         let now = self.journal_server_tick
         let saver_busy = if let sv = self.saving { sv.busy() } else { false }
@@ -16677,11 +16711,11 @@ impl Network {
             let started = self.journal_stage_started ?? now
             self.journal_stage_started = some(started)
             let dims = self.all_levels()
-            let max_ns = if self.journal_by_chunks_for_test { 0u64 } else { JOURNAL_LIVE_TIME_BUDGET_NS }
-            _ = self.stage_journal_budget(dims, JOURNAL_LIVE_CHUNK_BUDGET, max_ns)
+            let late = if now >= started { now - started } else { 0u64 }
+            let (max_chunks, max_ns) = journal_copy_limits(self.journal_pace, late)
+            _ = self.stage_journal_budget(dims, max_chunks, max_ns)
             if self.has_journal_dirty() {
-                let stage_elapsed = if now >= started { now - started } else { 0u64 }
-                if stage_elapsed < u64.wrap(JOURNAL_STAGE_MAX_TICKS) {
+                if late < u64.wrap(JOURNAL_STAGE_MAX_TICKS) {
                     return false
                 }
                 self.journal_snapshot_with(List<Save>(), [], true, false)
