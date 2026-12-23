@@ -125,6 +125,17 @@ With `seed-protection=true` in `calcite.properties`, Calcite places ores (the la
 - `/seed` still shows the seed to operators.
 - It costs a few microseconds a chunk, and only as chunks are generated.
 
+## Big TNT explosions
+
+When thousands of TNT go off together, vanilla works out every explosion in the tick it's due in, and the server stands still until it's done. `tnt-max-tick-time=20` in `calcite.properties` keeps it running: once a tick has taken 20 milliseconds, TNT that hasn't had its turn waits for the next tick.
+
+- All of it still goes off, and an explosion still pushes TNT that waits. It takes longer until the last one has gone off, and players see waiting TNT hang in the air.
+- Each TNT waits for as many ticks as the others, and TNT always gets at least 5 milliseconds of a tick.
+- The rest of a tick comes after its TNT, so ticks take longer than the setting says. That's why 20 suits most servers, not 50.
+- While all TNT fits in the time it has, everything goes off in the tick it would in vanilla. Past that, a TNT cannon may miss. Leave the setting off where that matters more than lag.
+
+It's off by default, and does nothing while the server records its inputs.
+
 ## Language
 
 Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), Brazilian Portuguese (`pt`), Norwegian Bokmål (`nb`), and Swedish (`sv`).
