@@ -1,5 +1,6 @@
 /// Checks the quick ticks of dropped items and falling blocks against their ticks made step by step, as
-/// vanilla makes them: the same places and motion (CAL-3045).
+/// vanilla makes them: the same places and motion (CAL-3045), and the same chunks kept in the server's
+/// chunk cache (CAL-3031).
 ///
 /// First what holds one up from out of its own block, which each comes straight down on: a fence, a wall
 /// and a closed gate under it, and an open lid and a moving piston beside it. Then many by chance, over the
@@ -13,7 +14,7 @@ import random.legacy.{LegacyRandom}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.level.{Level, SPAWN_RADIUS}
-import test.cal_2849.{ask_before, kinds, make_level, state}
+import test.cal_2849.{ask_before, asked, flat_level, kinds, make_level, state}
 import world.attributes.{Wearing}
 import world.block_flags.{state_flags}
 import world.block_level.{MovingPiston, Openers, SHULKER_CLOSED, SHULKER_CLOSING, SHULKER_OPENED, SHULKER_OPENING}
@@ -23,18 +24,26 @@ import world.collision.{CollisionStates}
 import world.damage.{DamageTypes}
 import world.entities.{Entities}
 import world.falling_block.{FallingBlock}
+import world.game_events.{post}
+import world.inside.{Acted}
 import world.item_entity.{ItemEntity}
+import world.item_tracker.{Tracker as ItemTracker}
 import world.level_writer.{UPDATE_ALL}
 import world.movement.{MovementStates}
 import world.pos.{ChunkPos}
 import world.state_shapes.{StateRow}
 import world.states.{ExtraBlock}
+import world.tnt.{PrimedTnt}
 import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts}
 
 const AIR: i32 = 0
 const REST: i32 = 1
 const BURIED: i32 = 2
 const SAND: i32 = 3
+
+// How sand among many is kept, and so ticks.
+const LISTED: i32 = 2
+const ENTITIES: i32 = 3
 
 fn check(good: bool, what: String) {
     if not good {
@@ -89,8 +98,8 @@ fn stone() -> Tag {
     return Tag.Compound(m)
 }
 
-/// What became of a thing that ticked: where it was after each tick, how many of the ticks were quick ones,
-/// and how high it was at the end.
+/// What became of a thing that ticked: where it was and what the chunk cache held after each tick, how
+/// many of the ticks were quick ones, and how high it was at the end.
 struct Ran {
     lines: List<String>
     quick: i32
@@ -115,7 +124,7 @@ fn ticked(w: World, level: mut Level, a: Thing, most: i64, whole: bool) -> Ran {
             } else {
                 p.tick(w.f, w.m, w.t, level, false, false, false, -64, 319, mut sounds)
             }
-            out.push(fell_to(was, p.body.y, p.body.vy))
+            out.push(fell_to(level, was, p.body.y, p.body.vy))
             if p.body.removed or p.fell != none {
                 break
             }
@@ -133,7 +142,7 @@ fn ticked(w: World, level: mut Level, a: Thing, most: i64, whole: bool) -> Ran {
         e.tick_after(w.f, w.t, level, false, mut sounds)
         let to = "{e.body.x.to_bits()} {e.body.y.to_bits()} {e.body.z.to_bits()}"
         let motion = "{e.body.vx.to_bits()} {e.body.vy.to_bits()} {e.body.vz.to_bits()}"
-        out.push("from {x}, {y}, {z} to {to} at {motion}, on ground {e.body.on_ground}")
+        out.push("from {x}, {y}, {z} to {to} at {motion}, on ground {e.body.on_ground}: {asked(level)}")
         if e.body.removed {
             break
         }
@@ -141,8 +150,8 @@ fn ticked(w: World, level: mut Level, a: Thing, most: i64, whole: bool) -> Ran {
     return Ran { lines: out, quick: quick, y: e.body.y }
 }
 
-fn fell_to(was: f64, y: f64, vy: f64) -> String {
-    return "from {was} to {y.to_bits()} at {vy.to_bits()}"
+fn fell_to(level: Level, was: f64, y: f64, vy: f64) -> String {
+    return "from {was} to {y.to_bits()} at {vy.to_bits()}: {asked(level)}"
 }
 
 // The sand `a` ticked as one of many that fall, `tick_compact_falling_streak`, which hands it over to be
@@ -169,14 +178,14 @@ fn ticked_among_many(w: World, level: mut Level, a: Thing, most: i64) -> Ran {
             } else {
                 check(ran == 1usize, "sand among many wasn't ticked, in chunk {c_of(a.x)}, {c_of(a.z)}")
                 quick += 1
-                out.push(fell_to(was, es.compact_falling[0].y, es.compact_falling[0].vy))
+                out.push(fell_to(level, was, es.compact_falling[0].y, es.compact_falling[0].vy))
                 continue
             }
         }
         if let p = mut alone {
             was = p.body.y
             p.tick(w.f, w.m, w.t, level, false, false, false, -64, 319, mut sounds)
-            out.push(fell_to(was, p.body.y, p.body.vy))
+            out.push(fell_to(level, was, p.body.y, p.body.vy))
             y = p.body.y
             if p.body.removed or p.fell != none {
                 break
@@ -273,7 +282,11 @@ fn custom(f: Facts, at: u32) -> u32 {
 // A level whose chunks about the spawn tick what's in them, as sand among many only falls where they do. The
 // spawn's own ticket loads them and no more.
 fn ticking_level(f: Facts, r: Registries, seed: i64) -> Level {
-    var level = make_level(f, r, seed, false)
+    return ticking(make_level(f, r, seed, false))
+}
+
+fn ticking(made: own Level) -> Level {
+    var level = made
     for x in -1..=1 {
         for z in -1..=1 {
             _ = level.set_forced(ChunkPos { x: x, z: z }, true)
@@ -516,6 +529,217 @@ fn one_by_one(w: World, r: Registries) {
     println("ok one by one")
 }
 
+// Sand that falls onto the ground at `x`, `z`, ticked by its `way`, step by step, by itself, or among many
+// that are kept in a list or as entities, till it's put down as the server puts it, its landing posted:
+// what the chunk cache held after each tick, and has to load, where before each it held the 4 chunks
+// `held`, the last asked for last; and how many ticks were quick.
+fn put_down(w: World, level: mut Level, x: i32, z: i32, held: List<(i32, i32)>, way: i32) -> Ran {
+    let sand = state(w.f, "sand")
+    level.debug_views.ready()
+    level.debug_views.server_enabled[usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS)] = way == 0
+    var out = List<String>()
+    var quick = 0
+    var sounds = List<EntitySound>()
+    var es = Entities.new()
+    var alone: FallingBlock? = none
+    var trackers = OpenHashMap<i32, ItemTracker>()
+    var tracked = OpenHashMap<i32, bool>()
+    if way == LISTED {
+        es.add_compact_falling(1, 5i64, x, -59, z, sand, 1u64)
+    } else if way == ENTITIES {
+        es.add_falling(FallingBlock.fall(1, 5i64, x, -59, z, sand, Tag.End))
+    } else {
+        alone = some(FallingBlock.fall(1, 5i64, x, -59, z, sand, Tag.End))
+    }
+    var y = 0.0
+    for _ in 0..40 {
+        if alone == none {
+            es.begin_tick()
+        }
+        level.clear_reads()
+        for (cx, cz) in held {
+            _ = level.collision_state(cx * 16, -60, cz * 16)
+        }
+        level.clear_pending_chunk_tickets()
+        if alone == none and way == ENTITIES {
+            let (ran, _, _, _, _) = es.tick_quiet_falling_streak(u64.MAX, w.f, w.m, mut level, -64, true, false, mut trackers, mut tracked)
+            if ran == 0usize {
+                alone = es.lend_falling(1)
+            } else {
+                quick += 1
+                out.push(asked(level))
+                if es.contains(1) {
+                    continue
+                }
+                y = -60.0
+                break
+            }
+        } else if alone == none {
+            let (ran, _, _, _, _, handed, _) = es.tick_compact_falling_streak(2u64, w.f, w.m, mut level, -64, true)
+            if let c = handed {
+                check(ran == 0usize, "sand was ticked and handed over")
+                alone = some(FallingBlock.from_compact(c.id, c.seed, c.bx, c.bz, c.y, c.yo, c.vy, c.fall, c.state, c.start_x, c.start_y, c.start_z, c.time, c.tick_count, c.entered, Shared(Tag.End)))
+            } else {
+                check(ran == 1usize, "sand at {x}, {z} wasn't ticked")
+                quick += 1
+                out.push(asked(level))
+                if es.has_compact_falling() {
+                    continue
+                }
+                y = -60.0
+                break
+            }
+        }
+        if let p = mut alone {
+            p.tick(w.f, w.m, w.t, level, false, false, false, -64, 319, mut sounds)
+            for a in p.acted {
+                if let Acted.GameEventBy((event, (ex, ey, ez), on, by)) = a {
+                    post(w.f, mut level, event.copy(), ex, ey, ez, by, on)!
+                }
+            }
+            p.acted.clear()
+            if let fell = p.fell {
+                let (bx, by, bz) = fell.at
+                y = p.body.y
+                check(level.collision_state(bx, by, bz) == some(0u32), "sand lands in a block at {bx}, {by}, {bz}")
+                check(level.set_block(bx, by, bz, sand, UPDATE_ALL), "sand isn't put down at {bx}, {by}, {bz}")
+                out.push(asked(level))
+                break
+            }
+            out.push(asked(level))
+        }
+    }
+    check(y == -60.0 and level.set_block(x, -60, z, 0u32, UPDATE_ALL), "sand at {x}, {z} landed at {y}")
+    return Ran { lines: out, quick: quick, y: y }
+}
+
+// Sand over the last blocks of its chunk, with one more beside it or three, whichever 4 chunks were asked
+// for before. The look at the chunks about it goes north to south and west to east, and may push its own
+// out, which it then loads; as it lands it looks twice before that, and its landing is posted in 9 chunks,
+// which pushes its own out each time.
+fn over_edges(w: World, r: Registries) {
+    var quick = [0, 0, 0, 0]
+    var ticks = 0
+    var loaded = 0
+    // By hand, in a world as it was made flat and in one with a block on it: its own chunk was asked for
+    // first of the 4, and the one south of it wasn't. In the air it loads its own again. As it lands it
+    // loads its own again and then the southern one, for the block it's put down by.
+    for built in [false, true] {
+        for way in 0..4 {
+            var fresh = ticking(flat_level(w.f, r, 3031))
+            if built {
+                _ = fresh.set_block(8, -60, 8, state(w.f, "stone"), UPDATE_ALL)
+                _ = fresh.set_block(8, -60, 24, state(w.f, "stone"), UPDATE_ALL)
+            }
+            let ran = put_down(w, mut fresh, 5, 15, [(0, 0), (-3, -3), (-2, -3), (-1, -3)], way)
+            for (i, line) in ran.lines.enumerate() {
+                let good = if i + 1 == ran.lines.len() {
+                    line.starts_with("slots=[0:1:") and line.contains(",0:0:") and line.contains(",1:1:") and line.contains(",1:0:") and line.contains("pending=[0:0@") and line.contains(",0:1@")
+                } else {
+                    line.starts_with("slots=[0:0:") and line.contains(",0:1:") and line.contains(",-1:-3:") and line.contains(",-2:-3:") and line.contains("pending=[0:0@")
+                }
+                check(good, "way {way}, tick {i} of {ran.lines.len()} over the southern edge: {line}")
+            }
+        }
+    }
+    var level = ticking_level(w.f, r, 3031)
+    for (x, z) in [(5, 5), (5, 15), (15, 5), (0, 5), (5, 0), (0, 0), (15, 15), (0, 15), (15, 0)] {
+        var random = LegacyRandom.new(i64(x * 16 + z))
+        for round in 0..60 {
+            // Any 4 of the chunks about it and some far off, its own among them most of the time.
+            var held = List<(i32, i32)>()
+            if random.next_int_below(4) != 0 {
+                held.push((0, 0))
+            }
+            for _ in 0..200 {
+                let c = if random.next_int_below(2) == 0 { (random.next_int_below(3) - 1, random.next_int_below(3) - 1) } else { (random.next_int_below(4) - 3, -3) }
+                if held.len() < 4 and not held.contains(c) {
+                    held.insert(usize.wrap(random.next_int_below(i32.wrap(held.len()) + 1)), c)
+                }
+            }
+            check(held.len() == 4, "only {held.len()} chunks to ask for")
+            let want = put_down(w, mut level, x, z, held, 0).lines
+            for way in 1..4 {
+                let got = put_down(w, mut level, x, z, held, way)
+                check(got.lines == want, "sand at {x}, {z}, round {round}, way {way}, with {held} asked for:\n{got.lines}\nand step by step\n{want}")
+                quick[usize.wrap(way)] += got.quick
+            }
+            ticks += i32.wrap(want.len())
+            for line in want {
+                if not line.contains("pending=[]") {
+                    loaded += 1
+                }
+            }
+        }
+    }
+    println("over edges: {ticks} ticks, {loaded} of them load a chunk, {quick[2]} quick in a list and {quick[3]} as entities")
+    // As an entity it's quick in the middle of its chunk, 420 ticks here, and over an edge only where all its
+    // chunks are among the 4.
+    check(loaded > 540 and quick[2] > 1000 and quick[3] > 500, String("too few ticks that load, or that are quick"))
+    println("ok over edges")
+}
+
+// Lit TNT that lies over the edges of chunks in a flat world where nobody has built, whose ground is known
+// without a look at it, asks for the same chunks as where each chunk has a block put in it: what it lies on
+// is looked for by itself after its move. An item looks once more before it moves, so it wouldn't show.
+fn rest_over_edges(w: World, r: Registries) {
+    let flat = ticking(flat_level(w.f, r, 3031))
+    var built = ticking(flat_level(w.f, r, 3031))
+    for (x, z) in [(8, 8), (24, 8), (8, 24), (24, 24)] {
+        _ = built.set_block(x, -60, z, state(w.f, "stone"), UPDATE_ALL)
+    }
+    check(flat.swept_flat(13, -62, 13, 18, -58, 18), String("the ground nobody changed isn't known without a look"))
+    check(not built.swept_flat(13, -62, 13, 18, -58, 18), String("the ground with blocks put on it is known without a look"))
+    var random = LegacyRandom.new(3031i64)
+    var loaded = 0
+    for seed in 1i64..=200 {
+        let (x, z) = (14.8 + random.next_double() * 2.4, 14.8 + random.next_double() * 2.4)
+        let want = lit(w, built, seed, x, z)
+        let got = lit(w, flat, seed, x, z)
+        for (i, line) in got.enumerate() {
+            check(line == want[i], "TNT at rest at {x}, {z}, tick {i}, on ground nobody changed:\n{line}\nand where blocks were put\n{want[i]}")
+            if not line.contains("pending=[]") {
+                loaded += 1
+            }
+        }
+    }
+    check(loaded > 100, "only {loaded} ticks at rest load a chunk")
+    println("ok rest over edges")
+}
+
+// 12 ticks of lit TNT that lies on the ground at `x`, `z`, others asking for chunks before each: where it was
+// and what the chunk cache held after.
+fn lit(w: World, level: Level, seed: i64, x: f64, z: f64) -> List<String> {
+    var out = List<String>()
+    var sounds = List<EntitySound>()
+    var p = PrimedTnt.primed(1, seed, x, -60.0, z, 0.0, none, state(w.f, "tnt"), Tag.End)
+    p.body.vx = 0.0
+    p.body.vy = 0.0
+    p.body.vz = 0.0
+    for i in 0i64..12 {
+        ask_before(level, seed * 100 + i)
+        check(not p.tick(w.f, w.m, w.t, level, false, mut sounds), String("TNT went off"))
+        out.push("{p.body.x}, {p.body.y}, {p.body.z}: {asked(level)}")
+    }
+    return out
+}
+
+// What listens near where sand lands is to hear it, so among many it's handed over to land by its own tick,
+// but not where the sensor is in a chunk that its landing doesn't reach.
+fn heard_landing(w: World, r: Registries) {
+    for (sensor_x, near) in [(8, true), (20, true), (40, false)] {
+        var level = ticking_level(w.f, r, 3031)
+        check(level.set_block(sensor_x, -60, 8, state(w.f, "sculk_sensor"), UPDATE_ALL), String("no sensor's put down"))
+        check(level.heard_about(0, 0) == near, "a sensor at {sensor_x} listens about chunk 0, 0: {not near}")
+        for (way, kept) in [(LISTED, "in a list"), (ENTITIES, "as entities")] {
+            let ran = put_down(w, mut level, 5, 5, [(0, 0)], way)
+            let quick = i32.wrap(ran.lines.len()) == ran.quick
+            check(quick != near, "sand among many kept {kept} lands by itself with a sensor at {sensor_x}: {not quick}")
+        }
+    }
+    println("ok heard landing")
+}
+
 pub fn main() {
     let loaded = load_vanilla()!
     let r = loaded.registries.copy()
@@ -534,5 +758,8 @@ pub fn main() {
     thrown_up(w, r)
     held_up(with_custom, r)
     one_by_one(w, r)
+    over_edges(w, r)
+    rest_over_edges(w, r)
+    heard_landing(w, r)
     println("ok")
 }
