@@ -100,6 +100,31 @@ test('keeps the steps and the CPU readings, and adds none to an older profile', 
 	for (const key of ['revision', 'steps', 'cpu']) assert.equal(key in older, false);
 });
 
+test('keeps what the pools did and what ticks waited for, and adds none to an older profile', () => {
+	const sample = makeSampleProfile();
+	const pools = [
+		{ id: 'packets', threads: 7, run_ns: 3_000_000_000, wait_ns: 20_000_000, idle_ns: 4_000_000_000, queue_mean: 2.5, queue_max: 40 },
+		{ id: 'light', queue_mean: 0, queue_max: 0 },
+	];
+	const waits = [{ id: 'chunk', total_ns: 80_000_000, max_ns: 60_000_000, times: 3 }];
+	const parsed = validateProfile({
+		...sample,
+		revision: 4,
+		pools: [{ ...pools[0], names: ['calcite-gen-0'] }, 'odd', { ...pools[1], run_ns: 'odd' }],
+		chunks_away: { mean: 281.94, max: 529, extra: 1 },
+		waits: [...waits, 7],
+		spikes: [{ ...sample.spikes[0], waits: [{ id: 'chunk', ns: 60_000_000, extra: 1 }] }],
+	});
+	assert.ok(parsed);
+	assert.deepEqual(parsed.pools, pools);
+	assert.deepEqual(parsed.waits, waits);
+	assert.deepEqual(parsed.chunks_away, { mean: 281.94, max: 529 });
+	assert.deepEqual(parsed.spikes[0], { ...sample.spikes[0], waits: [{ id: 'chunk', ns: 60_000_000 }] });
+	const older = validateProfile(sample);
+	assert.ok(older);
+	for (const key of ['pools', 'chunks_away', 'waits']) assert.equal(key in older || key in older.spikes[0], false);
+});
+
 test('opens a profile with steps from a system without the CPU readings', () => {
 	const sample = makeSampleProfile();
 	const steps = [{ id: 'services', phase: 'other', total_ns: 9_000_000, max_ns: 4_000_000, ticks: 60 }];
