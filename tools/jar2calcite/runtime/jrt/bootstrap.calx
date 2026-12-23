@@ -1,23 +1,27 @@
 module jrt.bootstrap
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BOOTSTRAPS, BOOT_CONTEXT, ILLEGAL_STATE_EXCEPTION, LIFECYCLE_MANAGER, NO_SUCH_FIELD_ERROR, NO_SUCH_METHOD_ERROR, UNHEARD_EVENTS, UNHEARD_EVENT_TYPE, WRAPPING_COMPONENT_LOGGER}
+import jrt.classes.{BOOTSTRAPS, BOOT_CONTEXT, INVOCATION_TARGET_EXCEPTION, LIFECYCLE_MANAGER, NO_SUCH_FIELD_ERROR, NO_SUCH_METHOD_ERROR, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, UNHEARD_EVENTS, UNHEARD_EVENT_TYPE, UNKNOWN_DEPENDENCY_EXCEPTION, WRAPPING_COMPONENT_LOGGER}
 import jrt.events.{full_name}
 import jrt.files.{new_file, to_path}
 import jrt.game.{add_to, listed, log_thrown}
 import jrt.logging.{new_logger}
 import jrt.loggers.{of_plugin}
 import jrt.members.{left_out}
-import jrt.plugins.{MAIN, description_in, log_name}
+import jrt.plugins.{MAIN, description_in, log_name, names, texts_at, yml_in}
 import jrt.sources.{jar_path}
+import jrt.throwable.{init_both}
 import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_FOLDER, PLUGIN_LOGGER, PLUGIN_NAME, Vm}
+import std.yaml.{Yaml}
 
 // Paper's bootstrappers: a class that `paper-plugin.yml` names, which is run before the server is there and
 // before any plugin is made, and can make the plugin itself. The generated code has a function for each that runs
 // `bootstrap`, in `Vm.boots`, and one that has it make the plugin. Only a plugin with one has any of this in it.
 //
 // What a bootstrapper is given stands in for its plugin until there is one, so the first places in it are a
-// plugin's own.
+// plugin's own. What's logged of one that fails, and what goes on after, is as recorded from Paper 26.4.1: every
+// bootstrapper runs before the first plugin is made, a plugin whose bootstrapper throws isn't made and the others
+// are, but for those that need it.
 
 const BOOTSTRAPPER: usize = 5
 
@@ -34,6 +38,7 @@ pub fn begin(vm: mut Vm, number: i32) -> Ref ! Thrown {
     let all = vm.peek_r(holder, 0)
     let o = vm.new_object(BOOT_CONTEXT)
     add_to(mut vm, all, o)
+    vm.boot_asks = some(ask)
     vm.put_i(o, 0, 1)
     vm.put_i(o, 2, number)
     let about = try description_in(mut vm, number)
@@ -69,17 +74,66 @@ pub fn failed(vm: mut Vm, number: i32, e: Thrown) {
         return
     }
     vm.put_i(context, FAILED, 1)
-    log_thrown(mut vm, "ERROR", "Failed to run bootstrapper for {name}. This plugin will not be loaded.", Thrown.Ex(thrown))
+    let (_, file) = names(vm, context)
+    log_thrown(mut vm, "ERROR", "Failed to run bootstrapper for plugins/{file}.calcite. This plugin will not be loaded.", Thrown.Ex(thrown))
+}
+
+fn contexts(vm: mut Vm) -> List<Ref> {
+    let holder = vm.single(BOOTSTRAPS)
+    let all = vm.peek_r(holder, 0)
+    return if all == NULL { [] } else { listed(vm, all) }
+}
+
+// See `Vm.boot_asks`.
+fn ask(vm: mut Vm, number: i32, folder: String, why: Ref) -> bool {
+    if why != NULL {
+        if context_of(mut vm, number) == NULL {
+            return false
+        }
+        log_thrown(mut vm, "ERROR", "[ModernPluginLoadingStrategy] Could not load plugin '{folder}.calcite' in folder 'plugins'", Thrown.Ex(why))
+        return true
+    }
+    var missing: List<String> = []
+    let all = needed(mut vm, number)
+    for o in contexts(mut vm) {
+        if vm.peek_i(o, FAILED) != 0 {
+            let (_, name) = names(vm, o)
+            if all.contains(name) {
+                missing.push(name)
+            }
+        }
+    }
+    if missing.is_empty() {
+        return false
+    }
+    let thrown = vm.new_throwable(UNKNOWN_DEPENDENCY_EXCEPTION, "Unknown/missing dependency plugins: [{missing.join(", ")}]. Please download and install these plugins to run '{folder}'.")
+    log_thrown(mut vm, "ERROR", "[ModernPluginLoadingStrategy] Could not load 'plugins/{folder}.calcite' in 'plugins'", Thrown.Ex(thrown))
+    return true
+}
+
+// The plugins that one can't be without.
+fn needed(vm: mut Vm, number: i32) -> List<String> {
+    let ok((y, is_papers)) = yml_in(mut vm, number) else return []
+    if not is_papers {
+        return texts_at(y, "depend")
+    }
+    var out: List<String> = []
+    let server = (y.get("dependencies") ?? Yaml.Null).get("server") ?? Yaml.Null
+    if let Map(all) = server {
+        for (key, about) in all {
+            if let Str(name) = key {
+                if (about.get("required") ?? Yaml.Null).as_bool() ?? true {
+                    out.push(name.copy())
+                }
+            }
+        }
+    }
+    return out
 }
 
 /// The context plugin `number`'s bootstrapper had, or null if it failed.
 pub fn context_of(vm: mut Vm, number: i32) -> Ref {
-    let holder = vm.single(BOOTSTRAPS)
-    let all = vm.peek_r(holder, 0)
-    if all == NULL {
-        return NULL
-    }
-    for o in listed(vm, all) {
+    for o in contexts(mut vm) {
         if vm.peek_i(o, 2) == number and vm.peek_i(o, FAILED) == 0 {
             return o
         }
@@ -92,19 +146,41 @@ pub fn bootstrapper(vm: Vm, context: Ref) -> Ref {
     return vm.peek_r(context, BOOTSTRAPPER)
 }
 
-/// The default one makes the main class, as Paper does where there's no bootstrapper.
+/// The default one makes the main class.
 //@ io/papermc/paper/plugin/bootstrap/PluginBootstrap.createPlugin(Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)Lorg/bukkit/plugin/java/JavaPlugin;
 pub fn create_main(vm: mut Vm, _this: Ref, context: Ref) -> Ref ! Thrown {
     let number = try vm.get_i(context, 2)
     let make = vm.make_main else return try left_out<Ref>(mut vm, "the plugin's main class")
-    return try make(mut vm, number)
+    match make(mut vm, number) {
+        ok(made) => {
+            if made == NULL {
+                let name = try vm.text(vm.peek_r(vm.peek_r(context, PLUGIN_DESCRIPTION), MAIN))
+                fail vm.raise(NO_SUCH_METHOD_EXCEPTION, "{name}.<init>()")
+            }
+            return made
+        },
+        err(e) => {
+            let why = vm.caught(e)
+            let tried = vm.new_object(INVOCATION_TARGET_EXCEPTION)
+            init_both(mut vm, tried, NULL, why)
+            fail Thrown.Ex(tried)
+        },
+    }
 }
 
-/// The same for a main class that has no constructor that takes nothing.
-pub fn no_constructor(vm: mut Vm, number: i32) -> Ref ! Thrown {
-    let about = try description_in(mut vm, number)
-    let name = try vm.text(vm.peek_r(about, MAIN))
-    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No public constructor for class '{name}'")
+/// Looks at what a bootstrapper gave for its plugin.
+pub fn provided(vm: mut Vm, context: Ref, made: Ref) -> Ref ! Thrown {
+    if made == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"Object.getClass()\" because \"plugin\" is null")
+    }
+    let about = vm.peek_r(context, PLUGIN_DESCRIPTION)
+    let main_class = try vm.text(vm.peek_r(about, MAIN))
+    let class = vm.class_name(vm.class_at(made))
+    if class != main_class {
+        let (shown, name) = names(vm, context)
+        vm.host.log("INFO", "[{shown}] Bootstrap of plugin {name} provided a plugin instance of class {class} which does not match the plugin declared main class")
+    }
+    return made
 }
 
 //@ io/papermc/paper/plugin/bootstrap/PluginProviderContext.getConfiguration()Lio/papermc/paper/plugin/configuration/PluginMeta;
