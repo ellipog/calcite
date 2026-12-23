@@ -11084,9 +11084,10 @@ pub struct Network {
     // once the player's connection is back among the others, `kill_deferred` (CAL-412).
     heart_kills: List<(usize, (i64, i64), i32)> = List<(usize, (i64, i64), i32)>()
     // The creakings of hearts broken in an owner's turn that another owner held, by level, UUID
-    // and what killed them, none where they tear down, in the order broken, done once no owner's
-    // turn runs, `split_creakings_done` (CAL-2624).
-    split_creakings: List<(usize, (i64, i64), Damage?)> = List<(usize, (i64, i64), Damage?)>()
+    // and what killed them, none where they tear down, with what caused that and what dealt it as
+    // the heart broke, `blamed_in`, in the order broken, done once no owner's turn runs,
+    // `split_creakings_done` (CAL-2624).
+    split_creakings: List<(usize, (i64, i64), Damage?, (LootEntity?, LootEntity?))> = List<(usize, (i64, i64), Damage?, (LootEntity?, LootEntity?))>()
     // The end crystals broken in an owner's turn while another owner held their level's dragon, by
     // level, the dragon's UUID, whether the dragon was healed by the crystal and the player to
     // blame as it broke, and the crystal, in the order broken, heard once no owner's turn runs,
@@ -56486,7 +56487,7 @@ impl Network {
             },
             Dropped.HeartBlown(u, source) => {
                 // A heart's creaking dead of the explosion that hit it (CAL-412).
-                self.kill_creaking(d, u, source)
+                self.kill_creaking(d, u, source, (none, none))
                 return none
             },
             Dropped.HeartGone(u) => {
@@ -72839,7 +72840,7 @@ impl Network {
         }
         if let source = dealt {
             self.death_event_client = client
-            self.kill_creaking(d, u, source)
+            self.kill_creaking(d, u, source, (none, none))
             self.death_event_client = previous
         }
     }
@@ -72858,7 +72859,9 @@ impl Network {
 
     // Whether the creaking `id` of the level `d` is another owner's while an owner's turn runs,
     // which only its owner changes, so its heart's `removeProtector` of `source`, or its tear down
-    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624).
+    // where that's none, waits for no owner's turn to run, `split_creakings` (CAL-2624). What the
+    // source blames is kept as it's now: a blast's TNT is gone by then, and a player who lit it may
+    // have left the level (CAL-3116).
     fn split_creaking(mut self, d: usize, id: i32, source: Damage?) -> bool {
         var remote = false
         var u: (i64, i64)? = none
@@ -72870,9 +72873,23 @@ impl Network {
             }
         }
         if let uuid = u {
-            self.split_creakings.push((d, uuid, source))
+            var seen: (LootEntity?, LootEntity?) = (none, none)
+            if let s = source {
+                let es = self.take_entities(d)
+                seen = self.blamed_in(es, d, s)
+                self.put_entities(d, es)
+            }
+            self.split_creakings.push((d, uuid, source, seen))
         }
         return remote
+    }
+
+    // What caused `source` and what dealt it, as loot conditions see them now, the level `d`'s
+    // entities `es` in hand: a blast's TNT, gone by now, among them, and what dealt it none where
+    // that's what caused it (CAL-2644).
+    fn blamed_in(mut self, es: LevelEntities, d: usize, source: Damage) -> (LootEntity?, LootEntity?) {
+        let cause = self.looted_in(es, d, source.cause)
+        return (cause, if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none })
     }
 
     // The creakings of hearts broken in an owner's turn that another owner held, `split_creakings`,
@@ -72888,9 +72905,9 @@ impl Network {
         let waiting = self.split_creakings.copy()
         self.split_creakings.clear()
         var levels = List<usize>()
-        for (d, u, source) in waiting {
+        for (d, u, source, seen) in waiting {
             if let s = source {
-                self.kill_creaking(d, u, s)
+                self.kill_creaking(d, u, s, seen.copy())
             } else if let id = self.creaking_of(d, u) {
                 self.tear_down_creaking(d, id)
             }
@@ -72907,17 +72924,19 @@ impl Network {
     // (CAL-412): what it blames, its death, `die`, its slots' chances by the player who broke its
     // heart (CAL-883), and its twitch heard, `creakingDeathEffects`; tearing down, `setTearingDown`, and none of its health left. Its
     // death goes to its level first, as `die` sends its event before the twitch's heard. Another
-    // owner's creaking waits for no owner's turn to run (CAL-2624).
-    fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage) {
+    // owner's creaking waits for no owner's turn to run (CAL-2624), with what the source blames as
+    // it was then in `seen`, each looked for again where it wasn't found then (CAL-3116).
+    fn kill_creaking(mut self, d: usize, u: (i64, i64), source: Damage, seen: own (LootEntity?, LootEntity?)) {
         let id = self.creaking_of(d, u) else return
         if self.split_creaking(d, id, some(source)) {
             return
         }
         var es = self.take_entities(d)
-        // What caused it and what dealt it, a blast's TNT gone by now among them, as `die(source)`
-        // has them for its loot and its killer's `killing_blow` (CAL-2644).
-        let attacker = self.looted_in(es, d, source.cause)
-        let dealt_by = if source.direct != source.cause { self.looted_in(es, d, source.direct) } else { none }
+        // What caused it and what dealt it, as `die(source)` has them for its loot and its killer's
+        // `killing_blow` (CAL-2644).
+        let (caused, dealt) = self.blamed_in(es, d, source)
+        let (caused_then, dealt_then) = seen
+        let (attacker, dealt_by) = (caused_then ?? caused, dealt_then ?? dealt)
         let lf = self.living_facts.take() else {
             self.put_entities(d, es)
             return
@@ -73026,7 +73045,7 @@ impl Network {
             if let lf = self.living_facts {
                 source = some(Damage.of(lf.damage, "explosion"))
             }
-            self.kill_creaking(d, u, source ?? panic("no living facts"))
+            self.kill_creaking(d, u, source ?? panic("no living facts"), (none, none))
         } else if let torn = self.creaking_of(d, u) {
             self.tear_down_creaking(d, torn)
         }
