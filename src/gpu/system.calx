@@ -1,0 +1,100 @@
+/// What the graphics card's process asks of Windows itself, and where it takes Windows' libraries
+/// from: the system's folder and nowhere else (D2619).
+module gpu.system
+
+import std.c.{CLibrary}
+import std.env.{os}
+
+/// Opens the system's own `name`, by its full path in the system's folder, or gives none where it
+/// isn't there. Asked for by its name alone, Windows would look beside the server first.
+pub fn system_library(name: str) -> CLibrary? {
+    if os() != "windows" {
+        return none
+    }
+    let folder = system_folder() ?? { return none }
+    return match unsafe { CLibrary.open("{folder}\\{name}") } {
+        ok(lib) => some(lib),
+        err(_) => none,
+    }
+}
+
+// Every Windows program has kernel32 loaded before it starts, so its name finds that one.
+fn kernel() -> CLibrary? {
+    if os() != "windows" {
+        return none
+    }
+    return match unsafe { CLibrary.open("kernel32.dll") } {
+        ok(lib) => some(lib),
+        err(_) => none,
+    }
+}
+
+// The system's folder, such as C:\Windows\System32, whose name is plain ASCII.
+fn system_folder() -> String? {
+    let lib = kernel() ?? { return none }
+    if not lib.has("GetSystemDirectoryA") {
+        return none
+    }
+    var name: List<u8> = [0u8; 512]
+    let n = unsafe {
+        let ask = lib.symbol("GetSystemDirectoryA").to_fn<extern "C" fn(*u8, u32) -> u32>()
+        ask(name.as_mut_ptr(), 512u32)
+    }
+    if n == 0 or n >= 512 {
+        return none
+    }
+    name.truncate(usize(n))
+    return String.from_utf8(name)
+}
+
+/// Has this process look for no library in the folder it's started from, nor in the server's before
+/// the system's, as for those a driver needs in turn. And it shows no window if a driver crashes
+/// it: nobody may be there to close one.
+pub fn keep_to_the_system() {
+    let lib = kernel() ?? { return }
+    unsafe {
+        if lib.has("SetDllDirectoryW") {
+            let none_but: List<u16> = [0u16]
+            _ = (lib.symbol("SetDllDirectoryW").to_fn<extern "C" fn(*const u16) -> i32>())(none_but.as_ptr())
+        }
+        if lib.has("SetProcessMitigationPolicy") {
+            // ProcessImageLoadPolicy, with PreferSystem32Images.
+            let prefer: List<u32> = [4u32]
+            _ = (lib.symbol("SetProcessMitigationPolicy").to_fn<extern "C" fn(i32, *const u32, usize) -> i32>())(10i32, prefer.as_ptr(), 4usize)
+        }
+        if lib.has("SetErrorMode") {
+            // SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX and SEM_NOOPENFILEERRORBOX.
+            _ = (lib.symbol("SetErrorMode").to_fn<extern "C" fn(u32) -> u32>())(0x8003u32)
+        }
+    }
+}
+
+/// Has the calling thread, or its whole process, go ahead of the workers on Windows when it's
+/// woken: it does next to nothing each time, but the card stands idle till it has, and with a
+/// worker for every processor it would wait its turn. Elsewhere one that mostly sleeps goes first
+/// as it is.
+pub fn prompt(process: bool) {
+    let lib = kernel() ?? { return }
+    let current = if process { "GetCurrentProcess" } else { "GetCurrentThread" }
+    let set = if process { "SetPriorityClass" } else { "SetThreadPriority" }
+    // ABOVE_NORMAL_PRIORITY_CLASS and THREAD_PRIORITY_ABOVE_NORMAL.
+    let above = if process { 0x8000 } else { 1 }
+    if lib.has(current) and lib.has(set) {
+        unsafe {
+            let this = lib.symbol(current).to_fn<extern "C" fn() -> usize>()
+            let to = lib.symbol(set).to_fn<extern "C" fn(usize, i32) -> i32>()
+            _ = to(this(), above)
+        }
+    }
+}
+
+/// Windows rounds a wait up to its timer's tick, 15.6 ms unless a process asks for finer.
+pub fn fine_timer() {
+    let lib = system_library("winmm.dll") ?? { return }
+    if lib.has("timeBeginPeriod") {
+        unsafe {
+            let f = lib.symbol("timeBeginPeriod").to_fn<extern "C" fn(u32) -> u32>()
+            _ = f(1u32)
+        }
+    }
+}

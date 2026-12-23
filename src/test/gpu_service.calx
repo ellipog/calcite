@@ -1,13 +1,17 @@
 /// Checks `gpu.service` with a stand-in for the graphics card's process, which needs no card: this
 /// test's own program, started as the helper is. One that never reads what it's sent doesn't hold
-/// the service up, one that refuses turns the card off with its reason, and one that's started
-/// again after it ended has its first chunks checked anew, however many the one before had right
+/// the service up, one that refuses turns the card off with its reason, one of another build isn't
+/// spoken to, one that sends nonsense is given up on, and one that's started again after it ended
+/// has its first chunks checked anew, however many the one before had right. A card that's wrong in
+/// one dimension is off in every other, its process there ended and what it gave last not used. One
+/// that gives two answers for a chunk is off everywhere too, but what it gave before is right
 /// (D2619).
 module test.gpu_service
 
-import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY}
-import gpu.plan.{Pass, Plan, put_count, put_text, put_u32, u32_of}
-import gpu.service.{CHECKED_FIRST, Card, Standing, Ticket, start_card}
+import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY, this_build}
+import gpu.plan.{Pass, Plan, Reader, put_count, put_fault, put_text, put_u32, u32_of}
+import gpu.service.{CHECKED_FIRST, Card, Standing, Ticket, Verdict, start_card}
+import server.i18n.{CardFault, Locale}
 import std.env.{args}
 import std.io.{flush, read_exact, write}
 import std.process.{current_exe}
@@ -47,19 +51,39 @@ pub fn stand_in(how: String) {
     if how == "deaf" {
         loop { unsafe { sleep(100000000) } }
     }
-    say(SAY_HERE, text(""))
+    var build = List<u8>()
+    put_text(mut build, if how == "older" { String("another build") } else { this_build() })
+    say(SAY_HERE, build)
     let head = next(8) ?? { return }
     _ = next(usize(u32_of(head, 4))) ?? { return }
     if how == "refuses" {
-        say(SAY_FAILED, text("it's only a stand-in"))
+        var why = List<u8>()
+        put_fault(mut why, CardFault.NoDoubles("a stand-in"))
+        say(SAY_FAILED, why)
         return
+    }
+    if how == "babbles" {
+        // More than any answer is, and nothing after it.
+        var out = List<u8>()
+        put_u32(mut out, MARK)
+        put_u32(mut out, SAY_READY)
+        put_u32(mut out, 0xFFFFFFFFu32)
+        write(out)
+        flush()
+        loop { unsafe { sleep(100000000) } }
     }
     say(SAY_READY, text("a stand-in"))
     var done: usize = 0
-    while done < LIFE {
+    while done < LIFE or how == "stays" {
         let asked = next(16) ?? { return }
         let n = usize(u32_of(asked, 8))
         let spots = next(n * 8) ?? { return }
+        if how == "wavers" and done > 0 {
+            var why = List<u8>()
+            put_fault(mut why, CardFault.TwoAnswers)
+            say(SAY_FAILED, why)
+            return
+        }
         var body = List<u8>()
         put_u32(mut body, u32_of(asked, 4))
         put_u32(mut body, 100u32)
@@ -86,7 +110,17 @@ fn until<F: Fn() -> bool>(what: str, ready: F) {
 }
 
 fn start(how: str) -> Card {
-    return start_card(plan(), current_exe(), String(how), Shared(Standing.new()))
+    return start_in(how, Shared(Verdict.new()))
+}
+
+fn start_in(how: str, verdict: own Shared<Verdict>) -> Card {
+    return start_card(plan(), current_exe(), String(how), Shared(Standing.new(verdict)))
+}
+
+// The next thing the card has to say, in English.
+fn line(card: mut Card, what: str) -> String {
+    let said = card.says() ?? panic("nothing said of {what}")
+    return said.words(Locale.En)
 }
 
 fn ask(card: mut Card, from: i32, n: i32) -> List<Shared<Ticket>> {
@@ -116,9 +150,83 @@ fn refuses() {
     let asked = ask(mut card, 0, 1)
     until("a refusal", || standing.value.off())
     until("its line", || standing.value.held() == 0)
-    let line = card.says() ?? panic("nothing said of a refusal")
-    assert(line.contains("it's only a stand-in"), line)
+    let said = line(mut card, "a refusal")
+    assert(said.contains("a stand-in has no double precision"), said)
     assert(not asked[0].value.take(), "a value from a card that refused")
+    assert(not standing.value.found_wrong() and standing.value.wrong_at() == none, "a refusal is no wrong answer")
+}
+
+fn of_another_build() {
+    var card = start("older")
+    let standing = card.standing.copy()
+    _ = ask(mut card, 0, 1)
+    until("another build given up", || standing.value.off() and standing.value.held() == 0)
+    let said = line(mut card, "another build")
+    assert(said.contains("has been replaced"), said)
+}
+
+fn babbles() {
+    var card = start("babbles")
+    let standing = card.standing.copy()
+    _ = ask(mut card, 0, 1)
+    until("nonsense given up", || standing.value.held() == 0)
+    let said = line(mut card, "nonsense")
+    assert(said.contains("isn't an answer"), said)
+    assert(not standing.value.running() and not standing.value.off(), "one bad answer is for good")
+}
+
+fn wrong_in_one() {
+    let verdict = Shared(Verdict.new())
+    var here = start_in("stays", verdict.copy())
+    var there = start_in("stays", verdict.copy())
+    let one = here.standing.copy()
+    let other = there.standing.copy()
+    let asked = ask(mut here, 7, 1)
+    let left = ask(mut there, 9, 1)
+    until("a chunk in each", || asked[0].value.ready() and left[0].value.ready())
+    assert(other.value.running() and not other.value.off(), "the other dimension's card is off before it's wrong")
+    one.value.count_checked(asked[0].value, false)
+    assert(one.value.off() and other.value.off(), "a card that's wrong is still used somewhere")
+    assert(one.value.wrong_at() == some((7, -7)) and other.value.wrong_at() == none, "the wrong chunk isn't told of where it is")
+    // Nothing's asked of either: each ends its process of itself.
+    until("both processes ended", || not one.value.running() and not other.value.running())
+    let late = ask(mut there, 20, 1)
+    until("what's asked after let go", || other.value.held() == 0)
+    assert(not late[0].value.ready(), "a wrong card's still answering")
+}
+
+fn two_answers_in_one() {
+    let verdict = Shared(Verdict.new())
+    var here = start_in("wavers", verdict.copy())
+    let there = start_in("stays", verdict.copy())
+    let one = here.standing.copy()
+    let other = there.standing.copy()
+    let first = ask(mut here, 7, 1)
+    until("a chunk with one answer", || first[0].value.ready())
+    _ = line(mut here, "the card in use")
+    let second = ask(mut here, 8, 1)
+    until("the card given up", || other.value.off() and one.value.held() == 0)
+    let said = here.says() ?? panic("nothing said of two answers")
+    assert(said.warns() and said.words(Locale.En).contains("two different answers"), said.words(Locale.En))
+    assert(not second[0].value.ready(), "a chunk with two answers has one")
+    // What it gave before had one, so nobody's told to make those chunks again.
+    assert(one.value.off() and not one.value.found_wrong() and one.value.wrong_at() == none and not other.value.found_wrong(), "two answers count as a wrong chunk")
+}
+
+fn faults_come_across() {
+    for f in [CardFault.NoDriver, CardFault.NoCard, CardFault.NoneCalled("a", "b, c"), CardFault.Inexact("a"), CardFault.NoDoubles("a"), CardFault.TwoAnswers, CardFault.Other("a")] {
+        var out = List<u8>()
+        put_fault(mut out, f)
+        for loc in Locale.all() {
+            var r = Reader.new(out.copy())
+            let back = r.fault() ?? panic("{f.words(loc)} doesn't come back")
+            assert(back.words(loc) == f.words(loc), "{back.words(loc)}, not {f.words(loc)}")
+        }
+        for n in 0..out.len() {
+            var r = Reader.new(out[..n].copy())
+            assert(r.fault() == none, "a fault cut short is one")
+        }
+    }
 }
 
 fn started_again() {
@@ -156,14 +264,15 @@ fn started_again() {
     assert(helper == 2, "helper {helper} after the first ended")
     assert(u64(before) < CHECKED_FIRST and standing.value.unproven(again[0].value), "the second helper's first chunks go unchecked")
     assert(standing.value.unproven(after.value), "what a helper that ended gave is trusted")
-    // One that's right makes those before it sure, and one that's wrong turns the card off for good.
-    standing.value.count_unchecked()
+    // A chunk made with a value is told from one that wasn't, and one that's wrong turns the card
+    // off for good.
+    assert(not again[0].value.used(), "a chunk's made before it is")
+    again[0].value.use_up()
+    assert(again[0].value.used() and not again[0].value.take(), "a value's used twice")
     standing.value.count_checked(again[0].value, true)
-    assert(standing.value.unsure() == 0, "{standing.value.unsure()} chunks are unsure after one that's right")
-    standing.value.count_unchecked()
+    assert(not standing.value.off(), "a chunk that's right turns the card off")
     standing.value.count_checked(again[0].value, false)
     assert(standing.value.off() and standing.value.wrong() == 1, "a wrong chunk is let by")
-    assert(standing.value.unsure() == 1, "{standing.value.unsure()} chunks are unsure after one that's wrong")
     card.close()
     until("the end", || standing.value.held() == 0)
 }
@@ -174,8 +283,13 @@ pub fn main() {
         stand_in(a[1].copy())
         return
     }
+    faults_come_across()
     deaf()
     refuses()
+    of_another_build()
+    babbles()
+    wrong_in_one()
+    two_answers_in_one()
     started_again()
     println("ok")
 }

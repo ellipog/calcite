@@ -3,8 +3,11 @@
 /// missing, slow, busy with a game or gone only leaves more to the processor (D2619).
 module gpu.service
 
-import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY, prompt}
+import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY, TIMES, this_build}
 import gpu.plan.{Plan, Reader, put_count, put_u32, u32_of}
+import gpu.system.{prompt}
+import server.i18n.{CardFault, CardLine}
+import std.env.{os}
 import std.process.{Child, Command, ProcessError, Stdio}
 import std.thread.{Task, set_name}
 import std.time.{Instant}
@@ -36,6 +39,7 @@ pub const CHECKED_FIRST: u64 = 16
 const WAITING: u32 = 0
 const READY: u32 = 1
 const UNWANTED: u32 = 2
+const USED_UP: u32 = 3
 
 /// What's asked ahead of a chunk, and what the card gives of it once it's ready.
 pub struct Ticket {
@@ -62,11 +66,25 @@ impl Ticket {
     }
 
     pub fn ready(self) -> bool {
-        return unsafe { self.state.as_ptr().addr().to_ptr<u32>().atomic_load_acquire() } == READY
+        return self.at() == READY
     }
 
     pub fn wanted(self) -> bool {
-        return unsafe { self.state.as_ptr().addr().to_ptr<u32>().atomic_load_acquire() } == WAITING
+        return self.at() == WAITING
+    }
+
+    /// Says a chunk's made with `values`.
+    pub fn use_up(self) {
+        unsafe { self.state.as_ptr().addr().to_ptr<u32>().atomic_store_release(USED_UP) }
+    }
+
+    /// Whether a chunk was made with `values`.
+    pub fn used(self) -> bool {
+        return self.at() == USED_UP
+    }
+
+    fn at(self) -> u32 {
+        return unsafe { self.state.as_ptr().addr().to_ptr<u32>().atomic_load_acquire() }
     }
 
     /// The helper that gave the values, and how many chunks it gave before.
@@ -98,16 +116,50 @@ const RUNNING: usize = 8
 const HELPER: usize = 9
 const PASSED: usize = 10
 const HELD: usize = 11
-const UNSURE: usize = 12
+const WRONG_AT: usize = 12
 
-/// What the service, the workers and the server know of each other, read and written at any time.
+/// Whether the graphics card has been found faulty. It's one for the whole server: a card that's
+/// faulty in one dimension isn't used in another.
+pub struct Verdict {
+    // Whether it's faulty, and whether that was a wrong value, which chunks may have been made with
+    // before.
+    cells: List<u32>
+}
+
+impl Verdict {
+    pub fn new() -> Verdict {
+        return Verdict { cells: [0u32, 0u32] }
+    }
+
+    fn faulty(self) -> bool {
+        return unsafe { self.cells.as_ptr().addr().to_ptr<u32>().atomic_load_acquire() } != 0
+    }
+
+    fn wrong(self) -> bool {
+        return unsafe { self.cells.as_ptr().addr().to_ptr<u32>().add(1).atomic_load_acquire() } != 0
+    }
+
+    fn fall(self, wrong: bool) {
+        unsafe {
+            let cells = self.cells.as_ptr().addr().to_ptr<u32>()
+            if wrong {
+                cells.add(1).atomic_store_release(1u32)
+            }
+            cells.atomic_store_release(1u32)
+        }
+    }
+}
+
+/// What the service, the workers and the server know of each other in a dimension, read and
+/// written at any time.
 pub struct Standing {
     cells: List<u64>
+    verdict: Shared<Verdict>
 }
 
 impl Standing {
-    pub fn new() -> Standing {
-        return Standing { cells: [0u64; 16] }
+    pub fn new(verdict: own Shared<Verdict>) -> Standing {
+        return Standing { cells: [0u64; 16], verdict: verdict }
     }
 
     fn get(self, at: usize) -> u64 {
@@ -122,9 +174,9 @@ impl Standing {
         return unsafe { self.cells.as_ptr().addr().to_ptr<u64>().add(at).atomic_fetch_add_relaxed(v) }
     }
 
-    /// Whether the card's been given up on.
+    /// Whether the card's been given up on, here or for being faulty anywhere.
     pub fn off(self) -> bool {
-        return self.get(OFF) != 0
+        return self.get(OFF) != 0 or self.verdict.value.faulty()
     }
 
     pub fn turn_off(self) {
@@ -152,29 +204,34 @@ impl Standing {
         return u64(before) < CHECKED_FIRST or u64(helper) != self.get(HELPER) or self.get(PASSED) < CHECKED_FIRST
     }
 
-    /// Counts a chunk whose values were compared with the processor's, and gives the card up if
-    /// they weren't the same.
+    /// Counts a chunk whose values were compared with the processor's, and gives the card up in
+    /// every dimension if they weren't the same.
     pub fn count_checked(self, ticket: Ticket, same: bool) {
         _ = self.add(CHECKED, 1u64)
         if not same {
+            self.set(WRONG_AT, (u64(u32.wrap(ticket.z)) << 32) | u64(u32.wrap(ticket.x)))
             _ = self.add(WRONG, 1u64)
-            self.turn_off()
+            self.verdict.value.fall(true)
             return
         }
-        self.set(UNSURE, 0u64)
         if u64(ticket.given_by().0) == self.get(HELPER) {
             _ = self.add(PASSED, 1u64)
         }
     }
 
-    /// Counts a chunk made with values nothing compared.
-    pub fn count_unchecked(self) {
-        _ = self.add(UNSURE, 1u64)
+    /// Whether the card's been wrong, here or in another dimension, so that what it gave before may
+    /// be too. It isn't where the card gave two answers for a chunk: the others had one.
+    pub fn found_wrong(self) -> bool {
+        return self.verdict.value.wrong()
     }
 
-    /// How many chunks were made with values nothing compared since the last that were right.
-    pub fn unsure(self) -> u64 {
-        return self.get(UNSURE)
+    /// The chunk of this dimension the card was wrong about, if it was, once it's `off`.
+    pub fn wrong_at(self) -> (i32, i32)? {
+        if self.get(WRONG) == 0 {
+            return none
+        }
+        let at = self.get(WRONG_AT)
+        return some((i32.wrap(at), i32.wrap(at >> 32)))
     }
 
     // A helper's ready: what it gives is to be checked anew.
@@ -227,22 +284,29 @@ pub enum CardUse {
     Always
 }
 
-/// The card's part in making a dimension's chunks.
-pub struct CardSetup {
+/// How the server uses the graphics card, in all its dimensions.
+pub struct CardSettings {
     pub use: CardUse
     /// Part of the name of the card to use, `gpu-worldgen-device`, or empty for the best.
     pub device: String = String()
     /// The server's own file, which is run again as the helper.
     pub program: String
-    /// One chunk in this many has what the card gave for it worked out here as well.
-    pub check_every: u64 = 64
+    pub verdict: Shared<Verdict>
+}
+
+/// The card's part in making a dimension's chunks.
+pub struct CardSetup {
+    pub settings: CardSettings
     pub standing: Shared<Standing>
 }
+
+/// One chunk in this many has what the card gave for it worked out by the processor as well.
+pub const CHECK_EVERY: u64 = 16
 
 /// The server's end of the service: what it asks through and hears from.
 pub struct Card {
     asks: Sender<Shared<Ticket>>?
-    lines: Receiver<String>
+    lines: Receiver<CardLine>
     pub standing: Shared<Standing>
 }
 
@@ -260,7 +324,7 @@ impl Card {
     }
 
     /// The next thing it has to say to the server's log.
-    pub fn says(mut self) -> String? {
+    pub fn says(mut self) -> CardLine? {
         return self.lines.next()
     }
 }
@@ -270,7 +334,7 @@ impl Card {
 /// request, and the service ends once the `Card` is gone.
 pub fn start_card(plan: own Plan, program: String, want: String, standing: own Shared<Standing>) -> Card {
     let asks = Receiver<Shared<Ticket>>()
-    let lines = Receiver<String>()
+    let lines = Receiver<CardLine>()
     let sender = asks.sender()
     _ = unsafe { Thread.spawn(Service { plan: plan, program: program.copy(), want: want.copy(), asks: asks, says: lines.sender(), standing: standing.copy() }) }
     return Card { asks: some(sender), lines: lines, standing: standing }
@@ -281,7 +345,7 @@ struct Service {
     program: String
     want: String
     asks: Receiver<Shared<Ticket>>
-    says: Sender<String>
+    says: Sender<CardLine>
     standing: Shared<Standing>
 }
 
@@ -353,14 +417,14 @@ impl Task for Service {
                     match launch(program, want) {
                         ok(up) => up,
                         err(e) => {
-                            says.send("GPU chunk generation is off: {e}. Chunks are generated on the CPU.")
+                            says.send(CardLine.Off(e))
                             standing.value.turn_off()
                             continue
                         },
                     }
                 },
             }
-            var wrong: String? = none
+            var wrong: CardFault? = none
             if h.ready {
                 while wrong == none and h.sent.len() < AT_ONCE and not queue.is_empty() {
                     // The last asked for are needed the latest: a card that can't do them all does
@@ -387,7 +451,7 @@ impl Task for Service {
                         put_u32(mut out, u32.wrap(t.value.z))
                     }
                     if let err(e) = h.child.write(out) {
-                        wrong = some("it stopped listening ({e})")
+                        wrong = some(CardFault.Deaf("{e}"))
                     }
                     h.sent.push(Sent { number: h.next, tickets: batch, at: unsafe { Instant.now() } })
                     h.next = h.next.wrapping_add(1u32)
@@ -418,22 +482,26 @@ impl Task for Service {
                         Heard.Here => {
                             // It's reading, so this doesn't wait for one that never would.
                             if let err(e) = send_plan(h, plan) {
-                                wrong = some("it stopped listening ({e})")
+                                wrong = some(CardFault.Deaf("{e}"))
                                 break
                             }
                         },
-                        Heard.Ready(about) => says.send("GPU chunk generation is using {about}"),
+                        Heard.Ready(about) => says.send(CardLine.Using(about)),
                         Heard.Done(n, us) => {
                             if us > 0 {
                                 let aim = if standing.value.get(BULK) != 0 { BULK_US } else { LIVE_US }
-                                slice = (usize(aim) * n / usize(us)).max(1).min(plan.most)
+                                slice = (usize(aim) * usize(TIMES) * n / usize(us)).max(1).min(plan.most)
                                 together = (usize(TOGETHER_US) * n / usize(us)).max(1).min(plan.most)
                             }
                         },
                         Heard.Refused(e) => {
                             // It won't be otherwise next time.
-                            says.send("GPU chunk generation is off: {e}. Chunks are generated on the CPU.")
+                            let faulty = if let CardFault.TwoAnswers = e { true } else { false }
+                            says.send(CardLine.Off(e))
                             standing.value.turn_off()
+                            if faulty {
+                                standing.value.verdict.value.fall(false)
+                            }
                             break
                         },
                         Heard.Wrong(e) => {
@@ -447,15 +515,15 @@ impl Task for Service {
                     continue
                 }
                 if wrong == none and h.child.ended() {
-                    wrong = some("its process ended")
+                    wrong = some(CardFault.Ended)
                 }
             }
             if wrong == none {
                 let now = unsafe { Instant.now() }
                 if not h.ready and now.nanos_since(h.started) > START_MS * 1000000 {
-                    wrong = some("it took too long to start")
+                    wrong = some(CardFault.Slow)
                 } else if h.ready and not h.sent.is_empty() and now.nanos_since(h.sent[0].at) > ANSWER_MS * 1000000 {
-                    wrong = some("it stopped answering")
+                    wrong = some(CardFault.Silent)
                 }
             }
             if let e = wrong {
@@ -464,7 +532,7 @@ impl Task for Service {
                 standing.value.let_go(queue.len())
                 queue.clear()
                 if not ended {
-                    says.send("GPU chunk generation is off: the graphics card's process went wrong ({e}) and can't be ended, as when its driver hangs. Chunks are generated on the CPU.")
+                    says.send(CardLine.Stuck(e))
                     standing.value.turn_off()
                     continue
                 }
@@ -473,10 +541,10 @@ impl Task for Service {
                 before_failure = done
                 hold_until = some(unsafe { Instant.now() })
                 if failures >= MOST_FAILURES {
-                    says.send("GPU chunk generation is off: the graphics card's process went wrong {failures} times in a row, last as {e}. Chunks are generated on the CPU.")
+                    says.send(CardLine.GaveUp(failures, e))
                     standing.value.turn_off()
                 } else {
-                    says.send("The graphics card's process went wrong ({e}). Its chunks are generated on the CPU and it's tried again soon.")
+                    says.send(CardLine.Again(e))
                 }
                 continue
             }
@@ -500,10 +568,14 @@ fn wanted_of(queue: List<Shared<Ticket>>) -> List<Shared<Ticket>> {
     return out
 }
 
-fn launch(program: String, want: String) -> Helper ! String {
-    let child = match Command.new(program.copy()).arg(String("--internal-gpu")).arg(want.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Null).ends_with_this().spawn() {
+// The helper is this program, not what has been put at its path since, where the system can say so;
+// where it can't, `hear` compares what they were built from. It's in a process group of its own, so
+// Ctrl+C in the server's terminal is the server's alone, and it ends when the server does.
+fn launch(program: String, want: String) -> Helper ! CardFault {
+    let me = if os() == "linux" { String("/proc/self/exe") } else { program.copy() }
+    let child = match Command.new(me).arg(String("--internal-gpu")).arg(want.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Null).own_group().ends_with_this().spawn() {
         ok(c) => c,
-        err(e) => fail "its process can't be started ({e})",
+        err(e) => fail CardFault.Other("{e}"),
     }
     return Helper { child: child, started: unsafe { Instant.now() } }
 }
@@ -549,8 +621,8 @@ enum Heard {
     Ready(String)
     Done(usize, u32)
     /// Why the card won't do.
-    Refused(String)
-    Wrong(String)
+    Refused(CardFault)
+    Wrong(CardFault)
 }
 
 // The next whole message of what's come.
@@ -561,7 +633,7 @@ fn hear(h: mut Helper, per: usize, standing: Standing) -> Heard {
     let kind = u32_of(h.got, 4)
     let len = usize(u32_of(h.got, 8))
     if u32_of(h.got, 0) != MARK or (kind == SAY_DONE and (h.sent.is_empty() or len != 8 + per * h.sent[0].tickets.len())) or (kind != SAY_DONE and len > 65536) {
-        return Heard.Wrong(String("it answered with something else"))
+        return Heard.Wrong(CardFault.Garbled)
     }
     if h.got.len() < 12 + len {
         return Heard.Nothing
@@ -569,7 +641,7 @@ fn hear(h: mut Helper, per: usize, standing: Standing) -> Heard {
     if kind == SAY_DONE {
         let sent = h.sent.remove(0)
         if u32_of(h.got, 12) != sent.number {
-            return Heard.Wrong(String("it answered with something else"))
+            return Heard.Wrong(CardFault.Garbled)
         }
         let us = u32_of(h.got, 16)
         let helper = u32.wrap(standing.get(HELPER))
@@ -583,9 +655,20 @@ fn hear(h: mut Helper, per: usize, standing: Standing) -> Heard {
         return Heard.Done(sent.tickets.len(), us)
     }
     var reader = Reader.new(h.got[12..12 + len].copy())
-    let text = reader.text()
     h.got = h.got[12 + len..].copy()
+    if kind == SAY_FAILED {
+        return match reader.fault() ?? CardFault.Garbled {
+            // What the driver says may pass, as when a game has all the card's memory.
+            CardFault.Other(why) => Heard.Wrong(CardFault.Other(why)),
+            CardFault.Garbled => Heard.Wrong(CardFault.Garbled),
+            why => Heard.Refused(why),
+        }
+    }
+    let text = reader.text()
     if kind == SAY_HERE and not h.here {
+        if text != this_build() {
+            return Heard.Refused(CardFault.Replaced)
+        }
         h.here = true
         return Heard.Here
     }
@@ -594,9 +677,5 @@ fn hear(h: mut Helper, per: usize, standing: Standing) -> Heard {
         standing.start_helper()
         return Heard.Ready(text)
     }
-    if kind == SAY_FAILED {
-        // Before it was ready, that's how this system is; after, the card gave up on its work.
-        return if h.ready { Heard.Wrong(text) } else { Heard.Refused(text) }
-    }
-    return Heard.Wrong(String("it answered with something else"))
+    return Heard.Wrong(CardFault.Garbled)
 }

@@ -3,11 +3,16 @@
 /// process it's in with it, and that's never the server (D2619).
 module gpu.opencl
 
+import gpu.system.{system_library}
 import std.c.{CLibrary}
 import std.env.{os}
 
 const DEVICE_TYPE_GPU: u64 = 4
 const DEVICE_SINGLE_FP: u32 = 0x101B
+const DEVICE_DOUBLE_FP: u32 = 0x1032
+const DEVICE_AVAILABLE: u32 = 0x1027
+const DEVICE_COMPILER: u32 = 0x1028
+const DEVICE_PROFILE: u32 = 0x102E
 const DEVICE_MEMORY: u32 = 0x101F
 const DEVICE_UNIFIED: u32 = 0x1035
 const DEVICE_NAME: u32 = 0x102B
@@ -26,6 +31,8 @@ const PROFILE_END: u32 = 0x1283
 /// What a device's single precision must do for its results to be the CPU's: denormals, rounding
 /// to nearest, infinities and NaNs, and division rounded as IEEE 754 says.
 const FP_NEEDED: u64 = 1 | 2 | 4 | 128
+/// And its double precision, which divides as IEEE 754 says wherever there is one.
+const DOUBLE_NEEDED: u64 = 1 | 2 | 4
 
 /// A graphics card, as its driver describes it.
 pub struct Device {
@@ -57,6 +64,7 @@ struct Calls {
     read: extern "C" fn(usize, usize, u32, usize, usize, *u8, u32, *const u8, *u8) -> i32
     write: extern "C" fn(usize, usize, u32, usize, usize, *const u8, u32, *const u8, *u8) -> i32
     flush: extern "C" fn(usize) -> i32
+    wait: extern "C" fn(u32, *const u8) -> i32
     event_info: extern "C" fn(usize, u32, usize, *u8, *u8) -> i32
     profile: extern "C" fn(usize, u32, usize, *u8, *u8) -> i32
     release_event: extern "C" fn(usize) -> i32
@@ -75,33 +83,32 @@ pub struct Card {
     queue: usize
 }
 
-fn library_names() -> List<str> {
-    return match os() {
-        "windows" => ["OpenCL.dll"],
-        "macos" => [],
-        _ => ["libOpenCL.so.1", "libOpenCL.so"],
+// The system's OpenCL. On Windows it's the one in the system's folder and no other: a file of that
+// name beside the server, or in the folder it's started from, is anyone's.
+fn system_opencl() -> CLibrary? {
+    if os() == "windows" {
+        return system_library("OpenCL.dll")
     }
+    if os() == "macos" {
+        return none
+    }
+    for name in ["libOpenCL.so.1", "libOpenCL.so"] {
+        if let ok(lib) = unsafe { CLibrary.open(String(name)) } {
+            return some(lib)
+        }
+    }
+    return none
 }
 
-/// Opens the system's OpenCL, or says why there's none.
-pub fn open_driver() -> OpenCl ! String {
-    var why = String("this system has no OpenCL")
-    for name in library_names() {
-        let lib = match unsafe { CLibrary.open(String(name)) } {
-            ok(l) => l,
-            err(e) => {
-                why = e
-                continue
-            },
+/// Opens the system's OpenCL, or gives none where it has none that will do.
+pub fn open_driver() -> OpenCl? {
+    let lib = system_opencl() else return none
+    for needed in ["clGetPlatformIDs", "clGetDeviceIDs", "clGetDeviceInfo", "clCreateContext", "clCreateCommandQueue", "clCreateProgramWithSource", "clBuildProgram", "clGetProgramBuildInfo", "clCreateKernel", "clCreateBuffer", "clSetKernelArg", "clEnqueueNDRangeKernel", "clEnqueueReadBuffer", "clEnqueueWriteBuffer", "clFlush", "clWaitForEvents", "clGetEventInfo", "clGetEventProfilingInfo", "clReleaseEvent"] {
+        if not lib.has(String(needed)) {
+            return none
         }
-        for needed in ["clGetPlatformIDs", "clGetDeviceIDs", "clGetDeviceInfo", "clCreateContext", "clCreateCommandQueue", "clCreateProgramWithSource", "clBuildProgram", "clGetProgramBuildInfo", "clCreateKernel", "clCreateBuffer", "clSetKernelArg", "clEnqueueNDRangeKernel", "clEnqueueReadBuffer", "clEnqueueWriteBuffer", "clFlush", "clGetEventInfo", "clGetEventProfilingInfo", "clReleaseEvent"] {
-            if not lib.has(String(needed)) {
-                fail "{name} has no {needed}"
-            }
-        }
-        return OpenCl { calls: unsafe { bind(lib) } }
     }
-    fail why
+    return some(OpenCl { calls: unsafe { bind(lib) } })
 }
 
 unsafe fn bind(lib: CLibrary) -> Calls {
@@ -122,6 +129,7 @@ unsafe fn bind(lib: CLibrary) -> Calls {
             read: lib.symbol("clEnqueueReadBuffer").to_fn<extern "C" fn(usize, usize, u32, usize, usize, *u8, u32, *const u8, *u8) -> i32>(),
             write: lib.symbol("clEnqueueWriteBuffer").to_fn<extern "C" fn(usize, usize, u32, usize, usize, *const u8, u32, *const u8, *u8) -> i32>(),
             flush: lib.symbol("clFlush").to_fn<extern "C" fn(usize) -> i32>(),
+            wait: lib.symbol("clWaitForEvents").to_fn<extern "C" fn(u32, *const u8) -> i32>(),
             event_info: lib.symbol("clGetEventInfo").to_fn<extern "C" fn(usize, u32, usize, *u8, *u8) -> i32>(),
             profile: lib.symbol("clGetEventProfilingInfo").to_fn<extern "C" fn(usize, u32, usize, *u8, *u8) -> i32>(),
             release_event: lib.symbol("clReleaseEvent").to_fn<extern "C" fn(usize) -> i32>(),
@@ -182,6 +190,12 @@ impl OpenCl {
         return if b.len() >= 8 { u64_at(b, 0) } else if b.len() >= 4 { u64(u32_at(b, 0)) } else { 0u64 }
     }
 
+    // Whether the driver says the device calculates as a processor does, and can be used at all:
+    // the embedded profile rounds otherwise.
+    fn says_exact(self, device: usize) -> bool {
+        return (self.number(device, DEVICE_SINGLE_FP) & FP_NEEDED) == FP_NEEDED and self.number(device, DEVICE_LITTLE) != 0 and self.number(device, DEVICE_AVAILABLE) != 0 and self.number(device, DEVICE_COMPILER) != 0 and self.text(device, DEVICE_PROFILE) == "FULL_PROFILE"
+    }
+
     /// The graphics cards there are, those of their own memory first and then those with the most.
     pub fn devices(self) -> List<Device> {
         var out = List<Device>()
@@ -207,8 +221,8 @@ impl OpenCl {
                     driver: self.text(id, DRIVER_VERSION),
                     memory: self.number(id, DEVICE_MEMORY),
                     unified: self.number(id, DEVICE_UNIFIED) != 0,
-                    doubles: self.text(id, DEVICE_EXTENSIONS).contains("cl_khr_fp64"),
-                    exact: (self.number(id, DEVICE_SINGLE_FP) & FP_NEEDED) == FP_NEEDED and self.number(id, DEVICE_LITTLE) != 0,
+                    doubles: self.text(id, DEVICE_EXTENSIONS).contains("cl_khr_fp64") and (self.number(id, DEVICE_DOUBLE_FP) & DOUBLE_NEEDED) == DOUBLE_NEEDED,
+                    exact: self.says_exact(id),
                 })
             }
         }
@@ -340,6 +354,14 @@ impl Card {
             fail "the graphics card gave up on its work with OpenCL error {s}"
         }
         return s == 0
+    }
+
+    /// Waits for `event`, which `done` said is: what it wrote is only sure to be there for whoever
+    /// has waited for it.
+    pub fn settle(self, event: usize) ! String {
+        var of = List<u8>()
+        put_u64(mut of, u64(event))
+        try check(unsafe { (self.calls.wait)(1u32, of.as_ptr()) }, "clWaitForEvents")
     }
 
     /// How long the card spent from the first of `events` starting to the last ending, in nanoseconds.
