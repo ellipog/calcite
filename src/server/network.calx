@@ -101,7 +101,7 @@ import plugin.host.{LentLive, LiveAct, LiveAnswer}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND}
 import plugin.host.{Fare, PacketFx}
 import plugin.live_recipes.{LiveRecipes, RecipeOp}
-import world.plugin_asks.{ItemMove, MovePlace, MoveSaid, WorkAsk, WorkSaid, ask_bit}
+import world.plugin_asks.{BLOCK_ASKS, ItemMove, MovePlace, MoveSaid, WorkAsk, WorkSaid, ask_bit}
 import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
@@ -215,8 +215,8 @@ import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
-import server.plugin_blocks.{block_items, block_look, break_naturally, tick_fluid_there, tick_there, use_bone_meal}
-import server.plugin_worlds.{chunk_part, world_part}
+import server.plugin_blocks.{block_items, block_look, break_naturally, hold_lid, tick_fluid_there, tick_there, use_bone_meal}
+import server.plugin_worlds.{chunk_layer, chunk_part, world_part}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
@@ -469,6 +469,7 @@ import plugin.abi_v1.{EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_SHEAR, EVENT_ENTIT
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
+import plugin.abi_v1.{EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
@@ -549,6 +550,12 @@ fn trim_system_malloc() {
 /// With anti-xray's `near`, how many columns of sections near a player they're owed are looked up
 /// a tick, nearest first: a join's or a teleport's 7 by 7 all at once (D2490).
 const REVEAL_COLUMNS: i32 = 64
+
+// What changes the weather, as the event of it says.
+const WEATHER_ITSELF: i32 = 0
+const WEATHER_SLEEP: i32 = 1
+const WEATHER_PLUGIN: i32 = 2
+const WEATHER_COMMAND: i32 = 3
 /// How many ticks a column waits for its chunk's packet's encoding to tell what it sent as
 /// another, before it's found on the tick thread (D2490).
 const REVEAL_WAIT: i32 = 20
@@ -3577,10 +3584,26 @@ impl LentChunks for ChunkLoads {
         return found
     }
 
-    fn chunk_part(self, dim: usize, cx: i32, cz: i32) -> JavaHashMap<String, Tag>? {
+    fn chunk_part(self, dim: usize, cx: i32, cz: i32, part: String) -> JavaHashMap<String, Tag>? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = network.value.plugin_chunk_part(dim, ChunkPos { x: cx, z: cz }, part)
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn chunk_layer(self, dim: usize, cx: i32, cz: i32, layer: u32, over: List<(i32, i32, i32, u32)>) -> List<u8>? {
         let cell: [u64; 1] = [self.at]
         let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let found = if dim < network.value.levels.len() { some(chunk_part(network.value.levels[dim], ChunkPos { x: cx, z: cz })) } else { none }
+        let found = if dim < network.value.levels.len() { chunk_layer(network.value.levels[dim], ChunkPos { x: cx, z: cz }, layer, over) } else { none }
+        unsafe { _ = network.into_ptr() }
+        return found
+    }
+
+    fn outline(self, state: u32, x: i32, z: i32) -> List<f64>? {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let found = network.value.plugin_outline(state, x, z)
         unsafe { _ = network.into_ptr() }
         return found
     }
@@ -4304,9 +4327,16 @@ fn dispatch_work(dr: mut Driver, c: RuleCaller, here: u64, what: WorkAsk, pos: B
         WorkAsk.FurnaceStart => dispatch_in_level(mut dr, c, here, EVENT_FURNACE_START, pos, sent),
         WorkAsk.FurnaceSmelt => dispatch_in_level(mut dr, c, here, EVENT_FURNACE_SMELT, pos, sent),
         WorkAsk.BrewFuel => dispatch_in_level(mut dr, c, here, EVENT_BREW_FUEL, pos, sent),
+        WorkAsk.BlockIgnite => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_IGNITE, pos, sent),
+        WorkAsk.BlockBurn => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_BURN, pos, sent),
+        WorkAsk.BlockSpread => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_SPREAD, pos, sent),
+        WorkAsk.BlockForm => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_FORM, pos, sent),
+        WorkAsk.BlockFade => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_FADE, pos, sent),
+        WorkAsk.BlockGrow => dispatch_in_level(mut dr, c, here, EVENT_BLOCK_GROW, pos, sent),
+        WorkAsk.FluidFlow => dispatch_in_level(mut dr, c, here, EVENT_FLUID_FLOW, pos, sent),
     }
     let outcome = said else return WorkSaid { fields: asked }
-    for name in ["burn_time", "consume", "ticks", "result", "power"] {
+    for name in ["burn_time", "consume", "ticks", "result", "power", "state"] {
         if not outcome.changed(name) { continue }
         if let now = outcome.field(name) { asked.insert(String(name), now.copy()) }
     }
@@ -4468,6 +4498,8 @@ fn dispatch_chunk_event(host: mut PluginHost, frame: ChunkEventFrame, here: u64,
     if not host.listens(event) or host.bindings.service_ctx != 0 { return }
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    fields.insert(String("x"), Tag.Int(pos.x))
+    fields.insert(String("z"), Tag.Int(pos.z))
     if let fresh = generated { fields.insert(String("generated"), Tag.Byte(if fresh { 1 } else { 0 })) }
     let ok(input) = frame_event(fields) else return
     let client = host.client
@@ -20205,6 +20237,7 @@ impl Network {
             not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty() or d.host.has_loading_mail()
         } else { false }
         if has_terrain_requests { self.settle_terrain_requests() }
+        self.settle_plugin_chunks()
         if self.handshakes_waiting { self.resume_handshakes(now) }
         self.cut_world_opens()
         self.settle_plugin_terrain()
@@ -20845,7 +20878,7 @@ impl Network {
 
     fn plugins_block_regional_weather(self, d: usize) -> bool {
         let driver = self.driver.value else return false
-        if self.levels[d].rule_claims.on or self.levels[d].physics_events or self.levels[d].wire_power_events or self.levels[d].queue.waiting() {
+        if self.levels[d].rule_claims.on or self.levels[d].physics_events or self.levels[d].wire_power_events or (self.levels[d].work_asks & BLOCK_ASKS) != 0u32 or self.levels[d].queue.waiting() {
             return true
         }
         return driver.host.blocks_regional_weather()
@@ -38042,6 +38075,42 @@ impl Network {
         return there
     }
 
+    // The part `part` of a chunk, as `chunk_look` has it (CAL-2839).
+    fn plugin_chunk_part(mut self, dim: usize, pos: ChunkPos, part: String) -> JavaHashMap<String, Tag>? {
+        if dim >= self.levels.len() { return none }
+        if part == "viewers" {
+            var players = List<i64>()
+            for slot in self.connections {
+                let cell = slot else continue
+                let c = cell.value else continue
+                if c.player.dim == dim and c.player.sender.has(pos) { players.push(i64.wrap(plugin_player(c))) }
+            }
+            var seen = JavaHashMap<String, Tag>()
+            seen.insert(String("players"), Tag.LongArray(players))
+            return some(seen)
+        }
+        var fields = chunk_part(self.levels[dim], pos, part) else return none
+        if part == "state" {
+            let made = self.levels[dim].full(pos) or self.levels[dim].saved_full(pos)
+            fields.insert(String("generated"), Tag.Byte(if made { 1 } else { 0 }))
+        }
+        return some(fields)
+    }
+
+    // The boxes a state is outlined with, six numbers each, as `block_outline` has them (CAL-2839).
+    fn plugin_outline(mut self, state: u32, x: i32, z: i32) -> List<f64>? {
+        if self.levels.is_empty() { return none }
+        let env = self.levels[0].shared_env() else return none
+        let f = env.value.facts.copy()
+        if state >= f.codec.total() { return none }
+        if self.movement == none { self.movement = some(MovementStates.new(f)) }
+        let m = self.movement.take() else return none
+        var out = List<f64>()
+        for b in m.outline_boxes(f, state, x, z) { out.extend([b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z]) }
+        self.movement = some(m)
+        return some(out)
+    }
+
     // What a feature would set at `pos` of world `dim`, for a plugin's call to set it itself
     // (CAL-2839).
     fn plugin_feature(mut self, dim: usize, pos: PluginBlockPos, feature: String) -> (bool, List<(PluginBlockPos, u32)>)? {
@@ -39390,10 +39459,13 @@ impl Network {
         for (what, event) in [(WorkAsk.FurnaceBurn, EVENT_FURNACE_BURN), (WorkAsk.FurnaceStart, EVENT_FURNACE_START), (WorkAsk.FurnaceSmelt, EVENT_FURNACE_SMELT), (WorkAsk.BrewFuel, EVENT_BREW_FUEL)] {
             if self.plugins_listen(event) { works |= ask_bit(what) }
         }
+        for (what, event) in [(WorkAsk.BlockIgnite, EVENT_BLOCK_IGNITE), (WorkAsk.BlockBurn, EVENT_BLOCK_BURN), (WorkAsk.BlockSpread, EVENT_BLOCK_SPREAD), (WorkAsk.BlockForm, EVENT_BLOCK_FORM), (WorkAsk.BlockFade, EVENT_BLOCK_FADE), (WorkAsk.BlockGrow, EVENT_BLOCK_GROW), (WorkAsk.FluidFlow, EVENT_FLUID_FLOW)] {
+            if self.plugins_listen(event) { works |= ask_bit(what) }
+        }
         for level in mut self.levels {
             level.item_moves = moves
             level.item_pickups = pickups
-            level.work_asks = works
+            level.set_work_asks(works)
         }
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
         if let driver = self.driver.value {
@@ -43758,12 +43830,18 @@ impl Network {
         return self.world.dims.any(|d| not d.inactive and d.weather_override != none)
     }
 
-    fn choose_weather(mut self, d: usize, old: Weather, proposed: Weather, timed_clear: bool = false) -> Weather? {
+    // What plugins leave of the weather of the world `d` going from `old` to `proposed`. `by` is what
+    // changes it: the weather itself, a night slept through, a plugin or a command, as the event
+    // numbers them from 0.
+    fn choose_weather(mut self, d: usize, old: Weather, proposed: Weather, by: i32, timed_clear: bool = false) -> Weather? {
         if (old.raining == proposed.raining and old.thundering == proposed.thundering) or not self.plugins_listen(EVENT_WEATHER_CHANGE) { return some(proposed) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
         fields.insert(String("raining"), Tag.Byte(if proposed.raining { 1 } else { 0 }))
         fields.insert(String("thundering"), Tag.Byte(if proposed.thundering { 1 } else { 0 }))
+        fields.insert(String("was_raining"), Tag.Byte(if old.raining { 1 } else { 0 }))
+        fields.insert(String("was_thundering"), Tag.Byte(if old.thundering { 1 } else { 0 }))
+        fields.insert(String("cause"), Tag.Int(by))
         let ok(input) = frame_event(fields) else return some(proposed)
         let worlds = Shared(self.plugin_worlds())
         let whole = self.lend_whole()
@@ -43800,7 +43878,7 @@ impl Network {
             var proposed = old
             proposed.advance_cycle(mut random)
             self.levels[d].give_back_random(random)
-            let weather = if let accepted = self.choose_weather(d, old, proposed) { accepted } else {
+            let weather = if let accepted = self.choose_weather(d, old, proposed, WEATHER_ITSELF) { accepted } else {
                 proposed.raining = old.raining
                 proposed.thundering = old.thundering
                 proposed
@@ -43850,7 +43928,7 @@ impl Network {
                     let old = self.world.dims[d].weather_override ?? self.world.weather
                     var weather = old
                     weather.set_parameters(if kind == 0 { ticks } else { 0 }, if kind != 0 { ticks } else { 0 }, kind != 0, kind == 2)
-                    if let accepted = self.choose_weather(d, old, weather, timed_clear: kind == 0) {
+                    if let accepted = self.choose_weather(d, old, weather, WEATHER_PLUGIN, timed_clear: kind == 0) {
                         self.world.dims[d].weather_override = some(accepted)
                     }
                 },
@@ -43859,7 +43937,7 @@ impl Network {
                     var weather = old
                     weather.set_parameters(sky.clear ?? old.clear_weather_time, sky.rain ?? old.rain_time, sky.raining ?? old.raining, sky.thundering ?? old.thundering)
                     weather.thunder_time = sky.thunder ?? old.thunder_time
-                    if let accepted = self.choose_weather(d, old, weather) {
+                    if let accepted = self.choose_weather(d, old, weather, WEATHER_PLUGIN) {
                         self.world.dims[d].weather_override = some(accepted)
                     }
                 },
@@ -43879,8 +43957,33 @@ impl Network {
                         self.levels[d].dispatch()
                     }
                 },
+                WorldChange.Ticket(x, z, on, owner) => self.levels[d].hold_for_plugin(ChunkPos { x: x, z: z }, owner, on),
+                WorldChange.Load(x, z) => self.levels[d].load_for_plugin(ChunkPos { x: x, z: z }),
+                WorldChange.Inhabited(x, z, ticks) => self.levels[d].set_inhabited(ChunkPos { x: x, z: z }, ticks),
+                WorldChange.Resend(x, z) => {
+                    let pos = ChunkPos { x: x, z: z }
+                    for i in 0..self.connections.len() {
+                        if let cell = mut self.connections[i] {
+                            if let c = mut cell.value {
+                                if c.player.dim == d { c.player.sender.send_one_again(pos) }
+                            }
+                        }
+                    }
+                },
+                WorldChange.Save => _ = self.save_all(true, false),
             }
         }
+    }
+
+    // The chunks plugins asked for without waiting let go once they've been there a while, and the
+    // tickets of plugins that no longer run (CAL-2839).
+    fn settle_plugin_chunks(mut self) {
+        if not self.levels.any(|l| not l.plugin_tickets.is_empty() or not l.plugin_loads.is_empty()) { return }
+        var running = Set<String>()
+        if let driver = self.driver.value {
+            for p in driver.host.plugins { if p.enabled { running.insert(p.manifest.id.copy()) } }
+        }
+        for d in 0..self.levels.len() { self.levels[d].settle_plugin_chunks(running) }
     }
 
     // The border's edge as a plugin sets it, each part where it's told, as `worldborder damage` and
@@ -45729,6 +45832,7 @@ impl Network {
 
             BlockDeed.Meal(face) => use_bone_meal(mut self.levels[d], x, y, z, face),
             BlockDeed.Tick => tick_there(mut self.levels[d], x, y, z),
+            BlockDeed.Lid(open) => hold_lid(mut self.levels[d], x, y, z, open),
             BlockDeed.FluidTick => tick_fluid_there(mut self.levels[d], x, y, z),
             BlockDeed.RandomTick => {
                 if let ticks = self.world.random_ticks.take() {
@@ -80723,7 +80827,7 @@ impl Network {
 
     // What the rays of `e` reached, `pending`, less what guards and plugins keep: the air stays, as
     // fire may take to it. `none` where a plugin cancelled the whole explosion. The power a plugin
-    // changed is returned for the rays to be traced again with.
+    // changed is returned for the rays to be traced again with, and how much of the drops it keeps.
     fn screen_blast(mut self, d: usize, f: Facts, e: Explosion, cause: ChangeCause, pending: mut ExpPending, ask: bool) -> f32? {
         // Air breaks into nothing, so only fire would tell the difference.
         if pending.all_air and not ask and (not e.fire or self.levels[d].guards_idle(cause.kind)) { return some(e.radius) }
@@ -108154,7 +108258,7 @@ impl Network {
             let old = self.world.dims[d].weather_override ?? self.world.weather
             var weather = old
             weather.reset()
-            if let accepted = self.choose_weather(d, old, weather) {
+            if let accepted = self.choose_weather(d, old, weather, WEATHER_SLEEP) {
                 if self.world.dims[d].weather_override != none {
                     self.world.dims[d].weather_override = some(accepted)
                     self.world.dims[d].border.dirty = true
@@ -143021,7 +143125,7 @@ impl Network {
             WeatherKind.Thunder => weather.set_parameters(0, ticks, true, true),
         }
         let overworld_at = self.world.dimension_of(overworld()) ?? 0
-        let accepted = self.choose_weather(overworld_at, old, weather, timed_clear: kind == WeatherKind.Clear) else fail Failure.alone(Component.translatable("command.failed", []))
+        let accepted = self.choose_weather(overworld_at, old, weather, WEATHER_COMMAND, timed_clear: kind == WeatherKind.Clear) else fail Failure.alone(Component.translatable("command.failed", []))
         self.world.weather = accepted
         let name = if accepted.thundering { "thunder" } else if accepted.raining { "rain" } else { "clear" }
         self.success(source, Component.translatable("commands.weather.set.{name}", []), true)

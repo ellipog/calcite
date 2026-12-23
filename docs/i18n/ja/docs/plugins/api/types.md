@@ -79,6 +79,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `motion_blocking` | 4 | 移動を遮る、または流体を含む最も高いブロック。 |
 | `motion_blocking_no_leaves` | 5 | `motion_blocking` と同じだが、葉を除く。 |
 
+### ChunkLayer
+
+`chunk_layer` がチャンクから読み取るもの。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `biomes` | 0 | バイオーム。 |
+| `sky_light` | 1 | 空からの光。 |
+| `block_light` | 2 | ブロックからの光。 |
+| `blocks` | 3 | ブロック。 |
+
 ### BlockMirror
 
 選択したブロックを回転前に反転する方向。
@@ -766,7 +777,7 @@ Java の `UUID` と同じく、UUID を 2 つの半分で表したもの。 16 �
 | `temperature` | `f32` | 32 | その場所の気温。高いほど下がります。 |
 | `downfall` | `f32` | 36 | バイオームの湿度。 |
 | `stands` | `u32` | 40 | 指定した状態がそこに置けるなら 1、そうでなければ 0。 |
-| `reserved` | `u32` | 44 | ゼロ。 |
+| `working` | `u32` | 44 | ふたのあるコンテナでは、開いているプレイヤーの数。プラグインが開けたままにしている間はさらに 65536 を足します。コンジットでは、作動している間は 1。ほかのブロックでは 0。 |
 
 ### StageInfo
 

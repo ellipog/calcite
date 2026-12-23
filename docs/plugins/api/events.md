@@ -549,6 +549,8 @@ A chunk loaded into the region.
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | The chunk. |
 | `generated` | `bool` | no | Whether it was generated just now. |
+| `x` | `i32` | no | Its X, in chunks. Hosts from 1.21 on send it. Optional. |
+| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.21 on send it. Optional. |
 
 ## chunk_unload
 
@@ -562,6 +564,8 @@ A chunk is about to unload.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `chunk` | [`handle:chunk`](README.md#handles) | no | The chunk. |
+| `x` | `i32` | no | Its X, in chunks. Hosts from 1.21 on send it. Optional. |
+| `z` | `i32` | no | Its Z, in chunks. Hosts from 1.21 on send it. Optional. |
 
 ## block_physics
 
@@ -623,6 +627,9 @@ A world's weather is changing.
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `raining` | `bool` | yes | Whether it rains. |
 | `thundering` | `bool` | yes | Whether it thunders. |
+| `was_raining` | `bool` | no | Whether it rained before. Hosts from 1.21 on send it. Optional. |
+| `was_thundering` | `bool` | no | Whether it thundered before. Hosts from 1.21 on send it. Optional. |
+| `cause` | `i32` | no | What changes it: 0 for the weather itself, 1 for a night slept through, 2 for a plugin and 3 for a command. Hosts from 1.21 on send it. Optional. |
 
 ## tick_start
 
@@ -1813,3 +1820,134 @@ A player is picking an offer in a merchant's menu, which moves the payment in fr
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `info` | `nbt` | no | What `menu_info` says of the menu. |
 | `index` | `i32` | no | The offer's place, from 0. It can be one there isn't. |
+
+## block_ignite
+
+Fire is about to be lit where there was none. What a plugin or a command puts there doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 150 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_burn
+
+Fire is about to burn a block away.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 151 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_spread
+
+A block is about to spread to another place, as fire, grass and mushrooms do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 152 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_form
+
+A block is about to form: snow and ice in the cold, stone where lava and water meet, concrete, older copper, and what a snow golem or frost walker leaves.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 153 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_fade
+
+A block is about to melt, die, dry out or go out: ice and snow, grass, coral, farmland, leaves and fire.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 154 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## block_grow
+
+A plant is about to grow a stage or a block. Trees and what else grows many blocks at once don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 155 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## fluid_flow
+
+Water or lava is about to flow from one block to the next.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 156 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that changes. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `cause` | `i32` | no | What does it, as `world_guards_set` numbers causes. |
+| `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+| `from` | `block_pos` | no | The block it comes from, if any. Optional. |

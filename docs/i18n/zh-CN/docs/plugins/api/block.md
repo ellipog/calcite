@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
-| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`break` 用物品 `tool`（可省略）破坏方块，并留下它所含的流体：`drop` 为 1 时按该工具掉落物品，`effect` 为 1 时有粒子和声音，`experience` 为 1 时掉落经验。`meal` 对 `face` 面使用骨粉：0 下、1 上、2 北、3 南、4 西、5 东。`tick`、`random_tick` 和 `fluid_tick` 使其进行一次刻。`data` 用 `data` 中的全部数据替换方块实体现有的数据。`event` 在该处显示世界事件 `event`，并以 `data` 或音乐唱片 `record` 的曲目作为其数据。`biome` 把它设为注册表条目为 `biome` 的生物群系。 |
+| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`break` 用物品 `tool`（可省略）破坏方块，并留下它所含的流体：`drop` 为 1 时按该工具掉落物品，`effect` 为 1 时有粒子和声音，`experience` 为 1 时掉落经验。`meal` 对 `face` 面使用骨粉：0 下、1 上、2 北、3 南、4 西、5 东。`tick`、`random_tick` 和 `fluid_tick` 使其进行一次刻。`data` 用 `data` 中的全部数据替换方块实体现有的数据。`event` 在该处显示世界事件 `event`，并以 `data` 或音乐唱片 `record` 的曲目作为其数据。`biome` 把它设为注册表条目为 `biome` 的生物群系。`lid` 在 `open` 为 1 时使箱子、木桶或潜影盒的盖子保持打开，如同又有一名玩家打开了它，为 0 时则放开。 |
 
 成功时返回 0。
 
@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | 一个 NBT compound：`tool` 是用来破坏的物品，`entity` 是破坏者的句柄，`data` 是方块实体的数据。均可省略；若该方块就在那里，数据即为那里现有的数据。 |
 
 结果： `bytes`. 一个 NBT compound，其 `items` 为物品。
+
+## block_outline
+
+方块状态的轮廓，即注视它的玩家所看到的样子。会碰撞的部分在 `block_facts` 中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 状态。 |
+| `x` | `i32` | 方块的 X，它会使某些植物偏移。 |
+| `z` | `i32` | 方块的 Z。 |
+
+结果： `bytes`. 方块内每个箱体的最低角和最高角，每个箱体六个小端 `f64`。

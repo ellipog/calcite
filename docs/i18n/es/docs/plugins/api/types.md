@@ -79,6 +79,17 @@ Los tipos de mapas de altura del juego original.
 | `motion_blocking` | 4 | El bloque más alto que impide el movimiento o contiene un fluido. |
 | `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sin contar las hojas. |
 
+### ChunkLayer
+
+Lo que `chunk_layer` lee de un chunk.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `biomes` | 0 | Sus biomas. |
+| `sky_light` | 1 | Su luz del cielo. |
+| `block_light` | 2 | Su luz de los bloques. |
+| `blocks` | 3 | Sus bloques. |
+
 ### BlockMirror
 
 La dirección en la que se refleja una selección de bloques antes de girarla.
@@ -766,7 +777,7 @@ Cómo es un bloque donde está, aparte de su estado. 48 bytes, con alineación d
 | `temperature` | `f32` | 32 | La temperatura que hace ahí, que baja con la altura. |
 | `downfall` | `f32` | 36 | Lo húmedo que es el bioma. |
 | `stands` | `u32` | 40 | 1 si el estado por el que se pregunta puede quedarse ahí; si no, 0. |
-| `reserved` | `u32` | 44 | Cero. |
+| `working` | `u32` | 44 | Para un contenedor con tapa, cuántos jugadores lo tienen abierto, y 65536 más mientras un plugin lo mantiene abierto. Para un canalizador, 1 mientras está activo. 0 para cualquier otro bloque. |
 
 ### StageInfo
 

@@ -1,0 +1,411 @@
+/// Checks the events of what blocks do by themselves (CAL-2839) on a live server, natively and on
+/// Wasmtime: fire that's lit, burns, spreads and goes out, crops that grow, grass that spreads and dies,
+/// leaves that decay, ice that melts, and water that flows and makes obsidian of lava. Each happens in
+/// three places: in one the plugin only looks, in one it cancels, and in one it names another block
+/// instead. What a command does by itself fires none of them. Then the fields an explosion, a change of
+/// the weather and a chunk that loads have since 1.21.
+module test.plugin_block_events
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+// What it does with a change goes by the block two below: red concrete cancels, blue concrete makes
+// it gold, and anything else leaves it be.
+const WATCHER: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "watcher", api: "1.21")
+pub struct Watcher {
+    ignite: Ignite
+    burn: Burn
+    spread: Spread
+    form: Form
+    fade: Fade
+    grow: Grow
+    flow: Flow
+    blast: Blast
+    weather: Weather
+    arrive: Arrive
+}
+
+fn seen(ctx: RegionCtx, what: str, given: Event) ! AbiError {
+    var e = given.copy()
+    let bad = AbiError { code: -1 }
+    let world = World { raw: e.get<u64>("world") ?? 0 }
+    let at = e.get<BlockPos>("pos") else fail bad
+    let was = e.get<u32>("was") else fail bad
+    let cause = e.get<i32>("cause") else fail bad
+    let source = e.get<String>("source") else fail bad
+    // The block hasn't changed yet.
+    if (try ctx.block_get(world, at)) != was { fail bad }
+    let becomes = e.get<u32>("state")
+    let to = if let s = becomes { try ctx.block_state_name(s) } else { String("-") }
+    let from = if let f = e.get<BlockPos>("from") { "{f.x - at.x},{f.y - at.y},{f.z - at.z}" } else { String("nowhere") }
+    let who = if e.fields.contains("actor") { "somebody" } else { "nobody" }
+    try ctx.log(LOG_LEVEL_INFO, "{what} {at.x},{at.y},{at.z} {try ctx.block_state_name(was)} > {to} by {cause} {source} {who} from {from}")
+    let mark = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: at.x, y: at.y - 2, z: at.z }))
+    if mark == "minecraft:red_concrete" { try Event.cancel(ctx, true) }
+    if mark == "minecraft:blue_concrete" and becomes != none {
+        try e.set(ctx, "state", try ctx.block_state_resolve("minecraft:gold_block"))
+    }
+}
+
+@on("block_ignite")
+pub fn ignite(ctx: RegionCtx, e: Event) ! AbiError { try seen(ctx, "ignite", e) }
+
+@on("block_burn")
+pub fn burn(ctx: RegionCtx, e: Event) ! AbiError { try seen(ctx, "burn", e) }
+
+@on("block_spread")
+pub fn spread(ctx: RegionCtx, e: Event) ! AbiError { try seen(ctx, "spread", e) }
+
+@on("block_form")
+pub fn form(ctx: RegionCtx, e: Event) ! AbiError { try seen(ctx, "form", e) }
+
+@on("block_fade")
+pub fn fade(ctx: RegionCtx, e: Event) ! AbiError { try seen(ctx, "fade", e) }
+
+@on("block_grow")
+pub fn grow(ctx: RegionCtx, e: Event) ! AbiError { try seen(ctx, "grow", e) }
+
+@on("fluid_flow")
+pub fn flow(ctx: RegionCtx, e: Event) ! AbiError { try seen(ctx, "flow", e) }
+
+@on("explosion_blocks")
+pub fn blast(ctx: RegionCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let bad = AbiError { code: -1 }
+    let effect = e.get<String>("effect") else fail bad
+    let kept = e.get<f32>("yield") else fail bad
+    try ctx.log(LOG_LEVEL_INFO, "blast effect {effect} yield {kept} by {e.fields.contains("uuid")}")
+    try e.set(ctx, "yield", 0f32)
+}
+
+@on("weather_change")
+pub fn weather(ctx: GlobalCtx, e: Event) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let was = e.get<bool>("was_raining") else fail bad
+    let thundered = e.get<bool>("was_thundering") else fail bad
+    let cause = e.get<i32>("cause") else fail bad
+    try ctx.log(LOG_LEVEL_INFO, "weather {was} {thundered} > {e.get<bool>("raining") ?? false} {e.get<bool>("thundering") ?? false} by {cause}")
+}
+
+@on("chunk_load")
+pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let x = e.get<i32>("x") else fail bad
+    let z = e.get<i32>("z") else fail bad
+    if x == 60 { try ctx.log(LOG_LEVEL_INFO, "arrive {x} {z}") }
+}
+"#
+
+// The X each of the three places starts at.
+const LEFT: i32 = 4
+const STOPPED: i32 = 36
+const GOLDEN: i32 = 68
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("watcher")] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Adds what the plugin said since the last time to `lines`.
+fn listen(rig: mut Rig, lines: mut List<String>) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+}
+
+fn holds(rig: mut Rig, x: i32, y: i32, z: i32, block: str) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} minecraft:{block}").contains("Test passed")
+}
+
+fn expect(rig: mut Rig, x: i32, y: i32, z: i32, block: str, why_not: str) {
+    if holds(mut rig, x, y, z, block) { return }
+    var lines: List<String> = []
+    listen(mut rig, mut lines)
+    panic("{x} {y} {z} isn't {block}: {why_not}\n{lines.join("\n")}")
+}
+
+// Ticks till the plugin has said something with each of `parts` in it, and gives that line.
+fn heard(rig: mut Rig, lines: mut List<String>, parts: List<String>, most: i32) -> String {
+    var i = 0
+    while i < most {
+        listen(mut rig, mut lines)
+        for line in lines {
+            if parts.all(|p| line.contains(p)) { return line.copy() }
+        }
+        rig.tick_n(5)
+        i += 5
+    }
+    let said = lines.filter(|l| l.starts_with(parts[0]))
+    panic("nothing said of {parts.join(" ")} in {most} ticks, only {said.len()}:\n{said[..said.len().min(40)].copy().join("\n")}")
+}
+
+fn mark(rig: mut Rig, x: i32, y: i32, z: i32) {
+    if x >= GOLDEN { rig.console("setblock {x} {y - 2} {z} minecraft:blue_concrete") }
+    else if x >= STOPPED { rig.console("setblock {x} {y - 2} {z} minecraft:red_concrete") }
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    var lines: List<String> = []
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule advance_weather false", "gamerule random_tick_speed 0", "time set noon"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode creative Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    by_ticks(mut rig, mut lines)
+    by_player(mut rig, steve, mut lines)
+    by_chance(mut rig, mut lines)
+    others(mut rig, mut lines)
+
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: fire, water, crops, grass, leaves and ice told of, stopped and changed")
+}
+
+// What a block asked for a tick does: water, lava, and fire that goes out and that burns.
+fn by_ticks(rig: mut Rig, lines: mut List<String>) {
+    for x in [LEFT, STOPPED, GOLDEN] {
+        // A pit of two, with water in one.
+        if x != GOLDEN {
+            rig.console("fill {x} -60 3 {x + 3} -60 5 minecraft:stone")
+            rig.console("setblock {x + 2} -60 4 minecraft:air")
+            mark(mut rig, x + 2, -60, 4)
+            rig.console("setblock {x + 1} -60 4 minecraft:water")
+        }
+        // A pit of three, with water at one end and lava at the other.
+        rig.console("fill {x} -60 9 {x + 4} -60 11 minecraft:stone")
+        rig.console("setblock {x + 2} -60 10 minecraft:air")
+        mark(mut rig, x + 3, -60, 10)
+        rig.console("setblock {x + 3} -60 10 minecraft:lava")
+        rig.console("setblock {x + 1} -60 10 minecraft:water")
+        // An old fire with nothing to burn.
+        mark(mut rig, x + 1, -60, 16)
+        rig.console("setblock {x + 1} -60 16 minecraft:fire[age=15]")
+        // A fire that stays, in grass. In the last place the grass stays too, and what's lit beside it turns to gold.
+        rig.console("setblock {x + 3} -61 24 minecraft:netherrack")
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            if x != LEFT { rig.console("setblock {x + 3 + dx} -62 {24 + dz} minecraft:red_concrete") }
+            rig.console("setblock {x + 3 + dx} -60 {24 + dz} minecraft:short_grass")
+        }
+        if x == GOLDEN {
+            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] { mark(mut rig, x + 3 + dx, -60, 24 + dz) }
+        }
+        rig.console("setblock {x + 3} -60 24 minecraft:fire")
+    }
+
+    let went = heard(mut rig, mut lines, ["flow {LEFT + 2},-60,4 ", String("from -1,0,0")], 40)
+    check(went.contains("minecraft:air > - by 13  nobody "), went)
+    _ = heard(mut rig, mut lines, ["flow {STOPPED + 2},-60,4 "], 40)
+    for x in [LEFT, STOPPED, GOLDEN] {
+        let made = heard(mut rig, mut lines, ["form {x + 3},-60,10 "], 40)
+        check(made.contains("minecraft:lava[level=0] > minecraft:obsidian by 15 "), made)
+    }
+    rig.tick_n(10)
+    expect(mut rig, LEFT + 2, -60, 4, "water", "water the plugin let flow didn't")
+    expect(mut rig, STOPPED + 2, -60, 4, "air", "water the plugin stopped flowed")
+    expect(mut rig, LEFT + 3, -60, 10, "obsidian", "lava met water")
+    expect(mut rig, STOPPED + 3, -60, 10, "lava", "the plugin stopped the obsidian")
+    expect(mut rig, GOLDEN + 3, -60, 10, "gold_block", "the plugin chose gold for the obsidian")
+
+    for x in [LEFT, STOPPED, GOLDEN] {
+        let out = heard(mut rig, mut lines, ["fade {x + 1},-60,16 minecraft:fire"], 100)
+        check(out.contains(" > minecraft:air by 9 "), out)
+    }
+    rig.tick_n(2)
+    expect(mut rig, LEFT + 1, -60, 16, "air", "an old fire goes out")
+    expect(mut rig, STOPPED + 1, -60, 16, "fire", "the plugin kept the fire")
+    expect(mut rig, GOLDEN + 1, -60, 16, "gold_block", "the plugin chose gold for the fire")
+
+    let gone = heard(mut rig, mut lines, ["burn {LEFT + 3 - 1},-60,24 minecraft:short_grass > - by 10 "], 3000)
+    check(not gone.contains("nowhere") and gone.contains(" nobody "), gone)
+    _ = heard(mut rig, mut lines, ["burn {STOPPED + 3},-60,25 minecraft:short_grass"], 3000)
+    // Fire in the last place spreads to the four corners by chance: one of them is enough.
+    var corner: (i32, i32)? = none
+    for _ in 0..300 {
+        for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            if holds(mut rig, GOLDEN + 3 + dx, -60, 24 + dz, "gold_block") { corner = some((dx, dz)) }
+        }
+        if corner != none { break }
+        rig.tick_n(20)
+    }
+    let (cx, cz) = corner else panic("no fire spread into gold in 6000 ticks")
+    _ = heard(mut rig, mut lines, ["ignite {GOLDEN + 3 + cx},-60,{24 + cz} minecraft:air > minecraft:fire", String("by 9 ")], 5)
+    _ = heard(mut rig, mut lines, ["spread {GOLDEN + 3 + cx},-60,{24 + cz} minecraft:air > minecraft:fire", String("by 9 ")], 5)
+    check(not holds(mut rig, LEFT + 2, -60, 24, "short_grass"), String("the grass the plugin let burn stands"))
+    for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        expect(mut rig, STOPPED + 3 + dx, -60, 24 + dz, "short_grass", "the plugin kept it from burning")
+    }
+
+    // The commands' own fire and water.
+    for line in lines {
+        check(not line.starts_with("ignite {LEFT + 1},-60,16") and not line.starts_with("ignite {LEFT + 3},-60,24") and not line.starts_with("flow {LEFT + 1},-60,4"), "a command's change was told of: {line}")
+    }
+    for x in [LEFT, STOPPED, GOLDEN] { rig.console("fill {x} -60 16 {x + 8} -58 28 minecraft:air") }
+    rig.tick_n(5)
+}
+
+// Fire a player lights, which names them.
+fn by_player(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    rig.console(String("setblock 2 -61 -2 minecraft:stone"))
+    rig.console(String("setblock 2 -61 -4 minecraft:stone"))
+    rig.console(String("setblock 2 -62 -4 minecraft:red_concrete"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:flint_and_steel"))
+    rig.tick_n(5)
+    for (i, z) in [-2, -4].enumerate() {
+        rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -61, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: i32.wrap(i) + 1 }, State.Play))
+        let lit = heard(mut rig, mut lines, ["ignite 2,-60,{z} "], 40)
+        check(lit.contains("minecraft:air > minecraft:fire") and lit.contains(" by 1 minecraft:player somebody "), lit)
+        rig.tick_n(5)
+    }
+    expect(mut rig, 2, -60, -2, "fire", "the plugin let Steve light it")
+    expect(mut rig, 2, -60, -4, "air", "the plugin kept Steve from lighting it")
+    rig.console(String("setblock 2 -60 -2 minecraft:air"))
+}
+
+// What random ticks do.
+fn by_chance(rig: mut Rig, lines: mut List<String>) {
+    for x in [LEFT, STOPPED, GOLDEN] {
+        for (dx, dz) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)] {
+            mark(mut rig, x + dx, -60, 30 + dz)
+        }
+        rig.console("fill {x} -61 30 {x + 2} -61 32 minecraft:farmland[moisture=7]")
+        rig.console("fill {x} -60 30 {x + 2} -60 32 minecraft:wheat[age=0]")
+        // Ice by a lamp, walled in.
+        rig.console("fill {x} -60 37 {x + 2} -60 39 minecraft:stone")
+        rig.console("setblock {x + 2} -60 38 minecraft:glowstone")
+        mark(mut rig, x + 1, -60, 38)
+        rig.console("setblock {x + 1} -60 38 minecraft:ice")
+        // Dirt among grass, and grass under a stone.
+        mark(mut rig, x, -61, 44)
+        rig.console("setblock {x} -61 44 minecraft:dirt")
+        mark(mut rig, x, -61, 50)
+        rig.console("setblock {x} -60 50 minecraft:stone")
+        if x != GOLDEN {
+            mark(mut rig, x, -60, 56)
+            rig.console("setblock {x} -60 56 minecraft:oak_leaves[distance=7,persistent=false]")
+        }
+    }
+    rig.console(String("gamerule random_tick_speed 300"))
+    for x in [LEFT, STOPPED, GOLDEN] {
+        let up = heard(mut rig, mut lines, ["grow {x}", String(" minecraft:wheat[age=0] > minecraft:wheat[age=1] by 21 ")], 2000)
+        check(up.contains(",-60,3"), up)
+        let thaw = heard(mut rig, mut lines, ["fade {x + 1},-60,38 minecraft:ice > "], 2000)
+        check(thaw.contains(" > minecraft:water[level=0] by 25 "), thaw)
+        let green = heard(mut rig, mut lines, ["spread {x},-61,44 minecraft:dirt > "], 2000)
+        check(green.contains(" > minecraft:grass_block[snowy=false] by 22 ") and not green.contains("nowhere") and not green.contains("from 0,0,0"), green)
+        let dead = heard(mut rig, mut lines, ["fade {x},-61,50 minecraft:grass_block"], 2000)
+        check(dead.contains(" > minecraft:dirt by 22 ") and dead.contains("from 0,0,0"), dead)
+        if x != GOLDEN { _ = heard(mut rig, mut lines, ["fade {x},-60,56 minecraft:oak_leaves", String(" by 23 ")], 2000) }
+    }
+    rig.console(String("gamerule random_tick_speed 0"))
+    rig.tick_n(5)
+    check(not holds(mut rig, LEFT + 1, -60, 38, "ice"), String("the ice the plugin let melt is there"))
+    expect(mut rig, STOPPED + 1, -60, 38, "ice", "the plugin kept it from melting")
+    expect(mut rig, GOLDEN + 1, -60, 38, "gold_block", "the plugin chose gold for the water")
+    expect(mut rig, LEFT, -61, 44, "grass_block", "the grass spread")
+    expect(mut rig, STOPPED, -61, 44, "dirt", "the plugin kept the grass away")
+    expect(mut rig, GOLDEN, -61, 44, "gold_block", "the plugin chose gold for the grass")
+    expect(mut rig, LEFT, -61, 50, "dirt", "the grass died")
+    expect(mut rig, STOPPED, -61, 50, "grass_block", "the plugin kept the grass alive")
+    expect(mut rig, GOLDEN, -61, 50, "gold_block", "the plugin chose gold for the dirt")
+    expect(mut rig, LEFT, -60, 56, "air", "the leaves decayed")
+    expect(mut rig, STOPPED, -60, 56, "oak_leaves", "the plugin kept the leaves")
+    var golden = 0
+    for (dx, dz) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)] {
+        expect(mut rig, STOPPED + dx, -60, 30 + dz, "wheat[age=0]", "the plugin kept it from growing")
+        if holds(mut rig, GOLDEN + dx, -60, 30 + dz, "gold_block") { golden += 1 }
+    }
+    check(golden > 0, String("no wheat grew into gold"))
+}
+
+fn others(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    rig.console(String("kill @e[type=item]"))
+    rig.console(String("fill 6 -60 -22 10 -60 -18 minecraft:stone"))
+    rig.console(String("summon minecraft:tnt 8.5 -59 -19.5 \{fuse:1\}"))
+    let blew = heard(mut rig, mut lines, [String("blast ")], 40)
+    check(blew.contains("effect destroy yield 1 by true") or blew.contains("effect destroy yield 1.0 by true"), blew)
+    rig.tick_n(3)
+    expect(mut rig, 8, -60, -20, "air", "the blast broke nothing")
+    check(not answer(mut rig, "execute if entity @e[type=item]").contains("Test passed"), String("a blast the plugin left no drops of dropped something"))
+
+    rig.console(String("weather rain"))
+    _ = heard(mut rig, mut lines, [String("weather false false > true false by 3")], 40)
+    rig.console(String("weather thunder"))
+    _ = heard(mut rig, mut lines, [String("weather true false > true true by 3")], 40)
+    rig.console(String("weather clear"))
+    _ = heard(mut rig, mut lines, [String("weather true true > false false by 3")], 40)
+
+    rig.console(String("forceload add 960 -960"))
+    _ = heard(mut rig, mut lines, [String("arrive 60 -60")], 400)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BLOCK_EVENTS_DIR") {
+        exercise(dir, variable("CALCITE_BLOCK_EVENTS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_BLOCK_EVENTS_FIXTURES")
+    let publish = "CALCITE_BUILD_BLOCK_EVENTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["watcher"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), "watcher", String(WATCHER), "\"events\"", runtime == "wasm", "1.21"), String("building watcher needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_block_events").env("CALCITE_BLOCK_EVENTS_DIR", dir.copy()).env("CALCITE_BLOCK_EVENTS_RUNTIME", String(runtime)).output()!
+            check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
