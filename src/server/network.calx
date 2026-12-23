@@ -99,7 +99,7 @@ import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, mob_handle}
+import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -3518,6 +3518,7 @@ fn take_players(host: mut PluginHost) {
 // Takes back what a call in the middle of a turn or a step was lent, but the players, which the step
 // may have lent for its own calls too, `take_players`.
 fn unbind_mob_ai(host: mut PluginHost) {
+    host.bindings.whole_reads = none
     host.bindings.blocks = none
     host.bindings.levels = none
     host.bindings.in_level = false
@@ -3912,10 +3913,12 @@ impl RuleCaller {
         return levels
     }
 
-    // The players whose NBT an event's handlers in the server scope may read. None here may read an
-    // inventory, so what's been put in those doesn't matter (CAL-2911).
-    fn players(self) -> PlayersNow {
-        return PlayersNow { network: self.network, put: List<InventoryChange>(), alone: self.turn }
+    // The players as an event's handlers in the server scope read them, with what `host` has waiting for
+    // their inventories (CAL-2911).
+    fn players(self, host: PluginHost) -> PlayersNow {
+        var put = host.inventory_changes.copy()
+        put.extend(host.kept_inventory.copy())
+        return PlayersNow { network: self.network, put: put, alone: self.turn }
     }
 }
 
@@ -3970,6 +3973,22 @@ impl BlockRuleCalls for RuleCaller {
     }
 }
 
+// Lends the calls in the server scope, where a plugin has them, what a region's call can't read in the
+// events of the blocks' rules (CAL-3040): the other worlds, the entities of every world and the
+// players' inventories. No entity can be read where the level's own are out of reach, as an answer
+// without them would be wrong.
+fn lend_whole_reads(dr: mut Driver, c: RuleCaller, here: u64) {
+    if not dr.host.whole_world() { return }
+    if dr.host.bindings.players == none { dr.host.bindings.players = some(c.players(dr.host)) }
+    let network = unsafe { network_at(c.network) }
+    let count = network.value.entities.len().min(c.frame.worlds.value.len())
+    let custom = network.value.world.custom_entities.copy()
+    let away = network.value.entities_from(c.d) == 0
+    unsafe { _ = network.into_ptr() }
+    let entities = LentEntities { network: c.network, count: count, worlds: c.frame.worlds.copy(), owners: c.frame.owners.copy(), items: dr.host.bindings.items.copy(), custom_entities: custom }
+    dr.host.bindings.whole_reads = some(WholeReads { levels: c.terrain_levels(here), entities: if away { none } else { some(entities) }, inventories: Shared(List<PlayerItems>()) })
+}
+
 fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, state: u32, origin: BlockPos) -> bool {
     if dr.host.bindings.service_ctx != 0 { return false }
     let world = c.frame.worlds.value[c.d].0
@@ -3992,7 +4011,7 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     // A piston's step has lent its own calls the players already, and calls it again after this.
     let lent = dr.host.bindings.players != none
-    if not lent { dr.host.bindings.players = some(c.players()) }
+    lend_whole_reads(mut dr, c, here)
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_BLOCK_PHYSICS, SCOPE_REGION, input)
@@ -4024,7 +4043,7 @@ fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: Block
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
     // A piston's step has lent its own calls the players already, and calls it again after this.
     let lent = dr.host.bindings.players != none
-    if not lent { dr.host.bindings.players = some(c.players()) }
+    lend_whole_reads(mut dr, c, here)
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(EVENT_REDSTONE_CHANGE, SCOPE_REGION, input)
@@ -16916,7 +16935,8 @@ impl Network {
     }
 
     // Where the entities of the level `d` are, for `level_entities_at`: in `entities`, or with the
-    // level while it writes blocks, `NavigationNotice`; 0 where they're out (CAL-2911).
+    // level while it writes blocks, `NavigationNotice`, or where it says they're out to,
+    // `Level.entities_out`; 0 where they're out of reach (CAL-2911).
     fn entities_from(self, d: usize) -> u64 {
         if d >= self.entities.len() { return 0 }
         if let held = self.entities[d] {
@@ -16924,7 +16944,7 @@ impl Network {
             return entities_address(es)
         }
         if let (at, _) = self.levels[d].navigation_notice { return notice_entities(at) }
-        return 0
+        return self.levels[d].entities_out
     }
 
     fn player_save_snap(self, con: Connection, id: Uuid) -> PlayerSaveSnap {
@@ -61616,7 +61636,9 @@ impl Network {
         self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
+        self.levels[d].entities_out = entities_address(out)
         self.levels[d].press_plate(x, y, z, (all + players, living + players), by)
+        self.levels[d].entities_out = 0
         self.maps_release(d, lent_maps)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
@@ -61639,7 +61661,9 @@ impl Network {
         self.refresh_entity_place_from(d, mut out.list)
         self.send_level_events(d)
         let lent_maps = self.maps_acquire(d)
+        self.levels[d].entities_out = entities_address(out)
         self.levels[d].trip(x, y, z)
+        self.levels[d].entities_out = 0
         self.maps_release(d, lent_maps)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             out.list.cart_unpacked(cart, slots)
