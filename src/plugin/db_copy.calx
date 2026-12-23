@@ -30,6 +30,9 @@ const MOST_RESTARTS: usize = 3
 // is copied in one go, and after the last the copy fails.
 const HELD_NS: u64 = 2000000000
 const MOST_HOLDS: u64 = 5
+// A try at a database that another program has locked can take long, 30 ms each on Windows. The next one
+// waits for this many times as long, so the plugins' statements have most of the time.
+const REST_TIMES: u64 = 4
 
 /// How a copy ended.
 pub enum CopyEnd {
@@ -78,6 +81,16 @@ struct Copying {
     restarts: usize = 0
     held: Instant? = none
     holds: u64 = 0
+    // When the last try found it locked, and how long after that it isn't tried again.
+    tried: Instant? = none
+    rest: u64 = 0
+}
+
+impl Copying {
+    fn rests(self) -> bool {
+        let at = self.tried else return false
+        return unsafe { Instant.now() }.nanos_since(at) < self.rest
+    }
 }
 
 enum Turn {
@@ -105,6 +118,7 @@ impl Copier {
     /// where it can't until something else is done with the database.
     pub fn turn(mut self, dbs: mut Map<String, Database>) -> bool {
         if self.work.is_empty() { return true }
+        if self.work[0].rests() { return false }
         var c = self.work.remove(0)
         match go_on(mut c, mut dbs) {
             Turn.More => self.work.insert(0, c),
@@ -198,17 +212,24 @@ fn go_on(c: mut Copying, dbs: mut Map<String, Database>) -> Turn {
 // can't change it either, its files stay as they are while they're read.
 fn steps(c: mut Copying) -> Turn? {
     let began = unsafe { Instant.now() }
+    var last = began
     loop {
         match step(mut c) {
             ok(true) => {},
             ok(false) => return some(Turn.End(CopyEnd.Made)),
             err(e) => match e.code & 0xff {
-                5 | 6 => return some(held(mut c)),
+                5 | 6 => {
+                    let now = unsafe { Instant.now() }
+                    c.tried = some(now)
+                    c.rest = now.nanos_since(last) * REST_TIMES
+                    return some(held(mut c))
+                },
                 8 | 11 | 14 | 26 => return none,
                 _ => return some(Turn.End(CopyEnd.Failed(e.message.copy()))),
             },
         }
-        if unsafe { Instant.now() }.nanos_since(began) >= TURN_NS { return some(Turn.More) }
+        last = unsafe { Instant.now() }
+        if last.nanos_since(began) >= TURN_NS { return some(Turn.More) }
     }
 }
 
