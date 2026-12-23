@@ -12471,6 +12471,9 @@ impl Network {
             for why in whys {
                 self.logs.push(Entry.error(why.copy()))
             }
+            // What the threads logged as they let go, as this server takes in no more of it where
+            // the restart goes through (CAL-2966).
+            var said = self.levels[d].take_io_lines()
             if instance {
                 for kind in kinds {
                     held_on.push((kind.copy(), dim.copy()))
@@ -12481,9 +12484,11 @@ impl Network {
             if let held = es.jobs.take() {
                 var jobs = held
                 failed = jobs.seal()
+                said.extend(jobs.take_lines())
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
+            if not said.is_empty() { self.writes_logged(said) }
             if let why = failed {
                 self.logs.push(Entry.error(why))
                 if instance {
@@ -15720,11 +15725,12 @@ impl Network {
         if room >= 67108864 {
             return
         }
-        self.logs.push(Entry.warn("Low disk space! Might not be able to save the world."))
+        // Neither is compared in a replay, which has no disk to look at.
+        self.logs.push(Entry.warn("Low disk space! Might not be able to save the world.").diagnostic())
         for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
             if con.player.level >= 3 {
-                self.send(mut con, ClientboundLowDiskSpaceWarning {}, State.Play)
+                self.send(mut con, ClientboundLowDiskSpaceWarning {}, State.Play, replay_check: false)
             }
             self.put_conn(slot, con)
         }
@@ -15742,6 +15748,17 @@ impl Network {
             self.caught(String(if load { "chunk/load" } else { "chunk/save" }), thrown.copy())
         }
         return true
+    }
+
+    // Logs what an IO thread's writes logged, recorded for a replay, which writes nothing.
+    fn writes_logged(mut self, lines: List<Entry>) {
+        self.link.saved(lines)
+        var failed = false
+        for e in lines {
+            failed = self.chunk_io_failed(e) or failed
+            self.logs.push(e.copy())
+        }
+        if failed { self.warn_low_disk() }
     }
 
     // The clock in milliseconds chunks are saved by, `Util.getMillis`, the server's own; or the
@@ -88051,17 +88068,7 @@ impl Network {
                         any = true
                     },
                     EntityDone.Decoded(_, _, _, _) => {},
-                    EntityDone.Wrote(lines) => {
-                        self.link.saved(lines)
-                        var failed = false
-                        for e in lines {
-                            failed = self.chunk_io_failed(e) or failed
-                            self.logs.push(e.copy())
-                        }
-                        if failed {
-                            self.warn_low_disk()
-                        }
-                    },
+                    EntityDone.Wrote(lines) => self.writes_logged(lines),
                     EntityDone.Closed(lines, flushed) => {
                         if not flushed {
                             self.unflushed("poi", d)
@@ -88111,17 +88118,7 @@ impl Network {
                             self.entities_taken()
                         }
                     },
-                    EntityDone.Wrote(lines) => {
-                        self.link.saved(lines)
-                        var failed = false
-                        for e in lines {
-                            failed = self.chunk_io_failed(e) or failed
-                            self.logs.push(e.copy())
-                        }
-                        if failed {
-                            self.warn_low_disk()
-                        }
-                    },
+                    EntityDone.Wrote(lines) => self.writes_logged(lines),
                     EntityDone.Closed(lines, flushed) => {
                         // As the server stops, after the last read taken in.
                         if not flushed {
@@ -160586,6 +160583,7 @@ impl Network {
                 // Only a stopping server's generator says it (CAL-1066). Recorded, as a replay's
                 // generator never drains, so its level takes it here (CAL-1321).
                 Done.Drained => self.level_drained(dim),
+                Done.Wrote(lines) => self.writes_logged(lines),
                 Done.DrainLogs(lines) => {
                     self.link.saved(lines.copy())
                     self.logs.extend(lines)
@@ -160604,7 +160602,7 @@ impl Network {
                 // Not recorded for decode/encode panics (a replay's workers read and encode again,
                 // CAL-1046). Partial-save give-up warnings come from disk IO that a replay doesn't
                 // perform, so record them through `saved` like other save-failure logs, as is a
-                // store's line of a call it gave up on, which comes from its write (CAL-1886).
+                // store's line of a call it gave up on, which a replay doesn't make (CAL-1886).
                 Done.Logged(e) => {
                     match e.look {
                         Look.Park(_) | Look.Store(_) => self.link.saved([e.copy()]),
