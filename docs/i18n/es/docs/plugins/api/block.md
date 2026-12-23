@@ -353,3 +353,64 @@ int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_
 | `state` | `u32` | El ID del estado de bloque en ejecución. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## block_look
+
+El bioma, la luz, las señales de redstone y el clima de un bloque, y si un estado podría quedarse ahí. Es como está el mundo mientras se ejecuta la llamada, así que no incluye lo que la propia llamada les hizo a los bloques. Devuelve lo mismo que `block_get` cuando no puede leer el bloque, y también por encima y por debajo del mundo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 382 | 1.21 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición, en esta región. |
+| `state` | `u32` | El estado al que se refiere `stands`. |
+
+Resultado: [`layout:BlockLook`](types.md#blocklook). Cómo es el bloque.
+
+## block_act
+
+Le hace algo a un bloque como lo hace el juego, cuando termina el paso que hizo la llamada, por orden con los bloques que coloca la llamada. Devuelve lo mismo que `block_set`, y `bad_argument` para algo distinto de lo que se indica aquí.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 383 | 1.21 | region, server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición, en esta región. |
+| `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `break` lo rompe con el objeto `tool`, que se puede omitir, y deja el fluido que contenía: con lo que suelta para esa herramienta si `drop` es 1, sus partículas y su sonido si lo es `effect`, y su experiencia si lo es `experience`. `meal` usa polvo de hueso en el lado `face`: 0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este. `tick`, `random_tick` y `fluid_tick` le hacen un tick. `data` da a su entidad de bloque todos los datos de `data` en lugar de los que tiene. `event` muestra ahí el evento de nivel `event`, con `data` como su dato, o con la canción del disco `record`. `biome` le da el bioma cuya entrada de registro es `biome`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## block_drops
+
+Lo que soltaría un bloque si se rompiera, sin romperlo. Lo que depende del azar se sortea de nuevo cada vez. Devuelve lo mismo que `block_get` cuando no puede leer el bloque, `budget_exceeded` si hay más de lo que cabe y `bad_argument` para un estado que no existe.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 384 | 1.21 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición, en esta región. |
+| `state` | `u32` | El estado del bloque. |
+| `how` | `bytes` | Un compound NBT: `tool`, el objeto con el que se rompe; `entity`, el identificador de quien lo rompe; y `data`, los datos de la entidad de bloque. Todos se pueden omitir, y entonces los datos son los que hay ahí, si está el bloque. |
+
+Resultado: `bytes`. Un compound NBT cuyo `items` son los objetos.
