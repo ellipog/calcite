@@ -17,9 +17,11 @@ import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
 import json.tree.{parse}
+import pack.data.{Data}
 import pack.pin.{data_sha256}
 import pack.repository.{Found, Source, is_vanilla_fingerprint, vanilla_default_fingerprint}
 import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{data_path, vanilla_data_kept}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
@@ -60,6 +62,9 @@ pub struct Boot {
     pub recipe_logs: List<Entry> = List<Entry>()
     /// Whether any synced or world registry entry came from a non-vanilla pack.
     pub has_foreign: bool = false
+    /// Vanilla's own files, which the world reads from the disk: where each is in the stretch, which the
+    /// cache's key pins. None where the stretch isn't at its place there.
+    pub files: Data? = none
 }
 
 /// Where the server keeps the cache, in the folder it runs in.
@@ -94,7 +99,7 @@ fn magic() -> String {
     return String("Calcite boot cache")
 }
 
-const FORMAT: i32 = 13
+const FORMAT: i32 = 14
 
 // The longest string or list count the cache holds.
 const LONGEST: usize = 16777216
@@ -146,6 +151,31 @@ pub fn load_boot(path: String, key: String) -> Boot? {
         ok(b) => b,
         err(_) => none,
     }
+}
+
+// One of the two things a warm start reads: the boot cache, or vanilla's data, to check it.
+struct WarmRead {
+    data: bool
+    boot: Boot? = none
+    right: bool = false
+}
+
+impl WarmRead {
+    fn run(mut self, path: String, data: String, key: String) {
+        if self.data { self.right = vanilla_data_kept(data) } else { self.boot = load_boot(path, key) }
+    }
+}
+
+/// `load_boot`, with vanilla's data at `data` checked meanwhile. The `files` are left out where that isn't
+/// there or isn't right, so the start gets it again.
+pub fn load_warm(path: String, data: String, key: String) -> Boot? {
+    // A cache with another key takes no check.
+    if peek_boot_key(path) != some(key.copy()) { return none }
+    var reads: List<WarmRead> = [WarmRead { data: false }, WarmRead { data: true }]
+    parallel for r in mut reads { r.run(path, data, key) }
+    var boot = reads[0].boot.take() else return none
+    if not reads[1].right { boot.files = none }
+    return some(boot)
 }
 
 /// Current process ID via libc/kernel32 so concurrent servers in one directory never share a
@@ -450,6 +480,8 @@ pub fn encode(boot: Boot, key: String) -> List<u8> {
     write_entries(boot.advancement_logs, mut w)
     write_entries(boot.recipe_logs, mut w)
     w.bool(boot.has_foreign)
+    w.bool(boot.files != none)
+    if let files = boot.files { files.write_places(mut w) }
     var out = w.into_bytes()
     let sum = crc32_range(out, body_at, out.len())
     out[sum_at] = u8.wrap((sum >> 24) & 0xFF)
@@ -502,6 +534,7 @@ pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
     let advancement_logs = try read_entries(mut r)
     let recipe_logs = try read_entries(mut r)
     let has_foreign = try r.bool()
+    let files: Data? = if try r.bool() { some(try Data.read_places(data_path(), mut r)) } else { none }
     if r.left() != 0 {
         fail DecodeError { message: "{r.left()} bytes after the end" }
     }
@@ -518,6 +551,7 @@ pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
         advancement_logs: advancement_logs,
         recipe_logs: recipe_logs,
         has_foreign: has_foreign,
+        files: files,
     })
 }
 
