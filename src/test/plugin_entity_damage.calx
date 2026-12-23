@@ -31,7 +31,7 @@ import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item}
 import test.support.hurt_crowd.{same_run, scene}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child_on}
-import world.digging.{DROP_ALL_ITEMS, RELEASE_USE_ITEM}
+import world.digging.{DROP_ALL_ITEMS, RELEASE_USE_ITEM, STAB}
 import world.pos.{BlockPos}
 
 // It has every hit north of z = 0 come to nothing, but leaves /kill alone everywhere but in lane -31.
@@ -364,6 +364,37 @@ pub fn hit(ctx: ServerCtx, e: Event) ! AbiError {
 }
 "#
 
+// It has every hit count whole, whatever its victim's cooldown, and starts a cooldown of 20 for it. North of
+// z = 0 it cancels all but those of `mob_attack` and /kill.
+const PIERCE: str = #"
+import calcite.{AbiError, COOLDOWN_IN_SIZE, CooldownIn, CooldownOut, Entity, HIT_COOLDOWN_FULL, LOG_LEVEL_INFO, RegionCtx, RegistryEntry}
+import calcite.attrs.{on, override, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "pierce", api: "1.20")
+pub struct Pierce {
+    through: Through
+    hit: Hit
+}
+
+@override("combat", ops: 4)
+pub fn through(ctx: RegionCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let told = CooldownIn.decode(input[input.len() - COOLDOWN_IN_SIZE..].copy()) else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "{told.amount} after {told.last_hurt} with {told.cooldown} left")
+    return CooldownOut { outcome: HIT_COOLDOWN_FULL, cooldown: 20 }.encode()
+}
+
+@on("entity_damage")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    let kind = (try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")
+    let source = (try ctx.id_name(RegistryEntry { raw: e.get<u64>("source")! })).replace("minecraft:", "")
+    if at.z < 0.0 and source != "mob_attack" and source != "generic_kill" { try Event.cancel(ctx, true) }
+    let push = i32.saturate(e.get<f64>("knockback")! * 100.0 + 0.5)
+    try ctx.log(LOG_LEVEL_INFO, "{kind} {source} {e.get<f32>("amount")!} {push} {try ctx.event_cancelled()}")
+}
+"#
+
 fn check(okay: bool, reason: String) {
     if not okay {
         panic("failed: {reason}")
@@ -554,8 +585,17 @@ fn moved(rig: mut Rig, what: String) -> bool {
     return not answer(mut rig, "data get entity {what} Motion[0] 1000").ends_with(" is 0")
 }
 
+// What the hit the `kind` in lane `z` just took left it: `left` of its health, pushed, and so far into a
+// cooldown that a weaker hit comes to nothing. One that was cancelled did none of that.
+fn took(rig: mut Rig, trace: mut List<String>, kind: str, z: i32, left: str) {
+    health(mut rig, kind, z, left)
+    check(moved(mut rig, at(kind, z)) == (z > 0), "the {kind} in lane {z} pushed")
+    rig.console("damage {at(kind, z)} 0.5 minecraft:generic")
+    expect(mut rig, mut trace, if z > 0 { String("") } else { "{kind} generic no_one 0.5 0 true" })
+}
+
 // What's done after a hit, whether it hurt or not, isn't done of one that's cancelled: a warden isn't
-// angry, an explosion doesn't push and an arrow isn't used up on a dragon.
+// angry, an explosion doesn't push, an arrow isn't used up on a dragon and a spear isn't worn by one.
 fn unfelt(rig: mut Rig, trace: mut List<String>, steve: usize) {
     for z in [1, -1] {
         steve_to(mut rig, steve, 4.5, z)
@@ -603,15 +643,29 @@ fn unfelt(rig: mut Rig, trace: mut List<String>, steve: usize) {
 
     for z in [8, -8] {
         steve_to(mut rig, steve, 0.5, z)
-        rig.console("summon ender_dragon 6.5 -50 {mid(z)} \{DragonPhase:10,Rotation:[0f,0f],Silent:1b\}")
+        rig.console("summon ender_dragon 6.5 -59 {mid(z)} \{DragonPhase:10,Rotation:[0f,0f],Silent:1b\}")
         rig.tick()
-        rig.console("summon arrow -1.5 -48.5 {mid(z)} \{NoGravity:1b,Motion:[9d,0d,0d]\}")
+        rig.console("summon arrow -1.5 -57.5 {mid(z)} \{NoGravity:1b,Motion:[9d,0d,0d]\}")
         rig.console("data modify entity @e[type=arrow,limit=1] Owner set from entity Steve UUID")
         rig.tick()
         let got = heard(mut rig)
         check(not got.is_empty() and got.all(|l| l.starts_with("ender_dragon arrow player ") and l.ends_with(" {z < 0}")), "an arrow and a dragon in lane {z}: {got}")
         passes(mut rig, "{if z > 0 { "unless" } else { "if" }} entity @e[type=arrow]")
         trace.extend(got)
+        // Past the arrow's cooldown, and till a jab is charged: one held out hits a dragon as a whole, a jab a
+        // part of it.
+        rig.console("kill @e[type=arrow]")
+        rig.console("item replace entity Steve hotbar.0 with minecraft:wooden_spear[minecraft:attack_range={REACH}]")
+        rig.console("rotate Steve -90 0")
+        rig.accept_pending(steve)
+        rig.tick_n(20)
+        acts(mut rig, steve, STAB)
+        // Its body takes a quarter of the spear's 1, and 1 more; the arrow dealt it 5.5.
+        until(mut rig, mut trace, "ender_dragon spear player 1.25 0 {z < 0}")
+        reads(mut rig, "@e[type=ender_dragon,limit=1] Health", if z > 0 { ": 193.25f" } else { ": 200.0f" })
+        reads(mut rig, "@e[type=ender_dragon,limit=1] HurtTime", if z > 0 { ": 9s" } else { ": 0s" })
+        passes(mut rig, "if items entity Steve hotbar.0 *[minecraft:damage={if z > 0 { 1 } else { 0 }}]")
+        rig.console("clear Steve")
         rig.console("kill @e[type=!player]")
         rig.tick_n(205)
         clear(mut rig, mut trace)
@@ -649,14 +703,16 @@ fn chest_worn(rig: mut Rig, who: String) -> bool {
     return answer(mut rig, "data get entity {who} equipment.chest.components.\"minecraft:damage\"").contains("has the following")
 }
 
-// What comes of a mob's or a spear's hit even where it doesn't hurt: a roar, a ram and a spear push, and
-// what's worn strikes back at a dragon and at who shot a fireball. Of a cancelled one, none of it does.
+// What comes of a mob's or a spear's hit even where it doesn't hurt: a roar, a ram, a charge and a spear push,
+// and what's worn strikes back at a dragon and at who shot a fireball. Of a cancelled one, none of it does.
+// Nor does a ghast die of its own fireball.
 fn shoved(rig: mut Rig, trace: mut List<String>, steve: usize) {
     for c in ["team add apart", "team modify apart collisionRule never", "team join apart Steve"] { rig.console(String(c)) }
     let armored = "equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":10\}\}\}\}"
     let armor = "item replace entity Steve armor.chest with minecraft:diamond_chestplate[minecraft:enchantments=\{\"minecraft:thorns\":10\}]"
     let spear = "minecraft:wooden_spear[minecraft:kinetic_weapon={KINETIC},minecraft:attack_range={REACH}]"
     let still = "NoAI:1b,NoGravity:1b,Silent:1b,Team:\"apart\""
+    let uuid = answer(mut rig, "data get entity Steve UUID").split("entity data: ")[1].copy()
     for z in [3, -3] {
         let comes = z > 0
         steve_to(mut rig, steve, -12.5, z)
@@ -678,6 +734,31 @@ fn shoved(rig: mut Rig, trace: mut List<String>, steve: usize) {
         until(mut rig, mut trace, String("player mob_attack_no_aggro goat "))
         check(steve_moved(mut rig, steve, before) == comes, "Steve in lane {z} pushed by a goat")
         clear(mut rig, mut trace)
+        heal(mut rig)
+
+        // A nautilus charges at what it's angry at, where both are in water.
+        rig.console("fill 1 -60 {z - 2} 11 -57 {z + 2} minecraft:glass")
+        rig.console("fill 2 -60 {z - 1} 10 -57 {z + 1} minecraft:water")
+        for steves in [false, true] {
+            let prey = if steves { uuid.copy() } else { "[I;28,22,2,{z + 10}]" }
+            if steves {
+                steve_to(mut rig, steve, 8.5, z)
+            } else {
+                steve_to(mut rig, steve, -12.5, z)
+                rig.console("summon pig 8.5 -59 {mid(z)} \{{still},UUID:{prey}\}")
+            }
+            before = rig.clients[steve].self_motions
+            rig.console("summon nautilus 3.5 -59 {mid(z)} \{Silent:1b,Brain:\{memories:\{\"minecraft:angry_at\":\{value:{prey}\}\}\}\}")
+            until(mut rig, mut trace, "{if steves { "player" } else { "pig" }} mob_attack nautilus 3.0 40 {not comes}")
+            if steves {
+                steve_health(mut rig, if comes { "17.0" } else { "20.0" })
+                check(steve_moved(mut rig, steve, before) == comes, "Steve in lane {z} pushed by a nautilus")
+            } else {
+                took(mut rig, mut trace, "pig", z, if comes { "7.0" } else { "10.0" })
+            }
+            clear(mut rig, mut trace)
+        }
+        rig.console("fill 1 -60 {z - 2} 11 -57 {z + 2} minecraft:air")
         heal(mut rig)
 
         // It holds its spear out at Steve, beyond its reach, till something comes before it.
@@ -743,16 +824,40 @@ fn shoved(rig: mut Rig, trace: mut List<String>, steve: usize) {
             check(chest_worn(mut rig, if steves { String("Steve") } else { at("zombie", z) }) == comes, "thorns at who shot a fireball, Steve's {steves}, in lane {z}")
             clear(mut rig, mut trace)
         }
+        // A ghast's own fireball, which Steve sends back at it.
         rig.console("clear Steve")
+        steve_to(mut rig, steve, 2.5, z)
+        rig.console("rotate Steve -90 0")
+        rig.accept_pending(steve)
+        rig.console("summon ghast 10.5 -60 {mid(z)} \{{still},{armored},UUID:[I;28,22,3,{z + 10}]\}")
+        rig.console("summon fireball 4.5 -58.9 {mid(z)} \{ExplosionPower:0b,Owner:[I;28,22,3,{z + 10}]\}")
+        rig.tick_n(2)
+        let shown = rig.clients[steve].seen.len()
+        let fireball = rig.clients[steve].seen[shown - 1]
+        rig.send(steve, packet(ServerboundAttack { entity_id: fireball }, State.Play))
+        until(mut rig, mut trace, "ghast fireball player 1000.0 40 {not comes}")
+        // It takes far more than its health, and selectors don't find the dead.
+        if comes {
+            passes(mut rig, String("unless entity @e[type=ghast]"))
+        } else {
+            check(not chest_worn(mut rig, at("ghast", z)), "a ghast's thorns at a fireball sent back that's cancelled")
+            took(mut rig, mut trace, "ghast", z, "10.0")
+        }
+        clear(mut rig, mut trace)
         heal(mut rig)
     }
     rig.console("team remove apart")
     rig.console("effect clear Steve")
 }
 
+// The client `c` asks for the action `action`, one of no block.
+fn acts(rig: mut Rig, c: usize, action: i32) {
+    rig.send(c, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+}
+
 // The client `c` stops using what they hold.
 fn let_go(rig: mut Rig, c: usize) {
-    rig.send(c, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    acts(mut rig, c, RELEASE_USE_ITEM)
     rig.tick()
 }
 
@@ -1256,7 +1361,7 @@ fn dropped(rig: mut Rig, trace: mut List<String>, steve: usize) {
     let shown = rig.clients[steve].seen.len()
     let pig = rig.clients[steve].seen[shown - 1]
     rig.send(steve, packet(ServerboundAttack { entity_id: pig }, State.Play))
-    rig.send(steve, packet(ServerboundPlayerAction { action: DROP_ALL_ITEMS, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    acts(mut rig, steve, DROP_ALL_ITEMS)
     rig.tick_n(2)
     expect(mut rig, mut trace, "Steve has 1 1, pig player_attack player 1.0 40 false")
     reads(mut rig, "@e[type=item,limit=1] Item.count", ": 2")
@@ -1340,6 +1445,50 @@ fn before_barrier(rig: mut Rig) {
     check(rig.server.packet_phase(rig.now), String("tick paused"))
     rig.server.global_phase(rig.now)
     rig.server.world_phase(rig.now)
+}
+
+// Ravagers that roar in the other region than their own, each with a pig of its own region beside it and
+// one of the region it's in: the first is hit in the ravager's turn, and the second at the barrier.
+fn roars(rig: mut Rig, trace: mut List<String>, threads: usize) {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    _ = heard(mut rig)
+    for x in [APART, 0] {
+        for z in [9, -9] {
+            rig.console("summon pig {mid(x + 6)} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Tags:[\"there{APART - x}_{z}\"]\}")
+            rig.console("summon pig {mid(x + 6)} -40 {mid(z)} \{NoAI:1b,NoGravity:1b,Tags:[\"along{x}_{z}\"]\}")
+            rig.console("summon ravager {mid(x + 8)} -30 {mid(z)} \{NoAI:1b,NoGravity:1b,Silent:1b,Tags:[\"roars{x}_{z}\"]\}")
+        }
+    }
+    rig.tick_n(3)
+    for x in [0, APART] {
+        for z in [9, -9] {
+            rig.console("tp @e[tag=roars{x}_{z}] {mid(APART - x + 3)} -50 {mid(z)}")
+            rig.console("tp @e[tag=along{x}_{z}] {mid(APART - x)} -50 {mid(z)}")
+            rig.console("data merge entity @e[tag=roars{x}_{z},limit=1] \{RoarTick:11\}")
+        }
+    }
+    before_barrier(mut rig)
+    let at_once = heard(mut rig)
+    rig.server.barrier()
+    rig.settle()
+    let at_barrier = heard(mut rig)
+    trace.push("roars: {at_once.join(", ")}, barrier: {at_barrier.join(", ")}")
+    for (whose, told) in [("own", at_once.copy()), ("other", at_barrier.copy())] {
+        for want in ["pig mob_attack ravager 6.0 40 false", "pig mob_attack ravager 6.0 40 true"] {
+            check(told.len() == 4 and told.filter(|l| l == want).len() == 2, "{threads} workers: what a roar does to pigs of its {whose} region: {told}")
+        }
+    }
+    for x in [0, APART] {
+        for z in [9, -9] {
+            for tag in ["along", "there"] {
+                let pig = "@e[tag={tag}{x}_{z},limit=1]"
+                reads(mut rig, "{pig} Health", if z > 0 { ": 4.0f" } else { ": 10.0f" })
+                reads(mut rig, "{pig} HurtTime", if z > 0 { ": 10s" } else { ": 0s" })
+                check(moved(mut rig, pig.copy()) == (z > 0), "{threads} workers: {pig} pushed by the roar")
+            }
+        }
+    }
 }
 
 // Two pigs beside each of two players burn in the same tick, twice, and then one command kills both.
@@ -1442,6 +1591,7 @@ fn split(dir: String) {
         rig.tick()
         trace.push("after {tick}: {heard(mut rig).join(", ")}")
     }
+    roars(mut rig, mut trace, threads)
     moments(mut rig, mut trace, threads)
     let names = packet_names(State.Play, Bound.Clientbound)
     for c in [west, east] {
@@ -1542,6 +1692,71 @@ fn abroad(dir: String) {
     stopped(mut rig)
 }
 
+// --- Through the cooldown --------------------------------------------------------------------
+
+// What a claim on the cooldown and the event's handler say of a hit, in the order they're asked: of a `mob`
+// the claim first, of a player the event.
+fn asked(mob: bool, claim: String, event: String) -> String {
+    return if mob { "{claim}, {event}" } else { "{event}, {claim}" }
+}
+
+// `who`, a `kind` in lane `z` with `whole` health whose last hit, a while ago, dealt `last`, hit thrice within
+// a cooldown, each time by less: a claim lets each through, so each is asked about. The second is cancelled
+// in lane -1, and the cooldown is still the first's then.
+fn let_through(rig: mut Rig, who: String, kind: str, z: i32, whole: i32, last: str) {
+    let comes = z > 0
+    let mob = kind == "pig"
+    var trace = List<String>()
+    rig.console("damage {who} 4 minecraft:mob_attack at 0.5 -50 {mid(z)}")
+    expect(mut rig, mut trace, asked(mob, "4.0 after {last} with 0 left", "{kind} mob_attack 4.0 40 false"))
+    rig.tick_n(3)
+    let before = answer(mut rig, "data get entity {who} Motion[0] 1000")
+    rig.console("damage {who} 2 minecraft:player_attack at 12.5 -50 {mid(z)}")
+    let told = "{kind} player_attack 2.0 40 {not comes}"
+    expect(mut rig, mut trace, if comes or mob { asked(mob, String("2.0 after 4.0 with 17 left"), told) } else { told })
+    check((answer(mut rig, "data get entity {who} Motion[0] 1000") != before) == comes, "the {kind} in lane {z} pushed by the second hit, from {before}")
+    rig.console("damage {who} 1 minecraft:mob_attack at 0.5 -50 {mid(z)}")
+    expect(mut rig, mut trace, asked(mob, if comes { String("1.0 after 2.0 with 20 left") } else { String("1.0 after 4.0 with 17 left") }, "{kind} mob_attack 1.0 40 false"))
+    reads(mut rig, "{who} Health", ": {whole - if comes { 7 } else { 5 }}.0f")
+}
+
+// Hits that only a plugin's claim lets through the cooldown, of a mob and of a player.
+fn pierced(dir: String) {
+    set_workers(case_workers())
+    var tape = LiveInputs {}
+    let (vanilla, host) = load_vanilla_data_for(host_of("pierce", dir, join(dir.copy(), "pierce"), mut tape))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "pierce-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "gamerule natural_health_regeneration false", "time set midnight", "difficulty normal", "gamemode survival Steve"] { rig.console(String(c)) }
+    rig.tick_n(80)
+    for z in [1, -1] {
+        stands(mut rig, "pig", z)
+        let_through(mut rig, at("pig", z), "pig", z, 10, "0.0")
+        steve_to(mut rig, steve, 6.5, z)
+        let_through(mut rig, String("Steve"), "player", z, 20, if z > 0 { "0.0" } else { "1.0" })
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(25)
+        rig.console("effect give Steve minecraft:instant_health 1 4 true")
+        rig.tick_n(2)
+        _ = heard(mut rig)
+        // In its own turn.
+        stands(mut rig, "pig", z, ",Fire:22s")
+        rig.console("damage {at("pig", z)} 4 minecraft:mob_attack")
+        rig.tick_n(3)
+        let burnt = heard(mut rig)
+        check(burnt.join(", ") == "4.0 after 0.0 with 0 left, pig mob_attack 4.0 40 false, 1.0 after 4.0 with 18 left, pig on_fire 1.0 0 {z < 0}", "a pig in lane {z} that's hit and burns: {burnt}")
+        health(mut rig, "pig", z, if z > 0 { "5.0" } else { "6.0" })
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(25)
+        _ = heard(mut rig)
+    }
+    stopped(mut rig)
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_HURTS_RECORD") {
         recorded(dir)
@@ -1553,6 +1768,10 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_HURTS_ABROAD") {
         abroad(dir)
+        return
+    }
+    if let dir = variable("CALCITE_HURTS_PIERCED") {
+        pierced(dir)
         return
     }
     if let dir = variable("CALCITE_HURTS_SPLIT") {
@@ -1568,17 +1787,18 @@ pub fn main() {
     let prebuilt = variable("CALCITE_HURTS_FIXTURES")
     let publish = "CALCITE_BUILD_HURTS_FIXTURES"
     var seen = Map<String, List<String>>()
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ward", "witness", "abroad"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ward", "witness", "abroad", "pierce"]) {
         let built = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(built.copy(), "plugins"))!
         } else {
-            for (id, code, grants, api) in [("ward", WARD, "\"events\", \"world_write\", \"providers\"", "1.10"), ("witness", WITNESS, "\"events\", \"world_write\", \"providers\"", "1.10"), ("abroad", ABROAD, "\"events\", \"world_write\", \"whole_world\"", "1.20")] {
+            for (id, code, grants, api) in [("ward", WARD, "\"events\", \"world_write\", \"providers\"", "1.10"), ("witness", WITNESS, "\"events\", \"world_write\", \"providers\"", "1.10"), ("abroad", ABROAD, "\"events\", \"world_write\", \"whole_world\"", "1.20"), ("pierce", PIERCE, "\"events\", \"world_write\", \"providers\"", "1.20")] {
                 check(build_plugin(built.copy(), id, String(code), grants, runtime == "wasm", api), "building {id} needs calx")
             }
         }
         if published(built.copy(), publish, runtime) { continue }
         run_child_on("plugin_entity_damage", "CALCITE_HURTS_ABROAD", just(built, "abroad"), 1)
+        run_child_on("plugin_entity_damage", "CALCITE_HURTS_PIERCED", just(built, "pierce"), 1)
         let dir = just(built, "ward")
         // On Wasmtime all of it has to come out as it did natively, so the split on 4 workers is
         // enough there.

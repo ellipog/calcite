@@ -22,14 +22,16 @@ import std.url.{decode}
 // Statements go to the server as text, with their parameters written into them, as they do with the
 // driver's own settings. It has no TLS, no streaming and no stored procedures' results by name.
 
-// A connection's references: the address it was given, its properties and its database's name.
+// A connection's references: the address it was given, its properties, its database's name, and why it's
+// over, once it is.
 const ADDRESS: usize = 0
 const INFO: usize = 1
 const CATALOG: usize = 2
-// Its numbers: the line's at the host, whether it's closed, whether each statement is a transaction of its
-// own, whether it only reads, how long it waits for an answer, how many savepoints it has made, and when
-// something last went out and came in.
-const LINE: usize = 0
+const WHY: usize = 3
+// Its numbers: the socket's at the host, whether it's closed, whether each statement is a transaction of its
+// own, whether it only reads, how long it waits for an answer, how many savepoints it has made, when
+// something last went out and came in, and whether something came that nobody has looked at yet.
+const SOCKET: usize = 0
 const IS_CLOSED: usize = 1
 const COMMITS: usize = 2
 const ONLY_READS: usize = 3
@@ -37,6 +39,10 @@ const LIMIT: usize = 4
 const SAVES: usize = 5
 const SENT: usize = 6
 const HEARD: usize = 7
+const HAS_NEWS: usize = 8
+
+/// What the server takes of a write at once.
+const MOST: usize = 1048576
 
 const LINK_FAILED: str = "08S01"
 const NOT_MADE: str = "08001"
@@ -224,8 +230,8 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
         seed: seed,
     }
     vm.set_data(c, Data.MySql(Box(Part.Line(Talk.new(login)))))
-    let line = vm.host.line_open("{address.host}:{address.port}")
-    vm.put_l(c, LINE, line)
+    let socket = vm.host.socket_open(if address.host.contains(":") { "[{address.host}]:{address.port}" } else { "{address.host}:{address.port}" })
+    vm.put_l(c, SOCKET, socket)
     if let err(e) = log_in(mut vm, c) {
         fail vm.leave(e, TALK_FRAME, [c], [])
     }
@@ -238,7 +244,7 @@ fn log_in(vm: mut Vm, c: Ref) ! Thrown {
     try converse(mut vm, c)
     for a in taken(mut vm, c) {
         if let Failed(f) = a {
-            vm.host.line_close(vm.peek_l(c, LINE))
+            vm.host.socket_close(vm.peek_l(c, SOCKET))
             vm.put_i(c, IS_CLOSED, 1)
             fail refused(mut vm, f)
         }
@@ -330,9 +336,44 @@ fn is_idle(vm: mut Vm, c: Ref, _n: i64) -> bool {
     return true
 }
 
-fn has_news(vm: mut Vm, _on: Ref, line: i64) -> bool {
-    vm.touch()
-    return vm.host.line_has_news(line)
+// Takes over what the host has for it, and says whether there's something new since the last look.
+fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
+    for news in vm.host.socket_news(vm.peek_l(c, SOCKET)) {
+        vm.put_i(c, HAS_NEWS, 1)
+        match news {
+            Opened => {},
+            Came(bytes) => {
+                let now = vm.now_millis()
+                vm.put_l(c, HEARD, now)
+                if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+                    if let Line(t) = mut b.value {
+                        t.take(bytes)
+                    }
+                }
+            },
+            Ended(why) => {
+                // Of one that never opened, that's all the server says.
+                let words: String = if why == "closed" and vm.peek_l(c, HEARD) == 0 { "Connection refused" } else { why.copy() }
+                let text = vm.new_text(words)
+                vm.put_r(c, WHY, text)
+            },
+        }
+    }
+    return vm.peek_i(c, HAS_NEWS) != 0
+}
+
+fn send(vm: mut Vm, c: Ref, bytes: List<u8>) ! Thrown {
+    let socket = vm.peek_l(c, SOCKET)
+    var from: usize = 0
+    while from < bytes.len() {
+        let end = bytes.len().min(from + MOST)
+        if not vm.host.socket_send(socket, bytes[from..end].copy()) {
+            fail lost(mut vm, c, "the server refused to send")
+        }
+        from = end
+    }
+    let now = vm.now_millis()
+    vm.put_l(c, SENT, now)
 }
 
 fn next_move(vm: mut Vm, c: Ref) -> Move {
@@ -360,43 +401,31 @@ fn taken(vm: mut Vm, c: Ref) -> List<Answer> {
 /// connection's `Talk`.
 //~ pausable
 fn converse(vm: mut Vm, c: Ref) ! Thrown {
-    let line = vm.peek_l(c, LINE)
     let limit = vm.peek_l(c, LIMIT)
     loop {
         match next_move(mut vm, c) {
             Done => break,
-            Send(bytes) => {
-                vm.host.line_say(line, bytes)
-                let now = vm.now_millis()
-                vm.put_l(c, SENT, now)
-            },
+            Send(bytes) => try send(mut vm, c, bytes),
             More => {
-                if vm.waits.pins > 0 and not vm.host.line_has_news(line) {
+                let over = vm.peek_r(c, WHY)
+                if over != NULL {
+                    let text = try vm.text(over)
+                    fail lost(mut vm, c, text)
+                }
+                if not has_news(mut vm, c, 0) and vm.waits.pins > 0 {
                     fail lost(mut vm, c, "Calcite can't wait for the database here, since the whole server would stop. A scheduled task or another thread can")
                 }
                 let ends = until(mut vm, if limit > 0 { limit * 1000000 } else { NEVER })
-                if not try pause(mut vm, Want { what: "a database's answer", check: has_news, n: line, until: ends, outside: true, breaks: false }) {
+                if not try pause(mut vm, Want { what: "a database's answer", check: has_news, on: c, until: ends, outside: true, breaks: false }) {
                     fail lost(mut vm, c, "Read timed out")
                 }
-                match vm.host.line_news(line) {
-                    Nothing | Open => {},
-                    Bytes(bytes) => {
-                        let now = vm.now_millis()
-                        vm.put_l(c, HEARD, now)
-                        if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
-                            if let Line(t) = mut b.value {
-                                t.take(bytes)
-                            }
-                        }
-                    },
-                    Gone(why) => fail lost(mut vm, c, why),
-                }
+                vm.put_i(c, HAS_NEWS, 0)
             },
         }
     }
     let why = trouble(vm, c)
     if not why.is_empty() {
-        vm.host.line_close(line)
+        vm.host.socket_close(vm.peek_l(c, SOCKET))
         vm.put_i(c, IS_CLOSED, 1)
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, why, NOT_MADE)
     }
@@ -413,7 +442,7 @@ fn trouble(vm: Vm, c: Ref) -> String {
 
 // The connection is gone, with what it says of when it last did anything.
 fn lost(vm: mut Vm, c: Ref, why: String) -> Thrown {
-    vm.host.line_close(vm.peek_l(c, LINE))
+    vm.host.socket_close(vm.peek_l(c, SOCKET))
     vm.put_i(c, IS_CLOSED, 1)
     let heard = vm.peek_l(c, HEARD)
     let since = vm.now_millis() - vm.peek_l(c, SENT)
@@ -423,8 +452,8 @@ fn lost(vm: mut Vm, c: Ref, why: String) -> Thrown {
         "The last packet successfully received from the server was {vm.now_millis() - heard} milliseconds ago. The last packet sent successfully to the server was {since} milliseconds ago."
     }
     let message = vm.new_text("Communications link failure\n\n{words}")
-    let socket = vm.raise(CONNECT_EXCEPTION, why)
-    let socket_error = vm.caught(socket)
+    let raised = vm.raise(CONNECT_EXCEPTION, why)
+    let socket_error = vm.caught(raised)
     let inner = vm.new_object(CJ_COMMUNICATIONS_EXCEPTION)
     init_both(mut vm, inner, message, socket_error)
     let outer = vm.new_object(MYSQL_COMMUNICATIONS_EXCEPTION)
@@ -620,15 +649,15 @@ pub fn close(vm: mut Vm, this: Ref) ! Thrown {
     if vm.peek_i(this, IS_CLOSED) != 0 {
         return
     }
-    let line = vm.peek_l(this, LINE)
+    let socket = vm.peek_l(this, SOCKET)
     vm.put_i(this, IS_CLOSED, 1)
     if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
         if let Line(t) = mut b.value {
-            let goodbye = t.quit()
-            vm.host.line_say(line, goodbye)
+            // One that the server doesn't take is over already.
+            _ = vm.host.socket_send(socket, t.quit())
         }
     }
-    vm.host.line_close(line)
+    vm.host.socket_close(socket)
 }
 
 //@ com/mysql/cj/jdbc/ConnectionImpl.isClosed()Z

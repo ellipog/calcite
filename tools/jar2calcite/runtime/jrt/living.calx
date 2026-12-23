@@ -1,0 +1,401 @@
+module jrt.living
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{AttributeChange, Blow, tag_of, tag_uuid}
+import jrt.classes.{CRAFT_LIVING_ENTITY, CRAFT_PLAYER, ENTITY_REGAIN_HEALTH_EVENT_REGAIN_REASON, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LIVING_ENTITY}
+import jrt.damage.{type_by}
+import jrt.damage_numbers.{final_damage, has_own_parts, part_of, put_damage, put_guarded}
+import jrt.entity_enums.{item_key}
+import jrt.entities.{body_of, here, info, set_value, uuid_of, value}
+import jrt.entity_events.{damage_event, effect_in, guards_of, tell_damage, tell_effect, tell_heal}
+import jrt.entity_host.{act, animate, attribute, change_attribute, change_saved, give_effect, guards, hurt, kill as kill_now, set_flag, take_effect}
+import jrt.enums_bukkit.{known}
+import jrt.equipment.{slot_ref}
+import jrt.game.{need}
+import jrt.iterators.{elements}
+import jrt.items.{stack_ref}
+import jrt.outside.{Uuid}
+import jrt.players.{entity_ref, player_ref}
+import jrt.potions.{effect_ref, effect_type_key, tag_effect}
+import jrt.stack.{Effect}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What lives: its health, what hurts and heals it, its effects, whom it's after, and what it does with
+// its hands. `jrt.players` has what `Entity` and `Player` share, and `jrt.rays` what it looks at.
+//
+// A listener of the plugin's hears of what the plugin does to an entity here, in the middle of the
+// call, as on Paper. A blow that kills waits until the server's call is over, and the death is told then.
+
+// Health.
+
+/// The most health an entity can have.
+pub fn most_health(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let who = (try here(mut vm, this)) else return 0.0
+    return if let a = attribute(vm.host, who, "minecraft:max_health") { a.value } else { 0.0 }
+}
+
+//@ org/bukkit/entity/Damageable.getMaxHealth()D
+pub fn get_max_health(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try most_health(mut vm, this)
+}
+
+//@ org/bukkit/entity/Damageable.setMaxHealth(D)V
+pub fn set_max_health(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    if not (to > 0.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Max health amount ({to}) must be greater than 0")
+    }
+    let who = (try here(mut vm, this)) else return
+    _ = change_attribute(mut vm.host, who, "minecraft:max_health", AttributeChange.Base(to))
+    if let e = try info(mut vm, this) {
+        if f64(e.health) > to {
+            try set_health(mut vm, this, to)
+        }
+    }
+}
+
+//@ org/bukkit/entity/Damageable.resetMaxHealth()V
+pub fn reset_max_health(vm: mut Vm, this: Ref) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = change_attribute(mut vm.host, who, "minecraft:max_health", AttributeChange.Reset)
+}
+
+//@ org/bukkit/entity/Damageable.setHealth(D)V
+pub fn set_health(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    let most = try most_health(mut vm, this)
+    if not (to >= 0.0 and to <= most) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Health value ({to}) must be between 0 and {most}")
+    }
+    if to == 0.0 {
+        _ = kill_now(mut vm.host, who)
+        return
+    }
+    _ = change_saved(mut vm.host, who, tag_of("Health", Tag.Float(f32.nearest(to))))
+}
+
+//@ org/bukkit/entity/Damageable.kill()V
+//@ org/bukkit/entity/Damageable.kill(Lorg/bukkit/damage/DamageSource;)V
+pub fn kill_plain(vm: mut Vm, this: Ref) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = kill_now(mut vm.host, who)
+}
+
+//@ org/bukkit/entity/Damageable.heal(D)V
+pub fn heal(vm: mut Vm, this: Ref, by: f64) ! Thrown {
+    let reason = known(mut vm, ENTITY_REGAIN_HEALTH_EVENT_REGAIN_REASON, "CUSTOM")
+    try heal_for(mut vm, this, by, reason)
+}
+
+//@ org/bukkit/entity/Damageable.heal(DLorg/bukkit/event/entity/EntityRegainHealthEvent$RegainReason;)V
+pub fn heal_for(vm: mut Vm, this: Ref, by: f64, reason: Ref) ! Thrown {
+    let e = (try info(mut vm, this)) else return
+    if e.health <= 0.0 {
+        return
+    }
+    let most = try most_health(mut vm, this)
+    if let more = tell_heal(mut vm, this, by, reason) {
+        let who = (try here(mut vm, this)) else return
+        let now = (f64(e.health) + more).max(0.0).min(most)
+        _ = change_saved(mut vm.host, who, tag_of("Health", Tag.Float(f32.nearest(now))))
+    }
+}
+
+//@ org/bukkit/entity/Damageable.setAbsorptionAmount(D)V
+pub fn set_absorption(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    if not (to >= 0.0 and to.is_finite()) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "amount < 0 or non-finite")
+    }
+    _ = try set_value(mut vm, this, "AbsorptionAmount", Tag.Float(f32.nearest(to)))
+}
+
+// Damage.
+
+//@ org/bukkit/entity/Damageable.damage(D)V
+pub fn damage(vm: mut Vm, this: Ref, amount: f64) ! Thrown {
+    try damage_with(mut vm, this, amount, "minecraft:generic", NULL, NULL, NULL)
+}
+
+//@ org/bukkit/entity/Damageable.damage(DLorg/bukkit/entity/Entity;)V
+pub fn damage_by(vm: mut Vm, this: Ref, amount: f64, by: Ref) ! Thrown {
+    let kind = type_by(vm, by)
+    try damage_with(mut vm, this, amount, String(kind), by, by, NULL)
+}
+
+//@ org/bukkit/entity/Damageable.damage(DLorg/bukkit/damage/DamageSource;)V
+pub fn damage_from(vm: mut Vm, this: Ref, amount: f64, source: Ref) ! Thrown {
+    try need(mut vm, source, "damageSource cannot be null")
+    let kind = try item_key(vm, try vm.get_r(source, 0))
+    let (causing, direct, at) = (vm.peek_r(source, 1), vm.peek_r(source, 2), vm.peek_r(source, 3))
+    try damage_with(mut vm, this, amount, kind, causing, direct, at)
+}
+
+fn damage_with(vm: mut Vm, this: Ref, amount: f64, kind: String, causing: Ref, direct: Ref, at: Ref) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    let force = f32.nearest(amount.max(0.0))
+    // Nothing's told of what wouldn't hurt it.
+    let kept = guards(vm.host, who, kind, force) else return
+    let event = damage_event(mut vm, this, kind, direct, causing, at)
+    if vm.is_a(this, CRAFT_LIVING_ENTITY) {
+        let is_player = vm.is_a(this, CRAFT_PLAYER)
+        put_guarded(mut vm, event, f64(force), guards_of(kept), is_player)
+    } else {
+        put_damage(mut vm, event, f64(force))
+    }
+    if tell_damage(mut vm, event) {
+        return
+    }
+    let e = (try info(mut vm, this)) else return
+    var blow = Blow { kind: kind.copy(), amount: f32.nearest(vm.peek_d(event, 3)) }
+    if causing != NULL {
+        blow.by = some(try uuid_of(vm, causing))
+    }
+    if direct != NULL {
+        blow.direct = some(try uuid_of(vm, direct))
+    }
+    let left = final_damage(vm, event)
+    if has_own_parts(vm, event) {
+        // Absorption takes its part from what the rest left.
+        blow.fixed = some(f32.nearest((left - part_of(vm, event, 8)).max(0.0)))
+    }
+    blow.waits = e.living and left >= f64(e.health)
+    _ = hurt(mut vm.host, who, blow)
+}
+
+//@ org/bukkit/entity/LivingEntity.getLastDamage()D
+pub fn last_damage(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return if let b = try body_of(mut vm, this) { f64(b.last_damage) } else { 0.0 }
+}
+
+//@ org/bukkit/entity/LivingEntity.getKiller()Lorg/bukkit/entity/Player;
+pub fn get_killer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = (try body_of(mut vm, this)) else return NULL
+    let who = b.killer else return NULL
+    return if vm.host.is_online(who) { player_ref(mut vm, who) } else { NULL }
+}
+
+//@ org/bukkit/entity/LivingEntity.playHurtAnimation(F)V
+pub fn hurt_look(vm: mut Vm, this: Ref, yaw: f32) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "hurt_look", [("yaw", Tag.Float(yaw))])
+}
+
+// Effects.
+
+/// The effects an entity has now.
+pub fn effects_on(vm: mut Vm, this: Ref) -> List<Effect> ! Thrown {
+    if let List(all) = (try value(mut vm, this, "active_effects")) ?? Tag.End {
+        return all.map(|t| tag_effect(t))
+    }
+    return []
+}
+
+//@ org/bukkit/entity/LivingEntity.addPotionEffect(Lorg/bukkit/potion/PotionEffect;)Z
+pub fn add_effect(vm: mut Vm, this: Ref, effect: Ref) -> bool ! Thrown {
+    try need(mut vm, effect, "PotionEffect cannot be null")
+    let gets = (try effect_in(vm, effect)) else return false
+    let who = (try here(mut vm, this)) else return false
+    let had = (try effects_on(mut vm, this)).find(|e| e.key == gets.key)?.copy()
+    let stronger = if let old = had { gets.amplifier > old.amplifier or (gets.amplifier == old.amplifier and old.duration != -1 and (gets.duration == -1 or gets.duration > old.duration)) } else { true }
+    let (is_off, replaces) = tell_effect(mut vm, this, had, some(gets.copy()), "PLUGIN", NULL, stronger)
+    if is_off {
+        return false
+    }
+    if replaces and not stronger {
+        _ = take_effect(mut vm.host, who, some(gets.key.copy()))
+    }
+    return give_effect(mut vm.host, who, gets)
+}
+
+//@ org/bukkit/entity/LivingEntity.addPotionEffect(Lorg/bukkit/potion/PotionEffect;Z)Z
+pub fn add_effect_forced(vm: mut Vm, this: Ref, effect: Ref, force: bool) -> bool ! Thrown {
+    // Paper gives it either way.
+    _ = force
+    return try add_effect(mut vm, this, effect)
+}
+
+//@ org/bukkit/entity/LivingEntity.addPotionEffects(Ljava/util/Collection;)Z
+pub fn add_effects(vm: mut Vm, this: Ref, all: Ref) -> bool ! Thrown {
+    var fine = true
+    for effect in try elements(mut vm, all) {
+        if not (try add_effect(mut vm, this, effect)) {
+            fine = false
+        }
+    }
+    return fine
+}
+
+//@ org/bukkit/entity/LivingEntity.getPotionEffect(Lorg/bukkit/potion/PotionEffectType;)Lorg/bukkit/potion/PotionEffect;
+pub fn get_effect(vm: mut Vm, this: Ref, kind: Ref) -> Ref ! Thrown {
+    try need(mut vm, kind, "PotionEffectType cannot be null")
+    let key = try effect_type_key(vm, kind)
+    let found = (try effects_on(mut vm, this)).find(|e| e.key == key)?.copy()
+    return if let e = found { effect_ref(mut vm, e) } else { NULL }
+}
+
+//@ org/bukkit/entity/LivingEntity.hasPotionEffect(Lorg/bukkit/potion/PotionEffectType;)Z
+pub fn has_effect(vm: mut Vm, this: Ref, kind: Ref) -> bool ! Thrown {
+    return (try get_effect(mut vm, this, kind)) != NULL
+}
+
+//@ org/bukkit/entity/LivingEntity.getActivePotionEffects()Ljava/util/Collection;
+pub fn active_effects(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for e in try effects_on(mut vm, this) {
+        let o = effect_ref(mut vm, e)
+        out.push(o)
+    }
+    return vm.new_list(out)
+}
+
+fn remove_one(vm: mut Vm, this: Ref, who: Uuid, had: Effect) -> bool {
+    if tell_effect(mut vm, this, some(had.copy()), none, "PLUGIN", NULL, true).0 {
+        return false
+    }
+    return take_effect(mut vm.host, who, some(had.key.copy()))
+}
+
+//@ org/bukkit/entity/LivingEntity.removePotionEffect(Lorg/bukkit/potion/PotionEffectType;)V
+pub fn remove_effect(vm: mut Vm, this: Ref, kind: Ref) ! Thrown {
+    try need(mut vm, kind, "PotionEffectType cannot be null")
+    let key = try effect_type_key(vm, kind)
+    let who = (try here(mut vm, this)) else return
+    let had = (try effects_on(mut vm, this)).find(|e| e.key == key)?.copy() else return
+    _ = remove_one(mut vm, this, who, had)
+}
+
+//@ org/bukkit/entity/LivingEntity.clearActivePotionEffects()Z
+pub fn clear_effects(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let who = (try here(mut vm, this)) else return false
+    var any = false
+    for had in try effects_on(mut vm, this) {
+        if remove_one(mut vm, this, who, had) {
+            any = true
+        }
+    }
+    return any
+}
+
+// Whom it's after, and whom it's tied to.
+
+//@ org/bukkit/entity/Mob.getTarget()Lorg/bukkit/entity/LivingEntity;
+//@ org/bukkit/entity/Creature.getTarget()Lorg/bukkit/entity/LivingEntity;
+pub fn get_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = (try body_of(mut vm, this)) else return NULL
+    let who = b.target else return NULL
+    let found = entity_ref(mut vm, who)
+    return if found != NULL and vm.is_a(found, LIVING_ENTITY) { found } else { NULL }
+}
+
+//@ org/bukkit/entity/LivingEntity.isLeashed()Z
+pub fn is_leashed(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try value(mut vm, this, "leash")) != none
+}
+
+//@ org/bukkit/entity/LivingEntity.getLeashHolder()Lorg/bukkit/entity/Entity;
+pub fn leash_holder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = (try value(mut vm, this, "leash")) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Entity not leashed")
+    // By an entity, or tied to a block, where the knot is an entity the server hasn't given.
+    let who = tag_uuid(held.get("UUID") ?? Tag.End) else return NULL
+    return entity_ref(mut vm, who)
+}
+
+// Its hands.
+
+//@ org/bukkit/entity/LivingEntity.swingMainHand()V = 0
+//@ org/bukkit/entity/LivingEntity.swingOffHand()V = 3
+pub fn swing(vm: mut Vm, what: str, this: Ref) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = animate(mut vm.host, who, if what == "0" { 0 } else { 3 })
+}
+
+//@ org/bukkit/entity/LivingEntity.swingHand(Lorg/bukkit/inventory/EquipmentSlot;)V
+pub fn swing_hand(vm: mut Vm, this: Ref, hand: Ref) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    let main = slot_ref(mut vm, "mainhand")
+    let off = slot_ref(mut vm, "offhand")
+    if hand != main and hand != off {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Hand must be HAND or OFF_HAND")
+    }
+    _ = animate(mut vm.host, who, if hand == main { 0 } else { 3 })
+}
+
+//@ org/bukkit/entity/LivingEntity.hasActiveItem()Z
+//@ org/bukkit/entity/LivingEntity.isHandRaised()Z
+pub fn uses_item(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return if let b = try body_of(mut vm, this) { b.using_hand >= 0 } else { false }
+}
+
+//@ org/bukkit/entity/LivingEntity.getActiveItemHand()Lorg/bukkit/inventory/EquipmentSlot;
+//@ org/bukkit/entity/LivingEntity.getHandRaised()Lorg/bukkit/inventory/EquipmentSlot;
+pub fn using_hand(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = (try body_of(mut vm, this)) else return slot_ref(mut vm, "mainhand")
+    return slot_ref(mut vm, if b.using_hand == 1 { "offhand" } else { "mainhand" })
+}
+
+//@ org/bukkit/entity/LivingEntity.getActiveItemRemainingTime()I
+//@ org/bukkit/entity/LivingEntity.getItemUseRemainingTime()I
+//@ org/bukkit/entity/LivingEntity.getItemInUseTicks()I
+pub fn using_left(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return if let b = try body_of(mut vm, this) { b.using_left.max(0) } else { 0 }
+}
+
+//@ org/bukkit/entity/LivingEntity.getActiveItemUsedTime()I
+//@ org/bukkit/entity/LivingEntity.getHandRaisedTime()I
+pub fn used_for(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return if let b = try body_of(mut vm, this) { b.using_for.max(0) } else { 0 }
+}
+
+//@ org/bukkit/entity/LivingEntity.getActiveItem()Lorg/bukkit/inventory/ItemStack;
+pub fn active_item(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = (try body_of(mut vm, this)) else return stack_ref(mut vm, Tag.End)
+    return stack_ref(mut vm, b.using ?? Tag.End)
+}
+
+//@ org/bukkit/entity/LivingEntity.getItemInUse()Lorg/bukkit/inventory/ItemStack;
+pub fn item_in_use(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = (try body_of(mut vm, this)) else return NULL
+    return if let stack = b.using { stack_ref(mut vm, stack) } else { NULL }
+}
+
+//@ org/bukkit/entity/LivingEntity.isJumping()Z
+pub fn is_jumping(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return if let b = try body_of(mut vm, this) { b.jumping } else { false }
+}
+
+//@ org/bukkit/entity/LivingEntity.setJumping(Z)V
+pub fn set_jumping(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = set_flag(mut vm.host, who, "jumping", to)
+}
+
+// Its breath.
+
+//@ org/bukkit/entity/LivingEntity.getMaximumAir()I
+pub fn most_air(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 300
+}
+
+//@ org/bukkit/entity/LivingEntity.getMaximumNoDamageTicks()I
+pub fn most_unhurt(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 20
+}
+
+//@ org/bukkit/entity/LivingEntity.getNoDamageTicks()I
+pub fn unhurt_for(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return if let b = try body_of(mut vm, this) { b.no_damage_ticks } else { 0 }
+}
+
+//@ org/bukkit/entity/LivingEntity.setNoDamageTicks(I)V
+pub fn set_unhurt_for(vm: mut Vm, this: Ref, ticks: i32) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "state", [("no_damage_ticks", Tag.Int(ticks))])
+}
+
+//@ org/bukkit/entity/LivingEntity.setLastDamage(D)V
+pub fn set_last_damage(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = act(mut vm.host, who, "state", [("last_damage", Tag.Float(f32.nearest(to)))])
+}

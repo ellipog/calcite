@@ -131,34 +131,38 @@ fn mcp_store(store: DirectoryStore, owner: Owner, tool: Tool) -> McpResult ! Sto
     match tool {
         Tool.Releases(project) => {
             var out: List<Json> = []
-            for (review, submission) in try store.creator_releases(owner, project, String()) {
-                out.push(mcp.release_json(review, submission))
+            for release in try store.creator_releases(owner, project) {
+                out.push(mcp.release_json(release))
             }
             return McpResult.Data(Json.Array(out))
         },
         Tool.Release(digest) => {
-            let rows = try store.creator_releases(owner, String(), digest)
-            if not rows.is_empty() {
-                let (review, submission) = rows[0]
-                return McpResult.Data(mcp.release_json(review.copy(), submission.copy()))
-            }
-            return McpResult.Error("release_not_found")
+            let release = try store.creator_release(owner, digest) else return McpResult.Error("release_not_found")
+            return McpResult.Data(mcp.release_json(release))
         },
         _ => return try projects(store, owner, tool),
     }
 }
 
-// What the creator pages ask of the store (CAL-2248): the publisher's draft listings, one saved,
-// a new one at revision 0, or removed, and their profile, or a new one at a time.
+// What the creator pages ask of the store (CAL-2248): the publisher's draft listings without
+// their long texts, one whole, one saved, a new one at revision 0, or removed, and their profile,
+// or a new one at a time.
 enum StudioAsk {
     Projects(Owner)
+    Project(Owner, String)
     Save(Owner, String, i64, Json)
     Remove(Owner, String)
     Profile(Owner)
     SetProfile(Owner, Json, i64)
 }
 
-// A draft listing saved as the MCP tools save it, answered as `GET /api/v1/projects` lists it.
+// The draft listing `id`, whole.
+fn whole_project(store: DirectoryStore, owner: Owner, id: String) -> McpResult ! StoreError {
+    let rows = try store.creator_projects(owner, id)
+    return if rows.is_empty() { McpResult.Error("project_not_found") } else { McpResult.Data(rows[0].copy()) }
+}
+
+// A draft listing saved as the MCP tools save it, answered as `whole_project` gives it.
 fn save_project(store: DirectoryStore, owner: Owner, id: String, revision: i64, fields: Json) -> McpResult ! StoreError {
     let call = if revision == 0 { Tool.Create(id.copy(), fields.copy()) } else { Tool.Update(id.copy(), revision, fields.copy()) }
     match try projects(store, owner.copy(), call) {
@@ -167,13 +171,13 @@ fn save_project(store: DirectoryStore, owner: Owner, id: String, revision: i64, 
         // The ID is the address's here, and the MCP tools' `project`.
         McpResult.Invalid(problem) => return McpResult.Invalid(if problem.at == "project" { field_problem(String("id"), problem.why) } else { problem.copy() }),
     }
-    let rows = try store.studio_projects(owner, id)
-    return if rows.is_empty() { McpResult.Error("project_not_found") } else { McpResult.Data(rows[0].copy()) }
+    return try whole_project(store, owner, id)
 }
 
 fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreError {
     match ask {
-        StudioAsk.Projects(owner) => return McpResult.Data(Json.Array(try store.studio_projects(owner, String()))),
+        StudioAsk.Projects(owner) => return McpResult.Data(Json.Array(try store.creator_project_list(owner))),
+        StudioAsk.Project(owner, id) => return try whole_project(store, owner, id),
         StudioAsk.Save(owner, id, revision, fields) => return try save_project(store, owner, id, revision, fields),
         StudioAsk.Remove(owner, id) => {
             if not (try store.remove_creator_project(owner, id)) {
@@ -1934,8 +1938,8 @@ impl Loop {
     // Asks the store what a creator page asked for, and answers with it.
     fn studio(mut self, at: own Parked, ask: own StudioAsk) {
         let key = match ask {
-            StudioAsk.Projects(_) => "projects",
-            StudioAsk.Save(_, _, _, _) => "project",
+            StudioAsk.Projects(_) => "drafts",
+            StudioAsk.Project(_, _) | StudioAsk.Save(_, _, _, _) => "project",
             StudioAsk.Remove(_, _) => "removed",
             _ => "profile",
         }
@@ -2268,6 +2272,7 @@ impl Loop {
                 self.park(t, at, Then.Plain)
             },
             Route.Projects => self.studio(at, StudioAsk.Projects(owner_of(session.account))),
+            Route.Project(id) => self.studio(at, StudioAsk.Project(owner_of(session.account), id.copy())),
             Route.SaveProject(id) => {
                 let fields = long_body_json(at.req.body, PROJECT_BODY_MAX) else {
                     self.send(at, field_refusal(body_problem(PROJECT_BODY_MAX), loc))

@@ -826,6 +826,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | メインハンド。 |
 | `item` | `item` | いいえ | メインハンドのスタック。空なら省略する。 省略できます。 |
 | `sneaking` | `bool` | いいえ | サーバーから見てスニーク中かどうか。 |
+| `block` | `block_pos` | いいえ | 届く範囲にあれば、見ているブロック。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | 見ているブロックの面。 省略できます。 |
 
 ## player_slot_change
 
@@ -1326,6 +1328,22 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `fills` | `bool` | いいえ | 空けるのではなく、満たすのかどうか。 |
 | `item` | `item` | いいえ | バケツ。 |
 | `result` | `item` | はい | 代わりに受け取るもの。クリエイティブモードのプレイヤーは空けたバケツをそのまま持ちます。 |
+
+## player_hit_block
+
+プレイヤーがブロックを掘ろうとクリックしました。クリックごとに 1 回、ブロックに伝わる前、`player_break_check` の前に発火します。キャンセルするとブロックは残ります。スポーン保護の範囲など、掘れないブロックは通知されません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | クリックした面。 |
+| `item` | `item` | いいえ | メインハンドのアイテム。空なら省略されます。 省略できます。 |
+| `instant` | `bool` | はい | ブロックがすぐに壊れるかどうか。草や、クリエイティブモードのすべてのブロックが該当します。true にすると、すぐには壊れないブロックも壊れます。false は無視されます。 |
 
 ## menu_drag
 

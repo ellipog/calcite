@@ -826,6 +826,8 @@ A client requested a swing, before the server handles it. The packet supplies no
 | `hand` | [`enum:Hand`](types.md#hand) | no | The main hand. |
 | `item` | `item` | no | The main-hand stack, omitted when empty. Optional. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
+| `block` | `block_pos` | no | The block they look at, if one is in their reach. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The face of it they look at. Optional. |
 
 ## player_slot_change
 
@@ -1326,6 +1328,22 @@ A player is about to fill a bucket from a block, or to empty one.
 | `fills` | `bool` | no | Whether it's filled, and not emptied. |
 | `item` | `item` | no | The bucket. |
 | `result` | `item` | yes | What they get for it. A player in creative mode keeps the one they empty. |
+
+## player_hit_block
+
+A player clicked a block to dig it, once a click, before the block hears of it and before `player_break_check`. Cancelling keeps the block. Blocks they can't dig, such as those under spawn protection, aren't told of.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 106 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block. |
+| `face` | [`enum:Face`](types.md#face) | no | The face they clicked. |
+| `item` | `item` | no | The item in their main hand, left out if empty. Optional. |
+| `instant` | `bool` | yes | Whether the block breaks at once, as grass does, and every block for a player in creative mode. Set to true to break one that wouldn't. False is ignored. |
 
 ## menu_drag
 

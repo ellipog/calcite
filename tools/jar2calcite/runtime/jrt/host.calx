@@ -1,14 +1,24 @@
 module jrt.host
 
 import jrt.access_lists.{OPERATORS, changed, whose}
+import jrt.fake_entities.{Entities, info_of}
 import jrt.bag_host.{BagHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, LineNews, Place, SqlAsk, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAsk, HttpResult}
 import std.nbt.{Tag}
 
 // Everything outside the machine, with plain Calx types. This one is a stand-in for tests: it keeps
 // files in memory and notes what the plugin did. `tools/jar2calcite/runtime/real/host.calx` has the
 // same functions on Calcite's plugin SDK, and `jrt.outside` the types both use.
+
+/// A connection the plugin made: to whom, what's still to come of it, what the plugin sent, and when it last did.
+pub struct FakeSocket {
+    pub address: String
+    pub news: List<SocketNews> = []
+    pub sent: List<u8> = []
+    pub closed: bool = false
+    at: i64
+}
 
 pub struct Host {
     /// What the plugin did, a line each, for tests to compare.
@@ -26,10 +36,23 @@ pub struct Host {
     /// Every request the plugin has made, and when.
     pub asked: List<HttpAsk> = []
     asked_at: List<i64> = []
+    /// Who can be connected to, by name or address and port, and what each says to what: first what the plugin sends
+    /// in one write, or nothing as it connects, and then what comes back. With a `\u{4}` at the end of that, the
+    /// connection is over. Nobody else is there.
+    pub peers: Map<String, List<(String, String)>> = Map()
+    /// Or what's at the other end of every connection, for a test that plays a server with more to say. It's called
+    /// as one opens and after each write, and takes what it has read out of `sent`.
+    pub other_end: (fn(mut FakeSocket))? = none
+    /// Every connection the plugin has made. A test can add to its news.
+    pub sockets: List<FakeSocket> = []
     pub players: List<FakePlayer> = []
     pub worlds: List<FakeWorld> = []
     /// Entities that aren't players, by their UUID as text.
     pub entities: Map<String, EntityInfo> = Map()
+    /// Those `jrt.entity_host` keeps, with all they are.
+    pub bodies: Entities = Entities()
+    /// The names of registries' entries, for events that have the handle of one.
+    pub entries: List<String> = []
     pub checks_accounts: bool = true
     pub version: String = "26.4.1"
     pub most_players: i32 = 20
@@ -58,21 +81,6 @@ pub struct Host {
     pub bags: BagHost = BagHost()
     /// What answers SQL, in a test that has SQLite: a WebAssembly program can't.
     pub answer_sql: (fn(SqlAsk) -> List<u8> ! FileError)? = none
-    /// The lines to other machines, and what's at the other end of each: it's called when a line opens
-    /// and whenever the plugin has said something.
-    pub lines: List<FakeLine> = []
-    pub other_end: (fn(mut FakeLine))? = none
-}
-
-/// A line to another machine.
-pub struct FakeLine {
-    pub address: String
-    /// What the plugin said that the other end hasn't taken yet.
-    pub said: List<u8> = []
-    /// What the plugin hears next, once the tick it was said in is over.
-    pub news: List<LineNews> = []
-    pub is_closed: bool = false
-    heard: i64 = 0
 }
 
 impl Host {
@@ -127,7 +135,8 @@ impl Host {
 
     // The server's own folder is always there.
     fn is_folder(self, path: String) -> bool {
-        return path.is_empty() or self.folders.contains(path)
+        // A server always has the one its plugins are in.
+        return path.is_empty() or path == "plugins" or self.folders.contains(path)
     }
 
     pub fn file_info(self, path: String) -> FileInfo? {
@@ -217,49 +226,73 @@ impl Host {
         return try answer(ask)
     }
 
-    /// Opens a line to `HOST:PORT` and gives its number. What comes of it comes in a later tick.
-    pub fn line_open(mut self, address: String) -> i64 {
-        var line = FakeLine { address: address.copy() }
-        if let f = self.other_end {
-            f(mut line)
-        } else {
-            line.news.push(LineNews.Gone("Connection refused"))
-        }
-        line.heard = self.clock
-        self.lines.push(line)
-        return i64.wrap(self.lines.len()) - 1
-    }
-
-    pub fn line_say(mut self, id: i64, bytes: List<u8>) {
-        let at = usize.wrap(id)
-        if self.lines[at].is_closed {
-            return
-        }
-        self.lines[at].said.extend(bytes)
-        if let f = self.other_end {
-            f(mut self.lines[at])
-        }
-        self.lines[at].heard = self.clock
-    }
-
-    pub fn line_has_news(self, id: i64) -> bool {
-        let at = usize.wrap(id)
-        return not self.lines[at].news.is_empty() and self.lines[at].heard < self.clock
-    }
-
-    pub fn line_news(mut self, id: i64) -> LineNews {
-        return if self.line_has_news(id) { self.lines[usize.wrap(id)].news.remove(0) } else { LineNews.Nothing }
-    }
-
-    pub fn line_close(mut self, id: i64) {
-        self.lines[usize.wrap(id)].is_closed = true
-    }
-
     /// Starts a request and gives its number. The answer comes in a later tick.
     pub fn http_start(mut self, ask: HttpAsk) -> i64 {
         self.asked.push(ask.copy())
         self.asked_at.push(self.clock)
         return i64.wrap(self.asked.len()) - 1
+    }
+
+    /// Connects to a `host:port`, off the tick, and gives the connection's number, which isn't 0.
+    pub fn socket_open(mut self, address: String) -> i64 {
+        var s = FakeSocket { address: address.copy(), at: self.clock }
+        if let speak = self.other_end {
+            speak(mut s)
+        } else if self.peers.contains(address) {
+            s.news.push(SocketNews.Opened)
+            s.news.extend(self.said_to(address, String()))
+        } else {
+            s.news.push(SocketNews.Ended("closed"))
+        }
+        self.sockets.push(s)
+        return i64.wrap(self.sockets.len())
+    }
+
+    /// What has come of a connection since this was last asked, in order.
+    pub fn socket_news(mut self, number: i64) -> List<SocketNews> {
+        let i = usize.wrap(number - 1)
+        if self.sockets[i].at >= self.clock {
+            return []
+        }
+        let news = self.sockets[i].news.copy()
+        self.sockets[i].news.clear()
+        return news
+    }
+
+    /// Sends bytes. False if the connection is over.
+    pub fn socket_send(mut self, number: i64, bytes: List<u8>) -> bool {
+        let i = usize.wrap(number - 1)
+        if self.sockets[i].closed {
+            return false
+        }
+        self.sockets[i].sent.extend(bytes)
+        if let speak = self.other_end {
+            speak(mut self.sockets[i])
+        }
+        let more = self.said_to(self.sockets[i].address, String.from_utf8(bytes.copy()) ?? String())
+        self.sockets[i].news.extend(more)
+        self.sockets[i].at = self.clock
+        return true
+    }
+
+    fn said_to(self, address: String, text: String) -> List<SocketNews> {
+        var out: List<SocketNews> = []
+        let all = self.peers.find(address) else return out
+        for (sent, back) in all {
+            if sent == text {
+                if not back.trim_suffix("\u{4}").is_empty() {
+                    out.push(SocketNews.Came(back.trim_suffix("\u{4}").to_bytes()))
+                }
+                if back.ends_with("\u{4}") {
+                    out.push(SocketNews.Ended("closed"))
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn socket_close(mut self, number: i64) {
+        self.sockets[usize.wrap(number - 1)].closed = true
     }
 
     /// What came of a request. Once it isn't `Waiting`, nothing asks for it again.
@@ -353,7 +386,7 @@ impl Host {
         return self.worlds.position(|w| w.info.id == id)
     }
 
-    fn named(self, who: Uuid) -> String {
+    pub fn named(self, who: Uuid) -> String {
         return self.player_name(who) ?? who.text()
     }
 
@@ -456,6 +489,11 @@ impl Host {
     /// Where a connection says it connected, with the port, and the address it's from.
     pub fn connection_with(self, raw: u64) -> (String, String) {
         return if let c = self.connections.find(raw) { c.copy() } else { (String(), String()) }
+    }
+
+    /// The name of a registry's entry by its handle, which is its place in `entries` here.
+    pub fn entry_name(self, raw: u64) -> String {
+        return if raw < u64(self.entries.len()) { self.entries[usize.wrap(raw)].copy() } else { "" }
     }
 
     pub fn uuid_of_entity(self, raw: u64) -> Uuid? {
@@ -689,6 +727,9 @@ impl Host {
     pub fn entity(self, who: Uuid) -> EntityInfo? {
         if let e = self.entities.find("{who.text()}") {
             return some(e.copy())
+        }
+        if let e = info_of(self.bodies, who) {
+            return some(e)
         }
         let at = self.player_at(who) else return none
         if not self.players[at].online {
