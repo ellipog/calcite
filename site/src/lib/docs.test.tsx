@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -39,6 +39,34 @@ test("a decision's id in the text links to it, with three digits or four", () =>
 	const html = renderToStaticMarkup(<Markdown source="Settled (D16), then again (D2306, D2560), and D9999 isn't one." path="docs/plugins/STORAGE.md" />);
 	const links = [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*title="([^"]+)"[^>]*>(D\d+)<\/a>/g)].map((m) => [m[3], m[1].replace(SITE.blob, ''), m[2].slice(0, 15)]);
 	assert.deepEqual(links, [['D16', 'docs/decisions.md', 'Plugin instance'], ['D2306', 'docs/decisions.md', 'Rescue recovery'], ['D2560', 'docs/decisions/D2560.md', 'A new decision ']]);
+});
+
+test("a guide page's pictures are drawn at their own size, from a translation too, and any other is refused", async () => {
+	const drawn = (source: string, path: string) => renderToStaticMarkup(<Markdown source={source} path={path} />);
+	const map = readFileSync(join(ROOT, 'docs/guide/images/map.png'));
+	for (const [src, path] of [['images/map.png', 'docs/guide/maps.md'], ['../../../../guide/images/map.png', 'docs/i18n/nb/docs/guide/maps.md']]) {
+		const html = drawn(`Before.\n\n![A map](${src})\n\nAfter.`, path);
+		assert.match(html, new RegExp(`<img src="/docs-media/map\\.png" width="${map.readUInt32BE(16)}" height="${map.readUInt32BE(20)}" alt="A map"`));
+		assert.doesNotMatch(html, /!/);
+	}
+	assert.throws(() => drawn('![Gone](images/gone.png)', 'docs/guide/maps.md'), /docs\/guide\/images\/gone\.png/);
+	assert.throws(() => drawn('![Out](../../assets/logo/calcite-banner.png)', 'docs/guide/maps.md'), /calcite-banner\.png/);
+
+	const { GET, generateStaticParams } = await import('@/app/docs-media/[name]/route');
+	assert.ok(generateStaticParams().some((p) => p.name === 'map.png'));
+	const answer = await GET(new Request('https://calcitemc.com/docs-media/map.png'), { params: Promise.resolve({ name: 'map.png' }) });
+	assert.equal(answer.headers.get('Content-Type'), 'image/png');
+	assert.deepEqual(Buffer.from(await answer.arrayBuffer()), map);
+	// Not one of the pages that go to app/[locale].
+	const { afterFiles } = (await nextConfig('phase-production-build').rewrites?.()) as { afterFiles: { source: string }[] };
+	assert.match(afterFiles[1].source, /\|docs-media\(\?:\/\|\$\)\|/);
+});
+
+test('every page of the guide in each language has the same pictures', () => {
+	const pictures = (body: string) => [...body.matchAll(/^!\[[^\]]+\]\((\S+)\)$/gm)].map((m) => m[1].replace(/^.*\/images\//, 'images/'));
+	const english = docs('en').map((page) => pictures(page.body));
+	assert.ok(english.some((names) => names.length > 0));
+	for (const locale of LOCALES) assert.deepEqual(docs(locale).map((page) => pictures(page.body)), english, locale);
 });
 
 // Use the generated files, not the index table that drives discovery.
