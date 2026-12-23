@@ -1,0 +1,186 @@
+/// What a converted plugin is told of entities on a live server before it's done (CAL-2835): what
+/// spawns and why, explosions, blocks that mobs change, and what players do: sneak, get hungry, fish,
+/// shear, shoot and go to bed. A listener that stops one, or changes it, is heard. The plugin is lines
+/// of a little Java, which `test.support.java_lines` makes a jar of.
+module test.plugin_java_entity_events
+
+import protocol.play.{ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundPlayerInput}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet, use_item, use_on}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+on CreatureSpawnEvent
+  log "creature", e.getEntityType(), e.getSpawnReason(), e.getEntity().isValid()
+  if e.getEntityType().equals(EntityType.PIG)
+    e.setCancelled(true)
+  end
+  if e.getEntityType().equals(EntityType.COW)
+    e.getEntity().setCustomName("Bess")
+  end
+on ItemSpawnEvent
+  log "item", e.getEntity().getItemStack().getType(), e.getEntity().getItemStack().getAmount()
+on ProjectileLaunchEvent
+  log "launch", e.getEntityType()
+on VehicleCreateEvent
+  log "vehicle", e.getVehicle().getType()
+on LightningStrikeEvent
+  log "strike", e.getCause()
+on ExplosionPrimeEvent
+  log "prime", e.getEntityType(), e.getRadius(), e.getFire()
+  if e.getEntityType().equals(EntityType.CREEPER)
+    e.setCancelled(true)
+  end
+on EntityExplodeEvent
+  log "explode", e.getEntityType(), e.getYield(), e.getExplosionResult(), e.blockList().isEmpty()
+  e.blockList().clear()
+on EntityChangeBlockEvent
+  log "change", e.getEntityType(), e.getTo(), e.getBlock().getType()
+on PlayerToggleSneakEvent
+  log "sneak", e.isSneaking()
+on FoodLevelChangeEvent
+  log "food", e.getFoodLevel(), e.getItem()
+  e.setFoodLevel(5)
+on PlayerFishEvent
+  log "fish", e.getState(), e.getHand(), e.getCaught()
+on PlayerShearEntityEvent
+  log "shear", e.getEntity().getType(), e.getItem().getType()
+  e.setCancelled(true)
+on EntityShootBowEvent
+  log "shoot", e.getEntityType(), e.getForce(), e.getBow().getType(), e.getConsumable().getType(), e.getProjectile().getType()
+on PlayerBedEnterEvent
+  log "bed", e.getBedEnterResult(), e.getBed().getType()
+on PlayerBedLeaveEvent
+  log "up", e.getBed().getType()
+"#
+
+/// The plugin logged exactly these lines in the `ticks` ticks after `line` ran on the console, or, where
+/// that's empty, since the last look.
+fn heard(s: mut Server, line: String, ticks: i32, want: List<str>) {
+    if not line.is_empty() {
+        s.listen()
+        s.log.clear()
+        s.rig.console(line)
+    }
+    s.rig.tick_n(ticks)
+    s.listen()
+    assert(s.faults.is_empty(), "{line}: faults: {s.faults}")
+    let got = s.log.map(|l| l.trim_prefix("[watcher] ").copy())
+    assert(got == want.map(|w| String(w)), "{line}: {got}")
+    s.log.clear()
+}
+
+fn passes(s: mut Server, test: String, does: bool) {
+    let there = answer_fast(mut s.rig, "execute {test}")
+    assert(there.contains("passed") == does, "{test}: {there}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Watcher.jar")
+    write(jar, plugin_jar("Watcher", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "watcher.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "gamerule mob_griefing true", "fill -3 99 -3 30 99 3 stone", "fill -3 100 -3 30 106 3 air", "tp Ann 0.5 100 0.5 -90 0"] {
+        s.rig.console(line)
+    }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+
+    // What comes into the world, and why.
+    heard(mut s, "summon zombie 6 100 2 \{NoAI:1b\}", 1, ["creature ZOMBIE COMMAND true"])
+    heard(mut s, "summon pig 6 100 2", 1, ["creature PIG COMMAND true"])
+    passes(mut s, "if entity @e[type=pig]", false)
+    heard(mut s, "summon cow 6 100 2 \{NoAI:1b\}", 1, ["creature COW COMMAND true"])
+    passes(mut s, "if entity @e[type=cow,name=Bess]", true)
+    heard(mut s, "summon item 12 100 2 \{Item:\{id:\"minecraft:dirt\",count:3\}\}", 1, ["item DIRT 3"])
+    heard(mut s, "summon minecart 12 100 2", 1, ["vehicle MINECART"])
+    heard(mut s, "summon lightning_bolt 16 100 -2", 1, ["strike COMMAND"])
+    s.rig.console("kill @e[type=!player]")
+    s.rig.tick_n(30)
+
+    // What explodes. The list is empty once the listener is done with it.
+    heard(mut s, "summon tnt 25 100 0 \{fuse:1\}", 4, ["prime TNT 4.0 false", "explode TNT 1.0 DESTROY false"])
+    passes(mut s, "if block 25 99 0 stone", true)
+    // One that's called off, so the creeper is still there.
+    heard(mut s, "summon creeper 25 100 0 \{NoAI:1b,ignited:1b,Fuse:1s\}", 4, ["creature CREEPER COMMAND true", "prime CREEPER 3.0 false"])
+    passes(mut s, "if entity @e[type=creeper]", true)
+    s.rig.console("kill @e[type=!player]")
+    s.rig.tick_n(25)
+
+    // A block that falls, and settles.
+    heard(mut s, "setblock 12 104 0 sand", 40, ["change FALLING_BLOCK SAND AIR"])
+
+    // What a player does.
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    heard(mut s, "", 2, ["sneak true"])
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    heard(mut s, "", 2, ["sneak false"])
+
+    s.rig.console("item replace entity Ann weapon.mainhand with fishing_rod")
+    s.rig.send(ann, use_item(1, -90.0f32, -10.0f32))
+    heard(mut s, "", 2, ["fish FISHING HAND null", "launch FISHING_BOBBER"])
+    s.rig.send(ann, use_item(2, -90.0f32, -10.0f32))
+    heard(mut s, "", 2, ["fish REEL_IN HAND null"])
+
+    s.rig.console("item replace entity Ann weapon.mainhand with shears")
+    s.rig.clients[ann].seen.clear()
+    heard(mut s, "summon sheep 2 100 0 \{NoAI:1b\}", 2, ["creature SHEEP COMMAND true"])
+    let seen = s.rig.clients[ann].seen.copy()
+    assert(seen.len() == 1, "Ann sees {seen}")
+    s.rig.send(ann, packet(ServerboundInteract { entity_id: seen[0], hand: 0, rest: [0u8, 0u8] }, State.Play))
+    heard(mut s, "", 2, ["shear SHEEP SHEARS"])
+    passes(mut s, "if entity @e[type=sheep,nbt=\{Sheared:0b\}]", true)
+    s.rig.console("kill @e[type=sheep]")
+    s.rig.tick_n(25)
+
+    s.rig.console("item replace entity Ann weapon.mainhand with bow")
+    s.rig.console("item replace entity Ann hotbar.5 with arrow 4")
+    s.rig.send(ann, use_item(3, -90.0f32, -20.0f32))
+    s.rig.tick_n(25)
+    s.listen()
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 4 }, State.Play))
+    heard(mut s, "", 2, ["shoot PLAYER 1.0 BOW ARROW ARROW", "launch ARROW"])
+
+    // To bed, and up again.
+    s.rig.console("time set midnight")
+    s.rig.console("setblock 2 100 0 red_bed[part=foot,facing=east]")
+    s.rig.console("setblock 3 100 0 red_bed[part=head,facing=east]")
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.send(ann, use_on(BlockPos { x: 3, y: 100, z: 0 }, 5))
+    heard(mut s, "", 3, ["bed OK RED_BED"])
+    s.rig.send(ann, packet(ServerboundPlayerCommand { entity_id: 0, action: 0, data: 0 }, State.Play))
+    heard(mut s, "", 3, ["up RED_BED"])
+
+    // Hunger, which the listener has its own idea of.
+    s.rig.console("effect give Ann hunger 3 255")
+    s.rig.tick_n(60)
+    s.logged("food 19 null")
+    let food = answer_fast(mut s.rig, "data get entity Ann foodLevel")
+    assert(food.contains("5"), food)
+
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}
