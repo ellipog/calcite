@@ -1,23 +1,27 @@
 /// Checks a player places the blocks a plugin's items say they place, where its live instance leaves
-/// that to the server, as the items of the blocks they take after are placed, and that a plugin is
-/// told of a block that goes without dropping what it holds (CAL-2676).
+/// that to the server, as the items of the blocks they take after are placed, that a plugin is told
+/// of a block that goes without dropping what it holds, and that a player who comes back isn't put
+/// in the boxes a plugin gave a block (CAL-2676).
 module test.plugin_live_places
 
-import protocol.play.{ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundUseItemOn}
 import protocol.state.{State}
+import protocol.wire.{Writer}
 import std.env.{variable}
 import std.fs.{make_dir_all, write_text}
 import std.path.{join}
-import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.hostile.{Rig, answer, load_nether, named, packet, stopped}
 import test.support.live_probe.{hears, joined, lines, probe, probe_server, step}
 import test.support.plugin_fixture.{live_fixture, run_child}
 import world.pos.{BlockPos}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "AbiError, BLOCK_CALLBACK_REMOVE, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, BlockPlaceCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM"
+const IMPORTS: str = "AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, BlockPlaceCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM"
 
 const CODE: str = #"
+import std.bytes.{put_f32_le}
+
 struct Probe {
     uses: i32 = 0
 }
@@ -38,6 +42,7 @@ fn register(ctx: GlobalCtx) ! AbiError {
         ("stairs", String("template:'minecraft:oak_stairs',properties:\{facing:['north','south','west','east'],half:['top','bottom'],shape:['straight','inner_left','inner_right','outer_left','outer_right'],waterlogged:['false','true']\},default:\{facing:'north',half:'bottom',shape:'straight',waterlogged:'false'\}")),
         ("wall", "template:'minecraft:cobblestone_wall',properties:\{up:['false','true'],{SIDES},waterlogged:['false','true']\},default:\{up:'true',north:'none',south:'none',west:'none',east:'none',waterlogged:'false'\}"),
         ("pane", "template:'minecraft:glass_pane',properties:\{{OPEN},waterlogged:['false','true']\},default:\{north:'false',south:'false',west:'false',east:'false',waterlogged:'false'\}"),
+        ("stand", String("template:'minecraft:stone',own_shape:1b,properties:\{boxes:['its','low','none','wide','long','step','tall','hung']\},default:\{boxes:'its'\},callbacks:['place']")),
         ("door", String("template:'minecraft:oak_door',properties:\{facing:['north','south','west','east'],half:['upper','lower'],hinge:['left','right'],open:['false','true'],powered:['false','true']\},default:\{facing:'north',half:'lower',hinge:'left',open:'false',powered:'false'\}")),
     ]
     for (name, more) in blocks {
@@ -48,9 +53,34 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_ITEM, "dirt", nbt("\{base:'minecraft:dirt',block:'minecraft:dirt'\}"))
 }
 
+// Gives a stand the boxes its state names, in sixteenths, or its state's own.
+fn boxed(ctx: LiveCtx, c: BlockPlaceCall) ! AbiError {
+    let state = try ctx.block_state_name(c.state)
+    let world = World { raw: c.world }
+    let all: List<(str, List<i32>)> = [
+        ("low", [0, 0, 0, 16, 4, 16]),
+        ("none", []),
+        // Over the block to the east too, and the one to the south.
+        ("wide", [0, 0, 0, 32, 32, 16]),
+        ("long", [0, 0, 0, 16, 32, 32]),
+        ("step", [0, 0, 0, 16, 24, 16]),
+        ("tall", [0, 0, 0, 16, 32, 16]),
+        ("hung", [0, -8, 0, 16, 16, 16]),
+    ]
+    for (name, sides) in all {
+        if not state.contains("boxes={name}") { continue }
+        var out = List<u8>()
+        for side in sides { put_f32_le(mut out, f32.nearest(side)) }
+        try ctx.live_block_boxes(world, c.x, c.y, c.z, out, true)
+        return
+    }
+    try ctx.live_block_boxes(world, c.x, c.y, c.z, [], false)
+}
+
 impl Probe {
     fn other(mut self, ctx: LiveCtx, target: u32, input: List<u8>) -> bool ! AbiError {
         self.uses += 1
+        if target == 1000 and u32_le(input, 0) == BLOCK_CALLBACK_PLACE { try boxed(ctx, BlockPlaceCall.read(input, 4)) }
         if target == 1000 and u32_le(input, 0) == BLOCK_CALLBACK_REMOVE { say(ctx, "gone {BlockPlaceCall.read(input, 4).moved}") }
         return false
     }
@@ -99,6 +129,20 @@ impl Hands {
         let got = answer(mut rig, "execute if items entity Steve weapon.mainhand {what}")
         let want = if count == 0 { String("Test failed") } else { "Test passed. Count: {count}" }
         if got != want { self.wrong.push("{what} left: {got}, not {count}") }
+    }
+
+    // Where Steve is once he's died and come back.
+    fn respawned(self, rig: mut Rig) -> String {
+        rig.console(String("kill Steve"))
+        rig.tick_n(1)
+        rig.send(self.who, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        rig.tick_n(3)
+        rig.accept_pending(self.who)
+        rig.send(self.who, named(String("player_loaded"), Writer.new()))
+        rig.tick_n(1)
+        let health = answer(mut rig, "data get entity Steve Health")
+        if not health.ends_with(": 20.0f") { return "dead: {health}" }
+        return answer(mut rig, "data get entity Steve Pos").split(": [")[1].replace("]", "")
     }
 
     fn cleared(rig: mut Rig) {
@@ -263,6 +307,69 @@ fn ways_gone(rig: mut Rig, hands: mut Hands) {
     _ = lines(mut rig)
 }
 
+// Where Steve comes back to by `spawn` in `dim`, with a stand of each kind beside it in turn: its
+// place, its boxes, and where he's put.
+fn comes_back(rig: mut Rig, hands: mut Hands, spawn: str, dim: str, ways: List<(str, str, str)>) {
+    let there = "execute in minecraft:{dim} run setblock"
+    for (place, boxes, want) in ways {
+        rig.console("{there} {place} probe:stand[boxes={boxes}]")
+        rig.tick_n(1)
+        let got = hands.respawned(mut rig)
+        if got != want { hands.wrong.push("back by {spawn} with {boxes} boxes at {place}: at {got}, not {want}") }
+        rig.console("{there} {place} {if place.contains("-61") { "grass_block" } else { "air" }}")
+    }
+}
+
+// Where a player who died comes back, which is never in the boxes a plugin gave a block, whether
+// they reach into the place or its own block has them.
+fn places_back(rig: mut Rig, hands: mut Hands) {
+    // About the world's spawn, moved up to where they fit.
+    rig.console(String("gamerule respawn_radius 0"))
+    rig.console(String("setworldspawn 28 -60 8"))
+    comes_back(mut rig, mut hands, "the world's spawn", "overworld", [
+        ("25 -60 8", "wide", "28.5d, -60.0d, 8.5d"),
+        ("27 -60 8", "wide", "28.5d, -58.0d, 8.5d"),
+        ("28 -60 8", "none", "28.5d, -60.0d, 8.5d"),
+    ])
+    // Nor on a block whose own boxes don't make a whole floor, so in the one free place of nine,
+    // wherever the search starts.
+    rig.console(String("gamerule respawn_radius 1"))
+    rig.console(String("fill 27 -60 7 29 -60 9 probe:stand[boxes=low]"))
+    rig.console(String("setblock 29 -60 9 air"))
+    rig.tick_n(1)
+    for _ in 0..3 {
+        let got = hands.respawned(mut rig)
+        if got != "29.5d, -60.0d, 9.5d" { hands.wrong.push("back among low stands: at {got}") }
+    }
+    rig.console(String("fill 27 -60 7 29 -60 9 air"))
+
+    // By a bed, to its west first, then north along it.
+    rig.console(String("setblock 24 -60 23 red_bed[facing=south,part=foot] strict"))
+    rig.console(String("setblock 24 -60 24 red_bed[facing=south,part=head] strict"))
+    rig.console(String("spawnpoint Steve 24 -60 24"))
+    comes_back(mut rig, mut hands, "a bed", "overworld", [
+        ("23 -60 24", "none", "23.5d, -60.0d, 24.5d"),
+        ("23 -60 24", "its", "23.5d, -60.0d, 23.5d"),
+        ("23 -60 24", "low", "23.5d, -59.75d, 24.5d"),
+        ("22 -60 24", "wide", "23.5d, -60.0d, 23.5d"),
+        ("23 -61 24", "step", "23.5d, -59.5d, 24.5d"),
+        ("23 -61 24", "tall", "23.5d, -60.0d, 23.5d"),
+        ("23 -58 24", "hung", "23.5d, -60.0d, 23.5d"),
+    ])
+
+    // By a respawn anchor, to its north first, then west.
+    load_nether(mut rig)
+    for what in ["fill 4 99 4 12 99 12 stone", "fill 4 100 4 12 104 12 air", "setblock 8 100 8 respawn_anchor[charges=4]", "spawnpoint Steve 8 100 8"] {
+        rig.console("execute in minecraft:the_nether run {what}")
+    }
+    comes_back(mut rig, mut hands, "an anchor", "the_nether", [
+        ("8 100 7", "none", "8.5d, 100.0d, 7.5d"),
+        ("8 100 7", "low", "8.5d, 100.25d, 7.5d"),
+        ("8 100 6", "long", "7.5d, 100.0d, 8.5d"),
+        ("8 99 7", "tall", "7.5d, 100.0d, 8.5d"),
+    ])
+}
+
 pub fn main() {
     if variable("CALCITE_LIVE_PLACES") == none {
         let built = live_fixture("places", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
@@ -324,6 +431,8 @@ pub fn main() {
     hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
     hands.is(mut rig, "10 -59 12", "probe:full")
     hands.left(mut rig, "*", 0)
+
+    places_back(mut rig, mut hands)
 
     let said = lines(mut rig)
     for line in said { if line.contains("fault") { hands.wrong.push(line.copy()) } }
