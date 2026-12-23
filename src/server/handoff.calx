@@ -48,10 +48,12 @@ import world.pos.{BlockPos}
 /// break guard (CAL-1711). Format 10 adds block entities waiting for the ack (CAL-1813).
 /// Format 11 adds the login check waived by a plugin (CAL-2036). Format 12 adds what a plugin needs
 /// to take up again each connection it translates (`HandedClaim`), and format 13 where each player's
-/// client connected (CAL-2821).
-pub const FORMAT: i32 = 13
+/// client connected (CAL-2821). Format 15 adds the pack of the plugins' assets each client has
+/// (CAL-3091).
+pub const FORMAT: i32 = 15
 
-/// The oldest format a child reads: format 12 is format 13 without where the clients connected, which
+/// The oldest format a child reads: format 14 is format 15 without the clients' packs, which are then
+/// unknown, format 12 is format 13 without where the clients connected, which
 /// is then unknown, format 7 is format 8 without the plugins' services, which
 /// then start empty, format 6 is format 7 without the listening socket's
 /// `server-ip`, which is then unknown, format 5 is format 6 without the server and player locales,
@@ -62,6 +64,9 @@ pub const OLDEST_FORMAT: i32 = 3
 
 // The most characters of a host, `ClientIntention.host_name`'s.
 const HOST_MOST: i32 = 1024
+
+// The most characters of a resource pack's hash, `ClientboundResourcePackPush`'s.
+const HASH_MOST: i32 = 40
 
 /// What a blob starts with.
 pub const MAGIC: str = "calcite-handoff"
@@ -126,6 +131,27 @@ impl HandedClaim {
     }
 }
 
+/// The resource pack made of the plugins' assets that a player's client was last told to get.
+pub struct HandedPack {
+    pub id: Uuid
+    /// Its SHA-1, as the client was told it.
+    pub hash: String
+    /// Whether the client said it has loaded.
+    pub loaded: bool
+}
+
+impl HandedPack {
+    fn write(self, w: mut Writer) {
+        w.uuid(self.id)
+        w.string(self.hash, HASH_MOST)
+        w.bool(self.loaded)
+    }
+
+    fn read(r: mut Reader) -> HandedPack ! DecodeError {
+        return HandedPack { id: try r.uuid(), hash: try r.string(HASH_MOST), loaded: try r.bool() }
+    }
+}
+
 fn write_handshake(w: mut Writer, h: HandshakeInfo) {
     w.i32(h.protocol)
     w.string(h.host, HOST_MOST)
@@ -172,6 +198,10 @@ pub struct HandedPlayer {
     /// The protocol version their client speaks, as it said itself or a plugin that translates it did.
     /// Handed over with `handshake`, whose own may be one a plugin put there.
     pub client_protocol: i32 = 0
+    /// The pack of the plugins' assets their client has, where it has one, and whether that's known at
+    /// all, which it isn't from a build before.
+    pub pack: HandedPack? = none
+    pub pack_known: bool = false
     pub profile: GameProfile
     pub information: ClientInformation
     /// The last keep-alive's challenge, how long ago it was sent in milliseconds, whether it's
@@ -285,6 +315,10 @@ impl HandedPlayer {
                 write_handshake(mut w, h)
                 w.i32(self.client_protocol)
             }
+        }
+        if format >= 15 {
+            w.bool(self.pack != none)
+            if let pack = self.pack { pack.write(mut w) }
         }
     }
 
@@ -465,7 +499,11 @@ impl HandedPlayer {
                 client_protocol = try r.i32()
             }
         }
-        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, claim: claim, handshake: handshake, client_protocol: client_protocol, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
+        var pack: HandedPack? = none
+        if format >= 15 {
+            if try r.bool() { pack = some(try HandedPack.read(mut r)) }
+        }
+        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, claim: claim, handshake: handshake, client_protocol: client_protocol, pack: pack, pack_known: format >= 15, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
     }
 }
 
@@ -473,7 +511,7 @@ impl HandedServer {
     /// Keep writing the older formats when they can carry everything, so a restart into
     /// an older build still works.
     pub fn to_blob(self) -> List<u8> {
-        let format = if self.players.any(|p| p.handshake != none) { 13 } else if self.players.any(|p| p.claim != none) { 12 } else if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
+        let format = if self.players.any(|p| p.pack_known) { 15 } else if self.players.any(|p| p.handshake != none) { 13 } else if self.players.any(|p| p.claim != none) { 12 } else if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
         var w = Writer.new()
         w.string(String(MAGIC), 64)
         w.i32(format)

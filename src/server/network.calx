@@ -195,7 +195,7 @@ import server.client_debug_info.{ClientDebugInfo}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
-import server.handoff.{HandedClaim, HandedPlayer, HandedServer, needs_configuring}
+import server.handoff.{HandedClaim, HandedPack, HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_tag, local_whitelist_request, store_removing}
 import server.commands.{PluginAsk}
 import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
@@ -10311,6 +10311,9 @@ pub struct Network {
     // Whether players get the pack made of the plugins' assets: from the listener of
     // `plugin_pack_settings`, or from the game's own port without them.
     plugin_assets_offered: bool = false
+    // Whether it's settled if there's such a pack and which, so what a player a hot restart kept has can be
+    // held against it.
+    plugin_pack_decided: bool = false
     plugin_pack_settings: PluginPackSettings? = none
     plugin_pack_listener: PluginPackListener? = none
     // Whether it's stopped for a restart, and the packs plugins publish that it was last told of, by
@@ -11713,6 +11716,11 @@ struct Carried {
     // In the new process, the advancements of a player it carries on, read as their chunks load,
     // which their join takes, and what reading them logged.
     advancements: (PlayerAdvancements, List<Entry>)? = none
+    // The pack made of the plugins' assets the client was last told to get, which it keeps over a hot
+    // restart, and through a configuration. In the new process, whether that's yet to be held against
+    // the one offered here, `settle_kept_pack` (CAL-3091).
+    pack: HandedPack? = none
+    pack_unsettled: bool = false
 }
 
 // Like 26.3, make one server key off the network thread and use Link for replay.
@@ -13405,7 +13413,7 @@ impl Network {
                     some(l) => String(l.code()),
                     none => String(),
                 }
-                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
+                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, pack: con.carried.pack.copy(), pack_known: true, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
             }
             self.put_conn(slot, con)
         }
@@ -13869,6 +13877,8 @@ impl Network {
             // A connection kept what it was told of secure chat as it logged in.
             con.carried.secure = some(p.secure)
             con.waived = p.waived
+            con.carried.pack = p.pack.copy()
+            con.carried.pack_unsettled = p.pack_known
             // Where their client connected, which plugins read and a restart by transfer sends them
             // back to (CAL-2821).
             if let said = p.handshake {
@@ -36572,6 +36582,7 @@ impl Network {
             }
         }
         self.plugin_assets_offered = true
+        self.plugin_pack_decided = true
         self.refresh_plugin_resource_pack(first: true)
     }
 
@@ -36640,7 +36651,10 @@ impl Network {
         }
         let before = if let old = self.plugin_asset_pack { old.hash.copy() } else { String() }
         let after = if let pack = next { pack.hash.copy() } else { String() }
-        if before == after { return }
+        if before == after {
+            self.settle_kept_packs()
+            return
+        }
         if let pack = next {
             if self.link.replaying() {
                 if let publication = self.link.replay_pack_publication() {
@@ -36689,7 +36703,8 @@ impl Network {
         } else { none }
         self.plugin_asset_pack = next
         // Who's in play as the server starts was kept through a hot restart, and has the pack from the
-        // server before. Sent again, it has their game load every texture anew (CAL-3091).
+        // server before. A build from before CAL-3091 doesn't say which that is: it's taken as this one
+        // where they'd find it at the same address.
         let based = if let d = self.driver.value { d.host.has_pack_base() } else { false }
         let kept_have_it = first and here and not based
         for slot in self.by_joining() {
@@ -36697,17 +36712,62 @@ impl Network {
             if not con.gone and not con.closing {
                 if con.registry_configuring {
                     if con.pending_plugin_pack == none { con.pending_plugin_pack = some(PluginPackUpdate { previous: previous }) }
-                } else if con.phase == Phase.Play and not kept_have_it {
-                    self.update_plugin_resource_pack(mut con, previous)
+                } else if con.phase == Phase.Play and not con.carried.reconfiguring {
+                    // One asked back to configuration by the restart gets it as it joins again.
+                    if con.carried.pack_unsettled {
+                        self.settle_kept_pack(mut con)
+                    } else if not kept_have_it {
+                        self.update_plugin_resource_pack(mut con, previous)
+                    }
                 }
             }
             self.put_conn(slot, con)
         }
     }
 
+    /// Offers players no pack made of the plugins' assets, as the owner has that off: those a hot restart
+    /// kept let go of the one they have.
+    pub fn offer_no_plugin_assets(mut self) {
+        self.plugin_pack_decided = true
+        self.settle_kept_packs()
+    }
+
+    fn settle_kept_packs(mut self) {
+        for slot in self.by_joining() {
+            var con = self.take_conn(slot) else continue
+            if con.carried.pack_unsettled and con.phase == Phase.Play and not con.carried.reconfiguring and not con.gone and not con.closing {
+                self.settle_kept_pack(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+    }
+
+    // `con`'s client was kept through a hot restart with the pack it has: it's sent the one offered here
+    // only where that's another, as its game loads every texture anew for each. Where it's the same one,
+    // it has it by the ID the server before gave it, so what it says of that ID counts here, and the
+    // blocks and entities with a model of their own show it again if it has loaded (CAL-3091).
+    fn settle_kept_pack(mut self, con: mut Connection) {
+        con.carried.pack_unsettled = false
+        let had = con.carried.pack.copy() else {
+            self.push_plugin_resource_pack(mut con)
+            return
+        }
+        // It may yet decline the one it has, which isn't the one this server may require.
+        if self.plugin_asset_epoch == 0 { self.plugin_asset_epoch = 1 }
+        let same = if let pack = self.plugin_asset_pack { pack.hash == had.hash } else { false }
+        if not same {
+            self.update_plugin_resource_pack(mut con, none)
+        } else if not self.display_models.is_empty() {
+            con.type_displays.offer = some(had.id)
+            if had.loaded { self.load_type_displays(mut con) }
+        }
+    }
+
     fn update_plugin_resource_pack(mut self, con: mut Connection, previous: Uuid?) {
         self.clear_type_displays(mut con)
-        if let id = previous {
+        // The one it has, which may have the ID a server before gave it.
+        let had = if let pack = con.carried.pack.take() { some(pack.id) } else { previous }
+        if let id = had {
             self.send(mut con, ClientboundResourcePackPop { pack: some(id) }, State.Play)
         }
         self.push_plugin_resource_pack(mut con)
@@ -36719,6 +36779,7 @@ impl Network {
         let url = self.plugin_asset_url(con, pack.hash) else return
         let id = self.plugin_asset_offer ?? plugin_pack_id()
         if not self.display_models.is_empty() { con.type_displays.offer = some(id) }
+        con.carried.pack = some(HandedPack { id: id, hash: pack.hash.copy(), loaded: false })
         let push = ClientboundResourcePackPush { pack: id, url: url, hash: pack.hash.copy(), required: false, prompt: none }
         self.send(mut con, push, State.Play)
     }
@@ -39751,7 +39812,19 @@ impl Network {
         return outcome
     }
 
+    // What `con`'s client says of a pack, which plugins hear, and which counts for the one made of their
+    // assets.
     fn resource_pack_status(mut self, con: mut Connection, pack: Uuid, action: ResourcePackAction, state: u32) {
+        var failed = false
+        if let had = mut con.carried.pack {
+            if had.id == pack and action == ResourcePackAction.SuccessfullyLoaded {
+                had.loaded = true
+            } else if had.id == pack {
+                failed = action.is_terminal() and action != ResourcePackAction.Declined
+            }
+        }
+        // It hasn't got it, so a hot restart offers it again.
+        if failed { con.carried.pack = none }
         if not self.plugins_listen(EVENT_RESOURCE_PACK_STATUS) { return }
         let value = match action {
             ResourcePackAction.SuccessfullyLoaded => RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED,
@@ -44858,7 +44931,11 @@ impl Network {
         // `TextFilter.join`, before the login's sent (CAL-506).
         self.filter_join(mut con, profile)
         self.send(mut con, login, State.Play)
-        if not self.hot.adopting { self.push_plugin_resource_pack(mut con) }
+        if con.carried.pack_unsettled {
+            if not self.hot.adopting and self.plugin_pack_decided { self.settle_kept_pack(mut con) }
+        } else if not self.hot.adopting {
+            self.push_plugin_resource_pack(mut con)
+        }
         let difficulty = self.difficulty_in(con.player.dim)
         let locked = self.difficulty_locked()
         self.send(mut con, ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }, State.Play)
@@ -54593,6 +54670,7 @@ impl Network {
             // One their client kept across a hot restart is as it was saved: it isn't sent again
             // as it loads here (CAL-909).
             if con.carried.kept.remove(k) {
+                self.type_display_chunk(mut con, ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
                 continue
             }
             con.player.sender.ready_again(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
@@ -123478,6 +123556,13 @@ impl Network {
                     }
                     con.carried.loading = false
                     con.held = false
+                    // The blocks in them with a model of their own, which weren't here as its pack was
+                    // found to have loaded.
+                    if con.type_displays.loaded {
+                        for pos in con.player.sender.view_chunks() {
+                            if con.player.sender.has(pos) { self.type_display_chunk(mut con, pos) }
+                        }
+                    }
                     if not self.decode(mut con, now) {
                         self.close(mut con)
                     }
