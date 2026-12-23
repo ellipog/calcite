@@ -1661,6 +1661,17 @@ fn griefed(what: Shown) -> (i32, i32, i32)? {
     }
 }
 
+// The block `what` presses by being on it or in it, which a player's projectile or what they ride
+// does for them.
+fn stepped_on(what: Shown) -> (i32, i32, i32)? {
+    match what {
+        Shown.Plate((p, _, _)) => return some(p),
+        Shown.Tripwire(p) => return some(p),
+        Shown.Dripleaf(p) => return some(p),
+        _ => return none,
+    }
+}
+
 fn pos_tags(positions: List<BlockPos>) -> List<Tag> {
     var out = List<Tag>()
     for p in positions { out.push(Tag.IntArray([p.x, p.y, p.z])) }
@@ -45078,6 +45089,7 @@ impl Network {
     // into, at `at` (CAL-1438): scans `AbstractArrow` in the button's shape bounds in section order.
     fn player_button(mut self, con: mut Connection, d: usize, at: (i32, i32, i32)) {
         let (x, y, z) = at
+        if self.kept_from(con, ACT_USE, x, y, z) { return }
         let bounds = self.levels[d].button_arrow_bounds(x, y, z) else return
         var found: EventSource? = none
         if d < self.entities.len() {
@@ -45163,6 +45175,7 @@ impl Network {
     // tilted on the server.
     fn player_tilt(mut self, con: mut Connection, d: usize, at: (i32, i32, i32)) {
         let (x, y, z) = at
+        if self.kept_from(con, ACT_STEP, x, y, z) { return }
         self.send_level_events_with(d, mut con)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].tilt_by(x, y, z)
@@ -58660,12 +58673,18 @@ impl Network {
 
     // `show_one` where a plugin asks what changes the level: what follows laid to the entity `id`,
     // and none of it done where a guard keeps mobs off the block it's for, so an enderman takes
-    // nothing up from a block that stays.
+    // nothing up from a block that stays, or keeps whoever shot or rides it from stepping there.
     fn show_caused(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         if let (x, y, z) = griefed(what) {
             let here = es.list.place(id)
             let from: (i32, i32, i32)? = if let (ex, ey, ez) = here { some((mth_floor(ex), mth_floor(ey), mth_floor(ez))) } else { none }
             if self.levels[d].guarded(CAUSE_MOB, x, y, z, from) { return es }
+        }
+        if let (x, y, z) = stepped_on(what) {
+            if not self.levels[d].guards_idle(ACT_STEP) {
+                let owner = es.list.shot_by(id) ?? es.list.rider_source(id).uuid
+                if self.shot_barred(d, es.list, owner, x, y, z, ACT_STEP) { return es }
+            }
         }
         var cause = entity_cause(es, id)
         match what {
@@ -60399,7 +60418,14 @@ impl Network {
         let (x, y, z) = shown
         var out = es
         if let bounds = self.levels[d].button_arrow_bounds(x, y, z) {
-            if let by = out.list.first_arrow_in(bounds) {
+            // One a guard refuses keeps no other from pressing it.
+            var first: EventSource? = none
+            for a in out.list.arrows_in(bounds) {
+                if self.shot_barred(d, out.list, a.owner, x, y, z, ACT_USE) { continue }
+                first = some(a)
+                break
+            }
+            if let by = first {
                 self.refresh_entity_place_from(d, mut out.list)
                 self.send_level_events(d)
                 let lent_maps = self.maps_acquire(d)
@@ -72668,7 +72694,7 @@ impl Network {
             // the face, its sound for everyone, and `BLOCK_CHANGE` made by that player, else by
             // nothing; then their `Stats.BELL_RING`.
             let (_, at_y, _) = s.at
-            if proper_bell_hit(f, s.state, y, s.face, at_y) {
+            if proper_bell_hit(f, s.state, y, s.face, at_y) and not self.shot_barred(d, all.list, s.owner, x, y, z, ACT_USE) {
                 self.levels[d].block_event(x, y, z, block, 1, s.face)
                 self.levels[d].play_sound(x, y, z, String("block.bell.use"), 2.0f32, 1.0f32)
                 let by = self.shooter_of(d, all.list, s.owner)
@@ -72692,6 +72718,7 @@ impl Network {
         }
         if f.is_a(block, String("BigDripleafBlock")) {
             // `setTiltAndScheduleTick` to full, with its tilt down's sound.
+            if self.shot_barred(d, all.list, s.owner, x, y, z, ACT_STEP) { return all }
             let lent_maps = self.maps_acquire(d)
             match tilt_leaf(f, mut self.levels[d], s.state, x, y, z, "full", true) {
                 ok => {},
@@ -119729,11 +119756,13 @@ impl Network {
         return if told { self.barred(mut con, act, x, y, z) } else { self.kept_from(con, act, x, y, z) }
     }
 
-    // Whether a guard refuses the player who shot what struck the block at `x`, `y`, `z` changing it.
-    fn shot_barred(mut self, d: usize, list: Entities, owner: (i64, i64)?, x: i32, y: i32, z: i32) -> bool {
-        if owner == none or self.levels[d].guards_idle(ACT_BREAK) { return false }
-        let by = self.shooter_of(d, list, owner) else return false
-        return by.player != none and self.levels[d].refuse_player(ACT_BREAK, x, y, z, owner) != none
+    // Whether a guard refuses the player who shot what struck the block at `x`, `y`, `z` changing it,
+    // or the act `act` on it: one who has died or left since still shot it.
+    fn shot_barred(mut self, d: usize, list: Entities, owner: (i64, i64)?, x: i32, y: i32, z: i32, act: i32 = ACT_BREAK) -> bool {
+        let (most, least) = owner else return false
+        if self.levels[d].refuse_player(act, x, y, z, owner) == none { return false }
+        if let by = self.shooter_of(d, list, owner) { return by.player != none }
+        return self.users.of_id(Uuid { most: most, least: least }) != none
     }
 
     // Whether a guard keeps the entity `id`, put up or left by a player, from the hurt `source`:
@@ -148242,12 +148271,7 @@ impl Network {
                     return
                 }
                 let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
-                let lent_maps = self.maps_acquire(d)
-                let changed = self.write_block(d, bx, by_, bz, state, 3)
-                self.maps_release(d, lent_maps)
-                if changed {
-                    self.effect_event(d, effect, bx, by_, bz, by)
-                }
+                self.set_by_effect(d, effect, (bx, by_, bz), state, by)
             },
             Attacked.Properties(effect) => {
                 let (bx, by_, bz) = effect_block_at(effect, x, y, z)
@@ -148260,12 +148284,7 @@ impl Network {
                 }
                 let modified = with_properties(f, effect, state)
                 if modified != state {
-                    let lent_maps = self.maps_acquire(d)
-                    let changed = self.write_block(d, bx, by_, bz, modified, 3)
-                    self.maps_release(d, lent_maps)
-                    if changed {
-                        self.effect_event(d, effect, bx, by_, bz, by)
-                    }
+                    self.set_by_effect(d, effect, (bx, by_, bz), modified, by)
                 }
             },
             _ => {},
@@ -148285,13 +148304,26 @@ impl Network {
                 continue
             }
             let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
-            let lent_maps = self.maps_acquire(d)
-            let changed = self.write_block(d, bx, by_, bz, state, 3)
-            self.maps_release(d, lent_maps)
-            if changed {
-                self.effect_event(d, effect, bx, by_, bz, by)
-            }
+            self.set_by_effect(d, effect, (bx, by_, bz), state, by)
         }
+    }
+
+    // Sets the block at `at` to `state` for the enchantment's `effect`, `setBlockAndUpdate`, flags
+    // 3, and makes its game event from `by`. A player builds what their enchantment sets: a guard
+    // may refuse it, and it's laid to them, as their tick is laid to nobody.
+    fn set_by_effect(mut self, d: usize, effect: JavaHashMap<String, Tag>, at: (i32, i32, i32), state: u32, by: EventSource) {
+        let (x, y, z) = at
+        var was: ChangeCause? = none
+        if by.player and self.levels[d].changes.cause.kind == CAUSE_OTHER {
+            was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLAYER, actor: by.uuid, by: String("minecraft:player") })
+        }
+        if self.levels[d].changes.cause.kind != CAUSE_PLAYER or self.levels[d].refuse_player(ACT_BUILD, x, y, z, self.levels[d].changes.cause.actor) == none {
+            let lent_maps = self.maps_acquire(d)
+            let changed = self.write_block(d, x, y, z, state, 3)
+            self.maps_release(d, lent_maps)
+            if changed { self.effect_event(d, effect, x, y, z, by) }
+        }
+        self.levels[d].end_cause(was)
     }
 
     fn mob_effect_blocks(mut self, es: own LevelEntities, d: usize, id: i32, f: Facts, loot: Loot, what: Attacked, lv: i32, by: EventSource, blocking: List<Aabb>, missing: mut List<String>) -> LevelEntities {
