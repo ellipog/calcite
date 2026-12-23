@@ -77,7 +77,7 @@ Om serverägaren har satt `plugin-resource-pack-url` börjar alla adresser med d
 | `not_found` | Pluginen har inget paket med det namnet, eller så är det inte uppe än |
 | `denied` | Adressen går inte att veta, eftersom servern står bakom Velocity-vidarebefordran eller klienten skickade en värd som inte är ett vanligt namn eller en IP-adress. Ägaren måste sätta `plugin-resource-pack-url` |
 
-Adressen innehåller paketets SHA-1. Ett ändrat paket får därför en ny adress, och en klient tar aldrig en gammal kopia för den nya. Adressen är inte hemlig. Alla som har den kan ladda ner paketet, så ta inte med något som spelarna inte får se.
+Adressen innehåller paketets SHA-1. Ett ändrat paket får därför en ny adress, och en klient tar aldrig en gammal kopia för den nya. En begäran med HTTP-headern `Range` får den delen av paketet. Adressen är inte hemlig. Alla som har den kan ladda ner paketet, så ta inte med något som spelarna inte får se.
 
 Calcite erbjuder inte ett publicerat paket till någon. Pluginen bestämmer vem som får adressen och hur.
 
