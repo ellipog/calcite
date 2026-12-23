@@ -79,6 +79,17 @@ Vanillas typer av höjdkartor.
 | `motion_blocking` | 4 | Det högsta block som blockerar rörelse eller håller en vätska. |
 | `motion_blocking_no_leaves` | 5 | Som `motion_blocking`, utan löv. |
 
+### ChunkLayer
+
+Vad `chunk_layer` läser av en chunk.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `biomes` | 0 | Biomen. |
+| `sky_light` | 1 | Ljuset från himlen. |
+| `block_light` | 2 | Ljuset från block. |
+| `blocks` | 3 | Blocken. |
+
 ### BlockMirror
 
 Åt vilket håll ett blockurval speglas innan det vrids.

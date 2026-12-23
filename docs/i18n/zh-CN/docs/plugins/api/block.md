@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | 一个 NBT compound：`tool` 是用来破坏的物品，`entity` 是破坏者的句柄，`data` 是方块实体的数据。均可省略；若该方块就在那里，数据即为那里现有的数据。 |
 
 结果： `bytes`. 一个 NBT compound，其 `items` 为物品。
+
+## block_outline
+
+方块状态的轮廓，即注视它的玩家所看到的样子。会碰撞的部分在 `block_facts` 中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 状态。 |
+| `x` | `i32` | 方块的 X，它会使某些植物偏移。 |
+| `z` | `i32` | 方块的 Z。 |
+
+结果： `bytes`. 方块内每个箱体的最低角和最高角，每个箱体六个小端 `f64`。

@@ -79,6 +79,17 @@ description: calcite_v1 的枚举及批量记录布局。
 | `motion_blocking` | 4 | 阻挡移动或含有流体的最高方块。 |
 | `motion_blocking_no_leaves` | 5 | 与 `motion_blocking` 相同，但不计树叶。 |
 
+### ChunkLayer
+
+`chunk_layer` 从区块中读取的内容。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `biomes` | 0 | 它的生物群系。 |
+| `sky_light` | 1 | 它的天空光照。 |
+| `block_light` | 2 | 它的方块光照。 |
+| `blocks` | 3 | 它的方块。 |
+
 ### BlockMirror
 
 旋转前对所选方块进行镜像的方向。

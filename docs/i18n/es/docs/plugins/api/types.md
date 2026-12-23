@@ -79,6 +79,17 @@ Los tipos de mapas de altura del juego original.
 | `motion_blocking` | 4 | El bloque más alto que impide el movimiento o contiene un fluido. |
 | `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sin contar las hojas. |
 
+### ChunkLayer
+
+Lo que `chunk_layer` lee de un chunk.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `biomes` | 0 | Sus biomas. |
+| `sky_light` | 1 | Su luz del cielo. |
+| `block_light` | 2 | Su luz de los bloques. |
+| `blocks` | 3 | Sus bloques. |
+
 ### BlockMirror
 
 La dirección en la que se refleja una selección de bloques antes de girarla.

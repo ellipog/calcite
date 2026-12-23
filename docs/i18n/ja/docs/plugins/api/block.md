@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | NBT compound。`tool` は壊すアイテム、`entity` は壊す者のハンドル、`data` はブロックエンティティのデータです。どれも省略でき、そのブロックがそこにあれば、データはそこにあるものになります。 |
 
 結果: `bytes`. `items` にアイテムが入った NBT compound。
+
+## block_outline
+
+見ているプレイヤーに見える、ブロック状態の輪郭。ぶつかる部分は `block_facts` にあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 状態。 |
+| `x` | `i32` | ブロックの X。植物によっては位置がずれます。 |
+| `z` | `i32` | ブロックの Z。 |
+
+結果: `bytes`. ブロック内のそれぞれの箱の、最も低い角と最も高い角。箱ごとにリトルエンディアンの `f64` が 6 つです。

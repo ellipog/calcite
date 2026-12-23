@@ -79,6 +79,17 @@ Os tipos de mapas de altura do vanilla.
 | `motion_blocking` | 4 | O bloco mais alto que impede o movimento ou contém um fluido. |
 | `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sem contar as folhas. |
 
+### ChunkLayer
+
+O que `chunk_layer` lê de um chunk.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `biomes` | 0 | Os biomas dele. |
+| `sky_light` | 1 | A luz do céu nele. |
+| `block_light` | 2 | A luz dos blocos nele. |
+| `blocks` | 3 | Os blocos dele. |
+
 ### BlockMirror
 
 A direção em que a seleção de blocos será espelhada antes da rotação.

@@ -79,6 +79,17 @@ Vanilla's heightmap types.
 | `motion_blocking` | 4 | The highest block that blocks motion or holds a fluid. |
 | `motion_blocking_no_leaves` | 5 | As `motion_blocking`, leaving out leaves. |
 
+### ChunkLayer
+
+What `chunk_layer` reads of a chunk.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `biomes` | 0 | Its biomes. |
+| `sky_light` | 1 | Its light from the sky. |
+| `block_light` | 2 | Its light from blocks. |
+| `blocks` | 3 | Its blocks. |
+
 ### BlockMirror
 
 Which way to reflect a block selection before turning it.

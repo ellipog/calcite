@@ -79,6 +79,17 @@ Vanillas høydekarttyper.
 | `motion_blocking` | 4 | Høyeste blokk som hindrer bevegelse eller inneholder væske. |
 | `motion_blocking_no_leaves` | 5 | Som `motion_blocking`, men uten løv. |
 
+### ChunkLayer
+
+Hva `chunk_layer` leser av en chunk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `biomes` | 0 | Biomene. |
+| `sky_light` | 1 | Lyset fra himmelen. |
+| `block_light` | 2 | Lyset fra blokker. |
+| `blocks` | 3 | Blokkene. |
+
 ### BlockMirror
 
 Retningen et utvalg blokker speilvendes i før det roteres.

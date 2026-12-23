@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | En NBT-compound: `tool`, föremålet det slås sönder med, `entity`, handtaget till den som slår sönder det, och `data`, blockentitetens data. Alla kan utelämnas, och då är det den data som finns där, om blocket gör det. |
 
 Resultat: `bytes`. En NBT-compound vars `items` är föremålen.
+
+## block_outline
+
+Konturen av ett blocktillstånd, så som en spelare som tittar på det ser den. `block_facts` har det man kan stöta emot.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Tillståndet. |
+| `x` | `i32` | Blockets X, som flyttar vissa växter. |
+| `z` | `i32` | Blockets Z. |
+
+Resultat: `bytes`. Det lägsta och det högsta hörnet av var och en av dess lådor i blocket, sex little-endian `f64` vardera.

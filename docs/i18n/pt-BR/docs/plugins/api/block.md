@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | Um compound NBT: `tool`, o item com que ele é quebrado; `entity`, o identificador de quem o quebra; e `data`, os dados da entidade de bloco. Todos podem ser omitidos, e então os dados são os que estão ali, se o bloco estiver. |
 
 Resultado: `bytes`. Um compound NBT cujo `items` são os itens.
+
+## block_outline
+
+O contorno de um estado de bloco, como o vê um jogador que olha para ele. `block_facts` tem aquilo em que se esbarra.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `u32` | O estado. |
+| `x` | `i32` | O X do bloco, que desloca algumas plantas. |
+| `z` | `i32` | O Z do bloco. |
+
+Resultado: `bytes`. O canto mais baixo e o mais alto de cada uma das caixas dele dentro do bloco, seis `f64` little-endian cada.

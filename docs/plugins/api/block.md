@@ -414,3 +414,23 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `how` | `bytes` | An NBT compound: `tool`, the item it's broken with, `entity`, the handle of who breaks it, and `data`, the block entity's data. Each can be left out, and the data is what's there then if the block is. |
 
 Result: `bytes`. An NBT compound whose `items` are the items.
+
+## block_outline
+
+The outline of a block state, as a player who looks at it sees it. `block_facts` has what there is to bump into.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The state. |
+| `x` | `i32` | The block's X, which moves some plants. |
+| `z` | `i32` | The block's Z. |
+
+Result: `bytes`. The lowest and highest corner of each of its boxes within the block, six little-endian `f64`s each.

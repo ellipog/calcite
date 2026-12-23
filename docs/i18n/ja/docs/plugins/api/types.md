@@ -79,6 +79,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `motion_blocking` | 4 | 移動を遮る、または流体を含む最も高いブロック。 |
 | `motion_blocking_no_leaves` | 5 | `motion_blocking` と同じだが、葉を除く。 |
 
+### ChunkLayer
+
+`chunk_layer` がチャンクから読み取るもの。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `biomes` | 0 | バイオーム。 |
+| `sky_light` | 1 | 空からの光。 |
+| `block_light` | 2 | ブロックからの光。 |
+| `blocks` | 3 | ブロック。 |
+
 ### BlockMirror
 
 選択したブロックを回転前に反転する方向。
