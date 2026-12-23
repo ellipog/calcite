@@ -1,6 +1,7 @@
 module jrt.host
 
 import jrt.access_lists.{OPERATORS, changed, whose}
+import jrt.bodies.{Unborn}
 import jrt.fake_entities.{Entities, info_of}
 import jrt.bag_host.{BagHost}
 import jrt.bags.{Bag}
@@ -31,6 +32,8 @@ pub struct Host {
     pub falls: List<Tag> = []
     /// The state of what's replaced where a player places a block.
     pub replaced: i32 = 0
+    /// The boxes a state is outlined with, where those are more than what there is to bump into.
+    pub outlines: Map<i32, List<f64>> = Map()
     /// Paths from the server's folder, such as `plugins/SetHome/homes.yml`.
     pub files: SortedMap<String, List<u8>> = SortedMap()
     pub folders: SortedMap<String, bool> = SortedMap()
@@ -48,7 +51,7 @@ pub struct Host {
     pub asked: List<HttpAsk> = []
     asked_at: List<i64> = []
     // The ones whose answer the plugin has.
-    told: Set<usize> = Set()
+    answered: Set<usize> = Set()
     /// How many milliseconds an answer takes while the server is held up for it, and how many it can still be in this
     /// tick.
     pub answers_after: i64 = 20
@@ -68,10 +71,19 @@ pub struct Host {
     pub entities: Map<String, EntityInfo> = Map()
     /// Those `jrt.entity_host` keeps, with all they are.
     pub bodies: Entities = Entities()
+    /// Those an event is about that aren't there yet.
+    pub unborn: List<Unborn> = []
+    /// Those the plugin has made and told of, which the server will tell of once it has them too.
+    pub told: List<Uuid> = []
     /// The names of registries' entries, for events that have the handle of one.
     pub entries: List<String> = []
+    /// The block states of the numbers in events, from 0.
+    pub states: List<String> = []
     pub checks_accounts: bool = true
     pub version: String = "26.4.1"
+    /// The numbers of the game's data format and its network protocol.
+    pub data: i32 = 5141
+    pub net: i32 = 779
     pub most_players: i32 = 20
     pub level: String = "world"
     pub permissions: Map<String, Granted> = Map()
@@ -258,7 +270,7 @@ impl Host {
         var is_coming = false
         var is_asked = false
         for (i, a) in self.asked.enumerate() {
-            if not self.told.contains(i) {
+            if not self.answered.contains(i) {
                 is_asked = true
                 is_coming = is_coming or self.no_web or self.web.contains(a.url)
             }
@@ -280,7 +292,7 @@ impl Host {
 
     /// Lets go of a request nobody waits for any more.
     pub fn http_forget(mut self, id: i64) {
-        self.told.insert(usize.wrap(id))
+        self.answered.insert(usize.wrap(id))
     }
 
     /// Connects to a `host:port`, off the tick, and gives the connection's number, which isn't 0.
@@ -350,11 +362,11 @@ impl Host {
         let at = usize.wrap(id)
         if self.asked_at[at] < self.clock {
             if self.web.contains(self.asked[at].url) {
-                self.told.insert(at)
+                self.answered.insert(at)
                 return self.web[self.asked[at].url].copy()
             }
             if self.no_web {
-                self.told.insert(at)
+                self.answered.insert(at)
                 return HttpResult.Failed(HttpFailure.UnknownHost)
             }
         }
@@ -455,6 +467,11 @@ pub struct FakeWorld {
     /// The chunks the world lists as loaded, and what its parts have, by the part's name and the field's.
     pub loaded: List<(i32, i32)> = [(0, 0)]
     pub parts: Map<String, Tag> = Map()
+    /// What a test says of a chunk, by its part's name and the field's, and who has it in their client.
+    pub chunks: Map<(i32, i32), Map<String, Tag>> = Map()
+    pub viewers: Map<(i32, i32), List<Uuid>> = Map()
+    /// The chunks the plugin asked to have loaded, until `arrive`.
+    pub coming: List<(i32, i32)> = []
     /// How often a part of it was asked about.
     pub asked: i32 = 0
     /// Whether it has no clock of its own, as the Nether.
@@ -469,6 +486,48 @@ impl Host {
         let id = Uuid { most: i64(name.java_hash()) << 32 | 0x4000, least: i64.wrap(self.players.len()) + 1 | i64.MIN }
         self.players.push(FakePlayer { id: id, name: name.copy(), place: Place { world: "minecraft:overworld", x: x, y: y, z: z } })
         return id
+    }
+
+    /// Loads the chunks the plugin asked for, as the server does while it goes on.
+    pub fn arrive(mut self) {
+        for i in 0..self.worlds.len() {
+            while let (x, z) = self.worlds[i].coming.pop() {
+                self.worlds[i].unloaded.remove((x, z))
+            }
+        }
+    }
+
+    // Does to a chunk what an act of `change_world` says, and says whether it was one for a chunk.
+    fn change_chunk(mut self, at: usize, what: String, given: LinkedMap<String, Tag>) -> bool {
+        let (x, z) = (i32.wrap(field_of(given, "x")), i32.wrap(field_of(given, "z")))
+        match what {
+            "load" => self.worlds[at].coming.push((x, z)),
+            "ticket" => {
+                if field_of(given, "held") != 0 {
+                    self.worlds[at].coming.push((x, z))
+                }
+            },
+            "inhabited" => {
+                var said = self.worlds[at].chunks.remove((x, z)) ?? Map<String, Tag>()
+                said.insert("state inhabited", Tag.Long(field_of(given, "ticks")))
+                self.worlds[at].chunks.insert((x, z), said)
+            },
+            "force" => {
+                let key = (i64(x) & 0xFFFFFFFF) | (i64(z) << 32)
+                var all: List<i64> = []
+                if let LongArray(had) = self.worlds[at].parts.find("chunks forced") {
+                    all = had.filter(|k| k != key)
+                }
+                if field_of(given, "forced") != 0 {
+                    all.push(key)
+                    self.worlds[at].unloaded.remove((x, z))
+                }
+                self.worlds[at].parts.insert("chunks forced", Tag.LongArray(all))
+            },
+            "resend" | "save" => {},
+            _ => return false,
+        }
+        return true
     }
 
     pub fn add_world(mut self, id: String, min_y: i32, height: i32) {
@@ -594,13 +653,23 @@ impl Host {
         return if let c = self.connections.find(raw) { c.copy() } else { (String(), String()) }
     }
 
+    /// The block state a number is, which is its place in `states` here.
+    pub fn state_name(self, state: u32) -> String {
+        return if usize(state) < self.states.len() { self.states[usize(state)].copy() } else { "minecraft:air" }
+    }
+
     /// The name of a registry's entry by its handle, which is its place in `entries` here.
     pub fn entry_name(self, raw: u64) -> String {
         return if raw < u64(self.entries.len()) { self.entries[usize.wrap(raw)].copy() } else { "" }
     }
 
     pub fn uuid_of_entity(self, raw: u64) -> Uuid? {
-        return self.player_with(raw)
+        if let who = self.player_with(raw) {
+            return some(who)
+        }
+        // A test's events have its number for its handle.
+        let at = self.bodies.all.position(|e| u64.wrap(e.body.number) == raw) else return none
+        return some(self.bodies.all[at].id)
     }
 
     pub fn world_of(self, raw: u64) -> String? {
@@ -613,6 +682,44 @@ impl Host {
     }
 
     // The server.
+
+    /// The number of the game's data format, and of its network protocol.
+    pub fn data_version(self) -> i32 {
+        return self.data
+    }
+
+    pub fn protocol(self) -> i32 {
+        return self.net
+    }
+
+    /// An item written as in a command, as the server gives one, and how much of the text it is. The stand-in
+    /// knows of whole numbers and texts in the brackets.
+    pub fn parse_item(self, text: String) -> (Tag, usize)? {
+        if self.stopping {
+            return none
+        }
+        let end = text.to_bytes().position(|b| not ((b >= b'a' and b <= b'z') or b == b'_' or b == b':')) ?? text.len()
+        let id = text[..end].copy()
+        let name = id.trim_prefix("minecraft:")
+        if name.is_empty() or name.contains(":") {
+            return none
+        }
+        var m = LinkedMap<String, Tag>()
+        m.insert("id", Tag.String("minecraft:{name}"))
+        m.insert("count", Tag.Int(1))
+        if end == text.len() or text.byte_at(end) != b'[' {
+            return some((Tag.Compound(m), end))
+        }
+        let close = text.find("]") else return none
+        var parts = LinkedMap<String, Tag>()
+        for one in text[end + 1..close].split(",") {
+            let (key, value) = one.split_once("=") else return none
+            let whole = if key.contains(":") { key.copy() } else { "minecraft:{key}" }
+            parts.insert(whole, if let n = i32.parse(value) { Tag.Int(n) } else { Tag.String(value.copy()) })
+        }
+        m.insert("components", Tag.Compound(parts))
+        return some((Tag.Compound(m), close + 1))
+    }
 
     /// Minecraft's version, such as `26.4.1`.
     pub fn game_version(self) -> String {
@@ -831,6 +938,9 @@ impl Host {
         if let e = self.entities.find("{who.text()}") {
             return some(e.copy())
         }
+        if let u = self.unborn.find(|o| o.id == who) {
+            return if u.is_gone { none } else { some(u.info()) }
+        }
         if let e = info_of(self.bodies, who) {
             return some(e)
         }
@@ -1014,6 +1124,12 @@ impl Host {
                 _ = self.worlds[at].blocks.remove((x, y, z))
                 _ = self.worlds[at].tiles.remove((x, y, z))
             }
+            if what == "lid" {
+                var it = if let said = self.worlds[at].looks.find((x, y, z)) { said.copy() } else { Look { sky_light: 15 } }
+                let open = if let Byte(v) = given.find("open") { v != 0 } else { false }
+                it.working = (it.working & 0xFFFF) | (if open { 0x10000 } else { 0 })
+                self.worlds[at].looks.insert((x, y, z), it)
+            }
         }
         if let data = given.find("data") {
             self.worlds[at].tiles.insert((x, y, z), data.copy())
@@ -1083,6 +1199,9 @@ impl Host {
         if what == "time" and self.worlds[at].timeless {
             return false
         }
+        if self.change_chunk(at, what, given) {
+            return true
+        }
         if what == "rule" {
             let String(rule) = given.find("rule") else return false
             if let v = given.find("value") {
@@ -1115,23 +1234,6 @@ impl Host {
         }
         let log = self.blocks.table().value.parse("minecraft:oak_log") ?? 0
         return some([x, y, z, log, x, y + 1, z, log])
-    }
-
-    /// What a chunk is like as it stands, as `chunk_look` has it.
-    pub fn chunk_says(self, id: String, x: i32, z: i32) -> Tag {
-        let at = self.world_at(id) else return Tag.End
-        var places: List<i32> = []
-        for (k, _) in self.worlds[at].tiles {
-            if k.0 >> 4 == x and k.2 >> 4 == z {
-                places.extend([k.0, k.1, k.2])
-            }
-        }
-        var out: LinkedMap<String, Tag> = LinkedMap()
-        out.insert("loaded", Tag.Byte(if self.chunk_loaded(id, x, z) { 1 } else { 0 }))
-        out.insert("forced", Tag.Byte(0))
-        out.insert("inhabited", Tag.Long(0))
-        out.insert("block_entities", Tag.IntArray(places))
-        return Tag.Compound(out)
     }
 
     /// Plays a sound to everyone near a place.
@@ -1183,4 +1285,9 @@ impl Host {
         self.done.push("run {line}")
         return true
     }
+}
+
+// A whole number of what an act was given, 0 for none.
+fn field_of(given: LinkedMap<String, Tag>, name: str) -> i64 {
+    return if let v = given.find(name) { v.as_int() ?? 0 } else { 0 }
 }

@@ -79,6 +79,17 @@ description: calcite_v1 的枚举及批量记录布局。
 | `motion_blocking` | 4 | 阻挡移动或含有流体的最高方块。 |
 | `motion_blocking_no_leaves` | 5 | 与 `motion_blocking` 相同，但不计树叶。 |
 
+### ChunkLayer
+
+`chunk_layer` 从区块中读取的内容。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `biomes` | 0 | 它的生物群系。 |
+| `sky_light` | 1 | 它的天空光照。 |
+| `block_light` | 2 | 它的方块光照。 |
+| `blocks` | 3 | 它的方块。 |
+
 ### BlockMirror
 
 旋转前对所选方块进行镜像的方向。
@@ -777,7 +788,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 | `temperature` | `f32` | 32 | 该处的温度，随高度下降。 |
 | `downfall` | `f32` | 36 | 生物群系的湿度。 |
 | `stands` | `u32` | 40 | 所问的状态能留在那里时为 1，否则为 0。 |
-| `reserved` | `u32` | 44 | 零。 |
+| `working` | `u32` | 44 | 对于有盖子的容器，为打开它的玩家数量；插件使其保持打开时再加 65536。对于潮涌核心，激活时为 1。其他方块为 0。 |
 
 ### StageInfo
 

@@ -717,13 +717,13 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
-| `act` | `bytes` | Et NBT-compound der `act` sier hva. `rule` setter serverens spillregel `rule` til `value`, 1 eller 0 for av/på. `time` stiller klokken i verdenen til `time` tikk. `weather` setter `raining`, `thundering` og hvor mange tikk klarværet, `clear`, regnet, `rain`, og tordenen, `thunder`, varer til. `spawn` setter startstedet: `pos`, `yaw` og `pitch`. Spillere starter bare der i oververdenen. `border` setter `damage`, `buffer`, `warning_distance` og `warning_time`. `force` holder chunken `x`, `z` innlastet hvis `forced` er 1, og slipper den hvis det er 0. Det som utelates i `weather` og `border`, blir som det er. |
+| `act` | `bytes` | Et NBT-compound der `act` sier hva. `rule` setter serverens spillregel `rule` til `value`, 1 eller 0 for av/på. `time` stiller klokken i verdenen til `time` tikk. `weather` setter `raining`, `thundering` og hvor mange tikk klarværet, `clear`, regnet, `rain`, og tordenen, `thunder`, varer til. `spawn` setter startstedet: `pos`, `yaw` og `pitch`. Spillere starter bare der i oververdenen. `border` setter `damage`, `buffer`, `warning_distance` og `warning_time`. `force` holder chunken `x`, `z` innlastet hvis `forced` er 1, og slipper den hvis det er 0. `ticket` gjør det for pluginen, med `held`, til den slippes eller pluginen stopper. `load` laster chunken `x`, `z` i senere tikk og slipper den kort tid etter: `chunk_loaded` sier når den er der. `inhabited` setter hvor mange tikk, `ticks`, spillere har vært i nærheten av den. `resend` sender den én gang til til spillerne som har den. `save` lagrer verdenene. Det som utelates i `weather` og `border`, blir som det er. |
 
 Returnerer 0 når kallet lykkes.
 
 ## feature_look
 
-Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir forskjellig hver gang. Chunker rundt som ikke er lastet inn, regnes som luft. Gir det samme som `block_get` der blokken ikke kan leses, `not_found` for en feature som ikke finnes, og `budget_exceeded` for en med flere blokker enn det er plass til.
+Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir forskjellig hver gang. Chunker rundt som ikke er lastet inn, regnes som luft. Gir det samme som `block_get` der blokken ikke kan leses, `not_found` for en feature som ikke finnes, og `budget_exceeded` for en med flere blokker enn det er plass til. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -743,14 +743,14 @@ Resultat: `bytes`. Et NBT-compound: `placed`, 1 hvis den ville blitt plassert de
 
 ## chunk_look
 
-Hvordan en chunk er akkurat nå, uten å laste den inn.
+Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. `state` har `loaded`, `generated`, `forced`, `inhabited`, tikkene spillere har vært i nærheten, `ticking`, hvor mye av den som tikker: 0 ingenting, 1 blokkene, 2 entitetene også, og `tickets`, ID-ene til pluginene som holder den innlastet. `contents` har `block_entities`, X, Y og Z for hver blokkentitet etter tur. `viewers` har `players`, håndtakene til spillerne som har den i klienten. `structures` har `structures`, en liste over strukturene som når inn i den, hver med sin `id`, chunken `x`, `z` den begynner i, og `pieces`, det laveste og det høyeste hjørnet av hver del, seks tall hver. Gir `bad_argument` for en annen del. En native plugin får `unsupported` for `state` til en chunk som ikke er lastet inn.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
 | 388 | 1.21 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Beskrivelse |
@@ -758,5 +758,27 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `chunk_x` | `i32` | X for chunken. |
 | `chunk_z` | `i32` | Z for chunken. |
+| `part` | `str` | Hvilken del. |
 
-Resultat: `bytes`. Et NBT-compound: `loaded`, `forced`, `inhabited`, tikkene spillere har vært i nærheten, og `block_entities`, X, Y og Z for hver blokkentitet etter tur.
+Resultat: `bytes`. Delen, som et NBT-compound.
+
+## chunk_layer
+
+Blokkene, biomene eller lyset i en hel innlastet chunk i ett kall. Gir `not_found` der chunken ikke er innlastet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | X for chunken. |
+| `chunk_z` | `i32` | Z for chunken. |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | Hvilket av dem. |
+
+Resultat: `bytes`. Seksjonene i chunken fra den laveste. Hver begynner med en byte: 1 der én verdi for hele seksjonen følger, 0 der det er én for hver blokk, med indeksen `(y * 16 + z) * 16 + x`. En blokk er en little-endian `u32`, tilstanden, et biom også, nummeret i registeret, og et lysnivå en byte.

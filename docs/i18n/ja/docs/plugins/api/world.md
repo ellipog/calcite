@@ -717,13 +717,13 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
-| `act` | `bytes` | `act` で内容を示す NBT compound。`rule` はサーバーのゲームルール `rule` を `value` にします。オンとオフのものは 1 か 0 です。`time` はワールドの時計を `time` ティックにします。`weather` は `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続くティック数を設定します。`spawn` はスポーン地点を `pos`、`yaw`、`pitch` で設定します。プレイヤーがそこにスポーンするのはオーバーワールドだけです。`border` は `damage`、`buffer`、`warning_distance`、`warning_time` を設定します。`force` は `forced` が 1 ならチャンク `x`、`z` をロードしたままにし、0 なら解放します。`weather` と `border` で省略したものはそのままです。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`rule` はサーバーのゲームルール `rule` を `value` にします。オンとオフのものは 1 か 0 です。`time` はワールドの時計を `time` ティックにします。`weather` は `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続くティック数を設定します。`spawn` はスポーン地点を `pos`、`yaw`、`pitch` で設定します。プレイヤーがそこにスポーンするのはオーバーワールドだけです。`border` は `damage`、`buffer`、`warning_distance`、`warning_time` を設定します。`force` は `forced` が 1 ならチャンク `x`、`z` をロードしたままにし、0 なら解放します。`ticket` は `held` に従って同じことをプラグインのために行い、解放するかプラグインが止まるまで続きます。`load` は後のティックでチャンク `x`、`z` をロードし、その後まもなく解放します。いつロードされたかは `chunk_loaded` で分かります。`inhabited` はプレイヤーが近くにいたティック数を `ticks` にします。`resend` はそのチャンクを持つプレイヤーにもう一度送ります。`save` はワールドを保存します。`weather` と `border` で省略したものはそのままです。 |
 
 成功時は 0 を返します。
 
 ## feature_look
 
-木などの feature がある場所に置くはずのブロックを、置かずに調べます。結果は毎回変わります。周りのロードされていないチャンクは空気とみなします。ブロックを読み取れない場合は `block_get` と同じ値を、存在しない feature には `not_found` を、ブロックが多すぎて収まらないものには `budget_exceeded` を返します。
+木などの feature がある場所に置くはずのブロックを、置かずに調べます。結果は毎回変わります。周りのロードされていないチャンクは空気とみなします。ブロックを読み取れない場合は `block_get` と同じ値を、存在しない feature には `not_found` を、ブロックが多すぎて収まらないものには `budget_exceeded` を返します。調べられるのは WebAssembly プラグインだけで、ネイティブプラグインは `unsupported` を受け取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -743,14 +743,14 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 ## chunk_look
 
-チャンクの今の様子を、ロードせずに調べます。
+チャンクをロードせずに、今の様子の一部を読み取ります。`state` には `loaded`、`generated`、`forced`、プレイヤーが近くにいたティック数の `inhabited`、どこまでティックするかの `ticking`（0 はなし、1 はブロック、2 はエンティティも）、ロードしたままにしているプラグインの ID の `tickets` があります。`contents` には、各ブロックエンティティの X、Y、Z を順に並べた `block_entities` があります。`viewers` には、クライアントがそのチャンクを持つプレイヤーのハンドルの `players` があります。`structures` には、そこに届く構造物のリスト `structures` があり、それぞれに `id`、始まりのチャンクの `x` と `z`、各部品の最も低い角と最も高い角を 6 つずつの数で並べた `pieces` があります。ほかの部分には `bad_argument` を返します。ネイティブプラグインは、ロードされていないチャンクの `state` には `unsupported` を受け取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 388 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
@@ -758,5 +758,27 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `chunk_x` | `i32` | チャンクの X。 |
 | `chunk_z` | `i32` | チャンクの Z。 |
+| `part` | `str` | どの部分か。 |
 
-結果: `bytes`. NBT compound。`loaded`、`forced`、プレイヤーが近くにいたティック数 `inhabited`、各ブロックエンティティの X、Y、Z を順に並べた `block_entities`。
+結果: `bytes`. その部分の NBT compound。
+
+## chunk_layer
+
+ロード済みチャンク全体のブロック、バイオーム、または光を、1 回の呼び出しで返します。チャンクがロードされていなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | チャンクの X。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
+| `layer` | [`enum:ChunkLayer`](types.md#chunklayer) | どれを読むか。 |
+
+結果: `bytes`. 最も低いものから順に、チャンクのセクション。それぞれ 1 バイトで始まり、1 ならセクション全体に 1 つの値が、0 なら各ブロックの値がインデックス `(y * 16 + z) * 16 + x` の順に続きます。ブロックはその状態、バイオームはレジストリ番号で、どちらもリトルエンディアンの `u32`、光のレベルは 1 バイトです。

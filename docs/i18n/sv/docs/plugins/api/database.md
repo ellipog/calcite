@@ -7,7 +7,7 @@ description: Funktionerna i calcite_v1 i gruppen database.
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-SQLite-databaser i pluginens datamapp, styrda ett anrop i taget så som SQLites eget gränssnitt är. Det är för kod som har med sig en databasdrivrutin, som en plugin konverterad från Java. `async_sql` är enklare och håller inte upp ticken. SQL når inga filer utanför mappen: en `ATTACH` som `database_run` får ensam tar en sökväg i den, och alla andra, liksom `VACUUM INTO`, bara en databas i minnet. Varje anrop ger ett svar som börjar med 33 byte, little-endian: SQLites resultatkod (`i32`), flaggor (`u8`: 1 för en öppen transaktion, 2 där anropet misslyckades för att SQLite skulle ha väntat på ett lås, som en annan av pluginens anslutningar kan ha), `changes()`, `total_changes()` och ID:t för den senast infogade raden (`i64` var), och längden på det SQLite säger om ett fel (`u32`), som står i slutet av svaret. Ett fel i SQLite är också ett sådant svar. Ett anrop som misslyckas ger `bad_handle` för en databas eller en sats som inte finns, `denied` för en sökväg utanför mappen, och `budget_exceeded` över datamappens gränser. Tiden i de här anropen räknas inte mot pluginens budgetar.
+SQLite-databaser i pluginens datamapp, styrda ett anrop i taget så som SQLites eget gränssnitt är. Det är för kod som har med sig en databasdrivrutin, som en plugin konverterad från Java. `async_sql` är enklare och håller inte upp ticken. SQL når inga filer utanför mappen: en `ATTACH` som `database_run` får ensam tar en sökväg i den, och alla andra, liksom `VACUUM INTO`, bara en databas i minnet. Varje anrop ger ett svar som börjar med 33 byte, little-endian: SQLites resultatkod (`i32`), flaggor (`u8`: 1 för en öppen transaktion, 2 där anropet misslyckades för att SQLite skulle ha väntat på ett lås, som en annan av pluginens anslutningar kan ha, 4 för ett anrop som fortsätter utanför ticken), `changes()`, `total_changes()` och ID:t för den senast infogade raden (`i64` var), och längden på det SQLite säger om ett fel (`u32`), som står i slutet av svaret. Ett fel i SQLite är också ett sådant svar. Ett anrop som misslyckas ger `bad_handle` för en databas eller en sats som inte finns, `denied` för en sökväg utanför mappen, och `budget_exceeded` över datamappens gränser. Tiden i de här anropen räknas inte mot pluginens budgetar.
 
 ## database_open
 
@@ -55,13 +55,14 @@ Kör alla satser i en text, utan att ge deras rader.
 | 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
-int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `database` | `u32` | Databasen. |
 | `sql` | `bytes` | Satserna, i UTF-8. |
+| `later` | `bool` | Om det får fortsätta utanför ticken där det tar lång tid, så som en commit som väntar på disken gör. Svaret har då flagga 4 och ett nummer (`u32`) till `database_result`, och andra anrop på databasen väntar på det. |
 
 Resultat: `bytes`. Ett svar med hur många byte av texten som är klara (`u32`), fram till satsen som misslyckades om någon gjorde det.
 
@@ -93,7 +94,7 @@ Kör en sats tills den är klar eller har gett tillräckligt många rader. Svare
 | 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
-int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beskrivning |
@@ -102,6 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | Om den börjar om, med värdena i `values`. Annars fortsätter den där den stannade. |
 | `values` | `bytes` | Ett värde för varje parameter: en byte för vad det är, och sedan värdet. 0 är null, 1 ett heltal (`i64`), 2 ett decimaltal (`f64`), och 3 en text och 4 en blob, var och en med längden (`u32`) först. |
 | `most` | `u32` | Den stannar efter raden som tar dem över så många byte, så 0 är en rad. |
+| `later` | `bool` | Om det får fortsätta utanför ticken där det tar lång tid, så som en commit som väntar på disken gör. Svaret har då flagga 4 och ett nummer (`u32`) till `database_result`, och andra anrop på databasen väntar på det. |
 
 Resultat: `bytes`. Ett svar med hur många kolumner raderna har och hur många rader det är (`u32` var), och sedan värdena i varje rad, som i `values`. Ett decimaltal har SQLites text för det efter sig, med längden (`u32`) först.
 
@@ -182,3 +184,22 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 | `restore` | `bool` | Om det går från filen till databasen. |
 
 Resultat: `bytes`. Ett svar med hur många sidor som kopierades (`u32`).
+
+## database_result
+
+Ger svaret på ett anrop som fortsatte utanför ticken, en gång.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `call` | `u32` | Anropets nummer. |
+| `wait` | `bool` | Om det ska väntas på det, vilket håller upp ticken. |
+
+Resultat: `bytes`. Anropets svar, eller ett nytt med flagga 4 medan det pågår.

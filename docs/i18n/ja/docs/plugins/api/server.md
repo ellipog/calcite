@@ -288,3 +288,17 @@ int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, siz
 | `value` | `bytes` | 値。`server_settings` と同じ形です。 |
 
 成功時は 0 を返します。
+
+## server_data_version
+
+ゲームがセーブデータの形式に付ける番号。バージョンごとに大きくなります。26.4.1 では 5141 です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+```
+
+結果: `i32`. 番号。

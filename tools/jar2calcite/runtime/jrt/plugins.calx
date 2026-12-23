@@ -5,7 +5,7 @@ import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_BREAK_EVENT, BLOCK_FA
 import jrt.command_map.{sync_commands}
 import jrt.commands.{CommandPlan, add_command, complete_line, find_command, owner_of as command_owner, run_line}
 import jrt.enums_bukkit.{default_named, find_constant, known}
-import jrt.events.{CAUSE, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, new_event, unregister_all_of}
+import jrt.events.{CAUSE, CLICK_POINT, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, new_event, unregister_all_of}
 import jrt.game.{PLUGINS, add_to, all_plugins, array_of, component, jar_of, json_of, list_in, listed, log_thrown, plugin_of, plugin_with, set_listed, text_list}
 import jrt.outside.{Place, Uuid}
 import jrt.file_systems.{at_exit}
@@ -16,8 +16,8 @@ import jrt.plugin_events.{tell, tell_started}
 import jrt.permissions.{add_permission, find_permission, new_permission}
 import jrt.players.{Who, everyone, forget, player_ref, sender}
 import jrt.region_schedulers.{cancel_all as cancel_region_tasks}
-import jrt.scheduler.{cancel_all}
-import jrt.jobs.{run_due}
+import jrt.scheduler.{cancel_all, has_workers, owners_at_it}
+import jrt.jobs.{run_due, see_out}
 import jrt.services
 import jrt.system.{run_hooks}
 import jrt.throwable.{init_both}
@@ -293,6 +293,12 @@ pub fn on_tab_complete(_this: Ref, _who: Ref, _command: Ref, _label: Ref, _args:
     return NULL
 }
 
+/// The generator a plugin has for a world by that name. One that makes worlds has its own in this one's place.
+//@ org/bukkit/plugin/java/JavaPlugin.getDefaultWorldGenerator(Ljava/lang/String;Ljava/lang/String;)Lorg/bukkit/generator/ChunkGenerator;
+pub fn no_generator(_this: Ref, _world: Ref, _id: Ref) -> Ref {
+    return NULL
+}
+
 //@ org/bukkit/plugin/java/JavaPlugin.getPlugin(Ljava/lang/Class;)Lorg/bukkit/plugin/java/JavaPlugin;
 pub fn plugin_of_class(vm: mut Vm, class: Ref) -> Ref ! Thrown {
     let wanted = try vm.get_i(class, 0)
@@ -473,11 +479,16 @@ pub fn println_text(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
     }
     vm.put_l(kept, 1, 0)
     vm.put_l(kept, 2, now)
+    try nag(mut vm, plugin, "WARN", "their usage of System.out/err.print. Please use your plugin's logger instead (JavaPlugin#getLogger).")
+}
+
+// Names the plugin's authors in the log, as Paper does where a plugin should do something another way.
+fn nag(vm: mut Vm, plugin: Ref, level: str, about: str) ! Thrown {
     let meta = vm.peek_r(plugin, PLUGIN_DESCRIPTION)
     let listed_authors = try vm.get_r(meta, AUTHORS)
     let authors = try text_of(mut vm, listed_authors)
     let full = full_name(vm, plugin)
-    vm.host.log("WARN", "Nag author(s): '{authors}' of '{full}' about their usage of System.out/err.print. Please use your plugin's logger instead (JavaPlugin#getLogger).")
+    vm.host.log(level, "Nag author(s): '{authors}' of '{full}' about {about}")
 }
 
 // `PluginManager`. The plugins there are are those converted together: another one is on the other side
@@ -627,11 +638,30 @@ pub fn enable_all(vm: mut Vm) {
     sync_commands(mut vm)
 }
 
-/// Disables every plugin as the server stops or puts them away. Then come the threads they gave
+/// How long Paper 26.4.1 waited for an asynchronous task that didn't end as it stopped, and how long the
+/// threads went on after that, while it saved the smallest of worlds.
+const SEEN_OUT: i64 = 5000000000
+const SAVING: i64 = 200000000
+
+/// Disables every plugin as the server stops or puts them away, and lets their threads get done with what
+/// they're at, such as a player's row on its way to a database. Then come the threads they gave
 /// `Runtime.addShutdownHook`, which Java runs as it ends, so not when only one plugin is disabled.
 pub fn shut_down(vm: mut Vm) {
     disable_all(mut vm)
+    see_out(mut vm, SEEN_OUT, has_workers)
+    for owner in owners_at_it(mut vm) {
+        if let err(e) = nag(mut vm, owner, "ERROR", "the following: This plugin is not properly shutting down its async tasks when it is being shut down. This task may throw errors during the final shutdown logs and might not complete before process dies.") {
+            let name = full_name(vm, owner)
+            log_thrown(mut vm, "ERROR", "Error occurred while disabling {name}", e)
+        }
+    }
+    see_out(mut vm, SAVING, any_wait)
     run_hooks(mut vm)
+}
+
+fn any_wait(vm: mut Vm) -> bool {
+    vm.touch()
+    return true
 }
 
 /// Disables every plugin, the last one to load first.
@@ -786,6 +816,7 @@ pub fn complete_command(vm: mut Vm, who: Who, line: String) -> List<String> {
 /// Runs what's due, Bukkit's tasks and then those of Java's own executors. Once a server tick.
 pub fn tick(vm: mut Vm) {
     let now = vm.host.now_millis()
+    vm.ticks += 1
     run_due(mut vm, now)
     sync_commands(mut vm)
     for i in 0..vm.tickers.len() {
@@ -956,14 +987,21 @@ pub struct Clicked {
 
 /// A player clicked, or stepped on something. `action` is an `Action`, `face` a `BlockFace` and `hand`
 /// an `EquipmentSlot`, empty for a step.
-pub fn player_interact(vm: mut Vm, who: Uuid, action: str, block: Spot?, face: str, hand: str) -> Clicked {
+/// `at` is where on the block, and one that `starts_denied` is as if it were cancelled already.
+pub fn player_interact(vm: mut Vm, who: Uuid, action: str, block: Spot?, face: str, hand: str, at: (f64, f64, f64)? = none, starts_denied: bool = false) -> Clicked {
     let player = player_ref(mut vm, who)
     let event = new_event(mut vm, PLAYER_INTERACT_EVENT, player)
     let kind = known(mut vm, ACTION, action)
     vm.put_r(event, 2, kind)
-    if let at = block {
-        let hit = block_of(mut vm, at)
+    if let place = block {
+        let hit = block_of(mut vm, place)
         vm.put_r(event, 3, hit)
+    }
+    if let (x, y, z) = at {
+        if let place = block {
+            let there = location_at(mut vm, Place { world: place.world.copy(), x: x, y: y, z: z })
+            vm.put_r(event, CLICK_POINT, there)
+        }
     }
     let side = known(mut vm, BLOCK_FACE, if face.is_empty() { "SELF" } else { face })
     vm.put_r(event, 4, side)
@@ -972,7 +1010,7 @@ pub fn player_interact(vm: mut Vm, who: Uuid, action: str, block: Spot?, face: s
         vm.put_r(event, 5, held)
     }
     // Paper starts a click in the air as if it were cancelled, for the block it doesn't have.
-    let block_result = known(mut vm, EVENT_RESULT, if block == none { "DENY" } else { "ALLOW" })
+    let block_result = known(mut vm, EVENT_RESULT, if block == none or starts_denied { "DENY" } else { "ALLOW" })
     vm.put_r(event, 6, block_result)
     let item_result = known(mut vm, EVENT_RESULT, "DEFAULT")
     vm.put_r(event, 7, item_result)

@@ -1,0 +1,2668 @@
+// An item's meta in a configuration and as text, as a running Paper 26.4.1 read, showed and saved it:
+// what's read with something old or wrong in it, items that `createItemStack` makes, and what's left when
+// a meta goes on another kind of item or an item becomes another kind.
+import code.{start}
+import jrt.attributes.{init_id_slot, init_key, init_key_slots}
+import jrt.base.{NULL, Ref}
+import jrt.classes.{ATTRIBUTE_MODIFIER, ATTRIBUTE_MODIFIER_OPERATION, CRAFT_ATTRIBUTE, EQUIPMENT_SLOT, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_FLAG, ITEM_STACK, YAML_CONFIGURATION}
+import jrt.config.{get, init, load_text, save_text, set_value}
+import jrt.deflate.{gzip}
+import jrt.enums_bukkit.{known, new_key}
+import jrt.equipment.{slot_group_ref}
+import jrt.game.{array_of}
+import jrt.ids.{random_uuid}
+import jrt.item_meta.{add_flags, equals, get_item_meta, hash_code, set_can_destroy, set_can_place_on, set_enchantable, set_glint, set_item_meta, set_type}
+import jrt.item_types.{applies_to_stack, item_from_text, meta_for_stack}
+import jrt.items.{get_type, init_type}
+import jrt.materials.{material_ref}
+import jrt.meta_modifiers.{add_modifier, has_modifiers, modifiers_of, remove_modifier, remove_modifiers, remove_modifiers_in}
+import jrt.metas.{set_pages, set_power}
+import jrt.object.{box_bool, box_int, text_of}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{parse_snbt}
+import std.zlib.{crc32}
+
+fn main() {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    vm.host.bags.tags.insert("damage_type minecraft:is_fire", ["minecraft:in_fire", "minecraft:campfire", "minecraft:on_fire", "minecraft:lava", "minecraft:hot_floor", "minecraft:unattributed_fireball", "minecraft:fireball"])
+    vm.host.bags.tags.insert("block minecraft:logs", ["minecraft:oak_log"])
+    vm.host.bags.tags.insert("entity_type minecraft:raiders", ["minecraft:evoker", "minecraft:pillager", "minecraft:ravager", "minecraft:vindicator", "minecraft:illusioner", "minecraft:witch"])
+    for own_one in OWN.trim().split("\n") {
+        let (name, value) = own_one.split_once(" = ") ?? panic(own_one)
+        vm.host.bags.defaults.insert("minecraft:{name}", parse_snbt(value)!)
+    }
+    reads(mut vm)
+    items(mut vm)
+    changes(mut vm)
+    modifiers(mut vm)
+    alike(mut vm)
+    packed()
+    println("metas: all passed")
+}
+
+fn same(got: String, want: String, what: String) {
+    assert(got == want, "{what}: got\n{got}\nand not\n{want}")
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+fn new_config(vm: mut Vm) -> Ref {
+    let c = vm.new_object(YAML_CONFIGURATION)
+    init(mut vm, c)
+    return c
+}
+
+fn put(vm: mut Vm, c: Ref, name: String, value: Ref) {
+    let path = vm.new_text(name.copy())
+    set_value(mut vm, c, path, value)!
+}
+
+fn held(vm: mut Vm, c: Ref, name: String) -> Ref {
+    let path = vm.new_text(name.copy())
+    return get(mut vm, c, path)!
+}
+
+/// The lines logged since `before` that say what was thrown.
+fn logged(vm: Vm, before: usize) -> String {
+    var out: List<String> = []
+    for said in vm.host.done[before..] {
+        for line in said.split("\n") {
+            if line.starts_with("java.") or line.starts_with("net.") or line.starts_with("Caused by: ") or line.starts_with("com.") {
+                out.push(line.copy())
+            }
+        }
+    }
+    return out.join("\n")
+}
+
+/// The file of a case: a meta alone, or after a material and `>` one in an item as Bukkit wrote them
+/// before 1.21.5. A `~` stands between its lines.
+fn file_of(input: String) -> String {
+    let (material, meta) = input.split_once(" > ") ?? (String(), input.copy())
+    let its = if meta.contains("~") or meta.starts_with("==") { "\n    {meta.replace("~", "\n    ")}" } else { " {meta}" }
+    if material == "" {
+        return "a:{its}\n"
+    }
+    return "a:\n    ==: org.bukkit.inventory.ItemStack\n    v: 3700\n    type: {material}\n    meta:{its.replace("\n    ", "\n        ")}\n"
+}
+
+/// The parts of a case: what it's called, then what comes after each line's mark, and the file last.
+fn parts_of(case: String) -> (String, String, String, String) {
+    let (first, after) = case.split_once("\n=") ?? panic(case)
+    var name = String()
+    var log: List<String> = []
+    var text: List<String> = []
+    for line in first.lines() {
+        if line.starts_with("> ") {
+            log.push(line[2..].copy())
+        } else if line.starts_with(": ") {
+            text.push(line[2..].copy())
+        } else {
+            name = line.copy()
+        }
+    }
+    return (name, log.join("\n"), text.join("\n"), after.trim_end().copy())
+}
+
+/// Each case of `READS`: a file, what's logged, the text of what's read, and what's saved of it.
+fn reads(vm: mut Vm) {
+    var count = 0
+    for case in "\n{READS.trim()}".split("\n# ") {
+        if case == "" {
+            continue
+        }
+        count += 1
+        let (name, log, text, after) = parts_of(case)
+        let before = vm.host.done.len()
+        let c = new_config(mut vm)
+        let file = file_of(name)
+        load_text(mut vm, c, file)!
+        same(logged(vm, before), log, "what {name} logs")
+        let a = held(mut vm, c, "a")
+        same(shown(mut vm, a), text, "what {name} is")
+        let saved = save_text(mut vm, c)!
+        if after == " the same" {
+            same(saved, file.replace("\n    ", "\n  "), "what's saved of {name}")
+        } else {
+            same(saved.trim_end().copy(), after.trim_start().copy(), "what's saved of {name}")
+        }
+    }
+    assert(count == READ, "{count} files")
+}
+
+/// Each case of `ITEMS`: an item's text, its meta's, and what's saved of that meta and of a new item it
+/// was put on after it was read again.
+fn items(vm: mut Vm) {
+    var count = 0
+    for case in "\n{ITEMS.trim()}".split("\n# ") {
+        if case == "" {
+            continue
+        }
+        count += 1
+        let (name, _, text, after) = parts_of(case)
+        let input = vm.new_text(name.copy())
+        let item = item_from_text(mut vm, NULL, input)!
+        let meta = get_item_meta(mut vm, item)!
+        same(shown(mut vm, meta), text, "the meta of {name}")
+        let c = new_config(mut vm)
+        put(mut vm, c, "a", meta)
+        let file = save_text(mut vm, c)!
+        let again = new_config(mut vm)
+        load_text(mut vm, again, file)!
+        let kind = get_type(mut vm, item)!
+        let fresh = vm.new_object(ITEM_STACK)
+        init_type(mut vm, fresh, kind)!
+        let read = held(mut vm, again, "a")
+        assert(set_item_meta(mut vm, fresh, read)!, "the meta of {name} goes on one of its kind")
+        put(mut vm, again, "b", fresh)
+        let both = save_text(mut vm, again)!
+        same(both.trim_end().copy(), after.trim_start().copy(), "what's saved of {name}")
+    }
+    assert(count == ITEM, "{count} items")
+}
+
+/// Each case of `CHANGES`: an item that becomes another kind and its text then, or one that gets the meta
+/// of another: whether it suits it, whether it's taken, the meta made for it, and the item then.
+fn changes(vm: mut Vm) {
+    var count = 0
+    for case in "\n{CHANGES.trim()}".split("\n# ") {
+        if case == "" {
+            continue
+        }
+        count += 1
+        let (name, rest) = case.split_once("\n: ") ?? panic(case)
+        let wanted = rest.split("\n: ")
+        let is_typed = name.contains(" typed from ")
+        let (kind, text) = name.split_once(if is_typed { " typed from " } else { " from " }) ?? panic(name)
+        let input = vm.new_text(text)
+        let other = item_from_text(mut vm, NULL, input)!
+        let id = "minecraft:{kind.to_lower_root()}"
+        if is_typed {
+            let to = material_ref(mut vm, id)
+            set_type(mut vm, other, to)!
+            same(shown(mut vm, other), wanted[0].trim_end().copy(), name)
+            continue
+        }
+        let item = new_item(mut vm, Stack.new(id, 1))
+        let meta = get_item_meta(mut vm, other)!
+        let suits = applies_to_stack(vm, NULL, meta, item)!
+        let made = meta_for_stack(mut vm, NULL, meta, item)!
+        let taken = set_item_meta(mut vm, item, meta)!
+        same("{suits} {taken}", wanted[0].copy(), "whether {name} suits it and goes on it")
+        same(shown(mut vm, made), wanted[1].copy(), "the meta for {name}")
+        same(shown(mut vm, item), wanted[2].trim_end().copy(), "{name}, after")
+    }
+    assert(count == CHANGE, "{count} changes")
+}
+
+fn modifier(vm: mut Vm, key: str, slot: str) -> Ref {
+    let m = vm.new_object(ATTRIBUTE_MODIFIER)
+    let id = new_key(mut vm, "a", key)
+    let add = known(mut vm, ATTRIBUTE_MODIFIER_OPERATION, "ADD_NUMBER")
+    if slot == "" {
+        init_key(mut vm, m, id, 1.0, add)!
+        return m
+    }
+    let group = slot_group_ref(mut vm, String(slot))
+    init_key_slots(mut vm, m, id, 1.0, add, group)!
+    return m
+}
+
+/// What a meta says an item does to who has it.
+fn modifiers(vm: mut Vm) {
+    let input = vm.new_text("stone")
+    let item = item_from_text(mut vm, NULL, input)!
+    let meta = get_item_meta(mut vm, item)!
+    let damage = known(mut vm, CRAFT_ATTRIBUTE, "ATTACK_DAMAGE")
+    let armor = known(mut vm, CRAFT_ATTRIBUTE, "ARMOR")
+    let b = modifier(mut vm, "b", "mainhand")
+    let c = modifier(mut vm, "c", "")
+    assert(not remove_modifiers(mut vm, meta, damage)! and not has_modifiers(vm, meta)!, "there's none to remove")
+    assert(add_modifier(mut vm, meta, damage, b)! and has_modifiers(vm, meta)!, "one is added")
+    let one = "AttributeModifier\{key=a:b, operation=ADD_NUMBER, amount=1.0, slot=mainhand\}"
+    let its = modifiers_of(mut vm, meta, damage)!
+    same(shown(mut vm, its), "[{one}]", "the modifiers of an attribute")
+    assert(modifiers_of(mut vm, meta, armor)! == NULL, "null where there's none")
+    same(shown(mut vm, meta), "UNSPECIFIC_META:\{meta-type=UNSPECIFIC, attribute-modifiers=\{minecraft:attack_damage=[{one}]\}\}", "a meta with one")
+    match add_modifier(mut vm, meta, damage, b) {
+        ok(_) => panic("the same one twice"),
+        err(e) => {
+            let o = vm.caught(e)
+            assert(vm.is_a(o, ILLEGAL_ARGUMENT_EXCEPTION), "what it throws")
+            same(shown(mut vm, o), "java.lang.IllegalArgumentException: Cannot register AttributeModifier. Modifier is already applied! {one}", "why")
+        },
+    }
+    assert(add_modifier(mut vm, meta, damage, c)! and remove_modifier(mut vm, meta, damage, b)!, "another, and without the first")
+    assert(not remove_modifier(mut vm, meta, damage, b)!, "it's gone")
+    let left = modifiers_of(mut vm, meta, damage)!
+    same(shown(mut vm, left), "[AttributeModifier\{key=a:c, operation=ADD_NUMBER, amount=1.0, slot=any\}]", "what's left")
+    // One that counts anywhere goes with any slot.
+    let hand = known(mut vm, EQUIPMENT_SLOT, "HAND")
+    assert(remove_modifiers_in(mut vm, meta, hand)! and not has_modifiers(vm, meta)!, "none left")
+    same(shown(mut vm, meta), "UNSPECIFIC_META:\{meta-type=UNSPECIFIC, attribute-modifiers=\{\}\}", "a meta that had some")
+    assert(set_item_meta(mut vm, item, meta)!, "an item takes it")
+    same(shown(mut vm, item), "ItemStack\{STONE x 1\}", "and says nothing of it")
+    // With a slot, and the name that nothing has any more.
+    let old = vm.new_object(ATTRIBUTE_MODIFIER)
+    let id = random_uuid(mut vm)
+    let called = vm.new_text("anything")
+    let add = known(mut vm, ATTRIBUTE_MODIFIER_OPERATION, "ADD_NUMBER")
+    let head = known(mut vm, EQUIPMENT_SLOT, "HEAD")
+    init_id_slot(mut vm, old, id, called, 2.0, add, head)!
+    let said = shown(mut vm, old)
+    assert(said.ends_with(", operation=ADD_NUMBER, amount=2.0, slot=head\}"), said)
+}
+
+/// A meta its setters made is the one that's saved and read again, and what an item drops of one.
+fn alike(vm: mut Vm) {
+    // Flags in another order than Minecraft's own.
+    let sword = item_of(mut vm, "stone")
+    let hides = get_item_meta(mut vm, sword)!
+    var flags: List<Ref> = []
+    for name in ["HIDE_UNBREAKABLE", "HIDE_ENCHANTS", "HIDE_ATTRIBUTES"] {
+        flags.push(known(mut vm, ITEM_FLAG, name))
+    }
+    let hidden = array_of(mut vm, "org/bukkit/inventory/ItemFlag", flags)
+    add_flags(mut vm, hides, hidden)!
+    same_again(mut vm, hides, "hidden parts")
+
+    let book = item_of(mut vm, "writable_book")
+    let written = get_item_meta(mut vm, book)!
+    let page = vm.new_text("The first")
+    let next = vm.new_text("The §csecond")
+    let pages = vm.new_list([page, next])
+    set_pages(mut vm, written, pages)!
+    same_again(mut vm, written, "a book's pages")
+
+    let rocket = item_of(mut vm, "firework_rocket")
+    let flies = get_item_meta(mut vm, rocket)!
+    set_power(mut vm, flies, 200)!
+    same_again(mut vm, flies, "a rocket's power")
+
+    // One predicate for each block, as Paper packs them.
+    let stone = material_ref(mut vm, "stone")
+    let dirt = material_ref(mut vm, "dirt")
+    let grass = material_ref(mut vm, "grass_block")
+    let sand = material_ref(mut vm, "sand")
+    let breaks = get_item_meta(mut vm, sword)!
+    let soft = vm.new_list([stone, dirt])
+    set_can_destroy(mut vm, breaks, soft)!
+    same(shown(mut vm, breaks), "UNSPECIFIC_META:\{meta-type=UNSPECIFIC, unhandled=H4sIAAAAAAAA/+NiYOBkEM7NzEtNLkpMK7FKTsyLTypKTczmYmBgYOJgYEvKyU/OLmbgRygpLsnPS2VASPEhpFIyi0oYGAAujD3FVAAAAA==\}", "what it breaks")
+    same_again(mut vm, breaks, "what it breaks")
+    let places = get_item_meta(mut vm, sword)!
+    let ground = vm.new_list([grass, sand])
+    set_can_place_on(mut vm, places, ground)!
+    same(shown(mut vm, places), "UNSPECIFIC_META:\{meta-type=UNSPECIFIC, unhandled=H4sIAAAAAAAA/+NiYOBkEMvNzEtNLkpMK7FKTsyLL8hJTE6Nz8/jYmBgYOJgYEvKyU/OLmYQRahKL0osLo4HizMgFPAhFBQn5qUwMAAA6y+Uml0AAAA=\}", "what it goes on")
+
+    // An item keeps only what it doesn't have of its own.
+    let diamond = item_of(mut vm, "diamond_sword")
+    let its = get_item_meta(mut vm, diamond)!
+    let ten = box_int(mut vm, 10)
+    set_enchantable(mut vm, its, ten)!
+    same(shown(mut vm, its), "UNSPECIFIC_META:\{meta-type=UNSPECIFIC, enchantable=10\}", "a meta that says what the item has")
+    assert(set_item_meta(mut vm, diamond, its)!, "it takes the item's own")
+    same(shown(mut vm, diamond), "ItemStack\{DIAMOND_SWORD x 1\}", "which it drops")
+    let seven = box_int(mut vm, 7)
+    set_enchantable(mut vm, its, seven)!
+    assert(set_item_meta(mut vm, diamond, its)!, "it takes another")
+    same(shown(mut vm, diamond), "ItemStack\{DIAMOND_SWORD x 1, UNSPECIFIC_META:\{meta-type=UNSPECIFIC, enchantable=7\}\}", "which it keeps")
+
+    // A written book has a title and all as soon as its meta says anything.
+    let signed = item_of(mut vm, "written_book")
+    let shines = get_item_meta(mut vm, signed)!
+    let no = box_bool(mut vm, false)
+    set_glint(mut vm, shines, no)!
+    assert(set_item_meta(mut vm, signed, shines)!, "a book takes it")
+    same(shown(mut vm, signed), "ItemStack\{WRITTEN_BOOK x 1, BOOK_SIGNED_META:\{meta-type=BOOK_SIGNED, enchantment-glint-override=false, title=, author=, pages=[]\}\}", "a book that doesn't shine")
+}
+
+fn item_of(vm: mut Vm, id: str) -> Ref {
+    let input = vm.new_text(String(id))
+    return item_from_text(mut vm, NULL, input)!
+}
+
+/// Saves a meta alone in a configuration and reads it back.
+fn same_again(vm: mut Vm, meta: Ref, what: str) {
+    let before = new_config(mut vm)
+    put(mut vm, before, String("m"), meta)
+    let text = save_text(mut vm, before)!
+    let after = new_config(mut vm)
+    load_text(mut vm, after, text)!
+    let back = held(mut vm, after, String("m"))
+    same(shown(mut vm, back), shown(mut vm, meta), "{what}, shown")
+    assert(equals(vm, meta, back)! and equals(vm, back, meta)!, "{what}: the same when read again")
+    assert(hash_code(vm, meta)! == hash_code(vm, back)!, "{what}: and its number")
+}
+
+/// What Java's `GZIPOutputStream` makes of bytes, by how much that is and the CRC-32 of it.
+fn packed() {
+    for (size, kinds, want) in PACKED {
+        var data: List<u8> = []
+        var state = 1u32
+        while data.len() < size {
+            state = state * 1103515245 + 12345
+            let n = usize(state >> 16)
+            if n % 4 == 0 and data.len() > 600 {
+                // Something from before again.
+                let from = data.len() - 1 - n % 500
+                for i in 0..3 + n / 4 % 60 {
+                    let b = data[from + i % (n % 500 + 1)]
+                    data.push(b)
+                }
+            } else {
+                data.push(u8.wrap(n / 4 % kinds))
+            }
+        }
+        let made = gzip(data)
+        same("{made.len()} {crc32(made)}", String(want), "{size} bytes of {kinds} kinds")
+    }
+}
+
+/// How many bytes, of how many kinds, and what `zlib-flate -compress=6` made of them in Java's frame.
+const PACKED: [(usize, usize, str); 5] = [(0, 1, "20 1161266512"), (40, 2, "37 933359325"), (3000, 5, "517 1098637968"), (40000, 100, "5975 3288481296"), (90000, 256, "14158 1415471652")]
+
+// What these items have of their own that they're asked about.
+const OWN: str = ##"
+diamond_sword max_damage = 1561
+diamond_sword damage = 0
+diamond_sword weapon = {}
+diamond_sword enchantable = {value:10}
+pig_spawn_egg entity_data = {id:"minecraft:pig"}
+cow_spawn_egg entity_data = {id:"minecraft:cow"}
+golden_apple food = {can_always_eat:1b,nutrition:4,saturation:9.6f}
+golden_apple consumable = {}
+diamond_sword tool = {}
+firework_rocket fireworks = {flight_duration:1b}
+beehive bees = []
+beehive block_state = {honey_level:"0"}
+chest container = []
+"##
+
+const READ: i32 = 185
+const ITEM: i32 = 31
+const CHANGE: i32 = 31
+
+// `#` and the case, `>` a line that's logged, `:` the text of what's read, and `=` what's saved.
+
+const READS: str = ##"
+# ==: ItemMeta~meta-type: COMPASS~LodestonePosWorld: minecraft:overworld~LodestonePosX: 1
+> java.lang.NullPointerException: Cannot invoke "java.lang.Integer.intValue()" because the return value of "java.util.Map.get(Object)" is null
+: null
+=
+
+# CHEST > ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: CHEST~internal: H4sIAAAAAAAA/2XMOw7CMBBF0Zc4AeMC9uBlUBIoaGhgAyPHGAt/EJ5IZPcYiS63v0cBCttDyOZ5Sux5vpGTaP2IXfTJmjfdeW8etrCEGqbCOV4oWgj90Rv0Z7axVANNg37IU2LRoLuGzO1CqW+yCoLJCayOFMnZevYK69GXV6BZovvjSePXF9Kb74GeAAAA
+: ItemStack{CHEST x 1, TILE_ENTITY_META:{meta-type=TILE_ENTITY, display-name="\"x\"", internal=H4sIAAAAAAAA/0WMMQ6AIBAEV6RQGgsLX8EH/A2emBCBM3CNv/c6u5lkdh3gsB2Z6faxSpLXE5eHq0qfsZZUI7VwyU5cJag1B2AYYXtmUTQONkksE0w6sfyDLvqiAT4bMzSrZAAAAA==, blockMaterial=CHEST}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  components:
+    minecraft:custom_name: '''"x"'''
+    minecraft:container: '[{item:{id:"minecraft:stone"},slot:2}]'
+  schema_version: 1
+# ==: ItemMeta~meta-type: AXOLOTL_BUCKET~axolotl-variant: gold
+> java.lang.IllegalArgumentException: No enum constant net.minecraft.world.entity.animal.axolotl.Axolotl.Variant.gold
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~removed: [damage, 5]
+> java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String (java.lang.Integer and java.lang.String are in module java.base of loader 'bootstrap')
+: null
+=
+
+# ==: ItemMeta~meta-type: ARMOR_STAND~entity-tag: x
+> java.lang.IllegalArgumentException: Input byte[] should at least have 2 bytes for base64 bytes
+: null
+=
+
+# ==: ItemMeta~meta-type: LEATHER_ARMOR~trim: {material: gold, pattern: coast}~color: {==: Color, RED: 1, BLUE: 2, GREEN: 3}
+: LEATHER_ARMOR_META:{meta-type=LEATHER_ARMOR, color=Color:[argb0xFF010302]}
+=
+a:
+  ==: ItemMeta
+  meta-type: LEATHER_ARMOR
+  color:
+    ==: Color
+    ALPHA: 255
+    RED: 1
+    BLUE: 2
+    GREEN: 3
+# ==: ItemMeta~meta-type: KNOWLEDGE_BOOK~Recipes: [stick, 'A B', a:b]
+> net.minecraft.IdentifierException: Non [a-z0-9/._-] character in path of location: minecraft:A B
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~unhandled: H4sIAAAAAAAA/+NiYOBi4MvNzEtNLkpMK7HKyy9IBYoIIETKUxML8vMYGADNA/bAKgAAAA==
+> java.util.NoSuchElementException: No value present
+: null
+=
+
+# ==: ItemMeta~meta-type: BOOK_SIGNED~title: t~author: a~pages: x
+> java.lang.IllegalArgumentException: pages(x) is not a valid interface java.lang.Iterable
+: null
+=
+
+# ==: ItemMeta~meta-type: SKULL~internal: H4sIAAAAAAAA/+NiYOBg4ArOLs3J8S/PSy1iYHbMy2MAAJs/dlUWAAAA
+: SKULL_META:{meta-type=SKULL}
+=
+a:
+  ==: ItemMeta
+  meta-type: SKULL
+# ==: ItemMeta~meta-type: UNSPECIFIC~equippable: {==: Equippable, slot: CHEST}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, equippable=CraftEquippableComponent{componentEquippable[slot=CHEST, equipSound=Optional[Reference{ResourceKey[minecraft:sound_event / minecraft:item.armor.equip_generic]=SoundEvent[location=minecraft:item.armor.equip_generic, fixedRange=Optional.empty]}], assetId=Optional.empty, cameraOverlay=Optional.empty, allowedEntities=Optional.empty, dispensable=true, swappable=true, damageOnHurt=true, equipOnInteract=false, canBeSheared=false, shearingSound=Optional[Reference{ResourceKey[minecraft:sound_event / minecraft:item.shears.snip]=SoundEvent[location=minecraft:item.shears.snip, fixedRange=Optional.empty]}]]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  equippable:
+    ==: Equippable
+    slot: CHEST
+    equip-sound: minecraft:item.armor.equip_generic
+    dispensable: true
+    swappable: true
+    damage-on-hurt: true
+    equip-on-interact: false
+    can-be-sheared: false
+    shearing-sound: minecraft:item.shears.snip
+# ==: ItemMeta~meta-type: ARMOR_STAND~internal: H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZOD0zCvLLM5MykllZGAAAM6Dr+86AAAA
+: ARMOR_STAND_META:{meta-type=ARMOR_STAND}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR_STAND
+# OAK_SIGN > ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: OAK_SIGN~internal: H4sIAAAAAAAA/+NiYOBi4HPKyU/Ods0rySypDElM52Bg8QHyGRizORg4ffLzS0ISk3JSGZgTrZIYGAD+dSD/MQAAAA==
+: ItemStack{OAK_SIGN x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:oak_sign
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~custom: abc
+> java.util.zip.ZipException: Not in GZIP format
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# TROPICAL_FISH_BUCKET > ==: ItemMeta~meta-type: TROPICAL_FISH_BUCKET~fish-variant: 65536
+: ItemStack{TROPICAL_FISH_BUCKET x 1, TROPICAL_FISH_BUCKET_META:{meta-type=TROPICAL_FISH_BUCKET, fish-pattern=KOB, fish-base-color=ORANGE, fish-pattern-color=WHITE}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:tropical_fish_bucket
+  count: 1
+  components:
+    minecraft:tropical_fish/pattern_color: '"white"'
+    minecraft:tropical_fish/base_color: '"orange"'
+    minecraft:tropical_fish/pattern: '"kob"'
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {a:a: 5}
+> java.lang.RuntimeException: Could not deserialize Tag
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~max-damage: 0
+> java.lang.IllegalArgumentException: argument maxDamage must be positive: 0
+: null
+=
+
+# ==: ItemMeta~meta-type: BOOK_SIGNED~title: a title that is longer than thirty-two characters~author: a~pages: [plain, '{"text":"b"}', '§cred']
+: BOOK_SIGNED_META:{meta-type=BOOK_SIGNED, author=a, pages=["plain", "b", "§cred"]}
+=
+a:
+  ==: ItemMeta
+  meta-type: BOOK_SIGNED
+  author: a
+  pages:
+  - '"plain"'
+  - '"b"'
+  - '"§cred"'
+# ==: ItemMeta~meta-type: SKULL~skull-owner: Ann
+: SKULL_META:{meta-type=SKULL, skull-owner=CraftPlayerProfile [uniqueId=null, name=Ann, properties={}]}
+=
+a:
+  ==: ItemMeta
+  meta-type: SKULL
+  skull-owner:
+    ==: PlayerProfile
+    name: Ann
+# ==: ItemMeta~meta-type: UNSPECIFIC~food: {==: Food, nutrition: 1, saturation: 2.0, can-always-eat: true, eat-seconds: 1.0}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, food=CraftFoodComponent{component=FoodProperties[nutrition=1, saturation=2.0, canAlwaysEat=true]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  food:
+    ==: Food
+    nutrition: 1
+    saturation: 2.0
+    can-always-eat: true
+# ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: CHEST~internal: H4sIAAAAAAAA/+NiYOBi4HPKyU/Ods0rySypDElM52Rg9SxJzS0GyjEwMjKwBOfklzBwMDBlpjDw52bmpSYXJaaVWBWX5OelMjKwOueX5pUwY8onZ6QWlzAwAABJfZclYQAAAA==
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, internal=H4sIAAAAAAAA/0WMMQ6AIBAEV6VQGgsLX8EH/A2emBCBM3CNv/es7HaSnbGAxbonpsuFIlEeR5xvLgptwpJjCVT9KRtxEa9ULYBugGmJRaf6JkrII/p4YP6FJlr5Di93kTDiZAAAAA==, blockMaterial=CHEST}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  internal: H4sIAAAAAAAA/0WMMQ6AIBAEV6VQGgsLX8EH/A2emBCBM3CNv/es7HaSnbGAxbonpsuFIlEeR5xvLgptwpJjCVT9KRtxEa9ULYBugGmJRaf6JkrII/p4YP6FJlr5Di93kTDiZAAAAA==
+  blockMaterial: CHEST
+# STONE > ==: ItemMeta~meta-type: UNSPECIFIC~max-stack-size: 64~rarity: COMMON~enchants: {sharpness: 3}~ItemFlags: [HIDE_DYE, HIDE_ENCHANTS]
+: ItemStack{STONE x 1, UNSPECIFIC_META:{meta-type=UNSPECIFIC, enchants={minecraft:sharpness=3}, ItemFlags=[HIDE_ENCHANTS, HIDE_DYE]}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:tooltip_display: '{hidden_components:["minecraft:dyed_color","minecraft:enchantments"]}'
+    minecraft:enchantments: '{"minecraft:sharpness":3}'
+  schema_version: 1
+# ==: ItemMeta~meta-type: FIREWORK~firework-effects: [{==: Firework, type: BURST, colors: [{==: Color, RED: 1, GREEN: 2, BLUE: 3}]}]
+> java.lang.NullPointerException: Cannot invoke "java.lang.Boolean.booleanValue()" because the return value of "java.util.Map.get(Object)" is null
+> java.lang.IllegalArgumentException: null in [null] is not a FireworkEffect
+: null
+=
+
+# ==: ItemMeta~meta-type: ARMOR_STAND~small: true~marker: true~show-arms: true~no-base-plate: true
+: ARMOR_STAND_META:{meta-type=ARMOR_STAND, entity-tag=H4sIAAAAAAAA/+NiYGBkYPNNLMpOLWLkYGDKTGEQzc3MS00uSkwrsUosys0vii8uScxLYWTg9st3SixODchJLEllZGTgCM7IL3csyi0GslmDcxNzchgZALBAhFJOAAAA}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR_STAND
+  entity-tag: H4sIAAAAAAAA/+NiYGBkYPNNLMpOLWLkYGDKTGEQzc3MS00uSkwrsUosys0vii8uScxLYWTg9st3SixODchJLEllZGTgCM7IL3csyi0GslmDcxNzchgZALBAhFJOAAAA
+# ==: ItemMeta~meta-type: UNSPECIFIC~unhandled: H4sIAAAAAAAA/+NiYOBiYCtPTSzIz2NgAADWRFT2DgAAAA==
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  unhandled: H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=
+# ==: ItemMeta~meta-type: SPAWN_EGG~internal: H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYeDNzcxLTS5KTCuxKshMZ2Vg80hNzCnJcFjAwMDAAADOVNh0MgAAAA==
+: SPAWN_EGG_META:{meta-type=SPAWN_EGG}
+=
+a:
+  ==: ItemMeta
+  meta-type: SPAWN_EGG
+# ==: ItemMeta~meta-type: POTION~potion-type: nope
+: POTION_META:{meta-type=POTION}
+=
+a:
+  ==: ItemMeta
+  meta-type: POTION
+# ==: ItemMeta~meta-type: SUSPICIOUS_STEW~effects: [{==: PotionEffect, effect: speed, duration: 5}, {==: PotionEffect, effect: speed, duration: 9}]
+> java.util.NoSuchElementException: {===PotionEffect, effect=speed, duration=5} does not contain amplifier
+> java.util.NoSuchElementException: {===PotionEffect, effect=speed, duration=9} does not contain amplifier
+> java.lang.NullPointerException: Cannot invoke "Object.getClass()" because "effect" is null
+: null
+=
+
+# FILLED_MAP > ==: ItemMeta~meta-type: MAP~map-id: 5~scaling: false
+: ItemStack{FILLED_MAP x 1, MAP_META:{meta-type=MAP, map-id=5, scaling=false}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:filled_map
+  count: 1
+  components:
+    minecraft:map_id: '5'
+  schema_version: 1
+# ==: ItemMeta~meta-type: SHIELD~base-color: red
+> java.lang.IllegalArgumentException: No enum constant org.bukkit.DyeColor.red
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~attribute-modifiers: {generic.attack_damage: [{==: org.bukkit.attribute.AttributeModifier, amount: 1.0, operation: 0, key: 'a:b', slot: HAND}]}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, attribute-modifiers={minecraft:attack_damage=[AttributeModifier{key=a:b, operation=ADD_NUMBER, amount=1.0, slot=hand}]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  attribute-modifiers:
+    minecraft:attack_damage:
+    - ==: org.bukkit.attribute.AttributeModifier
+      amount: 1.0
+      slot: hand
+      operation: 0
+      key: a:b
+# ==: ItemMeta~meta-type: BOOK~pages: ["a\nb", "§ca\n§lb"]
+: BOOK_META:{meta-type=BOOK, pages=[a
+: b, §ca
+: §lb]}
+=
+a:
+  ==: ItemMeta
+  meta-type: BOOK
+  pages:
+  - |-
+    a
+    b
+  - |-
+    §ca
+    §lb
+# ENCHANTED_BOOK > ==: ItemMeta~meta-type: ENCHANTED~stored-enchants: {ARROW_INFINITE: 1}
+: ItemStack{ENCHANTED_BOOK x 1, ENCHANTED_META:{meta-type=ENCHANTED, stored-enchants={minecraft:infinity=1}}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:enchanted_book
+  count: 1
+  components:
+    minecraft:stored_enchantments: '{"minecraft:infinity":1}'
+  schema_version: 1
+# COMPASS > ==: ItemMeta~meta-type: COMPASS~LodestonePosWorld: nope~LodestonePosX: 1~LodestonePosY: 2~LodestonePosZ: 3
+: ItemStack{COMPASS x 1, COMPASS_META:{meta-type=COMPASS, LodestonePosWorld=minecraft:nope, LodestonePosX=1, LodestonePosY=2, LodestonePosZ=3, LodestoneTracked=true}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:compass
+  count: 1
+  components:
+    minecraft:lodestone_tracker: '{target:{dimension:"minecraft:nope",pos:[I;1,2,3]}}'
+  schema_version: 1
+# CROSSBOW > ==: ItemMeta~meta-type: CROSSBOW~charged: true~charged-projectiles: [{==: org.bukkit.inventory.ItemStack, v: 3700, type: ARROW}]
+: ItemStack{CROSSBOW x 1, CROSSBOW_META:{meta-type=CROSSBOW, charged-projectiles=[ItemStack{ARROW x 1}]}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:crossbow
+  count: 1
+  components:
+    minecraft:charged_projectiles: '[{id:"minecraft:arrow"}]'
+  schema_version: 1
+# CHEST > ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: CHEST~internal: H4sIAAAAAAAA/+NiYOBi4HPKyU/Ods0rySypDElM52LgSivKzyuJL0mtKOFk4MhNLS5OTE8t5mBgYGBhYFZKVGJgUkJgBgYAOS51iEUAAAA=
+: ItemStack{CHEST x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: BUNDLE~items: []
+: BUNDLE_META:{meta-type=BUNDLE}
+=
+a:
+  ==: ItemMeta
+  meta-type: BUNDLE
+# ==: ItemMeta~meta-type: TROPICAL_FISH_BUCKET~fish-pattern: NOPE
+> java.lang.IllegalArgumentException: No enum constant net.minecraft.world.entity.animal.fish.TropicalFish.Pattern.NOPE
+: null
+=
+
+# FIREWORK_ROCKET > ==: ItemMeta~meta-type: FIREWORK~power: 2
+: ItemStack{FIREWORK_ROCKET x 1, FIREWORK_META:{meta-type=FIREWORK, firework-effects=[], power=2}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:firework_rocket
+  count: 1
+  components:
+    minecraft:fireworks: '{flight_duration:2b}'
+  schema_version: 1
+# CHEST > ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: CHEST~internal: H4sIAAAAAAAA/+NiYOBi4HPKyU/Ods0rySypDElM52Bgykxh4M/NzEtNLkpMK7FKzkgtLuFkYPUsSc0tBupgYGRkYHXOL80rYWZkYAnOyS9hgujhRehJzCxiYGAAAOERhCJfAAAA
+: ItemStack{CHEST x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~BlockStateTag: {facing: east, lit: true, age: 5}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, BlockStateTag={lit=true, facing=east, age=5}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  BlockStateTag:
+    lit: 'true'
+    facing: east
+    age: '5'
+# ==: ItemMeta~meta-type: ENTITY_TAG~internal: H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDJzcxLTS5KTCuxyixJzY1PK0rMTWVk4PTMK8sszkzKAbIZALOEud45AAAA
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDJzcxLTS5KTCuxyixJzY1PK0rMTWVk4PTMK8sszkzKAbIZALOEud45AAAA}
+=
+a:
+  ==: ItemMeta
+  meta-type: ENTITY_TAG
+  internal: H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDJzcxLTS5KTCuxyixJzY1PK0rMTWVk4PTMK8sszkzKAbIZALOEud45AAAA
+# ==: ItemMeta~meta-type: UNSPECIFIC~custom-model-data: 5
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, custom-model-data=CraftCustomModelDataComponent{component=CustomModelData[floats=[5.0], flags=[], strings=[], colors=[]]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  custom-model-data:
+    ==: CustomModelData
+    floats:
+    - 5.0
+    flags: []
+    strings: []
+    colors: []
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§6[Shop]'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":[{"text":"[Shop]","color":"gold","bold":false,"italic":false,"underlined":false,"strikethrough":false,"obfuscated":false}]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":[{"text":"[Shop]","color":"gold","bold":false,"italic":false,"underlined":false,"strikethrough":false,"obfuscated":false}]}'
+# ==: ItemMeta~meta-type: BANNER~patterns: [x]
+> java.lang.IllegalArgumentException: Object (class java.lang.String) in pattern list is not valid
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","hoverEvent":{"action":"show_text","contents":"b"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="a"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"a"'
+# CHEST > ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: CHEST~internal: H4sIAAAAAAAA/+NiYOBi4HPKyU/Ods0rySypDElM52Rg9SxJzS0GyjEwMjKwOueX5pUwczAwZaYw8OVm5qUmFyWmlVjl5RekMjAwAABtqiJSQgAAAA==
+: ItemStack{CHEST x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: MUSIC_INSTRUMENT~instrument: sing_goat_horn
+: MUSIC_INSTRUMENT_META:{meta-type=MUSIC_INSTRUMENT, instrument=minecraft:sing_goat_horn}
+=
+a:
+  ==: ItemMeta
+  meta-type: MUSIC_INSTRUMENT
+  instrument: minecraft:sing_goat_horn
+# ==: ItemMeta~meta-type: UNSPECIFIC~damage-resistant: minecraft:fall
+> java.lang.IllegalArgumentException: (minecraft:fall) is not a valid String or List
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~removed: [damage, null]
+> java.lang.NullPointerException: Cannot invoke "String.indexOf(int)" because "identifier" is null
+: null
+=
+
+# AXOLOTL_BUCKET > ==: ItemMeta~meta-type: AXOLOTL_BUCKET~axolotl-variant: 1
+: ItemStack{AXOLOTL_BUCKET x 1, AXOLOTL_BUCKET_META:{meta-type=AXOLOTL_BUCKET, axolotl-variant=WILD}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:axolotl_bucket
+  count: 1
+  components:
+    minecraft:axolotl/variant: '"wild"'
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~tool: x
+> java.lang.IllegalArgumentException: tool(x) is not a valid class org.bukkit.craftbukkit.inventory.components.CraftToolComponent
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"object":"atlas","sprite":"block/stone"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"sprite":"minecraft:block/stone"}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"sprite":"minecraft:block/stone"}'
+# DIAMOND_SWORD > ==: ItemMeta~meta-type: UNSPECIFIC~max-damage: 1561~max-stack-size: 1~rarity: COMMON~repair-cost: 0~enchantable: 10
+: ItemStack{DIAMOND_SWORD x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:diamond_sword
+  count: 1
+  schema_version: 1
+# PIG_SPAWN_EGG > ==: ItemMeta~meta-type: SPAWN_EGG~id: pig
+: ItemStack{PIG_SPAWN_EGG x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:pig_spawn_egg
+  count: 1
+  schema_version: 1
+# LEATHER_HELMET > ==: ItemMeta~meta-type: ARMOR~display-name: a
+: ItemStack{LEATHER_HELMET x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:leather_helmet
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~ItemFlags: [HIDE_ENCHANTS, HIDE_ATTRIBUTES, HIDE_UNBREAKABLE, HIDE_DESTROYS, HIDE_PLACED_ON, HIDE_ADDITIONAL_TOOLTIP, HIDE_DYE, HIDE_ARMOR_TRIM, HIDE_STORED_ENCHANTS]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, ItemFlags=[HIDE_ENCHANTS, HIDE_ATTRIBUTES, HIDE_UNBREAKABLE, HIDE_DESTROYS, HIDE_PLACED_ON, HIDE_ADDITIONAL_TOOLTIP, HIDE_DYE, HIDE_ARMOR_TRIM, HIDE_STORED_ENCHANTS]}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  ItemFlags:
+  - HIDE_ENCHANTS
+  - HIDE_ATTRIBUTES
+  - HIDE_UNBREAKABLE
+  - HIDE_DESTROYS
+  - HIDE_PLACED_ON
+  - HIDE_ADDITIONAL_TOOLTIP
+  - HIDE_DYE
+  - HIDE_ARMOR_TRIM
+  - HIDE_STORED_ENCHANTS
+# ==: ItemMeta~meta-type: OMINOUS_BOTTLE~ominous-bottle-amplifier: 3
+: OMINOUS_BOTTLE_META:{meta-type=OMINOUS_BOTTLE, ominous-bottle-amplifier=3}
+=
+a:
+  ==: ItemMeta
+  meta-type: OMINOUS_BOTTLE
+  ominous-bottle-amplifier: 3
+# DIAMOND_HELMET > ==: ItemMeta~meta-type: COLORABLE_ARMOR~display-name: a
+: ItemStack{DIAMOND_HELMET x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:diamond_helmet
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: ARMOR_STAND~invisible: false
+: ARMOR_STAND_META:{meta-type=ARMOR_STAND, entity-tag=H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZOD0zCvLLM5MykllYAAA63HizC0AAAA=}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR_STAND
+  entity-tag: H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZOD0zCvLLM5MykllYAAA63HizC0AAAA=
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§x§1§2§a§b§3§4hex'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§x§1§2§a§b§3§4hex"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§x§1§2§a§b§3§4hex"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~Damage: -5
+> java.lang.IllegalArgumentException: argument damage must be non-negative: -5
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","click_event":{"action":"open_url","url":"https://a.b"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","click_event":{"url":"https://a.b","action":"open_url"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","click_event":{"url":"https://a.b","action":"open_url"}}'
+# CHEST > ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: CHEST~internal: H4sIAAAAAAAA/+NiYOBi4HPKyU/Ods0rySypDElMZ2AAAIvj76AWAAAA
+: ItemStack{CHEST x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  schema_version: 1
+# WRITABLE_BOOK > ==: ItemMeta~meta-type: BOOK~pages: ['"a"', '{"text":"b"}', c]
+: ItemStack{WRITABLE_BOOK x 1, BOOK_META:{meta-type=BOOK, pages=["a", {"text":"b"}, c]}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:writable_book
+  count: 1
+  components:
+    minecraft:writable_book_content: '{pages:[{raw:''"a"''},{raw:''{"text":"b"}''},{raw:"c"}]}'
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~rarity: epic
+> java.lang.IllegalArgumentException: No enum constant org.bukkit.inventory.ItemRarity.epic
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~enchants: {DAMAGE_ALL: 3, DURABILITY: 2}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, enchants={minecraft:sharpness=3, minecraft:unbreaking=2}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  enchants:
+    minecraft:sharpness: 3
+    minecraft:unbreaking: 2
+# ==: ItemMeta~meta-type: MAP~display-loc-name: a~display-map-color: {==: Color, RED: 1, GREEN: 2, BLUE: 3}
+: MAP_META:{meta-type=MAP}
+=
+a:
+  ==: ItemMeta
+  meta-type: MAP
+# POTION > ==: ItemMeta~meta-type: POTION~custom-name: x
+: ItemStack{POTION x 1, POTION_META:{meta-type=POTION, custom-name=x}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:potion
+  count: 1
+  components:
+    minecraft:potion_contents: '{custom_name:"x"}'
+  schema_version: 1
+# ==: ItemMeta~meta-type: FIREWORK_EFFECT~firework-effect: x
+> java.lang.IllegalArgumentException: firework-effect(x) is not a valid class org.bukkit.FireworkEffect
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~internal: H4sIAAAAAAAA/+NiYGBmYExkYGBgZAAAwfSr1AwAAAA=
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:quoted': '"5"', 'x:number': '5', 'x:double': '5.5', 'x:l': 5l, 'x:upper': 5B, 'x:json': '{"a":1}', 'x:single': "'a'", 'x:true': 'true'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:double": "5.5",
+:     "x:json": {
+:         a: 1
+:     },
+:     "x:l": 5L,
+:     "x:number": "5",
+:     "x:quoted": '"5"',
+:     "x:single": "'a'",
+:     "x:true": 1b,
+:     "x:upper": 5b
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:double": "5.5",
+        "x:json": {
+            a: 1
+        },
+        "x:l": 5L,
+        "x:number": "5",
+        "x:quoted": '"5"',
+        "x:single": "'a'",
+        "x:true": 1b,
+        "x:upper": 5b
+    }
+# ==: ItemMeta~meta-type: POTION~potion-type: SWIFTNESS
+: POTION_META:{meta-type=POTION, potion-type=minecraft:swiftness}
+=
+a:
+  ==: ItemMeta
+  meta-type: POTION
+  potion-type: minecraft:swiftness
+# WRITTEN_BOOK > ==: ItemMeta~meta-type: BOOK_SIGNED
+: ItemStack{WRITTEN_BOOK x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:written_book
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~use-cooldown: x
+> java.lang.IllegalArgumentException: use-cooldown(x) is not a valid class org.bukkit.craftbukkit.inventory.components.CraftUseCooldownComponent
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~jukebox-playable: x
+> java.lang.IllegalArgumentException: jukebox-playable(x) is not a valid class org.bukkit.craftbukkit.inventory.components.CraftJukeboxComponent
+: null
+=
+
+# PLAYER_HEAD > ==: ItemMeta~meta-type: SKULL~skull-owner: Ann
+: ItemStack{PLAYER_HEAD x 1, SKULL_META:{meta-type=SKULL, skull-owner=CraftPlayerProfile [uniqueId=null, name=Ann, properties={}]}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:player_head
+  count: 1
+  components:
+    minecraft:profile: '{name:"Ann"}'
+  schema_version: 1
+# ITEM_FRAME > ==: ItemMeta~meta-type: SPAWN_EGG~display-name: a
+: ItemStack{ITEM_FRAME x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:item_frame
+  count: 1
+  schema_version: 1
+# FIREWORK_STAR > ==: ItemMeta~meta-type: FIREWORK~power: 3
+: ItemStack{FIREWORK_STAR x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:firework_star
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~lore: [plain, 5, null, '{"text":"a"}', §cred]
+> java.lang.IllegalArgumentException: [plain, 5, null, {"text":"a"}, §cred] cannot contain non-string java.lang.Integer
+: null
+=
+
+# WHITE_BANNER > ==: ItemMeta~meta-type: SHIELD~display-name: a
+: ItemStack{WHITE_BANNER x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:white_banner
+  count: 1
+  schema_version: 1
+# KNOWLEDGE_BOOK > ==: ItemMeta~meta-type: KNOWLEDGE_BOOK~Recipes: ['a:b', stick]
+: ItemStack{KNOWLEDGE_BOOK x 1, KNOWLEDGE_BOOK_META:{meta-type=KNOWLEDGE_BOOK, Recipes=[a:b, minecraft:stick]}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:knowledge_book
+  count: 1
+  components:
+    minecraft:recipes: '["a:b","minecraft:stick"]'
+  schema_version: 1
+# COD_BUCKET > ==: ItemMeta~meta-type: TROPICAL_FISH_BUCKET~display-name: a
+: ItemStack{COD_BUCKET x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:cod_bucket
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~v: 3700~enchants: {sweeping: 2}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, enchants={minecraft:sweeping_edge=2}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  enchants:
+    minecraft:sweeping_edge: 2
+# ==: ItemMeta~meta-type: FIREWORK~firework-effects: [{==: Firework, flicker: true, trail: false, colors: [{==: Color, RED: 1, GREEN: 2, BLUE: 3}], fade-colors: [], type: STAR}]
+: FIREWORK_META:{meta-type=FIREWORK, firework-effects=[FireworkEffect:{flicker=true, trail=false, colors=[Color:[argb0xFF010203]], fade-colors=[], type=STAR}]}
+=
+a:
+  ==: ItemMeta
+  meta-type: FIREWORK
+  firework-effects:
+  - ==: Firework
+    flicker: true
+    trail: false
+    colors:
+    - ==: Color
+      ALPHA: 255
+      RED: 1
+      BLUE: 3
+      GREEN: 2
+    fade-colors: []
+    type: STAR
+# ==: ItemMeta~meta-type: UNSPECIFIC~damage-resistant: '#minecraft:is_fire'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, damage-resistant=#minecraft:is_fire}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  damage-resistant: '#minecraft:is_fire'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"keybind":"key.jump"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"keybind":"key.jump"}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"keybind":"key.jump"}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"translate":"a.b","with":[]}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"translate":"a.b"}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"translate":"a.b"}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","clickEvent":{"action":"run_command","value":"/a"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="a"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"a"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: two words
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["two words"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["two words"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'Hello World'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["Hello World"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["Hello World"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'Click here!'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["Click here!"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["Click here!"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '[VIP] Sword'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["[VIP] Sword"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["[VIP] Sword"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","hover_event":{"action":"show_text","value":{"text":"b","color":"#abcdef"}}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","hover_event":{"value":{"text":"b","color":"#ABCDEF"},"action":"show_text"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","hover_event":{"value":{"text":"b","color":"#ABCDEF"},"action":"show_text"}}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","color":"#fff"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","color":"#000FFF"}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","color":"#000FFF"}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"nbt":"a.b","storage":"a:b"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"nbt":"a.b","storage":"a:b"}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"nbt":"a.b","storage":"a:b"}'
+# LEATHER_HORSE_ARMOR > ==: ItemMeta~meta-type: COLORABLE_ARMOR~color: {==: Color, RED: 1, BLUE: 2, GREEN: 3}
+: ItemStack{LEATHER_HORSE_ARMOR x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:leather_horse_armor
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"score":{"name":"Ann","objective":"o"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"score":{"name":"Ann","objective":"o"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"score":{"name":"Ann","objective":"o"}}'
+# DIAMOND_CHESTPLATE > ==: ItemMeta~meta-type: COLORABLE_ARMOR~color: {==: Color, RED: 1, GREEN: 2, BLUE: 3}~trim: {material: gold, pattern: coast}
+: ItemStack{DIAMOND_CHESTPLATE x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:diamond_chestplate
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: TROPICAL_FISH_BUCKET~fish-variant: 167772161
+: TROPICAL_FISH_BUCKET_META:{meta-type=TROPICAL_FISH_BUCKET, fish-pattern=FLOPPER, fish-base-color=WHITE, fish-pattern-color=PURPLE}
+=
+a:
+  ==: ItemMeta
+  meta-type: TROPICAL_FISH_BUCKET
+  fish-pattern: FLOPPER
+  fish-base-color: WHITE
+  fish-pattern-color: PURPLE
+# ==: ItemMeta~meta-type: BANNER~base-color: RED
+: BANNER_META:{meta-type=BANNER}
+=
+a:
+  ==: ItemMeta
+  meta-type: BANNER
+# ==: ItemMeta~meta-type: SKULL~note_block_sound: A B
+: SKULL_META:{meta-type=SKULL}
+=
+a:
+  ==: ItemMeta
+  meta-type: SKULL
+# ==: ItemMeta~meta-type: POTION~custom-effects: []
+: POTION_META:{meta-type=POTION}
+=
+a:
+  ==: ItemMeta
+  meta-type: POTION
+# ==: ItemMeta~meta-type: ARMOR~trim: {material: gold}
+: ARMOR_META:{meta-type=ARMOR}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","click_event":{"action":"change_page","page":3}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","click_event":{"page":3,"action":"change_page"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","click_event":{"page":3,"action":"change_page"}}'
+# ==: ItemMeta~meta-type: SPAWN_EGG~entity-id: pig
+: SPAWN_EGG_META:{meta-type=SPAWN_EGG}
+=
+a:
+  ==: ItemMeta
+  meta-type: SPAWN_EGG
+# ==: ItemMeta~meta-type: UNSPECIFIC~glider: false
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: UNSPECIFIC~item-model: A B
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: UNSPECIFIC~max-stack-size: 0
+> java.lang.IllegalArgumentException: argument max must be in [1, 99]: 0
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~item-name: "a\nb"
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: UNSPECIFIC~Unbreakable: false
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: ARMOR_STAND~invisible: true~small: true
+: ARMOR_STAND_META:{meta-type=ARMOR_STAND, entity-tag=H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZOD0zCvLLM5MykllZGRgDc5NzMlhZAAAELMKgTYAAAA=}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR_STAND
+  entity-tag: H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZOD0zCvLLM5MykllZGRgDc5NzMlhZAAAELMKgTYAAAA=
+# ==: ItemMeta~meta-type: UNSPECIFIC~hide-tooltip: true
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","click_event":{"action":"suggest_command","command":"/a"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","click_event":{"command":"/a","action":"suggest_command"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","click_event":{"command":"/a","action":"suggest_command"}}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~hide-tool-tip: true
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: UNSPECIFIC~tool-tip-style: A B
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: UNSPECIFIC~fire-resistant: true
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: SKULL~skull-owner: NameThatIsLongerThanSixteen
+: SKULL_META:{meta-type=SKULL}
+=
+a:
+  ==: ItemMeta
+  meta-type: SKULL
+# ==: ItemMeta~meta-type: UNSPECIFIC~loc-name: '{"text":"a"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: POTION~custom-color: 5
+> java.lang.IllegalArgumentException: custom-color(5) is not a valid class org.bukkit.Color
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~attribute-modifiers: {GENERIC_ATTACK_DAMAGE: [{==: org.bukkit.attribute.AttributeModifier, amount: 1.0, operation: 0, name: a, uuid: 00000000-0000-0001-0000-000200000003}]}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, attribute-modifiers={minecraft:attack_damage=[AttributeModifier{key=minecraft:00000000-0000-0001-0000-000200000003, operation=ADD_NUMBER, amount=1.0, slot=any}]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  attribute-modifiers:
+    minecraft:attack_damage:
+    - ==: org.bukkit.attribute.AttributeModifier
+      amount: 1.0
+      operation: 0
+      key: minecraft:00000000-0000-0001-0000-000200000003
+# ==: ItemMeta~meta-type: SHIELD~base-color: RED
+: SHIELD_META:{meta-type=SHIELD, base-color=RED}
+=
+a:
+  ==: ItemMeta
+  meta-type: SHIELD
+  base-color: RED
+# ==: ItemMeta~meta-type: UNSPECIFIC~custom: ''
+> java.io.EOFException
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+# ==: ItemMeta~meta-type: BOOK_SIGNED~title: t~author: a~resolved: x
+> java.lang.IllegalArgumentException: resolved(x) is not a valid class java.lang.Boolean
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:map': {'y:a': 1i}, 'x:list': [1i, 2i], 'x:texts': [a, b], 'x:empty': [], 'x:none': {}}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:empty": [],
+:     "x:list": [
+:         1,
+:         2
+:     ],
+:     "x:map": {
+:         "y:a": 1
+:     },
+:     "x:none": {},
+:     "x:texts": [
+:         "a",
+:         "b"
+:     ]
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:empty": [],
+        "x:list": [
+            1,
+            2
+        ],
+        "x:map": {
+            "y:a": 1
+        },
+        "x:none": {},
+        "x:texts": [
+            "a",
+            "b"
+        ]
+    }
+# ==: ItemMeta~meta-type: UNSPECIFIC~use-remainder: x
+> java.lang.IllegalArgumentException: use-remainder(x) is not a valid class org.bukkit.inventory.ItemStack
+: null
+=
+
+# ==: ItemMeta~meta-type: BOOK_SIGNED~title: t~author: a~generation: x
+> java.lang.IllegalArgumentException: generation(x) is not a valid class java.lang.Integer
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~enchantment-glint-override: x
+> java.lang.IllegalArgumentException: enchantment-glint-override(x) is not a valid class java.lang.Boolean
+: null
+=
+
+# ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: NOPE
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, blockMaterial=AIR}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  blockMaterial: AIR
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'NaN'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="NaN"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"NaN"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§c'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§c"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§c"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'a_b'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="a_b"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"a_b"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'a§'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="a§"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"a§"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§z'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§z"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§z"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§r'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§r"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§r"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '&cred'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="&cred"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"&cred"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~damage-resistant: '#nope:nope'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, damage-resistant=[]}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  damage-resistant: []
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§r§ca'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§r§ca"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§r§ca"'
+# SHIELD > ==: ItemMeta~meta-type: BANNER~display-name: a
+: ItemStack{SHIELD x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:shield
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§cx§ry'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§cx§ry"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§cx§ry"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§kx§cy'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§kx§cy"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§kx§cy"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~removed: [minecraft:max_damage, nope, 'A B', max_damage]
+> net.minecraft.IdentifierException: Non [a-z0-9/._-] character in path of location: minecraft:A B
+: null
+=
+
+# ==: ItemMeta~meta-type: BOOK_SIGNED~title: §ct~author: §ca
+: BOOK_SIGNED_META:{meta-type=BOOK_SIGNED, title=§ct, author=§ca}
+=
+a:
+  ==: ItemMeta
+  meta-type: BOOK_SIGNED
+  title: §ct
+  author: §ca
+# CHEST > ==: ItemMeta~meta-type: TILE_ENTITY~blockMaterial: FURNACE
+: ItemStack{CHEST x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  schema_version: 1
+# POTION > ==: ItemMeta~meta-type: POTION~potion-type: minecraft:uncraftable
+: ItemStack{POTION x 1}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:potion
+  count: 1
+  schema_version: 1
+# ==: ItemMeta~meta-type: POTION~potion-type: minecraft:strong_swiftness
+: POTION_META:{meta-type=POTION, potion-type=minecraft:strong_swiftness}
+=
+a:
+  ==: ItemMeta
+  meta-type: POTION
+  potion-type: minecraft:strong_swiftness
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'a#b'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["a#b"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["a#b"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'TRUE'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["TRUE"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["TRUE"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '["a","§cb"]'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","extra":["§cb"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","extra":["§cb"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '&#ff0000x'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["&#ff0000x"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["&#ff0000x"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§x§f§f§0§0§0§0hex'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="§x§f§f§0§0§0§0hex"}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '"§x§f§f§0§0§0§0hex"'
+# ==: ItemMeta~meta-type: UNSPECIFIC~custom-model-data: 5.5
+> java.lang.ClassCastException: class java.lang.Double cannot be cast to class java.lang.Integer (java.lang.Double and java.lang.Integer are in module java.base of loader 'bootstrap')
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '§#ff0000hex'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["§#ff0000hex"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["§#ff0000hex"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:y': 'bool(1)'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:y": 1b
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:y": 1b
+    }
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:y': 'a-b'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:y": "a-b"
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:y": "a-b"
+    }
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:y': 'true story'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:y": 1b
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:y": 1b
+    }
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","shadow_color":-1}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","shadow_color":-1}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","shadow_color":-1}'
+# ==: ItemMeta~meta-type: MUSIC_INSTRUMENT~instrument: minecraft:ponder_goat_horn
+: MUSIC_INSTRUMENT_META:{meta-type=MUSIC_INSTRUMENT, instrument=minecraft:ponder_goat_horn}
+=
+a:
+  ==: ItemMeta
+  meta-type: MUSIC_INSTRUMENT
+  instrument: minecraft:ponder_goat_horn
+# ==: ItemMeta~meta-type: UNSPECIFIC~custom-model-data: {floats: [1.0]}
+> java.lang.ClassCastException: class java.util.LinkedHashMap cannot be cast to class java.lang.Integer (java.util.LinkedHashMap and java.lang.Integer are in module java.base of loader 'bootstrap')
+: null
+=
+
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: 'see https://a.b/c ok'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["see https://a.b/c ok"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["see https://a.b/c ok"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:y': 'hello world'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:y": "hello world"
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:y": "hello world"
+    }
+# ==: ItemMeta~meta-type: UNSPECIFIC~ItemFlags: [NOPE, HIDE_ENCHANTS, HIDE_POTION_EFFECTS]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, ItemFlags=[HIDE_ENCHANTS, HIDE_ADDITIONAL_TOOLTIP]}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  ItemFlags:
+  - HIDE_ENCHANTS
+  - HIDE_ADDITIONAL_TOOLTIP
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:y': '12ab34cd-0000-0001-0000-000200000003'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:y": "12"
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:y": "12"
+    }
+# STONE > ==: ItemMeta~meta-type: UNSPECIFIC~BlockStateTag: {}
+: ItemStack{STONE x 1, UNSPECIFIC_META:{meta-type=UNSPECIFIC, BlockStateTag={}}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:block_state: '{}'
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","insertion":5}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["{\"text\":\"a\",\"insertion\":5}"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["{\"text\":\"a\",\"insertion\":5}"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","font":"A B"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["{\"text\":\"a\",\"font\":\"A B\"}"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["{\"text\":\"a\",\"font\":\"A B\"}"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","color":"reset"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["{\"text\":\"a\",\"color\":\"reset\"}"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["{\"text\":\"a\",\"color\":\"reset\"}"]}'
+# ==: ItemMeta~meta-type: TROPICAL_FISH_BUCKET~fish-variant: 99999999
+: TROPICAL_FISH_BUCKET_META:{meta-type=TROPICAL_FISH_BUCKET, fish-pattern=KOB, fish-base-color=WHITE, fish-pattern-color=LIME}
+=
+a:
+  ==: ItemMeta
+  meta-type: TROPICAL_FISH_BUCKET
+  fish-pattern: KOB
+  fish-base-color: WHITE
+  fish-pattern-color: LIME
+# COMPASS > ==: ItemMeta~meta-type: COMPASS~LodestoneTracked: false
+: ItemStack{COMPASS x 1, COMPASS_META:{meta-type=COMPASS, LodestoneTracked=false}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:compass
+  count: 1
+  components:
+    minecraft:lodestone_tracker: '{tracked:0b}'
+  schema_version: 1
+# ==: ItemMeta~meta-type: TROPICAL_FISH_BUCKET~fish-variant: 256
+: TROPICAL_FISH_BUCKET_META:{meta-type=TROPICAL_FISH_BUCKET, fish-pattern=SUNSTREAK, fish-base-color=WHITE, fish-pattern-color=WHITE}
+=
+a:
+  ==: ItemMeta
+  meta-type: TROPICAL_FISH_BUCKET
+  fish-pattern: SUNSTREAK
+  fish-base-color: WHITE
+  fish-pattern-color: WHITE
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","type":"translatable"}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["{\"text\":\"a\",\"type\":\"translatable\"}"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["{\"text\":\"a\",\"type\":\"translatable\"}"]}'
+# LEATHER_HELMET > ==: ItemMeta~meta-type: LEATHER_ARMOR~display-name: a
+: ItemStack{LEATHER_HELMET x 1, COLORABLE_ARMOR_META:{meta-type=COLORABLE_ARMOR, display-name="a"}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:leather_helmet
+  count: 1
+  components:
+    minecraft:custom_name: '"a"'
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {'x:b': 1b, 'x:s': 2s, 'x:i': 3i, 'x:l': 4L, 'x:f': 1.5f, 'x:d': 2.5d, 'x:t': text, 'x:bytes': '[B;1b,2b]', 'x:ints': '[I;1,2]', 'x:longs': '[L;1L]'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:b": 1b,
+:     "x:bytes": [B; 1B, 2B],
+:     "x:d": 2.5d,
+:     "x:f": 1.5f,
+:     "x:i": 3,
+:     "x:ints": [I; 1, 2],
+:     "x:l": 4L,
+:     "x:longs": [L; 1L],
+:     "x:s": 2s,
+:     "x:t": "text"
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:b": 1b,
+        "x:bytes": [B; 1B, 2B],
+        "x:d": 2.5d,
+        "x:f": 1.5f,
+        "x:i": 3,
+        "x:ints": [I; 1, 2],
+        "x:l": 4L,
+        "x:longs": [L; 1L],
+        "x:s": 2s,
+        "x:t": "text"
+    }
+# POTION > ==: ItemMeta~meta-type: POTION~potion-type: minecraft:water
+: ItemStack{POTION x 1, POTION_META:{meta-type=POTION, potion-type=minecraft:water}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:potion
+  count: 1
+  components:
+    minecraft:potion_contents: '{potion:"minecraft:water"}'
+  schema_version: 1
+# ==: ItemMeta~meta-type: ARMOR_STAND~invisible: true
+: ARMOR_STAND_META:{meta-type=ARMOR_STAND, entity-tag=H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZOD0zCvLLM5MykllZAAAqkD51S0AAAA=}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR_STAND
+  entity-tag: H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZOD0zCvLLM5MykllZAAAqkD51S0AAAA=
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","hover_event":{"action":"show_item","id":"stone"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","hover_event":{"id":"minecraft:stone","action":"show_item"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","hover_event":{"id":"minecraft:stone","action":"show_item"}}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","click_event":{"action":"copy_to_clipboard","value":"/a"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","click_event":{"value":"/a","action":"copy_to_clipboard"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","click_event":{"value":"/a","action":"copy_to_clipboard"}}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~PublicBukkitValues: {a:a: '[1,2]', a:b: '5 apples', a:c: '.5', a:d: '5e3', a:e: 'false', a:f: 'True', a:g: '5F', a:h: '-5i', a:i: '5', a:j: '-5.5', a:k: '+5', a:l: '5.5'}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "a:a": [
+:         1,
+:         2
+:     ],
+:     "a:b": "5",
+:     "a:c": "0.5",
+:     "a:d": "5000.0",
+:     "a:e": 0b,
+:     "a:f": 1b,
+:     "a:g": 5.0f,
+:     "a:h": -5,
+:     "a:i": "5",
+:     "a:j": "-5.5",
+:     "a:k": "5",
+:     "a:l": "5.5"
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "a:a": [
+            1,
+            2
+        ],
+        "a:b": "5",
+        "a:c": "0.5",
+        "a:d": "5000.0",
+        "a:e": 0b,
+        "a:f": 1b,
+        "a:g": 5.0f,
+        "a:h": -5,
+        "a:i": "5",
+        "a:j": "-5.5",
+        "a:k": "5",
+        "a:l": "5.5"
+    }
+# STONE > ==: ItemMeta~meta-type: UNSPECIFIC~unhandled: H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=
+: ItemStack{STONE x 1, UNSPECIFIC_META:{meta-type=UNSPECIFIC, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:weapon: '{}'
+  schema_version: 1
+# WRITTEN_BOOK > ==: ItemMeta~meta-type: BOOK_SIGNED~pages: [b, §cred]
+: ItemStack{WRITTEN_BOOK x 1, BOOK_SIGNED_META:{meta-type=BOOK_SIGNED, title=, author=, pages=["b", "§cred"]}}
+=
+a:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:written_book
+  count: 1
+  components:
+    minecraft:written_book_content: '{author:"",pages:[{raw:"b"},{raw:"§cred"}],title:{raw:""}}'
+  schema_version: 1
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","click_event":{"action":"open_file","path":"/a"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["{\"text\":\"a\",\"click_event\":{\"action\":\"open_file\",\"path\":\"/a\"}}"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["{\"text\":\"a\",\"click_event\":{\"action\":\"open_file\",\"path\":\"/a\"}}"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","click_event":{"action":"open_url","url":"ftp://a.b"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":["{\"text\":\"a\",\"click_event\":{\"action\":\"open_url\",\"url\":\"ftp://a.b\"}}"]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":["{\"text\":\"a\",\"click_event\":{\"action\":\"open_url\",\"url\":\"ftp://a.b\"}}"]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: '{"text":"a","hover_event":{"action":"show_entity","id":"pig","uuid":"00000000-0000-0001-0000-000200000003","name":"x"}}'
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"a","hover_event":{"id":"minecraft:pig","uuid":[0,1,2,3],"name":"x","action":"show_entity"}}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"a","hover_event":{"id":"minecraft:pig","uuid":[0,1,2,3],"name":"x","action":"show_entity"}}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~display-name: §cred §lbold
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"text":"","extra":[{"text":"red ","color":"red","bold":false,"italic":false,"underlined":false,"strikethrough":false,"obfuscated":false},{"text":"bold","color":"red","bold":true,"italic":false,"underlined":false,"strikethrough":false,"obfuscated":false}]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"text":"","extra":[{"text":"red ","color":"red","bold":false,"italic":false,"underlined":false,"strikethrough":false,"obfuscated":false},{"text":"bold","color":"red","bold":true,"italic":false,"underlined":false,"strikethrough":false,"obfuscated":false}]}'
+# ==: ItemMeta~meta-type: UNSPECIFIC~attribute-modifiers: {minecraft:attack_damage: [{==: org.bukkit.attribute.AttributeModifier, amount: 1.0, operation: 0, key: 'a:b', slot: mainhand}, {==: org.bukkit.attribute.AttributeModifier, amount: 2.0, operation: 0, key: 'a:b'}]}
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, attribute-modifiers={minecraft:attack_damage=[AttributeModifier{key=a:b, operation=ADD_NUMBER, amount=1.0, slot=mainhand}, AttributeModifier{key=a:b, operation=ADD_NUMBER, amount=2.0, slot=any}]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  attribute-modifiers:
+    minecraft:attack_damage:
+    - ==: org.bukkit.attribute.AttributeModifier
+      amount: 1.0
+      slot: mainhand
+      operation: 0
+      key: a:b
+    - ==: org.bukkit.attribute.AttributeModifier
+      amount: 2.0
+      operation: 0
+      key: a:b
+"##
+
+const ITEMS: str = ##"
+# chest[profile="Ann",note_block_sound="a:b",banner_patterns=[{pattern:"stripe_top",color:"red"}],base_color="red",pot_decorations={front:"brick"}]
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, unhandled=H4sIAAAAAAAA/02OSwrCQBBES2NwzEYEN3qU7DzJMJ8ODEm6h572/ioIybZeFa8G4ILHWpiShsnGGJhJfQ1mpNwGAAeHPskiik4pO5z/EPdt1kxLJW9SMeC25VVlKgs5nDishO7F/C3sfFXMZ0qiwYr8fP2kwuZwLBnX3S8taQbcXhpDI79/9twYi5GPi6TZN3lzRhfGiA/L9WEl7gAAAA==, blockMaterial=CHEST}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  unhandled: H4sIAAAAAAAA/02OSwrCQBBES2NwzEYEN3qU7DzJMJ8ODEm6h572/ioIybZeFa8G4ILHWpiShsnGGJhJfQ1mpNwGAAeHPskiik4pO5z/EPdt1kxLJW9SMeC25VVlKgs5nDishO7F/C3sfFXMZ0qiwYr8fP2kwuZwLBnX3S8taQbcXhpDI79/9twYi5GPi6TZN3lzRhfGiA/L9WEl7gAAAA==
+  blockMaterial: CHEST
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  components:
+    minecraft:banner_patterns: '[{color:"red",pattern:"minecraft:stripe_top"}]'
+    minecraft:profile: '{name:"Ann"}'
+    minecraft:pot_decorations: '{front:{id:"minecraft:brick"}}'
+    minecraft:base_color: '"red"'
+    minecraft:note_block_sound: '"a:b"'
+  schema_version: 1
+# axolotl_bucket[entity_data={id:"minecraft:axolotl",Age:1},bucket_entity_data={Health:1.0f},axolotl/variant="gold"]
+: AXOLOTL_BUCKET_META:{meta-type=AXOLOTL_BUCKET, internal=H4sIAAAAAAAA/+NiYOBiEEwqTc5OLdFNzSvJLKnULUlMZ2Vg80hNzCnJsG9gAKngQkgxMzA7pqcCRRk5GJgyUxgEczPzUpOLEtNKrBIr8nPyS3IYGAAZSZpQVgAAAA==, axolotl-variant=GOLD}
+=
+a:
+  ==: ItemMeta
+  meta-type: AXOLOTL_BUCKET
+  internal: H4sIAAAAAAAA/+NiYOBiEEwqTc5OLdFNzSvJLKnULUlMZ2Vg80hNzCnJsG9gAKngQkhxMDBlpjAI5mbmpSYXJaaVWCVW5Ofkl+QwMzA7pqcCVTMyMAAAfld7YVYAAAA=
+  axolotl-variant: GOLD
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:axolotl_bucket
+  count: 1
+  components:
+    minecraft:axolotl/variant: '"gold"'
+    minecraft:bucket_entity_data: '{Health:1.0f}'
+    minecraft:entity_data: '{Age:1,id:"minecraft:axolotl"}'
+  schema_version: 1
+# white_banner[container=[{slot:0,item:{id:"minecraft:stone",count:1}}],lock={items:"minecraft:stick"}]
+: BANNER_META:{meta-type=BANNER, unhandled=H4sIAAAAAAAA/1WLSwqAMBBDo1aoXejC23ibMlYY+hlo5/7YrsRdkvfigA1n5hKo+kcvkqK+t+oATAtMS6I9wsGwhmwx843jOzSVEgbevy0JRYt1+O3vMkXgBQ1PcyF0AAAA}
+=
+a:
+  ==: ItemMeta
+  meta-type: BANNER
+  unhandled: H4sIAAAAAAAA/1WLSwqAMBBDo1aoXejC23ibMlYY+hlo5/7YrsRdkvfigA1n5hKo+kcvkqK+t+oATAtMS6I9wsGwhmwx843jOzSVEgbevy0JRYt1+O3vMkXgBQ1PcyF0AAAA
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:white_banner
+  count: 1
+  components:
+    minecraft:container: '[{item:{id:"minecraft:stone"},slot:0}]'
+    minecraft:lock: '{items:"minecraft:stick"}'
+  schema_version: 1
+# salmon_bucket[entity_data={id:"salmon"},salmon/size="large"]
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDIzcxLTS5KTCuxKk7Myc3PY2AAAANv/3AoAAAA, unhandled=H4sIAAAAAAAA/+NiYOBgEM3NzEtNLkpMK7EqTszJzc/TL86sSmVgzUksSk9lAADntLJ7IwAAAA==}
+=
+a:
+  ==: ItemMeta
+  meta-type: ENTITY_TAG
+  internal: H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDIzcxLTS5KTCuxKk7Myc3PY2AAAANv/3AoAAAA
+  unhandled: H4sIAAAAAAAA/+NiYOBgEM3NzEtNLkpMK7EqTszJzc/TL86sSmVgzUksSk9lAADntLJ7IwAAAA==
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:salmon_bucket
+  count: 1
+  components:
+    minecraft:entity_data: '{id:"minecraft:salmon"}'
+    minecraft:salmon/size: '"large"'
+  schema_version: 1
+# axolotl_bucket[entity_data={id:"minecraft:axolotl",Age:1}]
+: AXOLOTL_BUCKET_META:{meta-type=AXOLOTL_BUCKET, internal=H4sIAAAAAAAA/+NiYOBi4ErNK8ksqdQtSUxnZmB2TE9lYGBg5GBgykxhEMzNzEtNLkpMK7FKrMjPyS/JYWAAAPu2OEQ0AAAA}
+=
+a:
+  ==: ItemMeta
+  meta-type: AXOLOTL_BUCKET
+  internal: H4sIAAAAAAAA/+NiYOBi4ErNK8ksqdQtSUznYGDKTGEQzM3MS00uSkwrsUqsyM/JL8lhZmB2TE9lYGBgZGAAAJyo2XU0AAAA
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:axolotl_bucket
+  count: 1
+  components:
+    minecraft:entity_data: '{Age:1,id:"minecraft:axolotl"}'
+  schema_version: 1
+# jukebox[container=[{slot:0,item:{id:"minecraft:stone",count:1}}],jukebox_playable="cat",food={nutrition:1,saturation:2.0f}]
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, food=CraftFoodComponent{component=FoodProperties[nutrition=1, saturation=2.0, canAlwaysEat=false]}, jukebox-playable=CraftJukeboxComponent{component=JukeboxPlayable[song=Reference{ResourceKey[minecraft:jukebox_song / minecraft:cat]=JukeboxSong[soundEvent=Reference{ResourceKey[minecraft:sound_event / minecraft:music_disc.cat]=SoundEvent[location=minecraft:music_disc.cat, fixedRange=Optional.empty]}, description=translation{key='jukebox_song.minecraft.cat', args=[]}, lengthInSeconds=185.0, comparatorOutput=2]}]}, unhandled=H4sIAAAAAAAA/+NiYOBkEM7NzEtNLkpMK7FKzs8rSQTyirgYGBgYmRlYinPyS4BMBi4GlsyS1FwOBqbMFAZ+hIbikvy8VKA8AAX8qqZJAAAA, blockMaterial=JUKEBOX}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  food:
+    ==: Food
+    nutrition: 1
+    saturation: 2.0
+    can-always-eat: false
+  jukebox-playable:
+    ==: JukeboxPlayable
+    song: minecraft:cat
+  unhandled: H4sIAAAAAAAA/+NiYOBkEM7NzEtNLkpMK7FKzs8rSQTyirgYGBgYmRlYinPyS4BMBi4GlsyS1FwOBqbMFAZ+hIbikvy8VKA8AAX8qqZJAAAA
+  blockMaterial: JUKEBOX
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:jukebox
+  count: 1
+  components:
+    minecraft:food: '{nutrition:1,saturation:2.0f}'
+    minecraft:container: '[{item:{id:"minecraft:stone"},slot:0}]'
+    minecraft:jukebox_playable: '"minecraft:cat"'
+  schema_version: 1
+# stone[charged_projectiles=[{id:"arrow",count:1}],bundle_contents=[{id:"minecraft:stone"}]]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, unhandled=H4sIAAAAAAAA/3XLMRJAMBBG4Z+KNGqFi7hMJpJFTGzMZo3r06XSvnmfAXqMZ2Ty4ladl5tDIuszK7EWA6Dp0MaAoU5FM9Pnppr87mSjYC/JB3mNiX6sE8kP8AJRGjIAeAAAAA==}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  unhandled: H4sIAAAAAAAA/3XLMRJAMBBG4Z+KNGqFi7hMJpJFTGzMZo3r06XSvnmfAXqMZ2Ty4ladl5tDIuszK7EWA6Dp0MaAoU5FM9Pnppr87mSjYC/JB3mNiX6sE8kP8AJRGjIAeAAAAA==
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:bundle_contents: '[{id:"minecraft:stone"}]'
+    minecraft:charged_projectiles: '[{id:"minecraft:arrow"}]'
+  schema_version: 1
+# decorated_pot[pot_decorations={front:"angler_pottery_sherd"}]
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, internal=H4sIAAAAAAAA/0WKwQ2AIAwAGxMTwwLGjxuwgMsQhKJEaEnpx+3l5/0udwbAwHoWDo9F0qyvDVwb05BuYKuZMIhPejRWFzGweM1Mo81JmHSBKUfY/8/TVVDc2BXldf1GiTD4AKQLbeFqAAAA, blockMaterial=DECORATED_POT}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  internal: H4sIAAAAAAAA/0WKwQ2AIAwAGxMTwwLGjxuwgMsQhKJEaEnpx+3l5/0udwbAwHoWDo9F0qyvDVwb05BuYKuZMIhPejRWFzGweM1Mo81JmHSBKUfY/8/TVVDc2BXldf1GiTD4AKQLbeFqAAAA
+  blockMaterial: DECORATED_POT
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:decorated_pot
+  count: 1
+  components:
+    minecraft:pot_decorations: '{front:{id:"minecraft:angler_pottery_sherd"}}'
+  schema_version: 1
+# chest[container=[{slot:3,item:{id:"minecraft:stone",count:2,components:{custom_name:"x"}}},{slot:0,item:{id:"minecraft:stick"}}]]
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, internal=H4sIAAAAAAAA/3WOwQrCMBBEx6RCzcWDiF/RH/BnJF0jhDa70mxB/77bU7x4m4H3mAlAwG2chaYhsWb9DiTlLWylnnApmRMt8aV3EtZobQkAnEdXZ1GL5ndZU+nh8hPnJlTNNAGN9P9J2/M4kqy8gy4gtBc9rj8vVoPLg2NJOHz2eWxmxLHewwAAAA==, blockMaterial=CHEST}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  internal: H4sIAAAAAAAA/3WOwQrCMBBEx6RCzcWDiF/RH/BnJF0jhDa70mxB/77bU7x4m4H3mAlAwG2chaYhsWb9DiTlLWylnnApmRMt8aV3EtZobQkAnEdXZ1GL5ndZU+nh8hPnJlTNNAGN9P9J2/M4kqy8gy4gtBc9rj8vVoPLg2NJOHz2eWxmxLHewwAAAA==
+  blockMaterial: CHEST
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  components:
+    minecraft:container: '[{item:{id:"minecraft:stick"},slot:0},{item:{components:{"minecraft:custom_name":"x"},count:2,id:"minecraft:stone"},slot:3}]'
+  schema_version: 1
+# chest[container=[{slot:0,item:{id:"minecraft:stone",count:1}}],block_entity_data={id:"minecraft:chest",a:1}]
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, internal=H4sIAAAAAAAA/2WMOw6DMBBEh09B3BApBafgArmN2TiJFexFeJrcng1NhOjmaWaeAxyGaVb5jCEz8juKpkWzQbnglmIOsvon76KZ3mh1AKoGbZmVFu3fRobUoY4P9P9DoVn2/nrw079OW3mHwgaV/7mBDeFSMyKWAAAA, blockMaterial=CHEST}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  internal: H4sIAAAAAAAA/2WMOw6DMBBEh09B3BApBafgArmN2TiJFexFeJrcng1NhOjmaWaeAxyGaVb5jCEz8juKpkWzQbnglmIOsvon76KZ3mh1AKoGbZmVFu3fRobUoY4P9P9DoVn2/nrw079OW3mHwgaV/7mBDeFSMyKWAAAA
+  blockMaterial: CHEST
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:chest
+  count: 1
+  components:
+    minecraft:block_entity_data: '{a:1,id:"minecraft:chest"}'
+    minecraft:container: '[{item:{id:"minecraft:stone"},slot:0}]'
+  schema_version: 1
+# diamond_sword[tool={rules:[]}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, tool=CraftToolComponent{handle=Tool[rules=[], defaultMiningSpeed=1.0, damagePerBlock=1, canDestroyBlocksInCreative=true]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  tool:
+    ==: Tool
+    default-mining-speed: 1.0
+    damage-per-block: 1
+    rules: []
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:diamond_sword
+  count: 1
+  components:
+    minecraft:tool: '{rules:[]}'
+  schema_version: 1
+# cod_bucket[bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:cod",Health:2.0f}]
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYeDNzcxLTS5KTCuxSs5PYWVg80hNzCnJcGAAAQDYSSZOMgAAAA==, unhandled=H4sIAAAAAAAA/+NiYOBikMnNzEtNLkpMK7FKKk3OTi2JT80rySypjE9JLElkZWDzSE3MKcmwb2AAAgBHmILUMQAAAA==}
+=
+a:
+  ==: ItemMeta
+  meta-type: ENTITY_TAG
+  internal: H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYeDNzcxLTS5KTCuxSs5PYWVg80hNzCnJcGAAAQDYSSZOMgAAAA==
+  unhandled: H4sIAAAAAAAA/+NiYOBikMnNzEtNLkpMK7FKKk3OTi2JT80rySypjE9JLElkZWDzSE3MKcmwb2AAAgBHmILUMQAAAA==
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:cod_bucket
+  count: 1
+  components:
+    minecraft:bucket_entity_data: '{Health:1.0f}'
+    minecraft:entity_data: '{Health:2.0f,id:"minecraft:cod"}'
+  schema_version: 1
+# diamond_sword[repairable={items:"minecraft:stick"},enchantment_glint_override=true]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, enchantment-glint-override=true, unhandled=H4sIAAAAAAAA/+NiYOBiEMnNzEtNLkpMK7EqSi1IzCxKTMpJ5WBgzSxJzS1m4EfIFpdkJmczMAAAp9vC0TUAAAA=}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  enchantment-glint-override: true
+  unhandled: H4sIAAAAAAAA/+NiYOBiEMnNzEtNLkpMK7EqSi1IzCxKTMpJ5WBgzSxJzS1m4EfIFpdkJmczMAAAp9vC0TUAAAA=
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:diamond_sword
+  count: 1
+  components:
+    minecraft:enchantment_glint_override: 1b
+    minecraft:repairable: '{items:"minecraft:stick"}'
+  schema_version: 1
+# stone[use_cooldown={seconds:2.0f,cooldown_group:"a:b"}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, use-cooldown=CraftUseCooldownComponent{component=UseCooldown[seconds=2.0, cooldownGroup=Optional[a:b]]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  use-cooldown:
+    ==: UseCooldown
+    seconds: 2.0
+    cooldown-group: a:b
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:use_cooldown: '{cooldown_group:"a:b",seconds:2.0f}'
+  schema_version: 1
+# diamond_chestplate[dyed_color=255]
+: ARMOR_META:{meta-type=ARMOR, unhandled=H4sIAAAAAAAA/+NiYGBmEMnNzEtNLkpMK7FKqUxNiU/Oz8kvYmBg+M8AAL2/xwMfAAAA}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR
+  unhandled: H4sIAAAAAAAA/+NiYGBmEMnNzEtNLkpMK7FKqUxNiU/Oz8kvYmBg+M8AAL2/xwMfAAAA
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:diamond_chestplate
+  count: 1
+  components:
+    minecraft:dyed_color: '255'
+  schema_version: 1
+# leather_horse_armor[dyed_color=5,trim={material:"minecraft:gold",pattern:"minecraft:coast"}]
+: LEATHER_ARMOR_META:{meta-type=LEATHER_ARMOR, unhandled=H4sIAAAAAAAA/+NiYOBi4MvNzEtNLkpMK7EqKcrM5WDgyE0sSS3KTMxBlkrPz0nhYGAvSCwByuUx8CNkkvMTi0sYGAC/3bhmTAAAAA==, color=Color:[argb0xFF000005]}
+=
+a:
+  ==: ItemMeta
+  meta-type: LEATHER_ARMOR
+  unhandled: H4sIAAAAAAAA/+NiYOBi4MvNzEtNLkpMK7EqKcrM5WDgyE0sSS3KTMxBlkrPz0nhYGAvSCwByuUx8CNkkvMTi0sYGAC/3bhmTAAAAA==
+  color:
+    ==: Color
+    ALPHA: 255
+    RED: 0
+    BLUE: 5
+    GREEN: 0
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:leather_horse_armor
+  count: 1
+  components:
+    minecraft:dyed_color: '5'
+    minecraft:trim: '{material:"minecraft:gold",pattern:"minecraft:coast"}'
+  schema_version: 1
+# stone[enchantments={sharpness:3,"minecraft:unbreaking":1},stored_enchantments={mending:1}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, enchants={minecraft:sharpness=3, minecraft:unbreaking=1}, unhandled=H4sIAAAAAAAA/+NiYOBikM3NzEtNLkpMK7EqLskvSk2JT81LzkjMK8lNzSspZmYQRMgDRVIy89IZGBgYGRgA8CDRiT0AAAA=}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  enchants:
+    minecraft:sharpness: 3
+    minecraft:unbreaking: 1
+  unhandled: H4sIAAAAAAAA/+NiYOBikM3NzEtNLkpMK7EqLskvSk2JT81LzkjMK8lNzSspZmYQRMgDRVIy89IZGBgYGRgA8CDRiT0AAAA=
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:stored_enchantments: '{"minecraft:mending":1}'
+    minecraft:enchantments: '{"minecraft:sharpness":3,"minecraft:unbreaking":1}'
+  schema_version: 1
+# beehive[bees=[],block_state={honey_level:"5"}]
+: TILE_ENTITY_META:{meta-type=TILE_ENTITY, BlockStateTag={honey_level=5}, blockMaterial=BEEHIVE}
+=
+a:
+  ==: ItemMeta
+  meta-type: TILE_ENTITY
+  BlockStateTag:
+    honey_level: '5'
+  blockMaterial: BEEHIVE
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:beehive
+  count: 1
+  components:
+    minecraft:block_state: '{honey_level:"5"}'
+  schema_version: 1
+# cod_bucket[weapon={},bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:cod"},!rarity]
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYeDNzcxLTS5KTCuxSs5PYWAAAA4T6kIlAAAA, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM8DiskgxJJKk7NTS+JT80oySyrjUxJLElkZ2DxSE3NKMuwbGIAAAGgyiqZFAAAA, removed=[minecraft:rarity]}
+=
+a:
+  ==: ItemMeta
+  meta-type: ENTITY_TAG
+  internal: H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYeDNzcxLTS5KTCuxSs5PYWAAAA4T6kIlAAAA
+  unhandled: H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM8DiskgxJJKk7NTS+JT80oySyrjUxJLElkZ2DxSE3NKMuwbGIAAAGgyiqZFAAAA
+  removed:
+  - minecraft:rarity
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:cod_bucket
+  count: 1
+  components:
+    minecraft:weapon: '{}'
+    minecraft:bucket_entity_data: '{Health:1.0f}'
+    minecraft:entity_data: '{id:"minecraft:cod"}'
+    '!minecraft:rarity': '{}'
+  schema_version: 1
+# firework_star[firework_explosion={shape:"burst",colors:[255],fade_colors:[1,2],has_twinkle:true}]
+: FIREWORK_EFFECT_META:{meta-type=FIREWORK_EFFECT, firework-effect=FireworkEffect:{flicker=true, trail=false, colors=[Color:[argb0xFF0000FF]], fade-colors=[Color:[argb0xFF000001], Color:[argb0xFF000002]], type=BURST}}
+=
+a:
+  ==: ItemMeta
+  meta-type: FIREWORK_EFFECT
+  firework-effect:
+    ==: Firework
+    flicker: true
+    trail: false
+    colors:
+    - ==: Color
+      ALPHA: 255
+      RED: 0
+      BLUE: 255
+      GREEN: 0
+    fade-colors:
+    - ==: Color
+      ALPHA: 255
+      RED: 0
+      BLUE: 1
+      GREEN: 0
+    - ==: Color
+      ALPHA: 255
+      RED: 0
+      BLUE: 2
+      GREEN: 0
+    type: BURST
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:firework_star
+  count: 1
+  components:
+    minecraft:firework_explosion: '{colors:[255],fade_colors:[1,2],has_twinkle:1b,shape:"burst"}'
+  schema_version: 1
+# oak_slab[block_state={type:"top",waterlogged:"true"}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, BlockStateTag={waterlogged=true, type=top}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  BlockStateTag:
+    waterlogged: 'true'
+    type: top
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:oak_slab
+  count: 1
+  components:
+    minecraft:block_state: '{type:"top",waterlogged:"true"}'
+  schema_version: 1
+# stone[custom_data={PublicBukkitValues:{"x:byte":1b,"x:short":2s,"x:int":3,"x:long":4L,"x:float":1.5f,"x:double":2.5d,"x:text":"a","x:quote":"a\"b","x:single":"a'b","x:both":"a'b\"c","x:back":"a\\b","x:line":"a\nb","x:empty":""}}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:back": "a\\b",
+:     "x:both": "a'b\"c",
+:     "x:byte": 1b,
+:     "x:double": 2.5d,
+:     "x:empty": "",
+:     "x:float": 1.5f,
+:     "x:int": 3,
+:     "x:line": "a\nb",
+:     "x:long": 4L,
+:     "x:quote": 'a"b',
+:     "x:short": 2s,
+:     "x:single": "a'b",
+:     "x:text": "a"
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:back": "a\\b",
+        "x:both": "a'b\"c",
+        "x:byte": 1b,
+        "x:double": 2.5d,
+        "x:empty": "",
+        "x:float": 1.5f,
+        "x:int": 3,
+        "x:line": "a\nb",
+        "x:long": 4L,
+        "x:quote": 'a"b',
+        "x:short": 2s,
+        "x:single": "a'b",
+        "x:text": "a"
+    }
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:custom_data: '{PublicBukkitValues:{"x:back":"a\\b","x:both":"a''b\"c","x:byte":1b,"x:double":2.5d,"x:empty":"","x:float":1.5f,"x:int":3,"x:line":"a\nb","x:long":4L,"x:quote":''a"b'',"x:short":2s,"x:single":"a''b","x:text":"a"}}'
+  schema_version: 1
+# stone[custom_data={PublicBukkitValues:{"x:big":1.0E10d,"x:small":1.0E-5d,"x:whole":100.0d,"x:million":1.0E7f,"x:minus":-0.0d,"x:max":2147483647,"x:min":-9223372036854775808L}}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, PublicBukkitValues={
+:     "x:big": 1.0E10d,
+:     "x:max": 2147483647,
+:     "x:million": 1.0E7f,
+:     "x:min": -9223372036854775808L,
+:     "x:minus": 0.0d,
+:     "x:small": 1.0E-5d,
+:     "x:whole": 100.0d
+: }}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  PublicBukkitValues: |-
+    {
+        "x:big": 1.0E10d,
+        "x:max": 2147483647,
+        "x:million": 1.0E7f,
+        "x:min": -9223372036854775808L,
+        "x:minus": 0.0d,
+        "x:small": 1.0E-5d,
+        "x:whole": 100.0d
+    }
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:custom_data: '{PublicBukkitValues:{"x:big":1.0E10d,"x:max":2147483647,"x:million":1.0E7f,"x:min":-9223372036854775808L,"x:minus":0.0d,"x:small":1.0E-5d,"x:whole":100.0d}}'
+  schema_version: 1
+# tropical_fish_bucket[bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:tropical_fish"},tropical_fish/pattern="kob"]
+: TROPICAL_FISH_BUCKET_META:{meta-type=TROPICAL_FISH_BUCKET, internal=H4sIAAAAAAAA/+NiYOBiEEwqTc5OLdFNzSvJLKnULUlMZ2Vg80hNzCnJsG9gAKngQkhxMDBlpjCI52bmpSYXJaaVWJUU5RdkJifmxKdlFmcwMAAAkIk7A1IAAAA=, fish-pattern=KOB}
+=
+a:
+  ==: ItemMeta
+  meta-type: TROPICAL_FISH_BUCKET
+  internal: H4sIAAAAAAAA/+NiYOBiEEwqTc5OLdFNzSvJLKnULUlMZ2Vg80hNzCnJsG9gAKngQkhxMDBlpjCI52bmpSYXJaaVWJUU5RdkJifmxKdlFmcwMAAAkIk7A1IAAAA=
+  fish-pattern: KOB
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:tropical_fish_bucket
+  count: 1
+  components:
+    minecraft:bucket_entity_data: '{Health:1.0f}'
+    minecraft:entity_data: '{id:"minecraft:tropical_fish"}'
+    minecraft:tropical_fish/pattern: '"kob"'
+  schema_version: 1
+# stone[equippable={slot:"head"}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, equippable=CraftEquippableComponent{componentEquippable[slot=HEAD, equipSound=Optional.empty, assetId=Optional.empty, cameraOverlay=Optional.empty, allowedEntities=Optional.empty, dispensable=true, swappable=true, damageOnHurt=true, equipOnInteract=false, canBeSheared=false, shearingSound=Optional.empty]}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  equippable:
+    ==: Equippable
+    slot: HEAD
+    equip-sound: minecraft:item.armor.equip_generic
+    dispensable: true
+    swappable: true
+    damage-on-hurt: true
+    equip-on-interact: false
+    can-be-sheared: false
+    shearing-sound: minecraft:item.shears.snip
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:equippable: '{equip_sound:"minecraft:item.armor.equip_generic",shearing_sound:"minecraft:item.shears.snip",slot:"head"}'
+  schema_version: 1
+# stone[tooltip_display={hidden_components:["enchantments","unbreakable","attribute_modifiers","can_break","can_place_on","dyed_color","trim","stored_enchantments","lore","damage"]}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, ItemFlags=[HIDE_ENCHANTS, HIDE_ATTRIBUTES, HIDE_UNBREAKABLE, HIDE_DESTROYS, HIDE_PLACED_ON, HIDE_DYE, HIDE_ARMOR_TRIM, HIDE_STORED_ENCHANTS]}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  ItemFlags:
+  - HIDE_ENCHANTS
+  - HIDE_ATTRIBUTES
+  - HIDE_UNBREAKABLE
+  - HIDE_DESTROYS
+  - HIDE_PLACED_ON
+  - HIDE_DYE
+  - HIDE_ARMOR_TRIM
+  - HIDE_STORED_ENCHANTS
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:tooltip_display: '{hidden_components:["minecraft:enchantments","minecraft:attribute_modifiers","minecraft:unbreakable","minecraft:can_break","minecraft:can_place_on","minecraft:dyed_color","minecraft:trim","minecraft:stored_enchantments"]}'
+  schema_version: 1
+# stone[custom_name={object:"player",player:"Ann",hat:false}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"player":{"name":"Ann"},"hat":false}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"player":{"name":"Ann"},"hat":false}'
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:custom_name: '{hat:0b,player:{name:"Ann"}}'
+  schema_version: 1
+# armor_stand[weapon={},entity_data={id:"minecraft:armor_stand",Small:1b},!rarity,custom_data={a:1}]
+: ARMOR_STAND_META:{meta-type=ARMOR_STAND, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=, removed=[minecraft:rarity], custom=H4sIAAAAAAAA/+NiYGBmYExkYGBgZAAAwfSr1AwAAAA=, entity-tag=H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZGANzk3MyWFkAABgvfghKQAAAA==}
+=
+a:
+  ==: ItemMeta
+  meta-type: ARMOR_STAND
+  unhandled: H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=
+  removed:
+  - minecraft:rarity
+  custom: H4sIAAAAAAAA/+NiYGBmYExkYGBgZAAAwfSr1AwAAAA=
+  entity-tag: H4sIAAAAAAAA/+NiYOBgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZGANzk3MyWFkAABgvfghKQAAAA==
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:armor_stand
+  count: 1
+  components:
+    minecraft:weapon: '{}'
+    minecraft:entity_data: '{Small:1b,id:"minecraft:armor_stand"}'
+    minecraft:custom_data: '{a:1}'
+    '!minecraft:rarity': '{}'
+  schema_version: 1
+# stone[custom_data={PublicBukkitValues:{}}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, custom=H4sIAAAAAAAA/+NiYOBiEAooTcrJTHYqzc7OLAlLzClNLWZgAAArGCaKGgAAAA==}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  custom: H4sIAAAAAAAA/+NiYOBiEAooTcrJTHYqzc7OLAlLzClNLWZgAAArGCaKGgAAAA==
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:custom_data: '{PublicBukkitValues:{}}'
+  schema_version: 1
+# stone[use_remainder={id:"minecraft:stick",count:1}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, use-remainder=ItemStack{STICK x 1}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  use-remainder:
+    ==: org.bukkit.inventory.ItemStack
+    DataVersion: 5141
+    id: minecraft:stick
+    count: 1
+    schema_version: 1
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:use_remainder: '{id:"minecraft:stick"}'
+  schema_version: 1
+# stone[custom_name={nbt:"a.b",storage:"a:b",interpret:true,separator:"-"}]
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name={"nbt":"a.b","interpret":true,"separator":"-","storage":"a:b"}}
+=
+a:
+  ==: ItemMeta
+  meta-type: UNSPECIFIC
+  display-name: '{"nbt":"a.b","interpret":true,"separator":"-","storage":"a:b"}'
+b:
+  ==: org.bukkit.inventory.ItemStack
+  DataVersion: 5141
+  id: minecraft:stone
+  count: 1
+  components:
+    minecraft:custom_name: '{interpret:1b,nbt:"a.b",separator:"-",storage:"a:b"}'
+  schema_version: 1
+"##
+
+const CHANGES: str = ##"
+# WHITE_BANNER from shield[base_color="red",banner_patterns=[{color:"blue",pattern:"minecraft:creeper"}],custom_name="a",weapon={}]
+: false false
+: BANNER_META:{meta-type=BANNER, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}
+: ItemStack{WHITE_BANNER x 1}
+# FURNACE typed from chest[container=[{slot:0,item:{id:"minecraft:stone"}}],custom_name="a",lock={items:"minecraft:stick"},block_entity_data={id:"minecraft:chest",a:1}]
+: ItemStack{FURNACE x 1, TILE_ENTITY_META:{meta-type=TILE_ENTITY, display-name="a", internal=H4sIAAAAAAAA/2WOwQ6CQAxEB8EE96AmHvwKfsC/WcqqDezWsL3497YnQrx12jfTCUDAfVyE5iEVZf0OJPkjxUQ94Za5JFrjUx8kRaOpNQBoWnR1EbXR/B1ryj0OPOGyGapaip/P287/9Dg6X/cs0+zsdVdF4+svlt6paosmeg3gB2+qXs7BAAAA, blockMaterial=FURNACE}}
+# STONE from stone[container=[{slot:0,item:{id:"minecraft:stone"}}],damage=5,max_stack_size=64,rarity="common",repair_cost=0]
+: true true
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, Damage=5, unhandled=H4sIAAAAAAAA/+NiYOBkEM7NzEtNLkpMK7FKzs8rSQTyirgYGBgYmRlYinPyS4BMBi4GlsyS1FwOBqbMFAZ+hIbikvy8VKA8AAX8qqZJAAAA}
+: ItemStack{STONE x 1, UNSPECIFIC_META:{meta-type=UNSPECIFIC, Damage=5, unhandled=H4sIAAAAAAAA/+NiYOBkEM7NzEtNLkpMK7FKzs8rSQTyirgYGBgYmRlYinPyS4BMBi4GlsyS1FwOBqbMFAZ+hIbikvy8VKA8AAX8qqZJAAAA}}
+# PIG_SPAWN_EGG from cod_bucket[bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:cod",Health:2.0f},custom_name="a",weapon={}]
+: false false
+: SPAWN_EGG_META:{meta-type=SPAWN_EGG, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM8DiskgxJJKk7NTS+JT80oySyrjUxJLElkZ2DxSE3NKMuwbGIAAAGgyiqZFAAAA}
+: ItemStack{PIG_SPAWN_EGG x 1}
+# STONE typed from chest[container=[{slot:0,item:{id:"minecraft:stone"}}],custom_name="a",lock={items:"minecraft:stick"},block_entity_data={id:"minecraft:chest",a:1}]
+: ItemStack{STONE x 1, UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="a", unhandled=H4sIAAAAAAAA/1WLSwqAMBBDo1aoXejC23ibMlYY+hlo5/7YrsRdkvfigA1n5hKo+kcvkqK+t+oATAtMS6I9wsGwhmwx843jOzSVEgbevy0JRYt1+O3vMkXgBQ1PcyF0AAAA}}
+# DIAMOND_HELMET from leather_helmet[dyed_color=5,custom_name="a",trim={material:"minecraft:gold",pattern:"minecraft:coast"},damage=5]
+: false false
+: ARMOR_META:{meta-type=ARMOR, display-name="a", Damage=5, trim={material=minecraft:gold, pattern=minecraft:coast}}
+: ItemStack{DIAMOND_HELMET x 1}
+# DIAMOND_SWORD from potion[potion_contents={potion:"swiftness"},custom_name="a",weapon={},potion_duration_scale=2.0f]
+: false false
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYGWQR4gV5Jdk5ufFp5QWJYIZxcmJOakODEAAAJOuA40+AAAA}
+: ItemStack{DIAMOND_SWORD x 1}
+# ITEM_FRAME typed from armor_stand[entity_data={id:"minecraft:armor_stand",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{ITEM_FRAME x 1, ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDNzcxLTS5KTCuxSizKzS+KLy5JzEthZWDzSE3MKclwYAABALd27MI6AAAA, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# WRITABLE_BOOK from written_book[written_book_content={title:"t",author:"a",pages:["x"]},custom_name="a",weapon={}]
+: false false
+: BOOK_META:{meta-type=BOOK, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=, pages=[x]}
+: ItemStack{WRITABLE_BOOK x 1}
+# WRITTEN_BOOK from writable_book[writable_book_content={pages:["x"]},custom_name="a",weapon={}]
+: false false
+: BOOK_SIGNED_META:{meta-type=BOOK_SIGNED, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=, pages=[{"text":"","extra":["x"]}]}
+: ItemStack{WRITTEN_BOOK x 1}
+# TROPICAL_FISH_BUCKET typed from axolotl_bucket[axolotl/variant="wild",bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:axolotl",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{TROPICAL_FISH_BUCKET x 1, TROPICAL_FISH_BUCKET_META:{meta-type=TROPICAL_FISH_BUCKET, display-name="a", internal=H4sIAAAAAAAA/+NiYOBiEEwqTc5OLdFNzSvJLKnULUlMZ2Vg80hNzCnJsG9gAKngQkhxMDBlpjAI5mbmpSYXJaaVWCVW5Ofkl+TAtTgwgAAAVI3ojlkAAAA=, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# ARMOR_STAND typed from item_frame[entity_data={id:"minecraft:item_frame",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{ARMOR_STAND x 1, ARMOR_STAND_META:{meta-type=ARMOR_STAND, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=, entity-tag=H4sIAAAAAAAA/+NiYOBgYMpMYRDJzcxLTS5KTCuxyixJzY1PK0rMTWVlYPNITcwpyXBgAAIA1EVcRiwAAAA=}}
+# PIG_SPAWN_EGG typed from armor_stand[entity_data={id:"minecraft:armor_stand",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{PIG_SPAWN_EGG x 1, SPAWN_EGG_META:{meta-type=SPAWN_EGG, display-name="a", internal=H4sIAAAAAAAA/+NiYOBi4ErNK8ksqdQtSUznYGDKTGEQzc3MS00uSkwrsUosys0vii8uScxLYWVg80hNzCnJcGAAAQD8M998OwAAAA==, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# STONE from chest[container=[{slot:0,item:{id:"minecraft:stone"}}],custom_name="a",lock={items:"minecraft:stick"},block_entity_data={id:"minecraft:chest",a:1}]
+: false false
+: UNSPECIFIC_META:{meta-type=UNSPECIFIC, display-name="a"}
+: ItemStack{STONE x 1}
+# LEATHER_HORSE_ARMOR typed from leather_helmet[dyed_color=5,trim={material:"minecraft:gold",pattern:"minecraft:coast"},custom_name="a",weapon={}]
+: ItemStack{LEATHER_HORSE_ARMOR x 1, LEATHER_ARMOR_META:{meta-type=LEATHER_ARMOR, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=, color=Color:[argb0xFF000005]}}
+# COD_BUCKET from axolotl_bucket[axolotl/variant="wild",bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:axolotl",Health:2.0f},custom_name="a",weapon={}]
+: false false
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}
+: ItemStack{COD_BUCKET x 1}
+# COW_SPAWN_EGG typed from pig_spawn_egg[entity_data={id:"minecraft:pig",Health:1.0f}]
+: ItemStack{COW_SPAWN_EGG x 1, SPAWN_EGG_META:{meta-type=SPAWN_EGG, internal=H4sIAAAAAAAA/+NiYOBi4ErNK8ksqdQtSUznYGDKTGHgzc3MS00uSkwrsSrITGdlYPNITcwpybBvYAACAPPHh/UzAAAA}}
+# AXOLOTL_BUCKET typed from cod_bucket[bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:cod",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{AXOLOTL_BUCKET x 1, AXOLOTL_BUCKET_META:{meta-type=AXOLOTL_BUCKET, display-name="a", internal=H4sIAAAAAAAA/+NiYOBiEEwqTc5OLdFNzSvJLKnULUlMZ2Vg80hNzCnJsG9gAKngQkhxMDBlpjDw5mbmpSYXJaaVWCXnp8CVOzCAAADp529XVQAAAA==, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# PIG_SPAWN_EGG typed from item_frame[entity_data={id:"minecraft:item_frame",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{PIG_SPAWN_EGG x 1, SPAWN_EGG_META:{meta-type=SPAWN_EGG, display-name="a", internal=H4sIAAAAAAAA/+NiYOBi4ErNK8ksqdQtSUznYGDKTGEQyc3MS00uSkwrscosSc2NTytKzE1lZWDzSE3MKclwYAABALgqr8s6AAAA, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# COD_BUCKET typed from tropical_fish_bucket[tropical_fish/pattern="kob",bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:tropical_fish",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{COD_BUCKET x 1, ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDPzcxLTS5KTCuxKinKL8hMTsyJT8sszmBlYPNITcwpyXBgAAEAnkcv9jwAAAA=, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# COD_BUCKET typed from pig_spawn_egg[entity_data={id:"minecraft:pig",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{COD_BUCKET x 1, ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYeDNzcxLTS5KTCuxKshMZ2Vg80hNzCnJcGAAAQBYy/8EMgAAAA==, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# COD_BUCKET typed from axolotl_bucket[axolotl/variant="wild",bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:axolotl",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{COD_BUCKET x 1, ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", internal=H4sIAAAAAAAA/+NiYOBi4HTNK8ksqQxJTOdgYMpMYRDMzcxLTS5KTCuxSqzIz8kvyWFlYPNITcwpyXBgAAEAdj5JUDYAAAA=, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# PIG_SPAWN_EGG typed from cod_bucket[bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:cod",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{PIG_SPAWN_EGG x 1, SPAWN_EGG_META:{meta-type=SPAWN_EGG, display-name="a", internal=H4sIAAAAAAAA/+NiYOBi4ErNK8ksqdQtSUznYGDKTGHgzc3MS00uSkwrsUrOT2FlYPNITcwpyXBgAAEA9UrM9DMAAAA=, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM8DiskgxJJKk7NTS+JT80oySyrjUxJLElkZ2DxSE3NKMuwbGIAAAGgyiqZFAAAA}}
+# COD_BUCKET from tropical_fish_bucket[tropical_fish/pattern="kob",bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:tropical_fish",Health:2.0f},custom_name="a",weapon={}]
+: false false
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}
+: ItemStack{COD_BUCKET x 1}
+# LEATHER_HELMET typed from leather_horse_armor[dyed_color=5,trim={material:"minecraft:gold",pattern:"minecraft:coast"},custom_name="a",weapon={}]
+: ItemStack{LEATHER_HELMET x 1, COLORABLE_ARMOR_META:{meta-type=COLORABLE_ARMOR, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=, trim={material=minecraft:gold, pattern=minecraft:coast}, color=Color:[argb0xFF000005]}}
+# COD_BUCKET from pig_spawn_egg[entity_data={id:"minecraft:pig",Health:2.0f},custom_name="a",weapon={}]
+: false false
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}
+: ItemStack{COD_BUCKET x 1}
+# AXOLOTL_BUCKET typed from tropical_fish_bucket[tropical_fish/pattern="kob",bucket_entity_data={Health:1.0f},entity_data={id:"minecraft:tropical_fish",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{AXOLOTL_BUCKET x 1, AXOLOTL_BUCKET_META:{meta-type=AXOLOTL_BUCKET, display-name="a", internal=H4sIAAAAAAAA/+NiYOBiEEwqTc5OLdFNzSvJLKnULUlMZ2Vg80hNzCnJsG9gAKngQkhxMDBlpjCI52bmpSYXJaaVWJUU5RdkJifmxKdlFmfANTowgAAAPffsmV8AAAA=, unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}}
+# ARMOR_STAND typed from pig_spawn_egg[entity_data={id:"minecraft:pig",Health:2.0f},custom_name="a",weapon={}]
+: ItemStack{ARMOR_STAND x 1, ARMOR_STAND_META:{meta-type=ARMOR_STAND, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=, entity-tag=H4sIAAAAAAAA/+NiYOBgYMpMYeDNzcxLTS5KTCuxKshMZ2Vg80hNzCnJcGAAAgBVLHTSJQAAAA==}}
+# DIAMOND_SWORD typed from stone[damage=5,max_stack_size=1,rarity="epic"]
+: ItemStack{DIAMOND_SWORD x 1, UNSPECIFIC_META:{meta-type=UNSPECIFIC, rarity=EPIC, Damage=5}}
+# ITEM_FRAME from armor_stand[entity_data={id:"minecraft:armor_stand",Health:2.0f},custom_name="a",weapon={}]
+: false false
+: ENTITY_TAG_META:{meta-type=ENTITY_TAG, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}
+: ItemStack{ITEM_FRAME x 1}
+# PIG_SPAWN_EGG from item_frame[entity_data={id:"minecraft:item_frame",Health:2.0f},custom_name="a",weapon={}]
+: false false
+: SPAWN_EGG_META:{meta-type=SPAWN_EGG, display-name="a", unhandled=H4sIAAAAAAAA/+NiYOBiEMjNzEtNLkpMK7EqT00syM9jYAAAt+uYFRgAAAA=}
+: ItemStack{PIG_SPAWN_EGG x 1}
+"##

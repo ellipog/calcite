@@ -1,0 +1,318 @@
+module jrt.chunk_snapshots
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.biomes.{biome_of}
+import jrt.block_data.{block_table, new_data, state_material, state_of}
+import jrt.chunk_host.{chunk_biomes, chunk_blocks, chunk_light}
+import jrt.classes.{BYTE_ARRAY, CRAFT_CHUNK_SNAPSHOT, ILLEGAL_STATE_EXCEPTION, INT_ARRAY, OBJECT_ARRAY, SHORT_ARRAY}
+import jrt.data.{Data}
+import jrt.game.{need}
+import jrt.vm.{Vm}
+import jrt.world_state.{full_time}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, STOPS, get_key, get_max_height, get_min_height, get_name, id_of, loaded, within}
+
+// `ChunkSnapshot`: a chunk as it was, while the world goes on. Its blocks, light and biomes are lists of
+// sections from the lowest. A section that's all the same has that one value, and any other has all 4096.
+
+// The places of what a snapshot has. Its world comes first, as a chunk's does.
+const BLOCKS: usize = 1
+const SKY: usize = 2
+const GLOW: usize = 3
+const BIOMES: usize = 4
+/// The biomes those count.
+const NAMES: usize = 5
+/// The Y of the highest block of each column.
+const TOPS: usize = 6
+// Its numbers, after the chunk's X and Z.
+const LOW: usize = 2
+const HIGH: usize = 3
+const TIME: usize = 4
+
+const AIRS: [str; 3] = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"]
+
+//@ org/bukkit/Chunk.getChunkSnapshot()Lorg/bukkit/ChunkSnapshot;
+pub fn snapshot_plain(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try snapshot_of(mut vm, this, true, false, false, true)
+}
+
+//@ org/bukkit/Chunk.getChunkSnapshot(ZZZ)Lorg/bukkit/ChunkSnapshot;
+pub fn snapshot_with(vm: mut Vm, this: Ref, tops: bool, biomes: bool, rain: bool) -> Ref ! Thrown {
+    return try snapshot_of(mut vm, this, tops, biomes, rain, true)
+}
+
+//@ org/bukkit/Chunk.getChunkSnapshot(ZZZZ)Lorg/bukkit/ChunkSnapshot;
+pub fn snapshot_of(vm: mut Vm, this: Ref, tops: bool, biomes: bool, rain: bool, light: bool) -> Ref ! Thrown {
+    let world = try vm.get_r(this, AT)
+    let id = try id_of(vm, world)
+    let (x, z) = (vm.peek_i(this, CHUNK_X), vm.peek_i(this, CHUNK_Z))
+    try loaded(mut vm, id, x, z)
+    let o = try new_snapshot(mut vm, world, x, z)
+    let table = block_table(mut vm)
+    let blocks = chunk_blocks(vm.host, table.value, id, x, z) ?? List<List<i16>>()
+    let kept = try kept_shorts(mut vm, blocks)
+    vm.put_r(o, BLOCKS, kept)
+    if light {
+        for (place, sky) in [(SKY, true), (GLOW, false)] {
+            let levels = chunk_light(vm.host, id, x, z, sky) ?? List<List<i8>>()
+            let kept_levels = try kept_bytes(mut vm, levels)
+            vm.put_r(o, place, kept_levels)
+        }
+    }
+    if biomes or rain {
+        if let (places, names) = chunk_biomes(mut vm.host, id, x, z) {
+            let kept_places = try kept_shorts(mut vm, places)
+            vm.put_r(o, BIOMES, kept_places)
+            var all: List<Ref> = []
+            for name in names {
+                all.push(biome_of(mut vm, name))
+            }
+            let held = vm.new_array_of(OBJECT_ARRAY, all)
+            vm.put_r(o, NAMES, held)
+        }
+    }
+    if tops {
+        let low = vm.peek_i(o, LOW)
+        var all: List<i32> = []
+        for dz in 0..16 {
+            for dx in 0..16 {
+                all.push((vm.host.top_y(id, x * 16 + dx, z * 16 + dz, STOPS) ?? low) - 1)
+            }
+        }
+        let held = try vm.new_ints(INT_ARRAY, 0)
+        vm.set_data(held, Data.Ints(all))
+        vm.put_r(o, TOPS, held)
+    }
+    return o
+}
+
+fn new_snapshot(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let low = try get_min_height(mut vm, world)
+    let end = try get_max_height(mut vm, world)
+    let time = try full_time(mut vm, world)
+    let o = vm.new_object(CRAFT_CHUNK_SNAPSHOT)
+    vm.put_r(o, AT, world)
+    vm.put_i(o, CHUNK_X, x)
+    vm.put_i(o, CHUNK_Z, z)
+    vm.put_i(o, LOW, low)
+    vm.put_i(o, HIGH, end - 1)
+    vm.put_l(o, TIME, time)
+    return o
+}
+
+fn kept_shorts(vm: mut Vm, sections: List<List<i16>>) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for one in sections {
+        let o = try vm.new_shorts(SHORT_ARRAY, 0)
+        vm.set_data(o, Data.Shorts(one.copy()))
+        out.push(o)
+    }
+    return vm.new_array_of(OBJECT_ARRAY, out)
+}
+
+fn kept_bytes(vm: mut Vm, sections: List<List<i8>>) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for one in sections {
+        let o = try vm.new_bytes(BYTE_ARRAY, 0)
+        vm.set_data(o, Data.Bytes(one.copy()))
+        out.push(o)
+    }
+    return vm.new_array_of(OBJECT_ARRAY, out)
+}
+
+/// A snapshot of a chunk with nothing in it.
+//@ org/bukkit/World.getEmptyChunkSnapshot(IIZZ)Lorg/bukkit/ChunkSnapshot;
+pub fn empty_snapshot(vm: mut Vm, this: Ref, x: i32, z: i32, biomes: bool, rain: bool) -> Ref ! Thrown {
+    let o = try new_snapshot(mut vm, this, x, z)
+    let sections = (vm.peek_i(o, HIGH) + 1 - vm.peek_i(o, LOW)) / 16
+    var none_there: List<List<i16>> = []
+    for _ in 0..sections {
+        none_there.push([0])
+    }
+    // Air is the first state, and a biome's place the first name's.
+    let blocks = try kept_shorts(mut vm, none_there)
+    vm.put_r(o, BLOCKS, blocks)
+    var tops: List<i32> = []
+    for _ in 0..256 {
+        tops.push(vm.peek_i(o, LOW) - 1)
+    }
+    let held = try vm.new_ints(INT_ARRAY, 0)
+    vm.set_data(held, Data.Ints(tops))
+    vm.put_r(o, TOPS, held)
+    for (place, level) in [(SKY, 15i8), (GLOW, 0i8)] {
+        var all: List<List<i8>> = []
+        for _ in 0..sections {
+            all.push([level])
+        }
+        let kept = try kept_bytes(mut vm, all)
+        vm.put_r(o, place, kept)
+    }
+    if biomes or rain {
+        vm.put_r(o, BIOMES, blocks)
+        let plains = biome_of(mut vm, "minecraft:plains")
+        let names = vm.new_array_of(OBJECT_ARRAY, [plains])
+        vm.put_r(o, NAMES, names)
+    }
+    return o
+}
+
+// What one of a snapshot's lists has for a block that's in the chunk.
+fn value_at(vm: Vm, this: Ref, of: usize, at: (i32, i32, i32)) -> i32 ! Thrown {
+    let up = at.1 - vm.peek_i(this, LOW)
+    let section = try vm.load_r(vm.peek_r(this, of), up >> 4)
+    let place = if (try vm.array_length(section)) == 1 { 0 } else { ((up & 15) * 16 + at.2) * 16 + at.0 }
+    return if of == BLOCKS or of == BIOMES { (try vm.load_s(section, place)) & 0xFFFF } else { try vm.load_b(section, place) }
+}
+
+fn check(vm: mut Vm, this: Ref, at: (i32, i32, i32)) ! Thrown {
+    let low = try vm.get_i(this, LOW)
+    let high = vm.peek_i(this, HIGH)
+    try within(mut vm, at, low, high)
+}
+
+fn state_there(vm: mut Vm, this: Ref, at: (i32, i32, i32)) -> i32 ! Thrown {
+    try check(mut vm, this, at)
+    return try value_at(vm, this, BLOCKS, at)
+}
+
+//@ org/bukkit/ChunkSnapshot.getX()I
+pub fn snapshot_x(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CHUNK_X)
+}
+
+//@ org/bukkit/ChunkSnapshot.getZ()I
+pub fn snapshot_z(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CHUNK_Z)
+}
+
+//@ org/bukkit/ChunkSnapshot.getWorldName()Ljava/lang/String;
+pub fn snapshot_world(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try get_name(vm, try vm.get_r(this, AT))
+}
+
+//@ org/bukkit/ChunkSnapshot.getWorldKey()Lnet/kyori/adventure/key/Key;
+pub fn snapshot_world_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(this, AT)
+    return try get_key(mut vm, world)
+}
+
+//@ org/bukkit/ChunkSnapshot.getCaptureFullTime()J
+pub fn snapshot_time(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, TIME)
+}
+
+//@ org/bukkit/ChunkSnapshot.getBlockType(III)Lorg/bukkit/Material;
+pub fn snapshot_type(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = try state_there(mut vm, this, (x, y, z))
+    return state_material(mut vm, state)
+}
+
+//@ org/bukkit/ChunkSnapshot.getBlockData(III)Lorg/bukkit/block/data/BlockData;
+pub fn snapshot_data(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = try state_there(mut vm, this, (x, y, z))
+    return new_data(mut vm, state)
+}
+
+fn light_there(vm: mut Vm, this: Ref, of: usize, at: (i32, i32, i32)) -> i32 ! Thrown {
+    if (try vm.get_r(this, of)) == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "ChunkSnapshot created without light data. Please call getSnapshot with includeLightData=true")
+    }
+    try check(mut vm, this, at)
+    return try value_at(vm, this, of, at)
+}
+
+//@ org/bukkit/ChunkSnapshot.getBlockSkyLight(III)I
+pub fn snapshot_sky_light(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    return try light_there(mut vm, this, SKY, (x, y, z))
+}
+
+//@ org/bukkit/ChunkSnapshot.getBlockEmittedLight(III)I
+pub fn snapshot_block_light(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    return try light_there(mut vm, this, GLOW, (x, y, z))
+}
+
+//@ org/bukkit/ChunkSnapshot.getHighestBlockYAt(II)I
+pub fn snapshot_top(vm: mut Vm, this: Ref, x: i32, z: i32) -> i32 ! Thrown {
+    let tops = try vm.get_r(this, TOPS)
+    if tops == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "ChunkSnapshot created without height map. Please call getSnapshot with includeMaxblocky=true")
+    }
+    let low = vm.peek_i(this, LOW)
+    try within(mut vm, (x, low, z), low, low)
+    return try vm.load_i(tops, z * 16 + x)
+}
+
+fn has_biomes(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_r(this, BIOMES)) == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "ChunkSnapshot created without biome. Please call getSnapshot with includeBiome=true")
+    }
+}
+
+//@ org/bukkit/ChunkSnapshot.getBiome(II)Lorg/bukkit/block/Biome;
+pub fn snapshot_column_biome(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    return try snapshot_biome(mut vm, this, x, 0, z)
+}
+
+//@ org/bukkit/ChunkSnapshot.getBiome(III)Lorg/bukkit/block/Biome;
+pub fn snapshot_biome(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    try has_biomes(mut vm, this)
+    try check(mut vm, this, (x, y, z))
+    return try vm.load_r(vm.peek_r(this, NAMES), try value_at(vm, this, BIOMES, (x, y, z)))
+}
+
+//@ org/bukkit/ChunkSnapshot.getRawBiomeTemperature(II)D
+pub fn snapshot_column_temperature(vm: mut Vm, this: Ref, x: i32, z: i32) -> f64 ! Thrown {
+    return try snapshot_temperature(mut vm, this, x, 0, z)
+}
+
+// The place's own temperature, which the server works out from its biome and its height. Biomes hardly
+// ever change, so it's the one there now.
+//@ org/bukkit/ChunkSnapshot.getRawBiomeTemperature(III)D
+pub fn snapshot_temperature(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> f64 ! Thrown {
+    try has_biomes(mut vm, this)
+    try check(mut vm, this, (x, y, z))
+    let id = try id_of(vm, vm.peek_r(this, AT))
+    let (cx, cz) = (vm.peek_i(this, CHUNK_X), vm.peek_i(this, CHUNK_Z))
+    try loaded(mut vm, id, cx, cz)
+    return if let it = vm.host.look(id, cx * 16 + x, y, cz * 16 + z, 0) { f64(it.temperature) } else { 0.0 }
+}
+
+//@ org/bukkit/ChunkSnapshot.isSectionEmpty(I)Z
+pub fn is_section_empty(vm: mut Vm, this: Ref, section: i32) -> bool ! Thrown {
+    let blocks = try vm.load_r(try vm.get_r(this, BLOCKS), section)
+    let table = block_table(mut vm)
+    let airs = AIRS.map(|name| i16.wrap(table.value.parse(name) ?? 0))
+    if let Shorts(all) = vm.objects[blocks.page()].value[blocks.slot()].data {
+        return all.all(|state| airs.contains(state))
+    }
+    return true
+}
+
+//@ org/bukkit/ChunkSnapshot.contains(Lorg/bukkit/block/data/BlockData;)Z
+pub fn snapshot_has(vm: mut Vm, this: Ref, data: Ref) -> bool ! Thrown {
+    try need(mut vm, data, "Block cannot be null")
+    let state = try state_of(vm, data)
+    let blocks = try vm.get_r(this, BLOCKS)
+    for i in 0..try vm.array_length(blocks) {
+        let section = try vm.load_r(blocks, i)
+        if let Shorts(all) = vm.objects[section.page()].value[section.slot()].data {
+            if all.contains(i16.wrap(state)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+//@ org/bukkit/ChunkSnapshot.contains(Lorg/bukkit/block/Biome;)Z
+pub fn snapshot_has_biome(vm: mut Vm, this: Ref, biome: Ref) -> bool ! Thrown {
+    try need(mut vm, biome, "Biome cannot be null")
+    let names = try vm.get_r(this, NAMES)
+    // Not an illegal state here, on Paper either.
+    try vm.not_null(names)
+    for i in 0..try vm.array_length(names) {
+        if (try vm.load_r(names, i)) == biome {
+            return true
+        }
+    }
+    return false
+}
