@@ -11,7 +11,9 @@
 ///
 /// Then a client that has the plugin's mod and one that hasn't, taken over by the next process. In
 /// the same build both stay in play: the mod's client gets a block by the ID its mod has for it and
-/// the plugin's payload, and the other the block's stand-in. Where another block is registered
+/// the plugin's payload, and the other the block's stand-in. The plugin's entity they stand by comes
+/// to the first with the plugin's own packet, once the new instance knows the entity and the player,
+/// and to the other as its stand-in. Where another block is registered
 /// before, so that the IDs shift, and where a registry the packs gave the client changed, both are
 /// configured again.
 module test.plugin_live_handover
@@ -25,7 +27,10 @@ import pack.resources.{KnownPack}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundSelectKnownPacks}
 import protocol.ids.{packet_names}
+import protocol.play.{ClientboundAddEntity}
 import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
 import server.handoff.{HandedServer, Received, contract_changes, from_blob, needs_configuring}
 import server.i18n.{Locale}
@@ -41,8 +46,11 @@ import test.support.plugin_fixture.{live_fixture}
 
 const ID: str = "keeper"
 
+// What the mod's client numbers the plugin's entity type.
+const CLIENT_CART: i32 = 500
+
 const KEEPER: str = #"
-import calcite.{AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_TICK, BlockPlaceCall, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_CONFIG_TASK, CALL_KIND_LIVE, CALL_KIND_MESSAGE, ConfigTask, Connection, DATA_OWNER_WORLD, Entity, GlobalCtx, LIFETIME_SAVED, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_PLACE_SET, LOG_LEVEL_INFO, LiveCtx, LiveEntityCall, Location, NetCtx, PROTOCOL_STATE_PLAY, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, World}
+import calcite.{AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_TICK, BlockPlaceCall, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_CONFIG_TASK, CALL_KIND_LIVE, CALL_KIND_MESSAGE, ConfigTask, Connection, DATA_OWNER_WORLD, Entity, GlobalCtx, LIFETIME_SAVED, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_SEEN, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_PLACE_SET, LOG_LEVEL_INFO, LiveCtx, LiveEntityCall, Location, NetCtx, PROTOCOL_STATE_PLAY, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, World}
 import calcite.abi
 import std.bytes.{put_u32_le, u32_le, u64_le}
 import std.env.{variable}
@@ -112,6 +120,10 @@ fn number(ctx: NetCtx, task: ConfigTask) ! AbiError {
         var blocks = List<u8>()
         for id in [dark, lamp, lamp, dark] { put_u32_le(mut blocks, id) }
         try ctx.registry_remap(current, REGISTRY_BLOCK, blocks)
+        var types = List<u8>()
+        put_u32_le(mut types, u32.wrap((try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("keeper:cart"))).raw))
+        put_u32_le(mut types, 500)
+        try ctx.registry_remap(current, REGISTRY_ENTITY_TYPE, types)
         try ctx.pack_registry_send(current, "keeper:fruit", "keeper/fruit")
         try ctx.connection_state_write(current, "has the mod".to_bytes())
     }
@@ -179,7 +191,12 @@ impl Keeper {
             let c = LiveEntityCall.read(input, 0)
             self.cart = c.entity
             let e = try ctx.live_entity(Entity { raw: c.entity })
+            try ctx.live_entity_spawn_data(Entity { raw: c.entity }, "keeper:cart", [], true)
             say(ctx, "entity_load {text(try ctx.live_entity_kept(Entity { raw: c.entity }))} at {e.x}")
+        } else if what == LIVE_CALL_ENTITY_SEEN {
+            let c = LiveEntityCall.read(input, 0)
+            say(ctx, "seen, loaded {c.entity == self.cart}, joined {self.players.contains(u64_le(input, 32))}")
+            _ = abi.invocation_output(ctx.token, [5, 4, 3])
         } else if what == LIVE_CALL_ENTITY_SAVE {
             say(ctx, "entity_save")
             _ = abi.invocation_output(ctx.token, nbt("\{kept:{self.turns},saved:{self.turns}\}"))
@@ -360,6 +377,33 @@ fn payloads(rig: Rig, at: usize) -> usize {
     return n
 }
 
+// What each client was sent of the cart they stand by: the mod's the plugin's packet and never
+// `add_entity`, which its mod can't read for this type, and the other its stand-in.
+fn carts(rig: Rig, changed: String) {
+    let stand_in = i32.wrap(builtin_entries(7).position(|n| n == "interaction")!)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var got = List<String>()
+    for at in 0usize..2 {
+        var mine = 0
+        var added = 0
+        var stood_in = 0
+        for (id, bytes) in rig.clients[at].play_bytes! {
+            let name = names[usize.wrap(id)].copy()
+            if name == "custom_payload" and bytes.len() > 3 and bytes[bytes.len() - 3..] == [5, 4, 3] { mine += 1 }
+            if name != "add_entity" { continue }
+            var r = Reader.new(bytes.copy())
+            var body = Reader.new(ClientboundAddEntity.read(mut r)!.body)
+            _ = body.i64()!
+            _ = body.i64()!
+            let kind = body.varint()!
+            if kind == CLIENT_CART { added += 1 }
+            if kind == stand_in { stood_in += 1 }
+        }
+        got.push("{mine > 0} {added > 0} {stood_in > 0}")
+    }
+    assert(got == ["true false false", "false false true"], "{changed}: the plugin's packet, add_entity and the stand-in came: {got}")
+}
+
 fn first_state(rig: Rig, block: str) -> i32 {
     let d = rig.server.driver.value else panic("no plugins")
     let e = d.host.bindings.custom.value.named(REGISTRY_BLOCK, String(block)) else panic("no {block}")
@@ -405,8 +449,13 @@ fn fruit(dir: String, count: i32) {
 fn clients_before(dir: String) {
     fruit(dir.copy(), 1)
     var rig = served(dir.copy(), true, none)
+    rig.console(String("forceload add 0 0"))
+    rig.tick_n(5)
+    rig.console(String("summon keeper:cart 8.5 -60 8.5"))
+    rig.tick_n(3)
     for name in ["Modded", "Plain"] {
         let at = rig.begin_configuration(String(name))
+        rig.clients[at].play_bytes = some([])
         if name == "Modded" {
             rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "keeper:turns".to_bytes() }, State.Configuration))
         }
@@ -416,6 +465,7 @@ fn clients_before(dir: String) {
         rig.finish_join(at)
     }
     rig.tick_n(5)
+    carts(rig, String("before"))
     looks(mut rig, false)
     freeze(mut rig)
     let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
@@ -440,7 +490,7 @@ fn clients_after(dir: String, changed: String) {
     for p in mut handed.players {
         let (conn, socket) = rig.net.pair()!
         p.socket = socket
-        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy(), listening: true })
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy(), listening: true, play_bytes: some([]) })
     }
     rig.server.stage_handed(handed.players, rig.now)
     until(mut rig, "the players' chunks", staged)
@@ -454,6 +504,9 @@ fn clients_after(dir: String, changed: String) {
         if asked { rig.reconfigure(at) }
     }
     rig.tick_n(5)
+    carts(rig, changed.copy())
+    let seen = lines(mut rig).filter(|l| l.starts_with("seen"))
+    assert(not seen.is_empty() and not seen.any(|l| l != "seen, loaded true, joined true"), "{changed}: the plugin was asked {seen}")
     looks(mut rig, changed == "shift")
     stopped(mut rig)
 }
