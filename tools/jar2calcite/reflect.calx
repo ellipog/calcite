@@ -179,8 +179,14 @@ struct Keeper {
     library: Map<String, List<(String, String)>>
     can_run: bool = false
     can_make: bool = false
-    /// `kin_of`'s answers, by its class.
+    /// `Program.below` for as many classes as it has, and `kin_of`'s answers by its class.
+    below: List<List<i32>> = []
     kin: Map<i32, List<i32>> = Map()
+    near: Map<i32, List<i32>> = Map()
+    listed: Who? = none
+    /// The classes whose own fields Gson has been followed through, and what for, with whether that was
+    /// only a guess.
+    gone_through: Map<(i32, i32), bool> = Map()
     /// The classes Gson gets, and what for, and those of the library's that it can't do.
     bound: Map<i32, i32> = Map()
     not_bound: SortedMap<String, bool> = SortedMap()
@@ -286,11 +292,46 @@ impl Keeper {
         }
     }
 
+    // The classes of the objects that can be a `t`: those the plugin makes and the library's own.
     fn kin_of(mut self, p: Program, t: i32) -> List<i32> {
         if not self.kin.contains(t) {
-            self.kin.insert(t, kin_of(p, t))
+            if self.below.len() != p.classes.len() {
+                self.below = p.below()
+            }
+            self.kin.insert(t, self.below[usize.wrap(t)].filter(|c| p.can_be(c)))
         }
         return self.kin[t].copy()
+    }
+
+    // Everything above the classes of the objects that can be a `t`, but `Object`.
+    fn near_to(mut self, p: Program, t: i32) -> List<i32> {
+        if let had = self.near.find(t) {
+            return had.copy()
+        }
+        let object = p.object_class()
+        var known = Set<i32>()
+        var out: List<i32> = []
+        for c in self.kin_of(p, t) {
+            for up in p.classes[usize.wrap(c)].above {
+                if up != object and not known.contains(up) {
+                    known.insert(up)
+                    out.push(up)
+                }
+            }
+        }
+        self.near.insert(t, out.copy())
+        return out
+    }
+
+    // What can be in a list or a map, wherever that is.
+    fn in_lists(mut self, p: Program) -> Who {
+        if let had = self.listed {
+            return had.copy()
+        }
+        let all = self.flow.in_lists()
+        let who = self.who_of(p, all)
+        self.listed = some(who.copy())
+        return who
     }
 
     fn who(mut self, p: Program, node: usize) -> Who {
@@ -300,6 +341,9 @@ impl Keeper {
 
     fn who_of(mut self, p: Program, values: List<Value>) -> Who {
         var seen = Set<i32>()
+        // The types whose classes are in already, as one can come from several places.
+        var below = Set<i32>()
+        var near = Set<i32>()
         var out = Who {}
         for v in values {
             var all: List<i32> = []
@@ -307,21 +351,21 @@ impl Keeper {
                 Class(c) => all.push(c),
                 Over(c) => all = above(p, c),
                 Below(t) => {
+                    if below.contains(t) {
+                        continue
+                    }
+                    below.insert(t)
                     all = self.kin_of(p, t)
                     if plugin_file(p, t) == none {
                         out.kin.push(t)
                     }
                 },
                 Near(t) => {
-                    var known = Set<i32>()
-                    for c in self.kin_of(p, t) {
-                        for up in p.classes[usize.wrap(c)].above {
-                            if up != p.object_class() and not known.contains(up) {
-                                known.insert(up)
-                                all.push(up)
-                            }
-                        }
+                    if near.contains(t) {
+                        continue
                     }
+                    near.insert(t)
+                    all = self.near_to(p, t)
                 },
                 _ => {},
             }
@@ -465,8 +509,7 @@ impl Keeper {
             return
         }
         self.bound.insert(-1, WRITTEN)
-        let all = self.flow.in_lists()
-        let who = self.who_of(p, all)
+        let who = self.in_lists(p)
         let had = self.is_guess
         if who.is_many {
             note(mut p, "{dotted(where_at)} gives Gson a list or a map, and what's in it isn't known, so the fields of {who.plugins.len()} classes are kept for it")
@@ -484,8 +527,7 @@ impl Keeper {
         if self.bound.contains(-1) {
             return
         }
-        let all = self.flow.in_lists()
-        let who = self.who_of(p, all)
+        let who = self.in_lists(p)
         if who.is_many {
             if not self.is_guess {
                 note(mut p, "Gson gets to {dotted(field)}, whose type doesn't say what's in it, so it can only write what's a list, a map, a text or a number there, and the classes it gets some other way")
@@ -548,30 +590,11 @@ impl Keeper {
         }
         for up in above(p, class) {
             let file = plugin_file(p, up) else continue
-            self.keep_own_fields(mut p, up, none)
-            for x in p.files[file].fields.copy() {
-                if x.flags & (ACC_STATIC | ACC_TRANSIENT | ACC_SYNTHETIC) != 0 {
-                    continue
-                }
-                let said = if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() }
-                self.bind_named(mut p, said, how, where_at)
-                if how != WRITTEN {
-                    continue
-                }
-                if x.desc == "Ljava/lang/Object;" {
-                    let values = self.flow.in_field(p.files[file].name, x.name)
-                    let given = self.who_of(p, values)
-                    for c in given.plugins {
-                        self.bind(c, how, where_at)
-                    }
-                    continue
-                }
-                // A plain `List` or a `List<T>` can hold anything that's in a list.
-                let id = p.class_ids.get(x.desc.trim_prefix("L").trim_suffix(";").copy()) ?? -1
-                if id >= 0 and holds_others(p, id) and (has_variable(said) or not said.contains("<")) {
-                    let field = "{p.files[file].name}.{x.name}"
-                    self.bind_inner_lists(mut p, field)
-                }
+            // Many classes can be below one, and its fields lead to the same each time.
+            let was_guess = self.gone_through.get((up, how)) ?? true
+            if not self.gone_through.contains((up, how)) or (was_guess and not self.is_guess) {
+                self.gone_through.insert((up, how), self.is_guess)
+                self.bind_fields(mut p, up, file, how, where_at)
             }
             // `class Homes extends Store<Home>`.
             for name in names_in(p.files[file].signature) {
@@ -596,6 +619,35 @@ impl Keeper {
         let takes = if let all = p.files[k].components { all.map(|c| c.desc.copy()).join("") } else { String() }
         if p.files[k].find_method("<init>", "({takes})V") != none {
             _ = p.need_callable(class, "<init>", "({takes})V", false)
+        }
+    }
+
+    // What the fields of one of the plugin's classes say they hold.
+    fn bind_fields(mut self, p: mut Program, class: i32, file: usize, how: i32, where_at: String) {
+        self.keep_own_fields(mut p, class, none)
+        for x in p.files[file].fields.copy() {
+            if x.flags & (ACC_STATIC | ACC_TRANSIENT | ACC_SYNTHETIC) != 0 {
+                continue
+            }
+            let said = if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() }
+            self.bind_named(mut p, said, how, where_at)
+            if how != WRITTEN {
+                continue
+            }
+            if x.desc == "Ljava/lang/Object;" {
+                let values = self.flow.in_field(p.files[file].name, x.name)
+                let given = self.who_of(p, values)
+                for c in given.plugins {
+                    self.bind(c, how, where_at)
+                }
+                continue
+            }
+            // A plain `List` or a `List<T>` can hold anything that's in a list.
+            let id = p.class_ids.get(x.desc.trim_prefix("L").trim_suffix(";").copy()) ?? -1
+            if id >= 0 and holds_others(p, id) and (has_variable(said) or not said.contains("<")) {
+                let field = "{p.files[file].name}.{x.name}"
+                self.bind_inner_lists(mut p, field)
+            }
         }
     }
 
@@ -1042,18 +1094,6 @@ fn keep_constants(p: mut Program, who: Who, name: str, where_at: String) {
     if all.len() > 3 {
         note(mut p, "{dotted(where_at)} looks for the constants of any of {all.len()} of the library's enums, of which some may not have them here")
     }
-}
-
-// The classes of the objects that can be a `t`: those the plugin makes and the library's own.
-fn kin_of(p: Program, t: i32) -> List<i32> {
-    var out: List<i32> = []
-    for i in 0..p.classes.len() {
-        let id = i32.wrap(i)
-        if p.is_a(id, t) and p.can_be(id) {
-            out.push(id)
-        }
-    }
-    return out
 }
 
 /// What's asked of a method here, without its code, which takes long to copy.

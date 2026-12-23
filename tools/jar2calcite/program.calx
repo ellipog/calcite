@@ -98,8 +98,6 @@ pub struct Virtual {
     pub owner: String
     pub name: String
     pub desc: String
-    /// The owner's number, or -1 until a class is looked at for it.
-    owner_id: i32 = -1
     /// The functions and the lambdas it can end up at.
     pub functions: List<usize> = []
     pub lambdas: List<usize> = []
@@ -182,6 +180,13 @@ pub struct Program {
     pub registers_by_class: bool = false
     /// Calls to a library type that has nothing for them itself, with the method that makes each.
     unsure: List<(usize, String, bool)> = []
+    /// The calls on any class by the number of their owner, those from before any class was made, and
+    /// the classes that are made by the number of each that they are.
+    calls_on: Map<i32, List<usize>> = Map()
+    not_looked_at: List<usize> = []
+    made_below: Map<i32, List<i32>> = Map()
+    /// `World.names_like`'s answers.
+    like: Map<String, List<String>> = Map()
     /// Whether the method it's in is a library's.
     in_library: bool = false
     function_ids: Map<String, usize>
@@ -264,12 +269,13 @@ impl Program {
     /// Says what the calls end up at, once everything is found.
     pub fn finish(mut self) {
         self.link_arrays()
+        let below = self.below()
         for (what, (where_at, in_library)) in self.reflected.missed.copy() {
             self.in_library = in_library
             self.miss(what, where_at)
         }
         for (v, where_at, in_library) in self.unsure.copy() {
-            if self.is_missing(v) {
+            if self.is_missing(v, below) {
                 self.in_library = in_library
                 let call = self.virtuals[v].copy()
                 self.miss("{call.owner}.{call.name}{call.desc}", where_at)
@@ -296,8 +302,9 @@ impl Program {
         for (what, _) in self.missing {
             out.push(what.copy())
         }
+        let below = self.below()
         for (v, _, _) in self.unsure {
-            if self.is_missing(v) {
+            if self.is_missing(v, below) {
                 let call = self.virtuals[v].copy()
                 let what = shown("{call.owner}.{call.name}{call.desc}")
                 if not self.missing.contains(what) and not out.contains(what) {
@@ -306,6 +313,17 @@ impl Program {
             }
         }
         return out
+    }
+
+    /// The names of classes that start and end like this: see `World.names_like`.
+    pub fn names_like(mut self, start: String, end: String, most: usize) -> List<String> {
+        let key = "{start}\u{0}{end}"
+        if let had = self.like.find(key) {
+            return had.copy()
+        }
+        let found = self.world.names_like(start, end, most)
+        self.like.insert(key, found.copy())
+        return found
     }
 
     /// The class that code from the loader `loader` finds by `name`, whether the program has it already
@@ -593,6 +611,20 @@ impl Program {
         return self.classes[usize.wrap(class)].above.contains(above)
     }
 
+    /// The classes that are each class, itself with them, in order. For what asks that of many.
+    pub fn below(self) -> List<List<i32>> {
+        var out: List<List<i32>> = []
+        for _ in 0..self.classes.len() {
+            out.push([])
+        }
+        for (i, c) in self.classes.enumerate() {
+            for up in c.above {
+                out[usize.wrap(up)].push(i32.wrap(i))
+            }
+        }
+        return out
+    }
+
     pub fn is_plugin(self, name: String) -> bool {
         if let id = self.class_ids.get(name) {
             if let Plugin(_) = self.classes[usize.wrap(id)].origin {
@@ -622,10 +654,40 @@ impl Program {
             return
         }
         self.classes[i].made = true
-        self.add_handlers(class)
-        for v in 0..self.virtuals.len() {
-            self.reach(class, v)
+        let above = self.classes[i].above.copy()
+        for up in above {
+            if not self.made_below.contains(up) {
+                self.made_below.insert(up, [])
+            }
+            self.made_below[up].push(class)
         }
+        self.add_handlers(class)
+        for v in self.not_looked_at.copy() {
+            self.look_at_owner(v)
+        }
+        self.not_looked_at = []
+        var calls: List<usize> = []
+        for up in above {
+            if let all = self.calls_on.find(up) {
+                calls.extend(all.copy())
+            }
+        }
+        calls.sort()
+        for (n, v) in calls.enumerate() {
+            if n == 0 or calls[n - 1] != v {
+                self.reach(class, v)
+            }
+        }
+    }
+
+    // Puts a call with the others on its owner.
+    fn look_at_owner(mut self, v: usize) {
+        let owner = self.virtuals[v].owner.copy()
+        let id = self.class_id(owner)
+        if not self.calls_on.contains(id) {
+            self.calls_on.insert(id, [])
+        }
+        self.calls_on[id].push(v)
     }
 
     // The server finds these by their annotation. As Bukkit does, it takes every method of the
@@ -734,27 +796,19 @@ impl Program {
         return Target.Nothing
     }
 
-    // Every class that's made and every such call are looked at together, so what most of them do is
-    // only to tell that they have nothing to do with each other.
+    // Finds what a call ends up at for a class that's made and that is its owner.
     fn reach(mut self, class: i32, v: usize) {
-        if self.virtuals[v].owner_id < 0 {
-            let owner = self.virtuals[v].owner.copy()
-            let id = self.class_id(owner)
-            self.virtuals[v].owner_id = id
-        }
-        if self.is_a(class, self.virtuals[v].owner_id) {
-            let name = self.virtuals[v].name.copy()
-            let desc = self.virtuals[v].desc.copy()
-            let t = self.resolve(class, name, desc)
-            match self.need_target(t) {
-                Function(i) => {
-                    if not self.virtuals[v].functions.contains(i) {
-                        self.virtuals[v].functions.push(i)
-                    }
-                },
-                Lambda(k) => self.virtuals[v].lambdas.push(k),
-                _ => {},
-            }
+        let name = self.virtuals[v].name.copy()
+        let desc = self.virtuals[v].desc.copy()
+        let t = self.resolve(class, name, desc)
+        match self.need_target(t) {
+            Function(i) => {
+                if not self.virtuals[v].functions.contains(i) {
+                    self.virtuals[v].functions.push(i)
+                }
+            },
+            Lambda(k) => self.virtuals[v].lambdas.push(k),
+            _ => {},
         }
     }
 
@@ -767,10 +821,20 @@ impl Program {
         let v = self.virtuals.len()
         self.virtuals.push(Virtual { owner: owner.copy(), name: name.copy(), desc: desc.copy() })
         self.virtual_ids.insert(key, v)
-        for c in 0..self.classes.len() {
-            if self.classes[c].made {
-                self.reach(i32.wrap(c), v)
-            }
+        // Before any class is made there's nothing it can end up at.
+        if self.made_below.is_empty() {
+            self.not_looked_at.push(v)
+            return v
+        }
+        self.look_at_owner(v)
+        let id = self.class_id(owner)
+        var made: List<i32> = []
+        if let all = self.made_below.find(id) {
+            made = all.copy()
+        }
+        made.sort()
+        for c in made {
+            self.reach(c, v)
         }
         return v
     }
@@ -1274,19 +1338,18 @@ impl Program {
     // may be an interface such as `Iterator` or `Consumer`, where only the classes that have it know
     // the method. The library's own objects can be behind any of its types, and one of them that has
     // it is enough. Only once every class the plugin makes is known.
-    fn is_missing(self, v: usize) -> bool {
+    fn is_missing(self, v: usize, below: List<List<i32>>) -> bool {
         let call = self.virtuals[v].copy()
         let owner = self.class_ids.get(call.owner) else return true
         // `jrt.proxies` answers for every method of an interface that a proxy or an annotation has.
         var is_answered = self.is_proxied(owner)
-        for (i, c) in self.classes.enumerate() {
-            let id = i32.wrap(i)
-            if not self.is_a(id, owner) or not self.can_be(id) {
+        for id in below[usize.wrap(owner)] {
+            if not self.can_be(id) {
                 continue
             }
             if not is_nothing(self.resolve(id, call.name, call.desc)) {
                 is_answered = true
-            } else if c.made {
+            } else if self.classes[usize.wrap(id)].made {
                 return true
             }
         }
