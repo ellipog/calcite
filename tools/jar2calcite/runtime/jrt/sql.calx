@@ -1,0 +1,930 @@
+module jrt.sql
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DRIVER, DRIVER_MANAGER, ERROR, ILLEGAL_ARGUMENT_EXCEPTION, INT_ARRAY, JDBCTYPE, LONG_ARRAY, PROPERTIES, SECURITY_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLWARNING, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data, Items}
+import jrt.enums_bukkit.{find_constant}
+import jrt.iterators.{enumeration, list_iterator}
+import jrt.jobs.{current}
+import jrt.lang.{enum_name, event_init}
+import jrt.loaders.{context_loader, service_iterator, service_load_from}
+import jrt.object.{box_int, text_of}
+import jrt.properties
+import jrt.sources.{callers, class_seen}
+import jrt.streams.{stream_of_list}
+import jrt.streams_io.{println_object}
+import jrt.throwable.{get_cause, init_both, init_message}
+import jrt.vm.{Vm, int}
+import jrt.waits.{CONNECT_FRAME}
+
+// `java.sql` and `javax.sql`. A database's driver has the classes for nearly all of it, so what's here is
+// what Java itself has: `DriverManager`, the exceptions, and the methods of the interfaces that have a
+// body of their own. SQLite's driver is Paper's, and `jrt.sqlite` has its native methods.
+
+// `DriverManager`'s references and numbers.
+const DRIVERS: usize = 0
+const ACTIONS: usize = 1
+const LOG: usize = 2
+const HAS_LOOKED: usize = 0
+const LIMIT: usize = 1
+
+/// A failed connection without a driver that knows the address, as X/Open numbers it.
+const NO_DRIVER: str = "08001"
+
+// `SQLException`, whose fields come after a `Throwable`'s three references and its number.
+
+const STATE: usize = 3
+const NEXT: usize = 4
+const CODE: usize = 1
+// `BatchUpdateException`'s and `SQLClientInfoException`'s own.
+const COUNTS: usize = 5
+const LARGE_COUNTS: usize = 6
+const FAILED: usize = 5
+// `DataTruncation`'s own numbers.
+const INDEX: usize = 2
+const IS_PARAMETER: usize = 3
+const WAS_READ: usize = 4
+const SIZE: usize = 5
+const MOVED: usize = 6
+
+/// An exception a function here throws, with its SQL state or none.
+pub fn sql_error(vm: mut Vm, class: i32, message: String, state: str) -> Thrown {
+    let made = vm.new_object(class)
+    let text = vm.new_text(message.copy())
+    init_message(mut vm, made, text)
+    if not state.is_empty() {
+        let its_state = vm.new_text(String(state))
+        vm.put_r(made, STATE, its_state)
+    }
+    return Thrown.Ex(made)
+}
+
+//@ java/sql/SQLException.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn init_state(vm: mut Vm, this: Ref, reason: Ref, state: Ref) {
+    init_message(mut vm, this, reason)
+    vm.put_r(this, STATE, state)
+}
+
+//@ java/sql/SQLException.<init>(Ljava/lang/String;Ljava/lang/String;I)V
+pub fn init_code(vm: mut Vm, this: Ref, reason: Ref, state: Ref, code: i32) {
+    init_state(mut vm, this, reason, state)
+    vm.put_i(this, CODE, code)
+}
+
+//@ java/sql/SQLException.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+pub fn init_state_cause(vm: mut Vm, this: Ref, reason: Ref, state: Ref, cause: Ref) {
+    init_both(mut vm, this, reason, cause)
+    vm.put_r(this, STATE, state)
+}
+
+//@ java/sql/SQLException.<init>(Ljava/lang/String;Ljava/lang/String;ILjava/lang/Throwable;)V
+pub fn init_code_cause(vm: mut Vm, this: Ref, reason: Ref, state: Ref, code: i32, cause: Ref) {
+    init_state_cause(mut vm, this, reason, state, cause)
+    vm.put_i(this, CODE, code)
+}
+
+//@ java/sql/SQLException.getSQLState()Ljava/lang/String;
+pub fn get_state(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, STATE)
+}
+
+//@ java/sql/SQLException.getErrorCode()I
+pub fn get_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CODE)
+}
+
+//@ java/sql/SQLException.getNextException()Ljava/sql/SQLException;
+pub fn get_next(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NEXT)
+}
+
+/// It goes at the end of the chain.
+//@ java/sql/SQLException.setNextException(Ljava/sql/SQLException;)V
+pub fn set_next(vm: mut Vm, this: Ref, next: Ref) ! Thrown {
+    try vm.not_null(this)
+    var last = this
+    while vm.peek_r(last, NEXT) != NULL {
+        last = vm.peek_r(last, NEXT)
+    }
+    vm.put_r(last, NEXT, next)
+}
+
+/// Each exception of the chain, with its causes after it.
+//@ java/sql/SQLException.iterator()Ljava/util/Iterator;
+pub fn each_exception(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var all: List<Ref> = []
+    var at = this
+    while at != NULL {
+        all.push(at)
+        var cause = try get_cause(vm, at)
+        while cause != NULL {
+            all.push(cause)
+            cause = try get_cause(vm, cause)
+        }
+        at = vm.peek_r(at, NEXT)
+    }
+    let list = vm.new_list(all)
+    return list_iterator(mut vm, list, 0)
+}
+
+//@ java/sql/SQLWarning.getNextWarning()Ljava/sql/SQLWarning;
+pub fn get_next_warning(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let next = try get_next(vm, this)
+    if next != NULL and not vm.is_a(next, SQLWARNING) {
+        fail vm.raise(ERROR, "SQLWarning chain holds value that is not a SQLWarning")
+    }
+    return next
+}
+
+//@ java/sql/SQLWarning.setNextWarning(Ljava/sql/SQLWarning;)V
+pub fn set_next_warning(vm: mut Vm, this: Ref, next: Ref) ! Thrown {
+    try set_next(mut vm, this, next)
+}
+
+// `BatchUpdateException`: how many rows each statement of the batch changed, up to the one that failed.
+
+fn set_counts(vm: mut Vm, this: Ref, counts: Ref) {
+    if counts == NULL {
+        return
+    }
+    var ints: List<i32> = []
+    if let Ints(xs) = vm.objects[counts.page()].value[counts.slot()].data {
+        ints = xs.copy()
+    }
+    let longs = ints.map(|n| i64(n))
+    let own_ints = vm.new_with(INT_ARRAY, Data.Ints(ints))
+    vm.put_r(this, COUNTS, own_ints)
+    let own_longs = vm.new_with(LONG_ARRAY, Data.Longs(longs))
+    vm.put_r(this, LARGE_COUNTS, own_longs)
+}
+
+//@ java/sql/BatchUpdateException.<init>([I)V
+pub fn batch_init(vm: mut Vm, this: Ref, counts: Ref) {
+    init_message(mut vm, this, NULL)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>(Ljava/lang/String;[I)V
+pub fn batch_init_message(vm: mut Vm, this: Ref, reason: Ref, counts: Ref) {
+    init_message(mut vm, this, reason)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>(Ljava/lang/String;Ljava/lang/String;[I)V
+pub fn batch_init_state(vm: mut Vm, this: Ref, reason: Ref, state: Ref, counts: Ref) {
+    init_state(mut vm, this, reason, state)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>(Ljava/lang/String;Ljava/lang/String;I[I)V
+pub fn batch_init_code(vm: mut Vm, this: Ref, reason: Ref, state: Ref, code: i32, counts: Ref) {
+    init_code(mut vm, this, reason, state, code)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>([ILjava/lang/Throwable;)V
+pub fn batch_init_cause(vm: mut Vm, this: Ref, counts: Ref, cause: Ref) ! Thrown {
+    let reason = try cause_text(mut vm, cause)
+    init_both(mut vm, this, reason, cause)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>(Ljava/lang/String;[ILjava/lang/Throwable;)V
+pub fn batch_init_message_cause(vm: mut Vm, this: Ref, reason: Ref, counts: Ref, cause: Ref) {
+    init_both(mut vm, this, reason, cause)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>(Ljava/lang/String;Ljava/lang/String;[ILjava/lang/Throwable;)V
+pub fn batch_init_state_cause(vm: mut Vm, this: Ref, reason: Ref, state: Ref, counts: Ref, cause: Ref) {
+    init_state_cause(mut vm, this, reason, state, cause)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>(Ljava/lang/String;Ljava/lang/String;I[ILjava/lang/Throwable;)V
+pub fn batch_init_code_cause(vm: mut Vm, this: Ref, reason: Ref, state: Ref, code: i32, counts: Ref, cause: Ref) {
+    init_code_cause(mut vm, this, reason, state, code, cause)
+    set_counts(mut vm, this, counts)
+}
+
+//@ java/sql/BatchUpdateException.<init>(Ljava/lang/String;Ljava/lang/String;I[JLjava/lang/Throwable;)V
+pub fn batch_init_large(vm: mut Vm, this: Ref, reason: Ref, state: Ref, code: i32, counts: Ref, cause: Ref) {
+    init_code_cause(mut vm, this, reason, state, code, cause)
+    if counts == NULL {
+        return
+    }
+    var longs: List<i64> = []
+    if let Longs(xs) = vm.objects[counts.page()].value[counts.slot()].data {
+        longs = xs.copy()
+    }
+    let ints = longs.map(|n| i32.wrap(n))
+    let own_ints = vm.new_with(INT_ARRAY, Data.Ints(ints))
+    vm.put_r(this, COUNTS, own_ints)
+    let own_longs = vm.new_with(LONG_ARRAY, Data.Longs(longs))
+    vm.put_r(this, LARGE_COUNTS, own_longs)
+}
+
+// A copy of what's at `at`, or null.
+fn counts_of(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
+    let counts = try vm.get_r(this, at)
+    if counts == NULL {
+        return NULL
+    }
+    let class = vm.class_at(counts)
+    return vm.new_like(class, counts)
+}
+
+//@ java/sql/BatchUpdateException.getUpdateCounts()[I
+pub fn get_counts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try counts_of(mut vm, this, COUNTS)
+}
+
+//@ java/sql/BatchUpdateException.getLargeUpdateCounts()[J
+pub fn get_large_counts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try counts_of(mut vm, this, LARGE_COUNTS)
+}
+
+// What an exception says that's only given its cause.
+fn cause_text(vm: mut Vm, cause: Ref) -> Ref ! Thrown {
+    if cause == NULL {
+        return NULL
+    }
+    let text = try text_of(mut vm, cause)
+    return vm.new_text(text)
+}
+
+// `SQLClientInfoException`, with why each property couldn't be set.
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/util/Map;)V
+pub fn info_init(vm: mut Vm, this: Ref, failed: Ref) {
+    init_message(mut vm, this, NULL)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/util/Map;Ljava/lang/Throwable;)V
+pub fn info_init_cause(vm: mut Vm, this: Ref, failed: Ref, cause: Ref) ! Thrown {
+    let reason = try cause_text(mut vm, cause)
+    init_both(mut vm, this, reason, cause)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/lang/String;Ljava/util/Map;)V
+pub fn info_init_message(vm: mut Vm, this: Ref, reason: Ref, failed: Ref) {
+    init_message(mut vm, this, reason)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/lang/String;Ljava/util/Map;Ljava/lang/Throwable;)V
+pub fn info_init_message_cause(vm: mut Vm, this: Ref, reason: Ref, failed: Ref, cause: Ref) {
+    init_both(mut vm, this, reason, cause)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)V
+pub fn info_init_state(vm: mut Vm, this: Ref, reason: Ref, state: Ref, failed: Ref) {
+    init_state(mut vm, this, reason, state)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/Throwable;)V
+pub fn info_init_state_cause(vm: mut Vm, this: Ref, reason: Ref, state: Ref, failed: Ref, cause: Ref) {
+    init_state_cause(mut vm, this, reason, state, cause)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/lang/String;Ljava/lang/String;ILjava/util/Map;)V
+pub fn info_init_code(vm: mut Vm, this: Ref, reason: Ref, state: Ref, code: i32, failed: Ref) {
+    init_code(mut vm, this, reason, state, code)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.<init>(Ljava/lang/String;Ljava/lang/String;ILjava/util/Map;Ljava/lang/Throwable;)V
+pub fn info_init_code_cause(vm: mut Vm, this: Ref, reason: Ref, state: Ref, code: i32, failed: Ref, cause: Ref) {
+    init_code_cause(mut vm, this, reason, state, code, cause)
+    vm.put_r(this, FAILED, failed)
+}
+
+//@ java/sql/SQLClientInfoException.getFailedProperties()Ljava/util/Map;
+pub fn get_failed(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FAILED)
+}
+
+// `DataTruncation`, a warning for what was read and an error's state for what was written.
+
+//@ java/sql/DataTruncation.<init>(IZZII)V
+pub fn truncation_init(vm: mut Vm, this: Ref, index: i32, of_parameter: bool, read: bool, size: i32, moved: i32) {
+    let reason = vm.new_text("Data truncation")
+    let state = vm.new_text(if read { "01004" } else { "22001" })
+    init_state(mut vm, this, reason, state)
+    vm.put_i(this, INDEX, index)
+    vm.put_i(this, IS_PARAMETER, int(of_parameter))
+    vm.put_i(this, WAS_READ, int(read))
+    vm.put_i(this, SIZE, size)
+    vm.put_i(this, MOVED, moved)
+}
+
+//@ java/sql/DataTruncation.<init>(IZZIILjava/lang/Throwable;)V
+pub fn truncation_init_cause(vm: mut Vm, this: Ref, index: i32, of_parameter: bool, read: bool, size: i32, moved: i32, cause: Ref) {
+    truncation_init(mut vm, this, index, of_parameter, read, size, moved)
+    let reason = vm.peek_r(this, 0)
+    init_both(mut vm, this, reason, cause)
+}
+
+//@ java/sql/DataTruncation.getIndex()I
+pub fn get_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, INDEX)
+}
+
+//@ java/sql/DataTruncation.getParameter()Z
+pub fn is_parameter(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_PARAMETER)) != 0
+}
+
+//@ java/sql/DataTruncation.getRead()Z
+pub fn was_read(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, WAS_READ)) != 0
+}
+
+//@ java/sql/DataTruncation.getDataSize()I
+pub fn get_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, SIZE)
+}
+
+//@ java/sql/DataTruncation.getTransferSize()I
+pub fn get_moved(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MOVED)
+}
+
+// `DriverManager`. A driver puts itself in as its class is set up, and one in Paper's libraries is found
+// as a service the first time somebody asks for a driver. Each caller only gets those whose class it
+// finds itself, so a plugin never gets a driver out of another plugin's jar.
+
+fn new_properties(vm: mut Vm) -> Ref ! Thrown {
+    let made = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, made)
+    return made
+}
+
+fn manager(vm: mut Vm) -> Ref {
+    let m = vm.single(DRIVER_MANAGER)
+    if vm.peek_r(m, DRIVERS) == NULL {
+        let drivers = vm.new_list([])
+        vm.put_r(m, DRIVERS, drivers)
+        let actions = vm.new_list([])
+        vm.put_r(m, ACTIONS, actions)
+    }
+    return m
+}
+
+fn listed(vm: mut Vm, at: usize) -> List<Ref> {
+    let m = manager(mut vm)
+    let ok(all) = vm.items(vm.peek_r(m, at)) else return []
+    return all
+}
+
+fn set_listed(vm: mut Vm, at: usize, all: own List<Ref>) {
+    let m = manager(mut vm)
+    let list = vm.peek_r(m, at)
+    vm.set_data(list, Data.Items(Items { list: all }))
+}
+
+// Finds the drivers that are there as services. Java tells nobody of one that fails here.
+fn look_for_drivers(vm: mut Vm) ! Thrown {
+    let m = manager(mut vm)
+    if vm.peek_i(m, HAS_LOOKED) != 0 {
+        return
+    }
+    vm.put_i(m, HAS_LOOKED, 1)
+    let thread = current(mut vm)
+    let loader = try context_loader(mut vm, thread)
+    let class = vm.class_object(DRIVER)
+    let found = try service_load_from(mut vm, class, loader)
+    if let err(e) = service_iterator(mut vm, found) {
+        _ = try vm.landed(e)
+    }
+}
+
+// The drivers the caller may have, of `loader`.
+fn drivers_for(vm: mut Vm, loader: i32) -> List<Ref> ! Thrown {
+    try look_for_drivers(mut vm)
+    var out: List<Ref> = []
+    for d in listed(mut vm, DRIVERS) {
+        let class = vm.class_at(d)
+        let name = vm.class_name(class).replace(".", "/")
+        if class_seen(mut vm, loader, name) == some(class) {
+            out.push(d)
+        }
+    }
+    return out
+}
+
+//@ java/sql/DriverManager.registerDriver(Ljava/sql/Driver;)V
+pub fn register(vm: mut Vm, driver: Ref) ! Thrown {
+    try register_with(mut vm, driver, NULL)
+}
+
+//@ java/sql/DriverManager.registerDriver(Ljava/sql/Driver;Ljava/sql/DriverAction;)V
+pub fn register_with(vm: mut Vm, driver: Ref, action: Ref) ! Thrown {
+    try vm.not_null(driver)
+    var drivers = listed(mut vm, DRIVERS)
+    if drivers.contains(driver) {
+        return
+    }
+    var actions = listed(mut vm, ACTIONS)
+    drivers.push(driver)
+    actions.push(action)
+    set_listed(mut vm, DRIVERS, drivers)
+    set_listed(mut vm, ACTIONS, actions)
+}
+
+//@ java/sql/DriverManager.deregisterDriver(Ljava/sql/Driver;)V
+pub fn deregister(vm: mut Vm, driver: Ref) ! Thrown {
+    if driver == NULL or not listed(mut vm, DRIVERS).contains(driver) {
+        return
+    }
+    let loader = callers(vm)
+    if not (try drivers_for(mut vm, loader)).contains(driver) {
+        fail vm.raise(SECURITY_EXCEPTION, "")
+    }
+    let at = listed(mut vm, DRIVERS).position(|d| d == driver) ?? 0
+    let action = listed(mut vm, ACTIONS)[at]
+    if action != NULL {
+        try (vm.hooks.driver_action)(mut vm, action)
+    }
+    var drivers = listed(mut vm, DRIVERS)
+    var actions = listed(mut vm, ACTIONS)
+    if let i = drivers.position(|d| d == driver) {
+        _ = drivers.remove(i)
+        _ = actions.remove(i)
+    }
+    set_listed(mut vm, DRIVERS, drivers)
+    set_listed(mut vm, ACTIONS, actions)
+}
+
+//@ java/sql/DriverManager.getDrivers()Ljava/util/Enumeration;
+pub fn get_drivers(vm: mut Vm) -> Ref ! Thrown {
+    let loader = callers(vm)
+    let all = try drivers_for(mut vm, loader)
+    let list = vm.new_list(all)
+    return try enumeration(mut vm, list)
+}
+
+//@ java/sql/DriverManager.drivers()Ljava/util/stream/Stream;
+pub fn stream_drivers(vm: mut Vm) -> Ref ! Thrown {
+    let loader = callers(vm)
+    let all = try drivers_for(mut vm, loader)
+    return try stream_of_list(mut vm, all)
+}
+
+//@ java/sql/DriverManager.getDriver(Ljava/lang/String;)Ljava/sql/Driver;
+pub fn get_driver(vm: mut Vm, url: Ref) -> Ref ! Thrown {
+    let loader = callers(vm)
+    for d in try drivers_for(mut vm, loader) {
+        match (vm.hooks.driver_accepts)(mut vm, d, url) {
+            ok(takes) => if takes != 0 { return d },
+            err(e) => {
+                let thrown = try vm.landed(e)
+                if not vm.is_a(thrown, SQLEXCEPTION) {
+                    fail Thrown.Ex(thrown)
+                }
+            },
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "No suitable driver", NO_DRIVER)
+}
+
+//@ java/sql/DriverManager.getConnection(Ljava/lang/String;)Ljava/sql/Connection;
+//~ pausable
+pub fn connect(vm: mut Vm, url: Ref) -> Ref ! Thrown {
+    return try connect_with(mut vm, url, NULL)
+}
+
+//@ java/sql/DriverManager.getConnection(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/Connection;
+//~ pausable
+pub fn connect_as(vm: mut Vm, url: Ref, user: Ref, password: Ref) -> Ref ! Thrown {
+    // `connect_with` keeps the first it was given once it has to wait.
+    let info = try new_properties(mut vm)
+    for (key, value) in [("user", user), ("password", password)] {
+        if value != NULL {
+            let name = vm.new_text(String(key))
+            _ = try properties.set_property(mut vm, info, name, value)
+        }
+    }
+    return try connect_with(mut vm, url, info)
+}
+
+/// Asks each driver in turn: one that doesn't know the address answers null. If none connects, what the
+/// first of them threw is thrown.
+//@ java/sql/DriverManager.getConnection(Ljava/lang/String;Ljava/util/Properties;)Ljava/sql/Connection;
+//~ pausable
+pub fn connect_with(vm: mut Vm, url: Ref, given: Ref) -> Ref ! Thrown {
+    var all = NULL
+    var info = given
+    var reason = NULL
+    var i = 0
+    if let f = vm.back_to(CONNECT_FRAME) {
+        all = f.refs[0]
+        info = f.refs[1]
+        reason = f.refs[2]
+        i = i32.wrap(f.prims[0])
+    } else {
+        if url == NULL {
+            fail sql_error(mut vm, SQLEXCEPTION, "The url cannot be null", NO_DRIVER)
+        }
+        if info == NULL {
+            info = try new_properties(mut vm)
+        }
+        let loader = callers(vm)
+        let its_drivers = try drivers_for(mut vm, loader)
+        all = vm.new_list(its_drivers)
+    }
+    let each = try vm.items(all)
+    while usize.wrap(i) < each.len() {
+        match (vm.pausable.driver_connect)(mut vm, each[usize.wrap(i)], url, info) {
+            ok(connection) => if connection != NULL { return connection },
+            err(e) => {
+                if e == Thrown.Waiting {
+                    fail vm.leave(e, CONNECT_FRAME, [all, info, reason], [i64(i)])
+                }
+                let thrown = try vm.landed(e)
+                if not vm.is_a(thrown, SQLEXCEPTION) {
+                    fail Thrown.Ex(thrown)
+                }
+                if reason == NULL {
+                    reason = thrown
+                }
+            },
+        }
+        i += 1
+    }
+    if reason != NULL {
+        fail Thrown.Ex(reason)
+    }
+    let text = try vm.text(url)
+    fail sql_error(mut vm, SQLEXCEPTION, "No suitable driver found for {text}", NO_DRIVER)
+}
+
+//@ java/sql/DriverManager.setLoginTimeout(I)V
+pub fn set_limit(vm: mut Vm, seconds: i32) {
+    let m = manager(mut vm)
+    vm.put_i(m, LIMIT, seconds)
+}
+
+//@ java/sql/DriverManager.getLoginTimeout()I
+pub fn get_limit(vm: mut Vm) -> i32 {
+    let m = manager(mut vm)
+    return vm.peek_i(m, LIMIT)
+}
+
+//@ java/sql/DriverManager.setLogWriter(Ljava/io/PrintWriter;)V
+pub fn set_log(vm: mut Vm, writer: Ref) {
+    let m = manager(mut vm)
+    vm.put_r(m, LOG, writer)
+}
+
+//@ java/sql/DriverManager.getLogWriter()Ljava/io/PrintWriter;
+pub fn get_log(vm: mut Vm) -> Ref {
+    let m = manager(mut vm)
+    return vm.peek_r(m, LOG)
+}
+
+//@ java/sql/DriverManager.println(Ljava/lang/String;)V
+pub fn print_line(vm: mut Vm, text: Ref) ! Thrown {
+    let log = get_log(mut vm)
+    if log != NULL {
+        try println_object(mut vm, log, text)
+    }
+}
+
+// `DriverPropertyInfo`, whose fields everybody reads and sets.
+
+//@ java/sql/DriverPropertyInfo.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn property_init(vm: mut Vm, this: Ref, name: Ref, value: Ref) {
+    vm.put_r(this, 0, name)
+    vm.put_r(this, 2, value)
+}
+
+//@ java/sql/DriverPropertyInfo.name:Ljava/lang/String;
+pub fn property_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/sql/DriverPropertyInfo.name=:Ljava/lang/String;
+pub fn set_property_name(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.set_r(this, 0, value)
+}
+
+//@ java/sql/DriverPropertyInfo.description:Ljava/lang/String;
+pub fn property_description(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/sql/DriverPropertyInfo.description=:Ljava/lang/String;
+pub fn set_property_description(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.set_r(this, 1, value)
+}
+
+//@ java/sql/DriverPropertyInfo.value:Ljava/lang/String;
+pub fn property_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 2)
+}
+
+//@ java/sql/DriverPropertyInfo.value=:Ljava/lang/String;
+pub fn set_property_value(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.set_r(this, 2, value)
+}
+
+//@ java/sql/DriverPropertyInfo.choices:[Ljava/lang/String;
+pub fn property_choices(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 3)
+}
+
+//@ java/sql/DriverPropertyInfo.choices=:[Ljava/lang/String;
+pub fn set_property_choices(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.set_r(this, 3, value)
+}
+
+//@ java/sql/DriverPropertyInfo.required:Z
+pub fn is_property_required(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+//@ java/sql/DriverPropertyInfo.required=:Z
+pub fn set_property_required(vm: mut Vm, this: Ref, value: bool) ! Thrown {
+    try vm.set_i(this, 0, int(value))
+}
+
+// `JDBCType`, by the names and numbers in `java.sql.Types`.
+
+const TYPES: [(str, i32); 39] = [
+    ("BIT", -7), ("TINYINT", -6), ("SMALLINT", 5), ("INTEGER", 4), ("BIGINT", -5), ("FLOAT", 6), ("REAL", 7), ("DOUBLE", 8), ("NUMERIC", 2),
+    ("DECIMAL", 3), ("CHAR", 1), ("VARCHAR", 12), ("LONGVARCHAR", -1), ("DATE", 91), ("TIME", 92), ("TIMESTAMP", 93), ("BINARY", -2),
+    ("VARBINARY", -3), ("LONGVARBINARY", -4), ("NULL", 0), ("OTHER", 1111), ("JAVA_OBJECT", 2000), ("DISTINCT", 2001), ("STRUCT", 2002),
+    ("ARRAY", 2003), ("BLOB", 2004), ("CLOB", 2005), ("REF", 2006), ("DATALINK", 70), ("BOOLEAN", 16), ("ROWID", -8), ("NCHAR", -15),
+    ("NVARCHAR", -9), ("LONGNVARCHAR", -16), ("NCLOB", 2011), ("SQLXML", 2009), ("REF_CURSOR", 2012), ("TIME_WITH_TIMEZONE", 2013),
+    ("TIMESTAMP_WITH_TIMEZONE", 2014),
+]
+
+//@ java/sql/JDBCType.getName()Ljava/lang/String;
+pub fn type_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try enum_name(vm, this)
+}
+
+//@ java/sql/JDBCType.getVendor()Ljava/lang/String;
+pub fn type_vendor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("java.sql")
+}
+
+//@ java/sql/JDBCType.getVendorTypeNumber()Ljava/lang/Integer;
+pub fn type_number(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try enum_name(vm, this))
+    let at = TYPES.position(|t| name == t.0) ?? 0
+    return box_int(mut vm, TYPES[at].1)
+}
+
+//@ java/sql/JDBCType.valueOf(I)Ljava/sql/JDBCType;
+pub fn type_numbered(vm: mut Vm, number: i32) -> Ref ! Thrown {
+    let at = TYPES.position(|t| t.1 == number) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Type:{number} is not a valid Types.java value.")
+    return find_constant(mut vm, JDBCTYPE, String(TYPES[at].0))
+}
+
+// What the interfaces do where a driver hasn't got a method of a later Java.
+
+fn unsupported(vm: mut Vm) -> Thrown {
+    return Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+}
+
+fn not_here(vm: mut Vm, what: str) -> Thrown {
+    return sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "{what} not implemented", "")
+}
+
+//@ java/sql/Connection.beginRequest()V
+//@ java/sql/Connection.endRequest()V
+pub fn note_request(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/sql/Connection.setShardingKeyIfValid(Ljava/sql/ShardingKey;Ljava/sql/ShardingKey;I)Z
+pub fn set_both_keys_if_valid(vm: mut Vm, _this: Ref, _key: Ref, _super_key: Ref, _timeout: i32) -> bool ! Thrown {
+    fail not_here(mut vm, "setShardingKeyIfValid")
+}
+
+//@ java/sql/Connection.setShardingKeyIfValid(Ljava/sql/ShardingKey;I)Z
+pub fn set_key_if_valid(vm: mut Vm, _this: Ref, _key: Ref, _timeout: i32) -> bool ! Thrown {
+    fail not_here(mut vm, "setShardingKeyIfValid")
+}
+
+//@ java/sql/Connection.setShardingKey(Ljava/sql/ShardingKey;Ljava/sql/ShardingKey;)V
+pub fn set_both_keys(vm: mut Vm, _this: Ref, _key: Ref, _super_key: Ref) ! Thrown {
+    fail not_here(mut vm, "setShardingKey")
+}
+
+//@ java/sql/Connection.setShardingKey(Ljava/sql/ShardingKey;)V
+pub fn set_key(vm: mut Vm, _this: Ref, _key: Ref) ! Thrown {
+    fail not_here(mut vm, "setShardingKey")
+}
+
+//@ java/sql/DatabaseMetaData.getMaxLogicalLobSize()J
+pub fn most_lob(vm: Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return 0
+}
+
+//@ java/sql/DatabaseMetaData.supportsRefCursors()Z
+//@ java/sql/DatabaseMetaData.supportsSharding()Z
+pub fn has_none(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/sql/Statement.getLargeUpdateCount()J
+//@ java/sql/PreparedStatement.executeLargeUpdate()J
+pub fn large_count(vm: mut Vm, _this: Ref) -> i64 ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/sql/Statement.setLargeMaxRows(J)V
+pub fn set_large_most(vm: mut Vm, _this: Ref, _most: i64) ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/sql/Statement.getLargeMaxRows()J
+pub fn large_most(vm: Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return 0
+}
+
+//@ java/sql/Statement.executeLargeBatch()[J
+pub fn large_batch(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/sql/Statement.executeLargeUpdate(Ljava/lang/String;)J
+pub fn large_update(vm: mut Vm, _this: Ref, _sql: Ref) -> i64 ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/sql/Statement.executeLargeUpdate(Ljava/lang/String;I)J
+pub fn large_update_keys(vm: mut Vm, _this: Ref, _sql: Ref, _keys: i32) -> i64 ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/sql/Statement.executeLargeUpdate(Ljava/lang/String;[I)J
+//@ java/sql/Statement.executeLargeUpdate(Ljava/lang/String;[Ljava/lang/String;)J
+pub fn large_update_columns(vm: mut Vm, _this: Ref, _sql: Ref, _columns: Ref) -> i64 ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/sql/Statement.enquoteLiteral(Ljava/lang/String;)Ljava/lang/String;
+pub fn quote_literal(vm: mut Vm, _this: Ref, text: Ref) -> Ref ! Thrown {
+    let its_text = try vm.text(text)
+    return vm.new_text("'{its_text.replace("'", "''")}'")
+}
+
+//@ java/sql/Statement.enquoteNCharLiteral(Ljava/lang/String;)Ljava/lang/String;
+pub fn quote_national(vm: mut Vm, _this: Ref, text: Ref) -> Ref ! Thrown {
+    let its_text = try vm.text(text)
+    return vm.new_text("N'{its_text.replace("'", "''")}'")
+}
+
+// Whether it's a name SQL takes without quotes: a letter, then letters, digits and `_`, all ASCII.
+fn is_plain_name(name: String) -> bool {
+    let bytes = name.to_bytes()
+    if bytes.is_empty() or bytes.len() > 128 {
+        return false
+    }
+    for (i, b) in bytes.enumerate() {
+        let is_letter = b | 32 >= b'a' and b | 32 <= b'z'
+        if not is_letter and (i == 0 or (b != b'_' and (b < b'0' or b > b'9'))) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ java/sql/Statement.isSimpleIdentifier(Ljava/lang/String;)Z
+pub fn is_simple(vm: Vm, _this: Ref, name: Ref) -> bool ! Thrown {
+    return is_plain_name(try vm.text(name))
+}
+
+//@ java/sql/Statement.enquoteIdentifier(Ljava/lang/String;Z)Ljava/lang/String;
+pub fn quote_name(vm: mut Vm, _this: Ref, name: Ref, always: bool) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    if is_plain_name(text) {
+        return if always { vm.new_text("\"{text}\"") } else { name }
+    }
+    let inside = if text.len() >= 2 and text.starts_with("\"") and text.ends_with("\"") { text[1..text.len() - 1].copy() } else { text.copy() }
+    if inside.is_empty() or inside.utf16_len() > 128 or inside.contains("\"") or inside.contains("\u{0}") {
+        fail sql_error(mut vm, SQLEXCEPTION, "Invalid name", "")
+    }
+    return vm.new_text("\"{inside}\"")
+}
+
+//@ java/sql/PreparedStatement.setObject(ILjava/lang/Object;Ljava/sql/SQLType;I)V
+pub fn set_typed_sized(vm: mut Vm, _this: Ref, _at: i32, _value: Ref, _kind: Ref, _size: i32) ! Thrown {
+    fail not_here(mut vm, "setObject")
+}
+
+//@ java/sql/PreparedStatement.setObject(ILjava/lang/Object;Ljava/sql/SQLType;)V
+pub fn set_typed(vm: mut Vm, _this: Ref, _at: i32, _value: Ref, _kind: Ref) ! Thrown {
+    fail not_here(mut vm, "setObject")
+}
+
+//@ java/sql/ResultSet.updateObject(ILjava/lang/Object;Ljava/sql/SQLType;I)V
+pub fn update_typed_sized(vm: mut Vm, _this: Ref, _at: i32, _value: Ref, _kind: Ref, _size: i32) ! Thrown {
+    fail not_here(mut vm, "updateObject")
+}
+
+//@ java/sql/ResultSet.updateObject(ILjava/lang/Object;Ljava/sql/SQLType;)V
+pub fn update_typed(vm: mut Vm, _this: Ref, _at: i32, _value: Ref, _kind: Ref) ! Thrown {
+    fail not_here(mut vm, "updateObject")
+}
+
+//@ java/sql/ResultSet.updateObject(Ljava/lang/String;Ljava/lang/Object;Ljava/sql/SQLType;I)V
+pub fn update_named_sized(vm: mut Vm, _this: Ref, _name: Ref, _value: Ref, _kind: Ref, _size: i32) ! Thrown {
+    fail not_here(mut vm, "updateObject")
+}
+
+//@ java/sql/ResultSet.updateObject(Ljava/lang/String;Ljava/lang/Object;Ljava/sql/SQLType;)V
+pub fn update_named(vm: mut Vm, _this: Ref, _name: Ref, _value: Ref, _kind: Ref) ! Thrown {
+    fail not_here(mut vm, "updateObject")
+}
+
+//@ javax/sql/CommonDataSource.createShardingKeyBuilder()Ljava/sql/ShardingKeyBuilder;
+pub fn new_key_builder(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail not_here(mut vm, "createShardingKeyBuilder")
+}
+
+//@ javax/sql/DataSource.createConnectionBuilder()Ljava/sql/ConnectionBuilder;
+pub fn new_connection_builder(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail not_here(mut vm, "createConnectionBuilder")
+}
+
+//@ javax/sql/ConnectionPoolDataSource.createPooledConnectionBuilder()Ljavax/sql/PooledConnectionBuilder;
+pub fn new_pooled_builder(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail not_here(mut vm, "createPooledConnectionBuilder")
+}
+
+//@ javax/sql/XADataSource.createXAConnectionBuilder()Ljavax/sql/XAConnectionBuilder;
+pub fn new_xa_builder(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail not_here(mut vm, "createXAConnectionBuilder")
+}
+
+// The events of a pooled connection and of a statement. What they're about is an `EventObject`'s source.
+
+//@ javax/sql/ConnectionEvent.<init>(Ljavax/sql/PooledConnection;)V
+//@ javax/sql/RowSetEvent.<init>(Ljavax/sql/RowSet;)V
+pub fn connection_event_init(vm: mut Vm, this: Ref, source: Ref) ! Thrown {
+    try event_init(mut vm, this, source)
+}
+
+//@ javax/sql/ConnectionEvent.<init>(Ljavax/sql/PooledConnection;Ljava/sql/SQLException;)V
+pub fn connection_event_failed(vm: mut Vm, this: Ref, source: Ref, why: Ref) ! Thrown {
+    try event_init(mut vm, this, source)
+    vm.put_r(this, 1, why)
+}
+
+//@ javax/sql/StatementEvent.<init>(Ljavax/sql/PooledConnection;Ljava/sql/PreparedStatement;)V
+pub fn statement_event_init(vm: mut Vm, this: Ref, source: Ref, statement: Ref) ! Thrown {
+    try event_init(mut vm, this, source)
+    vm.put_r(this, 2, statement)
+}
+
+//@ javax/sql/StatementEvent.<init>(Ljavax/sql/PooledConnection;Ljava/sql/PreparedStatement;Ljava/sql/SQLException;)V
+pub fn statement_event_failed(vm: mut Vm, this: Ref, source: Ref, statement: Ref, why: Ref) ! Thrown {
+    try statement_event_init(mut vm, this, source, statement)
+    vm.put_r(this, 1, why)
+}
+
+//@ javax/sql/ConnectionEvent.getSQLException()Ljava/sql/SQLException;
+//@ javax/sql/StatementEvent.getSQLException()Ljava/sql/SQLException;
+pub fn event_reason(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ javax/sql/StatementEvent.getStatement()Ljava/sql/PreparedStatement;
+pub fn event_statement(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 2)
+}
+
+// `XAException`, whose code everybody reads and sets as a field.
+
+const XA_CODE: usize = 1
+
+//@ javax/transaction/xa/XAException.<init>(I)V
+pub fn xa_init(vm: mut Vm, this: Ref, code: i32) {
+    init_message(mut vm, this, NULL)
+    vm.put_i(this, XA_CODE, code)
+}
+
+//@ javax/transaction/xa/XAException.errorCode:I
+pub fn xa_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, XA_CODE)
+}
+
+//@ javax/transaction/xa/XAException.errorCode=:I
+pub fn set_xa_code(vm: mut Vm, this: Ref, code: i32) ! Thrown {
+    try vm.set_i(this, XA_CODE, code)
+}

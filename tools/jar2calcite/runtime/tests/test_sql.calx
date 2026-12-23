@@ -1,0 +1,190 @@
+// `java.sql` without a database: `DriverManager` and who it asks, the exceptions, and what the interfaces
+// do by themselves.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BATCH_UPDATE_EXCEPTION, DATA_TRUNCATION, HASH_MAP, INT_ARRAY, OBJECT, PROPERTIES, SQLEXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLWARNING, THROWABLE}
+import jrt.data.{Data}
+
+import jrt.properties.{get_property}
+import jrt.sql
+import jrt.throwable.{init_both, init_message}
+import jrt.vm.{MESSAGE, Vm}
+
+fn main() {
+    var vm = start()
+    exceptions(mut vm)
+    batches(mut vm)
+    drivers(mut vm)
+    connections(mut vm)
+    quotes(mut vm)
+    kinds(mut vm)
+    println("sql: all passed")
+}
+
+fn is(got: String, want: str, why: str) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn shown(vm: Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { vm.text(o)! }
+}
+
+// What's thrown, with its SQL state and code where it has those.
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let said = "{vm.class_name(vm.class_of(o)!)}: {shown(vm, vm.peek_r(o, MESSAGE))}"
+    if not vm.is_a(o, SQLEXCEPTION) {
+        return said
+    }
+    return "{said} [{shown(vm, sql.get_state(vm, o)!)} {sql.get_code(vm, o)!}]"
+}
+
+fn failed(vm: mut Vm, reason: str, state: str, code: i32) -> Ref {
+    let e = vm.new_object(SQLEXCEPTION)
+    let why = t(mut vm, reason)
+    let its_state = t(mut vm, state)
+    sql.init_code(mut vm, e, why, its_state, code)
+    return e
+}
+
+fn exceptions(vm: mut Vm) {
+    let first = failed(mut vm, "no such table: homes", "42S02", 1)
+    is(told(mut vm, Thrown.Ex(first)), "java.sql.SQLException: no such table: homes [42S02 1]", "an exception")
+    let second = failed(mut vm, "second", "", 2)
+    let third = vm.new_object(SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION)
+    let cause = vm.new_object(THROWABLE)
+    init_message(mut vm, cause, NULL)
+    let reason = t(mut vm, "third")
+    init_both(mut vm, third, reason, cause)
+    is(told(mut vm, Thrown.Ex(third)), "java.sql.SQLIntegrityConstraintViolationException: third [null 0]", "one of a kind of its own")
+    sql.set_next(mut vm, first, second)!
+    sql.set_next(mut vm, first, third)!
+    assert(sql.get_next(vm, first)! == second and sql.get_next(vm, second)! == third and sql.get_next(vm, third)! == NULL, "the next goes at the end")
+    let each = sql.each_exception(mut vm, first)!
+    var seen: List<Ref> = []
+    while (vm.hooks.has_next)(mut vm, each)! != 0 {
+        seen.push((vm.hooks.next)(mut vm, each)!)
+    }
+    assert(seen == [first, second, third, cause], "all of them, each with its causes")
+
+    let warning = vm.new_object(SQLWARNING)
+    init_message(mut vm, warning, NULL)
+    assert(sql.get_next_warning(mut vm, warning)! == NULL)
+    sql.set_next(mut vm, warning, first)!
+    match sql.get_next_warning(mut vm, warning) {
+        ok(_) => panic("an exception went for a warning"),
+        err(e) => is(told(mut vm, e), "java.lang.Error: SQLWarning chain holds value that is not a SQLWarning", "a warning's next"),
+    }
+    let cut = vm.new_object(DATA_TRUNCATION)
+    sql.truncation_init(mut vm, cut, 3, true, false, 300, 255)
+    is(told(mut vm, Thrown.Ex(cut)), "java.sql.DataTruncation: Data truncation [22001 0]", "what's cut off as it's written")
+    assert(sql.get_index(vm, cut)! == 3 and sql.is_parameter(vm, cut)! and not sql.was_read(vm, cut)! and sql.get_size(vm, cut)! == 300 and sql.get_moved(vm, cut)! == 255)
+}
+
+fn batches(vm: mut Vm) {
+    let e = vm.new_object(BATCH_UPDATE_EXCEPTION)
+    let counts = vm.new_with(INT_ARRAY, Data.Ints([1, -2, -3]))
+    let why = t(mut vm, "batch entry 2")
+    let state = t(mut vm, "23000")
+    sql.batch_init_code(mut vm, e, why, state, 19, counts)
+    vm.set_data(counts, Data.Ints([9, 9, 9]))
+    let got = sql.get_counts(mut vm, e)!
+    let large = sql.get_large_counts(mut vm, e)!
+    for i in 0..3 {
+        assert(vm.load_i(got, i)! == [1, -2, -3][usize.wrap(i)] and vm.load_l(large, i)! == [1i64, -2, -3][usize.wrap(i)], "the counts are its own")
+    }
+    is(told(mut vm, Thrown.Ex(e)), "java.sql.BatchUpdateException: batch entry 2 [23000 19]", "a batch's exception")
+}
+
+// Three classes in place of drivers: the first knows no address, the second one, and the third fails.
+const DRIVERS: [i32; 3] = [OBJECT, HASH_MAP, PROPERTIES]
+
+fn takes(vm: mut Vm, this: Ref, url: Ref) -> i32 ! Thrown {
+    let text = shown(vm, (vm.hooks.to_string)(mut vm, url)!)
+    return if vm.class_at(this) == DRIVERS[1] and text.starts_with("jdbc:two:") { 1 } else { 0 }
+}
+
+fn connects(vm: mut Vm, this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
+    let text = try vm.text(url)
+    let which = vm.class_at(this)
+    if which == DRIVERS[2] {
+        fail Thrown.Ex(failed(mut vm, "three has no server", "08S01", 7))
+    }
+    if which == DRIVERS[0] or not text.starts_with("jdbc:two:") {
+        return NULL
+    }
+    let key = t(mut vm, "user")
+    let user = try get_property(mut vm, info, key)
+    return if user == NULL { this } else { user }
+}
+
+fn drivers(vm: mut Vm) {
+    let url = t(mut vm, "jdbc:two:here")
+    match sql.connect(mut vm, url) {
+        ok(_) => panic("connected with no driver"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: No suitable driver found for jdbc:two:here [08001 0]", "no driver at all"),
+    }
+    match sql.get_driver(mut vm, url) {
+        ok(_) => panic("got a driver where there's none"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: No suitable driver [08001 0]", "no driver at all"),
+    }
+    match sql.connect(mut vm, NULL) {
+        ok(_) => panic("connected to nowhere"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: The url cannot be null [08001 0]", "no address"),
+    }
+}
+
+fn connections(vm: mut Vm) {
+    vm.hooks.driver_accepts = takes
+    vm.pausable.driver_connect = connects
+    var all: List<Ref> = []
+    for class in DRIVERS {
+        let d = vm.new_object(class)
+        sql.register(mut vm, d)!
+        sql.register(mut vm, d)!
+        all.push(d)
+    }
+    let url = t(mut vm, "jdbc:two:here")
+    assert(sql.get_driver(mut vm, url)! == all[1], "the driver that knows the address")
+    assert(sql.connect(mut vm, url)! == all[1], "a connection without a name")
+    let user = t(mut vm, "steve")
+    is(shown(vm, sql.connect_as(mut vm, url, user, NULL)!), "steve", "a connection with a name")
+    // The first that failed says why, and not that there's no driver.
+    let other = t(mut vm, "jdbc:three:here")
+    match sql.connect(mut vm, other) {
+        ok(_) => panic("connected to nowhere"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: three has no server [08S01 7]", "a driver that failed"),
+    }
+    sql.deregister(mut vm, all[2])!
+    match sql.connect(mut vm, other) {
+        ok(_) => panic("connected to nowhere"),
+        err(e) => is(told(mut vm, e), "java.sql.SQLException: No suitable driver found for jdbc:three:here [08001 0]", "a driver that was taken out"),
+    }
+    sql.set_limit(mut vm, 5)
+    assert(sql.get_limit(mut vm) == 5)
+}
+
+fn quotes(vm: mut Vm) {
+    let text = t(mut vm, "it's")
+    is(shown(vm, sql.quote_literal(mut vm, NULL, text)!), "'it''s'", "a literal")
+    for (name, always, want) in [("homes", false, "homes"), ("homes", true, "\"homes\""), ("my homes", false, "\"my homes\"")] {
+        let n = t(mut vm, name)
+        is(shown(vm, sql.quote_name(mut vm, NULL, n, always)!), want, "a name")
+    }
+}
+
+fn kinds(vm: mut Vm) {
+    let kind = sql.type_numbered(mut vm, 12)!
+    is(shown(vm, sql.type_name(vm, kind)!), "VARCHAR", "a type by its number")
+    let number = sql.type_number(mut vm, kind)!
+    let as_text = (vm.hooks.to_string)(mut vm, number)!
+    is(shown(vm, as_text), "12", "a type's number")
+    match sql.type_numbered(mut vm, 12345) {
+        ok(_) => panic("a type nobody has"),
+        err(e) => is(told(mut vm, e), "java.lang.IllegalArgumentException: Type:12345 is not a valid Types.java value.", "a type nobody has"),
+    }
+}

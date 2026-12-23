@@ -1,0 +1,269 @@
+// SQLite's driver, by its native methods, against the server's SQLite, `src/plugin/sql_engine.calx`. That
+// links SQLite, so this doesn't build for wasm32, and `src/test/plugin_java_library.calx` puts the engine
+// beside it.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BOOLEAN_ARRAYS, OBJECT, SQLEXCEPTION}
+import jrt.outside.{FileError, SqlAsk}
+import jrt.sql.{get_code, init_code}
+import jrt.sqlite
+import jrt.vm.{MESSAGE, Vm}
+import plugin.sql_engine.{Engine, SqlAsk as ServerAsk}
+import std.fs.{exists, remove_dir_all, temp_dir}
+import std.memory.{Global}
+import std.path.{join}
+
+@handle
+struct Server {
+    engine: Engine = Engine {}
+    folder: String
+}
+
+// As `runtime/real/host.calx` and `src/plugin/data_folder.calx` do between them.
+fn answers(ask: SqlAsk) -> List<u8> ! FileError {
+    var s = unsafe { Global<Server>.take() } else fail FileError.Missing
+    let there = match ask {
+        Open(path, flags) => ServerAsk.Open(path.copy() ?? "", flags),
+        Close(id) => ServerAsk.Close(id),
+        Run(id, text) => ServerAsk.Run(id, text.copy()),
+        Prepare(id, text) => ServerAsk.Prepare(id, text.copy()),
+        Step(id, values, most) => ServerAsk.Step(id, values.copy(), most),
+        Reset(id, finish) => ServerAsk.Reset(id, finish),
+        Set(id, what, value) => ServerAsk.Set(id, what, value),
+        Columns(id) => ServerAsk.Columns(id),
+        Copy(id, name, path, restore) => ServerAsk.Copy(id, name.copy(), path.copy(), restore),
+    }
+    let file = if let path = there.path() { some(join(s.folder, path.trim_prefix("plugins/Homes/"))) } else { none }
+    let out = match s.engine.answer(there, file, true, 0) {
+        ok(bytes) => some(bytes),
+        err(_) => none,
+    }
+    unsafe { Global.put(s) }
+    let bytes = out else fail FileError.Missing
+    return bytes
+}
+
+fn exception(vm: mut Vm, code: i32, said: Ref) -> Ref ! Thrown {
+    let e = vm.new_object(SQLEXCEPTION)
+    init_code(mut vm, e, said, NULL, code)
+    return e
+}
+
+fn main() {
+    let folder = temp_dir()!
+    unsafe { Global.put(Server { folder: folder.copy() }) }
+    var vm = start()
+    vm.host.answer_sql = some(answers)
+    vm.hooks.sqlite_exception = exception
+    rows(mut vm)
+    many_rows(mut vm)
+    mistakes(mut vm)
+    columns(mut vm)
+    copies(mut vm)
+    addresses(mut vm)
+    assert(exists(join(folder, "homes.db")))
+    let server = unsafe { Global<Server>.take() }
+    assert(server != none)
+    remove_dir_all(folder)!
+    println("sqlite: all passed")
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let message = vm.peek_r(o, MESSAGE)
+    return "{get_code(vm, o)!} {if message == NULL { String("null") } else { vm.text(message)! }}"
+}
+
+fn is(got: String, want: str, why: str) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn sql(vm: mut Vm, text: str) -> Ref {
+    return new_byte_array(mut vm, text.to_bytes())
+}
+
+fn open(vm: mut Vm, name: str, flags: i32 = 6) -> Ref ! Thrown {
+    let db = vm.new_object(OBJECT)
+    let path = t(mut vm, name)
+    try sqlite.open(mut vm, db, path, flags)
+    return db
+}
+
+fn exec(vm: mut Vm, db: Ref, text: str) {
+    let bytes = sql(mut vm, text)
+    match sqlite.exec(mut vm, db, bytes) {
+        ok(code) => assert(code == 0),
+        err(e) => panic("`{text}`: {told(mut vm, e)}"),
+    }
+}
+
+fn prepare(vm: mut Vm, db: Ref, text: str) -> i64 {
+    let bytes = sql(mut vm, text)
+    match sqlite.prepare(mut vm, db, bytes) {
+        ok(at) => return at,
+        err(e) => panic("`{text}`: {told(mut vm, e)}"),
+    }
+}
+
+fn words(vm: mut Vm, db: Ref, at: i64, i: i32) -> String {
+    let o = sqlite.column_text(mut vm, db, at, i)!
+    return if o == NULL { "null" } else { vm.text(o)! }
+}
+
+fn rows(vm: mut Vm) {
+    let db = open(mut vm, "plugins/Homes/homes.db")!
+    exec(mut vm, db, "create table homes (id integer primary key, name text, x real, icon blob, note)")
+    let put = prepare(mut vm, db, "insert into homes (name, x, icon, note) values (?, ?, ?, ?)")
+    assert(sqlite.parameter_count(mut vm, db, put)! == 4 and sqlite.column_count(mut vm, db, put)! == 0)
+    let name = t(mut vm, "Bokmål 😀")
+    let icon = new_byte_array(mut vm, [0, 255, 7])
+    assert(sqlite.bind_text(mut vm, db, put, 1, name)! == 0 and sqlite.bind_double(mut vm, db, put, 2, 0.1)! == 0)
+    assert(sqlite.bind_blob(mut vm, db, put, 3, icon)! == 0 and sqlite.bind_null(mut vm, db, put, 4)! == 0)
+    assert(sqlite.bind_int(mut vm, db, put, 5, 1)! == 25, "a parameter that isn't there")
+    assert(sqlite.step(mut vm, db, put)! == 101 and sqlite.reset(mut vm, db, put)! == 0)
+    // What's bound stays over a reset.
+    assert(sqlite.bind_long(mut vm, db, put, 4, i64.MIN)! == 0 and sqlite.step(mut vm, db, put)! == 101)
+    assert(sqlite.changes(vm, db) == 1 and sqlite.total_changes(vm, db) == 2)
+    assert(sqlite.reset(mut vm, db, put)! == 0 and sqlite.clear_bindings(mut vm, db, put)! == 0 and sqlite.step(mut vm, db, put)! == 101)
+    assert(sqlite.finalize(mut vm, db, put)! == 0)
+
+    let all = prepare(mut vm, db, "select id, name, x, icon, note, count(*) over () as \"how many\" from homes order by id")
+    assert(sqlite.column_count(mut vm, db, all)! == 6)
+    let label = sqlite.column_name(mut vm, db, all, 5)!
+    is(vm.text(label)!, "how many", "a column's name")
+    assert(sqlite.step(mut vm, db, all)! == 100)
+    var kinds: List<i32> = []
+    for i in 0..6 {
+        kinds.push(sqlite.column_type(mut vm, db, all, i)!)
+    }
+    assert(kinds == [1, 3, 2, 4, 5, 1], "what each value is: {kinds}")
+    is(words(mut vm, db, all, 1), "Bokmål 😀", "a text")
+    is(words(mut vm, db, all, 2), "0.1", "a number as text")
+    is(words(mut vm, db, all, 4), "null", "null")
+    assert(sqlite.column_double(mut vm, db, all, 2)! == 0.1 and sqlite.column_int(mut vm, db, all, 2)! == 0 and sqlite.column_int(mut vm, db, all, 1)! == 0)
+    let bytes = sqlite.column_blob(mut vm, db, all, 3)!
+    assert(byte_array(vm, bytes)! == [0u8, 255, 7])
+    assert(sqlite.step(mut vm, db, all)! == 100 and sqlite.column_long(mut vm, db, all, 4)! == i64.MIN)
+    is(words(mut vm, db, all, 4), "-9223372036854775808", "the lowest number")
+    assert(sqlite.step(mut vm, db, all)! == 100 and sqlite.column_type(mut vm, db, all, 1)! == 5)
+    assert(sqlite.step(mut vm, db, all)! == 101 and sqlite.reset(mut vm, db, all)! == 0 and sqlite.step(mut vm, db, all)! == 100)
+    assert(sqlite.finalize(mut vm, db, all)! == 0)
+    assert(prepare(mut vm, db, "-- nothing") == 0)
+    sqlite.close(mut vm, db)!
+    sqlite.close(mut vm, db)!
+    let again = open(mut vm, "plugins/Homes/homes.db", 1)!
+    let count = prepare(mut vm, again, "select count(*) from homes")
+    assert(sqlite.step(mut vm, again, count)! == 100 and sqlite.column_int(mut vm, again, count, 0)! == 3, "what was kept")
+    sqlite.close(mut vm, again)!
+}
+
+// More rows than the server gives at once, read while others change.
+fn many_rows(vm: mut Vm) {
+    let db = open(mut vm, "")!
+    exec(mut vm, db, "create table t (i integer primary key, v text); with recursive n (i) as (select 1 union all select i + 1 from n where i < 5000) insert into t select i, 'row number ' || i from n")
+    let all = prepare(mut vm, db, "select i, v from t")
+    var sum: i64 = 0
+    var n = 0
+    while sqlite.step(mut vm, db, all)! == 100 {
+        sum += sqlite.column_long(mut vm, db, all, 0)!
+        n += 1
+        if n == 2500 {
+            exec(mut vm, db, "update t set v = 'x' where i = 5000")
+        }
+    }
+    assert(n == 5000 and sum == 12502500, "{n} rows with {sum}")
+    // Stopped half way, it's not there after.
+    assert(sqlite.reset(mut vm, db, all)! == 0 and sqlite.step(mut vm, db, all)! == 100)
+    sqlite.interrupt(mut vm, db)!
+    let code = sqlite.step(mut vm, db, all)!
+    assert(code == 9 or code == 100, "{code}")
+    sqlite.close(mut vm, db)!
+}
+
+fn mistakes(vm: mut Vm) {
+    let db = open(mut vm, ":memory:")!
+    exec(mut vm, db, "create table t (v text unique)")
+    for (text, want) in [("selec 1", "1 near \"selec\": syntax error"), ("select * from nowhere", "1 no such table: nowhere"), ("insert into t values ('a'), ('a')", "2067 UNIQUE constraint failed: t.v")] {
+        let bytes = sql(mut vm, text)
+        match sqlite.exec(mut vm, db, bytes) {
+            ok(_) => panic("`{text}` went through"),
+            err(e) => is(told(mut vm, e), want, text),
+        }
+    }
+    let put = prepare(mut vm, db, "insert into t values ('a')")
+    assert(sqlite.step(mut vm, db, put)! == 101 and sqlite.reset(mut vm, db, put)! == 0)
+    assert(sqlite.step(mut vm, db, put)! == 2067)
+    let why = sqlite.errmsg(mut vm, db)
+    is(vm.text(why)!, "UNIQUE constraint failed: t.v", "what went wrong")
+    assert(sqlite.reset(mut vm, db, put)! == 2067 and sqlite.finalize(mut vm, db, put)! == 0)
+    match sqlite.step(mut vm, db, put) {
+        ok(_) => panic("a statement that's gone"),
+        err(e) => is(told(mut vm, e), "0 The prepared statement has been finalized", "a statement that's gone"),
+    }
+    sqlite.close(mut vm, db)!
+    match open(mut vm, "plugins/Homes/none/homes.db") {
+        ok(_) => panic("a folder that isn't there"),
+        err(e) => is(told(mut vm, e), "14 unable to open database file", "a folder that isn't there"),
+    }
+}
+
+fn columns(vm: mut Vm) {
+    let db = open(mut vm, "")!
+    exec(mut vm, db, "create table homes (id integer primary key autoincrement, owner varchar(36) not null)")
+    let all = prepare(mut vm, db, "select id, owner, 1 + 1 from homes where owner = ?")
+    var kinds: List<String> = []
+    for i in 0..4 {
+        for o in [sqlite.column_decltype(mut vm, db, all, i)!, sqlite.column_table_name(mut vm, db, all, i)!] {
+            kinds.push(if o == NULL { "null" } else { vm.text(o)! })
+        }
+    }
+    is(kinds.join(" "), "INTEGER homes varchar(36) homes null null null null", "where each column is from")
+    let about = sqlite.column_metadata(mut vm, db, all)!
+    assert(vm.class_at(about) == BOOLEAN_ARRAYS)
+    var said = String()
+    for i in 0..3 {
+        let one = vm.load_r(about, i)!
+        for k in 0..3 {
+            said.push_str("{vm.load_b(one, k)!}")
+        }
+        said.push_str(" ")
+    }
+    is(said, "011 100 000 ", "what each column is")
+    sqlite.close(mut vm, db)!
+}
+
+fn copies(vm: mut Vm) {
+    let db = open(mut vm, "")!
+    exec(mut vm, db, "create table t (v); insert into t values (7)")
+    let name = sql(mut vm, "main")
+    let file = sql(mut vm, "plugins/Homes/copy.db")
+    assert(sqlite.backup(mut vm, db, name, file, NULL, 100, 3, 100)! == 0)
+    exec(mut vm, db, "delete from t")
+    assert(sqlite.restore(mut vm, db, name, file, NULL, 100, 3, 100)! == 0)
+    let count = prepare(mut vm, db, "select v from t")
+    assert(sqlite.step(mut vm, db, count)! == 100 and sqlite.column_int(mut vm, db, count, 0)! == 7)
+    sqlite.close(mut vm, db)!
+}
+
+// `file:` addresses, which the driver has SQLite read.
+fn addresses(vm: mut Vm) {
+    let read_only = open(mut vm, "file:plugins/Homes/homes.db?mode=ro", 0x46)!
+    let bytes = sql(mut vm, "delete from homes")
+    match sqlite.exec(mut vm, read_only, bytes) {
+        ok(_) => panic("changed what's only read"),
+        err(e) => is(told(mut vm, e), "8 attempt to write a readonly database", "a database that's only read"),
+    }
+    sqlite.close(mut vm, read_only)!
+    let memory = open(mut vm, "file::memory:", 0x46)!
+    exec(mut vm, memory, "create table t (v)")
+    sqlite.close(mut vm, memory)!
+    match open(mut vm, "file://elsewhere/homes.db", 0x46) {
+        ok(_) => panic("another machine's file"),
+        err(e) => is(told(mut vm, e), "14 unable to open database file", "another machine's file"),
+    }
+}

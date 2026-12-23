@@ -1,0 +1,574 @@
+module jrt.sqlite
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BOOLEAN_ARRAY, BOOLEAN_ARRAYS, SQLEXCEPTION}
+import jrt.data.{Data}
+import jrt.databases.{Database, Next, Origin, Reply, SQLITE_ERROR, SQLITE_OK, Value, new_statement, read_origins, read_reply}
+import jrt.files.{host_path}
+import jrt.outside.{SqlAsk}
+import jrt.vm.{Vm}
+import std.text.utf8.{decode_lossy}
+import std.url.{decode}
+
+// The native methods of SQLite's driver for Java, `org.xerial:sqlite-jdbc`, which Paper has. The driver
+// itself is translated like a plugin's own code, so its types, its queries about the schema, its settings
+// and its exceptions are as they are, and what it asks of its native library comes here. The server's own
+// SQLite answers, a call at a time: `host.sql` asks it.
+//
+// A few of the driver's methods in Java are here too: those that only make text of what a native one
+// gives, and those that look for the native library.
+//
+// What isn't here is listed as missing: functions, collations and listeners written in Java, which SQLite
+// would have to call in the middle of a call.
+
+const CANT_OPEN: i32 = 14
+const MISUSE: i32 = 21
+const CANT_OPEN_WORDS: str = "unable to open database file"
+const MISUSE_WORDS: str = "bad parameter or other API misuse"
+
+// SQLite's flags for opening a file.
+const READ_ONLY: i32 = 1
+const READ_WRITE: i32 = 2
+const CREATE: i32 = 4
+const FROM_URI: i32 = 0x40
+const IN_MEMORY: i32 = 0x80
+
+// What `SqlAsk.Set` changes. A limit is `LIMITS` and SQLite's number for it.
+const BUSY_TIMEOUT: u32 = 0
+const INTERRUPT: u32 = 1
+const LIMITS: u32 = 16
+
+/// About how many bytes of rows a step gets at once.
+const ROWS_AT_ONCE: u32 = 32768
+
+// The library, which is always there.
+
+//@ org/sqlite/SQLiteJDBCLoader.initialize()Z
+//@ org/sqlite/core/NativeDB.load()Z
+pub fn is_loaded() -> bool {
+    return true
+}
+
+//@ org/sqlite/SQLiteJDBCLoader.getVersion()Ljava/lang/String; = 3.49.1.0
+//@ org/sqlite/core/NativeDB.libversion()Ljava/lang/String; = 3.49.1
+pub fn version(vm: mut Vm, word: str) -> Ref {
+    return vm.new_text(String(word))
+}
+
+// Exceptions.
+
+fn failed(vm: mut Vm, code: i32, words: String) -> Thrown {
+    let said = vm.new_text(words.copy())
+    match (vm.hooks.sqlite_exception)(mut vm, code, said) {
+        ok(e) => return Thrown.Ex(e),
+        err(e) => return e,
+    }
+}
+
+fn finalized(vm: mut Vm) -> Thrown {
+    return vm.raise(SQLEXCEPTION, "The prepared statement has been finalized")
+}
+
+// The call failed, by what the database says of its last one.
+fn last_failed(vm: mut Vm, this: Ref, code: i32) -> Thrown {
+    let words = words_of(vm, this) ?? String(MISUSE_WORDS)
+    return failed(mut vm, code, words)
+}
+
+// What a database's object has.
+
+fn words_of(vm: Vm, this: Ref) -> String? {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        return some(d.value.words.copy())
+    }
+    return none
+}
+
+fn id_of(vm: mut Vm, this: Ref) -> u32 ! Thrown {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        return d.value.id
+    }
+    fail failed(mut vm, MISUSE, MISUSE_WORDS)
+}
+
+fn asked(vm: mut Vm, what: SqlAsk) -> Reply ! Thrown {
+    match vm.host.sql(what) {
+        ok(bytes) => return read_reply(bytes),
+        err(Failed(why)) => fail failed(mut vm, SQLITE_ERROR, why),
+        err(Denied(why)) => fail failed(mut vm, SQLITE_ERROR, why),
+        err(Missing) => fail failed(mut vm, MISUSE, MISUSE_WORDS),
+    }
+}
+
+// Asks something of the database itself and notes what the answer says of it.
+fn told(vm: mut Vm, this: Ref, what: SqlAsk) -> Reply ! Thrown {
+    let reply = try asked(mut vm, what)
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        _ = d.value.heard(reply)
+    }
+    return reply
+}
+
+// Opening and closing.
+
+/// Where a database is, by the name the driver was given: the host's path of a file, or none for one in
+/// memory. A name can be an address, `file:data.db?mode=ro`.
+fn place_of(vm: Vm, name: String, flags: i32) -> (String?, i32)? {
+    if name.is_empty() or name == ":memory:" or flags & IN_MEMORY != 0 {
+        return some((none, flags))
+    }
+    if flags & FROM_URI == 0 or not name.starts_with("file:") {
+        return some((some(host_path(vm, name)), flags))
+    }
+    let whole = name[5..].copy()
+    let address = whole[..whole.find("#") ?? whole.len()].copy()
+    let (written, query) = address.split_once("?") ?? (address.copy(), String())
+    var path = decode(written)
+    if written.starts_with("//") {
+        let from = written[2..].find("/") else return none
+        if from != 0 and written[2..2 + from] != "localhost" {
+            return none
+        }
+        path = decode(written[2 + from..])
+    }
+    var how = flags
+    var in_memory = path == ":memory:" or path.is_empty()
+    var is_shared = false
+    for part in query.split("&") {
+        let (key, value) = part.split_once("=") ?? (part.copy(), String())
+        match (decode(key), decode(value)) {
+            ("mode", "ro") => how = READ_ONLY,
+            ("mode", "rw") => how = READ_WRITE,
+            ("mode", "rwc") => how = READ_WRITE | CREATE,
+            ("mode", "memory") => in_memory = true,
+            ("cache", "shared") => is_shared = true,
+            _ => {},
+        }
+    }
+    if in_memory {
+        // Connections can't share one in memory here, so this isn't opened as if they could.
+        return if is_shared { none } else { some((none, how)) }
+    }
+    return some((some(host_path(vm, path)), how))
+}
+
+//@ org/sqlite/core/NativeDB._open(Ljava/lang/String;I)V
+pub fn open(vm: mut Vm, this: Ref, name: Ref, flags: i32) ! Thrown {
+    let given = try vm.text(name)
+    let (place, how) = place_of(vm, given, flags) else fail failed(mut vm, CANT_OPEN, CANT_OPEN_WORDS)
+    match vm.host.sql(SqlAsk.Open(place, how)) {
+        ok(bytes) => {
+            let reply = read_reply(bytes)
+            if reply.code != SQLITE_OK {
+                fail failed(mut vm, reply.code, reply.words)
+            }
+            vm.set_data(this, Data.Sql(Box(Database { id: reply.number(0) })))
+        },
+        err(_) => fail failed(mut vm, CANT_OPEN, CANT_OPEN_WORDS),
+    }
+}
+
+//@ org/sqlite/core/NativeDB._close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    if words_of(vm, this) == none {
+        return
+    }
+    let id = try id_of(mut vm, this)
+    let reply = try told(mut vm, this, SqlAsk.Close(id))
+    if reply.code != SQLITE_OK {
+        fail last_failed(mut vm, this, reply.code)
+    }
+    vm.set_data(this, Data.Nothing)
+}
+
+// The connection.
+
+//@ org/sqlite/core/NativeDB._exec_utf8([B)I
+pub fn exec(vm: mut Vm, this: Ref, sql: Ref) -> i32 ! Thrown {
+    let id = try id_of(mut vm, this)
+    let text = try byte_array(vm, sql)
+    let reply = try told(mut vm, this, SqlAsk.Run(id, text))
+    if reply.code != SQLITE_OK {
+        fail last_failed(mut vm, this, reply.code)
+    }
+    return SQLITE_OK
+}
+
+//@ org/sqlite/core/NativeDB.errmsg()Ljava/lang/String;
+pub fn errmsg(vm: mut Vm, this: Ref) -> Ref {
+    let words = words_of(vm, this) ?? String(MISUSE_WORDS)
+    return vm.new_text(words)
+}
+
+//@ org/sqlite/core/NativeDB.changes()J
+pub fn changes(vm: Vm, this: Ref) -> i64 {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        return d.value.changes
+    }
+    return 0
+}
+
+//@ org/sqlite/core/NativeDB.total_changes()J
+pub fn total_changes(vm: Vm, this: Ref) -> i64 {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        return d.value.total
+    }
+    return 0
+}
+
+//@ org/sqlite/core/NativeDB.busy_timeout(I)V
+pub fn busy_timeout(vm: mut Vm, this: Ref, ms: i32) ! Thrown {
+    let id = try id_of(mut vm, this)
+    _ = try told(mut vm, this, SqlAsk.Set(id, BUSY_TIMEOUT, i64(ms)))
+}
+
+/// Stops the statements that are under way: their next step fails.
+//@ org/sqlite/core/NativeDB.interrupt()V
+pub fn interrupt(vm: mut Vm, this: Ref) ! Thrown {
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        for s in mut d.value.statements.values() {
+            s.forget_next()
+        }
+    }
+    let id = try id_of(mut vm, this)
+    _ = try asked(mut vm, SqlAsk.Set(id, INTERRUPT, 0))
+}
+
+//@ org/sqlite/core/NativeDB.limit(II)I
+pub fn limit(vm: mut Vm, this: Ref, which: i32, value: i32) -> i32 ! Thrown {
+    let id = try id_of(mut vm, this)
+    if which < 0 or which > 12 {
+        return -1
+    }
+    let reply = try told(mut vm, this, SqlAsk.Set(id, LIMITS + u32.wrap(which), i64(value)))
+    return i32.wrap(reply.large(0))
+}
+
+/// Whether connections to one file have one cache, which changes nothing but how much memory they take.
+//@ org/sqlite/core/NativeDB.shared_cache(Z)I
+pub fn shared_cache(on: bool) -> i32 {
+    _ = on
+    return SQLITE_OK
+}
+
+/// Extensions are native libraries, so SQL can't load one, and only that can be asked for.
+//@ org/sqlite/core/NativeDB.enable_load_extension(Z)I
+pub fn enable_load_extension(on: bool) -> i32 {
+    return if on { SQLITE_ERROR } else { SQLITE_OK }
+}
+
+// Copies of a whole database. The server makes one in a call, so a listener hears of it at its end.
+
+fn copy_file(vm: mut Vm, this: Ref, name: Ref, file: Ref, listener: Ref, from_file: bool) -> i32 ! Thrown {
+    let id = try id_of(mut vm, this)
+    let which = decode_all(try byte_array(vm, name))
+    let path = host_path(vm, decode_all(try byte_array(vm, file)))
+    let reply = try asked(mut vm, SqlAsk.Copy(id, which, path, from_file))
+    if listener != NULL and reply.code == SQLITE_OK {
+        try (vm.hooks.sqlite_progress)(mut vm, listener, 0, i32.wrap(reply.number(0)))
+    }
+    return reply.code
+}
+
+fn decode_all(bytes: List<u8>) -> String {
+    return decode_lossy(bytes, 0, bytes.len())
+}
+
+//@ org/sqlite/core/NativeDB.backup([B[BLorg/sqlite/core/DB$ProgressObserver;III)I
+pub fn backup(vm: mut Vm, this: Ref, name: Ref, file: Ref, listener: Ref, wait: i32, waits: i32, pages: i32) -> i32 ! Thrown {
+    _ = (wait, waits, pages)
+    return try copy_file(mut vm, this, name, file, listener, false)
+}
+
+//@ org/sqlite/core/NativeDB.restore([B[BLorg/sqlite/core/DB$ProgressObserver;III)I
+pub fn restore(vm: mut Vm, this: Ref, name: Ref, file: Ref, listener: Ref, wait: i32, waits: i32, pages: i32) -> i32 ! Thrown {
+    _ = (wait, waits, pages)
+    return try copy_file(mut vm, this, name, file, listener, true)
+}
+
+// Statements. A statement's number is the server's, which Java takes for its address.
+
+//@ org/sqlite/core/NativeDB.prepare_utf8([B)J
+pub fn prepare(vm: mut Vm, this: Ref, sql: Ref) -> i64 ! Thrown {
+    let id = try id_of(mut vm, this)
+    let text = try byte_array(vm, sql)
+    let reply = try told(mut vm, this, SqlAsk.Prepare(id, text))
+    if reply.code != SQLITE_OK {
+        fail last_failed(mut vm, this, reply.code)
+    }
+    let made = i64(reply.number(0))
+    if made != 0 {
+        if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+            d.value.statements.insert(made, new_statement(reply))
+        }
+    }
+    return made
+}
+
+//@ org/sqlite/core/NativeDB.step(J)I
+pub fn step(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
+    var next = Next.Gone
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        next = d.value.step(at)
+    }
+    match next {
+        Gone => fail finalized(mut vm),
+        Is(code) => return code,
+        Ask(values) => {
+            let reply = try asked(mut vm, SqlAsk.Step(u32.wrap(at), values.copy(), ROWS_AT_ONCE))
+            if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+                return d.value.stepped(at, reply)
+            }
+            return MISUSE
+        },
+    }
+}
+
+//@ org/sqlite/core/NativeDB.reset(J)I
+pub fn reset(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
+    var held: bool? = none
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        held = d.value.reset(at)
+    }
+    let has_more = held else fail finalized(mut vm)
+    if not has_more {
+        return SQLITE_OK
+    }
+    let reply = try told(mut vm, this, SqlAsk.Reset(u32.wrap(at), false))
+    return reply.code
+}
+
+//@ org/sqlite/core/NativeDB.finalize(J)I
+pub fn finalize(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
+    var had = false
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        had = d.value.statements.contains(at)
+        _ = d.value.statements.remove(at)
+    }
+    if not had {
+        fail finalized(mut vm)
+    }
+    let reply = try told(mut vm, this, SqlAsk.Reset(u32.wrap(at), true))
+    return reply.code
+}
+
+// Parameters, counted from 1.
+
+fn bind(vm: mut Vm, this: Ref, at: i64, i: i32, value: own Value) -> i32 ! Thrown {
+    var code: i32? = none
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        code = d.value.bind(at, i, value)
+    }
+    return if let c = code { c } else { fail finalized(mut vm) }
+}
+
+//@ org/sqlite/core/NativeDB.bind_null(JI)I
+pub fn bind_null(vm: mut Vm, this: Ref, at: i64, i: i32) -> i32 ! Thrown {
+    return try bind(mut vm, this, at, i, Value.Null)
+}
+
+//@ org/sqlite/core/NativeDB.bind_int(JII)I
+pub fn bind_int(vm: mut Vm, this: Ref, at: i64, i: i32, value: i32) -> i32 ! Thrown {
+    return try bind(mut vm, this, at, i, Value.Whole(i64(value)))
+}
+
+//@ org/sqlite/core/NativeDB.bind_long(JIJ)I
+pub fn bind_long(vm: mut Vm, this: Ref, at: i64, i: i32, value: i64) -> i32 ! Thrown {
+    return try bind(mut vm, this, at, i, Value.Whole(value))
+}
+
+//@ org/sqlite/core/NativeDB.bind_double(JID)I
+pub fn bind_double(vm: mut Vm, this: Ref, at: i64, i: i32, value: f64) -> i32 ! Thrown {
+    // SQLite has no NaN, and takes one for null.
+    return try bind(mut vm, this, at, i, if value.is_nan() { Value.Null } else { Value.Real(value) })
+}
+
+//@ org/sqlite/core/NativeDB.bind_text(JILjava/lang/String;)I
+pub fn bind_text(vm: mut Vm, this: Ref, at: i64, i: i32, value: Ref) -> i32 ! Thrown {
+    let text = try vm.text(value)
+    return try bind(mut vm, this, at, i, Value.Words(text))
+}
+
+//@ org/sqlite/core/NativeDB.bind_blob(JI[B)I
+pub fn bind_blob(vm: mut Vm, this: Ref, at: i64, i: i32, value: Ref) -> i32 ! Thrown {
+    if value == NULL {
+        return try bind(mut vm, this, at, i, Value.Null)
+    }
+    let bytes = try byte_array(vm, value)
+    return try bind(mut vm, this, at, i, Value.Blob(bytes))
+}
+
+//@ org/sqlite/core/NativeDB.clear_bindings(J)I
+pub fn clear_bindings(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let s = mut d.value.statements.find(at) {
+            for p in mut s.params {
+                p = Value.Null
+            }
+            return SQLITE_OK
+        }
+    }
+    fail finalized(mut vm)
+}
+
+//@ org/sqlite/core/NativeDB.bind_parameter_count(J)I
+pub fn parameter_count(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            return i32.wrap(s.params.len())
+        }
+    }
+    fail finalized(mut vm)
+}
+
+// Columns, counted from 0. A row's are there from the step that came to it until the next one.
+
+//@ org/sqlite/core/NativeDB.column_count(J)I
+pub fn column_count(vm: mut Vm, this: Ref, at: i64) -> i32 ! Thrown {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            return i32.wrap(s.width)
+        }
+    }
+    fail finalized(mut vm)
+}
+
+//@ org/sqlite/core/NativeDB.column_name(JI)Ljava/lang/String;
+pub fn column_name(vm: mut Vm, this: Ref, at: i64, i: i32) -> Ref ! Thrown {
+    var name: String? = none
+    var is_there = false
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            is_there = true
+            if i >= 0 and usize.wrap(i) < s.names.len() {
+                name = some(s.names[usize.wrap(i)].copy())
+            }
+        }
+    }
+    if not is_there {
+        fail finalized(mut vm)
+    }
+    return if let n = name { vm.new_text(n) } else { NULL }
+}
+
+// Where a statement's columns come from, asked for once.
+fn origins(vm: mut Vm, this: Ref, at: i64) -> List<Origin> ! Thrown {
+    var is_there = false
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            is_there = true
+            if let known = s.origins {
+                return known.copy()
+            }
+        }
+    }
+    if not is_there {
+        fail finalized(mut vm)
+    }
+    let found = read_origins(try asked(mut vm, SqlAsk.Columns(u32.wrap(at))))
+    if let Sql(d) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let s = mut d.value.statements.find(at) {
+            s.origins = some(found.copy())
+        }
+    }
+    return found
+}
+
+/// The type the column was made with, or null for one that isn't straight from a table.
+//@ org/sqlite/core/NativeDB.column_decltype(JI)Ljava/lang/String;
+pub fn column_decltype(vm: mut Vm, this: Ref, at: i64, i: i32) -> Ref ! Thrown {
+    let all = try origins(mut vm, this, at)
+    if i < 0 or usize.wrap(i) >= all.len() or all[usize.wrap(i)].kind.is_empty() {
+        return NULL
+    }
+    return vm.new_text(all[usize.wrap(i)].kind.copy())
+}
+
+//@ org/sqlite/core/NativeDB.column_table_name(JI)Ljava/lang/String;
+pub fn column_table_name(vm: mut Vm, this: Ref, at: i64, i: i32) -> Ref ! Thrown {
+    let all = try origins(mut vm, this, at)
+    if i < 0 or usize.wrap(i) >= all.len() or all[usize.wrap(i)].table.is_empty() {
+        return NULL
+    }
+    return vm.new_text(all[usize.wrap(i)].table.copy())
+}
+
+/// Whether each column can't be null, is in the primary key, and counts up by itself.
+//@ org/sqlite/core/NativeDB.column_metadata(J)[[Z
+pub fn column_metadata(vm: mut Vm, this: Ref, at: i64) -> Ref ! Thrown {
+    let all = try origins(mut vm, this, at)
+    var each: List<Ref> = []
+    for o in all {
+        let is_so: List<bool> = [o.flags & 1 != 0, o.flags & 2 != 0, o.flags & 4 != 0]
+        each.push(vm.new_with(BOOLEAN_ARRAY, Data.Bytes(is_so.map(|on| if on { 1i8 } else { 0i8 }))))
+    }
+    return vm.new_array_of(BOOLEAN_ARRAYS, each)
+}
+
+//@ org/sqlite/core/NativeDB.column_type(JI)I
+pub fn column_type(vm: mut Vm, this: Ref, at: i64, i: i32) -> i32 ! Thrown {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            return s.kind(i)
+        }
+    }
+    fail finalized(mut vm)
+}
+
+//@ org/sqlite/core/NativeDB.column_text(JI)Ljava/lang/String;
+pub fn column_text(vm: mut Vm, this: Ref, at: i64, i: i32) -> Ref ! Thrown {
+    var text: String? = none
+    var is_there = false
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            is_there = true
+            text = s.text(i)
+        }
+    }
+    if not is_there {
+        fail finalized(mut vm)
+    }
+    return if let t = text { vm.new_text(t) } else { NULL }
+}
+
+//@ org/sqlite/core/NativeDB.column_blob(JI)[B
+pub fn column_blob(vm: mut Vm, this: Ref, at: i64, i: i32) -> Ref ! Thrown {
+    var blob: List<u8>? = none
+    var is_there = false
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            is_there = true
+            blob = s.blob(i)
+        }
+    }
+    if not is_there {
+        fail finalized(mut vm)
+    }
+    return if let b = blob { new_byte_array(mut vm, b) } else { NULL }
+}
+
+//@ org/sqlite/core/NativeDB.column_double(JI)D
+pub fn column_double(vm: mut Vm, this: Ref, at: i64, i: i32) -> f64 ! Thrown {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            return s.real(i)
+        }
+    }
+    fail finalized(mut vm)
+}
+
+//@ org/sqlite/core/NativeDB.column_long(JI)J
+pub fn column_long(vm: mut Vm, this: Ref, at: i64, i: i32) -> i64 ! Thrown {
+    if let Sql(d) = vm.objects[this.page()].value[this.slot()].data {
+        if let s = d.value.statements.find(at) {
+            return s.whole(i)
+        }
+    }
+    fail finalized(mut vm)
+}
+
+//@ org/sqlite/core/NativeDB.column_int(JI)I
+pub fn column_int(vm: mut Vm, this: Ref, at: i64, i: i32) -> i32 ! Thrown {
+    return i32.wrap(try column_long(mut vm, this, at, i))
+}

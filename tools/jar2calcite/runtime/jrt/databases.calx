@@ -1,0 +1,434 @@
+module jrt.databases
+
+import std.bytes.{f64_le, i32_le, i64_le, put_f64_le, put_i64_le, put_u32_le, u32_le}
+import std.text.utf8.{decode_lossy}
+
+// An open SQLite database as its driver's object has it: the server's number for it, what the last call
+// said, and its statements with the rows the server gave ahead. `jrt.sqlite` has the driver's methods,
+// and `src/plugin/sql_engine.calx` the server's side, with how its replies are laid out.
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ERROR: i32 = 1
+pub const SQLITE_RANGE: i32 = 25
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+// What a value is in a row, and among the parameters.
+const NULL_VALUE: u8 = 0
+const INTEGER: u8 = 1
+const REAL: u8 = 2
+const TEXT: u8 = 3
+const BLOB: u8 = 4
+
+/// A parameter's value.
+pub enum Value {
+    Null
+    Whole(i64)
+    Real(f64)
+    Words(String)
+    Blob(List<u8>)
+}
+
+/// What a call came to, with what it gives after the first 33 bytes.
+pub struct Reply {
+    pub code: i32
+    pub changes: i64
+    pub total: i64
+    pub words: String
+    pub bytes: List<u8>
+}
+
+const HEAD: usize = 33
+
+pub fn read_reply(from: own List<u8>) -> Reply {
+    var bytes = from
+    if bytes.len() < HEAD {
+        return Reply { code: SQLITE_ERROR, changes: 0, total: 0, words: "the server's answer was cut off", bytes: [] }
+    }
+    let said = usize(u32_le(bytes, 29)).min(bytes.len() - HEAD)
+    let end = bytes.len() - said
+    let words = decode_lossy(bytes, end, bytes.len())
+    bytes.truncate(end)
+    return Reply { code: i32_le(bytes, 0), changes: i64_le(bytes, 5), total: i64_le(bytes, 13), words: words, bytes: bytes }
+}
+
+impl Reply {
+    /// The number at this place in what it gives.
+    pub fn number(self, at: usize) -> u32 {
+        return if HEAD + at + 4 <= self.bytes.len() { u32_le(self.bytes, HEAD + at) } else { 0 }
+    }
+
+    pub fn large(self, at: usize) -> i64 {
+        return if HEAD + at + 8 <= self.bytes.len() { i64_le(self.bytes, HEAD + at) } else { 0 }
+    }
+}
+
+/// Where a column comes from: whether it can't be null (1), is in the primary key (2) and counts up by
+/// itself (4), the type it was made with, and its table.
+pub struct Origin {
+    pub flags: u8
+    pub kind: String
+    pub table: String
+}
+
+pub struct Statement {
+    pub params: List<Value>
+    pub names: List<String>
+    /// Where its columns come from, once that was asked for.
+    pub origins: List<Origin>? = none
+    /// Whether it has been stepped since it was made or reset.
+    pub started: bool = false
+    /// The last reply, with its rows, how many of those are left and where the next one starts.
+    rows: List<u8> = []
+    left: u32 = 0
+    next: usize = 0
+    /// How many columns they have, and where each value of the row it's at is.
+    pub width: usize = 0
+    places: List<u32> = []
+    /// What the server's statement came to after those rows, SQLite's words for it, and whether that's
+    /// still to be said, once they've been stepped to.
+    pub outcome: i32 = SQLITE_OK
+    pub words: String = ""
+    pub owes: bool = false
+}
+
+pub struct Database {
+    pub id: u32
+    pub changes: i64 = 0
+    pub total: i64 = 0
+    /// What `sqlite3_errmsg` would say: what was wrong with the last call that failed or did not.
+    pub words: String = "not an error"
+    pub statements: Map<i64, Statement> = Map()
+}
+
+/// What a step comes to: there's no such statement, it's this without asking, or the server has to be
+/// asked, with the parameters' values where the statement starts again.
+pub enum Next {
+    Gone
+    Is(i32)
+    Ask(List<u8>?)
+}
+
+impl Database {
+    /// Steps a statement on, as far as that can be done with what's here.
+    pub fn step(mut self, at: i64) -> Next {
+        var ended: (i32, String)? = none
+        if let s = mut self.statements.find(at) {
+            if s.has_row() {
+                s.go_on()
+                return Next.Is(SQLITE_ROW)
+            }
+            if not s.owes {
+                return Next.Ask(if s.started and s.outcome == SQLITE_ROW { none } else { some(s.values()) })
+            }
+            // The rows came with how it ended after them.
+            s.owes = false
+            ended = some((s.outcome, s.words.copy()))
+        }
+        let (code, words) = ended else return Next.Gone
+        self.words = words.copy()
+        return Next.Is(code)
+    }
+
+    /// Takes what the server's step came to.
+    pub fn stepped(mut self, at: i64, reply: own Reply) -> i32 {
+        let code = self.heard(reply)
+        let s = mut self.statements.find(at) else return code
+        return s.take(reply)
+    }
+
+    /// Has a statement go back to its start: whether the server's has something to give up, or none if
+    /// there's no such statement. One that ran to its end has nothing.
+    pub fn reset(mut self, at: i64) -> bool? {
+        let s = mut self.statements.find(at) else return none
+        let is_over = not s.started or s.outcome == SQLITE_DONE
+        s.forget()
+        return some(not is_over)
+    }
+
+    /// Gives a parameter, counted from 1, its value: SQLite's code for that, or none if there's no such
+    /// statement.
+    pub fn bind(mut self, at: i64, i: i32, value: own Value) -> i32? {
+        if let s = mut self.statements.find(at) {
+            if i >= 1 and usize.wrap(i) <= s.params.len() {
+                s.params[usize.wrap(i) - 1] = value
+                return some(SQLITE_OK)
+            }
+        } else {
+            return none
+        }
+        self.words = "column index out of range"
+        return some(SQLITE_RANGE)
+    }
+
+    /// About how much memory it takes.
+    pub fn size(self) -> usize {
+        var n: usize = 1024
+        for (_, s) in self.statements {
+            n += 1024 + s.rows.capacity()
+        }
+        return n
+    }
+
+    /// Takes what a call said about the whole connection, and gives its code.
+    pub fn heard(mut self, reply: Reply) -> i32 {
+        self.changes = reply.changes
+        self.total = reply.total
+        self.words = if reply.words.is_empty() { "not an error" } else { reply.words.copy() }
+        return reply.code
+    }
+}
+
+pub fn new_statement(reply: Reply) -> Statement {
+    var params: List<Value> = []
+    for _ in 0..reply.number(4) {
+        params.push(Value.Null)
+    }
+    var names: List<String> = []
+    var at = HEAD + 13
+    for _ in 0..reply.number(9) {
+        let size = usize(u32_le(reply.bytes, at))
+        names.push(decode_lossy(reply.bytes, at + 4, at + 4 + size))
+        at += 4 + size
+    }
+    return Statement { width: names.len(), params: params, names: names }
+}
+
+/// Where the columns of a statement come from, by the server's answer.
+pub fn read_origins(reply: Reply) -> List<Origin> {
+    var out: List<Origin> = []
+    var at = HEAD + 4
+    for _ in 0..reply.number(0) {
+        let flags = reply.bytes[at]
+        let kind_ends = at + 5 + usize(u32_le(reply.bytes, at + 1))
+        let end = kind_ends + 4 + usize(u32_le(reply.bytes, kind_ends))
+        out.push(Origin {
+            flags: flags,
+            kind: decode_lossy(reply.bytes, at + 5, kind_ends),
+            table: decode_lossy(reply.bytes, kind_ends + 4, end),
+        })
+        at = end
+    }
+    return out
+}
+
+impl Statement {
+    /// The parameters' values as the server takes them.
+    pub fn values(self) -> List<u8> {
+        var out: List<u8> = []
+        for p in self.params {
+            match p {
+                Null => out.push(NULL_VALUE),
+                Whole(n) => {
+                    out.push(INTEGER)
+                    put_i64_le(mut out, n)
+                },
+                Real(x) => {
+                    out.push(REAL)
+                    put_f64_le(mut out, x)
+                },
+                Words(text) => {
+                    out.push(TEXT)
+                    put_u32_le(mut out, u32.wrap(text.len()))
+                    out.extend(text.to_bytes())
+                },
+                Blob(bytes) => {
+                    out.push(BLOB)
+                    put_u32_le(mut out, u32.wrap(bytes.len()))
+                    out.extend(bytes)
+                },
+            }
+        }
+        return out
+    }
+
+    /// Whether there's a row that hasn't been stepped to yet.
+    pub fn has_row(self) -> bool {
+        return self.left > 0
+    }
+
+    /// Takes the rows a step gave, goes to the first and gives what the step came to.
+    pub fn take(mut self, reply: own Reply) -> i32 {
+        self.started = true
+        self.left = reply.number(4)
+        self.next = HEAD + 8
+        self.outcome = reply.code
+        self.owes = self.left > 0 and reply.code != SQLITE_ROW
+        self.words = if reply.words.is_empty() { "not an error" } else { reply.words.copy() }
+        if self.left == 0 {
+            self.places.clear()
+            return reply.code
+        }
+        self.width = usize(reply.number(0))
+        self.rows = reply.bytes
+        self.go_on()
+        return SQLITE_ROW
+    }
+
+    /// Goes to the next row.
+    pub fn go_on(mut self) {
+        self.left -= 1
+        self.places.clear()
+        var at = self.next
+        for _ in 0..self.width {
+            self.places.push(u32.wrap(at))
+            let kind = self.rows[at]
+            at += 1
+            if kind == INTEGER or kind == REAL {
+                at += 8
+            }
+            if kind >= REAL {
+                at += 4 + usize(u32_le(self.rows, at))
+            }
+        }
+        self.next = at
+    }
+
+    /// Forgets the rows, as after a reset.
+    pub fn forget(mut self) {
+        self.started = false
+        self.left = 0
+        self.rows = []
+        self.places.clear()
+        self.outcome = SQLITE_OK
+        self.owes = false
+    }
+
+    /// Forgets the rows that haven't been stepped to, where the server may have more.
+    pub fn forget_next(mut self) {
+        if self.outcome == SQLITE_ROW {
+            self.left = 0
+        }
+    }
+
+    fn place(self, column: i32) -> usize? {
+        return if column >= 0 and usize.wrap(column) < self.places.len() { some(usize(self.places[usize.wrap(column)])) } else { none }
+    }
+
+    // A text's or a blob's bytes, or those of the text SQLite has for a number with a point.
+    fn bytes_at(self, at: usize) -> List<u8> {
+        let from = if self.rows[at] == REAL { at + 9 } else { at + 1 }
+        return self.rows[from + 4..from + 4 + usize(u32_le(self.rows, from))].copy()
+    }
+
+    /// SQLite's number for what the value is: 1 for an integer, 2 for a number with a point, 3 for text, 4
+    /// for a blob and 5 for null.
+    pub fn kind(self, column: i32) -> i32 {
+        let at = self.place(column) else return 5
+        let kind = self.rows[at]
+        return if kind == NULL_VALUE { 5 } else { i32(kind) }
+    }
+
+    /// The value as bytes, as `sqlite3_column_blob` has it, or none for null.
+    pub fn blob(self, column: i32) -> List<u8>? {
+        let at = self.place(column) else return none
+        return match self.rows[at] {
+            NULL_VALUE => none,
+            INTEGER => some("{i64_le(self.rows, at + 1)}".to_bytes()),
+            _ => some(self.bytes_at(at)),
+        }
+    }
+
+    pub fn text(self, column: i32) -> String? {
+        let at = self.place(column) else return none
+        let kind = self.rows[at]
+        if kind == NULL_VALUE {
+            return none
+        }
+        if kind == INTEGER {
+            return some("{i64_le(self.rows, at + 1)}")
+        }
+        let from = if kind == REAL { at + 9 } else { at + 1 }
+        return some(decode_lossy(self.rows, from + 4, from + 4 + usize(u32_le(self.rows, from))))
+    }
+
+    pub fn whole(self, column: i32) -> i64 {
+        let at = self.place(column) else return 0
+        return match self.rows[at] {
+            NULL_VALUE => 0,
+            INTEGER => i64_le(self.rows, at + 1),
+            REAL => i64.saturate(f64_le(self.rows, at + 1)),
+            _ => leading_whole(self.bytes_at(at)),
+        }
+    }
+
+    pub fn real(self, column: i32) -> f64 {
+        let at = self.place(column) else return 0.0
+        return match self.rows[at] {
+            NULL_VALUE => 0.0,
+            INTEGER => f64.nearest(i64_le(self.rows, at + 1)),
+            REAL => f64_le(self.rows, at + 1),
+            _ => leading_real(self.bytes_at(at)),
+        }
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    return b == b' ' or (b >= 9 and b <= 13)
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= b'0' and b <= b'9'
+}
+
+// The number a text starts with, as SQLite takes it: 0 if it doesn't start with one, and the nearest
+// there is if it's too large.
+fn leading_whole(text: List<u8>) -> i64 {
+    var i: usize = 0
+    while i < text.len() and is_space(text[i]) {
+        i += 1
+    }
+    var minus = false
+    if i < text.len() and (text[i] == b'-' or text[i] == b'+') {
+        minus = text[i] == b'-'
+        i += 1
+    }
+    var n: i64 = 0
+    while i < text.len() and is_digit(text[i]) {
+        // Kept below 0, which has room for one more.
+        n = n.saturating_mul(10).saturating_sub(i64(text[i] - b'0'))
+        i += 1
+    }
+    return if minus { n } else { 0i64.saturating_sub(n) }
+}
+
+fn leading_real(text: List<u8>) -> f64 {
+    var i: usize = 0
+    while i < text.len() and is_space(text[i]) {
+        i += 1
+    }
+    let from = i
+    if i < text.len() and (text[i] == b'-' or text[i] == b'+') {
+        i += 1
+    }
+    var digits = 0
+    while i < text.len() and is_digit(text[i]) {
+        i += 1
+        digits += 1
+    }
+    if i < text.len() and text[i] == b'.' {
+        i += 1
+        while i < text.len() and is_digit(text[i]) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return 0.0
+    }
+    var end = i
+    if i < text.len() and (text[i] == b'e' or text[i] == b'E') {
+        i += 1
+        if i < text.len() and (text[i] == b'-' or text[i] == b'+') {
+            i += 1
+        }
+        if i < text.len() and is_digit(text[i]) {
+            while i < text.len() and is_digit(text[i]) {
+                i += 1
+            }
+            end = i
+        }
+    }
+    let number = String.from_utf8(text[from..end].copy()) ?? "0"
+    return f64.parse(number) ?? 0.0
+}
