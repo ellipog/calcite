@@ -214,7 +214,7 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 
 ### チャンク {#chunks}
 
-`chunk_load` と `chunk_unload` は、プラグインのブロックエンティティがあるチャンクでだけ届きます。`chunk_load` では、それぞれを `live_block_entity_read` で読み取ります。保存されないもの、つまり `live_signal_set` の信号と `live_block_boxes` の箱を設定し直してください。`chunk_unload` では、変わったものを書き出し、ブロックエンティティを忘れます。呼び出しの間は、チャンクのブロックをまだ読み書きできます。
+`chunk_load` と `chunk_unload` は、プラグインのブロックエンティティがあるチャンクでだけ届きます。`chunk_load` では、それぞれを `live_block_entity_read` で読み取ります。保存されないもの、つまり `live_signal_set` の信号と `live_block_boxes` の箱を設定し直してください。`chunk_unload` では、変わったものを書き出し、ブロックエンティティを忘れます。呼び出しの間、ブロックエンティティはまだ読み書きできますが、チャンクのブロックはすでに `not_found` を返します。
 
 チャンクより長い構造物や機械は、一部だけが読み込まれていることがあります。`live_block_get` と `live_blocks_read` は、完全には読み込まれていないチャンクに `not_found` を返します。それは空気ではありません。チャンクが読み込まれてから、もう一度確認してください。
 

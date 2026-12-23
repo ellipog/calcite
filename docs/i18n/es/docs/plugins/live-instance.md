@@ -214,7 +214,7 @@ No todos los chunks cargados hacen ticks. `live_chunk_state` da bits: 1 cargado 
 
 ### Chunks {#chunks}
 
-`chunk_load` y `chunk_unload` solo llegan para los chunks que tienen entidades de bloque del plugin. En `chunk_load`, lee cada una con `live_block_entity_read`. Vuelve a fijar lo que no se guarda: las señales de `live_signal_set` y las cajas de `live_block_boxes`. En `chunk_unload`, escribe lo que cambió y olvida las entidades de bloque. Durante la llamada, los bloques del chunk todavía se pueden leer y escribir.
+`chunk_load` y `chunk_unload` solo llegan para los chunks que tienen entidades de bloque del plugin. En `chunk_load`, lee cada una con `live_block_entity_read`. Vuelve a fijar lo que no se guarda: las señales de `live_signal_set` y las cajas de `live_block_boxes`. En `chunk_unload`, escribe lo que cambió y olvida las entidades de bloque. Durante la llamada, las entidades de bloque todavía se pueden leer y escribir, pero los bloques del chunk ya dan `not_found`.
 
 Una estructura o máquina más larga que un chunk puede estar cargada solo en parte. `live_block_get` y `live_blocks_read` dan `not_found` para un chunk que no está cargado por completo. Eso no es aire: vuelve a preguntar cuando se cargue el chunk.
 

@@ -214,7 +214,7 @@ Nem todo chunk carregado tem ticks. `live_chunk_state` dá bits: 1 totalmente ca
 
 ### Chunks {#chunks}
 
-`chunk_load` e `chunk_unload` só vêm para chunks que têm entidades de bloco do plugin. Em `chunk_load`, leia cada uma com `live_block_entity_read`. Defina de novo o que não é salvo: os sinais de `live_signal_set` e as caixas de `live_block_boxes`. Em `chunk_unload`, grave o que mudou e esqueça as entidades de bloco. Os blocos do chunk ainda podem ser lidos e gravados durante a chamada.
+`chunk_load` e `chunk_unload` só vêm para chunks que têm entidades de bloco do plugin. Em `chunk_load`, leia cada uma com `live_block_entity_read`. Defina de novo o que não é salvo: os sinais de `live_signal_set` e as caixas de `live_block_boxes`. Em `chunk_unload`, grave o que mudou e esqueça as entidades de bloco. Durante a chamada, as entidades de bloco ainda podem ser lidas e gravadas, mas os blocos do chunk já dão `not_found`.
 
 Uma estrutura ou máquina mais comprida que um chunk pode estar carregada só em parte. `live_block_get` e `live_blocks_read` dão `not_found` para um chunk que não está totalmente carregado. Isso não é ar: pergunte de novo quando o chunk carregar.
 

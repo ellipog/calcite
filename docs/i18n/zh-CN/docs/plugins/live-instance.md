@@ -214,7 +214,7 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 
 ### 区块 {#chunks}
 
-`chunk_load` 和 `chunk_unload` 只对含有插件方块实体的区块到来。在 `chunk_load` 时，用 `live_block_entity_read` 读取每一个。重新设置不会保存的内容：`live_signal_set` 的信号和 `live_block_boxes` 的盒子。在 `chunk_unload` 时，写出更改过的内容并丢弃这些方块实体。调用期间仍可读写该区块的方块。
+`chunk_load` 和 `chunk_unload` 只对含有插件方块实体的区块到来。在 `chunk_load` 时，用 `live_block_entity_read` 读取每一个。重新设置不会保存的内容：`live_signal_set` 的信号和 `live_block_boxes` 的盒子。在 `chunk_unload` 时，写出更改过的内容并丢弃这些方块实体。调用期间仍可读写这些方块实体，但该区块的方块已经返回 `not_found`。
 
 比一个区块更长的结构或机器可能只加载了一部分。对于没有完全加载的区块，`live_block_get` 和 `live_blocks_read` 返回 `not_found`。那不是空气：等区块加载后再查询。
 

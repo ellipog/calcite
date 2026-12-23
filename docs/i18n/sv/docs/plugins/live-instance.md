@@ -214,7 +214,7 @@ Inte varje laddad chunk tickar. `live_chunk_state` ger bitar: 1 helt laddad, 2 d
 
 ### Chunkar {#chunks}
 
-`chunk_load` och `chunk_unload` kommer bara för chunkar som har blockentiteter från pluginen. Läs var och en med `live_block_entity_read` vid `chunk_load`. Sätt det som inte sparas igen: signalerna från `live_signal_set` och lådorna från `live_block_boxes`. Skriv det som har ändrats och glöm blockentiteterna vid `chunk_unload`. Chunkens block kan fortfarande läsas och skrivas under anropet.
+`chunk_load` och `chunk_unload` kommer bara för chunkar som har blockentiteter från pluginen. Läs var och en med `live_block_entity_read` vid `chunk_load`. Sätt det som inte sparas igen: signalerna från `live_signal_set` och lådorna från `live_block_boxes`. Skriv det som har ändrats och glöm blockentiteterna vid `chunk_unload`. Under anropet kan blockentiteterna fortfarande läsas och skrivas, men chunkens block ger redan `not_found`.
 
 En struktur eller maskin som är längre än en chunk kan vara delvis laddad. `live_block_get` och `live_blocks_read` ger `not_found` för en chunk som inte är helt laddad. Det är inte luft: fråga igen när chunken laddas.
 

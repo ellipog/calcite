@@ -214,7 +214,7 @@ Not every chunk that's loaded ticks. `live_chunk_state` gives bits: 1 fully load
 
 ### Chunks
 
-`chunk_load` and `chunk_unload` come only for chunks that hold block entities of the plugin's. At `chunk_load`, read each with `live_block_entity_read`. Set again what isn't saved: the signals of `live_signal_set` and the boxes of `live_block_boxes`. At `chunk_unload`, write what changed and forget the block entities. The chunk's blocks can still be read and written during the call.
+`chunk_load` and `chunk_unload` come only for chunks that hold block entities of the plugin's. At `chunk_load`, read each with `live_block_entity_read`. Set again what isn't saved: the signals of `live_signal_set` and the boxes of `live_block_boxes`. At `chunk_unload`, write what changed and forget the block entities. During the call the block entities can still be read and written, but the chunk's blocks already give `not_found`.
 
 A structure or machine longer than a chunk can be loaded in part. `live_block_get` and `live_blocks_read` give `not_found` for a chunk that isn't fully loaded. That isn't air: ask again when the chunk loads.
 
