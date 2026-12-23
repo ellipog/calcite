@@ -351,9 +351,11 @@ fn add_media_pixels(db: Database) ! StoreError {
 
 // media_removals (CAL-2113): the listing images whose public file is still to be removed, by
 // SHA-256, each with when its removal is due and how often it has failed. Release bundles taken
-// down are in it too (CAL-2758), with `BUNDLE_EXT` as their type. No part of the format,
-// as media_pixels isn't. A store from before it kept no note of a removal that failed, so every
-// image taken down by then is owed one. All of them are due when a store opens.
+// down are in it too (CAL-2758), with `BUNDLE_EXT` as their type, and so are the parts files are
+// sent to a remote store in (CAL-2770), as `<sha256>.<ext>` with `PART` as their type. It isn't
+// part of the format, as media_pixels isn't. A store from before it kept no note of a removal
+// that failed, so every image taken down by then is owed one. All of them are due when a store
+// opens.
 fn add_media_removals(db: Database) ! StoreError {
     if try db.query_one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='media_removals'") != none {
         // Without it, they wait as long as they would have.
@@ -1587,7 +1589,11 @@ impl DirectoryStore {
                 WHERE sha256=? AND publication_order IS NULL AND entry IS NULL
                 "#, [Value.Text(entry), Value.Text(signer.key_id()), Value.Int(now), Value.Text(digest.copy())])
         }
-        if not stored { try self.public.take(digest.copy(), staged.copy()) }
+        if not stored {
+            try self.owe_part(digest.copy(), BUNDLE_EXT)
+            let clean = try self.public.take(digest.copy(), staged.copy())
+            self.part_sent(digest.copy(), BUNDLE_EXT, clean)
+        }
         _ = try self.db.execute("UPDATE reviews SET published=1 WHERE sha256=? AND published=0", [Value.Text(digest.copy())])
         // A publish that stopped after the blob was stored leaves its staged copy.
         if stored and waiting { try remove_file(staged) }
@@ -2772,6 +2778,8 @@ const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,s
 const LOOK_MAX: i64 = 200
 // The type media_removals has for a release bundle: its file's ending, as an image's is.
 const BUNDLE_EXT: str = "calcite"
+// The type it has for the part a file is sent to a remote store in.
+const PART: str = "part"
 // The most public files `remove_owed` removes in one go, as the store answers nothing meanwhile.
 const OWED_MAX: i64 = 10
 // The longest wait between two tries at a removal, in seconds.
@@ -3011,6 +3019,22 @@ impl DirectoryStore {
         _ = try self.db.execute("INSERT INTO media_removals(image,type) VALUES(?,?) ON CONFLICT(image) DO NOTHING", [Value.Text(digest.copy()), Value.Text(String(ext))])
     }
 
+    // Notes that the part the file `<digest>.<ext>` is about to be sent in is to be removed: an
+    // upload that fails, or that this process doesn't live to end, can leave it on the remote store.
+    fn owe_part(self, digest: String, ext: str) ! StoreError {
+        if self.public.sends_parts() {
+            _ = try self.db.execute("INSERT INTO media_removals(image,type) VALUES(?,?) ON CONFLICT(image) DO NOTHING", [Value.Text("{digest}.{ext}"), Value.Text(String(PART))])
+        }
+    }
+
+    // The note goes once the file is stored and its part is gone (`clean`). One that stays has the
+    // part looked for again, which is all it does.
+    fn part_sent(self, digest: String, ext: str, clean: bool) {
+        if clean and self.public.sends_parts() {
+            if let err(_) = self.db.execute("DELETE FROM media_removals WHERE image=?", [Value.Text("{digest}.{ext}")]) {}
+        }
+    }
+
     // The public file of `digest`, an image of this type or a release bundle, if it's at most
     // `PEEK_MAX` bytes.
     fn peek(self, digest: String, image: MediaType?) -> List<u8>? ! BlobError {
@@ -3022,7 +3046,7 @@ impl DirectoryStore {
 
     // Removes the public file of `digest` when that's owed, and the note of it once the file is
     // confirmed gone. While a row of the image is approved, only the note goes. False when the file
-    // is still there.
+    // is still there. With the name of a file sent in a part, the same for that part.
     fn remove_public(self, digest: String) -> bool ! StoreError {
         let key = [Value.Text(digest.copy())].to_list()
         let owed = try self.db.query_one("SELECT type,EXISTS (SELECT 1 FROM listing_media WHERE sha256=image AND state='approved') FROM media_removals WHERE image=?", key.copy()) else return true
@@ -3033,13 +3057,17 @@ impl DirectoryStore {
                 try self.public.remove_media(digest.copy(), ty)
             } else if ext == BUNDLE_EXT {
                 try self.public.remove(digest.copy())
-            } else {
+            } else if ext != PART {
                 fail StoreError.InvalidRecord
             }
             // A remote store may answer a DELETE before it does it.
-            let gone = match self.peek(digest, image) {
-                ok(found) => found == none,
-                err(e) => if occupied(e) { false } else { fail StoreError.Blobs(e) },
+            let gone = if ext == PART {
+                try self.public.remove_part(digest.copy())
+            } else {
+                match self.peek(digest, image) {
+                    ok(found) => found == none,
+                    err(e) => if occupied(e) { false } else { fail StoreError.Blobs(e) },
+                }
             }
             if not gone {
                 return false
@@ -3050,10 +3078,10 @@ impl DirectoryStore {
     }
 
     /// Tries again at `now` to remove the public files of images that no listing shows any more and
-    /// of releases taken down, up to `OWED_MAX` of those due. One that fails waits a minute after
-    /// its first failure, and longer after each one more, up to an hour. It stops at the first that
-    /// fails because of the storage, which would hold up each of the rest too, and all that are
-    /// owed wait with that one.
+    /// of releases taken down, and the parts that uploads left behind, up to `OWED_MAX` of those
+    /// due. One that fails waits a minute after its first failure, and longer after each one more,
+    /// up to an hour. It stops at the first that fails because of the storage, which would hold up
+    /// each of the rest too, and all that are owed wait with that one.
     pub fn remove_owed(self, now: i64) ! StoreError {
         var stuck = false
         // One due later than any wait was noted before the clock was set back.
@@ -3203,15 +3231,19 @@ impl DirectoryStore {
             // Owed until the catalog has the approval, so one that fails or is cut short leaves
             // no public file.
             try self.owe_removal(digest.copy(), row.ty.ext())
+            try self.owe_part(digest.copy(), row.ty.ext())
             // The public backend moves the file it takes, and other rows may still need the
             // staged one, so it gets a copy.
             let copy = "{staged}.{temp_suffix()}.take"
             try write_whole("{copy}.part", copy.copy(), bytes)
-            if let err(e) = self.public.take_media(digest.copy(), row.ty, copy.copy()) {
-                if let ok(some(Kind.File)) = kind(copy.copy()) {
-                    if let err(_) = remove_file(copy) {}
-                }
-                fail StoreError.Blobs(e)
+            match self.public.take_media(digest.copy(), row.ty, copy.copy()) {
+                ok(clean) => self.part_sent(digest.copy(), row.ty.ext(), clean),
+                err(e) => {
+                    if let ok(some(Kind.File)) = kind(copy.copy()) {
+                        if let err(_) = remove_file(copy) {}
+                    }
+                    fail StoreError.Blobs(e)
+                },
             }
         }
         try self.db.begin()

@@ -208,6 +208,9 @@ pub struct Settings {
     /// made before calls were charged CPU time, whose tape has no `CPU_MARK`, decides its calls
     /// as its recording did (CAL-1967).
     pub wall_clock: bool = false
+    /// Whether a WebAssembly plugin's calls all fail once a fault broke its instance: the replay of
+    /// a log whose tape has no `FRESH_MARK`, as they failed in its recording.
+    pub stay_broken: bool = false
     pub game_time: i64 = 0
     pub recovered_data: Shared<Map<String, List<u8>>>? = none
     /// What a hot restart's old server carried of the services, which they start from.
@@ -549,8 +552,8 @@ impl Plugin {
     // it has none to run on, which leaves them all to run in their turns. A library opened as
     // trusted, whether it's on the trusted list or a prebuilt one the settings let load, runs
     // outside the sandbox, so it has none, nor has a plugin where one can't be made. A WASM plugin
-    // whose own store a fault left unusable faults each call in its turn, so it has none either,
-    // and its lanes give their stores back till it has one again (CAL-2555).
+    // with no usable store of its own faults each call in its turn, so it has none either, and its
+    // lanes give their stores back till it has one again (CAL-2555).
     fn ready_ahead(mut self, n: usize) -> bool {
         let unusable = if let Backend.Wasm(wasm, _) = self.backend { not wasm.healthy() } else { false }
         if unusable {
@@ -3799,6 +3802,12 @@ pub struct PluginHost {
     pub entity_orders: List<EntityOrder> = []
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
+    /// Those of handlers of events in the middle of something, `keep_inventory`, given to the players
+    /// once that's over. A later write to the same slot takes the place of one here.
+    pub kept_inventory: List<InventoryChange> = []
+    /// The same of `effect_apply`, which no handler sees before they're given: what's consumed is read
+    /// as it was till its doses are all done.
+    pub dosed_inventory: List<InventoryChange> = []
     pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
     pub permission_tick: u64 = 0
     pub brew_policy_epoch: u64 = 0
@@ -4431,7 +4440,8 @@ impl PluginHost {
         if let (cached, ms) = c.compiled {
             self.notices.push(Notice.Compiled(id.copy(), cached, ms))
         }
-        let budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
+        var budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
+        budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
         // Only the selected owner takes an open heap. Release it before its guard
         // claims a slot, so the last slot always goes to the first ready plugin.
         var native: NativeLib? = none
@@ -4694,7 +4704,7 @@ impl PluginHost {
         // A fast machine burns several times the usual fuel in a millisecond, so a plugin that may be
         // slow has enough for its time to run out first (CAL-2839).
         if budgets.holds { rate = rate.saturating_mul(HOLD_FUEL) }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -6416,12 +6426,42 @@ impl PluginHost {
     fn take_inventory(mut self, changes: List<InventoryChange>) {
         var shown = if let all = self.bindings.inventories { all.value.copy() } else { List<PlayerItems>() }
         for c in changes {
+            if self.bindings.players != none and not shown.any(|p| p.player == c.player) {
+                if let p = self.bindings.items_of(c.player) { shown.push(p) }
+            }
             for p in mut shown {
                 if p.player == c.player and usize(c.slot) < p.slots.len() { p.slots[usize(c.slot)] = c.stack.copy() }
             }
             self.inventory_changes.push(c.copy())
+            if not self.kept_inventory.is_empty() {
+                self.kept_inventory = self.kept_inventory.filter(|k| k.player != c.player or k.slot != c.slot)
+            }
+            if not self.dosed_inventory.is_empty() {
+                self.dosed_inventory = self.dosed_inventory.filter(|k| k.player != c.player or k.slot != c.slot)
+            }
         }
         if self.bindings.inventories != none { self.bindings.inventories = some(Shared(shown)) }
+    }
+
+    /// Moves the inventory writes past the first `before`, of an event in the middle of something, to
+    /// `kept_inventory`, or to `dosed_inventory` where that's a dose.
+    pub fn keep_inventory(mut self, before: usize, dose: bool = false) {
+        for i in before..self.inventory_changes.len() {
+            let c = self.inventory_changes[i].copy()
+            if dose { self.dosed_inventory.push(c) } else { self.kept_inventory.push(c) }
+        }
+        while self.inventory_changes.len() > before { _ = self.inventory_changes.pop() }
+    }
+
+    /// The inventory writes of `player` that wait, in order, taken out, where any of them is of an
+    /// event in the middle of something; a dose's wait on.
+    pub fn take_kept_inventory(mut self, player: u64) -> List<InventoryChange> {
+        if not self.kept_inventory.any(|k| k.player == player) { return [] }
+        var taken = self.inventory_changes.filter(|c| c.player == player)
+        taken.extend(self.kept_inventory.filter(|k| k.player == player))
+        self.inventory_changes = self.inventory_changes.filter(|c| c.player != player)
+        self.kept_inventory = self.kept_inventory.filter(|k| k.player != player)
+        return taken
     }
 
     fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
@@ -7189,9 +7229,9 @@ impl PluginHost {
         var out = List<PluginRow>()
         for p in self.plugins {
             let m = p.guard.metrics()
-            // A WASM memory only grows, so its size is the most it has held too.
+            // A WASM plugin's is the most its memory has held, before a stop gave it a new one too.
             let heap: u64 = match p.backend {
-                Backend.Wasm(w, _) => w.memory_bytes(),
+                Backend.Wasm(w, _) => w.memory_peak(),
                 _ => u64(m.heap_peak),
             }
             out.push(PluginRow {
@@ -9133,6 +9173,11 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 if (f.fault == CLOCK_FUEL or f.fault == CLOCK_EPOCH) and stop == none { wasm.poison_global() }
             }
             host.end(load and out.fault == none and out.code() >= 0)
+            // A call cut short leaves its guest's memory half changed. The next one runs in a new
+            // instance, as a library's next call runs in a new heap, so the fault is only its own.
+            // A plugin that isn't staying gets none, nor does a service's answer, whose instance
+            // the router made for it alone.
+            if not load and not p.guard.disabled and not p.guard.query { wasm.renew() }
             if out.fault == none and out.code() >= 0 {
                 out.effects = effects
             } else {
@@ -9432,6 +9477,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     r.bad_mining_radius = policy.bad_mining_radius(id.copy())
     r.trusted = c.trusted
     r.budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
+    r.budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
     r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()
