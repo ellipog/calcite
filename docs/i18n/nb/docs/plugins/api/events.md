@@ -369,7 +369,7 @@ En spiller tar resultatet av en craftingoppskrift.
 
 ## entity_spawn
 
-En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke denne hendelsen ennå.
+En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den ikke inn, og det samme skjer om du fjerner den. En håndterer kan lese og endre den gjennom håndtaket som enhver annen entitet, og ingen ser den før alle er ferdige. Utløses ikke for det som er lagret eller generert med en chunk eller en spiller, det som kommer fra en annen dimensjon, eller det en plugin spawner midt i sitt eget kall.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -379,6 +379,10 @@ En entitet skal spawne. Avbryter du, spawner den ikke. Serveren utløser ikke de
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
+| `why` | `str` | nei | Hvorfor den spawner, mer nøyaktig enn `reason`: et ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` for en plugins, eller `default` når ingen av dem passer. Det kan komme flere. Sendes av verter fra 1.21. Valgfritt. |
+| `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Sendes av verter fra 1.21. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Sendes av verter fra 1.21. Valgfritt. |
+| `at` | `vec3` | nei | Hvor den kommer. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_remove
 
@@ -483,7 +487,7 @@ Et prosjektil er i ferd med å treffe en entitet eller en blokk. Avbryter du et 
 
 ## explosion
 
-En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes alt, også lyden. En håndterer kan ta blokker ut av `blocks`; de den legger til, ignoreres. Endres `power`, regnes blokkene ut på nytt, og `blocks` ignoreres. `world_guards_set` holder eksplosjoner unna et sted uten et kall.
+En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes alt, også lyden. En creeper som får eksplosjonen sin avbrutt, blir stående og er ikke tent lenger. En håndterer kan ta blokker ut av `blocks`; de den legger til, ignoreres. Endres `power`, regnes blokkene ut på nytt, og `blocks` ignoreres. `world_guards_set` holder eksplosjoner unna et sted uten et kall.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -499,6 +503,8 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 | `cause` | `i32` | nei | Hva slags eksplosjon det er, med årsaksnumrene til `world_guards_set`: 4 for TNT, 5 for creeper, 6 for ildkule, 7 for wither og 8 for alle andre. Sendes av verter fra 1.11. Valgfritt. |
 | `source` | `str` | nei | Typen til entiteten som eksploderte, for eksempel `minecraft:tnt`, eller tom uten noen, som med en seng. Sendes av verter fra 1.11. Valgfritt. |
 | `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.11. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.21. Valgfritt. |
+| `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_target
 
@@ -1238,6 +1244,138 @@ Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett år
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `old_level` | `i32` | nei | Det forrige nivået. |
 | `new_level` | `i32` | nei | Nivået nå. |
+
+## explosion_blocks
+
+En eksplosjon har skadet og skjøvet det den nådde, og skal til å ødelegge blokker. Avbryter du, blir de stående, og eksplosjonen verken ses eller høres. Vil du stoppe hele, avbryt `explosion`, som kommer før noen blir skadet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 80 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `center` | `vec3` | nei | Midtpunktet. |
+| `power` | `f32` | nei | Styrken. |
+| `blocks` | `list:block_pos` | ja | Blokkene den ødelegger, uten luft. En håndterer kan ta noen ut og legge andre til. |
+| `effect` | `str` | nei | Hva den gjør med dem: `destroy`, `destroy_with_decay`, der noe av det de slipper går tapt, eller `trigger`, slik en vindladning åpner dører. |
+| `yield` | `f32` | ja | Hvor mye av det blokkene slipper som blir igjen, fra 0 for ingenting til 1 for alt. Med `destroy_with_decay` er det 1 delt på styrken. Et endelig tall på minst 0. |
+| `source` | `str` | nei | Typen til entiteten som eksploderte, eller tom uten noen. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Valgfritt. |
+| `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Valgfritt. |
+| `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Valgfritt. |
+
+## entity_change_block
+
+En entitet som ikke er en spiller, skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob tråkker ned åkerjord, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 81 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `from` | `u32` | nei | Tilstanden den har nå. |
+| `state` | `u32` | nei | Tilstanden den får. |
+
+## entity_shoot
+
+En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_spawn` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 82 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Den som skyter. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Det som skytes. Det kan leses og endres som enhver annen entitet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `weapon` | `item` | nei | Buen eller armbrøsten. |
+| `ammo` | `item` | nei | Det den skyter med. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder våpenet. |
+| `force` | `f32` | nei | Hvor langt buen ble spent, fra 0 til 1, eller en tredel av farten en armbrøst eller en mob skyter med. |
+
+## player_toggle
+
+En spiller skal til å begynne eller slutte å snike, sprinte, fly, glidefly eller svømme, slik klienten eller bevegelsen deres sier. Avbryter du, blir de som de er, og klienten får beskjed.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 83 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `what` | `str` | nei | `sneak`, `sprint`, `fly`, `glide` eller `swim`. |
+| `on` | `bool` | nei | Om de begynner. |
+
+## player_food
+
+Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller har en metningseffekt. Avbryter du, blir mat og metning som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 84 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `food` | `i32` | ja | Hvor mye mat de har etterpå. En endret verdi holdes mellom 0 og 20. |
+| `item` | `item` | nei | Det de spiser. Valgfritt. |
+| `why` | `str` | nei | `eat`, `hunger` eller `effect`. |
+
+## player_fish
+
+En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, kommer kroken ikke inn i verdenen, og avbryter du resten, blir kroken der den er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 86 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `hook` | [`handle:entity`](README.md#handles) | nei | Kroken. |
+| `state` | `str` | nei | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground` eller `reel_in`. |
+| `caught` | [`handle:entity`](README.md#handles) | nei | Entiteten de drar inn, eller gjenstanden de fikk, som ikke er i verdenen ennå og kan endres. Valgfritt. |
+| `xp` | `i32` | ja | Erfaringen en fangst gir. Ikke under 0. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder stangen. |
+
+## entity_shear
+
+En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 87 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `item` | `item` | nei | Saksen. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
+
+## player_bed
+
+En spiller skal til å legge seg i en seng, eller går ut av en. Avbryter du det første, blir de stående. Det andre kan ikke avbrytes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 88 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Sengen. |
+| `what` | `str` | nei | `enter` eller `leave`. |
+| `result` | `str` | nei | Om de får sove: `ok`, `not_possible_now`, `not_safe`, `too_far_away` eller `obstructed`. Bare `ok` spør: de andre er allerede avvist. |
 
 ## client_payload
 

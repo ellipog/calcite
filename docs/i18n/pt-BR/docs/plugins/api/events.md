@@ -369,7 +369,7 @@ Um jogador está retirando o resultado de uma fabricação.
 
 ## entity_spawn
 
-Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servidor ainda não dispara este evento.
+Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e removê-la também. Um handler pode lê-la e mudá-la pelo identificador como qualquer outra entidade, e ninguém a vê até que todos tenham rodado. Não dispara para o que é salvo ou gerado com um chunk ou um jogador, para o que vem de outra dimensão nem para o que um plugin faz surgir no meio da própria chamada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -379,6 +379,10 @@ Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servido
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
+| `why` | `str` | não | Por que ela surge, com mais detalhes que `reason`: uma palavra como `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` para a de um plugin, ou `default` quando não é nenhuma delas. Podem surgir outras. Enviado por hosts a partir da 1.21. Opcional. |
+| `kind` | `str` | não | O tipo dela, como `minecraft:zombie`. Enviado por hosts a partir da 1.21. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dela. Enviado por hosts a partir da 1.21. Opcional. |
+| `at` | `vec3` | não | Onde ela surge. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_remove
 
@@ -483,7 +487,7 @@ Um projétil vai atingir uma entidade ou um bloco. Cancelar o impacto em uma ent
 
 ## explosion
 
-Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede tudo, inclusive o som. Um handler pode tirar blocos de `blocks`; os que adicionar são ignorados. Mudar `power` recalcula os blocos, e então `blocks` é ignorado. Para manter explosões fora de um lugar, `world_guards_set` faz isso sem uma chamada.
+Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede tudo, inclusive o som. Um creeper cuja explosão é cancelada fica, apagado. Um handler pode tirar blocos de `blocks`; os que adicionar são ignorados. Mudar `power` recalcula os blocos, e então `blocks` é ignorado. Para manter explosões fora de um lugar, `world_guards_set` faz isso sem uma chamada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -499,6 +503,8 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 | `cause` | `i32` | não | O tipo de explosão, com os números de causa de `world_guards_set`: 4 para TNT, 5 para creeper, 6 para bola de fogo, 7 para o wither e 8 para qualquer outra. Enviado por hosts a partir da 1.11. Opcional. |
 | `source` | `str` | não | O tipo da entidade que explodiu, como `minecraft:tnt`, ou vazio se não houver, como numa cama. Enviado por hosts a partir da 1.11. Opcional. |
 | `actor` | `nbt` | não | Quem a provocou, como um composto com o `uuid` em quatro inteiros, quando o servidor sabe. Enviado por hosts a partir da 1.11. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que explodiu, se ainda estiver no mundo. TNT acesa e cristais do End já não estão nesse momento. Enviado por hosts a partir da 1.21. Opcional. |
+| `uuid` | `str` | não | O UUID da entidade que explodiu, presente ou não, quando o servidor sabe. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_target
 
@@ -1238,6 +1244,138 @@ O nível de um jogador não é mais o último que os plugins conheciam, seja qua
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `old_level` | `i32` | não | O nível anterior. |
 | `new_level` | `i32` | não | O nível atual. |
+
+## explosion_blocks
+
+Uma explosão feriu e empurrou o que alcançou e está prestes a quebrar blocos. Cancelar mantém os blocos, e a explosão não é vista nem ouvida. Para impedir tudo, cancele `explosion`, que vem antes de alguém se ferir.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 80 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `center` | `vec3` | não | Seu centro. |
+| `power` | `f32` | não | Sua potência. |
+| `blocks` | `list:block_pos` | sim | Os blocos que ela quebra, sem ar. Um handler pode tirar alguns e colocar outros. |
+| `effect` | `str` | não | O que ela faz com eles: `destroy`, `destroy_with_decay`, em que parte do que eles soltam se perde, ou `trigger`, como uma carga de vento que abre portas. |
+| `yield` | `f32` | sim | Quanto do que os blocos soltam é mantido, de 0 para nada a 1 para tudo. Com `destroy_with_decay` é 1 dividido pela potência. Finito e no mínimo 0. |
+| `source` | `str` | não | O tipo da entidade que explodiu, ou vazio se não houver. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que explodiu, se ainda estiver no mundo. Opcional. |
+| `uuid` | `str` | não | O UUID da entidade que explodiu, presente ou não, quando o servidor sabe. Opcional. |
+| `actor` | `nbt` | não | Quem a provocou, como um composto com o `uuid` em quatro inteiros, quando o servidor sabe. Opcional. |
+
+## entity_change_block
+
+Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura pisoteia terra arada, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 81 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `from` | `u32` | não | O estado dele agora. |
+| `state` | `u32` | não | O estado que ele recebe. |
+
+## entity_shoot
+
+Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 82 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | Quem atira. |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O que é atirado. Pode ser lido e mudado como qualquer outra entidade. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `weapon` | `item` | não | O arco ou a besta. |
+| `ammo` | `item` | não | O que ele atira. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura a arma. |
+| `force` | `f32` | não | Quanto o arco foi puxado, de 0 a 1, ou um terço da velocidade com que uma besta ou uma criatura atira. |
+
+## player_toggle
+
+Um jogador está prestes a começar ou parar de se agachar, correr, voar, planar ou nadar, conforme o cliente ou o movimento dele. Cancelar o deixa como está, e o cliente é avisado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 83 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `what` | `str` | não | `sneak`, `sprint`, `fly`, `glide` ou `swim`. |
+| `on` | `bool` | não | Se ele começa. |
+
+## player_food
+
+A comida de um jogador está prestes a mudar porque ele come, fica com fome ou tem um efeito de saturação. Cancelar deixa a comida e a saturação como estão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 84 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `food` | `i32` | sim | A comida dele depois. Um valor mudado fica entre 0 e 20. |
+| `item` | `item` | não | O que ele come. Opcional. |
+| `why` | `str` | não | `eat`, `hunger` ou `effect`. |
+
+## player_fish
+
+Um jogador lança uma vara de pescar ou a recolhe. Cancelar um lançamento impede que o anzol entre no mundo, e cancelar o resto deixa o anzol onde está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 86 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground` ou `reel_in`. |
+| `caught` | [`handle:entity`](README.md#handles) | não | A entidade que ele puxa, ou o item que pescou, que ainda não está no mundo e pode ser mudado. Opcional. |
+| `xp` | `i32` | sim | A experiência que uma captura dá. Não menos que 0. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura a vara. |
+
+## entity_shear
+
+Um jogador está prestes a tosquiar uma criatura. Cancelar deixa a criatura e a tesoura como estão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 87 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `item` | `item` | não | A tesoura. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
+
+## player_bed
+
+Um jogador está prestes a se deitar em uma cama ou sai de uma. Cancelar o primeiro o mantém de pé. O segundo não pode ser cancelado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 88 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A cama. |
+| `what` | `str` | não | `enter` ou `leave`. |
+| `result` | `str` | não | Se ele dormiria: `ok`, `not_possible_now`, `not_safe`, `too_far_away` ou `obstructed`. Só `ok` pergunta: os outros já foram recusados. |
 
 ## client_payload
 

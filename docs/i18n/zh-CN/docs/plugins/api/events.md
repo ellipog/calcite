@@ -369,7 +369,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_spawn
 
-实体即将生成。取消会阻止生成。服务器目前还不会触发此事件。
+实体即将进入它的世界。取消会将它挡在外面，移除它也一样。处理函数可以像对其他实体一样，通过句柄读取和更改它；在所有处理函数运行完之前，谁也看不到它。随区块或玩家保存或生成的实体、来自其他维度的实体，以及插件在自己的调用途中生成的实体，都不会触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -379,6 +379,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
+| `why` | `str` | 否 | 生成的原因，比 `reason` 更详细：例如 `natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`，插件生成的为 `custom`，都不是时为 `default`。以后可能增加。1.21 起的宿主会发送。 可选。 |
+| `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。1.21 起的宿主会发送。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。1.21 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 否 | 它出现的位置。1.21 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -483,7 +487,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## explosion
 
-爆炸即将破坏方块并对实体造成伤害。取消会阻止整个爆炸，包括声音。处理函数可以从 `blocks` 中移除方块；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。若要让某处免受爆炸影响，`world_guards_set` 无需调用插件即可做到。
+爆炸即将破坏方块并对实体造成伤害。取消会阻止整个爆炸，包括声音。爆炸被取消的苦力怕会留下，并恢复为未点燃的状态。处理函数可以从 `blocks` 中移除方块；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。若要让某处免受爆炸影响，`world_guards_set` 无需调用插件即可做到。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -499,6 +503,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `cause` | `i32` | 否 | 爆炸的种类，使用 `world_guards_set` 的原因编号：4 为 TNT，5 为苦力怕，6 为火球，7 为凋灵，8 为其他。1.11 起的宿主会发送。 可选。 |
 | `source` | `str` | 否 | 爆炸实体的类型，例如 `minecraft:tnt`；没有实体时为空，例如床。1.11 起的宿主会发送。 可选。 |
 | `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。1.11 起的宿主会发送。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。点燃的 TNT 和末地水晶此时已经消失。1.21 起的宿主会发送。 可选。 |
+| `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。1.21 起的宿主会发送。 可选。 |
 
 ## entity_target
 
@@ -1238,6 +1244,138 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `old_level` | `i32` | 否 | 之前的等级。 |
 | `new_level` | `i32` | 否 | 现在的等级。 |
+
+## explosion_blocks
+
+爆炸已经伤害并推开了波及的实体，即将破坏方块。取消会保留方块，爆炸也不会被看到或听到。若要阻止整个爆炸，请取消 `explosion`，它在任何实体受伤之前触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 80 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `center` | `vec3` | 否 | 中心位置。 |
+| `power` | `f32` | 否 | 威力。 |
+| `blocks` | `list:block_pos` | 是 | 它破坏的方块，不含空气。处理函数可以移除一些，也可以加入其他方块。 |
+| `effect` | `str` | 否 | 对方块的作用：`destroy`、`destroy_with_decay`（部分掉落物会损失），或 `trigger`（例如风弹打开门）。 |
+| `yield` | `f32` | 是 | 方块掉落物保留的比例，0 为全部损失，1 为全部保留。`destroy_with_decay` 时为 1 除以威力。须为不小于 0 的有限值。 |
+| `source` | `str` | 否 | 爆炸实体的类型；没有实体时为空。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。 可选。 |
+| `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。 可选。 |
+| `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## entity_change_block
+
+玩家以外的实体即将改变方块：末影人拿起或放下方块，下落的方块落定，绵羊吃草，僵尸破门，生物踩坏耕地，劫掠兽或凋灵破坏挡路的方块，或者船撞坏睡莲。取消会让方块保持原样。被拒绝的下落方块会消失，且不掉落任何东西。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 81 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `from` | `u32` | 否 | 它现在的状态。 |
+| `state` | `u32` | 否 | 它将变成的状态。 |
+
+## entity_shoot
+
+玩家或生物即将用弓或弩射击。在所射之物的 `entity_spawn` 之前触发。取消后弹射物不会进入世界，但弹药仍会消耗。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 82 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 射击者。 |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 射出之物，可以像其他实体一样读取和更改。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `weapon` | `item` | 否 | 弓或弩。 |
+| `ammo` | `item` | 否 | 使用的弹药。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 持武器的手。 |
+| `force` | `f32` | 否 | 弓拉开的程度，从 0 到 1；弩或生物射击时，为射速的三分之一。 |
+
+## player_toggle
+
+玩家即将开始或停止潜行、疾跑、飞行、滑翔或游泳，依据其客户端或移动而定。取消会让玩家保持原样，并告知其客户端。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 83 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `what` | `str` | 否 | `sneak`、`sprint`、`fly`、`glide` 或 `swim`。 |
+| `on` | `bool` | 否 | 是否为开始。 |
+
+## player_food
+
+玩家的饥饿值即将因进食、饥饿或饱和效果而改变。取消会让饥饿值和饱和度保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 84 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `food` | `i32` | 是 | 改变后的饥饿值。更改后的值会限制在 0 到 20 之间。 |
+| `item` | `item` | 否 | 玩家吃的东西。 可选。 |
+| `why` | `str` | 否 | `eat`、`hunger` 或 `effect`。 |
+
+## player_fish
+
+玩家抛出或收回钓鱼竿。取消抛竿后浮漂不会进入世界；取消其他情况会让浮漂留在原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 86 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 浮漂。 |
+| `state` | `str` | 否 | 抛竿时为 `fishing`，其他为 `caught_fish`、`caught_entity`、`in_ground` 或 `reel_in`。 |
+| `caught` | [`handle:entity`](README.md#handles) | 否 | 玩家拉过来的实体，或钓到的物品；物品尚未进入世界，可以更改。 可选。 |
+| `xp` | `i32` | 是 | 钓获给予的经验。不小于 0。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 持钓鱼竿的手。 |
+
+## entity_shear
+
+玩家即将对生物使用剪刀。取消会让生物和剪刀保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 87 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `item` | `item` | 否 | 剪刀。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 持剪刀的手。 |
+
+## player_bed
+
+玩家即将躺到床上，或正从床上起来。取消前者会让玩家保持起身状态。后者不能取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 88 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 床。 |
+| `what` | `str` | 否 | `enter` 或 `leave`。 |
+| `result` | `str` | 否 | 是否能入睡：`ok`、`not_possible_now`、`not_safe`、`too_far_away` 或 `obstructed`。只有 `ok` 会询问，其他的已经被拒绝。 |
 
 ## client_payload
 
