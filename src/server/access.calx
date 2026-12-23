@@ -30,7 +30,6 @@ import java.uuid.{Uuid, hex_digit}
 import json.gson.{pretty}
 import json.strict.{Unread, lenient_value}
 import json.tree.{Json, Member, get}
-import nbt.snbt.{from_units, units_of}
 import server.log.{Entry}
 import server.text_filter.{gson_class, gson_type}
 import std.fs.{FsError, is_dir, is_file, list, make_dir_all, read, rename, write}
@@ -1335,7 +1334,8 @@ pub fn string_of(o: List<Member>, key: str) -> String? {
 /// field's end carries into the next, as the 32nd of a month is the 1st of the next, and what
 /// follows the zone is ignored. The zone is an offset, `+HHMM` or `-HHMM`, or `GMT` with or
 /// without one, as `+H:MM` or `+HH:MM`, or `UTC`, in any case; zones by name, such as `CET`,
-/// aren't read.
+/// aren't read. Spaces and tabs may come before a number or the zone, but then `GMT` is a name as
+/// `UTC` is, and an offset after it is ignored.
 pub fn parse_date(text: String) -> i64? {
     var at: usize = 0
     skip_space_tab(text, mut at)
@@ -1368,8 +1368,10 @@ pub fn parse_date(text: String) -> i64? {
     if not expect(text, mut at, 32) {
         return none
     }
+    let zone_from = at
     skip_space_tab(text, mut at)
-    let offset = zone_offset(text, mut at) else return none
+    let gap = at > zone_from
+    let offset = zone_offset(text, mut at, gap) else return none
     // The month carries into the year, then the day counts on from the month's first.
     let months = year * 12 + month - 1
     let days = civil_days(months.floor_div(12), months.floor_mod(12) + 1) + day - 1
@@ -1377,7 +1379,7 @@ pub fn parse_date(text: String) -> i64? {
     return some(seconds * 1000)
 }
 
-// Steps `at` past ASCII spaces and tabs, which `SimpleDateFormat` takes before a number.
+// Steps `at` past ASCII spaces and tabs, which `SimpleDateFormat` takes before a number or a zone.
 fn skip_space_tab(text: String, at: mut usize) {
     while at < text.len() {
         let b = text.byte_at(at)
@@ -1416,8 +1418,10 @@ fn expect(text: String, at: mut usize, b: u8) -> bool {
 }
 
 // A zone's offset from UTC in seconds: `+0100`, `GMT` with an optional `+H:MM` or `+HH:MM`,
-// or `UTC`, which ignores what follows, as `SimpleDateFormat` reads them.
-fn zone_offset(text: String, at: mut usize) -> i64? {
+// or `UTC`, which ignores what follows, as `SimpleDateFormat` reads them. With a `gap` before it,
+// `GMT` ignores what follows too: `subParse` looks for `GMT` and its offset where the gap starts,
+// and only for a zone's name past it.
+fn zone_offset(text: String, at: mut usize, gap: bool) -> i64? {
     if starts_with_ci(text, at, 117, 116, 99) {
         return some(0)
     }
@@ -1446,7 +1450,7 @@ fn zone_offset(text: String, at: mut usize) -> i64? {
         return some(if sign == 45 { -s } else { s })
     }
     at += 3
-    if at >= text.len() {
+    if gap or at >= text.len() {
         return some(0)
     }
     let sign = text.byte_at(at)
@@ -1875,55 +1879,45 @@ fn file_named(names: List<String>, name: String) -> String? {
     return none
 }
 
-// Java's `String.equalsIgnoreCase`: a UTF-16 unit at a time, matching two that are equal or
-// equal once each is folded as `fold_unit` folds it.
+// Java's `String.equalsIgnoreCase`: as many UTF-16 units each, and each letter the same once
+// both are folded as `fold` folds them.
 fn same_ignoring_case(a: String, b: String) -> bool {
     if a.utf16_len() != b.utf16_len() {
         return false
     }
-    let ua = units_of(a)
-    let ub = units_of(b)
-    for i in 0..ua.len() {
-        if fold_unit(ua[i]) != fold_unit(ub[i]) {
-            return false
-        }
-    }
-    return true
+    return folded(a) == folded(b)
 }
 
-// A UTF-16 unit folded as Java's `equalsIgnoreCase` matches: its upper case, then the lower
-// case of that, one unit where both are one. A unit whose upper or lower case expands stays
-// itself as ß does, since `equalsIgnoreCase` compares one unit at a time.
-fn fold_unit(u: char) -> u32 {
-    let v = u32(u)
-    if v < 0x80 {
-        return if v >= 0x41 and v <= 0x5A { v + 32 } else { v }
+// Each letter of `text` folded.
+fn folded(text: String) -> List<rune> {
+    var out = List<rune>()
+    for r in text.runes() {
+        out.push(fold(r))
     }
-    if v >= 0xD800 and v <= 0xDFFF {
-        return v
+    return out
+}
+
+// A letter as Java's `equalsIgnoreCase` compares it: the lower case of its upper case, each one
+// letter for one. A letter whose upper case is longer, as `ß`'s is, keeps its own, and `İ`, whose
+// lower case is longer, is an `i`, as `Character.toLowerCase` has it.
+fn fold(r: rune) -> rune {
+    let upper = only_letter("{r}".to_upper_root()) ?? r
+    if upper == 'İ' {
+        return 'i'
     }
-    var one_units = List<char>()
-    one_units.push(u)
-    let one = from_units(one_units, 0, 1)
-    let upper = units_of(one.to_upper_root())
-    if upper.len() == 1 {
-        var up_units = List<char>()
-        up_units.push(upper[0])
-        let up = from_units(up_units, 0, 1)
-        let lower = units_of(up.to_lower_root())
-        if lower.len() == 1 {
-            return u32(lower[0])
+    return only_letter("{upper}".to_lower_root()) ?? r
+}
+
+// The letter `text` is, or `none` where it's more than one.
+fn only_letter(text: String) -> rune? {
+    var found: rune? = none
+    for r in text.runes() {
+        if found != none {
+            return none
         }
-        if v == 0x130 {
-            return 0x69
-        }
-        return v
+        found = some(r)
     }
-    let lower = units_of(one.to_lower_root())
-    if lower.len() == 1 {
-        return u32(lower[0])
-    }
-    return v
+    return found
 }
 
 // `movePlayerFile`: `old`'s `from.dat` moved to `folder`'s `to.dat`, the folder made where it
