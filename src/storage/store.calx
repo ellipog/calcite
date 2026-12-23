@@ -263,7 +263,20 @@ pub struct JournalWrite {
     pub revision: JournalRevision
     pub provider: ProviderRevision? = none
     pub sections: SectionEntry? = none
+    // A chunk's sections as `SectionEntry.encode` writes them. Without `sections` they're a chunk's
+    // first save: all of it, at revision 1.
     pub section_bytes: List<u8>? = none
+}
+
+impl JournalWrite {
+    pub fn by_section(self) -> bool { return self.sections != none or self.section_bytes != none }
+
+    /// A chunk's sections, read from their bytes where there's only those, or none for whole NBT.
+    pub fn section_entry(self) -> SectionEntry? ! String {
+        if let entry = self.sections { return some(entry.copy()) }
+        if let bytes = self.section_bytes { return some(try decode_section_entry(bytes.copy(), true)) }
+        return none
+    }
 }
 
 pub struct ProviderRevision {
@@ -313,7 +326,7 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
     match read {
         RevisionRead.Absent => if revision.base == none { return true },
         RevisionRead.Found(current, nbt) => {
-            if write.sections != none { fail "the store did not negotiate section revisions" }
+            if write.by_section() { fail "the store did not negotiate section revisions" }
             if current == revision.next {
                 if nbt != write.nbt { fail OTHER_NBT }
                 return false
@@ -321,7 +334,7 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
             if revision.base == some(current) { return true }
         },
         RevisionRead.Sections(current, state) => {
-            let entry = write.sections else fail "the journal requires whole-NBT revisions"
+            let entry = (try write.section_entry()) else fail "the journal requires whole-NBT revisions"
             if current == revision.next {
                 if not entry.matches(state) { fail OTHER_SECTIONS }
                 return false
@@ -346,7 +359,7 @@ pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! 
         for i in 0..chain.len() {
             let revision = chain[i].provider else fail "missing provider revision"
             if revision.next == current {
-                if chain[i].sections != none { fail "the store did not negotiate section revisions" }
+                if chain[i].by_section() { fail "the store did not negotiate section revisions" }
                 if nbt != chain[i].nbt { fail OTHER_NBT }
                 return i + 1
             }
@@ -355,7 +368,7 @@ pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! 
     if let RevisionRead.Sections(current, state) = read {
         for i in 0..chain.len() {
             if chain[i].provider!.next == current {
-                let entry = chain[i].sections else fail "the journal requires whole-NBT revisions"
+                let entry = (try chain[i].section_entry()) else fail "the journal requires whole-NBT revisions"
                 if not entry.matches(state) { fail OTHER_SECTIONS }
                 return i + 1
             }
@@ -553,6 +566,16 @@ pub enum Prepared {
     /// It's lost, as the store's lines say.
     Dropped
     /// It can't be saved, and why.
+    Failed(String)
+}
+
+// What a save builds on.
+enum Base {
+    // The record's newest revision, none for its first save, and the sections that has where they're known.
+    At([u8; 16]?, SectionState?)
+    // The provider won't say, and it isn't known.
+    Unknown
+    // Why it can't be saved.
     Failed(String)
 }
 
@@ -948,7 +971,15 @@ impl Repair {
         var entries = List<SectionEntry>()
         for write in chain {
             revisions.push(some(write.provider!.next))
-            if let entry = write.sections { entries.push(entry.copy()) }
+            match write.section_entry() {
+                ok(some(entry)) => entries.push(entry),
+                ok(none) => {},
+                // The journal still has them all, for the next start.
+                err(e) => {
+                    self.tell_refused(id, kind, e)
+                    return
+                },
+            }
         }
         var before: Contents? = none
         var foreign = false
@@ -1071,47 +1102,10 @@ impl Repair {
             Contents.Changes(_) => return Prepared.Failed(String("a save needs the whole record")),
         }
         if not force and not self.saves.may_journal(key) { return self.put_aside(id, kind, pos, contents.copy()) }
-        var base: [u8; 16]? = none
-        // The sections `base` has, where they're known.
-        var from: SectionState? = none
-        if let h = self.saves.of(key) {
-            base = h.newest()
-            if let Contents.Sections(state) = h.contents { from = some(state.copy()) }
-        } else if let current = self.current(key, by_section) {
-            base = current.revision
-            if base == none { from = some(SectionState()) }
-        } else {
-            var refused = self.saves.unreadable()
-            if not refused {
-                match instance.inner.load_revision(kind, pos) {
-                    RevisionRead.Absent => from = some(SectionState()),
-                    RevisionRead.Found(revision, _) => {
-                        if by_section { return Prepared.Failed(String("the provider did not return sections")) }
-                        base = some(revision)
-                    },
-                    RevisionRead.Sections(revision, state) => {
-                        if not by_section { return Prepared.Failed(String("the provider requires section saves")) }
-                        if section_revision(revision) != some(state.revision) { return Prepared.Failed(String("invalid provider section revision")) }
-                        base = some(revision)
-                        from = some(state.copy())
-                    },
-                    RevisionRead.Corrupt(why) => return Prepared.Failed(why.copy()),
-                    RevisionRead.Failed(_, why) => {
-                        refused = true
-                        self.saves.read_refused(key)
-                        if instance.inner.instance_fault() != none { return Prepared.Failed(why.copy()) }
-                    },
-                }
-                if let why = instance.inner.instance_fault() { return Prepared.Failed(why) }
-            }
-            if refused {
-                let known = self.saves.known(key) else return self.put_aside(id, kind, pos, contents.copy())
-                base = known.revision
-                if base == none { from = some(SectionState()) }
-            } else {
-                self.saves.read_answered()
-                self.note(key, base)
-            }
+        let (base, from) = match self.base_of(kind, pos, by_section, mut instance) {
+            Base.At(revision, state) => (revision, state.copy()),
+            Base.Unknown => return self.put_aside(id, kind, pos, contents.copy()),
+            Base.Failed(why) => return Prepared.Failed(why.copy()),
         }
         let prepared = match contents {
             Contents.Sections(desired) => prepare_sections(id, pos, base, from, desired),
@@ -1127,6 +1121,52 @@ impl Repair {
             }
         }
         return prepared
+    }
+
+    // What a save of a record builds on: its newest revision, and the sections that has where they're
+    // known.
+    fn base_of(mut self, kind: RecordKind, pos: ChunkPos, by_section: bool, instance: mut InstanceBox) -> Base {
+        let key = key_of(kind, pos)
+        if let h = self.saves.of(key) {
+            let from: SectionState? = if let Contents.Sections(state) = h.contents { some(state.copy()) } else { none }
+            return Base.At(h.newest(), from)
+        }
+        if let current = self.current(key, by_section) {
+            return Base.At(current.revision, if current.revision == none { some(SectionState()) } else { none })
+        }
+        if not self.saves.unreadable() {
+            let read = instance.inner.load_revision(kind, pos)
+            var refused = false
+            var base: [u8; 16]? = none
+            var from: SectionState? = none
+            match read {
+                RevisionRead.Absent => from = some(SectionState()),
+                RevisionRead.Found(revision, _) => {
+                    if by_section { return Base.Failed(String("the provider did not return sections")) }
+                    base = some(revision)
+                },
+                RevisionRead.Sections(revision, state) => {
+                    if not by_section { return Base.Failed(String("the provider requires section saves")) }
+                    if section_revision(revision) != some(state.revision) { return Base.Failed(String("invalid provider section revision")) }
+                    base = some(revision)
+                    from = some(state.copy())
+                },
+                RevisionRead.Corrupt(why) => return Base.Failed(why.copy()),
+                RevisionRead.Failed(_, why) => {
+                    refused = true
+                    self.saves.read_refused(key)
+                    if instance.inner.instance_fault() != none { return Base.Failed(why.copy()) }
+                },
+            }
+            if let why = instance.inner.instance_fault() { return Base.Failed(why) }
+            if not refused {
+                self.saves.read_answered()
+                self.note(key, base)
+                return Base.At(base, from)
+            }
+        }
+        let known = self.saves.known(key) else return Base.Unknown
+        return Base.At(known.revision, if known.revision == none { some(SectionState()) } else { none })
     }
 
     // As `prepare`, but a save in memory alone that can never be journaled is let go of, so it isn't
@@ -1167,63 +1207,27 @@ impl Repair {
         }
         let key = key_of(kind, pos)
         let by_section = kind == RecordKind.Chunk and instance.inner.takes_sections()
-        if not by_section { return Prepared.Failed(String("the provider did not negotiate section saves")) }
-        if not self.saves.may_journal(key) or self.saves.of(key) != none or self.saves.is_aside(key) {
-            let desired = match read_section_state(raw.copy()) {
+        if not by_section or not self.saves.may_journal(key) or self.saves.of(key) != none or self.saves.is_aside(key) {
+            let desired = match read_section_state(raw) {
                 ok(s) => s,
                 err(why) => return Prepared.Failed(why),
             }
             return self.prepare_or_drop(id, kind, pos, Contents.Sections(desired), false, mut instance)
         }
-        var base: [u8; 16]? = none
-        var from: SectionState? = none
-        if let current = self.current(key, true) {
-            base = current.revision
-            if base == none { from = some(SectionState()) }
-        } else {
-            var refused = self.saves.unreadable()
-            if not refused {
-                match instance.inner.load_revision(kind, pos) {
-                    RevisionRead.Absent => from = some(SectionState()),
-                    RevisionRead.Found(_, _) => return Prepared.Failed(String("the provider did not return sections")),
-                    RevisionRead.Sections(revision, state) => {
-                        if section_revision(revision) != some(state.revision) { return Prepared.Failed(String("invalid provider section revision")) }
-                        base = some(revision)
-                        from = some(state.copy())
-                    },
-                    RevisionRead.Corrupt(why) => return Prepared.Failed(why.copy()),
-                    RevisionRead.Failed(_, why) => {
-                        refused = true
-                        self.saves.read_refused(key)
-                        if instance.inner.instance_fault() != none { return Prepared.Failed(why.copy()) }
-                    },
-                }
-                if let why = instance.inner.instance_fault() { return Prepared.Failed(why) }
-            }
-            if refused {
-                let known = self.saves.known(key) else {
-                    let desired = match read_section_state(raw.copy()) {
-                        ok(s) => s,
-                        err(why) => return Prepared.Failed(why),
-                    }
-                    return self.put_aside(id, kind, pos, Contents.Sections(desired))
-                }
-                base = known.revision
-                if base == none { from = some(SectionState()) }
-            } else {
-                self.saves.read_answered()
-                self.note(key, base)
-            }
-        }
-        if base == none {
+        let on = self.base_of(kind, pos, true, mut instance)
+        if let Base.Failed(why) = on { return Prepared.Failed(why.copy()) }
+        if let Base.At(none, _) = on {
             if raw.len() > MAX_SECTION_PAYLOAD { return Prepared.Failed(String("section mutation is too large")) }
-            return Prepared.Write(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, revision: unordered(), provider: some(ProviderRevision { base: none, next: wire_section_revision(1) }), sections: none, section_bytes: some(raw) })
+            return Prepared.Write(JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, revision: unordered(), provider: some(ProviderRevision { base: none, next: wire_section_revision(1) }), section_bytes: some(raw) })
         }
-        let desired = match read_section_state(raw.copy()) {
+        let desired = match read_section_state(raw) {
             ok(s) => s,
             err(why) => return Prepared.Failed(why),
         }
-        return prepare_sections(id, pos, base, from, desired)
+        return match on {
+            Base.At(base, from) => prepare_sections(id, pos, base, from, desired),
+            _ => self.put_aside(id, kind, pos, Contents.Sections(desired)),
+        }
     }
 
     // Gives the provider a save the journal has, `state` a chunk's sections in it. One it refuses is
@@ -1242,8 +1246,7 @@ impl Repair {
             self.saves.drop_aside(key)
             return Given.Done
         }
-        let is_section = write.sections != none or write.section_bytes != none
-        if is_section and state == none and idx == none {
+        if write.by_section() and state == none and idx == none {
             return Given.Failed(String("a chunk was saved without its sections"))
         }
         if let newest = self.saves.newest(key) {
@@ -1387,6 +1390,7 @@ impl Repair {
             }
         }
         if not sections.is_empty() {
+            if not nbt.is_empty() { fail "a journal batch has chunks by section or whole records, not both" }
             return try self.journal.sync_sections_encoded_batch(id, sections)
         }
         if total == 1 {
@@ -1800,11 +1804,11 @@ impl Call {
             Call.Revision(_) => "load",
             Call.Save(_) => "save",
             Call.Delete(_) => "delete",
-            Call.Journaled(write) => if write.nbt == none and write.sections == none { "delete" } else { "save" },
-            Call.RepairRevision(write) => if write.nbt == none and write.sections == none { "delete" } else { "save" },
+            Call.Journaled(write) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
+            Call.RepairRevision(write) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
             Call.SaveAll(items) => if only_deletes(items) { "delete" } else { "save" },
             Call.Prepare(_, _, _) => "load",
-            Call.Give(write, _) => if write.nbt == none and write.sections == none { "delete" } else { "save" },
+            Call.Give(write, _) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
             Call.Aside(_) | Call.Retry(_) | Call.Kept => "save",
             Call.Presence(_) => "presence",
             Call.Regions => "regions",
