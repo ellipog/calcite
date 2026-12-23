@@ -52,6 +52,7 @@ import world.flowing.{liquid_of}
 import world.movement.{MovementStates, lit_campfire}
 import world.recipes.{Brewing, Cooking, brewing_of, cooking_of}
 import world.slots.{range_slots}
+import world.equal.{same_component, same_value}
 import world.strict_stack.{template_created, warning_marked}
 import worldgen.access.{BlockAccess}
 import worldgen.interval.{Thrown}
@@ -94,6 +95,11 @@ pub struct Loot {
     /// their union, read once with the data (CAL-825): what an enchantment's loot context gives
     /// its entities beyond what loot reads of them anyway. Nothing with vanilla's data.
     pub enchant_asks: Asks = Asks()
+    // The damage types in each of their tags, by `#` and its whole ID as a codec writes a holder
+    // set, a bit for each by its ID, which a hit's conditions ask for each time (CAL-2729).
+    damage_sets: JavaHashMap<String, List<u64>> = JavaHashMap<String, List<u64>>()
+    // Whether there's a damage type registry to ask at all.
+    damage_known: bool = false
 }
 
 pub struct SimpleBlockDrop {
@@ -147,7 +153,36 @@ impl Loot {
             asks_in(loot, r, mut asks, mut seen)
         }
         loot.enchant_asks = asks
+        if let at = loot.registries.value.find(String("damage_type")) {
+            loot.damage_known = true
+            for tag in loot.registries.value.synced[at].tags {
+                var bits = List<u64>()
+                for v in tag.values {
+                    if v < 0 {
+                        continue
+                    }
+                    let word = usize.wrap(v / 64)
+                    while bits.len() <= word {
+                        bits.push(0u64)
+                    }
+                    bits[word] = bits[word] | (1u64 << u64.wrap(v % 64))
+                }
+                loot.damage_sets.insert("#{tag.name.to_string()}", bits)
+            }
+        }
         return loot
+    }
+
+    // Whether the damage type of the ID `kind` is in `set`, a `HolderSet` as its codec writes it:
+    // a tag's from `damage_sets`, anything else as `synced_set_has` finds it.
+    fn damage_set_has(self, set: Tag, kind: i32) -> bool {
+        if let Tag.Str(name) = set {
+            if let bits = self.damage_sets.find(name) {
+                let word = usize.wrap(kind / 64)
+                return kind >= 0 and word < bits.len() and bits[word] & (1u64 << u64.wrap(kind % 64)) != 0u64
+            }
+        }
+        return self.items.synced_set_has("damage_type", set, kind)
     }
 
     // A DeathLootTable override can name any table, including one that
@@ -641,6 +676,11 @@ struct Stack {
 impl Stack {
     fn of(id: String) -> Stack {
         return Stack { id: id.copy(), count: 1, patch: JavaHashMap<String, Tag>() }
+    }
+
+    // `ItemStack.toString`, as a warning names it: its count, 0 where it's empty, and its item.
+    fn told(self) -> String {
+        return "{if self.empty() { 0 } else { self.count }} {self.id}"
     }
 
     // `ItemStack.CODEC`'s form of a stack, or none for `ItemStack.EMPTY`, with the number of its
@@ -3505,7 +3545,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         s = copied_components(loot, params, mut roll, s, m)
     } else if kind == "minecraft:furnace_smelt" {
         let each = if m.contains("use_input_count") { m["use_input_count"].number_bool() ?? true } else { true }
-        s = smelted(loot, s, each)
+        s = smelted(loot, mut roll, s, each)
     } else if kind == "minecraft:sequence" {
         // `SequenceFunction.compose` over `functions`, `LootItemFunctions.LIST_CODEC`'s holder
         // set: a list, one alone, by its ID or whole, which the codec writes for a list of one,
@@ -3680,8 +3720,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         // `EnchantRandomlyFunction` (D522): one of its options, or of all the enchantments, that
         // goes on the item, `canEnchant`, unless it's a book or it's told not to look,
         // `only_compatible`, at a level drawn for it, a book made an enchanted book; where it adds
-        // the cost and may, a cost drawn from its level. With none to pick, it's as it was, which
-        // vanilla warns of.
+        // the cost and may, a cost drawn from its level. With none to pick, it's as it was, warned
+        // of (CAL-2784).
         let book = s.id == "minecraft:book"
         let only = if m.contains("only_compatible") { m["only_compatible"].number_bool() ?? true } else { true }
         let source = if m.contains("options") { loot.enchanting.set_ids(m["options"]) } else { loot.enchanting.all() }
@@ -3695,6 +3735,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 let cost = 2 + random.next_int_below(5 + lv * 10) + 3 * lv
                 s.set(loot.items, String("minecraft:additional_trade_cost"), Tag.Int(cost))
             }
+        } else {
+            roll.warn("Couldn't find a compatible enchantment for {s.told()}")
         }
     } else if kind == "minecraft:set_name" {
         // `SetNameFunction` (CAL-320): its `name`, where it has one, set as the stack's
@@ -3727,8 +3769,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     } else if kind == "minecraft:set_damage" {
         // `SetItemDamageFunction` (CAL-320): on a stack that can be damaged, `isDamageableItem`,
         // its damage set to what's left of its most by `damage`, a fraction, added to what it has
-        // left where `add`, held between 0 and 1, `Mth.floor`; else as it was, which vanilla warns
-        // of.
+        // left where `add`, held between 0 and 1, `Mth.floor`; else as it was, warned of.
         if let most = damageable_most(loot.items, s) {
             let add = if m.contains("add") { m["add"].number_bool() ?? false } else { false }
             let had = match s.component(loot.items, String("minecraft:damage")) {
@@ -3740,6 +3781,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
             let pct = 1.0f32 - (given + base).max(0.0f32).min(1.0f32)
             let value = i32.saturate(f64(pct * f32.nearest(f64(most))).floor())
             s.set(loot.items, String("minecraft:damage"), Tag.Int(value.max(0).min(most)))
+        } else {
+            roll.warn("Couldn't set damage of loot item {s.told()}")
         }
     } else if kind == "minecraft:set_custom_data" {
         // `SetCustomDataFunction` (CAL-320): its `tag`, a compound or SNBT, merged into the stack's
@@ -4817,8 +4860,8 @@ fn enchant_stack(loot: Loot, stack: own Stack, name: own String, level: i32) -> 
 // `SmeltItemFunction` on `stack` (D436): the first smelting recipe whose ingredient takes it, its
 // result, as many as the stack had where `each`, `use_input_count`, else one, times the result's
 // count, no more than the result's most; else, or where that recipe's result isn't valid,
-// `ItemStackTemplate.create` (CAL-1088), the stack as it was, which vanilla warns of.
-fn smelted(loot: Loot, stack: own Stack, each: bool) -> Stack {
+// `ItemStackTemplate.create` (CAL-1088), the stack as it was, warned of.
+fn smelted(loot: Loot, roll: mut Roll, stack: own Stack, each: bool) -> Stack {
     if stack.empty() {
         return stack
     }
@@ -4839,6 +4882,7 @@ fn smelted(loot: Loot, stack: own Stack, each: bool) -> Stack {
         result.count = n.min(most)
         return result
     }
+    roll.warn("Couldn't smelt {stack.told()} because there is no smelting recipe")
     return stack
 }
 
@@ -5241,8 +5285,8 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                     let Tag.Compound(t) = w else return false
                     let set = t.find("id") else return false
                     let expected = if t.contains("expected") { t["expected"].number_bool() ?? false } else { false }
-                    let held = if params.damage_kind >= 0 and loot.registries.value.find(String("damage_type")) != none {
-                        loot.items.synced_set_has("damage_type", set.copy(), params.damage_kind)
+                    let held = if params.damage_kind >= 0 and loot.damage_known {
+                        loot.damage_set_has(set, params.damage_kind)
                     } else {
                         // Only tag membership is available when the source has no registry ID.
                         let known = params.damage_tags else {
@@ -6671,7 +6715,8 @@ fn components_match(loot: Loot, roll: mut Roll, m: JavaHashMap<String, Tag>, s: 
                 if s.empty() {
                     return false
                 }
-                if s.component(loot.items, k.copy()) != some(v.copy()) {
+                let had = s.component(loot.items, k.copy()) else return false
+                if not same_component(k, had, v) {
                     return false
                 }
             }
@@ -7788,7 +7833,8 @@ fn term_holds(loot: Loot, roll: mut Roll, t: ItemTerm, stack: Tag) -> bool {
         return loot.items.holder_set_has("item", Tag.Str("#{t.name}"), id)
     }
     if t.kind == VALUE_IS {
-        return s.component(loot.items, t.name.copy()) == some(t.value.copy())
+        let had = s.component(loot.items, t.name.copy()) else return false
+        return same_component(t.name, had, t.value)
     }
     if t.kind == HAS {
         return s.component(loot.items, t.name.copy()) != none
@@ -8145,7 +8191,7 @@ fn element_holds(loot: Loot, roll: mut Roll, p: Tag, v: Tag, kind: i32) -> bool 
     }
     if kind == ELEMENT_WRITTEN_PAGE {
         // `WrittenBookPredicate.PagePredicate`: its raw text the component given.
-        return text_component(filtered_raw(v)) == text_component(p)
+        return same_value(text_component(filtered_raw(v)), text_component(p))
     }
     if kind == ELEMENT_EFFECT {
         // `MobEffectsPredicate.test` of one effect: the predicate of its kind there and holding
