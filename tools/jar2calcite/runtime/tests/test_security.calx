@@ -5,11 +5,16 @@ import jrt.aes.{Aes, Mode, open as open_sealed, run as run_aes, seal}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{byte_array, new_byte_array}
 import jrt.chars.{char_array}
-import jrt.classes.{DESKEY_SPEC, GCMPARAMETER_SPEC, IV_PARAMETER_SPEC, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, X509_ENCODED_KEY_SPEC}
+import jrt.classes.{DESKEY_SPEC, ECGEN_PARAMETER_SPEC, GCMPARAMETER_SPEC, IV_PARAMETER_SPEC, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, X509_ENCODED_KEY_SPEC}
+import jrt.curve_keys
+import jrt.curves
+import jrt.curves.{Curve}
 import jrt.hashes.{hash_named}
 import jrt.ids.{next_int_below}
 import jrt.security
+import jrt.tls
 import jrt.vm.{MESSAGE, Vm}
+import std.bigint.{BigInt}
 import std.bytes.{from_hex, hex}
 
 fn main() {
@@ -25,6 +30,9 @@ fn main() {
     cipher_mistakes(mut vm)
     keys_from_passwords(mut vm)
     pairs(mut vm)
+    curve_numbers()
+    curve_pairs(mut vm)
+    encrypted_connections(mut vm)
     randoms(mut vm)
     println("security: all passed")
 }
@@ -46,6 +54,105 @@ fn told(vm: mut Vm, e: Thrown) -> String {
 
 fn t(vm: mut Vm, text: str) -> Ref {
     return vm.new_text(String(text))
+}
+
+fn number(text: str) -> BigInt {
+    return BigInt.parse_radix(text, 16)!
+}
+
+// The curves' own numbers, and RFC 6979's signatures of `sample`.
+fn curve_numbers() {
+    for (curve, order) in [
+        (Curve.P256, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+        (Curve.P384, "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+        (Curve.P521, "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"),
+    ] {
+        let n = number(order)
+        assert(curves.public_key(curve, n) == none, "as many steps as there are points lead nowhere")
+        // One step less is the start's other side, so the two are on the curve and have the same x.
+        let first = curves.public_key(curve, BigInt.from(1))!
+        let last = curves.public_key(curve, n - 1)!
+        assert(first.x == last.x and first.y != last.y, "and one less back to the start")
+        let written = curves.write_public(curve, last)
+        assert(curves.read_public(written) != none, "it's on the curve")
+    }
+    let key = number("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    let at = curves.public_key(Curve.P256, key)!
+    is(hex(at.x.to_bytes_be()), "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6", "the key's x")
+    is(hex(at.y.to_bytes_be()), "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", "and its y")
+    let once = number("a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60")
+    let sha = hash_named("SHA-256")!
+    let (r, s) = curves.sign(Curve.P256, key, sha, "sample".to_bytes(), once)!
+    is(hex(r.to_bytes_be()), "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716", "r")
+    is(hex(s.to_bytes_be()), "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8", "s")
+    assert(curves.verify(Curve.P256, at, sha, "sample".to_bytes(), r, s), "it's good")
+    assert(not curves.verify(Curve.P256, at, sha, "sampler".to_bytes(), r, s), "not for something else")
+}
+
+fn curve_pairs(vm: mut Vm) {
+    let ec = t(mut vm, "EC")
+    let pairs_of = security.pairs_named(mut vm, ec)!
+    let spec = vm.new_object(ECGEN_PARAMETER_SPEC)
+    let odd = t(mut vm, "secp160r1")
+    curve_keys.spec_init(mut vm, spec, odd)!
+    let err(e) = curve_keys.generator_init_spec(mut vm, pairs_of, spec) else panic("Java has no such curve")
+    is(told(mut vm, e), "java.security.InvalidAlgorithmParameterException: Unknown curve name: secp160r1", "thrown")
+    let name = t(mut vm, "secp256r1")
+    curve_keys.spec_init(mut vm, spec, name)!
+    curve_keys.generator_init_spec(mut vm, pairs_of, spec)!
+    let pair = curve_keys.generate(mut vm, pairs_of)!
+    let (open_key, own_key) = (vm.peek_r(pair, 0), vm.peek_r(pair, 1))
+
+    // Both come back from their bytes.
+    let keys = security.keys_named(mut vm, ec)!
+    let open_spec = vm.new_object(X509_ENCODED_KEY_SPEC)
+    let open_bytes = curve_keys.get_encoded(mut vm, open_key)!
+    assert(byte_array(vm, open_bytes)!.len() == 91, "as long as Java's")
+    security.encoded_init(mut vm, open_spec, open_bytes)!
+    let same_open = curve_keys.factory_public(mut vm, keys, open_spec)!
+    assert(same_open != open_key and curve_keys.equals(vm, same_open, open_key)!, "the public key")
+    let secret_spec = vm.new_object(PKCS8_ENCODED_KEY_SPEC)
+    let secret_bytes = curve_keys.get_encoded(mut vm, own_key)!
+    security.encoded_init(mut vm, secret_spec, secret_bytes)!
+    let same_secret = curve_keys.factory_private(mut vm, keys, secret_spec)!
+    assert(curve_keys.equals(vm, same_secret, own_key)! and not curve_keys.equals(vm, own_key, open_key)!, "and the private one")
+
+    for (algorithm, len) in [("SHA256withECDSA", 0usize), ("SHA256withECDSAinP1363Format", 64), ("SHA512withECDSA", 0)] {
+        let asked = t(mut vm, algorithm)
+        let signer = security.signature_named(mut vm, asked)!
+        curve_keys.init_sign(mut vm, signer, same_secret)!
+        let message = new_byte_array(mut vm, "over there".to_bytes())
+        security.signature_update(mut vm, signer, message)!
+        let signature = curve_keys.sign(mut vm, signer)!
+        assert(len == 0 or byte_array(vm, signature)!.len() == len, "its two numbers")
+        curve_keys.init_verify(mut vm, signer, same_open)!
+        security.signature_update(mut vm, signer, message)!
+        assert(curve_keys.verify(mut vm, signer, signature)!, "{algorithm} is good")
+        security.signature_update(mut vm, signer, signature)!
+        assert(not curve_keys.verify(mut vm, signer, signature)!, "and not for something else")
+    }
+}
+
+// What an HTTP library sets up before it knows what it connects to.
+fn encrypted_connections(vm: mut Vm) {
+    let algorithm = tls.default_algorithm(mut vm)!
+    is(vm.text(algorithm)!, "PKIX", "Java's own")
+    let factory = tls.trust_named(mut vm, algorithm)!
+    let err(early) = tls.trust_managers(mut vm, factory) else panic("it isn't set up")
+    is(told(mut vm, early), "java.lang.IllegalStateException: TrustManagerFactoryImpl is not initialized", "thrown")
+    tls.trust_init(mut vm, factory, NULL)!
+    let managers = tls.trust_managers(mut vm, factory)!
+    assert(vm.array_length(managers)! == 1, "one")
+    let name = t(mut vm, "TLS")
+    let context = tls.context_named(mut vm, name)!
+    tls.context_init(mut vm, context, NULL, managers, NULL)!
+    let sockets = tls.context_factory(mut vm, context)!
+    let host = t(mut vm, "example.com")
+    let err(e) = tls.no_socket_to(mut vm, sockets, host, 443) else panic("there's none")
+    is(told(mut vm, e), "javax.net.ssl.SSLException: Calcite has no encrypted sockets for plugins, only HTTPS requests", "thrown")
+    let odd = t(mut vm, "ROT13")
+    let err(no_such) = tls.context_named(mut vm, odd) else panic("there's none")
+    is(told(mut vm, no_such), "java.security.NoSuchAlgorithmException: ROT13 SSLContext not available", "thrown")
 }
 
 fn hashes_and_macs() {
