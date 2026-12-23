@@ -56,6 +56,24 @@ Other `/profile` subcommands:
 
 Vanilla `/perf start|stop` uses the same scoped profiler, writing full hierarchical breakdowns into `server/profiling.txt` and `server/profile.json` inside `debug/profiling/*.zip` (which can be dropped directly onto `calcitemc.com/profile`).
 
+## A file to hand over
+
+When a server lags, stalls or has crashed, `/diag` writes one text file for whoever looks into it. It needs permission level 4, and works from the console too. It profiles the server for 10 seconds, then writes `debug/diag/diag-<time>.txt` in the server's folder and says which part of the ticks took the longest. Nothing is uploaded.
+
+The file has:
+
+- the version, the machine, the memory, the threads, and the settings and game rules a profile has
+- the ticks' times, the last lag spikes, the entities and the busiest chunks with their coordinates, and each plugin's time
+- the last three crash reports from the past 30 days
+- the log's last warnings and errors, up to 500 lines, and those of the log before it if the server started less than half an hour ago
+- the profile, which opens in the viewer if you save that part as a file of its own
+
+If another profile is running, the file is written at once, without one.
+
+It leaves out players' names, UUIDs and addresses, chat, commands, the world's seed, and paths outside the server's folder. Of the log it shows only the lines Calcite knows are fit to share. Any other warning, such as one from a plugin, is there by its time, with `[left out]` for its text, so you can find it in the server's own log. Where a line repeats a setting that isn't shared, such as a password, it says `[setting]`. Read the file before you share it.
+
+`/diag full` keeps every line of the log, with the names, addresses, chat, commands and paths in it. It still leaves out the seed and what the settings hold.
+
 ## Plugins
 
 Every call into a plugin is timed, always, whether or not a profile is running. A plugin's time is its own: when its handler calls another plugin's service, the service's time goes on the provider's row, not the caller's. This differs from `plugin-tick-budget-ms`, which charges the caller for the services it waits on, since the caller chose to make them. Worker stages, such as world generation, run off the tick and are counted apart.

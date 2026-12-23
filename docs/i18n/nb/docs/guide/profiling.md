@@ -56,6 +56,24 @@ Andre underkommandoer til `/profile`:
 
 `/perf start|stop` fra vanilla bruker den samme profileren og skriver fullstendige, hierarkiske oversikter til `server/profiling.txt` og `server/profile.json` inne i `debug/profiling/*.zip` (som kan slippes rett på `calcitemc.com/profile`).
 
+## En fil å gi videre {#a-file-to-hand-over}
+
+Når en server lagger, står stille eller har krasjet, skriver `/diag` én tekstfil til den som skal finne ut av det. Kommandoen krever tillatelsesnivå 4 og virker også fra konsollen. Den profilerer serveren i 10 sekunder, skriver `debug/diag/diag-<time>.txt` i serverens mappe og sier hvilken del av tickene som tok lengst tid. Ingenting blir lastet opp.
+
+Filen inneholder:
+
+- versjonen, maskinen, minnet, trådene, og de innstillingene og spillreglene som er med i en profilering
+- hvor lang tid tickene tok, de siste lag-toppene, entitetene og de travleste chunkene med koordinater, og tiden til hver plugin
+- de tre siste krasjrapportene fra de siste 30 dagene
+- de siste advarslene og feilene i loggen, opptil 500 linjer, og dem fra loggen før hvis serveren startet for under en halvtime siden
+- profileringen, som kan åpnes i visningen hvis du lagrer den delen som en egen fil
+
+Kjører det allerede en annen profilering, blir filen skrevet med en gang, uten profilering.
+
+Navnene, UUID-ene og adressene til spillerne er ikke med, og heller ikke chat, kommandoer, seeden til verdenen eller stier utenfor serverens mappe. Fra loggen vises bare de linjene Calcite vet at det går fint å dele. Andre advarsler, for eksempel fra en plugin, står der med klokkeslettet og `[left out]` i stedet for teksten, så du finner dem igjen i serverens egen logg. Der en linje gjentar en innstilling som ikke deles, for eksempel et passord, står det `[setting]`. Les filen før du deler den.
+
+`/diag full` beholder alle linjene i loggen, med navnene, adressene, chatten, kommandoene og stiene i dem. Seeden og det innstillingene inneholder, er fortsatt ikke med.
+
 ## Plugins {#plugins}
 
 Calcite tar tiden på alle kall til plugins, også når du ikke profilerer. Hver plugin får registrert sin egen tid. Når en behandler kaller en tjeneste i en annen plugin, føres tiden på raden til den som tilbyr tjenesten. `plugin-tick-budget-ms` fungerer annerledes. Der belastes den som valgte å kalle tjenesten, for tiden den må vente. Arbeid på egne tråder, for eksempel verdensgenerering, skjer utenfor ticken og telles separat.
