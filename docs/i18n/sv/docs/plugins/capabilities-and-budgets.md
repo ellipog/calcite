@@ -66,6 +66,8 @@ Kod skriven för Paper håller upp servern medan den arbetar, och inget stoppar 
 
 När ett sådant plugin håller upp servern i 50 ms eller mer under en tick säger loggen hur länge och i vilken hanterare, högst en gång per 10 sekunder. Ett anrop som aldrig blir klart stoppas efter de 5 sekunderna, långt innan `crash-hang-seconds` startar om servern. När dessa plugins har hållit upp en tick i sammanlagt en sekund hoppas deras senare anrop i den ticken över, som när en budget är slut.
 
+Ett sådant plugin kan också vänta på webben, en databas eller en annan server mitt i ett anrop, med [`async_wait`](async-io.md#the-calls), som Papers huvudtråd gör. Hela servern står stilla under tiden. Den tiden dras inte från pluginets budget. Under en tick kan varje plugin vänta så länge som dess anrop får ta, 5 sekunder, och alla plugins tillsammans 15 sekunder med filerna och chunkarna de väntar på, mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. Medan servern startar, före den första ticken, har varje plugin en minut.
+
 Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att pluginet är betrott. Utan den läses pluginet ändå in, med de vanliga 10 ms, och konsolen varnar för att det kan sluta fungera.
 
 ### Vad en budget mäter {#what-a-budget-measures}

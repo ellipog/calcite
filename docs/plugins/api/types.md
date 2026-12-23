@@ -640,6 +640,17 @@ The volume slider a client plays a sound under.
 | `voice` | 9 | Voice and speech. |
 | `ui` | 10 | The interface. |
 
+### AsyncWaitEnd
+
+What ended an `async_wait`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `result` | 0 | One of the plugin's operations has a result, or a socket a message. |
+| `time_up` | 1 | Nothing came in the time asked for. |
+| `limit` | 2 | Nothing came in the time the server has for it. |
+| `nothing` | 3 | No operation of the plugin's is under way, so nothing can come. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -1124,3 +1135,13 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### AsyncWait
+
+What `async_wait` came to. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | The operation, for `async_result`, or 0 where nothing came. |
+| `waited_ms` | `u32` | 8 | How long the server was held up, in milliseconds, as recorded in the input log. `server_now_millis` stays what it was. |
+| `end` | `u32` | 12 | An `AsyncWaitEnd`. |

@@ -16,6 +16,8 @@
 ///   (`CallKind.async`, its callback, the operation's handle as input), and `async_result` gives
 ///   the result while it lasts: until the next cut for a one-off, until the next message for a
 ///   socket.
+/// - **Waiting.** `async_wait` gives a call the next result at once, where it may hold the server up
+///   (`ServiceHost.async_wait`). It's recorded with the data folder's calls, whose order it's in.
 /// - **Results.** An NBT compound: `ok`; an HTTP response's `status`, `headers` and `body`; a
 ///   file's `data`, a folder's names as lines; a query's `rows`, each value a compound of `int`,
 ///   `real`, `text` or `blob`, or empty for null, and `last_insert_id`; a socket message's `data`;
@@ -47,7 +49,8 @@ import std.net.{Address, Conn, Event, Ip, Net, Udp, resolve}
 import std.path
 import std.sqlite.{Value}
 import std.text.mutf8
-import std.thread.{Task, set_name as thread_name}
+import std.thread.{Task, set_name as thread_name, sleep}
+import std.time.{Instant}
 
 /// The most operations a plugin may have in flight at once.
 pub const MAX_IN_FLIGHT: usize = 256
@@ -1569,6 +1572,11 @@ pub struct AsyncIo {
     submitted: u64 = 0
     // One-offs that completed at the last cut, dropped at the next.
     finished: List<u64>
+    // What a call that waited, `await_one`, took from the driver and wasn't for it, in the order it
+    // came, for the next such call or cut.
+    early: List<(u64, List<u8>, bool)> = []
+    // One-offs whose result such a call got, dropped at the next of its plugin's or the next cut.
+    awaited: List<u64> = []
     holding: bool = false
     held: List<(u64, Submission)> = []
     // One budget per plugin, shared by guarded calls, regions and the held list.
@@ -2313,6 +2321,13 @@ impl AsyncIo {
         }
     }
 
+    /// `adopt` for a call that waits and goes on: what it has asked for so far is started, and its later
+    /// calls find that here.
+    pub fn adopt_waiting(mut self, queue: mut IoQueue) {
+        self.adopt(mut queue)
+        queue.staged.clear()
+    }
+
     /// Does what `queue` asked for, in the order it asked.
     pub fn adopt(mut self, queue: mut IoQueue) {
         let asks = queue.asks.copy()
@@ -2455,15 +2470,72 @@ impl AsyncIo {
         self.submit(h, Submission.Socket(kind_of, address.copy()))
     }
 
+    // Whether something can still come of one of `plugin`'s operations.
+    fn awaits(self, plugin: String) -> bool {
+        for (h, op) in self.ops {
+            if op.plugin == plugin and not op.ended and not op.listening and (op.socket or not self.finished.contains(h)) { return true }
+        }
+        return false
+    }
+
+    // Whether a call of `plugin`'s that waits may have what came of operation `h`.
+    fn is_for(self, h: u64, plugin: String) -> bool {
+        let op = self.ops.find(h) else return false
+        return op.plugin == plugin and not op.listening and not self.staged.contains(h)
+    }
+
+    /// Waits until something has come of one of `plugin`'s operations, for `ns` at most, and gives
+    /// that: the operation, its result and whether it ends it, for `take_awaited` (CAL-2839). What
+    /// comes of others meanwhile stays for the cut. `none` where nothing came. Datagrams to a
+    /// listener are the cut's alone.
+    pub fn await_one(mut self, plugin: String, ns: u64) -> (u64, List<u8>, bool)? {
+        let began = unsafe { Instant.now() }
+        loop {
+            self.early = self.gather()
+            if let i = self.early.position(|e| self.is_for(e.0, plugin)) { return some(self.early.remove(i)) }
+            let gone = unsafe { Instant.now() }.nanos_since(began)
+            if gone >= ns or not self.awaits(plugin) { return none }
+            unsafe { sleep(POLL_NS.min(ns - gone)) }
+        }
+    }
+
+    /// Takes in what a call of `plugin`'s waited for, live or from a recording, as the cut would,
+    /// for its `async_result`.
+    pub fn take_awaited(mut self, plugin: String, h: u64, given: List<u8>, ends: bool) {
+        var others = List<u64>()
+        for old in self.awaited.copy() {
+            if not self.ops.contains(old) { continue }
+            if self.ops[old].plugin == plugin { _ = self.ops.remove(old) } else { others.push(old) }
+        }
+        self.awaited = others
+        if not self.ops.contains(h) { return }
+        let result = self.put_up(h, given)
+        self.ops[h].last = some(result)
+        if ends { self.ops[h].ended = true }
+        if ends or not self.ops[h].socket {
+            self.finished.push(h)
+            self.awaited.push(h)
+        }
+    }
+
+    /// Whether a call of `plugin`'s can wait for anything.
+    pub fn can_await(self, plugin: String) -> bool {
+        return not self.holding and self.awaits(plugin)
+    }
+
     // What completed outside since the last cut, in the order of the operations, then of arrival:
     // each with its result and whether it ends the operation.
     fn gather(mut self) -> List<(u64, List<u8>, bool)> {
         var out = List<(u64, List<u8>, bool)>()
+        while let had = self.early.pop() { out.push(had) }
+        out.reverse()
         // Ones that failed as they started.
+        var failed = List<u64>()
         for (h, op) in self.ops {
-            if let bytes = op.start_failure {
-                out.push((h, bytes.copy(), true))
-            }
+            if op.start_failure != none { failed.push(h) }
+        }
+        for h in failed {
+            if let bytes = self.ops[h].start_failure.take() { out.push((h, bytes, true)) }
         }
         if let t = mut self.to {
             var reply = Receiver<List<(u64, List<u8>, bool)>>()
@@ -2500,7 +2572,9 @@ impl AsyncIo {
             }
         }
         self.finished = []
+        self.awaited = []
         if self.ops.is_empty() {
+            self.early = []
             return []
         }
         var live = List<Tag>()

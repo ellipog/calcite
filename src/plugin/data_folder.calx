@@ -65,6 +65,9 @@ pub const TICK_WAIT_NS: u64 = 15000000000
 /// The longest one call to a database may take where nobody waits for a tick, as before the first one:
 /// it can rebuild a big database, but not keep the server from ever starting.
 pub const LOAD_SQL_NS: u64 = 600000000000
+/// How long a plugin may hold the server up for what it asked outside, `async_wait`, while the server
+/// starts: nobody can have joined, and Paper's watchdog doesn't look then either.
+pub const START_WAIT_NS: u64 = 60000000000
 /// The most bytes of changes a plugin may have waiting for it to take over.
 pub const MAX_HELD: usize = 67108864
 
@@ -977,6 +980,9 @@ pub struct DataFolders {
     pub wait_limit_ns: u64 = TICK_WAIT_NS
     waited_ns: u64 = 0
     heard_ns: u64? = none
+    // How long each plugin has waited for what it asked outside, in this tick, or in all before the
+    // first.
+    outside: Map<String, u64> = Map<String, u64>()
     ticking: bool = false
     holding: bool = false
     held: SortedMap<String, Held> = SortedMap<String, Held>()
@@ -1012,6 +1018,7 @@ impl DataFolders {
     pub fn drop_plugin(mut self, id: String) {
         _ = self.folders.remove(id.copy())
         _ = self.used.remove(id.copy())
+        _ = self.outside.remove(id.copy())
         _ = self.held.remove(id.copy())
         if let engine = mut self.databases.find(id) { engine.close_all() }
         if let engine = mut self.replaced.find(id) { engine.close_all() }
@@ -1048,6 +1055,37 @@ impl DataFolders {
         self.ticking = true
         self.waited_ns = if let before = self.heard_ns.take() { self.waited_ns.saturating_sub(before) } else { 0 }
         if not self.used.is_empty() { self.used.clear() }
+        if not self.outside.is_empty() { self.outside.clear() }
+    }
+
+    /// How long plugin `id` may still wait for what it asked outside, where it may hold a tick up for
+    /// `hold_ns` (CAL-2839).
+    pub fn outside_left_ns(self, id: String, hold_ns: u64) -> u64 {
+        let used = self.outside.get(id) ?? 0
+        return if self.ticking { hold_ns.saturating_sub(used).min(self.wait_left_ns()) } else { START_WAIT_NS.saturating_sub(used) }
+    }
+
+    /// Counts `ns` it waited for that.
+    pub fn waited_outside(mut self, id: String, ns: u64) {
+        self.outside.insert(id.copy(), (self.outside.get(id) ?? 0) + ns)
+        if self.ticking { self.waited(ns) }
+    }
+
+    /// Recording, keeps what a call that isn't one of these, but is made in between, came to.
+    pub fn record(mut self, key: String, data: List<u8>) {
+        if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: key.copy(), data: data.copy() }) }
+    }
+
+    /// Replaying, what the recording's next call came to, which is to be `key`.
+    pub fn recorded(mut self, key: String) -> List<u8>? {
+        let next = self.tape.next
+        let input = if let replay = self.tape.replay { if next < replay.len() and replay[next].key == key { some(replay[next].data.copy()) } else { none } } else { none }
+        if let data = input {
+            self.tape.next += 1
+            return some(data)
+        }
+        self.differ("the replay made the call {key} out of order")
+        return none
     }
 
     /// The hang guard hears from the server now, `PluginHost.tick_heard`: what's waited from here on

@@ -30,7 +30,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENT
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, WorldInfo}
@@ -10408,6 +10408,31 @@ impl HostV1 for CoreHost {
         var h = unsafe { services_at(at) }
         let status = h.value.async_result(token, op, mut out)
         unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    // Holds the server up, as Paper's main thread does for what it asked outside (CAL-2839). What that
+    // takes is kept off the plugin's budgets, as a data folder call's is, and limited on its own.
+    fn async_wait(mut self, ctx: CtxToken, timeout_ms: u32, out: mut AsyncWait) -> i32 {
+        if self.sensing() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        let clocks = if let b = s.value.bindings { (b.folder_clock, b.service_clock) } else { (0u64, 0u64) }
+        unsafe { _ = s.into_ptr() }
+        // As for `chunk_load`: the driver is asked over a queue from outside a native plugin's heap.
+        if native { return STATUS_UNSUPPORTED }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_wait(token, timeout_ms, mut out)
+        unsafe { _ = h.into_ptr() }
+        // On a set clock no time passes in the host, so there's none to give back.
+        if clocks.0 != 0 {
+            var cells: List<u64> = [clocks.0]
+            if clocks.1 != 0 { cells.push(clocks.1) }
+            off_budget(cells, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
         return status
     }
 

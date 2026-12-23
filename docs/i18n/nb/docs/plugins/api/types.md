@@ -640,6 +640,17 @@ Volumglidebryteren en klient spiller en lyd under.
 | `voice` | 9 | Stemmer og tale. |
 | `ui` | 10 | Brukergrensesnittet. |
 
+### AsyncWaitEnd
+
+Hva som avsluttet en `async_wait`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `result` | 0 | En av pluginens operasjoner har et resultat, eller en socket en melding. |
+| `time_up` | 1 | Ingenting kom i løpet av tiden det ble bedt om. |
+| `limit` | 2 | Ingenting kom i løpet av tiden serveren har til det. |
+| `nothing` | 3 | Ingen av pluginens operasjoner pågår, så ingenting kan komme. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
@@ -1124,3 +1135,13 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 | `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### AsyncWait
+
+Hva `async_wait` førte til. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | Operasjonen, for `async_result`, eller 0 når ingenting kom. |
+| `waited_ms` | `u32` | 8 | Hvor lenge serveren ble holdt igjen, i millisekunder, slik det er registrert i inndataloggen. `server_now_millis` forblir det den var. |
+| `end` | `u32` | 12 | En `AsyncWaitEnd`. |

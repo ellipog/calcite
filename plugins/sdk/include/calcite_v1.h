@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 409u
+#define CALCITE_V1_FN_COUNT 411u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -452,6 +452,10 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_AMBIENT 8u
 #define CALCITE_V1_SOUND_CATEGORY_VOICE 9u
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
+#define CALCITE_V1_ASYNC_WAIT_END_RESULT 0u
+#define CALCITE_V1_ASYNC_WAIT_END_TIME_UP 1u
+#define CALCITE_V1_ASYNC_WAIT_END_LIMIT 2u
+#define CALCITE_V1_ASYNC_WAIT_END_NOTHING 3u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -1258,6 +1262,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
 
+/* What `async_wait` came to. */
+typedef struct CalciteV1AsyncWait {
+    uint64_t op;
+    uint32_t waited_ms;
+    uint32_t end;
+} CalciteV1AsyncWait;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1AsyncWait) == 16, "CalciteV1AsyncWait is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, op) == 0, "CalciteV1AsyncWait.op is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, waited_ms) == 8, "CalciteV1AsyncWait.waited_ms is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, end) == 12, "CalciteV1AsyncWait.end is at 12");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1625,6 +1640,8 @@ typedef struct CalciteHostV1 {
     int32_t (*database_set)(void* host, uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_columns)(void* host, uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_copy)(void* host, uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_409[1];
+    int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3262,6 +3279,16 @@ CALCITE_V1_IMPORT("database_columns") int32_t calcite_v1_database_columns(uint64
  * backup does. (ID 408)
  */
 CALCITE_V1_IMPORT("database_copy") int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
+/* Holds the server up until one of the plugin's operations has a result or one of its sockets a
+ * message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or a
+ * database on the main thread. `async_result` then gives the result, and the callback isn't called
+ * for it. The next call gives the next one. The time doesn't count toward the plugin's budgets. In
+ * a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5 seconds, and all
+ * plugins together 15 with their files and chunks, less where `crash-hang-seconds` or
+ * `max-tick-time` comes to under 25 seconds. While the server starts, before the first tick, a
+ * plugin has a minute. A native plugin gets `unsupported`. (ID 410)
+ */
+CALCITE_V1_IMPORT("async_wait") int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

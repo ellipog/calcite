@@ -640,6 +640,17 @@ Volymreglaget en klient spelar ett ljud under.
 | `voice` | 9 | Röster och tal. |
 | `ui` | 10 | Gränssnittet. |
 
+### AsyncWaitEnd
+
+Vad som avslutade en `async_wait`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `result` | 0 | En av pluginens åtgärder har ett resultat, eller en socket ett meddelande. |
+| `time_up` | 1 | Inget kom under tiden som begärdes. |
+| `limit` | 2 | Inget kom under tiden som servern har för det. |
+| `nothing` | 3 | Ingen av pluginens åtgärder pågår, så inget kan komma. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
@@ -1124,3 +1135,13 @@ Det `data_folder_stat` hittade. 24 byte, justerat till 8.
 | `modified` | `i64` | 8 | När den senast ändrades, i millisekunder sedan 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Noll. |
+
+### AsyncWait
+
+Vad `async_wait` ledde till. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | Åtgärden, för `async_result`, eller 0 när inget kom. |
+| `waited_ms` | `u32` | 8 | Hur länge servern hölls upp, i millisekunder, som det spelats in i indataloggen. `server_now_millis` förblir vad den var. |
+| `end` | `u32` | 12 | En `AsyncWaitEnd`. |

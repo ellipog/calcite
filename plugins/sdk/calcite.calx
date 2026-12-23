@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10015
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count. IDs that
 /// are left out count too, and `fn_info` has none for them.
-pub const FN_COUNT: u32 = 409
+pub const FN_COUNT: u32 = 411
 /// How many events the ABI defines, those left out among them.
 pub const EVENT_COUNT: u32 = 138
 /// How many providers the ABI defines.
@@ -943,6 +943,14 @@ pub const SOUND_CATEGORY_AMBIENT: u32 = 8
 pub const SOUND_CATEGORY_VOICE: u32 = 9
 /// `SoundCategory.ui`: The interface.
 pub const SOUND_CATEGORY_UI: u32 = 10
+/// `AsyncWaitEnd.result`: One of the plugin's operations has a result, or a socket a message.
+pub const ASYNC_WAIT_END_RESULT: u32 = 0
+/// `AsyncWaitEnd.time_up`: Nothing came in the time asked for.
+pub const ASYNC_WAIT_END_TIME_UP: u32 = 1
+/// `AsyncWaitEnd.limit`: Nothing came in the time the server has for it.
+pub const ASYNC_WAIT_END_LIMIT: u32 = 2
+/// `AsyncWaitEnd.nothing`: No operation of the plugin's is under way, so nothing can come.
+pub const ASYNC_WAIT_END_NOTHING: u32 = 3
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply,
 /// and since 1.21 cancelling closes the connection without one.
@@ -4542,6 +4550,73 @@ impl DataFolderStat {
     }
 }
 
+/// The size of a `AsyncWait` record, in bytes.
+pub const ASYNC_WAIT_SIZE: usize = 16
+
+/// What `async_wait` came to.
+pub struct AsyncWait {
+    /// The operation, for `async_result`, or 0 where nothing came.
+    pub op: u64 = 0
+    /// How long the server was held up, in milliseconds, as recorded in the input log.
+    /// `server_now_millis` stays what it was.
+    pub waited_ms: u32 = 0
+    /// An `AsyncWaitEnd`.
+    pub end: u32 = 0
+}
+
+impl AsyncWait {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.op)
+        bytes.put_u32_le(mut out, self.waited_ms)
+        bytes.put_u32_le(mut out, self.end)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 16 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> AsyncWait {
+        return AsyncWait { op: bytes.u64_le(b, at + 0), waited_ms: bytes.u32_le(b, at + 8), end: bytes.u32_le(b, at + 12) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> AsyncWait? {
+        if b.len() != ASYNC_WAIT_SIZE {
+            return none
+        }
+        return some(AsyncWait.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<AsyncWait>? {
+        if b.len() % ASYNC_WAIT_SIZE != 0 {
+            return none
+        }
+        var out: List<AsyncWait> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(AsyncWait.read(b, at))
+            at += ASYNC_WAIT_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<AsyncWait>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * ASYNC_WAIT_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -7510,6 +7585,18 @@ fn do_database_copy(token: u64, database: u32, name: String, path: String, resto
     return out
 }
 
+fn do_async_wait(token: u64, timeout_ms: u32) -> AsyncWait ! AbiError {
+    var out: List<u8> = []
+    let status = abi.async_wait(token, timeout_ms, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = AsyncWait.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -10384,6 +10471,18 @@ impl GlobalCtx {
     /// SQLite's backup does.
     pub fn database_copy(self, database: u32, name: String, path: String, restore: bool) -> List<u8> ! AbiError {
         return try do_database_copy(self.token, database, name, path, restore)
+    }
+
+    /// Holds the server up until one of the plugin's operations has a result or one of its sockets
+    /// a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or
+    /// a database on the main thread. `async_result` then gives the result, and the callback isn't
+    /// called for it. The next call gives the next one. The time doesn't count toward the plugin's
+    /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
+    /// seconds, and all plugins together 15 with their files and chunks, less where
+    /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+    pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
+        return try do_async_wait(self.token, timeout_ms)
     }
 }
 
@@ -13443,5 +13542,17 @@ impl ServerCtx {
     /// SQLite's backup does.
     pub fn database_copy(self, database: u32, name: String, path: String, restore: bool) -> List<u8> ! AbiError {
         return try do_database_copy(self.token, database, name, path, restore)
+    }
+
+    /// Holds the server up until one of the plugin's operations has a result or one of its sockets
+    /// a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or
+    /// a database on the main thread. `async_result` then gives the result, and the callback isn't
+    /// called for it. The next call gives the next one. The time doesn't count toward the plugin's
+    /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
+    /// seconds, and all plugins together 15 with their files and chunks, less where
+    /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+    pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
+        return try do_async_wait(self.token, timeout_ms)
     }
 }

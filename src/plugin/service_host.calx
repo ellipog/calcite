@@ -17,7 +17,7 @@ import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
 import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
-    ABI_VERSION, AbiHandle, CAP_DATA_FOLDER, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
+    ABI_VERSION, ASYNC_WAIT_END_LIMIT, ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiHandle, AsyncWait, CAP_DATA_FOLDER, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
@@ -44,7 +44,9 @@ import server.link.{PlayerFileInput, PlayerFileTape}
 import server.saving.{Save, Saving}
 import std.bytes.{u32_le}
 import std.crypto.{random_bytes}
+import protocol.wire.{Reader, Writer}
 import std.path.{join}
+import std.time.{Instant}
 
 const MAX_CHUNK_EVENT_SERIAL: u32 = (1 << 23) - 1
 
@@ -394,6 +396,8 @@ struct Plugin {
     // A config a live reload's new version wrote defaults to as it loaded, saved once the new
     // version takes over (CAL-2052).
     unsaved: bool = false
+    // How long it may hold a tick up, with `hold_tick`.
+    hold_ns: u64 = 0
 }
 
 /// An invocation: its token, its plugin, the region it runs in (`none` for the global phase), its
@@ -991,6 +995,11 @@ impl ServiceHost {
         let loaded = self.store.load(data, id, Owner.Global)
         if not self.files.replay { self.store.find_entities(self.files) }
         return problem ?? loaded
+    }
+
+    /// Says that plugin `id` may take `ms` over a tick, with `hold_tick`.
+    pub fn may_hold(mut self, id: String, ms: i32) {
+        if let p = mut self.plugins.find(id) { p.hold_ns = u64.wrap(ms.max(0)) * 1000000 }
     }
 
     // An old invocation must never acquire a replacement plugin's grants or publish its exports.
@@ -2967,6 +2976,64 @@ impl HostV1 for ServiceHost {
         let seen = self.see_op(ctx, plugin, op.raw)
         if seen.status != STATUS_OK { return seen.status }
         return self.io.result(plugin, op.raw, mut out)
+    }
+
+    // Holds the server up until something comes of one of the plugin's operations (CAL-2839). What it
+    // came to is recorded among the data folder's calls, and a replay waits for nothing.
+    fn async_wait(mut self, ctx: CtxToken, timeout_ms: u32, out: mut AsyncWait) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let key = "{plugin} wait {timeout_ms}"
+        // What a call asks for is started once it has returned, as nothing comes of one that fails. A call
+        // that waits needs it started now, whatever becomes of the call.
+        var asked: IoQueue? = none
+        if let c = mut self.calls[usize(ctx.slot())] { asked = c.staged.take() }
+        if let q = mut asked { self.io.adopt_waiting(mut q) }
+        if let c = mut self.calls[usize(ctx.slot())] { c.staged = asked }
+        if self.folders.tape.replay != none or self.files.replay {
+            let kept = self.folders.recorded(key) else return STATUS_IO_ERROR
+            var r = Reader.new(kept)
+            let ok(took) = r.i32() else return STATUS_IO_ERROR
+            let ok(ended) = r.i32() else return STATUS_IO_ERROR
+            out = AsyncWait { waited_ms: u32.wrap(took), end: u32.wrap(ended) }
+            if out.end != ASYNC_WAIT_END_RESULT { return STATUS_OK }
+            let ok(op) = r.i64() else return STATUS_IO_ERROR
+            let ok(last) = r.bool() else return STATUS_IO_ERROR
+            out.op = u64.wrap(op)
+            self.io.take_awaited(plugin, out.op, r.rest(), last)
+            return STATUS_OK
+        }
+        var w = Writer.new()
+        if not self.io.can_await(plugin) {
+            // What's held until a new version or process has taken over isn't asked yet.
+            out = AsyncWait { end: if self.io.is_holding() { ASYNC_WAIT_END_LIMIT } else { ASYNC_WAIT_END_NOTHING } }
+            w.i32(0)
+            w.i32(i32.wrap(out.end))
+            self.folders.record(key, w.into_bytes())
+            return STATUS_OK
+        }
+        let hold = if let p = self.plugins.find(plugin) { p.hold_ns } else { 0u64 }
+        let most = self.folders.outside_left_ns(plugin, hold)
+        let wanted = u64(timeout_ms) * 1000000
+        let began = unsafe { Instant.now() }
+        let came = self.io.await_one(plugin, wanted.min(most))
+        let took = unsafe { Instant.now() }.nanos_since(began)
+        self.folders.waited_outside(plugin, took)
+        // Rounded up, so that a plugin that waits for a time to come finds that it has.
+        out = AsyncWait { waited_ms: u32.wrap((took + 999999) / 1000000) }
+        w.i32(i32.wrap(out.waited_ms))
+        if let (op, result, last) = came {
+            w.i32(i32.wrap(ASYNC_WAIT_END_RESULT))
+            w.i64(i64.wrap(op))
+            w.bool(last)
+            w.raw(result)
+            out.op = op
+            self.io.take_awaited(plugin, op, result, last)
+        } else {
+            out.end = if not self.io.can_await(plugin) { ASYNC_WAIT_END_NOTHING } else if most < wanted { ASYNC_WAIT_END_LIMIT } else { ASYNC_WAIT_END_TIME_UP }
+            w.i32(i32.wrap(out.end))
+        }
+        self.folders.record(key, w.into_bytes())
+        return STATUS_OK
     }
 
     fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {

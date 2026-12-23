@@ -2864,4 +2864,12 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
     return t->database_copy(t->host, ctx, database, name_ptr, name_len, path_ptr, path_len, restore, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 410u || (size_t)t->struct_size < offsetof(CalciteHostV1, async_wait) + sizeof(t->async_wait) || t->async_wait == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->async_wait(t->host, ctx, timeout_ms, out_ptr, out_cap);
+}
+
 #endif
