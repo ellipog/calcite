@@ -1,0 +1,173 @@
+module jrt.item_tiles
+
+import jrt.meta_fields.{taken_by}
+import jrt.stack.{Stack, compound, flag, int_in, is_set, listed_tags, whole}
+import std.nbt.{Tag}
+
+// What an item has of the block entity it places. Some of it has a component of its own, such as what's in
+// a shulker box, and the rest is in its `block_entity_data`. A block entity saves all of it in fields. This
+// makes one of the other, as the game does when a block is placed and picked again.
+
+/// The components that are the same as a field.
+const SAME: [(str, str); 7] = [("lock", "lock"), ("bees", "bees"), ("pot_decorations", "sherds"), ("banner_patterns", "patterns"), ("sign_text_front", "front_text"), ("sign_text_back", "back_text"), ("custom_name", "CustomName")]
+
+/// The ID of the block entity a block has.
+pub fn tile_id(block: String) -> String {
+    let name = block.trim_prefix("minecraft:").copy()
+    for (end, id) in [("shulker_box", "shulker_box"), ("copper_chest", "chest"), ("hanging_sign", "hanging_sign"), ("_sign", "sign"), ("_banner", "banner"), ("_shelf", "shelf"), ("campfire", "campfire"), ("command_block", "command_block"), ("copper_golem_statue", "copper_golem_statue")] {
+        if name.ends_with(end) {
+            return "minecraft:{id}"
+        }
+    }
+    return match name {
+        "spawner" => "minecraft:mob_spawner",
+        "bee_nest" => "minecraft:beehive",
+        "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
+        _ => "minecraft:{name}",
+    }
+}
+
+// The components a block entity takes from an item of the block, its name with them.
+fn components_of(block: String) -> List<str> {
+    var out = taken_by(block)
+    if block.ends_with("_banner") {
+        out.push("banner_patterns")
+    }
+    if out.contains("lock") or block.ends_with("_banner") or block.ends_with("command_block") or block.ends_with("enchanting_table") {
+        out.push("custom_name")
+    }
+    return out
+}
+
+/// The components of an item of a block that only its block entity takes.
+pub fn tile_parts(block: String) -> List<str> {
+    var out = taken_by(block)
+    out.push("block_entity_data")
+    return out
+}
+
+// Where a block that holds one item has it.
+fn holds_one(block: String) -> bool {
+    return block == "minecraft:decorated_pot"
+}
+
+/// The fields a block entity of the block `block` has from an item.
+pub fn tile_fields(s: Stack, block: String) -> LinkedMap<String, Tag> {
+    var out = compound(s.part("block_entity_data"))
+    if let String(id) = out.find("id")?.copy() ?? Tag.End {
+        // It says nothing to a block entity of another kind.
+        if whole(id) != tile_id(block) {
+            out = LinkedMap()
+        }
+    }
+    for place in ["x", "y", "z"] {
+        _ = out.remove(place)
+    }
+    out.insert("id", Tag.String(tile_id(block)))
+    let taken = components_of(block)
+    for (part, name) in SAME {
+        if taken.contains(part) {
+            _ = out.remove(name)
+            if let t = s.part(part) {
+                out.insert(String(name), t)
+            }
+        }
+    }
+    if taken.contains("waxed") {
+        out.insert("is_waxed", flag(s.has("waxed")))
+    }
+    if taken.contains("container_loot") {
+        if let Compound(loot) = s.part("container_loot") ?? Tag.End {
+            for (key, name) in [("loot_table", "LootTable"), ("seed", "LootTableSeed")] {
+                _ = out.remove(name)
+                if let t = loot.find(key) {
+                    out.insert(String(name), t.copy())
+                }
+            }
+        }
+    }
+    if taken.contains("container") {
+        var held: List<Tag> = []
+        for one in listed_tags(s.part("container")) {
+            let Compound(m) = one else continue
+            let item = Stack.from_nbt(m.find("item")?.copy() ?? Tag.End)
+            let Compound(fields) = item.to_nbt() ?? Tag.End else continue
+            if holds_one(block) {
+                out.insert("item", Tag.Compound(fields))
+                break
+            }
+            var kept: LinkedMap<String, Tag> = LinkedMap()
+            kept.insert("Slot", Tag.Byte(i8.wrap(int_in(m, "slot", 0))))
+            for (key, value) in fields {
+                kept.insert(key.copy(), value.copy())
+            }
+            held.push(Tag.Compound(kept))
+        }
+        if not holds_one(block) {
+            out.insert("Items", Tag.List(held))
+        }
+    }
+    return out
+}
+
+/// Gives an item of a block what a block entity of it has in its fields.
+pub fn put_tile(s: mut Stack, block: String, fields: LinkedMap<String, Tag>) {
+    var rest = fields.copy()
+    let taken = components_of(block)
+    for (part, name) in SAME {
+        if taken.contains(part) {
+            s.reset(part)
+            if let t = rest.remove(name) {
+                if t != Tag.List([]) {
+                    s.put(part, t)
+                }
+            }
+        }
+    }
+    if taken.contains("waxed") {
+        s.mark("waxed", is_set(rest, "is_waxed", false))
+        _ = rest.remove("is_waxed")
+    }
+    if taken.contains("container_loot") {
+        s.reset("container_loot")
+        if let table = rest.remove("LootTable") {
+            var loot: LinkedMap<String, Tag> = LinkedMap()
+            loot.insert("loot_table", table)
+            if let seed = rest.find("LootTableSeed") {
+                loot.insert("seed", seed.copy())
+            }
+            s.put("container_loot", Tag.Compound(loot))
+        }
+        _ = rest.remove("LootTableSeed")
+    }
+    if taken.contains("container") {
+        s.reset("container")
+        let held: List<Tag> = if let one = rest.remove("item") { [one] } else { listed_tags(rest.remove("Items")) }
+        var slots: List<Tag> = []
+        for t in held {
+            let item = Stack.from_nbt(t)
+            if item.is_empty() {
+                continue
+            }
+            var slot: LinkedMap<String, Tag> = LinkedMap()
+            slot.insert("slot", Tag.Int(int_in(compound(some(t.copy())), "Slot", 0)))
+            var m = compound(some(item.written()))
+            if item.count == 1 {
+                _ = m.remove("count")
+            }
+            slot.insert("item", Tag.Compound(m))
+            slots.push(Tag.Compound(slot))
+        }
+        if not slots.is_empty() {
+            s.put("container", Tag.List(slots))
+        }
+    }
+    for place in ["x", "y", "z", "components"] {
+        _ = rest.remove(place)
+    }
+    s.reset("block_entity_data")
+    if rest.len() > 1 or (rest.len() == 1 and not rest.contains("id")) {
+        rest.insert("id", Tag.String(tile_id(block)))
+        s.put("block_entity_data", Tag.Compound(rest))
+    }
+}
