@@ -149,7 +149,7 @@ impl Part for KitCommand {
 
 Después, su `part_call` procesa la llamada, como en el ejemplo Homes. `CommandInput.read` da en `path` todas las palabras de la ruta, así que se pueden distinguir los comandos que comparten la primera. `command` es solo la primera palabra. Un servidor más antiguo no envía nada más, y entonces `path` tiene una sola palabra. En ese caso, compara el `target` de la llamada con el handle que devolvió `command_register`.
 
-Un comando registrado con la ruta `["/set"]`, o con `@command("/set")`, es `//set` en el chat y `/<plugin>:/set` con el ID del plugin. La consola y RCON quitan una `/` del principio de la línea, así que allí también es `//set`. Una línea de un archivo de función no puede empezar con `/`, así que ahí escribe `<plugin>:/set`. Un servidor más antiguo rechaza un nombre así con `bad_layout`.
+Un comando registrado con la ruta `["/set"]`, o con `@command("/set")`, es `//set` en el chat y `/<plugin>:/set` con el ID del plugin. La consola y RCON quitan una `/` del principio de la línea, así que allí también es `//set`. Una línea de un archivo de función no puede empezar con `/`, así que ahí escribe `<plugin>:/set`. `command_run_console` usa su línea tal cual, así que en ella es `/set`. Un servidor más antiguo rechaza un nombre así con `bad_layout`.
 
 ## Nodos de permiso {#permission-nodes}
 

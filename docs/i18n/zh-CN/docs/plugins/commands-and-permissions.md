@@ -149,7 +149,7 @@ impl Part for KitCommand {
 
 之后由它的 `part_call` 处理调用，与 Homes 示例相同。`CommandInput.read` 在 `path` 中给出路径的所有词，因此可以区分第一个词相同的命令。`command` 只是第一个词。旧版服务器只发送这个词，此时 `path` 也只有一个词。遇到这种情况，请将调用的 `target` 与 `command_register` 返回的句柄进行比较。
 
-用路径 `["/set"]` 或 `@command("/set")` 注册的命令，在聊天栏中是 `//set`，带上插件 ID 则是 `/<plugin>:/set`。控制台和 RCON 会去掉行首的一个 `/`，所以在那里也输入 `//set`。函数文件中的行不能以 `/` 开头，请写成 `<plugin>:/set`。旧版服务器会以 `bad_layout` 拒绝这样的名称。
+用路径 `["/set"]` 或 `@command("/set")` 注册的命令，在聊天栏中是 `//set`，带上插件 ID 则是 `/<plugin>:/set`。控制台和 RCON 会去掉行首的一个 `/`，所以在那里也输入 `//set`。函数文件中的行不能以 `/` 开头，请写成 `<plugin>:/set`。`command_run_console` 会原样使用传入的行，所以在那里写 `/set`。旧版服务器会以 `bad_layout` 拒绝这样的名称。
 
 ## 权限节点 {#permission-nodes}
 

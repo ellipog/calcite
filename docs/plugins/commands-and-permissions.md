@@ -149,7 +149,7 @@ impl Part for KitCommand {
 
 Its `part_call` then handles the call, as in the Homes sample. `CommandInput.read` gives every word of the path in `path`, so commands that share their first word can be told apart. `command` is only the first word. An older server sends no more than that, and `path` then has one word. There, compare the call's `target` with the handle `command_register` returned.
 
-A command registered with the path `["/set"]`, or with `@command("/set")`, is `//set` in chat and `/<plugin>:/set` with the plugin's ID. The console and RCON take one `/` off the start of a line, so it's `//set` there too. A line in a function file can't start with a `/`, so write `<plugin>:/set` there. An older server refuses such a name with `bad_layout`.
+A command registered with the path `["/set"]`, or with `@command("/set")`, is `//set` in chat and `/<plugin>:/set` with the plugin's ID. The console and RCON take one `/` off the start of a line, so it's `//set` there too. A line in a function file can't start with a `/`, so write `<plugin>:/set` there. `command_run_console` takes its line as it is, so it's `/set` in that. An older server refuses such a name with `bad_layout`.
 
 ## Permission nodes
 

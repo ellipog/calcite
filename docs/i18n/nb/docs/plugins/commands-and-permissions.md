@@ -149,7 +149,7 @@ impl Part for KitCommand {
 
 `part_call` i samme del håndterer deretter kallet, som i eksempelet Homes. `CommandInput.read` gir alle ordene i stien i `path`, så kommandoer med samme første ord kan skilles fra hverandre. `command` er bare det første ordet. En eldre server sender ikke mer enn det, og da har `path` ett ord. Sammenlign i så fall `target` i kallet med handlet som `command_register` returnerte.
 
-En kommando som er registrert med stien `["/set"]`, eller med `@command("/set")`, er `//set` i chatten og `/<plugin>:/set` med pluginens ID. Konsollen og RCON fjerner én `/` fra starten av en linje, så der er den også `//set`. En linje i en funksjonsfil kan ikke begynne med `/`, så skriv `<plugin>:/set` der. En eldre server avviser et slikt navn med `bad_layout`.
+En kommando som er registrert med stien `["/set"]`, eller med `@command("/set")`, er `//set` i chatten og `/<plugin>:/set` med pluginens ID. Konsollen og RCON fjerner én `/` fra starten av en linje, så der er den også `//set`. En linje i en funksjonsfil kan ikke begynne med `/`, så skriv `<plugin>:/set` der. `command_run_console` bruker linjen som den er, så der er den `/set`. En eldre server avviser et slikt navn med `bad_layout`.
 
 ## Tillatelsesnoder {#permission-nodes}
 
