@@ -36,6 +36,8 @@ import plugin.abi_v1.{WorldBorderState, WorldInfo}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
+import datafix.fixes.{fix_item}
+import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, after_ops, bag_named, sized, slots_after, slots_tag, slots_of, view_tag, works_alone}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, PluginLimits, Uuid}
@@ -67,6 +69,7 @@ import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget}
 import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServerFacts, ServiceHost, field_fits, valid_console_line}
 import plugin.crafting.{RecipeReader}
+import plugin.live_recipes.{RecipeOp, changed_by, names_after, read_live}
 import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
@@ -82,6 +85,7 @@ import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORL
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
 import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
 import random.legacy.{LegacyRandom}
@@ -104,6 +108,8 @@ import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
+import world.crafting.{Input, find as find_recipe, made_by, remaining_by}
+import world.recipes.{Recipes}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.uuids.{uuid_of}
@@ -1105,6 +1111,32 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
     return (STATUS_OK, some(stack))
 }
 
+// The entries of the tag `name`, written `tag`, of a registry by their names, or just the entry `id`.
+fn tag_names(r: Registry, name: Identifier, tag: String, id: u32?) -> List<String>? {
+    if not r.has_tag(name) { return none }
+    var out = List<String>()
+    if let one = id {
+        if r.tag_has(tag, i32.wrap(one)) and usize(one) < r.entries.len() { out.push(r.entries[usize(one)].to_string()) }
+        return some(out)
+    }
+    for n in r.tag_ids(name) {
+        if usize.wrap(n) < r.entries.len() { out.push(r.entries[usize.wrap(n)].to_string()) }
+    }
+    return some(out)
+}
+
+// Whether `now` is still the data of the entity `was` is of: its type, its UUID and its place are
+// the server's (CAL-2835).
+fn same_entity(was: Tag, now: Tag) -> bool {
+    let Tag.Compound(a) = was else return false
+    let Tag.Compound(b) = now else return false
+    for key in ["id", "UUID", "Pos"] {
+        if not b.contains(key) { continue }
+        if not a.contains(key) or not a[key].java_equals(b[key]) { return false }
+    }
+    return true
+}
+
 /// What a region or global call sent a connection, by its `connection` handle, which the network
 /// sends as the next tick starts, in the order the calls made them: a custom payload on a channel,
 /// or a play packet `packet_send` built, its ID and then its body (CAL-2069). Or a
@@ -1372,6 +1404,10 @@ pub struct Effects {
     pub grant: InventoryGrant? = none
     pub container_slots: List<(usize, Tag?)> = []
     pub virtual_inventories: List<VirtualInventoryOpen> = []
+    /// What the call did to menus and to inventories other than players' own, in call order (CAL-2835).
+    pub menus: List<MenuOp> = []
+    /// What it did to the recipes, in call order (CAL-2835).
+    pub recipes: List<RecipeOp> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
@@ -1524,6 +1560,7 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            if call.event == EVENT_ITEM_DROP and name == "nbt" and not same_entity(fields.find("nbt")?.copy() ?? Tag.End, tag) { fail STATUS_BAD_ARGUMENT }
             if call.event == EVENT_PLAYER_USE_ITEM {
                 if name == "cooldown_ticks" {
                     let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
@@ -1834,6 +1871,9 @@ pub struct Bindings {
     pub visibility_settings: Shared<List<u8>>? = none
     pub visibility_stats: Shared<List<u8>>? = none
     pub menu_owner: (u32, u64)? = none
+    /// The plugin whose call it is, where it may open menus over containers of its own: any call in
+    /// the server scope (CAL-2835).
+    pub bag_owner: (u32, u64)? = none
     pub menu_serial: i64 = 0
     pub pending_views: Set<i64> = Set<i64>()
     // Only the plugin owning this top-level call can spend its queue budget.
@@ -1912,6 +1952,15 @@ pub struct Bindings {
     pub ordered: Shared<List<EntityOrder>>? = none
     /// What loads a chunk for such a call while the server waits.
     pub chunks: dyn LentChunks? = none
+    /// The menus players have open and what's in them, for such a call (CAL-2835), and what the calls
+    /// before it did to them that the server hasn't yet.
+    pub menus: dyn LentMenus? = none
+    pub menu_ops: Shared<List<MenuOp>>? = none
+    /// What the calls before this one did to the recipes, which the server is yet to do.
+    pub recipe_ops: Shared<List<RecipeOp>>? = none
+    /// Whether a level made the call in the middle of its own work, such as unloading chunks, which
+    /// loading one would change under it.
+    pub in_level: bool = false
     /// The address of the loader's own service clock, 0 for none, as on a set clock: what the time
     /// of data folder calls is kept off, for a call no other service clock times and for the end of
     /// the tick (CAL-2839).
@@ -2204,6 +2253,10 @@ pub struct CoreState {
     // serials (which start at one in every host). Only current grants resolve.
     next_inventory: u64 = 0
     inventory_grants: List<(AbiHandle, u64)> = []
+    // Those `inventory_find` gave, each with its slots as they were before this call (CAL-2835).
+    bags: List<(AbiHandle, BagKey, List<Tag?>)> = []
+    // What reads the recipes this plugin adds, made for the first.
+    live_reader: Box<RecipeReader>? = none
     scratch: Map<u64, List<u8>> = Map<u64, List<u8>>()
     scratch_left: usize = 0
     input: List<u8> = List<u8>()
@@ -2326,6 +2379,7 @@ impl CoreState {
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.bags.is_empty() { self.bags.clear() }
         self.scratch_left = EFFECT_BYTES
         self.effect_most = if load { LOAD_EFFECT_BYTES } else { EFFECT_BYTES }
         self.effect_left = self.effect_most
@@ -2357,6 +2411,7 @@ impl CoreState {
         if self.stage_random != none { self.stage_random = none }
         self.live = 0
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.bags.is_empty() { self.bags.clear() }
         if not self.scratch.is_empty() { self.scratch.clear() }
         if self.kept_set {
             self.kept.clear()
@@ -2455,6 +2510,22 @@ impl CoreState {
             }
         }
         return b.custom.value.resolve(registry, name)
+    }
+
+    // The entries of a tag of a registry by their names, none for one that isn't there; or, asked of
+    // the entry `id` alone, just that one if it's in it (CAL-2835).
+    fn tagged(self, registry: u32, tag: String, id: u32?) -> List<String>? {
+        let b = self.bindings else return none
+        let v = b.vanilla else return none
+        let ok(name) = Identifier.parse(tag) else return none
+        let (key, kind) = registry_name(registry)
+        let at = (match kind {
+            0 => v.value.find_builtin(key),
+            1 => v.value.find(key),
+            2 => v.value.find_world(key),
+            _ => none,
+        }) else return none
+        return if kind == 0 { tag_names(v.value.builtin[at], name, tag, id) } else if kind == 1 { tag_names(v.value.synced[at], name, tag, id) } else { tag_names(v.value.world[at], name, tag, id) }
     }
 
     fn name_of(self, registry: u32, id: u32) -> String? {
@@ -2684,6 +2755,8 @@ fn absorb(into: mut Effects, from: Routed) {
     }
     into.inventory.extend(from.effects.inventory)
     into.virtual_inventories.extend(from.effects.virtual_inventories)
+    into.menus.extend(from.effects.menus)
+    into.recipes.extend(from.effects.recipes)
     into.posts.extend(from.effects.posts)
     into.blocks.extend(from.effects.blocks)
     if from.effects.invalidate { into.invalidate = true }
@@ -2829,23 +2902,41 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
-    fn current_storage(self, ctx: CtxToken) -> StorageFiles ! i32 {
+    fn current_storage_handle(self, ctx: CtxToken) -> u64 ! i32 {
         if ctx.scope() != SCOPE_STORAGE { fail STATUS_WRONG_PHASE }
         let state = unsafe { state_at(self.state) }
-        let grant = state.value.storage.copy()
         let live = state.value.live == ctx.raw and ctx.raw != 0
+        var found: (u64, u64)? = none
+        if let (thread, files) = state.value.storage {
+            found = some((thread, files.handle))
+        }
         unsafe { _ = state.into_ptr() }
         if not live { fail STATUS_STALE_CONTEXT }
-        let (thread, files) = grant else fail STATUS_STALE_HANDLE
+        let (thread, handle) = found else fail STATUS_STALE_HANDLE
         if thread != unsafe { calcite_storage_thread() } { fail STATUS_WRONG_PHASE }
-        if files.handle == 0 { fail STATUS_STALE_HANDLE }
-        return files
+        if handle == 0 { fail STATUS_STALE_HANDLE }
+        return handle
     }
 
-    fn storage_files(self, ctx: CtxToken, handle: u64) -> StorageFiles ! i32 {
-        let files = try self.current_storage(ctx)
-        if files.handle != handle { fail STATUS_STALE_HANDLE }
-        return files
+    // The store's files for one call, which hands them back with `put_storage`. Only its own thread
+    // ever takes them.
+    fn take_storage(self, ctx: CtxToken, handle: u64) -> (u64, StorageFiles) ! i32 {
+        if try self.current_storage_handle(ctx) != handle { fail STATUS_STALE_HANDLE }
+        var state = unsafe { state_at(self.state) }
+        let taken = state.value.storage.take()
+        unsafe { _ = state.into_ptr() }
+        let grant = taken else fail STATUS_STALE_HANDLE
+        return grant
+    }
+
+    // Hands the files back after a call that ended with `status`, which it answers.
+    fn put_storage(self, thread: u64, files: own StorageFiles, status: i32) -> i32 {
+        var back = files
+        let failure = back.failure.take()
+        var state = unsafe { state_at(self.state) }
+        state.value.storage = some((thread, back))
+        unsafe { _ = state.into_ptr() }
+        return self.storage_file_status(status, failure)
     }
 
     fn storage_file_status(self, status: i32, failure: String?) -> i32 {
@@ -3296,6 +3387,202 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, true)
         return player
+    }
+
+    // What a call in the server scope reads of menus, and what the calls before it did to them
+    // (CAL-2835).
+    fn lent_menus(self) -> (dyn LentMenus, List<MenuOp>) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var found: (dyn LentMenus, List<MenuOp>)? = none
+        if let b = s.value.bindings {
+            if let lent = b.menus {
+                if b.whole and not b.serving and b.subject == none and b.mob == none {
+                    var before = List<MenuOp>()
+                    if let ops = b.menu_ops { before = ops.value.copy() }
+                    found = some((lent.copy(), before))
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let view = found else fail STATUS_WRONG_PHASE
+        return view
+    }
+
+    // The recipes as the server has them, and what this call and those before it did to them since
+    // (CAL-2835).
+    fn lent_recipes(self) -> (Shared<Recipes>, List<RecipeOp>) ! i32 {
+        let (lent, _) = try self.lent_menus()
+        let now = lent.recipes() else fail STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        var ops = List<RecipeOp>()
+        if let before = s.value.bindings!.recipe_ops { ops = before.value.copy() }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            ops.extend(e.value.recipes)
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return (now, ops)
+    }
+
+    // The recipes in a player's book, as this call left it.
+    fn known_recipes(self, player: AbiHandle) -> List<String> ! i32 {
+        let p = try self.local_player(player, true)
+        if p.departing { fail STATUS_STALE_HANDLE }
+        let (lent, before) = try self.lent_menus()
+        var known = lent.book(player.raw) else fail STATUS_STALE_HANDLE
+        var ops = before
+        ops.extend(self.menu_ops())
+        for op in ops {
+            let MenuOp.Book(who, names, learn) = op else continue
+            if who != player.raw { continue }
+            if learn { known.extend(names) } else { known.retain(|n| not names.contains(n)) }
+        }
+        return known
+    }
+
+    fn queue_recipe(self, op: own RecipeOp, bytes: usize) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.recipes.push(op)
+        return leave(s, e, STATUS_OK)
+    }
+
+    // What this call did to menus so far.
+    fn menu_ops(self) -> List<MenuOp> {
+        var s = unsafe { state_at(self.state) }
+        var ops = List<MenuOp>()
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            ops = e.value.menus.copy()
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return ops
+    }
+
+    fn queue_menu(self, op: own MenuOp, bytes: usize) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.menus.push(op)
+        return leave(s, e, STATUS_OK)
+    }
+
+    // The menu a player has open, as this call left it.
+    fn menu_of(self, player: AbiHandle) -> MenuView ! i32 {
+        let p = try self.local_player(player, true)
+        if p.departing { fail STATUS_STALE_HANDLE }
+        let (lent, before) = try self.lent_menus()
+        var ops = before
+        ops.extend(self.menu_ops())
+        let view = after_ops(lent.menu(player.raw), player.raw, ops) else fail STATUS_STALE_HANDLE
+        return view
+    }
+
+    // The slot of the bag `inventory` names in `bags`, or none if `inventory_find` didn't give it.
+    fn bag_at(self, inventory: AbiHandle) -> usize? {
+        let s = unsafe { state_at(self.state) }
+        let at = s.value.bags.position(|b| b.0 == inventory)
+        unsafe { _ = s.into_ptr() }
+        return at
+    }
+
+    // A bag's slots, or one of them, with what this call put in them.
+    fn bag_slots(self, at: usize) -> List<Tag?> {
+        let s = unsafe { state_at(self.state) }
+        let (_, bag, slots) = s.value.bags[at].copy()
+        unsafe { _ = s.into_ptr() }
+        return slots_after(some(slots), bag, self.menu_ops()) ?? List<Tag?>()
+    }
+
+    fn bag_slot(self, at: usize, slot: u32) -> (i32, Tag?) {
+        var s = unsafe { state_at(self.state) }
+        var held: Tag? = none
+        var status = STATUS_BAD_ARGUMENT
+        if usize(slot) < s.value.bags[at].2.len() {
+            status = STATUS_OK
+            held = s.value.bags[at].2[usize(slot)].copy()
+            if s.value.effects != 0 {
+                let e = s.value.changes()
+                for op in e.value.menus {
+                    if let MenuOp.Put(bag, n, stack) = op {
+                        if n == i32.wrap(slot) and slots_of(bag) == slots_of(s.value.bags[at].1) { held = stack.copy() }
+                    }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return (status, held)
+    }
+
+    // A text component a plugin passes, none for no bytes, and what it takes of the effect budget.
+    fn menu_title(self, title: List<u8>) -> (Component?, usize) ! i32 {
+        if title.is_empty() { return (none, 0) }
+        let (component, bytes) = try virtual_title(title, self.item_codecs())
+        return (some(component), bytes)
+    }
+
+    // The stacks of a list `inventory_read` would give.
+    fn read_slots(self, items: List<u8>) -> List<Tag?> ! i32 {
+        var out = List<Tag?>()
+        if items.is_empty() { return out }
+        let ok(tag) = component_tag(items) else fail STATUS_BAD_LAYOUT
+        let Tag.List(stacks) = tag else fail STATUS_BAD_ARGUMENT
+        if stacks.len() > 256 { fail STATUS_BAD_ARGUMENT }
+        let codecs = self.item_codecs()
+        for raw in stacks {
+            let Tag.Compound(m) = raw else fail STATUS_BAD_ARGUMENT
+            if m.is_empty() {
+                out.push(none)
+                continue
+            }
+            var bytes = List<u8>()
+            if let err(_) = raw.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+            let (status, stack) = read_stack(bytes, codecs.copy())
+            if status != STATUS_OK { fail status }
+            out.push(stack)
+        }
+        return out
+    }
+
+    // Whether what a bag names is there, for a call that opens or reads it.
+    // Offers a plugin gives, each as a merchant's saved ones are.
+    fn read_offers(self, given: Tag) -> List<Tag> ! i32 {
+        let codecs = self.item_codecs() else fail STATUS_UNSUPPORTED
+        var whole = JavaHashMap<String, Tag>()
+        whole.insert(String("Recipes"), given.copy())
+        let Tag.Compound(read) = codecs.value.strict_offers(Tag.Compound(whole)) ?? Tag.End else fail STATUS_BAD_ARGUMENT
+        let Tag.List(all) = read.find("Recipes")?.copy() ?? Tag.End else return List<Tag>()
+        return all
+    }
+
+    fn check_bag(self, bag: BagKey) -> i32 {
+        let player = match bag {
+            BagKey.Player(raw) => raw,
+            BagKey.Ender(raw) => raw,
+            BagKey.Menu(raw) => raw,
+            _ => return STATUS_OK,
+        }
+        if let err(e) = self.local_player(AbiHandle { raw: player }, true) { return e }
+        return STATUS_OK
+    }
+
+    fn container_owner(self) -> (u32, u64, i64) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var grant: (u32, u64, i64)? = none
+        if let b = s.value.bindings {
+            if let (owner, epoch) = b.bag_owner {
+                if b.plugin == owner and b.menu_serial > 0 and not b.lent and not b.serving and b.subject == none and b.mob == none {
+                    grant = some((owner, epoch, b.menu_serial))
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let mine = grant else fail STATUS_WRONG_PHASE
+        return mine
     }
 
     fn inventory_snapshot(self, inventory: AbiHandle) -> Shared<List<Tag?>>? {
@@ -4830,6 +5117,7 @@ impl HostV1 for CoreHost {
         // that uses one from outside its heap, the host's part of it included.
         if native { return STATUS_UNSUPPORTED }
         let chunks = frame.chunks else return STATUS_WRONG_PHASE
+        if frame.in_level { return 0 }
         let worlds = frame.worlds else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         let wall = unsafe { cx_clock_ns() }
@@ -5126,6 +5414,7 @@ impl HostV1 for CoreHost {
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
         if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
+        if let at = self.bag_at(inventory) { return i32.wrap(self.bag_slots(at).len()) }
         if let (_, size, _) = self.virtual_inventory(inventory) { return i32.wrap(size) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
@@ -5144,6 +5433,10 @@ impl HostV1 for CoreHost {
                 unsafe { _ = e.into_ptr() }
             }
             unsafe { _ = s.into_ptr() }
+            item
+        } else if let at = self.bag_at(inventory) {
+            let (status, item) = self.bag_slot(at, slot)
+            if status != STATUS_OK { return status }
             item
         } else if let (_, size, item) = self.virtual_inventory(inventory, some(slot)) {
             if usize(slot) >= size { return STATUS_BAD_ARGUMENT }
@@ -5183,6 +5476,15 @@ impl HostV1 for CoreHost {
             e.value.container_slots.push((usize(slot), stack))
             return leave(s, e, STATUS_OK)
         }
+        if let at = self.bag_at(inventory) {
+            let state = unsafe { state_at(self.state) }
+            let (_, bag, had) = state.value.bags[at].copy()
+            unsafe { _ = state.into_ptr() }
+            if usize(slot) >= had.len() { return STATUS_BAD_ARGUMENT }
+            let (read, stack) = read_stack(item, self.item_codecs())
+            if read != STATUS_OK { return read }
+            return self.queue_menu(MenuOp.Put(bag, i32.wrap(slot), stack), item.len())
+        }
         if let (index, size, _) = self.virtual_inventory(inventory) {
             let decoded: (i32, Tag?) = if usize(slot) >= size {
                 (STATUS_BAD_ARGUMENT, none)
@@ -5218,6 +5520,217 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(item.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
         return leave(s, e, STATUS_OK)
+    }
+
+    fn menu_info(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        out.clear()
+        return if let err(_) = view_tag(view).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn inventory_find(mut self, ctx: CtxToken, holder: List<u8>, out: mut AbiHandle) -> i32 {
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        let (owner, epoch, _) = match self.container_owner() { ok(v) => v, err(e) => return e }
+        let ok(named) = component_tag(holder) else return STATUS_BAD_LAYOUT
+        let bag = bag_named(named, (owner, epoch)) else return STATUS_BAD_ARGUMENT
+        let status = self.check_bag(bag)
+        if status != STATUS_OK { return status }
+        if let BagKey.Player(raw) = bag { return self.player_inventory(ctx, AbiHandle { raw: raw }, mut out) }
+        var s = unsafe { state_at(self.state) }
+        for (handle, held, _) in s.value.bags {
+            if held == bag { out = handle }
+        }
+        unsafe { _ = s.into_ptr() }
+        if out.raw != 0 { return STATUS_OK }
+        // What the calls before this one did is in what it starts from, and so are the slots of a
+        // menu this one opened.
+        var ops = before
+        for op in self.menu_ops() {
+            if let MenuOp.Open(_) = op { ops.push(op.copy()) }
+        }
+        let slots = slots_after(lent.slots(bag), bag, ops) else return STATUS_NOT_FOUND
+        s = unsafe { state_at(self.state) }
+        s.value.next_inventory = (s.value.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        out = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(s.value.next_inventory), u32.wrap(s.value.next_inventory >> 32))
+        s.value.bags.push((out, bag, slots))
+        unsafe { _ = s.into_ptr() }
+        return STATUS_OK
+    }
+
+    fn inventory_read(mut self, ctx: CtxToken, inventory: AbiHandle, out: mut List<u8>) -> i32 {
+        var slots = List<Tag?>()
+        if let at = self.bag_at(inventory) {
+            slots = self.bag_slots(at)
+        } else {
+            let size = self.inventory_size(ctx, inventory)
+            if size < 0 { return size }
+            for n in 0..size {
+                var bytes = List<u8>()
+                let status = self.inventory_get(ctx, inventory, u32.wrap(n), mut bytes)
+                if status != STATUS_OK { return status }
+                let stack: Tag? = if bytes.is_empty() { none } else if let ok(t) = component_tag(bytes) { some(t) } else { return STATUS_INTERNAL }
+                slots.push(stack)
+            }
+        }
+        out.clear()
+        return if let err(_) = slots_tag(slots).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn menu_open(mut self, ctx: CtxToken, player: AbiHandle, menu: String, title: List<u8>, over: List<u8>, items: List<u8>, out: mut i64) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let (owner, epoch, serial) = match self.container_owner() { ok(v) => v, err(e) => return e }
+        let (shown, bytes) = match self.menu_title(title) { ok(v) => v, err(e) => return e }
+        let slots = match self.read_slots(items) { ok(v) => v, err(e) => return e }
+        var source = MenuSource.Station(none, true)
+        if not over.is_empty() {
+            let ok(named) = component_tag(over) else return STATUS_BAD_LAYOUT
+            if let bag = bag_named(named, (owner, epoch)) {
+                if let BagKey.Menu(_) = bag { return STATUS_BAD_ARGUMENT }
+                if let BagKey.Gear(_) = slots_of(bag) { return STATUS_BAD_ARGUMENT }
+                let status = self.check_bag(bag)
+                if status != STATUS_OK { return status }
+                source = MenuSource.Bag(bag)
+            } else {
+                let Tag.Compound(m) = named else return STATUS_BAD_ARGUMENT
+                if let sold = m.find("offers") {
+                    if menu != "minecraft:merchant" { return STATUS_UNSUPPORTED }
+                    source = MenuSource.Merchant(match self.read_offers(sold) { ok(all) => all, err(e) => return e }, owner, epoch)
+                } else {
+                    let Tag.IntArray(at) = m.find("station")?.copy() ?? Tag.End else return STATUS_BAD_ARGUMENT
+                    if at.len() != 3 { return STATUS_BAD_ARGUMENT }
+                    source = MenuSource.Station(some((at[0], at[1], at[2])), (m.find("stay")?.number_int() ?? 0) != 0)
+                }
+            }
+        }
+        let by_itself = match source {
+            MenuSource.Station(_, _) => true,
+            MenuSource.Merchant(_, _, _) => false,
+            MenuSource.Bag(BagKey.Block(_, _, _, _)) => false,
+            MenuSource.Bag(BagKey.Entity(_)) => false,
+            _ => {
+                if sized(menu, 0) == none { return STATUS_UNSUPPORTED }
+                false
+            },
+        }
+        if by_itself and not works_alone(menu) { return STATUS_UNSUPPORTED }
+        // A menu's numbers are after the call's own, past those of its virtual menus.
+        var opened = 0
+        for op in self.menu_ops() {
+            if let MenuOp.Open(_) = op { opened += 1 }
+        }
+        if opened >= 32767 { return STATUS_BUDGET_EXCEEDED }
+        out = serial + 32768 + i64(opened)
+        // Every slot of theirs is another's now.
+        var s = unsafe { state_at(self.state) }
+        s.value.bags = s.value.bags.filter(|b| b.1 != BagKey.Menu(player.raw))
+        unsafe { _ = s.into_ptr() }
+        var kept = slots
+        if let size = sized(menu, 0) {
+            while kept.len() < size { kept.push(none) }
+            kept.truncate(size)
+        }
+        return self.queue_menu(MenuOp.Open(MenuOpening { player: player.raw, number: out, menu: menu.copy(), title: shown, source: source, items: kept }), bytes + items.len())
+    }
+
+    fn menu_set_offers(mut self, ctx: CtxToken, player: AbiHandle, offers: List<u8>, show: bool) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        if view.menu != "minecraft:merchant" or view.entity != 0 or view.container != none { return STATUS_UNSUPPORTED }
+        let ok(given) = component_tag(offers) else return STATUS_BAD_LAYOUT
+        let all = match self.read_offers(given) { ok(all) => all, err(e) => return e }
+        return self.queue_menu(MenuOp.Sell(player.raw, all, show), offers.len())
+    }
+
+    fn menu_close(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        return if view.number == 0 { STATUS_OK } else { self.queue_menu(MenuOp.Close(player.raw), 0) }
+    }
+
+    fn menu_set_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        let (component, bytes) = match virtual_title(title, self.item_codecs()) { ok(v) => v, err(e) => return e }
+        return if view.number == 0 or view.menu == "mount" { STATUS_UNSUPPORTED } else { self.queue_menu(MenuOp.Title(player.raw, component), bytes) }
+    }
+
+    fn menu_refresh(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        if let err(e) = self.menu_of(player) { return e }
+        return self.queue_menu(MenuOp.Refresh(player.raw), 0)
+    }
+
+    fn menu_property(mut self, ctx: CtxToken, player: AbiHandle, property: i32, out: mut i32) -> i32 {
+        if let err(e) = self.menu_of(player) { return e }
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        out = lent.property(player.raw, property)
+        var ops = before
+        ops.extend(self.menu_ops())
+        for op in ops {
+            match op {
+                MenuOp.Property(who, which, value) => if who == player.raw and which == property { out = value },
+                MenuOp.Open(o) => if o.player == player.raw { out = 0 },
+                _ => {},
+            }
+        }
+        return STATUS_OK
+    }
+
+    fn menu_set_property(mut self, ctx: CtxToken, player: AbiHandle, property: i32, value: i32) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        if property < 0 or property > 32767 or value < -32768 or value > 65535 { return STATUS_BAD_ARGUMENT }
+        return if view.number == 0 { STATUS_UNSUPPORTED } else { self.queue_menu(MenuOp.Property(player.raw, property, value), 0) }
+    }
+
+    fn player_select_slot(mut self, ctx: CtxToken, player: AbiHandle, slot: i32) -> i32 {
+        if slot < 0 or slot > 8 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.menu_of(player) { return e }
+        return self.queue_menu(MenuOp.Hold(player.raw, slot), 0)
+    }
+
+    fn player_cooldown(mut self, ctx: CtxToken, player: AbiHandle, group: String) -> i32 {
+        if let err(e) = self.menu_of(player) { return e }
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        var left = lent.cooldown(player.raw, group)
+        var ops = before
+        ops.extend(self.menu_ops())
+        for op in ops {
+            if let MenuOp.Cooldown(who, name, ticks) = op {
+                if who == player.raw and name == group { left = ticks }
+            }
+        }
+        return left.max(0)
+    }
+
+    fn player_set_cooldown(mut self, ctx: CtxToken, player: AbiHandle, group: String, ticks: i32) -> i32 {
+        if ticks < 0 { return STATUS_BAD_ARGUMENT }
+        if let err(_) = Identifier.parse(group) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.menu_of(player) { return e }
+        return self.queue_menu(MenuOp.Cooldown(player.raw, group.copy(), ticks), group.len())
+    }
+
+    fn item_upgrade(mut self, ctx: CtxToken, item: List<u8>, version: i32, out: mut List<u8>) -> i32 {
+        let ok(old) = component_tag(item) else return STATUS_BAD_LAYOUT
+        let now = fix_item(old, version) else return STATUS_BAD_ARGUMENT
+        out.clear()
+        return if let err(_) = now.write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn container_revision(mut self, ctx: CtxToken, container: i64, out: mut i64) -> i32 {
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        let (owner, epoch, _) = match self.container_owner() { ok(v) => v, err(e) => return e }
+        let key = (owner, epoch, container)
+        let now = lent.revision(key)
+        var ops = before
+        ops.extend(self.menu_ops())
+        var is_there = now != none
+        out = now ?? 0
+        for op in ops {
+            match op {
+                MenuOp.Open(o) => if o.source == MenuSource.Bag(BagKey.Container(owner, epoch, container)) { is_there = true },
+                // One that's waiting to be put counts, so the number grows here too.
+                MenuOp.Put(bag, _, _) => if bag == BagKey.Container(owner, epoch, container) { out += 1 },
+                _ => {},
+            }
+        }
+        return if is_there { STATUS_OK } else { STATUS_NOT_FOUND }
     }
 
     fn inventory_open_virtual(mut self, ctx: CtxToken, player: AbiHandle, menu: AbiHandle, title: List<u8>, out: mut AbiHandle) -> i32 {
@@ -7484,6 +7997,143 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn id_in_tag(mut self, ctx: CtxToken, entry: AbiHandle, tag: String) -> i32 {
+        let (registry, index) = entry_of(entry) else return STATUS_BAD_HANDLE
+        // A plugin's own entry is in no tag of vanilla's registries by its own number.
+        if index & 0x80000000 != 0 { return 0 }
+        let s = unsafe { state_at(self.state) }
+        let found = s.value.tagged(registry, tag, some(index)) ?? List<String>()
+        unsafe { _ = s.into_ptr() }
+        return if found.is_empty() { 0 } else { 1 }
+    }
+
+    fn recipe_add(mut self, ctx: CtxToken, name: String, recipe: List<u8>) -> i32 {
+        let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        let ok(given) = component_tag(recipe) else return STATUS_BAD_LAYOUT
+        let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        if changed_by(now.value, ops).has(now.value, id.to_string()) { return STATUS_CONFLICT }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let reader = s.value.live_reader.take() ?? Box(RecipeReader.new())
+        let read = read_live(reader.value, given, codecs.value)
+        s.value.live_reader = some(reader)
+        unsafe { _ = s.into_ptr() }
+        let data = read else return STATUS_BAD_ARGUMENT
+        let bytes = data.len() + name.len()
+        return self.queue_recipe(RecipeOp.Add(id, data), bytes)
+    }
+
+    fn recipe_remove(mut self, ctx: CtxToken, name: String) -> i32 {
+        let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        if not changed_by(now.value, ops).has(now.value, id.to_string()) { return STATUS_NOT_FOUND }
+        return self.queue_recipe(RecipeOp.Remove(id.to_string()), name.len())
+    }
+
+    fn recipe_reset(mut self, ctx: CtxToken, empty: bool) -> i32 {
+        if let err(e) = self.lent_recipes() { return e }
+        return self.queue_recipe(if empty { RecipeOp.Clear } else { RecipeOp.Reset }, 0)
+    }
+
+    fn recipe_names(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        out.clear()
+        return if let err(_) = Tag.List(names_after(now.value, ops).map(|n| Tag.Str(n.copy()))).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn recipe_read(mut self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32 {
+        let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        let changed = changed_by(now.value, ops)
+        let whole = id.to_string()
+        if not changed.has(now.value, whole) { return STATUS_NOT_FOUND }
+        out.clear()
+        for (added, data) in changed.added {
+            if added.to_string() == whole {
+                out.extend(data)
+                return STATUS_OK
+            }
+        }
+        let at = now.value.find(whole) else return STATUS_NOT_FOUND
+        return if let err(_) = now.value.all[at].tag().write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn recipe_match(mut self, ctx: CtxToken, width: i32, height: i32, items: List<u8>, out: mut List<u8>) -> i32 {
+        if width < 1 or width > 3 or height < 1 or height > 3 { return STATUS_BAD_ARGUMENT }
+        let ok(given) = component_tag(items) else return STATUS_BAD_LAYOUT
+        let Tag.Compound(put) = given else return STATUS_BAD_ARGUMENT
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        let (now, _) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        var grid = List<Tag?>()
+        for n in 0..width * height {
+            var stack: Tag? = none
+            if let there = put.find("{n}") {
+                stack = codecs.value.stack(there, false)
+                if stack == none { return STATUS_BAD_ARGUMENT }
+            }
+            grid.push(stack)
+        }
+        let input = Input.of(usize.wrap(width), usize.wrap(height), grid)
+        var warned = List<String>()
+        let at = find_recipe(now.value, input, codecs.value, mut warned) else return STATUS_NOT_FOUND
+        let made = made_by(now.value, at, input, codecs.value, mut warned) else return STATUS_NOT_FOUND
+        var said = JavaHashMap<String, Tag>()
+        said.insert(String("recipe"), Tag.Str(now.value.all[now.value.crafting[at].at].id.to_string()))
+        said.insert(String("result"), made)
+        // The grid read is only as large as what's in it.
+        let left = remaining_by(now.value, at, input, codecs.value)
+        var stays = JavaHashMap<String, Tag>()
+        for i in 0..left.len() {
+            if let stack = left[i] {
+                let x = i % input.width + input.left
+                let y = i / input.width + input.top
+                stays.insert("{y * usize.wrap(width) + x}", stack.copy())
+            }
+        }
+        said.insert(String("remaining"), Tag.Compound(stays))
+        out.clear()
+        return if let err(_) = Tag.Compound(said).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn recipe_book_read(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        let known = match self.known_recipes(player) { ok(v) => v, err(e) => return e }
+        out.clear()
+        return if let err(_) = Tag.List(known.map(|n| Tag.Str(n.copy()))).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
+    fn recipe_book_change(mut self, ctx: CtxToken, player: AbiHandle, recipes: List<u8>, learn: bool, out: mut i32) -> i32 {
+        let known = match self.known_recipes(player) { ok(v) => v, err(e) => return e }
+        let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        let changed = changed_by(now.value, ops)
+        var at = 0usize
+        var limit = Accounter.new(2097152, MAX_DEPTH)
+        let ok(given) = read_any(recipes, mut at, mut limit) else return STATUS_BAD_LAYOUT
+        let Tag.List(names) = given else return STATUS_BAD_ARGUMENT
+        var have = Set<String>()
+        for name in known { have.insert(name.copy()) }
+        var wanted = List<String>()
+        for one in names {
+            let Tag.Str(name) = one else return STATUS_BAD_ARGUMENT
+            let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+            let whole = id.to_string()
+            if not changed.has(now.value, whole) or have.contains(whole) == learn { continue }
+            if learn { have.insert(whole.copy()) } else { have.remove(whole) }
+            wanted.push(whole)
+        }
+        out = i32.wrap(wanted.len())
+        if wanted.is_empty() { return STATUS_OK }
+        return self.queue_menu(MenuOp.Book(player.raw, wanted, learn), recipes.len())
+    }
+
+    fn tag_entries(mut self, ctx: CtxToken, registry: u32, tag: String, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let found = s.value.tagged(registry, tag, none)
+        unsafe { _ = s.into_ptr() }
+        let names = found else return STATUS_NOT_FOUND
+        out.clear()
+        return if let err(_) = Tag.List(names.map(|n| Tag.Str(n.copy()))).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+    }
+
     fn id_name(mut self, ctx: CtxToken, entry: AbiHandle, out: mut String) -> i32 {
         let (registry, index) = entry_of(entry) else return STATUS_BAD_HANDLE
         var s = unsafe { state_at(self.state) }
@@ -9367,97 +10017,97 @@ impl HostV1 for CoreHost {
     }
 
     fn storage_file_read(mut self, ctx: CtxToken, store: u64, name: String, out: mut List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.read(name, mut out)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_replace(mut self, ctx: CtxToken, store: u64, name: String, data: List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.replace(name, data)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_rename(mut self, ctx: CtxToken, store: u64, from: String, to: String) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.rename(from, to)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_remove(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.remove(name)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_sync(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.sync(name)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_read_at(mut self, ctx: CtxToken, store: u64, name: String, offset: u64, len: u32, out: mut List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.read_at(name, offset, usize(len), mut out)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_write_at(mut self, ctx: CtxToken, store: u64, name: String, offset: u64, data: List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.write_at(name, offset, data)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_size(mut self, ctx: CtxToken, store: u64, name: String, out: mut u64) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.size(name, mut out)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_current_handle(mut self, ctx: CtxToken, out: mut u64) -> i32 {
-        match self.current_storage(ctx) {
-            ok(files) => {
-                out = files.handle
+        match self.current_storage_handle(ctx) {
+            ok(handle) => {
+                out = handle
                 return STATUS_OK
             },
             err(status) => return status,

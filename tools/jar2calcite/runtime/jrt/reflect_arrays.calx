@@ -1,0 +1,214 @@
+module jrt.reflect_arrays
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, NULL_POINTER_EXCEPTION}
+import jrt.mirrors.{box_value, class_of_type, is_reference, number_of, slashed, type_of, unbox, widen}
+import jrt.vm.{Vm}
+
+// `java.lang.reflect.Array`: arrays whose kind is only known as the plugin runs.
+
+/// A new array of the class `class`, such as `[I`.
+pub fn new_of_class(vm: mut Vm, class: i32, n: i32) -> Ref ! Thrown {
+    return try vm.new_nested(class, [n])
+}
+
+//@ java/lang/reflect/Array.newInstance(Ljava/lang/Class;I)Ljava/lang/Object;
+pub fn new_array(vm: mut Vm, of: Ref, n: i32) -> Ref ! Thrown {
+    let item = type_of(slashed(vm, try number_of(vm, of)))
+    if item == "V" {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let array_class = vm.class_named("[{item}")
+    return try new_of_class(mut vm, array_class, n)
+}
+
+//@ java/lang/reflect/Array.newInstance(Ljava/lang/Class;[I)Ljava/lang/Object;
+pub fn new_arrays(vm: mut Vm, of: Ref, sizes: Ref) -> Ref ! Thrown {
+    let item = type_of(slashed(vm, try number_of(vm, of)))
+    var all: List<i32> = []
+    for i in 0..try vm.array_length(sizes) {
+        all.push(try vm.load_i(sizes, i))
+    }
+    if all.is_empty() or item == "V" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Empty dimensions array")
+    }
+    let array_class = vm.class_named("{"[".repeat(all.len())}{item}")
+    return try vm.new_nested(array_class, all)
+}
+
+// The type of an array's elements in bytecode.
+fn element_type(vm: mut Vm, array: Ref) -> String ! Thrown {
+    if array == NULL {
+        fail Thrown.NullPointer
+    }
+    let name = slashed(vm, vm.class_at(array))
+    if not name.starts_with("[") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Argument is not an array")
+    }
+    return name[1..].copy()
+}
+
+//@ java/lang/reflect/Array.getLength(Ljava/lang/Object;)I
+pub fn length(vm: mut Vm, array: Ref) -> i32 ! Thrown {
+    _ = try element_type(mut vm, array)
+    return try vm.array_length(array)
+}
+
+// A number in an array, as `Vm` keeps one.
+fn number_at(vm: Vm, array: Ref, kind: u8, i: i32) -> i64 ! Thrown {
+    return match kind {
+        b'Z' | b'B' => i64(try vm.load_b(array, i)),
+        b'S' => i64(try vm.load_s(array, i)),
+        b'C' => i64(try vm.load_c(array, i)),
+        b'I' => i64(try vm.load_i(array, i)),
+        b'J' => try vm.load_l(array, i),
+        b'F' => i64((try vm.load_f(array, i)).to_bits()),
+        _ => i64.wrap((try vm.load_d(array, i)).to_bits()),
+    }
+}
+
+//@ java/lang/reflect/Array.get(Ljava/lang/Object;I)Ljava/lang/Object;
+pub fn element(vm: mut Vm, array: Ref, i: i32) -> Ref ! Thrown {
+    let of = try element_type(mut vm, array)
+    if is_reference(of) {
+        return try vm.load_r(array, i)
+    }
+    let kind = of.byte_at(0)
+    let v = try number_at(vm, array, kind, i)
+    return box_value(mut vm, kind, v)
+}
+
+fn mismatch(vm: mut Vm) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "argument type mismatch")
+}
+
+fn put_number(vm: mut Vm, array: Ref, kind: u8, i: i32, v: i64) ! Thrown {
+    match kind {
+        b'Z' | b'B' => try vm.store_b(array, i, i32.wrap(v)),
+        b'S' => try vm.store_s(array, i, i32.wrap(v)),
+        b'C' => try vm.store_c(array, i, i32.wrap(v)),
+        b'I' => try vm.store_i(array, i, i32.wrap(v)),
+        b'J' => try vm.store_l(array, i, v),
+        b'F' => try vm.store_f(array, i, f32.from_bits(u32.wrap(v))),
+        _ => try vm.store_d(array, i, f64.from_bits(u64.wrap(v))),
+    }
+}
+
+//@ java/lang/reflect/Array.set(Ljava/lang/Object;ILjava/lang/Object;)V
+pub fn put_element(vm: mut Vm, array: Ref, i: i32, value: Ref) ! Thrown {
+    let of = try element_type(mut vm, array)
+    if is_reference(of) {
+        if value != NULL and not vm.is_a(value, class_of_type(mut vm, of)) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "array element type mismatch")
+        }
+        try vm.store_r(array, i, value)
+        return
+    }
+    if value == NULL {
+        fail Thrown.Ex(vm.new_object(NULL_POINTER_EXCEPTION))
+    }
+    let v = unbox(vm, value, of.byte_at(0)) else fail mismatch(mut vm)
+    try put_number(mut vm, array, of.byte_at(0), i, v)
+}
+
+fn get_as(vm: mut Vm, array: Ref, i: i32, to: u8) -> i64 ! Thrown {
+    let of = try element_type(mut vm, array)
+    if not is_reference(of) {
+        let v = try number_at(vm, array, of.byte_at(0), i)
+        if let fits = widen(of.byte_at(0), to, v) {
+            return fits
+        }
+    }
+    fail mismatch(mut vm)
+}
+
+fn set_from(vm: mut Vm, array: Ref, i: i32, from: u8, v: i64) ! Thrown {
+    let of = try element_type(mut vm, array)
+    if not is_reference(of) {
+        if let fits = widen(from, of.byte_at(0), v) {
+            try put_number(mut vm, array, of.byte_at(0), i, fits)
+            return
+        }
+    }
+    fail mismatch(mut vm)
+}
+
+//@ java/lang/reflect/Array.getBoolean(Ljava/lang/Object;I)Z
+pub fn get_boolean(vm: mut Vm, array: Ref, i: i32) -> bool ! Thrown {
+    return (try get_as(mut vm, array, i, b'Z')) != 0
+}
+
+//@ java/lang/reflect/Array.getByte(Ljava/lang/Object;I)B
+pub fn get_byte(vm: mut Vm, array: Ref, i: i32) -> i8 ! Thrown {
+    return i8.wrap(try get_as(mut vm, array, i, b'B'))
+}
+
+//@ java/lang/reflect/Array.getShort(Ljava/lang/Object;I)S
+pub fn get_short(vm: mut Vm, array: Ref, i: i32) -> i16 ! Thrown {
+    return i16.wrap(try get_as(mut vm, array, i, b'S'))
+}
+
+//@ java/lang/reflect/Array.getChar(Ljava/lang/Object;I)C
+pub fn get_char(vm: mut Vm, array: Ref, i: i32) -> u16 ! Thrown {
+    return u16.wrap(try get_as(mut vm, array, i, b'C'))
+}
+
+//@ java/lang/reflect/Array.getInt(Ljava/lang/Object;I)I
+pub fn get_int(vm: mut Vm, array: Ref, i: i32) -> i32 ! Thrown {
+    return i32.wrap(try get_as(mut vm, array, i, b'I'))
+}
+
+//@ java/lang/reflect/Array.getLong(Ljava/lang/Object;I)J
+pub fn get_long(vm: mut Vm, array: Ref, i: i32) -> i64 ! Thrown {
+    return try get_as(mut vm, array, i, b'J')
+}
+
+//@ java/lang/reflect/Array.getFloat(Ljava/lang/Object;I)F
+pub fn get_float(vm: mut Vm, array: Ref, i: i32) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try get_as(mut vm, array, i, b'F')))
+}
+
+//@ java/lang/reflect/Array.getDouble(Ljava/lang/Object;I)D
+pub fn get_double(vm: mut Vm, array: Ref, i: i32) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try get_as(mut vm, array, i, b'D')))
+}
+
+//@ java/lang/reflect/Array.setBoolean(Ljava/lang/Object;IZ)V
+pub fn set_boolean(vm: mut Vm, array: Ref, i: i32, v: bool) ! Thrown {
+    try set_from(mut vm, array, i, b'Z', if v { 1 } else { 0 })
+}
+
+//@ java/lang/reflect/Array.setByte(Ljava/lang/Object;IB)V
+pub fn set_byte(vm: mut Vm, array: Ref, i: i32, v: i8) ! Thrown {
+    try set_from(mut vm, array, i, b'B', i64(v))
+}
+
+//@ java/lang/reflect/Array.setShort(Ljava/lang/Object;IS)V
+pub fn set_short(vm: mut Vm, array: Ref, i: i32, v: i16) ! Thrown {
+    try set_from(mut vm, array, i, b'S', i64(v))
+}
+
+//@ java/lang/reflect/Array.setChar(Ljava/lang/Object;IC)V
+pub fn set_char(vm: mut Vm, array: Ref, i: i32, v: u16) ! Thrown {
+    try set_from(mut vm, array, i, b'C', i64(v))
+}
+
+//@ java/lang/reflect/Array.setInt(Ljava/lang/Object;II)V
+pub fn set_int(vm: mut Vm, array: Ref, i: i32, v: i32) ! Thrown {
+    try set_from(mut vm, array, i, b'I', i64(v))
+}
+
+//@ java/lang/reflect/Array.setLong(Ljava/lang/Object;IJ)V
+pub fn set_long(vm: mut Vm, array: Ref, i: i32, v: i64) ! Thrown {
+    try set_from(mut vm, array, i, b'J', v)
+}
+
+//@ java/lang/reflect/Array.setFloat(Ljava/lang/Object;IF)V
+pub fn set_float(vm: mut Vm, array: Ref, i: i32, v: f32) ! Thrown {
+    try set_from(mut vm, array, i, b'F', i64(v.to_bits()))
+}
+
+//@ java/lang/reflect/Array.setDouble(Ljava/lang/Object;ID)V
+pub fn set_double(vm: mut Vm, array: Ref, i: i32, v: f64) ! Thrown {
+    try set_from(mut vm, array, i, b'D', i64.wrap(v.to_bits()))
+}

@@ -262,6 +262,9 @@ En spiller er i ferd med å kaste et item. Avbryter du, blir det der det var. I 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | ja | Stabelen som ble kastet. |
+| `uuid` | `str` | nei | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Valgfritt. |
+| `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `entity_nbt_read` ville gitt det, men uten stabelen. Endringer flettes inn i den når den kommer til verden. `id`, `UUID` og `Pos` kan ikke endres. Valgfritt. |
+| `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne: den går ut av inventaret, og ingenting kommer til verden. Avbryting går foran. Valgfritt. |
 
 ## item_pickup
 
@@ -288,7 +291,9 @@ En spiller har spist eller drukket ferdig. Avbryter du, beholder spilleren iteme
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `item` | `item` | nei | Stabelen. |
+| `item` | `item` | ja | Stabelen. En annen spises i stedet, og det som er igjen av den, havner i hånden. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden den er i. Valgfritt. |
+| `replacement` | `item` | ja | Det som er i den hånden etterpå, hvis det skal være noe annet enn vanlig. Valgfritt. |
 
 ## inventory_click
 
@@ -306,6 +311,10 @@ En spiller klikket i en åpen beholder eller i inventaret sitt. Dette omfatter o
 | `button` | `i32` | nei | Museknappen eller tasten for hotbaren. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
 | `carried` | `item` | nei | Stabelen på markøren. Utelates hvis den er tom. Valgfritt. |
+| `menu` | `i64` | nei | Tallet til menyen, slik `menu_info` gir det. Valgfritt. |
+| `accepts` | `bool` | nei | Om plassen tar imot det klikket ville lagt der: det på pekeren eller, ved et bytte, det i den andre plassen. Utelates utenfor vinduet. Valgfritt. |
+| `gives` | `bool` | nei | Om spilleren kan ta det som ligger i plassen. Valgfritt. |
+| `most` | `i32` | nei | Hvor mange av det klikket ville lagt der, plassen har rom til. Valgfritt. |
 
 ## container_open
 
@@ -320,6 +329,8 @@ En spiller åpner en beholder.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `pos` | `block_pos` | nei | Blokken til beholderen. Utelates for beholdere uten blokk, for eksempel en entitets beholder. Valgfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nei | Beholderens inventar. |
+| `info` | `nbt` | nei | Det `menu_info` kommer til å si om menyen, utelatt for en virtuell. Valgfritt. |
+| `title` | `text` | ja | Tittelen spilleren ser. Valgfritt. |
 
 ## container_close
 
@@ -333,6 +344,8 @@ En spiller lukket en beholder.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nei | Beholderens inventar. |
+| `info` | `nbt` | nei | Det `menu_info` sa om menyen. Valgfritt. |
+| `reason` | `str` | nei | Hvorfor den ble lukket: `player`, `open_new` for en annen meny, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` eller `unknown`. Valgfritt. |
 
 ## craft_item
 
@@ -1007,6 +1020,7 @@ Ved siste tick av en gyldig brygging, før ingrediensen brukes. Avbrudd bevarer 
 | `recipes` | `nbt` | nei | Oppskriftenes ID-er etter flaskeplass. |
 | `results` | `nbt` | ja | Resultatstabler etter flaskeplass. Erstatt hele samlingen i én endring, med samme nøkler og ett item per endret plass. |
 | `ticks` | `i32` | nei | Samlet bryggetid i ticks. |
+| `fuel` | `i32` | nei | Hvor mange brygg til brenselet holder til. |
 
 ## brew_start
 
@@ -1221,3 +1235,285 @@ Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett år
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `old_level` | `i32` | nei | Det forrige nivået. |
 | `new_level` | `i32` | nei | Nivået nå. |
+
+## menu_drag
+
+En spiller slapp etter å ha dratt en stabel over plassene i en meny, før den legges i dem. Én plass teller også.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `menu` | `i64` | nei | Tallet til menyen, slik `menu_info` gir det. |
+| `kind` | `i32` | nei | 0 for å fordele den jevnt, 1 for én i hver, 2 for en full stabel i hver i kreativ modus. |
+| `slots` | `nbt` | nei | Det hver plass ville hatt, etter nummeret i menyen. |
+| `carried` | `item` | nei | Stabelen på pekeren. Valgfritt. |
+| `left` | `item` | ja | Det som blir igjen på pekeren, utelatt for ingenting. Valgfritt. |
+
+## creative_slot
+
+En spiller i kreativ modus legger en stabel i inventaret sitt, eller slipper en, fra den kreative menyen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Plassen i menyen til inventaret, eller -1 for å slippe den. |
+| `item` | `item` | ja | Stabelen, utelatt for å tømme plassen. Valgfritt. |
+
+## inventory_close
+
+En spiller lukket sitt eget inventar, før det som ligger i håndverksrutenettet, legges tilbake.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+
+## swap_hands
+
+En spiller bytter det de holder, med det i den andre hånden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `main` | `item` | ja | Det som kommer i hovedhånden, utelatt for ingenting. Valgfritt. |
+| `off` | `item` | ja | Det som kommer i den andre hånden, utelatt for ingenting. Valgfritt. |
+
+## item_damage
+
+En gjenstand en spiller bruker eller har på seg, er i ferd med å slites.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen, før det. |
+| `slot` | `i32` | nei | Plassen i inventaret til spilleren, eller -1 for pekeren. |
+| `amount` | `i32` | ja | Hvor mye holdbarhet den mister. |
+| `asked` | `i32` | nei | Hvor mye den ville mistet uten fortryllelsene sine. |
+
+## item_break
+
+En gjenstand en spiller bruker eller har på seg, er utslitt og i ferd med å gå i stykker.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen. |
+| `slot` | `i32` | nei | Plassen i inventaret til spilleren, eller -1 for pekeren. |
+
+## item_mend
+
+Erfaring er i ferd med å reparere en gjenstand en spiller holder eller har på seg. Avbryting lar gjenstanden være, og spilleren får all erfaringen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Stabelen, før det. |
+| `slot` | `i32` | nei | Plassen i inventaret til spilleren. |
+| `orb` | [`handle:entity`](README.md#handles) | nei | Erfaringskulen, utelatt for erfaring fra utvinning. Valgfritt. |
+| `points` | `i32` | nei | Erfaringen det er. |
+| `amount` | `i32` | ja | Hvor mye holdbarhet den får tilbake. |
+
+## menu_result
+
+Det som ligger i et håndverksrutenett, en ambolt, et smibord, en slipestein, et kartografbord, en vevstol eller en steinsag, er endret, eller navnet i en ambolt er det, og resultatet blir funnet på nytt. Når ett klikk lager flere, kommer den før hver av dem. `menu_info` og plassene i menyen viser den slik den er nå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `slot` | `i32` | nei | Plassen til resultatet i menyen. |
+| `result` | `item` | ja | Det den lager, utelatt for ingenting. Valgfritt. |
+| `recipe` | `str` | nei | ID-en til oppskriften, for et håndverksrutenett eller et smibord som lager noe. Valgfritt. |
+
+## item_move
+
+En trakt, en gruvevogn med trakt, en utmater eller en håndverksmaskin er i ferd med å flytte en gjenstand fra én beholder til en annen. Avbryting lar den ligge, og en trakt venter før den prøver igjen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `from` | `nbt` | nei | Beholderen den forlater: `pos` for en blokk, den første halvdelen for en stor kiste, eller en `entity`. |
+| `to` | `nbt` | nei | Beholderen den går inn i, på samme måte. |
+| `item` | `item` | ja | Det som flyttes. Noe annet som settes her, går inn i stedet, og beholderen det ville forlatt, beholder sitt. |
+| `pushes` | `bool` | nei | Om det er beholderen den forlater som flytter den, og ikke den den går inn i. |
+
+## hopper_pickup
+
+En trakt er i ferd med å ta inn en gjenstand som ligger på den eller over den. Avbryting lar gjenstanden ligge, og trakten spør igjen neste gang den prøver.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Trakten. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Gjenstandsenheten. |
+| `item` | `item` | nei | Stabelen dens. |
+
+## furnace_burn
+
+En smelteovn, en masovn eller en røykovn er i ferd med å brenne brensel. Avbryting lar brenselet ligge, og ovnen spør igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `item` | `item` | nei | Brenselet, før den tar ett. |
+| `burn_time` | `i32` | ja | Hvor mange tikk det brenner. |
+| `consume` | `bool` | ja | Om den tar ett av brenselet. |
+
+## furnace_start
+
+En smelteovn, en masovn eller en røykovn begynner på en gjenstand.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `item` | `item` | nei | Det den tilbereder. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+| `ticks` | `i32` | ja | Hvor mange tikk det tar. |
+
+## furnace_smelt
+
+En smelteovn, en masovn eller en røykovn er ferdig med en gjenstand. Avbryting lar gjenstanden ligge, og ovnen begynner på den igjen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `item` | `item` | nei | Det den tilberedte, før den tar ett. |
+| `result` | `item` | ja | Det det blir til. Hvis det ikke går sammen med det som alt ligger i ovnen, blir det ingenting. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+
+## furnace_extract
+
+En spiller tok det en ovn har laget, og får erfaringen for det. Den kommer én gang for hver oppskrift som ble brukt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Ovnen. |
+| `recipe` | `str` | nei | ID-en til oppskriften. |
+| `item` | `item` | nei | Det som ble tatt, alt sammen. |
+| `amount` | `i32` | nei | Hvor mange som ble tatt. |
+| `xp` | `i32` | ja | Erfaringen. |
+
+## brew_fuel
+
+Et bryggestativ er i ferd med å ta brensel. Avbryting lar brenselet ligge, og stativet spør igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `item` | `item` | nei | Brenselet, før det tar ett. |
+| `power` | `i32` | ja | Hvor mange brygg det holder til. |
+| `consume` | `bool` | ja | Om det tar ett av brenselet. |
+
+## enchant_offers
+
+Et fortryllelsesbord er i ferd med å vise en spiller hva det kan gjøre med en gjenstand. Avbryting viser ingen tilbud.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `item` | `item` | nei | Gjenstanden på bordet. |
+| `offers` | `nbt` | ja | `offers`, en liste med tre sammensetninger med `enchantment`, ID-en, `level` og `cost`, erfaringsnivået som kreves. En tom sammensetning er ikke noe tilbud. |
+| `shelves` | `i32` | nei | Hvor mange bokhyller bordet har. |
+
+## enchant_item
+
+En spiller fortryller en gjenstand ved et fortryllelsesbord. Avbryting lar gjenstanden, nivåene og lapis lazulien være.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `item` | `item` | nei | Gjenstanden. |
+| `cost` | `i32` | ja | Erfaringsnivået som kreves. Færre blir brukt opp. |
+| `button` | `i32` | nei | Tilbudet de valgte, 0 til 2. |
+| `enchantments` | `nbt` | ja | Nivået til hver fortryllelse den får, etter ID. |
+| `hint` | `str` | nei | Fortryllelsen tilbudet viste. Valgfritt. |
+| `hint_level` | `i32` | nei | Nivået det viste. Valgfritt. |
+
+## trade_select
+
+En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen inn fra inventaret. Avbryting lar den ligge.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
+| `index` | `i32` | nei | Plassen til tilbudet, fra 0. Det kan være et som ikke finnes. |

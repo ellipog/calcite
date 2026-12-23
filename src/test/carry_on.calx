@@ -9,7 +9,8 @@
 /// one, a full chunk beside one that isn't saved is made again from nothing, each job as with
 /// nothing saved at all. A chunk the generator parks (D683) is written and read back as it was,
 /// and a scheduler started again from what an old one parked makes what the old one would have,
-/// the block entities of a chunk it carries on with in the order they would have gone in.
+/// the block entities of a chunk it carries on with in the order they would have gone in. A chunk
+/// decorated beside after the server saved it is put over that save.
 module test.carry_on
 
 import nbt.tag.{Tag}
@@ -25,9 +26,9 @@ import world.chunk.{BlockStates, Chunk, OCEAN_FLOOR_WG, WORLD_SURFACE}
 import world.pos.{ChunkPos}
 import worldgen.facts.{Facts}
 import world.structure_mobs.{SEEDED_UUID}
-import worldgen.generator.{FinishJob, Job, Made, Parked, TerrainJob, decorated_chunk, named_entities, parked_data, place_uuid}
+import worldgen.generator.{FinishJob, Job, Made, Parked, TerrainJob, decorated_chunk, decorated_parts, late_data, named_entities, parked_data, place_uuid}
 import worldgen.pieces.{Start}
-import worldgen.region.{BlockEntity, Region, RegionChunk}
+import worldgen.region.{BlockEntity, Region, RegionChunk, Tick}
 import worldgen.biome_manager.{Zoom}
 import worldgen.blending.{BlendTables, old_chunk_of}
 import random.any.{AnyRandom}
@@ -612,6 +613,79 @@ fn uuids_kept(f: Facts, format: ChunkFormat) {
         check("{seeded.contains(SEEDED_UUID)}", "true", "the mark of a mob in a chunk {round}")
         made = RegionChunk.saved(f, back, -64, 384)
     }
+}
+
+// The structures a chunk saves that refers to those started at `from`, in that order.
+fn referring(from: List<i64>) -> Tag {
+    var refs = JavaHashMap<String, Tag>()
+    refs.insert("minecraft:village_plains", Tag.LongArray(from.copy()))
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert("starts", Tag.Compound(JavaHashMap<String, Tag>()))
+    structures.insert("References", Tag.Compound(refs))
+    return Tag.Compound(structures)
+}
+
+// A chunk decorated beside after the server saved it, put over that save (CAL-2884). What that
+// decoration put in it is in it: a block, with the heights it gives its column, a block entity, a
+// block's tick and a fluid's, a block to update and an entity. And what only the save has stays:
+// its status, its light, its times, the order of its references and the UUID the server gave its
+// pig. An entity the save has another of at the same place gets its own.
+fn later_over_save(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    var data = part_way(f, format, 2, -3)
+    data.status = format.part_way_status(true)
+    data.entities = [entity("pig", none, false), entity("cow", none, false)]
+    let made = RegionChunk.saved(f, data, -64, 384)
+    let biomes: List<i32> = [0; 1536]
+    let near = chunk_key(2, -2)
+    let far = chunk_key(3, -4)
+    let first = Parked { x: 2, z: -3, made: made.copy(), biomes: biomes.copy(), structures: referring([near, far]), decorated: true }
+    let (_, _, held) = decorated_parts(format, table, first)
+    var saved = held
+    let given = Tag.IntArray([1, 2, 3, 4])
+    saved.entities = [entity("pig", some(given.copy()), false), entity("goat", some(Tag.IntArray([5, 6, 7, 8])), false)]
+    saved.last_update = 77
+    saved.inhabited_time = 5
+    saved.structures = referring([far, near])
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    let sky_layer: List<u8> = [0x5a; 2048]
+    let block_layer: List<u8> = [0x21; 2048]
+    for i in 0..26 {
+        sky.push(if i == 9 { some(sky_layer.copy()) } else { none })
+        block.push(if i == 3 { some(block_layer.copy()) } else { none })
+    }
+    saved.add_light(sky, block)
+
+    var r = region_about(f, made, 2, -3)
+    let gold = named(f, "gold_block")
+    let x = 2 * 16 + 9
+    let z = -3 * 16 + 9
+    check("{r.set_block(f, x, 90, z, gold, 3)}", "true", "the later block")
+    check("{r.set_block(f, x + 1, 91, z, named(f, "chest"), 3)}", "true", "the later chest")
+    r.add_entity(x, z, entity("zombie", none, false))!
+    r.chunks[4].block_ticks.push(Tick { kind: f.block(gold), x: x, y: 90, z: z, priority: 0 })
+    r.chunks[4].fluid_ticks.push(Tick { kind: 1, x: x, y: 92, z: z, priority: 0 })
+    r.chunks[4].filled.marked[9].push(u16.wrap(9u32 | (10u32 << 4) | (9u32 << 8)))
+    let later = Parked { x: 2, z: -3, made: r.chunks[4].copy(), biomes: biomes, structures: referring([near, far]), decorated: true }
+
+    let back = written_and_read(format, late_data(format, table, later, written_and_read(format, saved)))
+    check("{back.status} {back.last_update} {back.inhabited_time}", "{format.init_light_status()} 77 5", "the save's status and times under a later decoration")
+    check("{back.structures}", "{referring([far, near])}", "the save's references under a later decoration")
+    var lit = List<String>()
+    for s in back.sections {
+        if let l = s.sky_light { lit.push("sky {s.y} {l[0]} {l.len()}") }
+        if let l = s.block_light { lit.push("block {s.y} {l[0]} {l.len()}") }
+    }
+    check(lit.join(", "), "block -2 33 2048, sky 4 90 2048", "the save's light under a later decoration")
+    let cow = place_uuid(2, -3, 1)
+    let zombie = place_uuid(2, -3, 2)
+    check("{uuids_of(back.entities)}", "{[given, cow, zombie]}", "the entities under a later decoration")
+    check("{"{back.entities[1]}".contains("cow")} {"{back.entities[2]}".contains("zombie")}", "true true", "the later decoration's entity")
+    let c = RegionChunk.saved(f, back, -64, 384)
+    check("{c.filled.states[at(9, 90, 9)]} {c.filled.states[at(5, 70, 5)]}", "{gold} {gold}", "the later block and one before it")
+    check("{c.finals[usize.wrap(WORLD_SURFACE)][9 * 16 + 9]} {c.finals[usize.wrap(WORLD_SURFACE)][9 * 16 + 10]} {c.filled.ocean_floor[0]}", "91 92 30", "the heights a later block gives")
+    check("{c.block_entities.len()} {c.block_ticks.len()} {c.fluid_ticks.len()} {c.filled.marked[8].len()} {c.filled.marked[9].len()}", "3 2 1 1 1", "the later block entity, ticks and mark")
 }
 
 // The chunks a scheduler keeps once the chunk at 0, 0 is finished, parked (CAL-114), and a new
@@ -1269,6 +1343,7 @@ pub fn main() {
     scheduling(f, format)
     parking_one(f, format)
     uuids_kept(f, format)
+    later_over_save(f, format)
     parking(f, format)
     parked_histories(f, format)
     full_beside_finished(f, format)

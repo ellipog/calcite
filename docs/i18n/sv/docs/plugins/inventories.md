@@ -264,6 +264,78 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället.
 
+## Menyer över vad som helst {#menus-over-anything}
+
+Ett anrop i [serveromfånget](calling-the-host.md) kan öppna en meny över allt som har platser: en spelares inventarium eller enderkista, en kista i världen, eller platser som pluginen hittar på. Det är en vanlig meny, så klick flyttar föremål, spelare som öppnar samma delar den, och en `"container_open"`-hanterare kan stoppa den. `/bin` öppnar en kista som alla lägger saker i:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Den begär `commands`, `world_write` och `whole_world`. Det som ligger i den är borta när den sista spelaren stänger den. `"container_close"` har platserna, för en plugin som sparar dem.
+
+| Anrop | Vad det gör |
+| --- | --- |
+| `menu_open`, `menu_close` | Öppnar en meny när anropet är klart, och stänger den som spelaren har. Ett städ, en arbetsbänk och andra menyer som fungerar av sig själva behöver inte vara över något, och en köpmans meny tar `offers`. |
+| `menu_info` | Menyn som en spelare har öppen. |
+| `menu_set_title`, `menu_refresh` | Ändrar titeln, och skickar allt i menyn till spelaren igen. |
+| `menu_property`, `menu_set_property` | Ett tal den visar, till exempel vad ett städ kostar. |
+| `menu_set_offers` | Vad menyn hos en köpman som pluginen öppnade säljer. |
+| `inventory_find`, `inventory_read` | Inventariet för allt som har ett, och alla dess platser i ett anrop. |
+| `container_revision` | Om en av pluginens behållare har ändrats sedan den tittade sist. |
+| `player_select_slot` | Får en spelare att hålla en annan plats i snabbfältet. |
+| `player_cooldown`, `player_set_cooldown` | Hur länge en spelare måste vänta innan ett föremål kan användas igen. |
+| `item_upgrade` | Ett föremål sparat av en äldre version av spelet, så som den här sparar det. |
+| `tag_entries` | Vad som finns i en tagg, till exempel alla stockar. |
+
+De här händelserna kommer innan något händer i en meny eller med ett föremål, och en hanterare kan stoppa det eller ändra det:
+
+| Händelse | När |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | En spelare drar över platser, lägger ett föremål på en plats i kreativt läge, eller väljer en köpmans erbjudande. |
+| `"menu_result"` | Ett rutnät, ett städ, en slipsten eller ett smidesbord har gjort något. |
+| `"inventory_close"`, `"swap_hands"` | En spelare stänger sitt eget inventarium, eller byter vad de har i händerna. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Ett föremål slits, går sönder eller lagas av erfarenhet. |
+| `"item_move"`, `"hopper_pickup"` | En tratt, en utmatare eller en tillverkare flyttar ett föremål, eller en tratt tar upp ett från marken. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | En ugn tänder sitt bränsle, börjar på ett föremål eller blir klar med det, eller en spelare tar det den gjorde. |
+| `"brew_fuel"` | Ett brygdställ tar flampulver. |
+| `"enchant_offers"`, `"enchant_item"` | Ett förtrollningsbord visar sina erbjudanden, eller en spelare tar ett av dem. |
+
+## Recept medan servern körs {#recipes-while-the-server-runs}
+
+[Register](registries.md) lägger till recept när en plugin laddas. Ett anrop i serveromfånget kan också ändra dem senare, och varje spelares receptbok följer med. De gäller tills servern stoppas eller datapaketen laddas om.
+
+| Anrop | Vad det gör |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Lägger till ett recept, skrivet som i ett datapaket, eller tar bort vilket som helst. |
+| `recipe_reset` | Tillbaka till datapaketens egna. |
+| `recipe_names`, `recipe_read` | Alla recepts ID:n, och ett av dem. |
+| `recipe_match` | Vad ett rutnät med föremål ger. |
+| `recipe_book_read`, `recipe_book_change` | Recepten som en spelare kan. |
+
 ## Ge ett helt paket {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` ger en spelare flera stackar, eller inga om inte alla får plats. Det fungerar bara i ett kommando som spelaren kör i sin egen region (`denied` någon annanstans) och kräver `world_write`.

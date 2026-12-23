@@ -127,6 +127,10 @@ const PREFLUSH_BATCH: usize = 512
 /// the warm child's `ANSWER_MS * 2` (60 s) wait for `freeze`'s own `SAVE_MS` (CAL-1553).
 const PREFLUSH_MS: i64 = 15000
 
+// How long the server ticks on, warm and pre-flushed, for its generators to rest before the freeze
+// (CAL-2884).
+const REST_MS: i64 = 3000
+
 // How far pre-flushing dirty chunks before the freeze has got (CAL-1553).
 enum Preflush {
     Queuing
@@ -166,6 +170,8 @@ struct Prewarm {
     preflush_initial: usize = 0
     preflush_passes: usize = 0
     preflushed_chunks: usize = 0
+    // When the generators were asked to rest, once all else was ready.
+    rest_asked: Instant? = none
     // True when this prewarmed child was spawned from `update_exe` after a staged update was
     // already swapped onto disk, so it does not need a follow-up restart forwarded (CAL-1559).
     child_has_update: bool = false
@@ -200,6 +206,9 @@ pub const SUPERVISOR_COLD_UPGRADE: str = "-Dcalcite.supervisorColdUpgrade=true"
 /// How a supervisor says its gate can send a client a file, `proxy.FILE`: a server it doesn't tell so
 /// was started by an older one, whose gate would drop the record.
 pub const GATE_SENDS: str = "-Dcalcite.gateSends=true"
+
+/// The same for a part of a file, `proxy.PART`.
+pub const GATE_PARTS: str = "-Dcalcite.gateParts=true"
 
 /// What a server needs to restart: the program it was started as, at the path it was started
 /// from, its arguments without a handoff's, the port it listens on, its world's folder, whose
@@ -248,6 +257,7 @@ pub struct Restarter {
     gated: bool = false
     supervisor_cold_upgrade: bool = false
     pub gate_sends: bool = false
+    pub gate_parts: bool = false
     gate_socket_arg: String? = none
     gate_port_arg: String? = none
     /// The console channel a supervisor started this server with, `-Dcalcite.consoleChannel=FD`,
@@ -601,6 +611,11 @@ impl Restarter {
                 i += 1
                 continue
             }
+            if a == GATE_PARTS {
+                r.gate_parts = true
+                i += 1
+                continue
+            }
             if a == "--gate-socket" or a == "--gate-port" {
                 if i + 1 < arguments.len() {
                     if a == "--gate-socket" {
@@ -729,6 +744,9 @@ impl Restarter {
         if self.gate_sends {
             args.push(String(GATE_SENDS))
         }
+        if self.gate_parts {
+            args.push(String(GATE_PARTS))
+        }
         return args
     }
 
@@ -785,7 +803,15 @@ impl Restarter {
         if pw.state == Warming.Waiting or pw.state == Warming.Warm {
             step_preflush(mut pw, mut network)
         }
-        let ready = pw.state == Warming.Late or pw.state == Warming.Gone or (pw.state == Warming.Warm and pw.preflush == Preflush.Done)
+        var ready = pw.state == Warming.Late or pw.state == Warming.Gone or (pw.state == Warming.Warm and pw.preflush == Preflush.Done)
+        // What the generators keep is saved while this server still ticks, so there's little left
+        // for the freeze to wait for. They go on after, as a tick may wait for a chunk they make.
+        if ready and pw.state == Warming.Warm and not network.rest_generators(false) {
+            let now = unsafe { Instant.now() }
+            let asked = pw.rest_asked ?? now
+            pw.rest_asked = some(asked)
+            ready = i64.wrap(now.nanos_since(asked) / 1000000) >= REST_MS
+        }
         self.prewarm = some(pw)
         return ready
     }
@@ -793,7 +819,7 @@ impl Restarter {
     /// Lets go of a new process warming for a restart, as the server stops before it's warm.
     pub fn cancel_prewarm(mut self) {
         if let pw = self.prewarm.take() {
-            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _, preflush: _, preflush_dims: _, preflush_probes: _, preflush_ok: _, preflush_failed: _, preflush_barrier: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: _, child_has_update: _ } = pw
+            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _, preflush: _, preflush_dims: _, preflush_probes: _, preflush_ok: _, preflush_failed: _, preflush_barrier: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: _, rest_asked: _, child_has_update: _ } = pw
             let_go(control, child)
         }
     }
@@ -1188,7 +1214,7 @@ impl Restarter {
     /// restart fails, and the server runs on.
     pub fn restart_prewarmed(mut self, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
         let pw = self.prewarm.take() else return
-        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state, preflush: _, preflush_dims: _, preflush_probes: _, preflush_ok: _, preflush_failed: _, preflush_barrier: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: preflushed_chunks, child_has_update: child_has_update } = pw
+        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state, preflush: _, preflush_dims: _, preflush_probes: _, preflush_ok: _, preflush_failed: _, preflush_barrier: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: preflushed_chunks, rest_asked: _, child_has_update: child_has_update } = pw
         self.last_child_had_update = child_has_update
         if state == Warming.Late {
             let_go(control, child)
@@ -2554,6 +2580,22 @@ pub fn plugins_carried(handed: HandedServer) -> Carried? ! String {
     return match Carried.decode(handed.plugins.copy()) {
         ok(c) => some(c),
         err(e) => fail e.message,
+    }
+}
+
+@test
+fn what_the_gate_sends_goes_on_through_restarts() {
+    // A supervisor of an older build says it sends files at most, so a server it started, and each
+    // one that's hot restarted into, never has its gate send a part.
+    for (says, sends, parts) in [(List<String>(), false, false), ([String(GATE_SENDS)], true, false), ([String(GATE_SENDS), String(GATE_PARTS)], true, true)] {
+        var args: List<String> = [String("--gated"), String("7"), String("--gate-socket"), String("a"), String("--gate-port"), String("25565")]
+        args.extend(says)
+        for _ in 0..3 {
+            let r = Restarter.new("calcite", args, -1)
+            assert(r.gate_sends == sends and r.gate_parts == parts, "{args}")
+            assert(r.clean_args().is_empty(), "{r.clean_args()}")
+            args = r.hot_args()
+        }
     }
 }
 

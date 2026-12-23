@@ -23,6 +23,7 @@ import {
 	isDirty,
 	linesOf,
 	listOf,
+
 	NAME_MAX,
 	refusedField,
 	revertEdits,
@@ -144,17 +145,32 @@ function useLeaveGuard(dirty: boolean, ask: (to: string) => void) {
 	}, [dirty, ask]);
 }
 
-type DraftEdit = { draft: Draft; tags: string; authors: string; commands: string };
-const editOf = (draft: Draft): DraftEdit => ({ draft, tags: draft.tags.join(', '), authors: draft.authors.join(', '), commands: draft.commands.join('\n') });
+/** `maintainers` is null until it's typed in or kept, and shows the publisher's name. */
+type DraftEdit = { draft: Draft; tags: string; authors: string; maintainers: string | null; commands: string };
+const editOf = (draft: Draft): DraftEdit => ({
+	draft,
+	tags: draft.tags.join(', '),
+	authors: draft.authors.join(', '),
+	maintainers: draft.maintainers.join(', ') || null,
+	commands: draft.commands.join('\n'),
+});
 
 export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixedId?: boolean }) {
 	const { d, href, locale } = useStore();
 	const s = d.studio;
 	const f = s.fields;
 	const router = useRouter();
-	const { projects, saveDraft, run } = useStudio();
+	const { projects, saveDraft, run, publisher } = useStudio();
 	const [edits, setEdits] = useState<Edits<DraftEdit>>(() => editsOf(editOf(initial ?? emptyDraft())));
-	const { draft, tags, authors, commands } = currentOf(edits);
+	const { draft, tags, authors, maintainers, commands } = currentOf(edits);
+	/** The draft with its lists as they're typed. */
+	const typed = {
+		...draft,
+		tags: listOf(tags.toLowerCase()),
+		authors: listOf(authors),
+		maintainers: draft.port ? listOf(maintainers ?? publisher) : draft.maintainers,
+		commands: linesOf(commands),
+	};
 	const dirty = isDirty(edits);
 	const [leaving, setLeaving] = useState<string | null>(null);
 	useLeaveGuard(dirty, setLeaving);
@@ -165,6 +181,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => change(key, (x) => ({ ...x, draft: { ...x.draft, [key]: value } }));
 	const setTags = (tags: string) => change('tags', (x) => ({ ...x, tags }));
 	const setAuthors = (authors: string) => change('authors', (x) => ({ ...x, authors }));
+	const setMaintainers = (maintainers: string) => change('maintainers', (x) => ({ ...x, maintainers }));
 	const setCommands = (commands: string) => change('commands', (x) => ({ ...x, commands }));
 	const invalid = (field: DraftField, translation?: Locale) => (wrong.has(wrongKey(field, translation)) ? true : undefined);
 	const setTranslation = (field: 'name' | 'summary' | 'description', value: string) => {
@@ -188,9 +205,9 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 
 	async function submit(e: FormEvent) {
 		e.preventDefault();
-		const next = { ...draft, tags: listOf(tags.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
+		const next = { ...typed };
 		// what was typed for a port before switching to a plugin, no longer shown
-		if (!fixedId && !next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], permission: '' });
+		if (!fixedId && !next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], maintainers: [], permission: '' });
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		mark(problems);
@@ -292,8 +309,12 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 									{f.authors} <Requirement required />
 									<input name="authors" value={authors} aria-invalid={invalid('authors')} onChange={(e) => setAuthors(e.target.value)} />
 								</label>
-								{text('permission', true, { placeholder: 'MIT' })}
+								<label>
+									{f.maintainers} <Requirement required />
+									<input name="maintainers" value={maintainers ?? publisher} aria-invalid={invalid('maintainers')} onChange={(e) => setMaintainers(e.target.value)} />
+								</label>
 							</div>
+							{text('permission', true, { placeholder: 'MIT' })}
 						</>
 					)}
 					<label>
@@ -345,7 +366,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 						<span role="status">{dirty ? s.unsaved : ''}</span>
 					</div>
 				</form>
-				<div>{draft.revision > 0 && <TableOut draft={draft} />}</div>
+				<div>{draft.revision > 0 && <TableOut draft={typed} />}</div>
 				{leaving && (
 					<LossPrompt
 						onKeep={() => setLeaving(null)}

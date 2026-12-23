@@ -131,6 +131,4 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `stale_handle` |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 
-Mangler fortsatt i hosten: `id_in_tag`. Den returnerer `unsupported`.
-
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).

@@ -1,0 +1,258 @@
+/// Test for CAL-2823: llamas and parrots, which no longer get every llama of the level or every mob
+/// within 20 blocks each tick, still find those they go after as their goals ask for them.
+///
+/// Llamas by one tied to a fence form a caravan, `LlamaFollowCaravanGoal`: each follows another, none
+/// two follow the same one, and none is more than nine from the one that's tied. Once that one's
+/// gone, so is the caravan. Parrots follow, `FollowMobGoal`, mobs of other kinds they can see, never
+/// each other or one that's invisible, and mimic, `imitateNearbyMobs`, only those that make a sound
+/// they know and aren't silent.
+module test.cal_2823
+
+import std.crypto.{RsaKey}
+import resources.identifier.{Identifier}
+import test.support.hostile.{Rig, Vanilla, answer_fast, load_vanilla_data, one_player, stopped}
+import world.goals.{Goal}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2823: {what}")
+    }
+}
+
+// A server with Alice in it, creative, by day, and nothing else that lives.
+fn yard(v: Vanilla, folder: String, split: bool) -> Rig {
+    let (made, _) = one_player(v, RsaKey.generate(1024), folder, String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 6000"))
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("tp Alice 0 -60 0"))
+    if split {
+        rig.server.split_entities_for_test()
+        let bob = rig.join("Bob")
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 0"))
+        rig.accept_pending(bob)
+        // Till the chunks about Bob are there.
+        rig.tick_n(20)
+    }
+    return rig
+}
+
+fn places(split: bool) -> List<i32> {
+    return if split { [0, 720] } else { [0] }
+}
+
+// The IDs of the level's mobs summoned since `known`.
+fn summoned(rig: Rig, known: List<i32>) -> List<i32> {
+    var ids = rig.server.mob_ids_for_test(0).filter(|id| not known.contains(id))
+    ids.sort()
+    return ids
+}
+
+// The part of `ids`, in the order they were summoned, that's in the yard at `k` of `yards`.
+fn yard_of(ids: List<i32>, k: usize, yards: usize) -> List<i32> {
+    let each = ids.len() / yards
+    return ids[k * each..(k + 1) * each].copy()
+}
+
+// Ticks, and whether each region's mobs took their turns on their own where the level is `split`.
+fn ticked(rig: mut Rig, n: i32, split: bool, lines: mut List<String>) {
+    var width = 0usize
+    for _ in 0..n {
+        rig.tick()
+        width = width.max(rig.server.mob_turn_width(0))
+    }
+    check(width == if split { 2usize } else { 0usize }, "{width} regions' mobs took their turns, split {split}")
+    for line in rig.server.take_trace().split("\n") {
+        lines.push(line.copy())
+    }
+}
+
+// How many of the mobs `ids` run a caravan goal, each after another llama.
+fn led(rig: mut Rig, ids: List<i32>) -> i32 {
+    var n = 0
+    var heads = List<i32>()
+    for id in ids {
+        if let head = rig.server.mob_caravan_head_for_test(0, id) {
+            check(not heads.contains(head), "two llamas follow {head}")
+            heads.push(head)
+        }
+        let (goals, _, _) = rig.server.mob_goals_for_test(0, id)
+        let entries = goals.entries_for_test()
+        for i in 0..entries.len() {
+            let g = entries[i].2 else continue
+            if let Goal.Caravan(_) = g {
+                if goals.running(i) {
+                    n += 1
+                }
+            }
+        }
+    }
+    return n
+}
+
+/// Twelve llamas in a row, every third a trader's, the first tied to a fence; then it's killed. Their trace.
+pub fn caravan(v: Vanilla, split: bool) -> List<String> {
+    var rig = yard(v, "cal2823-caravan-{split}", split)
+    var lines = List<String>()
+    for x in places(split) {
+        let said = answer_fast(mut rig, "setblock {x + 4} -60 -8 minecraft:oak_fence")
+        check(said.contains("Changed the block"), "no fence at {x + 4}: {said}")
+    }
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    let known = rig.server.mob_ids_for_test(0)
+    for x in places(split) {
+        rig.console_fast("summon minecraft:llama {x + 2} -60 -8 \{leash:[I;{x + 4},-60,-8],Tags:[\"tied\"]\}")
+        for k in 1..12 {
+            let kind = if k % 3 == 0 { "trader_llama" } else { "llama" }
+            rig.console_fast("summon minecraft:{kind} {x + 2 - k * 3} -60 {-8 + k % 2}")
+        }
+    }
+    let ids = summoned(rig, known)
+    let yards = places(split).len()
+    check(ids.len() == 12 * yards, "{ids.len()} llamas")
+    var most: List<i32> = [0; yards]
+    var last: List<i32> = [0; yards]
+    for _ in 0..16 {
+        ticked(mut rig, 20, split, mut lines)
+        for k in 0..yards {
+            last[k] = led(mut rig, yard_of(ids, k, yards))
+            most[k] = most[k].max(last[k])
+        }
+    }
+    for k in 0..yards {
+        // Each but the tied one has another to follow, though no more than nine in all may, counted from it.
+        check(most[k] >= 6 and most[k] <= 9, "{most[k]} llamas of yard {k} followed another at once")
+        check(last[k] > 0, "yard {k} has no caravan left as the tied one goes")
+    }
+    rig.console(String("kill @e[tag=tied]"))
+    ticked(mut rig, 60, split, mut lines)
+    let still = summoned(rig, known)
+    let left = led(mut rig, still)
+    check(left == 0, "{left} llamas follow on in a caravan nothing holds")
+    stopped(mut rig)
+    println("ok caravan: {most} llamas followed others behind the tied, split {split}")
+    return lines
+}
+
+// The mob the parrot `id` follows, where its goal runs.
+fn follows(rig: mut Rig, id: i32) -> i32? {
+    let (goals, _, _) = rig.server.mob_goals_for_test(0, id)
+    let entries = goals.entries_for_test()
+    for i in 0..entries.len() {
+        let g = entries[i].2 else continue
+        if let Goal.FollowMob(f) = g {
+            if goals.running(i) {
+                return f.following
+            }
+        }
+    }
+    return none
+}
+
+/// Parrots among cows and pigs, first all invisible, then the cows seen. A mob's effect makes it invisible
+/// in its first tick, so the parrots come after. Their trace.
+pub fn flock(v: Vanilla, split: bool) -> List<String> {
+    var rig = yard(v, "cal2823-flock-{split}", split)
+    var lines = List<String>()
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    let unseen = "active_effects:[\{id:\"minecraft:invisibility\",duration:-1,amplifier:0b,show_particles:0b\}]"
+    for x in places(split) {
+        for k in 0..4 {
+            rig.console_fast("summon minecraft:pig {x + k * 3 - 4} -60 5 \{{unseen}\}")
+        }
+    }
+    let before = rig.server.mob_ids_for_test(0)
+    for x in places(split) {
+        for k in 0..4 {
+            rig.console_fast("summon minecraft:cow {x + k * 3 - 4} -60 -6 \{{unseen}\}")
+        }
+    }
+    let cows = summoned(rig, before)
+    rig.tick_n(2)
+    let known = rig.server.mob_ids_for_test(0)
+    for x in places(split) {
+        for k in 0..12 {
+            rig.console_fast("summon minecraft:parrot {x + k % 4 * 2 - 3} -60 {k / 4 * 2 - 3}")
+        }
+    }
+    let parrots = summoned(rig, known)
+    var early = 0
+    for _ in 0..40 {
+        ticked(mut rig, 5, split, mut lines)
+        for id in parrots {
+            if follows(mut rig, id) != none {
+                early += 1
+            }
+        }
+    }
+    check(early == 0, "parrots followed mobs they can't see {early} times")
+    rig.console(String("effect clear @e[type=minecraft:cow]"))
+    let yards = places(split).len()
+    var times: List<i32> = [0; yards]
+    for _ in 0..80 {
+        ticked(mut rig, 5, split, mut lines)
+        for k in 0..yards {
+            for id in yard_of(parrots, k, yards) {
+                if let other = follows(mut rig, id) {
+                    check(yard_of(cows, k, yards).contains(other), "the parrot {id} follows {other}, no cow it can see")
+                    times[k] += 1
+                }
+            }
+        }
+    }
+    for k in 0..yards {
+        check(times[k] > 20, "parrots of yard {k} followed cows only {times[k]} times")
+    }
+    stopped(mut rig)
+    println("ok flock: parrots followed cows they saw {times} times and no others, split {split}")
+    return lines
+}
+
+// The raw ID of the sound event `name`.
+fn sound_id(v: Vanilla, name: str) -> i32 {
+    let si = v.registries.value.find_builtin(String("sound_event")) ?? panic("no sound_event registry")
+    return v.registries.value.builtin[si].id(Identifier { namespace: "minecraft", path: String(name) }) ?? panic("missing sound {name}")
+}
+
+/// Forty parrots by a zombie, a silent creeper and a pig. Their trace.
+pub fn mimics(v: Vanilla) -> List<String> {
+    var rig = yard(v, String("cal2823-mimics"), false)
+    var lines = List<String>()
+    rig.server.trace_entities()
+    rig.clients[0].listening = true
+    for k in 0..40 {
+        rig.console_fast("summon minecraft:parrot {k % 8 - 4} -60 {k / 8 - 2} \{NoAI:0b\}")
+    }
+    // Invulnerable, as it burns by day.
+    rig.console_fast(String("summon minecraft:zombie 5 -60 5 \{NoAI:1b,PersistenceRequired:1b,Invulnerable:1b\}"))
+    rig.console_fast(String("summon minecraft:creeper -5 -60 5 \{NoAI:1b,PersistenceRequired:1b,Silent:1b\}"))
+    rig.console_fast(String("summon minecraft:pig 5 -60 -5 \{NoAI:1b\}"))
+    ticked(mut rig, 900, false, mut lines)
+    rig.settle()
+    let sounds = rig.clients[0].sound_ids.copy()
+    let zombie = sounds.count(|s| s == sound_id(v, "entity.parrot.imitate.zombie"))
+    let creeper = sounds.count(|s| s == sound_id(v, "entity.parrot.imitate.creeper"))
+    // One in 800 a tick: about 45.
+    check(zombie > 10 and creeper == 0, "parrots mimicked a zombie {zombie} times and a silent creeper {creeper} times")
+    stopped(mut rig)
+    println("ok mimics: a zombie {zombie} times, never the silent creeper")
+    return lines
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let halves: List<bool> = [false, true]
+    for split in halves {
+        _ = caravan(v, split)
+        _ = flock(v, split)
+    }
+    _ = mimics(v)
+    println("ok")
+}

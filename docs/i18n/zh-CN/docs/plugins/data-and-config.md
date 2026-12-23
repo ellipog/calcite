@@ -156,7 +156,7 @@ data_folder = "SetHome"
 | `not_found` | 文件或途经的文件夹不存在。 |
 | `denied` | 路径越出文件夹或经过链接、被系统拒绝、文件为只读，或是直接位于文件夹中的 `plugin.toml`。 |
 | `io_error` | 其他情况：磁盘已满、应为文件处是文件夹、文件夹非空，或文件超过 16 MiB。 |
-| `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 低于 25 时会更短。在 `on_load` 和 `on_unload` 中为 65,536 次和 1 GiB，服务器启动和停止期间没有时间限制。 |
+| `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时会更短。在 `on_load` 和 `on_unload` 中为 65,536 次和 1 GiB，服务器启动和停止期间没有时间限制。 |
 
 服务器会像 Paper 一样等待磁盘，因此磁盘慢时 tick 也会变慢。这段时间不算在插件头上：不计入其[预算](capabilities-and-budgets.md#what-a-budget-measures)，也不会使调用出错。
 

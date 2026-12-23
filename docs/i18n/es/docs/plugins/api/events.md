@@ -262,6 +262,9 @@ Un jugador está soltando un objeto. Cancelar lo deja donde estaba. Cuando un ju
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `item` | `item` | sí | La pila que se soltó. |
+| `uuid` | `str` | no | El UUID que tendrá la entidad del objeto. Aún no está en el mundo. Opcional. |
+| `nbt` | `nbt` | sí | Lo que guardará esa entidad, como lo daría `entity_nbt_read` pero sin la pila. Los cambios se combinan con ella al aparecer. Su `id`, `UUID` y `Pos` no se pueden cambiar. Opcional. |
+| `spawns` | `bool` | sí | Ponlo a falso para que la pila desaparezca: sale del inventario y no aparece nada. Cancelar tiene prioridad. Opcional. |
 
 ## item_pickup
 
@@ -288,7 +291,9 @@ Un jugador terminó de comer o beber un objeto. Cancelar conserva el objeto y no
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
-| `item` | `item` | no | La pila de objetos. |
+| `item` | `item` | sí | La pila. Si se pone otra, se consume esa en su lugar y lo que quede de ella pasa a la mano. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano en la que está. Opcional. |
+| `replacement` | `item` | sí | Lo que habrá después en esa mano, si ha de ser algo distinto de lo habitual. Opcional. |
 
 ## inventory_click
 
@@ -306,6 +311,10 @@ Un jugador hizo clic en un contenedor abierto o en su inventario, incluidos los 
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
 | `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
+| `menu` | `i64` | no | El número del menú, como lo da `menu_info`. Opcional. |
+| `accepts` | `bool` | no | Si la ranura acepta lo que el clic pondría en ella: lo que hay en el cursor o, en un intercambio, en la otra ranura. Se omite fuera de la ventana. Opcional. |
+| `gives` | `bool` | no | Si el jugador puede tomar lo que hay en la ranura. Opcional. |
+| `most` | `i32` | no | Cuántos de lo que el clic pondría ahí caben en la ranura. Opcional. |
 
 ## container_open
 
@@ -320,6 +329,8 @@ Un jugador está abriendo un contenedor.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `pos` | `block_pos` | no | El bloque del contenedor. Se omite si no tiene bloque, como el contenedor de una entidad. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
+| `info` | `nbt` | no | Lo que `menu_info` dirá del menú; se omite para uno virtual. Opcional. |
+| `title` | `text` | sí | El título que ve el jugador. Opcional. |
 
 ## container_close
 
@@ -333,6 +344,8 @@ Un jugador cerró un contenedor.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
+| `info` | `nbt` | no | Lo que `menu_info` decía del menú. Opcional. |
+| `reason` | `str` | no | Por qué se cerró: `player`, `open_new` por otro menú, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` o `unknown`. Opcional. |
 
 ## craft_item
 
@@ -1007,6 +1020,7 @@ En el último tick de una preparación válida, antes de consumir el ingrediente
 | `recipes` | `nbt` | no | Identificadores de las recetas aplicables por ranura de botella. |
 | `results` | `nbt` | sí | Pilas de salida por ranura. Sustituye el compuesto de una sola vez, con las mismas claves y un objeto por ranura modificada. |
 | `ticks` | `i32` | no | Tiempo total de preparación en ticks. |
+| `fuel` | `i32` | no | Para cuántas tandas más alcanza su combustible. |
 
 ## brew_start
 
@@ -1221,3 +1235,285 @@ El nivel de un jugador ya no es el último que conocían los plugins, sea cual s
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `old_level` | `i32` | no | El nivel anterior. |
 | `new_level` | `i32` | no | El nivel actual. |
+
+## menu_drag
+
+Un jugador soltó tras arrastrar una pila por las ranuras de un menú, antes de que se ponga en ellas. También cuenta con una sola ranura.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `menu` | `i64` | no | El número del menú, como lo da `menu_info`. |
+| `kind` | `i32` | no | 0 para repartirla por igual, 1 para una en cada ranura, 2 para una pila llena en cada una en modo creativo. |
+| `slots` | `nbt` | no | Lo que tendría cada ranura, por su número en el menú. |
+| `carried` | `item` | no | La pila del cursor. Opcional. |
+| `left` | `item` | sí | Lo que queda en el cursor; se omite si no queda nada. Opcional. |
+
+## creative_slot
+
+Un jugador en modo creativo pone una pila en su inventario, o suelta una, desde el menú creativo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La ranura del menú de su inventario, o -1 para soltarla. |
+| `item` | `item` | sí | La pila; se omite para vaciar la ranura. Opcional. |
+
+## inventory_close
+
+Un jugador cerró su propio inventario, antes de que vuelva lo que hay en su cuadrícula de fabricación.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+
+## swap_hands
+
+Un jugador intercambia lo que sostiene con lo de su otra mano.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `main` | `item` | sí | Lo que quedará en la mano principal; se omite si no hay nada. Opcional. |
+| `off` | `item` | sí | Lo que quedará en la otra mano; se omite si no hay nada. Opcional. |
+
+## item_damage
+
+Un objeto que un jugador usa o lleva puesto está a punto de perder durabilidad.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila, antes de ello. |
+| `slot` | `i32` | no | Su ranura en el inventario del jugador, o -1 para el cursor. |
+| `amount` | `i32` | sí | Cuánta perderá. |
+| `asked` | `i32` | no | Cuánta perdería sin sus encantamientos. |
+
+## item_break
+
+Un objeto que un jugador usa o lleva puesto está gastado y a punto de romperse.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila. |
+| `slot` | `i32` | no | Su ranura en el inventario del jugador, o -1 para el cursor. |
+
+## item_mend
+
+La experiencia está a punto de reparar un objeto que un jugador sostiene o lleva puesto. Cancelar deja el objeto como está y el jugador recibe toda la experiencia.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | La pila, antes de ello. |
+| `slot` | `i32` | no | Su ranura en el inventario del jugador. |
+| `orb` | [`handle:entity`](README.md#handles) | no | El orbe de experiencia; se omite para la experiencia de minar. Opcional. |
+| `points` | `i32` | no | La experiencia que hay. |
+| `amount` | `i32` | sí | Cuánta durabilidad recupera. |
+
+## menu_result
+
+Ha cambiado lo que hay en una cuadrícula de fabricación, un yunque, una mesa de herrería, una piedra de afilar, una mesa de cartografía, un telar o un cortapiedras, o el nombre de un yunque, y su resultado se calcula de nuevo. Cuando un clic fabrica varios, llega antes de cada uno. `menu_info` y las casillas del menú lo muestran como está ahora.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `slot` | `i32` | no | La casilla del resultado en el menú. |
+| `result` | `item` | sí | Lo que hace, omitido si no hace nada. Opcional. |
+| `recipe` | `str` | no | El ID de la receta, para una cuadrícula de fabricación o una mesa de herrería que hace algo. Opcional. |
+
+## item_move
+
+Una tolva, una vagoneta con tolva, un soltador o un fabricador está a punto de mover un objeto de un contenedor a otro. Si se cancela, se queda donde está, y una tolva espera antes de volver a intentarlo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `from` | `nbt` | no | El contenedor que deja: `pos` para un bloque, la primera mitad si es un cofre grande, o una `entity`. |
+| `to` | `nbt` | no | El contenedor al que va, de la misma forma. |
+| `item` | `item` | sí | Lo que se mueve. Otra cosa puesta aquí entra en su lugar, y el contenedor que habría dejado conserva lo suyo. |
+| `pushes` | `bool` | no | Si lo mueve el contenedor que deja, y no el que lo recibe. |
+
+## hopper_pickup
+
+Una tolva está a punto de recoger un objeto que está sobre ella o encima de ella. Si se cancela, el objeto se queda, y la tolva vuelve a preguntar la próxima vez que lo intenta.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | La tolva. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad de objeto. |
+| `item` | `item` | no | Su pila. |
+
+## furnace_burn
+
+Un horno, un alto horno o un ahumador está a punto de quemar combustible. Si se cancela, el combustible se queda, y el horno vuelve a preguntar en su siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `item` | `item` | no | El combustible, antes de tomar uno. |
+| `burn_time` | `i32` | sí | Cuántos ticks arde. |
+| `consume` | `bool` | sí | Si toma uno del combustible. |
+
+## furnace_start
+
+Un horno, un alto horno o un ahumador empieza a cocinar un objeto.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `item` | `item` | no | Lo que cocina. |
+| `recipe` | `str` | no | El ID de la receta. |
+| `ticks` | `i32` | sí | Cuántos ticks tarda. |
+
+## furnace_smelt
+
+Un horno, un alto horno o un ahumador ha terminado de cocinar un objeto. Si se cancela, el objeto se queda, y el horno empieza de nuevo con él.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `item` | `item` | no | Lo que cocinó, antes de tomar uno. |
+| `result` | `item` | sí | Lo que sale de ello. Si no cabe con lo que ya hay en el horno, no sale nada. |
+| `recipe` | `str` | no | El ID de la receta. |
+
+## furnace_extract
+
+Un jugador tomó lo que hizo un horno y recibe la experiencia por ello. Llega una vez por cada receta que se usó.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El horno. |
+| `recipe` | `str` | no | El ID de la receta. |
+| `item` | `item` | no | Lo que se tomó, todo. |
+| `amount` | `i32` | no | Cuántos se tomaron. |
+| `xp` | `i32` | sí | La experiencia. |
+
+## brew_fuel
+
+Un soporte para pociones está a punto de tomar combustible. Si se cancela, el combustible se queda, y el soporte vuelve a preguntar en su siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El soporte para pociones. |
+| `item` | `item` | no | El combustible, antes de tomar uno. |
+| `power` | `i32` | sí | Para cuántas pociones alcanza. |
+| `consume` | `bool` | sí | Si toma uno del combustible. |
+
+## enchant_offers
+
+Una mesa de encantamientos está a punto de mostrar a un jugador lo que puede hacerle a un objeto. Si se cancela, no muestra ofertas.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `item` | `item` | no | El objeto en la mesa. |
+| `offers` | `nbt` | sí | `offers`, una lista de tres compuestos con `enchantment`, su ID, `level` y `cost`, el nivel de experiencia que pide. Un compuesto vacío no es ninguna oferta. |
+| `shelves` | `i32` | no | Cuántas estanterías tiene la mesa. |
+
+## enchant_item
+
+Un jugador está encantando un objeto en una mesa de encantamientos. Si se cancela, el objeto, sus niveles y el lapislázuli se quedan como estaban.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `item` | `item` | no | El objeto. |
+| `cost` | `i32` | sí | El nivel de experiencia que pide. Se gastan menos. |
+| `button` | `i32` | no | La oferta que eligió, de 0 a 2. |
+| `enchantments` | `nbt` | sí | El nivel de cada encantamiento que recibe, por su ID. |
+| `hint` | `str` | no | El encantamiento que mostraba la oferta. Opcional. |
+| `hint_level` | `i32` | no | El nivel que mostraba. Opcional. |
+
+## trade_select
+
+Un jugador está eligiendo una oferta en el menú de un comerciante, lo que mueve el pago desde su inventario. Si se cancela, se queda allí.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `index` | `i32` | no | El lugar de la oferta, desde 0. Puede ser una que no existe. |

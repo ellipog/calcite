@@ -56,6 +56,25 @@ Andra underkommandon till `/profile`:
 
 Vanillas `/perf start|stop` använder samma profilerare, och skriver fullständiga hierarkiska uppdelningar till `server/profiling.txt` och `server/profile.json` i `debug/profiling/*.zip` (som kan släppas direkt på `calcitemc.com/profile`).
 
+## En fil att lämna över {#a-file-to-hand-over}
+
+När en server laggar, står stilla eller har kraschat skriver `/diag` en enda textfil till den som ska undersöka det. Kommandot kräver behörighetsnivå 4 och fungerar även från konsolen. Det profilerar servern i 10 sekunder, skriver `debug/diag/diag-<time>.txt` i serverns mapp och säger vilken del av tickarna som tog längst tid. Ingenting laddas upp.
+
+Filen innehåller:
+
+- versionen, maskinen, minnet, trådarna, och de inställningar och spelregler som en profil har
+- hur lång tid tickarna tog, de senaste laggtopparna, entiteterna och de mest belastade chunkarna med koordinater, och varje plugins tid
+- de tre senaste kraschrapporterna från de senaste 30 dagarna
+- de tre senaste ögonblicksbilderna av en lång tick från de senaste 30 dagarna
+- loggens senaste varningar och fel, högst 500 rader, och de från loggen innan om servern startade för mindre än en halvtimme sedan
+- profilen, som går att öppna i visaren om du sparar den delen som en egen fil
+
+Om en annan profilering redan pågår skrivs filen direkt, utan profil.
+
+Spelarnas namn, UUID:n och adresser är inte med, och inte heller chatt, kommandon, världens frö eller sökvägar utanför serverns mapp. Från loggen visas bara de rader som Calcite vet går bra att dela. Andra varningar, till exempel från en plugin, står där med klockslaget och `[left out]` i stället för texten, så att du hittar dem i serverns egen logg. Där en rad upprepar en inställning som inte delas, till exempel ett lösenord, står det `[setting]`. Läs filen innan du delar den.
+
+`/diag full` behåller alla rader i loggen, med namnen, adresserna, chatten, kommandona och sökvägarna i dem. Fröet och det som inställningarna innehåller är fortfarande inte med.
+
 ## Pluginer {#plugins}
 
 Varje anrop till en plugin tidtas, alltid, oavsett om en profil körs eller inte. En plugins tid är dess egen: när dess hanterare anropar en annan plugins tjänst hamnar tjänstens tid på leverantörens rad, inte anroparens. Det skiljer sig från `plugin-tick-budget-ms`, som debiterar anroparen för de tjänster den väntar på, eftersom anroparen valde att anropa dem. Arbetarsteg, som världsgenerering, körs utanför ticken och räknas separat.
@@ -105,6 +124,10 @@ Släpp `before.calcite-profile.json` på `calcitemc.com/profile` och klicka på 
 Som vanilla varnar Calcite när tickloopen hamnar mer än `1 s + 20 * step` efter (2 s vid 20 TPS) och minst `10 s + 100 * step` speltid (15 s, eller 300 tickar vid 20 TPS) har gått sedan föregående varning. `logs/latest.log` och `console-style=vanilla` behåller vanillas exakta rad `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind`.
 
 På grund av det fönstret på 300 tickar rapporterar en jämn överbelastning den samlade eftersläpningen över hela fönstret snarare än ett enskilt stopp: med i snitt 85 ms per tick tar 300 tickar ungefär 25,5 s verklig tid medan speltiden går fram 15 s, vilket ger en varning på cirka 10 500 ms (cirka 210 tickar) ungefär var 25:e sekund. Med `console-style=calcite` visar varningen fönstrets längd och den genomsnittliga ticktiden direkt (till exempel `10500 ms behind over the last 25 s (avg 85 ms/tick), skipping 210 ticks`). Använd `/mspt` eller `/profile spikes` för att skilja jämn överbelastning från enstaka stopp.
+
+Varningen säger också vad som tog tiden: den del av ticken som tog mest medan servern hamnade efter och dess andel, den längsta ticken, hur många chunkar som är laddade och hur mycket minne servern använder. Delen och den längsta ticken gäller högst de senaste 600 tickarna. I `logs/latest.log` och med `console-style=vanilla` är det en egen rad direkt efter vanillas, till exempel `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. Med `console-style=calcite` står det i slutet av samma rad. `The delay came between two ticks` betyder att det mesta av fördröjningen kom medan ingen tick kördes, till exempel för att maskinen var pausad.
+
+När en tick tar 5 sekunder eller mer och servern tar sig igenom den skriver Calcite också `debug/snapshots/stall-<time>.txt` och säger till i loggen. Filen har tiden för varje del av den ticken och av de 100 tickarna före den, från inspelaren som alltid är på, så du behöver inte framkalla det igen med en profilering igång. Högst en skrivs i minuten, och de fem nyaste sparas. En tick som servern aldrig tar sig igenom står i stället i vakthundens kraschrapport.
 
 ## Native CPU-profilering med Linux `perf` {#native-cpu-profiling-with-linux-perf}
 

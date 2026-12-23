@@ -264,6 +264,78 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt.
 
+## Menyer over hva som helst {#menus-over-anything}
+
+Et kall i [servervirkeområdet](calling-the-host.md) kan åpne en meny over alt som har plasser: inventaret eller enderkisten til en spiller, en kiste i verdenen, eller plasser pluginen finner på selv. Det er en vanlig meny, så klikk flytter items, spillere som åpner den samme, deler den, og en `"container_open"`-behandler kan stoppe den. `/bin` åpner en kiste som alle legger ting i:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Den ber om `commands`, `world_write` og `whole_world`. Det som ligger i den, er borte når den siste spilleren lukker den. `"container_close"` har plassene, for en plugin som tar vare på dem.
+
+| Kall | Hva det gjør |
+| --- | --- |
+| `menu_open`, `menu_close` | Åpner en meny når kallet er ferdig, og lukker den spilleren har. En ambolt, et arbeidsbord og andre menyer som virker av seg selv, trenger ikke være over noe, og menyen til en handelsmann tar `offers`. |
+| `menu_info` | Menyen en spiller har åpen. |
+| `menu_set_title`, `menu_refresh` | Endrer tittelen, og sender spilleren alt i menyen på nytt. |
+| `menu_property`, `menu_set_property` | Et tall den viser, for eksempel hva en ambolt koster. |
+| `menu_set_offers` | Hva menyen til en handelsmann som pluginen åpnet, selger. |
+| `inventory_find`, `inventory_read` | Inventaret til alt som har et, og alle plassene i det i ett kall. |
+| `container_revision` | Om en av pluginens beholdere er endret siden den så sist. |
+| `player_select_slot` | Får en spiller til å holde en annen plass på hurtiglinjen. |
+| `player_cooldown`, `player_set_cooldown` | Hvor lenge en spiller må vente før et item kan brukes igjen. |
+| `item_upgrade` | Et item lagret av en eldre versjon av spillet, slik denne lagrer det. |
+| `tag_entries` | Hva som er i en tagg, for eksempel alle stokker. |
+
+Disse hendelsene kommer før noe skjer i en meny eller med et item, og en behandler kan stoppe det eller endre det:
+
+| Hendelse | Når |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | En spiller drar over plasser, legger et item på en plass i kreativ modus, eller velger tilbudet til en handelsmann. |
+| `"menu_result"` | Et rutenett, en ambolt, en slipestein eller et smibord har laget noe. |
+| `"inventory_close"`, `"swap_hands"` | En spiller lukker sitt eget inventar, eller bytter det de har i hendene. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Et item slites, går i stykker eller repareres av erfaring. |
+| `"item_move"`, `"hopper_pickup"` | En trakt, en dropper eller en fabrikator flytter et item, eller en trakt tar et fra bakken. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | En smelteovn tenner brenselet, begynner på et item eller blir ferdig med det, eller en spiller tar det den laget. |
+| `"brew_fuel"` | Et bryggestativ tar flammepulver. |
+| `"enchant_offers"`, `"enchant_item"` | Et fortryllelsesbord viser tilbudene sine, eller en spiller tar et av dem. |
+
+## Oppskrifter mens serveren kjører {#recipes-while-the-server-runs}
+
+[Registre](registries.md) legger til oppskrifter når en plugin lastes. Et kall i servervirkeområdet kan også endre dem senere, og oppskriftsboka til hver spiller følger med. De varer til serveren stopper eller datapakkene lastes på nytt.
+
+| Kall | Hva det gjør |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Legger til en oppskrift, skrevet som i en datapakke, eller tar bort en hvilken som helst. |
+| `recipe_reset` | Tilbake til datapakkenes egne. |
+| `recipe_names`, `recipe_read` | ID-en til alle oppskriftene, og én av dem. |
+| `recipe_match` | Hva et rutenett med items lager. |
+| `recipe_book_read`, `recipe_book_change` | Oppskriftene en spiller kan. |
+
 ## Gi et helt utstyrssett {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` gir en spiller flere stabler, eller ingen hvis det ikke er plass til alle. Kallet virker bare i en kommando spilleren kjører i sin egen region (ellers `denied`), og krever `world_write`.

@@ -1,0 +1,280 @@
+module jrt.trades
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_MERCHANT_CUSTOM, CRAFT_MERCHANT_VIEW, INDEX_OUT_OF_BOUNDS_EXCEPTION, TRADE_SELECT_EVENT}
+import jrt.events.{SUBJECT, new_event}
+import jrt.game.{elements, need}
+import jrt.lists.{unmodifiable_list}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{own_inventory}
+
+import jrt.menus.{TOP, VIEWER, close_for, get_open_inventory, is_open, new_view, number_in, open_views, show, view_now}
+import jrt.merchants.{count_sold, merchant_title, offer_of, offers_of, own_copy, recipe_from, set_trades, trades_of}
+
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, player_ref, uuid_of}
+import jrt.slots.{OTHER}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Trading: `Merchant`, the menus of merchants and `TradeSelectEvent`. A merchant is one a plugin made,
+// whose trades the library keeps, or a villager, whose trades are the server's.
+//
+// The menu of a plugin's merchant has the merchant in its upper inventory's `OTHER`. While it's open the
+// server counts what's sold, and the library asks how much whenever it's looked at.
+
+fn is_own(vm: Vm, merchant: Ref) -> bool {
+    return vm.is_a(merchant, CRAFT_MERCHANT_CUSTOM)
+}
+
+/// The open views of a plugin's merchant.
+fn views_of(vm: mut Vm, merchant: Ref) -> List<Ref> {
+    var out: List<Ref> = []
+    for view in open_views(mut vm) {
+        if vm.is_a(view, CRAFT_MERCHANT_VIEW) and vm.peek_r(vm.peek_r(view, TOP), OTHER) == merchant {
+            out.push(view)
+        }
+    }
+    return out
+}
+
+// Takes in what's been sold while somebody has the menu open.
+fn settle(vm: mut Vm, merchant: Ref) ! Thrown {
+    for view in views_of(mut vm, merchant) {
+        let who = try uuid_of(vm, vm.peek_r(view, VIEWER))
+        if let info = vm.host.bags.menu(who) {
+            try count_sold(mut vm, merchant, info.offers)
+        }
+    }
+}
+
+fn recipes_of(vm: mut Vm, merchant: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(merchant)
+    if is_own(vm, merchant) {
+        try settle(mut vm, merchant)
+        return try trades_of(vm, merchant)
+    }
+    var out: List<Ref> = []
+    let who = try uuid_of(vm, merchant)
+    for offer in vm.host.bags.trades(who) {
+        out.push(try recipe_from(mut vm, offer))
+    }
+    return out
+}
+
+fn give_recipes(vm: mut Vm, merchant: Ref, recipes: List<Ref>) ! Thrown {
+    if is_own(vm, merchant) {
+        try set_trades(mut vm, merchant, recipes)
+        try tell_viewers(mut vm, merchant, NULL)
+        return
+    }
+    var offers: List<Tag> = []
+    for recipe in recipes {
+        offers.push(try offer_of(mut vm, recipe))
+    }
+    let who = try uuid_of(vm, merchant)
+    vm.host.bags.set_trades(who, offers)
+}
+
+// Gives the server a merchant's trades again, for those who have its menu open. Only `shown` sees them.
+fn tell_viewers(vm: mut Vm, merchant: Ref, shown: Ref) ! Thrown {
+    let views = views_of(mut vm, merchant)
+    if views.is_empty() {
+        return
+    }
+    let offers = try offers_of(mut vm, merchant)
+    for view in views {
+        let who = try uuid_of(vm, vm.peek_r(view, VIEWER))
+        vm.host.bags.sell(who, offers, view == shown)
+    }
+}
+
+/// In a list nobody can change. Each trade is the merchant's own.
+//@ org/bukkit/inventory/Merchant.getRecipes()Ljava/util/List;
+pub fn get_recipes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try recipes_of(mut vm, this)
+    let list = vm.new_list(all)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ org/bukkit/inventory/Merchant.setRecipes(Ljava/util/List;)V
+pub fn set_recipes(vm: mut Vm, this: Ref, recipes: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, recipes, "recipes cannot be null")
+    let given = try elements(mut vm, recipes)
+    try give_recipes(mut vm, this, given)
+}
+
+fn check_place(vm: mut Vm, i: i32, all: usize) -> usize ! Thrown {
+    if i < 0 or usize.wrap(i) >= all {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {i} out of bounds for length {all}")
+    }
+    return usize.wrap(i)
+}
+
+//@ org/bukkit/inventory/Merchant.getRecipe(I)Lorg/bukkit/inventory/MerchantRecipe;
+pub fn get_recipe(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let all = try recipes_of(mut vm, this)
+    let at = try check_place(mut vm, i, all.len())
+    return all[at]
+}
+
+//@ org/bukkit/inventory/Merchant.setRecipe(ILorg/bukkit/inventory/MerchantRecipe;)V
+pub fn set_recipe(vm: mut Vm, this: Ref, i: i32, recipe: Ref) ! Thrown {
+    var all = try recipes_of(mut vm, this)
+    let at = try check_place(mut vm, i, all.len())
+    all[at] = try own_copy(mut vm, recipe)
+    try give_recipes(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/Merchant.getRecipeCount()I
+pub fn recipe_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try recipes_of(mut vm, this)).len())
+}
+
+/// Who trades with it, or null.
+//@ org/bukkit/inventory/Merchant.getTrader()Lorg/bukkit/entity/HumanEntity;
+pub fn get_trader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if is_own(vm, this) {
+        for view in views_of(mut vm, this) {
+            return vm.peek_r(view, VIEWER)
+        }
+        return NULL
+    }
+    let who = try uuid_of(vm, this)
+    let trader = vm.host.bags.customer(who) else return NULL
+    return entity_ref(mut vm, trader)
+}
+
+//@ org/bukkit/inventory/Merchant.isTrading()Z
+pub fn is_trading(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try get_trader(mut vm, this)) != NULL
+}
+
+/// A view of a plugin's merchant that isn't open yet. `title` is a component, or null for its own.
+pub fn merchant_view(vm: mut Vm, player: Ref, merchant: Ref, title: Ref) -> Ref ! Thrown {
+    let top = try own_inventory(mut vm, "MERCHANT", "minecraft:merchant")
+    vm.put_r(top, OTHER, merchant)
+    let named = if title != NULL or not is_own(vm, merchant) { title } else { try merchant_title(vm, merchant) }
+    return new_view(mut vm, top, player, named, "minecraft:merchant", true)
+}
+
+/// One customer at a time: another's in the way unless `force` sends them off. Null where it doesn't
+/// open.
+//@ org/bukkit/entity/HumanEntity.openMerchant(Lorg/bukkit/inventory/Merchant;Z)Lorg/bukkit/inventory/InventoryView;
+pub fn open_merchant(vm: mut Vm, this: Ref, merchant: Ref, force: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, merchant, "merchant cannot be null")
+    let other = try get_trader(mut vm, merchant)
+    if other != NULL {
+        if not force {
+            return NULL
+        }
+        try close_for(mut vm, other, String("PLUGIN"))
+    }
+    if not is_own(vm, merchant) {
+        let who = try uuid_of(vm, this)
+        let villager = try uuid_of(vm, merchant)
+        return if vm.host.bags.trade_with(who, villager) { try get_open_inventory(mut vm, this) } else { NULL }
+    }
+    let view = try merchant_view(mut vm, this, merchant, NULL)
+    return if try show(mut vm, view) { view } else { NULL }
+}
+
+// The menus.
+
+// The merchant whose inventory it is: a plugin's own, or the villager the player's at.
+fn merchant_of(vm: mut Vm, inventory: Ref) -> Ref ! Thrown {
+    let own_one = try vm.get_r(inventory, OTHER)
+    if own_one != NULL {
+        return own_one
+    }
+    let view = view_over(mut vm, inventory)
+    if view == NULL {
+        return NULL
+    }
+    let who = try uuid_of(vm, vm.peek_r(view, VIEWER))
+    let info = vm.host.bags.menu(who) else return NULL
+    let villager = info.entity else return NULL
+    return entity_ref(mut vm, villager)
+}
+
+fn view_over(vm: mut Vm, inventory: Ref) -> Ref {
+    for view in open_views(mut vm) {
+        if vm.peek_r(view, TOP) == inventory {
+            return view
+        }
+    }
+    return NULL
+}
+
+//@ org/bukkit/inventory/MerchantInventory.getMerchant()Lorg/bukkit/inventory/Merchant;
+pub fn inventory_merchant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try merchant_of(mut vm, this)
+}
+
+//@ org/bukkit/inventory/view/MerchantView.getMerchant()Lorg/bukkit/inventory/Merchant;
+pub fn view_merchant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let top = try vm.get_r(this, TOP)
+    return try merchant_of(mut vm, top)
+}
+
+/// The place of the trade the player picked.
+//@ org/bukkit/inventory/MerchantInventory.getSelectedRecipeIndex()I
+pub fn selected_index(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let view = view_over(mut vm, this)
+    return if view == NULL { 0 } else { try number_in(mut vm, view, 0) }
+}
+
+/// The trade that what's paid buys, or null.
+//@ org/bukkit/inventory/MerchantInventory.getSelectedRecipe()Lorg/bukkit/inventory/MerchantRecipe;
+pub fn selected_recipe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let view = view_over(mut vm, this)
+    if view == NULL {
+        return NULL
+    }
+    let at = try number_in(mut vm, view, 1)
+    let merchant = try merchant_of(mut vm, this)
+    if at < 0 or merchant == NULL {
+        return NULL
+    }
+    let all = try recipes_of(mut vm, merchant)
+    return if usize.wrap(at) < all.len() { all[usize.wrap(at)] } else { NULL }
+}
+
+/// Nothing for a view that isn't open. A villager's trades are the server's, which sends them itself.
+//@ org/bukkit/inventory/view/MerchantView.updateRecipes()V
+pub fn update_recipes(vm: mut Vm, this: Ref) ! Thrown {
+    let merchant = try view_merchant(mut vm, this)
+    if merchant != NULL and is_own(vm, merchant) and is_open(mut vm, this) {
+        try settle(mut vm, merchant)
+        try tell_viewers(mut vm, merchant, this)
+    }
+}
+
+// Picking a trade.
+
+//@on trade_select org/bukkit/event/inventory/TradeSelectEvent
+pub fn picked(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let info = vm.host.bags.menu(who) else return
+    let player = player_ref(mut vm, who)
+    let view = view_now(mut vm, player, info)
+    if not vm.is_a(view, CRAFT_MERCHANT_VIEW) {
+        return
+    }
+    let event = new_event(mut vm, TRADE_SELECT_EVENT, view)
+    vm.put_i(event, 2, e.int("index") ?? 0)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@ org/bukkit/event/inventory/TradeSelectEvent.getMerchant()Lorg/bukkit/inventory/Merchant;
+pub fn event_merchant(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let view = try vm.get_r(this, SUBJECT)
+    return try view_merchant(mut vm, view)
+}

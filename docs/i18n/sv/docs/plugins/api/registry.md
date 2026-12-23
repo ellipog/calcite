@@ -66,3 +66,110 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
 
 Returnerar 0 vid framgång.
+
+## recipe_add
+
+Lägger till ett recept medan servern körs. Det finns kvar till `/reload`, en omstart eller `recipe_remove`. `conflict` om det finns ett med samma ID, och `bad_argument` om det inte är ett recept.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Receptets ID, i vilken namnrymd som helst. |
+| `recipe` | `bytes` | En NBT-sammansättning med fälten ett recept i ett datapaket har. Resultatet är en hel föremålsstapel med vilka komponenter som helst. En ingrediens kan vara en sammansättning med `calcite:exact`, en lista med föremålsstaplar, för att bara ta emot dem. |
+
+Returnerar 0 vid framgång.
+
+## recipe_remove
+
+Tar bort ett recept till `/reload` eller en omstart, även ett från ett datapaket. `not_found` om receptet inte finns.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Receptets ID. |
+
+Returnerar 0 vid framgång.
+
+## recipe_reset
+
+Återställer recepten så som datapaketen har dem, eller tar bort alla.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `empty` | `bool` | Om alla recept ska tas bort. |
+
+Returnerar 0 vid framgång.
+
+## recipe_names
+
+ID:t för varje recept, i den ordning servern prövar dem.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-lista med strängar.
+
+## recipe_read
+
+Ett recept, så som `recipe_add` tar emot det. `not_found` om receptet inte finns.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Receptets ID. |
+
+Resultat: `bytes`. En NBT-sammansättning med receptets fält.
+
+## recipe_match
+
+Vad ett tillverkningsrutnät skulle ge, utan att tillverka det. Den använder recepten som de var när anropet började. `not_found` om det inte blir något.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `width` | `i32` | Rutnätets bredd, 1 till 3. |
+| `height` | `i32` | Rutnätets höjd, 1 till 3. |
+| `items` | `bytes` | En NBT-sammansättning med föremålsstaplarna efter plats, räknat från 0 rad för rad. Utelämna tomma platser. |
+
+Resultat: `bytes`. En NBT-sammansättning med `recipe`, receptets ID, `result`, stapeln det ger, och `remaining`, staplarna som blir kvar i rutnätet efter plats, till exempel tomma hinkar.

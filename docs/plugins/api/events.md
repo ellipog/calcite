@@ -262,6 +262,9 @@ A player is dropping an item. Cancelling keeps it where it was. A creative playe
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | yes | The stack dropped. |
+| `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `nbt` | `nbt` | yes | What that entity will save, as `entity_nbt_read` would give it but for the stack. Changes are merged into it as it spawns. Its `id`, `UUID` and `Pos` can't be changed. Optional. |
+| `spawns` | `bool` | yes | Set false to make the stack vanish: it leaves the inventory and nothing spawns. Cancelling goes before it. Optional. |
 
 ## item_pickup
 
@@ -288,7 +291,9 @@ A player finished eating or drinking an item. Cancelling keeps the item and give
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
-| `item` | `item` | no | The stack. |
+| `item` | `item` | yes | The stack. Another one is eaten in its place, and what's left of that one is in their hand. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand it's in. Optional. |
+| `replacement` | `item` | yes | What's in that hand afterwards, if it's to be something else than usual. Optional. |
 
 ## inventory_click
 
@@ -306,6 +311,10 @@ A player clicked in an open container or their inventory, a virtual container in
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
 | `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
+| `menu` | `i64` | no | The menu's number, as `menu_info` gives it. Optional. |
+| `accepts` | `bool` | no | Whether the slot takes what the click would put there: what's on the cursor or, for a swap, in the other slot. Left out outside the window. Optional. |
+| `gives` | `bool` | no | Whether the player may take what's in the slot. Optional. |
+| `most` | `i32` | no | How many of what the click would put there the slot can hold. Optional. |
 
 ## container_open
 
@@ -320,6 +329,8 @@ A player is opening a container.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The container's block, left out for one without a block, such as an entity's. Optional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory. |
+| `info` | `nbt` | no | What `menu_info` will say of the menu, left out for a virtual one. Optional. |
+| `title` | `text` | yes | The title the player sees. Optional. |
 
 ## container_close
 
@@ -333,6 +344,8 @@ A player closed a container.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory. |
+| `info` | `nbt` | no | What `menu_info` said of the menu. Optional. |
+| `reason` | `str` | no | Why it closed: `player`, `open_new` for another menu, `plugin`, `cant_use`, `death`, `teleport`, `disconnect` or `unknown`. Optional. |
 
 ## craft_item
 
@@ -1007,6 +1020,7 @@ On the last tick of a valid brew, before consuming the ingredient. Cancelling ke
 | `recipes` | `nbt` | no | Matched recipe IDs keyed by bottle slot. |
 | `results` | `nbt` | yes | Output stacks keyed by bottle slot. Replace the compound in one edit, keeping the same keys and one item per changed slot. |
 | `ticks` | `i32` | no | The batch's total brewing time in ticks. |
+| `fuel` | `i32` | no | How many more batches its fuel is good for. |
 
 ## brew_start
 
@@ -1221,3 +1235,285 @@ A player's level is no longer what plugins last knew, whatever changed it: exper
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `old_level` | `i32` | no | The level before. |
 | `new_level` | `i32` | no | The level now. |
+
+## menu_drag
+
+A player let go after dragging a stack over the slots of a menu, before it's put in them. One slot counts too.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `menu` | `i64` | no | The menu's number, as `menu_info` gives it. |
+| `kind` | `i32` | no | 0 to share it out evenly, 1 for one in each, 2 for a full stack in each in creative mode. |
+| `slots` | `nbt` | no | What each slot would have, by its number in the menu. |
+| `carried` | `item` | no | The stack on the cursor. Optional. |
+| `left` | `item` | yes | What stays on the cursor, left out for nothing. Optional. |
+
+## creative_slot
+
+A player in creative mode puts a stack in their inventory, or drops one, from the creative menu.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot of their inventory's menu, or -1 to drop it. |
+| `item` | `item` | yes | The stack, left out to empty the slot. Optional. |
+
+## inventory_close
+
+A player closed their own inventory, before what's in its crafting grid goes back.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## swap_hands
+
+A player is swapping what they hold with their off hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `main` | `item` | yes | What will be in the main hand, left out for nothing. Optional. |
+| `off` | `item` | yes | What will be in the off hand, left out for nothing. Optional. |
+
+## item_damage
+
+An item a player uses or wears is about to lose durability.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack, before it. |
+| `slot` | `i32` | no | Its slot in the player's inventory, or -1 for the cursor. |
+| `amount` | `i32` | yes | How much it will lose. |
+| `asked` | `i32` | no | How much it would lose without its enchantments. |
+
+## item_break
+
+An item a player uses or wears is worn out and about to break.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack. |
+| `slot` | `i32` | no | Its slot in the player's inventory, or -1 for the cursor. |
+
+## item_mend
+
+Experience is about to mend an item a player holds or wears. Cancelling leaves the item, and they get all the experience.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack, before it. |
+| `slot` | `i32` | no | Its slot in the player's inventory. |
+| `orb` | [`handle:entity`](README.md#handles) | no | The experience orb, left out for experience from mining. Optional. |
+| `points` | `i32` | no | The experience there is. |
+| `amount` | `i32` | yes | How much durability it gets back. |
+
+## menu_result
+
+What's in a crafting grid, an anvil, a smithing table, a grindstone, a cartography table, a loom or a stonecutter changed, or an anvil's name did, and its result is worked out again. When a click crafts several, it comes before each. `menu_info` and the menu's slots show it as it is now.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `slot` | `i32` | no | The result's slot in the menu. |
+| `result` | `item` | yes | What it makes, left out for nothing. Optional. |
+| `recipe` | `str` | no | The recipe's ID, for a crafting grid or a smithing table that makes something. Optional. |
+
+## item_move
+
+A hopper, a hopper minecart, a dropper or a crafter is about to move an item from one container to another. Cancelling leaves it, and a hopper waits before it tries again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `from` | `nbt` | no | The container it leaves: a block's `pos`, the first half's for a large chest, or an `entity`. |
+| `to` | `nbt` | no | The container it goes into, likewise. |
+| `item` | `item` | yes | What moves. Something else put here goes in instead, and the container it would have left keeps its own. |
+| `pushes` | `bool` | no | Whether the container it leaves moves it, and not the one it goes into. |
+
+## hopper_pickup
+
+A hopper is about to take in an item lying on it or above it. Cancelling leaves the item, and the hopper asks again the next time it tries.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The hopper. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
+| `item` | `item` | no | Its stack. |
+
+## furnace_burn
+
+A furnace, a blast furnace or a smoker is about to burn fuel. Cancelling leaves the fuel, and the furnace asks again on its next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `item` | `item` | no | The fuel, before it takes one. |
+| `burn_time` | `i32` | yes | How many ticks it burns for. |
+| `consume` | `bool` | yes | Whether it takes one of the fuel. |
+
+## furnace_start
+
+A furnace, a blast furnace or a smoker starts to cook an item.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `item` | `item` | no | What it cooks. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `ticks` | `i32` | yes | How many ticks it takes. |
+
+## furnace_smelt
+
+A furnace, a blast furnace or a smoker is done cooking an item. Cancelling leaves the item, and the furnace starts on it again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `item` | `item` | no | What it cooked, before it takes one. |
+| `result` | `item` | yes | What comes of it. If that doesn't fit with what's in the furnace already, nothing does. |
+| `recipe` | `str` | no | The recipe's ID. |
+
+## furnace_extract
+
+A player took what a furnace made, and gets the experience for it. It comes once for each recipe that was used.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The furnace. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `item` | `item` | no | What was taken, all of it. |
+| `amount` | `i32` | no | How many were taken. |
+| `xp` | `i32` | yes | The experience. |
+
+## brew_fuel
+
+A brewing stand is about to take fuel. Cancelling leaves the fuel, and the stand asks again on its next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `item` | `item` | no | The fuel, before it takes one. |
+| `power` | `i32` | yes | How many brews it's good for. |
+| `consume` | `bool` | yes | Whether it takes one of the fuel. |
+
+## enchant_offers
+
+An enchanting table is about to show a player what it can do to an item. Cancelling shows no offers.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `item` | `item` | no | The item in the table. |
+| `offers` | `nbt` | yes | `offers`, a list of three compounds with `enchantment`, its ID, `level` and `cost`, the experience level it takes. An empty compound is no offer. |
+| `shelves` | `i32` | no | How many bookshelves the table has. |
+
+## enchant_item
+
+A player is enchanting an item at an enchanting table. Cancelling leaves the item, their levels and the lapis lazuli.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `item` | `item` | no | The item. |
+| `cost` | `i32` | yes | The experience level it takes. Fewer are used up. |
+| `button` | `i32` | no | The offer they chose, 0 to 2. |
+| `enchantments` | `nbt` | yes | The level of each enchantment it gets, by its ID. |
+| `hint` | `str` | no | The enchantment the offer showed. Optional. |
+| `hint_level` | `i32` | no | The level it showed. Optional. |
+
+## trade_select
+
+A player is picking an offer in a merchant's menu, which moves the payment in from their inventory. Cancelling leaves it there.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `index` | `i32` | no | The offer's place, from 0. It can be one there isn't. |

@@ -257,3 +257,230 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | NBT 複合タグ。最大 32 ID、各 16 行、1 行は UTF-8 で 256 バイト、全体は 8192 バイトまで。空のリストで非表示、ゼロバイトで全解除。 |
 
 成功時は 0 を返します。
+
+## menu_info
+
+プレイヤーが開いているメニュー。この呼び出しで変えた分も含みます。自分のインベントリも番号0のメニューです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: `bytes`. NBTコンパウンド: 開くたびに変わる`number`、メニュータイプのIDの`menu`（自分のものは`inventory`、動物のものは`mount`）、自分のスロットより上の数の`size`、全スロット数の`slots`、`title`。あるものだけ: プラグイン自身の`container`、ブロックの`world`と`pos`、`entity`、ブロックまたはエンティティタイプのIDの`of`、金床に入力された`name`、商人が売るものの`offers`。
+
+## inventory_find
+
+インベントリを持つものすべてのインベントリ。入れたものは呼び出しが終わると反映されます。なければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `holder` | `bytes` | 次のどれか1つのハンドルを持つNBTコンパウンド: `player`、プレイヤーの`ender_chest`、プレイヤーの`menu`（開いているものの全スロットと最後にカーソル）、`entity`、エンティティの`equipment`（利き手から鞍までの8スロット）、同じスロットで装備しても音が鳴らない`quiet_equipment`。または、だれかが開いているこのプラグイン自身のものの番号の`container`、または位置の`block`とその`world`。 |
+
+結果: [`handle:inventory`](README.md#handles). この呼び出しの間使えるインベントリ。
+
+## inventory_read
+
+インベントリの全スロットを一度に読みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | インベントリ。 |
+
+結果: `bytes`. スロットごとにアイテムスタックを持つNBTリスト。空のスロットは空のコンパウンドです。
+
+## menu_open
+
+呼び出しが終わるとプレイヤーにメニューを開きます。`container_open`のハンドラーがキャンセルした場合は開きません。クリックするとほかのメニューと同じようにアイテムが動きます。同じコンテナを開いたプレイヤーはそれを共有し、最後の1人が閉じるとなくなります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `menu` | `str` | メニュータイプのID。空ならブロックまたはエンティティに合わせます。 |
+| `title` | `bytes` | NBTテキストコンポーネントのタイトル。空なら元のタイトルです。 |
+| `over` | `bytes` | 表示するもの。`inventory_find`と同じ`player`、`ender_chest`、`entity`、`block`、`container`で、新しいものにはプラグインが好きな番号を付けます。金床のようにそれだけで動くメニューなら空にします。プレイヤーのワールドの位置の`station`なら、そのブロックで同じメニューを開き、`stay`が1でなければ離れると閉じます。`menu_set_offers`が受け取るのと同じリストの`offers`なら、それを売る商人のメニューです。 |
+| `items` | `bytes` | 新しいコンテナ、またはそれだけで動くメニューに最初から入っているもの。`inventory_read`が返す形です。空なら何も入りません。 |
+
+結果: `i64`. メニューの番号。開いたあと`menu_info`が返すものです。
+
+## menu_close
+
+呼び出しが終わると、プレイヤーが開いているメニューを閉じます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+成功時は 0 を返します。
+
+## menu_set_title
+
+プレイヤーが開いているメニューのタイトルを変えて、もう一度送ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `title` | `bytes` | NBTテキストコンポーネントのタイトル。 |
+
+成功時は 0 を返します。
+
+## menu_refresh
+
+インベントリと開いているメニューの中身をすべて、もう一度プレイヤーに送ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+成功時は 0 を返します。
+
+## menu_property
+
+かまどの矢印の進み具合など、アイテムのほかにメニューが表示する数値の1つ。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `property` | `i32` | プロトコルと同じ位置。金床にはさらに3つあります。1は修理で使うアイテムの数、2は高すぎるとされる最小のコスト、3はエンチャントが最大レベルを超えられるかどうかです。 |
+
+結果: `i32`. 数値。メニューのその位置に何もなければ0。
+
+## menu_set_property
+
+その数値の1つを変えます。金床のコスト、書見台のページ、クラフターのスロットのように、メニューが保持するものは実際に使われます。ほかはプレイヤーに見えるだけで、サーバーが次に自分の値を送るまで続きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `property` | `i32` | `menu_property`と同じ位置。 |
+| `value` | `i32` | 数値。 |
+
+成功時は 0 を返します。
+
+## container_revision
+
+このプラグインのコンテナが変わったかを、中身を読まずに調べます。だれも開いていなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `container` | `i64` | その番号。 |
+
+結果: `i64`. 変わるたびに大きくなる数。
+
+## item_upgrade
+
+古いバージョンのMinecraftが保存したアイテムスタックを、このバージョンの形にします。読めないものは`bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | `bytes` | そのバージョンの形のNBTのアイテムスタック。 |
+| `version` | `i32` | そのバージョンのデータバージョン。1.20.4なら3700。 |
+
+結果: `bytes`. NBTのアイテムスタック。
+
+## menu_set_offers
+
+プラグインが`offers`で開いた商人のメニューで売るものを変えます。ほかのメニューでは`unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `offers` | `bytes` | 取引のNBTリスト。それぞれ村人のものが保存される形です。 |
+| `show` | `bool` | プレイヤーにすぐ見せるかどうか。支払いはどちらの場合もこれと照合されます。 |
+
+成功時は 0 を返します。

@@ -274,20 +274,31 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against` |
-| `"item_drop"` | yes | `player`, `item`* |
+| `"item_drop"` | yes | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | yes | `player`, `entity`, `item` |
 | `"block_break_check"` | yes | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |
 | `"item_pickup_committed"` | no | `player`, `record` |
 | `"world_restore_result"` | no | `request`, `world`, `record` |
-| `"item_consumed"` | yes | `player`, `item` |
-| `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"item_consumed"` | yes | `player`, `item`*, `hand`?, `replacement`*? |
+| `"inventory_click"` | yes | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`? |
 | `"virtual_menu"` | no | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | yes | `player`, `pos`?, `inventory` |
-| `"container_close"` | no | `player`, `inventory` |
+| `"container_open"` | yes | `player`, `pos`?, `inventory`, `info`?, `title`*? |
+| `"container_close"` | no | `player`, `inventory`, `info`?, `reason`? |
 | `"craft_item"` | yes | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | no | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
 | `"player_item_wear"` | no | `player`, `changes` |
+| `"menu_drag"` | yes | `player`, `menu`, `kind`, `slots`, `carried`?, `left`*? |
+| `"creative_slot"` | yes | `player`, `slot`, `item`*? |
+| `"inventory_close"` | no | `player` |
+| `"swap_hands"` | yes | `player`, `main`*?, `off`*? |
+| `"item_damage"` | yes | `player`, `item`, `slot`, `amount`*, `asked` |
+| `"item_break"` | no | `player`, `item`, `slot` |
+| `"item_mend"` | yes | `player`, `item`, `slot`, `orb`?, `points`, `amount`* |
+| `"menu_result"` | no | `player`, `info`, `slot`, `result`*?, `recipe`? |
+| `"enchant_offers"` | yes | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_item"` | yes | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
+| `"trade_select"` | yes | `player`, `info`, `index` |
 
 `"player_break_check"`, `"block_break"` and `"player_mined"` include `input_flags` when the client has reported its movement controls. They are the last ones it reported, read on the tick the block breaks (including secondary breaks): forward 1, backward 2, left 4, right 8, jump 16, sneak 32, sprint 64. Undefined higher bits are cleared.
 
@@ -349,7 +360,7 @@ Since API 1.4, set `instant_xp` on each `player_mined` call to deliver its queue
 
 Wait for a successful survival harvest with `secondary = false`. Call `try_break_as_player(player, world, pos, expected, origin)` in the region with the target's exact block state and the original operation number. Only the latest direct harvest can authorize requests, for up to 200 ticks. Choose the targets and pace in your plugin. The server rechecks the player, world, region, reach, block and tool on a later tick.
 
-Normal reach still applies when the player moves. To finish a group outside that reach, request `mine_as_player` and `mine_from_origin` alongside `events` in an API 1.6 manifest. The server also accepts targets up to 16 blocks from the original block, measured between centers in three dimensions. Additional breaks never move the center or extend the 200 ticks. Teleporting interrupts the series. Loading, region, tool and protection checks still apply.
+Normal reach still applies when the player moves. To finish a group outside that reach, request `mine_as_player` and `mine_from_origin` alongside `events` in an API 1.6 manifest. The server then also accepts targets up to 16 blocks from the original block, measured between centers in three dimensions. The operator can change the distance for one plugin with `mining-origin-radius` (1 to 64) under `[plugins.<id>]` in `plugins/capabilities.toml`, for example `mining-origin-radius = 32`. It grants no capabilities. Any other value is logged, and 16 is used. Additional breaks never move the center or extend the 200 ticks. Teleporting interrupts the series. Loading, region, tool and protection checks still apply.
 
 In API 1.6, a `player_break_result` with `reason = "denied"` and `check_failed = true` means a required `player_break_check` or `block_break_check` handler failed or could not run. An ordinary veto alone leaves the field absent. A skipped observer cannot set it. The field does not identify a specific budget.
 
@@ -480,7 +491,14 @@ Set `duration` after vanilla scaling, in positive ticks or `-1` for infinite. Fo
 | `"chunk_load"` | no | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | no | `world`, `chunk` |
 | `"brew_start"` | no | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
-| `"brew"` | yes | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
+| `"brew"` | yes | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks`, `fuel` |
+| `"item_move"` | yes | `world`, `from`, `to`, `item`*, `pushes` |
+| `"hopper_pickup"` | yes | `world`, `pos`, `entity`, `item` |
+| `"furnace_burn"` | yes | `world`, `pos`, `item`, `burn_time`*, `consume`* |
+| `"furnace_start"` | no | `world`, `pos`, `item`, `recipe`, `ticks`* |
+| `"furnace_smelt"` | yes | `world`, `pos`, `item`, `result`*, `recipe` |
+| `"furnace_extract"` | no | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
+| `"brew_fuel"` | yes | `world`, `pos`, `item`, `power`*, `consume`* |
 | `"block_physics"` | yes | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | no | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | yes | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
@@ -536,7 +554,7 @@ These run in the global instance. `"tick_end"` runs in each region too: a handle
 
 After the world phase and before the barrier, `"tick_end"` runs once per active region in dimension order and then by region ID, followed by one global call. Ticking tickets can keep a region active without a player. With no regions only the global call runs. A frozen tick can repeat the same game time. No end event runs during level preparation or an empty-server pause. All calls share the tick's remaining budget. A handler cannot change `tick`, cancel this event or fire it recursively.
 
-`"server_started"` fires once after startup completes. `"server_stopping"` fires before plugins unload and before the final save on stop or transfer shutdown. A hot handoff does not fire `"server_stopping"` during its reversible freeze. Both events use the global instance and a fresh tick budget. `game_port` is the port Java clients connect to, and is there only when the server uses its local identity provider and knows the port.
+`"server_started"` fires once after startup completes. `"server_stopping"` fires before plugins unload and before the final save on stop or transfer shutdown. A hot handoff does not fire `"server_stopping"` during its reversible freeze. Both events use the global instance, and each handler has the 5 seconds `on_load` has. `game_port` is the port Java clients connect to, and is there only when the server uses its local identity provider and knows the port.
 
 `"chunk_load"` fires when a region-owned chunk first becomes full. `generated` is true for fresh terrain and false for a chunk read from disk. `"chunk_unload"` fires before the server drops a previously full chunk during play, not when it only loses full status or when the server shuts down. Both handlers receive `world` and `chunk`, can inspect the chunk during the callback, and run on its region's tick budget. Unclaimed (`GLOBAL`) chunks do not fire either event. With no listeners, chunk processing is unchanged; recordings replay the callbacks in order.
 
@@ -548,4 +566,4 @@ A plugin hears `"plugin_enabled"` for other plugins that finish loading after it
 
 A committed reload sends `"plugin_disabled"` with `reason` set to `reload`, then `"plugin_enabled"`. A refused load or replacement produces no enable or reload notification. When a failure disables a plugin, observers hear `budget` for a time or fuel limit and `faults` for a panic or failed status. The host delivers these outside the failed call, at the next tick or before a reload or shutdown. A listener failure waits until the current notification finishes. Final shutdown runs in reverse order and reports `unload` only to listeners still running. A reversible handoff sends no unload notifications.
 
-Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. The server doesn't fire the other events yet.
+Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"trade_select"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. The server doesn't fire the other events yet.

@@ -6,6 +6,7 @@ import std.path
 import std.process.{exit}
 import std.time.{Instant}
 import tools.jar2calcite.emit.{Written, write as write_program}
+import tools.jar2calcite.flow.{Names, read_names}
 import tools.jar2calcite.group.{Group, PluginJar, grouped}
 import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, names as listed, platform_name, read_jar}
 import tools.jar2calcite.library.{Lib, read_library}
@@ -13,7 +14,8 @@ import tools.jar2calcite.licences.{judge}
 import tools.jar2calcite.loaders.{LibraryJar, Member, World, new_world, open_library}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.pack.{Plan, asks_for, pack, plan, server_files, unheard, write_all}
-import tools.jar2calcite.program.{Program, build}
+import tools.jar2calcite.program.{Program}
+import tools.jar2calcite.reflect.{build}
 import tools.repo.{root}
 
 // Turns Java plugins' jars into a Calcite plugin. `HELP` says how it's used.
@@ -53,6 +55,10 @@ gets there.
 "#
 
 const RUNTIME: str = "tools/jar2calcite/runtime"
+/// The classes Paper has, for a plugin that looks for one by its name.
+const PAPER: str = "tools/jar2calcite/paper.txt"
+/// Where `oracle/fetch.calx` puts the vanilla server's jar, which isn't on every machine.
+const VANILLA: str = "oracle/jars/server-26.4.1.jar"
 /// How much code a plugin may have that can run, in the statements it's translated to. The most among
 /// the plugins `classfile.calx` tells of: 1.5 million, for every class in Geyser.
 const MOST_STATEMENTS: usize = 5000000
@@ -60,6 +66,17 @@ const MOST_STATEMENTS: usize = 5000000
 // The runtime is in the repository, wherever this is run from.
 fn runtime_folder() -> String {
     return path.join(root(), RUNTIME)
+}
+
+fn paper_names() -> Names ! Error {
+    let file = path.join(root(), PAPER)
+    let text = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
+    var names = read_names(text)
+    let vanilla = path.join(root(), VANILLA)
+    if is_file(vanilla) {
+        names.vanilla = vanilla
+    }
+    return names
 }
 
 fn main() {
@@ -239,7 +256,7 @@ fn ready(jars: own List<PluginJar>) -> Ready ! Error {
     for (n, p) in group.all.enumerate() {
         var said: List<String> = []
         let libraries = try own_libraries(mut store, p.info, mut said)
-        members.push(Member { classes: p.jar.classes.copy(), libraries: libraries, sees: group.sees(n) })
+        members.push(Member { classes: p.jar.classes.copy(), libraries: libraries, services: p.jar.services(), sees: group.sees(n) })
         notes.push(said)
     }
     var world = try new_world(store)
@@ -347,6 +364,7 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     let in_libraries = p.only_libraries.copy()
     let deaf = unheard(p)
     let asks = asks_for(p)
+    let notes = p.reflected.notes.copy()
     let has_bstats = p.files.any(|f| f.name.contains("bstats/"))
     let notices = try notices_of(p)
     tell_libraries(p)
@@ -375,6 +393,19 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
         say("  Calcite never tells it of {name.replace("/", ".")}, so what it does then never happens")
     }
     tell_missing(missing, in_libraries, " in the log")
+    tell_notes(notes)
+}
+
+// What depends on something that's only worked out as the plugin runs: first in its own code, and then in
+// its libraries'.
+fn tell_notes(notes: SortedMap<String, bool>) {
+    for by_library in [false, true] {
+        for (note, in_library) in notes {
+            if in_library == by_library {
+                say("  {note}")
+            }
+        }
+    }
 }
 
 // What's called and isn't there: first by the plugins' own code, and then by the libraries it uses.
@@ -441,7 +472,7 @@ fn jars_files(g: Group, p: Program) -> List<(String, List<u8>)> ! String {
         }
     }
     for (i, l) in p.world.libraries.enumerate() {
-        if l.is_used and l.reads_files {
+        if l.is_used and (l.reads_files or l.gives_services) {
             for (name, bytes) in try l.files() {
                 out.push(("\u{1}{g.all.len() + i}/{name}", bytes.copy()))
             }
@@ -475,21 +506,7 @@ fn platforms_of(jar: Jar) -> String {
 }
 
 fn convert(r: Ready) -> Program ! Error {
-    let lib = try read_library(runtime_folder())
-    let mains = mains_of(r)
-    var p = try build(lib.copy(), r.world.copy(), mains)
-    // A library that's in Calx in part: its own jar may do better.
-    var lacks: List<String> = []
-    for (what, _) in p.missing {
-        lacks.push(what.copy())
-    }
-    let short = p.world.whole_ones(lacks)
-    if not short.is_empty() {
-        let other = try build(lib, r.world.with_jars(short), mains)
-        if other.missing.len() < p.missing.len() {
-            p = other
-        }
-    }
+    let p = try build(try read_library(runtime_folder()), r.world.copy(), mains_of(r), try paper_names())
     var statements: usize = 0
     for f in p.functions {
         for b in f.body.blocks {
@@ -544,6 +561,7 @@ fn inspect(files: List<String>) ! Error {
     for name in unheard(p) {
         say("  Calcite never tells it of {name.replace("/", ".")}, so what it does then never happens")
     }
+    tell_notes(p.reflected.notes)
     if p.missing.is_empty() {
         say("  everything it calls is there")
         return
@@ -571,7 +589,7 @@ fn write_calx(jars: List<String>, out: String) ! Error {
 fn write_runtime(out: String) ! Error {
     let lib = try read_library(runtime_folder())
     let copied = lib.copy()
-    let p = try build(lib, try new_world(open_store()), [])
+    let p = try build(lib, try new_world(open_store()), [], Names {})
     let written = try write_program(p, [], [])
     try write_files(out, copied, written)
     let tests = path.join(runtime_folder(), "tests")

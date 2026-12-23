@@ -10,6 +10,9 @@ import tools.jar2calcite.loaders.{Found, Source, World, shown_text}
 // the jar costs only what the plugin uses of it. A library's own jar isn't even read but for the
 // classes something names, which `loaders.calx` finds.
 
+/// How many classes one can be in, one in the other. Java code never comes near.
+const MOST_INSIDE: usize = 64
+const ACC_ANNOTATION: u16 = 0x2000
 // `ACC_BRIDGE` and `ACC_SYNTHETIC`: a method the Java compiler added.
 const ADDED: u16 = 0x1040
 
@@ -99,6 +102,50 @@ pub struct Virtual {
     pub is_exact: bool = false
     /// Whether it's a hook of a module that nothing has reached.
     pub is_asleep: bool = false
+    /// The functions and the lambdas it can end up at.
+    pub functions: List<usize> = []
+    pub lambdas: List<usize> = []
+}
+
+/// What the plugin can reach by name as it runs. `reflect.calx` works it out.
+pub struct Reflected {
+    /// The classes whose fields, methods and constructors are written down, by the bits `jrt.meta`
+    /// has for each.
+    pub kept: SortedMap<i32, i32> = SortedMap()
+    /// The classes that have their own line there.
+    pub heads: SortedMap<i32, bool> = SortedMap()
+    /// What can be called or read by its number, and each one's number.
+    pub callables: List<Callable> = []
+    pub callable_ids: Map<String, usize> = Map()
+    /// The interfaces an object made as the plugin runs can have: annotations, and what a `Proxy` or
+    /// `LambdaMetafactory` is given.
+    pub proxied: SortedMap<i32, bool> = SortedMap()
+    /// The classes something may set up without naming them in code.
+    pub set_up: SortedMap<i32, bool> = SortedMap()
+    /// Classes that aren't here and that Paper has, so looking for one finds it.
+    pub elsewhere: SortedMap<i32, bool> = SortedMap()
+    /// What of a class file the plugin can ask for.
+    pub wants_signatures: bool = false
+    pub wants_annotations: bool = false
+    /// Every annotation there is, and not only those whose type the code names.
+    pub wants_all_annotations: bool = false
+    pub wants_names: bool = false
+    /// What the owner of a server should know of: things that depend on what the plugin works out, each
+    /// with whether only a library's code does.
+    pub notes: SortedMap<String, bool> = SortedMap()
+    /// What's looked for by its name and isn't there, with where that is and whether that's in a library.
+    /// Like the notes it's from the last time everything was looked at, as less was known before.
+    pub missed: SortedMap<String, (String, bool)> = SortedMap()
+    /// Whether what's being decided now is for a library's code.
+    pub in_library: bool = false
+}
+
+/// A method or constructor reflection can call, or a static field of the library's it can read.
+pub struct Callable {
+    pub class: i32
+    pub name: String
+    pub desc: String
+    pub is_static: bool
 }
 
 pub struct Program {
@@ -115,6 +162,12 @@ pub struct Program {
     pub handlers: List<Handler> = []
     /// The plugin's enums whose `Class` it names.
     pub enums: List<i32> = []
+    pub reflected: Reflected = Reflected()
+    /// Every class whose `Class` the code names.
+    pub named: Set<i32> = Set()
+    /// What `LibClass.comes_with` says over all classes, and which of it the plugin's calls have.
+    to_come_up: Set<String> = Set()
+    came_up: Set<String> = Set()
     /// The static fields' places, by `OWNER.NAME:TYPE`.
     pub statics: Map<String, Place>
     pub fields: Map<String, Place>
@@ -126,11 +179,20 @@ pub struct Program {
     pub only_libraries: Set<String> = Set()
     /// Whether it calls anything that can wait for the network.
     pub uses_network: bool = false
+    /// The names of Bukkit's methods it calls.
+    pub calls: Set<String> = Set()
     /// Whether it registers a listener by an event's class as it runs, so what it listens to can't be
     /// told from its handlers.
     pub registers_by_class: bool = false
     /// Calls to a library type that has nothing for them itself, with the method that makes each.
     unsure: List<(usize, String, bool)> = []
+    /// The calls on any class by the number of their owner, those from before any class was made, and
+    /// the classes that are made by the number of each that they are.
+    calls_on: Map<i32, List<usize>> = Map()
+    not_looked_at: List<usize> = []
+    made_below: Map<i32, List<i32>> = Map()
+    /// `World.names_like`'s answers.
+    like: Map<String, List<String>> = Map()
     /// Whether the method it's in is a library's.
     in_library: bool = false
     function_ids: Map<String, usize>
@@ -146,8 +208,9 @@ pub struct Program {
 }
 
 /// The program that starts at `mains`, the main class of each plugin in `world`, by the names it has
-/// for them.
-pub fn build(lib: own Lib, world: own World, mains: List<String>) -> Program ! String {
+/// for them, without what it reaches by name. `reflect.calx` finds that, and then `finish` says what's
+/// missing.
+pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! String {
     var p = Program {
         lib: lib,
         world: world,
@@ -164,6 +227,15 @@ pub fn build(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
         queue: [],
     }
     try p.add_classes()
+    for c in p.lib.classes {
+        for w in c.comes_with {
+            p.to_come_up.insert(w.copy())
+        }
+    }
+    // The library's own tests make what they like.
+    if mains.is_empty() {
+        p.came_up = p.to_come_up.copy()
+    }
     for k in 0..p.lib.hooks.len() {
         let h = p.lib.hooks[k].copy()
         if h.module_name.is_empty() {
@@ -177,49 +249,134 @@ pub fn build(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
         let root = p.found_class(main_class) else fail "the jar has no class {main_class}, which plugin.yml names as its main class"
         p.need_setup(root)
         p.make(root)
-        try p.need_exact(main_class, "<init>", "()V")
+        _ = try p.need_exact(main_class, "<init>", "()V")
     }
-    loop {
-        // One lambda can lead to the next for as long as a library likes, so they wait here too.
-        if let k = p.lambda_queue.pop() {
-            p.follow_lambda(k)
-        } else if let next = p.queue.pop() {
-            try p.follow(next)
-        } else {
-            break
-        }
-        if not p.trouble.is_empty() {
-            fail p.trouble.copy()
-        }
-    }
-    p.link_arrays()
-    for (v, where_at, in_library) in p.unsure.copy() {
-        if p.is_missing(v) {
-            p.in_library = in_library
-            let call = p.virtuals[v].copy()
-            p.miss("{call.owner}.{call.name}{call.desc}", where_at)
-        }
-    }
-    if not p.world.shared.is_empty() {
-        var shown_missing = SortedMap<String, String>()
-        var only = Set<String>()
-        for (what, where_at) in p.missing {
-            shown_missing.insert(shown_text(what), shown_text(where_at))
-            if p.only_libraries.contains(what) {
-                only.insert(shown_text(what))
-            }
-        }
-        p.missing = shown_missing
-        p.only_libraries = only
-    }
+    try p.follow_all()
     return p
 }
 
 impl Program {
+    /// Reads every method that something has come to need.
+    pub fn follow_all(mut self) ! String {
+        loop {
+            // One lambda can lead to the next for as long as a library likes, so they wait here too.
+            if let k = self.lambda_queue.pop() {
+                self.follow_lambda(k)
+            } else if let next = self.queue.pop() {
+                try self.follow(next)
+            } else {
+                break
+            }
+            if not self.trouble.is_empty() {
+                fail self.trouble.copy()
+            }
+        }
+        if not self.trouble.is_empty() {
+            fail self.trouble.copy()
+        }
+    }
+
+    /// Says what the calls end up at, once everything is found.
+    pub fn finish(mut self) {
+        self.link_arrays()
+        let below = self.below()
+        for (what, (where_at, in_library)) in self.reflected.missed.copy() {
+            self.in_library = in_library
+            self.miss(what, where_at)
+        }
+        for (v, where_at, in_library) in self.unsure.copy() {
+            if self.is_missing(v, below) {
+                self.in_library = in_library
+                let call = self.virtuals[v].copy()
+                self.miss("{call.owner}.{call.name}{call.desc}", where_at)
+            }
+        }
+        if self.world.shared.is_empty() {
+            return
+        }
+        var shown_missing = SortedMap<String, String>()
+        var only = Set<String>()
+        for (what, where_at) in self.missing {
+            shown_missing.insert(shown_text(what), shown_text(where_at))
+            if self.only_libraries.contains(what) {
+                only.insert(shown_text(what))
+            }
+        }
+        self.missing = shown_missing
+        self.only_libraries = only
+    }
+
+    /// What's missing as far as it's known now, with what `finish` would add.
+    pub fn lacks(self) -> List<String> {
+        var out: List<String> = []
+        for (what, _) in self.missing {
+            out.push(what.copy())
+        }
+        let below = self.below()
+        for (v, _, _) in self.unsure {
+            if self.is_missing(v, below) {
+                let call = self.virtuals[v].copy()
+                let what = shown("{call.owner}.{call.name}{call.desc}")
+                if not self.missing.contains(what) and not out.contains(what) {
+                    out.push(what)
+                }
+            }
+        }
+        return out
+    }
+
+    /// The names of classes that start and end like this: see `World.names_like`.
+    pub fn names_like(mut self, start: String, end: String, most: usize) -> List<String> {
+        let key = "{start}\u{0}{end}"
+        if let had = self.like.find(key) {
+            return had.copy()
+        }
+        let found = self.world.names_like(start, end, most)
+        self.like.insert(key, found.copy())
+        return found
+    }
+
+    /// The class that code from the loader `loader` finds by `name`, whether the program has it already
+    /// or only a jar does.
+    pub fn class_for(mut self, loader: i32, name: String) -> i32? {
+        if not self.world.shared.contains(name) or self.world.in_calx.contains(name) {
+            if let id = self.class_ids.get(name) {
+                return some(id)
+            }
+        }
+        match self.world.seen(loader, name) {
+            ok(some(known)) => return self.found_class(known),
+            ok(none) => return self.class_ids.get(name),
+            err(e) => {
+                if self.trouble.is_empty() {
+                    self.trouble = "{e}"
+                }
+                return none
+            },
+        }
+    }
+
+    /// Whether code from the loader `loader` finds `class`.
+    pub fn finds(self, loader: i32, class: i32) -> bool {
+        let Plugin(k) = self.classes[usize.wrap(class)].origin else return true
+        return self.world.sees(loader, self.sources[k].loader)
+    }
+
+    /// The loader whose code a class file's is.
+    pub fn loader_of(self, file: usize) -> i32 {
+        return self.sources[file].loader
+    }
+
+    /// Whether a class file is a library's, Paper's or one a plugin asked for, and none of a plugin's own.
+    pub fn is_librarys(self, file: usize) -> bool {
+        return self.sources[file].library >= 0
+    }
+
     fn add_classes(mut self) ! String {
         // A class can come before what it extends, so every name gets its number first.
         for i in 0..self.lib.classes.len() {
             let name = self.kept_name(self.lib.classes[i].name)
+            self.world.in_calx.insert(name.copy())
             self.add_class(name, Origin.Library(i))
         }
         var found = match self.world.plugins_classes() {
@@ -294,8 +451,8 @@ impl Program {
         return i32.wrap(i)
     }
 
-    // The class called `name`, if the program has it or a jar does.
-    fn found_class(mut self, name: String) -> i32? {
+    /// The class called `name`, if the program has it or a jar does.
+    pub fn found_class(mut self, name: String) -> i32? {
         if let id = self.class_ids.get(name) {
             return some(id)
         }
@@ -319,12 +476,8 @@ impl Program {
             Lambda(l) => return self.source_of(self.lambdas[l].maker),
             _ => return -1,
         }
-        let plugin = self.world.plugin_of(self.sources[k])
         let library = self.sources[k].library
-        if plugin >= 0 or library < 0 or not self.world.libraries[usize.wrap(library)].reads_files {
-            return plugin
-        }
-        return i32.wrap(self.world.plugin_count()) + library
+        return if library < 0 { self.world.plugin_of(self.sources[k]) } else { i32.wrap(self.world.plugin_count()) + library }
     }
 
     fn add_class(mut self, name: String, origin: own Origin) {
@@ -473,6 +626,20 @@ impl Program {
         return self.classes[usize.wrap(class)].above.contains(above)
     }
 
+    /// The classes that are each class, itself with them, in order. For what asks that of many.
+    pub fn below(self) -> List<List<i32>> {
+        var out: List<List<i32>> = []
+        for _ in 0..self.classes.len() {
+            out.push([])
+        }
+        for (i, c) in self.classes.enumerate() {
+            for up in c.above {
+                out[usize.wrap(up)].push(i32.wrap(i))
+            }
+        }
+        return out
+    }
+
     pub fn is_plugin(self, name: String) -> bool {
         if let id = self.class_ids.get(name) {
             if let Plugin(_) = self.classes[usize.wrap(id)].origin {
@@ -495,17 +662,47 @@ impl Program {
         return none
     }
 
-    // Says the plugin can make a `class`, so calls can reach its methods.
-    fn make(mut self, class: i32) {
+    /// Says the plugin can make a `class`, so calls can reach its methods.
+    pub fn make(mut self, class: i32) {
         let i = usize.wrap(class)
         if self.classes[i].made {
             return
         }
         self.classes[i].made = true
-        self.add_handlers(class)
-        for v in 0..self.virtuals.len() {
-            self.reach(class, v)
+        let above = self.classes[i].above.copy()
+        for up in above {
+            if not self.made_below.contains(up) {
+                self.made_below.insert(up, [])
+            }
+            self.made_below[up].push(class)
         }
+        self.add_handlers(class)
+        for v in self.not_looked_at.copy() {
+            self.look_at_owner(v)
+        }
+        self.not_looked_at = []
+        var calls: List<usize> = []
+        for up in above {
+            if let all = self.calls_on.find(up) {
+                calls.extend(all.copy())
+            }
+        }
+        calls.sort()
+        for (n, v) in calls.enumerate() {
+            if n == 0 or calls[n - 1] != v {
+                self.reach(class, v)
+            }
+        }
+    }
+
+    // Puts a call with the others on its owner.
+    fn look_at_owner(mut self, v: usize) {
+        let owner = self.virtuals[v].owner.copy()
+        let id = self.class_id(owner)
+        if not self.calls_on.contains(id) {
+            self.calls_on.insert(id, [])
+        }
+        self.calls_on[id].push(v)
     }
 
     // The server finds these by their annotation. As Bukkit does, it takes every method of the
@@ -517,13 +714,13 @@ impl Program {
         while at >= 0 {
             if let Plugin(k) = self.classes[usize.wrap(at)].origin {
                 for m in 0..self.files[k].methods.len() {
-                    let method = self.files[k].methods[m].copy()
-                    let key = "{method.name}{method.desc}"
+                    let key = "{self.files[k].methods[m].name}{self.files[k].methods[m].desc}"
                     if seen.contains(key) {
                         continue
                     }
                     seen.insert(key)
-                    if method.flags & ADDED != 0 or (at != class and method.flags & ACC_PUBLIC == 0) {
+                    let flags = self.files[k].methods[m].flags
+                    if flags & ADDED != 0 or (at != class and flags & ACC_PUBLIC == 0) {
                         continue
                     }
                     self.add_handler(class, k, m)
@@ -554,8 +751,8 @@ impl Program {
     }
 
     fn add_handler(mut self, class: i32, file: usize, m: usize) {
+        let a = self.files[file].methods[m].annotations.position(|x| x.desc == "Lorg/bukkit/event/EventHandler;") else return
         let method = self.files[file].methods[m].copy()
-        let a = method.annotations.position(|x| x.desc == "Lorg/bukkit/event/EventHandler;") else return
         let takes = match signature(method.desc) {
             ok(sig) => sig.params,
             err(_) => return,
@@ -567,17 +764,25 @@ impl Program {
         var priority = 2
         var ignore = false
         for (key, value) in method.annotations[a].values {
-            if key == "priority" {
-                priority = match value {
-                    "LOWEST" => 0,
-                    "LOW" => 1,
-                    "HIGH" => 3,
-                    "HIGHEST" => 4,
-                    "MONITOR" => 5,
-                    _ => 2,
-                }
-            } else if key == "ignoreCancelled" {
-                ignore = value != "0"
+            match value {
+                EnumOf(_, name_of) => {
+                    if key == "priority" {
+                        priority = match name_of {
+                            "LOWEST" => 0,
+                            "LOW" => 1,
+                            "HIGH" => 3,
+                            "HIGHEST" => 4,
+                            "MONITOR" => 5,
+                            _ => 2,
+                        }
+                    }
+                },
+                Number(_, Int(n)) => {
+                    if key == "ignoreCancelled" {
+                        ignore = n != 0
+                    }
+                },
+                _ => {},
             }
         }
         let event = self.class_id(name)
@@ -606,15 +811,19 @@ impl Program {
         return Target.Nothing
     }
 
+    // Finds what a call ends up at for a class that's made and that is its owner.
     fn reach(mut self, class: i32, v: usize) {
-        let call = self.virtuals[v].copy()
-        if call.is_asleep or call.is_exact {
-            return
-        }
-        let owner = self.class_id(call.owner)
-        if self.is_a(class, owner) {
-            let t = self.resolve(class, call.name, call.desc)
-            _ = self.need_target(t)
+        let name = self.virtuals[v].name.copy()
+        let desc = self.virtuals[v].desc.copy()
+        let t = self.resolve(class, name, desc)
+        match self.need_target(t) {
+            Function(i) => {
+                if not self.virtuals[v].functions.contains(i) {
+                    self.virtuals[v].functions.push(i)
+                }
+            },
+            Lambda(k) => self.virtuals[v].lambdas.push(k),
+            _ => {},
         }
     }
 
@@ -634,21 +843,19 @@ impl Program {
             }
             self.virtuals[v].is_asleep = false
             let call = self.virtuals[v].copy()
-            if call.is_exact {
-                let class = self.class_id(call.owner)
-                self.need_setup(class)
-                if call.name == "<init>" {
-                    self.make(class)
-                }
-                if let err(e) = self.need_exact(call.owner, call.name, call.desc) {
-                    self.trouble = e
-                }
+            if not call.is_exact {
+                self.reach_made(v)
                 continue
             }
-            for c in 0..self.classes.len() {
-                if self.classes[c].made {
-                    self.reach(i32.wrap(c), v)
-                }
+            let class = self.class_id(call.owner)
+            self.need_setup(class)
+            if call.name == "<init>" {
+                self.make(class)
+            }
+            match self.need_exact(call.owner, call.name, call.desc) {
+                // The library calls it, with what the library has.
+                ok(t) => if let Function(i) = t { self.virtuals[v].functions.push(i) },
+                err(e) => { self.trouble = e },
             }
         }
     }
@@ -662,12 +869,28 @@ impl Program {
         let v = self.virtuals.len()
         self.virtuals.push(Virtual { owner: owner.copy(), name: name.copy(), desc: desc.copy() })
         self.virtual_ids.insert(key, v)
-        for c in 0..self.classes.len() {
-            if self.classes[c].made {
-                self.reach(i32.wrap(c), v)
-            }
-        }
+        self.reach_made(v)
         return v
+    }
+
+    // Finds what a new call ends up at for the classes that are made, and has it there for the others.
+    fn reach_made(mut self, v: usize) {
+        // Before any class is made there's nothing it can end up at.
+        if self.made_below.is_empty() {
+            self.not_looked_at.push(v)
+            return
+        }
+        self.look_at_owner(v)
+        let owner = self.virtuals[v].owner.copy()
+        let id = self.class_id(owner)
+        var made: List<i32> = []
+        if let all = self.made_below.find(id) {
+            made = all.copy()
+        }
+        made.sort()
+        for c in made {
+            self.reach(c, v)
+        }
     }
 
     // The method that runs when `name` is called on a `class`.
@@ -800,13 +1023,13 @@ impl Program {
     }
 
     // The one method a static, private or `super` call names.
-    fn need_exact(mut self, owner: String, name: String, desc: String) ! String {
+    fn need_exact(mut self, owner: String, name: String, desc: String) -> Target ! String {
         let id = self.class_id(owner)
         let t = self.exact(id, owner, name, desc)
         if is_nothing(t) {
             self.miss("{owner}.{name}{desc}", "plugin.yml")
         }
-        _ = self.need_target(t)
+        return self.need_target(t)
     }
 
     fn exact(self, id: i32, owner: String, name: String, desc: String) -> Target {
@@ -893,8 +1116,8 @@ impl Program {
         }
     }
 
-    // Says the plugin can use `class`, so what sets it up can run.
-    fn need_setup(mut self, class: i32) {
+    /// Says the plugin can use `class`, so what sets it up can run.
+    pub fn need_setup(mut self, class: i32) {
         if self.needs_setup.contains(class) {
             return
         }
@@ -1002,6 +1225,7 @@ impl Program {
                     IsA(name, _) => _ = self.class_id(name),
                     ClassOf(name) => {
                         let id = self.class_id(name)
+                        self.named.insert(id)
                         // The library can ask it for its constants, which are made as it's set up.
                         if self.is_plugin(name) and self.is_a(id, self.class_ids.get("java/lang/Enum") ?? 0) and not self.enums.contains(id) {
                             self.enums.push(id)
@@ -1050,35 +1274,19 @@ impl Program {
         self.functions[at].body = body
     }
 
-    // What a method reaches by a name in a text: a library's class it asks Java for, and the files in
-    // its own jar.
+    // Whether a library's method asks for the files in its own jar. What it reaches by the name of a
+    // class is `reflect.calx`'s to find.
     fn look_ahead(mut self, file: usize, body: Body) {
-        var asks = false
+        let library = self.sources[file].library
+        if library < 0 {
+            return
+        }
         for block in body.blocks {
             for stmt in block.stmts {
                 let Call(_, m, _) = stmt.op else continue
-                if (m.owner == "java/lang/Class" and m.name == "forName") or m.name == "loadClass" {
-                    asks = true
-                }
-                let library = self.sources[file].library
-                let reads = m.name.starts_with("getResource") or m.name == "getBundle" or m.owner == "java/util/ServiceLoader"
-                if library >= 0 and reads and (m.owner.starts_with("java/lang/Class") or m.owner.starts_with("java/util/")) {
+                if (m.name.starts_with("getResource") or m.name == "getBundle") and (m.owner.starts_with("java/lang/Class") or m.owner.starts_with("java/util/")) {
                     self.world.libraries[usize.wrap(library)].reads_files = true
                 }
-            }
-        }
-        if not asks {
-            return
-        }
-        for t in body.texts {
-            let name = t.replace(".", "/")
-            let simple = simple_name(name)
-            if t.contains("/") or not name.contains("/") or simple.is_empty() or simple.byte_at(0) < b'A' or simple.byte_at(0) > b'Z' or name.contains(" ") {
-                continue
-            }
-            match self.world.called(self.sources[file].loader, name) {
-                ok(known) => _ = self.found_class(known),
-                err(e) => self.trouble = "{e}",
             }
         }
     }
@@ -1090,6 +1298,18 @@ impl Program {
         }
     }
 
+    /// Notes something that code finds by its name as it runs and that isn't there.
+    pub fn miss_by_name(mut self, what: String, where_at: String, in_library: bool) {
+        // A plugin's own need comes first.
+        if let had = self.reflected.missed.find(what) {
+            if in_library or not had.1 {
+                return
+            }
+        }
+        self.reflected.missed.insert(what.copy(), (where_at.copy(), in_library))
+    }
+
+    // Notes something the plugin needs that isn't there, and the method that needs it.
     fn miss(mut self, what: String, where_at: String) {
         let shown_what = shown(what)
         // A plugin's own need comes first, whichever was found first.
@@ -1104,12 +1324,45 @@ impl Program {
         self.missing.insert(shown_what, shown(where_at))
     }
 
+    /// Whether there can be an object of exactly this class: one the plugin makes, or one of the
+    /// library's own, unless nothing the plugin calls gives any, or the program has the class from its
+    /// library's jar in its place.
+    pub fn can_be(self, class: i32) -> bool {
+        let c = usize.wrap(class)
+        if self.classes[c].made {
+            return true
+        }
+        return is_library(self.classes[c].origin) and self.has_come_up(self.classes[c].name) and not self.classes[c].name.starts_with("calx:")
+    }
+
+    /// Whether the plugin can get to the library's class `name` at all: see `LibClass.comes_with`.
+    pub fn has_come_up(self, name: String) -> bool {
+        let k = self.lib.by_name.get(name) else return true
+        return self.lib.classes[k].comes_with.is_empty() or self.lib.classes[k].comes_with.any(|w| self.came_up.contains(w))
+    }
+
+    // Keeps which of the names in `LibClass.comes_with` a call has.
+    fn note_types(mut self, owner: String, desc: String) {
+        for w in self.to_come_up {
+            if not self.came_up.contains(w) and (owner.starts_with(w) or desc.contains("L{w}")) {
+                self.came_up.insert(w.copy())
+            }
+        }
+    }
+
     fn need_call(mut self, how: CallKind, m: Member, where_at: String) {
+        self.note_types(m.owner, m.desc)
+        if is_polymorphic(m) {
+            return
+        }
         if not m.owner.starts_with("[") {
             _ = self.found_class(m.owner)
         }
         if m.owner.starts_with("java/net/") or m.owner.starts_with("javax/net/") {
             self.uses_network = true
+        }
+        if m.owner.starts_with("org/bukkit/") {
+            self.calls.insert(m.name.copy())
         }
         if m.owner == "org/bukkit/plugin/PluginManager" and m.name == "registerEvent" {
             self.registers_by_class = true
@@ -1147,23 +1400,134 @@ impl Program {
     // may be an interface such as `Iterator` or `Consumer`, where only the classes that have it know
     // the method. The library's own objects can be behind any of its types, and one of them that has
     // it is enough. Only once every class the plugin makes is known.
-    fn is_missing(self, v: usize) -> bool {
+    fn is_missing(self, v: usize, below: List<List<i32>>) -> bool {
         let call = self.virtuals[v].copy()
         let owner = self.class_ids.get(call.owner) else return true
-        var is_answered = false
-        for (i, c) in self.classes.enumerate() {
-            let id = i32.wrap(i)
-            if not (c.made or is_library(c.origin)) or not self.is_a(id, owner) {
+        // `jrt.proxies` answers for every method of an interface that a proxy or an annotation has.
+        var is_answered = self.is_proxied(owner)
+        for id in below[usize.wrap(owner)] {
+            if not self.can_be(id) {
                 continue
             }
             if not is_nothing(self.resolve(id, call.name, call.desc)) {
                 is_answered = true
-            } else if c.made {
+            } else if self.classes[usize.wrap(id)].made {
                 return true
             }
         }
         // Nothing is ever behind a type of the plugin's that it makes none of.
         return not is_answered and not self.is_plugin(call.owner)
+    }
+
+    /// Whether something made as the plugin runs can be a `class`.
+    pub fn is_proxied(self, class: i32) -> bool {
+        for (i, _) in self.reflected.proxied {
+            if self.is_a(i, class) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The number reflection calls a method or a constructor by, or reads a static field of the
+    /// library's. The method can run from then on.
+    pub fn need_callable(mut self, class: i32, name: String, desc: String, is_static: bool) -> usize {
+        let key = "{class}.{name}{desc}"
+        if let had = self.reflected.callable_ids.get(key) {
+            return had
+        }
+        let n = self.reflected.callables.len()
+        self.reflected.callable_ids.insert(key, n)
+        self.reflected.callables.push(Callable { class: class, name: name.copy(), desc: desc.copy(), is_static: is_static })
+        if not desc.starts_with("(") {
+            return n
+        }
+        let owner = self.classes[usize.wrap(class)].name.copy()
+        self.note_types(owner, desc)
+        if is_static or name == "<init>" or self.is_private(class, name, desc) {
+            let exact = self.exact(class, owner, name, desc)
+            let t = self.need_target(exact)
+            if let of = self.method_class(t) {
+                self.need_setup(of)
+                self.reflected.set_up.insert(of, true)
+            }
+        } else {
+            _ = self.need_virtual(owner, name, desc)
+        }
+        return n
+    }
+
+    /// The number of the call to `owner.name` on any class, if something makes it.
+    pub fn virtual_number(self, owner: String, name: String, desc: String) -> usize? {
+        return self.virtual_ids.get("{owner}.{name}{desc}")
+    }
+
+    /// The number of `java.lang.Object`.
+    pub fn object_class(self) -> i32 {
+        return self.class_ids.get("java/lang/Object") ?? 0
+    }
+
+    /// Whether it's one of the plugin's annotations.
+    pub fn is_annotation(self, class: i32) -> bool {
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            return self.files[k].flags & ACC_ANNOTATION != 0
+        }
+        return false
+    }
+
+    /// Whether something calls a method on what's a `class`, by that name.
+    pub fn has_calls_to(self, class: i32) -> bool {
+        let name = self.classes[usize.wrap(class)].name.copy()
+        return self.virtuals.any(|v| v.owner == name)
+    }
+
+    /// The class one of the plugin's classes is in, by what its class file says. One that says it's in
+    /// a class that's in itself in the end is in none, so whoever goes outwards gets there.
+    pub fn outer_class(self, class: i32) -> i32? {
+        var at = class
+        for _ in 0..MOST_INSIDE {
+            let outer = self.said_outer(at) else return self.said_outer(class)
+            at = outer
+        }
+        return none
+    }
+
+    fn said_outer(self, class: i32) -> i32? {
+        let Plugin(k) = self.classes[usize.wrap(class)].origin else return none
+        let name = self.files[k].name.copy()
+        if let i = self.files[k].inner.find(|x| x.name == name) {
+            if not i.outer.is_empty() {
+                return self.class_ids.get(i.outer)
+            }
+        }
+        if let (outer, _, _) = self.files[k].enclosing {
+            return self.class_ids.get(outer)
+        }
+        return none
+    }
+
+    /// The classes that are members of one of the plugin's, in the order its class file has them.
+    pub fn member_classes(self, class: i32) -> List<i32> {
+        var out: List<i32> = []
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            for x in self.files[k].inner {
+                if x.outer == self.files[k].name {
+                    if let id = self.class_ids.get(x.name) {
+                        out.push(id)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn is_private(self, class: i32, name: String, desc: String) -> bool {
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            if let m = self.files[k].find_method(name, desc) {
+                return self.files[k].methods[m].flags & ACC_PRIVATE != 0
+            }
+        }
+        return false
     }
 
     fn need_lambda(mut self, id: String, l: Lambda, maker: i32, where_at: String) {
@@ -1248,6 +1612,16 @@ impl Program {
             self.make(made)
         }
         self.need_call(how, l.target, where_at)
+    }
+}
+
+/// Whether a call takes whatever the code gives it: a `MethodHandle`'s `invoke` and `invokeExact`, and
+/// a `VarHandle`'s methods. Its type is the one the code has for it, so the library has none like it.
+pub fn is_polymorphic(m: Member) -> bool {
+    return match m.owner {
+        "java/lang/invoke/MethodHandle" => m.name == "invoke" or m.name == "invokeExact",
+        "java/lang/invoke/VarHandle" => m.name.starts_with("get") or m.name.starts_with("set") or m.name.starts_with("compareAnd") or m.name.starts_with("weakCompareAnd"),
+        _ => false,
     }
 }
 

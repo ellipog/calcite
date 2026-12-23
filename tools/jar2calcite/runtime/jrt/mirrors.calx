@@ -1,0 +1,334 @@
+module jrt.mirrors
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{byte_box, short_box}
+import jrt.chars
+import jrt.classes.{BOOLEAN, BYTE, CHARACTER, CLASS_ARRAY, DOUBLE, FLOAT, ILLEGAL_ACCESS_EXCEPTION, INTEGER, LONG, SHORT}
+import jrt.meta.{ClassInfoNotes}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long}
+import jrt.sources.{loader_number}
+import jrt.vm.{Vm, java_name}
+
+// What every part of reflection shares: classes by their types, their flags, boxes, and who may use a
+// member. A `Class` keeps its number, and a member the class it's in, its name, its type in bytecode
+// and its place in what `jrt.meta` has of that class.
+
+pub const PUBLIC: i32 = 0x1
+pub const PRIVATE: i32 = 0x2
+pub const PROTECTED: i32 = 0x4
+pub const STATIC: i32 = 0x8
+pub const FINAL: i32 = 0x10
+pub const VARARGS: i32 = 0x80
+pub const INTERFACE: i32 = 0x200
+pub const ABSTRACT: i32 = 0x400
+pub const SYNTHETIC: i32 = 0x1000
+pub const ANNOTATION: i32 = 0x2000
+pub const ENUM_FLAG: i32 = 0x4000
+/// `ACC_BRIDGE`, which is `volatile` on a field.
+pub const BRIDGE: i32 = 0x40
+
+/// The places of a member's references and numbers.
+pub const MEMBER_CLASS: usize = 0
+pub const MEMBER_NAME: usize = 1
+pub const MEMBER_TYPE: usize = 2
+pub const IS_ACCESSIBLE: usize = 0
+pub const MEMBER_AT: usize = 1
+
+const PRIMITIVES: [(str, str); 9] = [
+    ("boolean", "Z"), ("byte", "B"), ("short", "S"), ("char", "C"), ("int", "I"), ("long", "J"), ("float", "F"),
+    ("double", "D"), ("void", "V"),
+]
+
+// Classes.
+
+/// The number of a `Class`, which throws for null.
+pub fn number_of(vm: Vm, of: Ref) -> i32 ! Thrown {
+    return try vm.get_i(of, 0)
+}
+
+pub fn slashed(vm: Vm, class: i32) -> String {
+    return vm.classes[usize.wrap(class)].name.copy()
+}
+
+pub fn is_primitive_name(name: String) -> bool {
+    return PRIMITIVES.any(|p| name == p.0)
+}
+
+/// The number of the class a type in bytecode is: `I`, `[I` or `Ljava/lang/String;`.
+pub fn class_of_type(vm: mut Vm, desc: String) -> i32 {
+    if let p = PRIMITIVES.find(|p| desc == p.1) {
+        return vm.class_named(p.0)
+    }
+    if desc.starts_with("L") {
+        return vm.class_named(desc[1..desc.len() - 1].copy())
+    }
+    return vm.class_named(desc)
+}
+
+pub fn class_object_of(vm: mut Vm, desc: String) -> Ref {
+    let class = class_of_type(mut vm, desc)
+    return vm.class_object(class)
+}
+
+/// A class's type in bytecode, from its name there.
+pub fn type_of(name: String) -> String {
+    if let p = PRIMITIVES.find(|p| name == p.0) {
+        return String(p.1)
+    }
+    return if name.starts_with("[") { name.copy() } else { "L{name};" }
+}
+
+pub fn array_depth(name: String) -> usize {
+    var n: usize = 0
+    while n < name.len() and name.byte_at(n) == b'[' {
+        n += 1
+    }
+    return n
+}
+
+/// The name in Java's own words, `int[]` for `[I`.
+pub fn type_name(given: String) -> String {
+    let name = java_name(given)
+    let depth = array_depth(name)
+    if depth == 0 {
+        return name.replace("/", ".")
+    }
+    let element = name[depth..].copy()
+    let shown = if let p = PRIMITIVES.find(|p| element == p.1) { String(p.0) } else { element[1..element.len() - 1].replace("/", ".") }
+    return "{shown}{"[]".repeat(depth)}"
+}
+
+/// `type_name` of a type in bytecode.
+pub fn shown_type(desc: String) -> String {
+    return type_name("[{desc}").trim_suffix("[]").copy()
+}
+
+/// A class's flags as `Class.getModifiers` gives them.
+pub fn class_flags(vm: mut Vm, class: i32) -> i32 {
+    let name = slashed(vm, class)
+    if name.starts_with("[") {
+        let element = name[array_depth(name)..].copy()
+        let of = class_of_type(mut vm, element)
+        let up = if of == class { PUBLIC } else { class_flags(mut vm, of) }
+        return (up & (PUBLIC | PRIVATE | PROTECTED)) | FINAL | ABSTRACT
+    }
+    if is_primitive_name(name) {
+        return PUBLIC | FINAL | ABSTRACT
+    }
+    if vm.meta.has(class) {
+        return vm.meta.of(class).value.flags
+    }
+    return PUBLIC | (if vm.classes[usize.wrap(class)].is_interface { INTERFACE | ABSTRACT } else { 0 })
+}
+
+pub fn notes_of(vm: mut Vm, class: i32) -> Shared<ClassInfoNotes> {
+    return vm.meta.of(class)
+}
+
+/// The class a class is in, or -1. The library's own say it by their name.
+pub fn outer_of(vm: mut Vm, class: i32) -> i32 {
+    if vm.meta.has(class) {
+        return vm.meta.of(class).value.outer
+    }
+    let name = slashed(vm, class)
+    let at = name.find_last("$") else return -1
+    if name.starts_with("[") or at == 0 {
+        return -1
+    }
+    return vm.find_class(name[..at].copy()) ?? -1
+}
+
+/// The interfaces a class names itself, in order. The library keeps only everything a class is, so
+/// for its own it's those that no other of them is under.
+pub fn interfaces_of(vm: mut Vm, class: i32) -> List<i32> {
+    if vm.meta.has(class) {
+        return vm.meta.of(class).value.interfaces.copy()
+    }
+    let parent = vm.classes[usize.wrap(class)].parent
+    var all: List<i32> = []
+    for i in 0..i32.wrap(vm.classes.len()) {
+        if i != class and vm.classes[usize.wrap(i)].is_interface and vm.extends(class, i) and not (parent >= 0 and vm.extends(parent, i)) {
+            all.push(i)
+        }
+    }
+    return all.filter(|i| not all.any(|other| other != i and vm.extends(other, i)))
+}
+
+pub fn class_array(vm: mut Vm, classes: List<i32>) -> Ref {
+    var out: List<Ref> = []
+    for c in classes {
+        out.push(vm.class_object(c))
+    }
+    return vm.new_array_of(CLASS_ARRAY, out)
+}
+
+/// The classes of a list of types.
+pub fn classes_of_types(vm: mut Vm, types: List<String>) -> Ref {
+    var out: List<i32> = []
+    for t in types {
+        out.push(class_of_type(mut vm, t))
+    }
+    return class_array(mut vm, out)
+}
+
+/// The elements of an array of references, or none for null.
+pub fn elements(vm: Vm, array: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    if array != NULL {
+        for i in 0..try vm.array_length(array) {
+            out.push(try vm.load_r(array, i))
+        }
+    }
+    return out
+}
+
+// Members.
+
+pub fn new_member(vm: mut Vm, kind: i32, class: i32, at: i32, name: String, desc: String) -> Ref {
+    let made = vm.new_object(kind)
+    let holder = vm.class_object(class)
+    vm.put_r(made, MEMBER_CLASS, holder)
+    let text = vm.new_text(name.copy())
+    vm.put_r(made, MEMBER_NAME, text)
+    let type_text = vm.new_text(desc.copy())
+    vm.put_r(made, MEMBER_TYPE, type_text)
+    vm.put_i(made, MEMBER_AT, at)
+    return made
+}
+
+pub fn member_class(vm: Vm, m: Ref) -> i32 ! Thrown {
+    return try number_of(vm, try vm.get_r(m, MEMBER_CLASS))
+}
+
+pub fn member_name(vm: Vm, m: Ref) -> String ! Thrown {
+    return try vm.text(try vm.get_r(m, MEMBER_NAME))
+}
+
+pub fn member_type(vm: Vm, m: Ref) -> String ! Thrown {
+    return try vm.text(try vm.get_r(m, MEMBER_TYPE))
+}
+
+const WORDS: [(i32, str); 12] = [
+    (PUBLIC, "public"), (PROTECTED, "protected"), (PRIVATE, "private"), (ABSTRACT, "abstract"), (STATIC, "static"),
+    (FINAL, "final"), (0x80, "transient"), (0x40, "volatile"), (0x20, "synchronized"), (0x100, "native"),
+    (0x800, "strictfp"), (INTERFACE, "interface"),
+]
+
+/// Flags in Java's words, as `Modifier.toString` gives them.
+pub fn flag_words(flags: i32) -> String {
+    return WORDS.to_list().filter(|w| flags & w.0 != 0).map(|w| String(w.1)).join(" ")
+}
+
+// The class a class is in, or in that one, up to one that's in none.
+fn outermost(name: String) -> String {
+    let from = name.find_last("/") ?? 0
+    let at = name[from..].find("$") else return name.copy()
+    return if at <= 1 { name.copy() } else { name[..from + at].copy() }
+}
+
+fn package_of(name: String) -> String {
+    return name[..name.find_last("/") ?? 0].copy()
+}
+
+/// Whether the class whose code asks may use a member of `class` with these flags. Classes in one
+/// another may use each other's private ones.
+pub fn may_use(vm: mut Vm, class: i32, flags: i32) -> bool {
+    let caller = vm.caller
+    if caller < 0 or caller == class {
+        return true
+    }
+    // Two plugins' classes of one name, or in one package, have nothing to do with each other.
+    let name = java_name(slashed(vm, class))
+    let asking = java_name(slashed(vm, caller))
+    let is_near = package_of(name) == package_of(asking) and loader_number(vm, class) == loader_number(vm, caller)
+    if is_near and outermost(name) == outermost(asking) {
+        return true
+    }
+    if is_near {
+        return flags & PRIVATE == 0
+    }
+    if vm.meta.has(class) and vm.meta.of(class).value.flags & PUBLIC == 0 {
+        return false
+    }
+    return flags & PUBLIC != 0 or (flags & PROTECTED != 0 and vm.extends(caller, class))
+}
+
+/// Throws if the class whose code asks may not use a member, unless `setAccessible` said it may.
+pub fn check_use(vm: mut Vm, member: Ref, class: i32, flags: i32) ! Thrown {
+    if vm.peek_i(member, IS_ACCESSIBLE) != 0 or may_use(mut vm, class, flags) {
+        return
+    }
+    let message = "class {vm.class_name(vm.caller)} cannot access a member of class {vm.class_name(class)} with modifiers \"{flag_words(flags)}\""
+    fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, message)
+}
+
+// Boxes. A number is kept as `Vm`'s fields have it: a `float` and a `double` as their bits.
+
+/// The box for a value of a type in bytecode.
+pub fn box_value(vm: mut Vm, kind: u8, v: i64) -> Ref {
+    return match kind {
+        b'Z' => box_bool(mut vm, v != 0),
+        b'B' => byte_box(mut vm, i8.wrap(v)),
+        b'S' => short_box(mut vm, i16.wrap(v)),
+        b'C' => chars.value_of(mut vm, u16.wrap(v)),
+        b'I' => box_int(mut vm, i32.wrap(v)),
+        b'J' => box_long(mut vm, v),
+        b'F' => box_float(mut vm, f32.from_bits(u32.wrap(v))),
+        _ => box_double(mut vm, f64.from_bits(u64.wrap(v))),
+    }
+}
+
+/// The type a box holds, as bytecode writes it, or 0 for what isn't a box.
+pub fn kind_in_box(vm: Vm, o: Ref) -> u8 {
+    if o == NULL {
+        return 0
+    }
+    return match vm.class_at(o) {
+        BOOLEAN => b'Z',
+        BYTE => b'B',
+        SHORT => b'S',
+        CHARACTER => b'C',
+        INTEGER => b'I',
+        LONG => b'J',
+        FLOAT => b'F',
+        DOUBLE => b'D',
+        _ => 0,
+    }
+}
+
+/// `v` of the type `from` as one of the type `to`, where Java widens it, or none.
+pub fn widen(from: u8, to: u8, v: i64) -> i64? {
+    if from == to {
+        return some(v)
+    }
+    let is_whole = from == b'B' or from == b'S' or from == b'C' or from == b'I' or from == b'J'
+    let fits = match to {
+        b'S' => from == b'B',
+        b'I' => from == b'B' or from == b'S' or from == b'C',
+        b'J' => is_whole,
+        b'F' => is_whole,
+        b'D' => is_whole or from == b'F',
+        _ => false,
+    }
+    if not fits {
+        return none
+    }
+    return some(match to {
+        b'F' => i64(f32.nearest(v).to_bits()),
+        b'D' => if from == b'F' { i64.wrap(f64(f32.from_bits(u32.wrap(v))).to_bits()) } else { i64.wrap(f64.nearest(v).to_bits()) },
+        _ => v,
+    })
+}
+
+/// The number in a box as one of the type `to`, or none if it isn't a box or doesn't fit.
+pub fn unbox(vm: Vm, o: Ref, to: u8) -> i64? {
+    let from = kind_in_box(vm, o)
+    if from == 0 {
+        return none
+    }
+    return widen(from, to, vm.peek_l(o, 0))
+}
+
+pub fn is_reference(desc: String) -> bool {
+    return desc.starts_with("L") or desc.starts_with("[")
+}

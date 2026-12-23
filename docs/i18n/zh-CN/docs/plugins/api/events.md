@@ -262,6 +262,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 是 | 丢出的物品堆叠。 |
+| `uuid` | `str` | 否 | 物品实体将拥有的 UUID。它尚未进入世界。 可选。 |
+| `nbt` | `nbt` | 是 | 该实体将保存的内容，与 `entity_nbt_read` 给出的相同，但不含物品堆。更改会在它生成时合并进去。`id`、`UUID` 和 `Pos` 不能更改。 可选。 |
+| `spawns` | `bool` | 是 | 设为 false 可让物品堆消失：它离开物品栏，且不会生成任何东西。取消优先于它。 可选。 |
 
 ## item_pickup
 
@@ -288,7 +291,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
-| `item` | `item` | 否 | 物品堆叠。 |
+| `item` | `item` | 是 | 物品堆。换成另一个则改为吃掉那个，剩下的部分留在手中。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着它的手。 可选。 |
+| `replacement` | `item` | 是 | 之后留在那只手中的物品，用于与平常不同的情况。 可选。 |
 
 ## inventory_click
 
@@ -306,6 +311,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
+| `menu` | `i64` | 否 | 菜单的编号，即 `menu_info` 给出的编号。 可选。 |
+| `accepts` | `bool` | 否 | 栏位是否接受点击要放入的物品：光标上的物品，或交换时另一栏位中的物品。在窗口外时省略。 可选。 |
+| `gives` | `bool` | 否 | 玩家是否可以拿走栏位中的物品。 可选。 |
+| `most` | `i32` | 否 | 栏位最多能放下多少个点击要放入的物品。 可选。 |
 
 ## container_open
 
@@ -320,6 +329,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 容器所在的方块。如果容器没有对应方块（例如实体的容器），则省略。 可选。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+| `info` | `nbt` | 否 | 打开后 `menu_info` 对该菜单给出的内容，虚拟菜单则省略。 可选。 |
+| `title` | `text` | 是 | 玩家看到的标题。 可选。 |
 
 ## container_close
 
@@ -333,6 +344,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单给出过的内容。 可选。 |
+| `reason` | `str` | 否 | 关闭的原因：`player`、因打开另一个菜单的 `open_new`、`plugin`、`cant_use`、`death`、`teleport`、`disconnect` 或 `unknown`。 可选。 |
 
 ## craft_item
 
@@ -1007,6 +1020,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `recipes` | `nbt` | 否 | 以瓶子槽位为键的匹配配方 ID。 |
 | `results` | `nbt` | 是 | 以瓶子槽位为键的输出物品堆。一次性替换整个复合标签，保留原有键，每个改动的槽位只能放一个物品。 |
 | `ticks` | `i32` | 否 | 本批酿造的总游戏刻数。 |
+| `fuel` | `i32` | 否 | 燃料还够酿造多少批。 |
 
 ## brew_start
 
@@ -1221,3 +1235,285 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `old_level` | `i32` | 否 | 之前的等级。 |
 | `new_level` | `i32` | 否 | 现在的等级。 |
+
+## menu_drag
+
+玩家在菜单的栏位上拖动一堆物品后松开，物品尚未放入。只有一个栏位也算。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `menu` | `i64` | 否 | 菜单的编号，即 `menu_info` 给出的编号。 |
+| `kind` | `i32` | 否 | 0 为平均分配，1 为每个栏位一个，2 为创造模式下每个栏位一整堆。 |
+| `slots` | `nbt` | 否 | 每个栏位将拥有的物品，以菜单中的编号为键。 |
+| `carried` | `item` | 否 | 光标上的物品堆。 可选。 |
+| `left` | `item` | 是 | 留在光标上的物品，没有则省略。 可选。 |
+
+## creative_slot
+
+创造模式的玩家从创造菜单把一堆物品放入物品栏，或丢出一堆。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 121 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `slot` | `i32` | 否 | 其物品栏菜单中的栏位，丢出时为 -1。 |
+| `item` | `item` | 是 | 物品堆，清空栏位时省略。 可选。 |
+
+## inventory_close
+
+玩家关闭了自己的物品栏，合成格中的物品尚未放回。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 122 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## swap_hands
+
+玩家正在交换手持物品与副手物品。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 123 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `main` | `item` | 是 | 将在主手的物品，没有则省略。 可选。 |
+| `off` | `item` | 是 | 将在副手的物品，没有则省略。 可选。 |
+
+## item_damage
+
+玩家使用或穿戴的物品即将损失耐久。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 124 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 损失之前的物品堆。 |
+| `slot` | `i32` | 否 | 它在玩家物品栏中的栏位，光标为 -1。 |
+| `amount` | `i32` | 是 | 将损失多少。 |
+| `asked` | `i32` | 否 | 没有魔咒时会损失多少。 |
+
+## item_break
+
+玩家使用或穿戴的物品已耗尽，即将损坏。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 125 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 物品堆。 |
+| `slot` | `i32` | 否 | 它在玩家物品栏中的栏位，光标为 -1。 |
+
+## item_mend
+
+经验即将修补玩家手持或穿戴的物品。取消则物品保持不变，玩家获得全部经验。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 126 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 修补之前的物品堆。 |
+| `slot` | `i32` | 否 | 它在玩家物品栏中的栏位。 |
+| `orb` | [`handle:entity`](README.md#handles) | 否 | 经验球，挖掘所得的经验则省略。 可选。 |
+| `points` | `i32` | 否 | 现有的经验。 |
+| `amount` | `i32` | 是 | 恢复多少耐久。 |
+
+## menu_result
+
+合成网格、铁砧、锻造台、砂轮、制图台、织布机或切石机中的物品发生了变化，或铁砧中的名称发生了变化，因此重新计算其结果。一次点击合成多个时，会在每个之前触发。`menu_info` 和菜单的槽位显示其当前状态。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 127 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `slot` | `i32` | 否 | 结果在菜单中的槽位。 |
+| `result` | `item` | 是 | 做出的物品，什么也做不出时省略。 可选。 |
+| `recipe` | `str` | 否 | 配方的 ID，适用于能做出东西的合成网格或锻造台。 可选。 |
+
+## item_move
+
+漏斗、漏斗矿车、投掷器或合成器即将把一个物品从一个容器移到另一个容器。取消后物品留在原处，漏斗会等待一段时间再重试。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 128 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `from` | `nbt` | 否 | 物品离开的容器：方块用 `pos`（大箱子用其前半部分），或者是一个 `entity`。 |
+| `to` | `nbt` | 否 | 物品进入的容器，格式相同。 |
+| `item` | `item` | 是 | 移动的物品。在这里放入别的物品时，进入的就是它，而原容器中的物品保持不变。 |
+| `pushes` | `bool` | 否 | 是否由物品离开的容器来移动，而不是由接收的容器。 |
+
+## hopper_pickup
+
+漏斗即将吸入落在它上面或上方的物品。取消后物品留在原处，漏斗下次尝试时会再次询问。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 129 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 漏斗。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
+| `item` | `item` | 否 | 它的物品堆。 |
+
+## furnace_burn
+
+熔炉、高炉或烟熏炉即将烧掉燃料。取消后燃料保留，熔炉会在下一刻再次询问。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 130 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 熔炉。 |
+| `item` | `item` | 否 | 取用一个之前的燃料。 |
+| `burn_time` | `i32` | 是 | 燃烧多少刻。 |
+| `consume` | `bool` | 是 | 是否消耗一个燃料。 |
+
+## furnace_start
+
+熔炉、高炉或烟熏炉开始烧炼一个物品。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 131 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 熔炉。 |
+| `item` | `item` | 否 | 正在烧炼的物品。 |
+| `recipe` | `str` | 否 | 配方的 ID。 |
+| `ticks` | `i32` | 是 | 需要多少刻。 |
+
+## furnace_smelt
+
+熔炉、高炉或烟熏炉烧炼完一个物品。取消后物品保留，熔炉会重新开始烧炼它。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 132 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 熔炉。 |
+| `item` | `item` | 否 | 取用一个之前的被烧炼物品。 |
+| `result` | `item` | 是 | 得到的物品。如果它与熔炉中已有的物品放不到一起，就什么也得不到。 |
+| `recipe` | `str` | 否 | 配方的 ID。 |
+
+## furnace_extract
+
+玩家取走了熔炉做出的物品，并获得相应经验。每个用过的配方触发一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 133 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 熔炉。 |
+| `recipe` | `str` | 否 | 配方的 ID。 |
+| `item` | `item` | 否 | 取走的全部物品。 |
+| `amount` | `i32` | 否 | 取走了多少个。 |
+| `xp` | `i32` | 是 | 经验。 |
+
+## brew_fuel
+
+酿造台即将取用燃料。取消后燃料保留，酿造台会在下一刻再次询问。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 134 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 酿造台。 |
+| `item` | `item` | 否 | 取用一个之前的燃料。 |
+| `power` | `i32` | 是 | 够酿造多少次。 |
+| `consume` | `bool` | 是 | 是否消耗一个燃料。 |
+
+## enchant_offers
+
+附魔台即将向玩家展示它能对物品做什么。取消后不展示任何选项。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 135 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `item` | `item` | 否 | 附魔台中的物品。 |
+| `offers` | `nbt` | 是 | `offers` 是由三个复合标签组成的列表，每个带有 `enchantment`（ID）、`level` 和 `cost`（需要的经验等级）。空复合标签表示没有选项。 |
+| `shelves` | `i32` | 否 | 附魔台有多少个书架。 |
+
+## enchant_item
+
+玩家正在附魔台为物品附魔。取消后物品、等级和青金石都保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 136 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `item` | `item` | 否 | 物品。 |
+| `cost` | `i32` | 是 | 需要的经验等级。实际消耗的更少。 |
+| `button` | `i32` | 否 | 选择的选项，0 到 2。 |
+| `enchantments` | `nbt` | 是 | 获得的每个附魔的等级，以 ID 为键。 |
+| `hint` | `str` | 否 | 选项显示的附魔。 可选。 |
+| `hint_level` | `i32` | 否 | 选项显示的等级。 可选。 |
+
+## trade_select
+
+玩家正在商人菜单中选择一项交易，付款会从物品栏移入。取消则留在原处。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 137 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `index` | `i32` | 否 | 交易的位置，从 0 开始。可能是不存在的交易。 |

@@ -35,6 +35,7 @@ import world.container_loot.{items_of, vehicle_loot}
 import world.containers.{chest_parts, items_at, set_book}
 import world.drops.{DropLevel, loot_too_deep}
 import world.furnace.{input_set}
+import world.plugin_asks.{ItemMove, MovePlace, MoveSaid}
 import world.game_events.{post_at_block}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{Loot, LootParams}
@@ -284,6 +285,28 @@ fn eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level
         // Its predicates its own first, which the one split off shares (CAL-764).
         let had = count_of(me.slots[slot])
         let stack = level.adventure_marked(me.slots[slot].take()) else continue
+        if level.asks_item_moves() {
+            let from_place = place_of(mut level, me)
+            let to_place = place_of(mut level, target)
+            match level.item_moving(ItemMove { from: from_place, to: to_place, stack: with_count(stack, 1) ?? stack.copy(), pushes: true }) {
+                MoveSaid.Go => {},
+                MoveSaid.Stop => {
+                    // It waits before it tries again, as after a move.
+                    me.slots[slot] = some(stack)
+                    let p = me.parts[0]
+                    level.keep_block_entity_value(p.x, p.y, p.z, "TransferCooldown", Tag.Int(8))
+                    return false
+                },
+                MoveSaid.Give(other) => {
+                    me.slots[slot] = some(stack)
+                    if try add_stack(f, mut level, true, me.parts[0], mut target, other.copy(), side, shared.value, hoppers) == none {
+                        try touch_store(f, mut level, mut target)
+                        return true
+                    }
+                    continue
+                },
+            }
+        }
         // Stage `removeItem(slot, 1)` locally. A pending destination can still reject its
         // loot in getItem, isEmpty or setItem, before either inventory should change.
         me.slots[slot] = with_count(stack, had - 1)
@@ -355,6 +378,29 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         // off shares, `ItemStack.split` (CAL-764).
         let stack = level.adventure_marked(some(found)) ?? Tag.End
         let had = count_of(some(stack.copy()))
+        if level.asks_item_moves() {
+            let from_place = place_of(mut level, source)
+            let to_place = place_of(mut level, me)
+            match level.item_moving(ItemMove { from: from_place, to: to_place, stack: with_count(stack, 1) ?? stack.copy(), pushes: false }) {
+                MoveSaid.Go => {},
+                MoveSaid.Stop => {
+                    if me.kind == HOPPER {
+                        let p = me.parts[0]
+                        level.keep_block_entity_value(p.x, p.y, p.z, "TransferCooldown", Tag.Int(8))
+                    }
+                    return false
+                },
+                MoveSaid.Give(other) => {
+                    let at = if source.parts.is_empty() { Part { x: source.x, y: source.y, z: source.z, slots: 1 } } else { source.parts[part_of(source, slot)] }
+                    if me.kind == ENTITY {
+                        let opened = unpack_box(f, mut level, me.entity) else return false
+                        me.slots = opened
+                    }
+                    if try add_stack(f, mut level, source.kind == HOPPER, at, mut me, other.copy(), NO_SIDE, shared.value, hoppers) == none { return true }
+                    continue
+                },
+            }
+        }
         // `removeItem(slot, 1)`, which `setChanged`s but for a hopper's and a decorated pot's; a
         // chiseled bookshelf's `updateState` instead.
         source.slots[slot] = with_count(stack, had - 1)
@@ -421,6 +467,7 @@ fn suck_items<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
             break
         }
         let stack = w.items[k].stack.copy() else continue
+        if level.asks_item_pickups() and not level.item_sucked(p.x, p.y, p.z, w.items[k].id, stack) { continue }
         let left = try add_stack(f, mut level, false, p, mut me, stack, NO_SIDE, loot, hoppers)
         if w.noting and w.items[k].stack != left { w.items[k].took.push(((p.x, p.y, p.z), left.copy())) }
         w.items[k].stack = left.copy()
@@ -446,6 +493,12 @@ fn take_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
     }
     level.put_hopper_world(w)
     let from = me.parts[0]
+    if level.asks_item_pickups() {
+        let reached = level.take_hopper_world() else return false
+        let id = reached.items[k].id
+        level.put_hopper_world(reached)
+        if not level.item_sucked(from.x, from.y, from.z, id, stack) { return false }
+    }
     let left = try add_stack(f, mut level, false, from, mut me, stack, NO_SIDE, shared.value, hoppers)
     var after = level.take_hopper_world() else return false
     if after.noting and after.items[k].stack != left { after.items[k].took.push(((from.x, from.y, from.z), left.copy())) }
@@ -453,6 +506,20 @@ fn take_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
     after.items[k].changed = true
     level.put_hopper_world(after)
     return left == none
+}
+
+// Where a container is, for plugins (CAL-2835).
+fn place_of<L: BlockLevel>(level: mut L, s: Store) -> MovePlace {
+    if s.kind == ENTITY {
+        var id = 0
+        if let w = level.take_hopper_world() {
+            if s.entity < w.boxes.len() { id = w.boxes[s.entity].id }
+            level.put_hopper_world(w)
+        }
+        return MovePlace.Entity(id)
+    }
+    if s.parts.is_empty() { return MovePlace.Block(s.x, s.y, s.z) }
+    return MovePlace.Block(s.parts[0].x, s.parts[0].y, s.parts[0].z)
 }
 
 // `getEntityContainer` at the block x, y, z (CAL-277): of the container entities alive whose boxes
@@ -1319,6 +1386,20 @@ pub fn crafter_puts<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     let from = Part { x: cx, y: cy, z: cz, slots: 9 }
     let none_ticked = Hoppers()
     var left: Tag? = some(stack.copy())
+    if level.asks_item_moves() {
+        let from_place = MovePlace.Block(cx, cy, cz)
+        let to_place = place_of(mut level, into)
+        match level.item_moving(ItemMove { from: from_place, to: to_place, stack: stack.copy(), pushes: true }) {
+            MoveSaid.Go => {},
+            MoveSaid.Stop => return (true, left),
+            MoveSaid.Give(other) => {
+                let rest = try add_stack(f, mut level, false, from, mut into, other.copy(), side, shared.value, none_ticked)
+                // A dropper keeps its own, which wasn't what went in. A crafter's was only just made.
+                let maker = f.codec.blocks.name(f.block(try level.state(f, cx, cy, cz)))
+                return (true, if maker == "minecraft:crafter" { rest } else { left })
+            },
+        }
+    }
     let most = min(most_of(into), shared.value.items.max_stack_size(stack))
     let singly = into.kind == CRAFTER or count_of(left) > most
     while left != none {

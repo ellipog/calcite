@@ -1,0 +1,957 @@
+/// The saves a storage provider refused (CAL-2828, D2580). Each is in the rescue journal, so it
+/// counts as saved, and is kept here by its record till the provider takes it: the revisions the
+/// journal has of the record and its newest contents, which reads are answered with and which the
+/// provider is asked to save again. A later save of the same record joins it, so the provider is
+/// given one save for them all.
+///
+/// A save that can't go in the journal yet is kept in memory alone, `aside`: the journal holds as
+/// much for refused saves as it may, or the provider can't be asked what the save builds on.
+///
+/// Nothing here calls the provider or reads the clock: `storage.store` does, and gives the time in
+/// nanoseconds since its store began.
+module storage.held
+
+import storage.section_delta.{SectionEntry, SectionResult, SectionState, section_revision, wire_section_revision}
+
+/// How many bytes of refused saves the journal holds, and how many more are kept in memory alone.
+pub const HELD_LIMIT: u64 = 268435456
+
+/// How long after a refusal the provider is asked again: a second, then twice as long each time it
+/// takes nothing, up to `RETRY_MOST` times this.
+pub const RETRY_NS: u64 = 1000000000
+
+const RETRY_MOST: u64 = 30
+
+// How many refusals in a row end a pass over the held saves.
+const PASS_REFUSALS: u32 = 8
+
+// How many records the provider refuses to save, taking none between, before it counts as away:
+// saves are then kept without asking it, till it takes one in a retry. As many refused reads, and
+// what it has of a record isn't asked either, till it answers one.
+const AWAY_AFTER: usize = 8
+
+// How many records' revisions each of the two maps of them has.
+const KNOWN_MOST: usize = 65536
+
+/// A record: its kind's bit and its chunk's packed position.
+pub type RecordKey = (u8, i64)
+
+/// A record's contents.
+pub enum Contents {
+    /// Its NBT, or none where it's deleted.
+    Nbt(List<u8>?)
+    /// A chunk's sections.
+    Sections(SectionState)
+    /// What the journal has of a chunk's sections, each change from the one before, where what the
+    /// first builds on couldn't be read yet.
+    Changes(List<SectionEntry>)
+}
+
+impl Contents {
+    /// How many bytes it holds.
+    pub fn size(self) -> u64 {
+        var size: u64 = 0
+        match self {
+            Contents.Nbt(nbt) => if let bytes = nbt { size = u64(bytes.len()) },
+            Contents.Sections(state) => {
+                for (_, bytes) in state.sections { size += u64(bytes.len()) }
+                for (_, bytes) in state.metadata { size += u64(bytes.len()) }
+            },
+            Contents.Changes(entries) => {
+                for e in entries { size += u64(e.encoded_size()) }
+            },
+        }
+        return size
+    }
+}
+
+/// A record's saves the provider refused.
+pub struct Held {
+    /// The revisions the journal has of it, each after the one it builds on, the first the one the
+    /// first save builds on, none where there was no record. The provider has one of them.
+    pub chain: List<[u8; 16]?>
+    /// What the last of them holds.
+    pub contents: Contents
+    /// How many bytes of its saves the journal holds.
+    pub journaled: u64
+    /// Whether the log has said that something else changed it.
+    pub foreign: bool = false
+    /// A revision of these that the provider has with other contents, as something else saved it.
+    pub theirs: [u8; 16]? = none
+}
+
+impl Held {
+    /// The revision of its newest save.
+    pub fn newest(self) -> [u8; 16]? {
+        return self.chain[self.chain.len() - 1]
+    }
+
+    /// Whether the provider having `revision` of it fits what the journal has.
+    pub fn has(self, revision: [u8; 16]?) -> bool {
+        for r in self.chain {
+            if r == revision { return true }
+        }
+        return false
+    }
+}
+
+/// A revision known of a record, none where it has no record.
+pub struct Known {
+    pub revision: [u8; 16]?
+}
+
+/// How many records' saves wait.
+pub struct HeldCount {
+    /// Those the provider refused, which the journal has.
+    pub held: usize = 0
+    /// Those in memory alone.
+    pub aside: usize = 0
+    /// Whether a save the provider took may not be on its disk, as it refused to flush.
+    pub unflushed: bool = false
+    /// Whether the store's own journal failed, so it saves nothing more.
+    pub unjournaled: bool = false
+}
+
+impl HeldCount {
+    /// Whether anything waits for the provider.
+    pub fn any(self) -> bool {
+        return self.held > 0 or self.aside > 0 or self.unflushed
+    }
+}
+
+// One go over the held saves: how many it has left to try, how many were refused in a row, whether
+// one was taken, how many saves in memory alone it may still read the provider's revision for, to
+// let one in the journal, how many it may still put in a journal of the store's own, and whether
+// it's the last before the instance closes, which puts them there whatever the limit.
+struct Pass {
+    left: usize
+    refused: u32 = 0
+    took: bool = false
+    probes: u32 = PASS_REFUSALS
+    aside: usize
+    last: bool = false
+}
+
+/// The saves a store's provider refused.
+pub struct HeldSaves {
+    held: Map<RecordKey, Held> = Map<RecordKey, Held>()
+    // Every record of `held`, the next to try first, so each pass starts where the last stopped.
+    queue: Deque<RecordKey> = Deque<RecordKey>()
+    // Taken since they were held, and not flushed yet.
+    taken: Set<RecordKey> = Set<RecordKey>()
+    // Every record with a save the provider took since a flush of it last worked, held before or
+    // not, and how many bytes of those the journal has. It keeps them till one works: the provider
+    // may have them in memory alone.
+    accepted: Map<RecordKey, u64> = Map<RecordKey, u64>()
+    accepted_bytes: u64 = 0
+    aside: Map<RecordKey, Contents> = Map<RecordKey, Contents>()
+    // The records of `aside` in the order they came.
+    aside_queue: Deque<RecordKey> = Deque<RecordKey>()
+    journaled: u64 = 0
+    in_memory: u64 = 0
+    limit: u64
+    unit: u64
+    // The records it refused to save since it last took one, and those it refused to read since it
+    // last answered a read.
+    refused: Set<RecordKey> = Set<RecordKey>()
+    unread: Set<RecordKey> = Set<RecordKey>()
+    // A record in memory alone that may go in the journal though others can't, so the provider is
+    // asked to take one it wasn't yet, however many it refuses for good.
+    probe: RecordKey? = none
+    unflushed: bool = false
+    pass: Pass? = none
+    // How many `unit`s after the last pass the next is, and when; 0 where none is due.
+    wait: u64 = 1
+    due: u64 = 0
+    // The last revision given or read of each record: the newer map, and the one before it.
+    revisions: Map<RecordKey, Known> = Map<RecordKey, Known>()
+    revisions_before: Map<RecordKey, Known> = Map<RecordKey, Known>()
+    revisions_most: usize = KNOWN_MOST
+}
+
+impl HeldSaves {
+    /// None held, `limit` bytes the most in the journal and in memory each, and `unit` nanoseconds
+    /// from a refusal to the first retry.
+    pub fn new(limit: u64 = HELD_LIMIT, unit: u64 = RETRY_NS) -> HeldSaves {
+        return HeldSaves { limit: limit, unit: unit }
+    }
+
+    pub fn count(self) -> HeldCount {
+        return HeldCount { held: self.held.len() + self.taken.len(), aside: self.aside.len(), unflushed: self.unflushed }
+    }
+
+    /// The records whose saves the journal must keep: refused, or taken and not flushed.
+    pub fn kept(self) -> List<RecordKey> {
+        var out = List<RecordKey>()
+        for (key, _) in self.held { out.push(key) }
+        for (key, _) in self.accepted {
+            if not self.held.contains(key) { out.push(key) }
+        }
+        return out
+    }
+
+    /// The provider took saves of the record, `bytes` of them in the journal.
+    pub fn accept(mut self, key: RecordKey, bytes: u64) {
+        self.accepted.insert(key, (self.accepted.get(key) ?? 0) + bytes)
+        self.accepted_bytes += bytes
+    }
+
+    /// The newest contents of the record, where the provider doesn't have them.
+    pub fn contents(self, key: RecordKey) -> Contents? {
+        if let c = self.aside.find(key) { return some(c.copy()) }
+        if let h = self.held.find(key) { return some(h.contents.copy()) }
+        return none
+    }
+
+    /// Every record the provider doesn't have the newest contents of, and whether they're a record,
+    /// not a delete.
+    pub fn changed(self) -> List<(RecordKey, bool)> {
+        var out = List<(RecordKey, bool)>()
+        for (key, c) in self.aside { out.push((key, c != Contents.Nbt(none))) }
+        for (key, h) in self.held {
+            if not self.aside.contains(key) { out.push((key, h.contents != Contents.Nbt(none))) }
+        }
+        return out
+    }
+
+    /// Whether a save of the record is in memory alone.
+    pub fn is_aside(self, key: RecordKey) -> bool {
+        return self.aside.contains(key)
+    }
+
+    /// Whether the record's saves are held.
+    pub fn holds(self, key: RecordKey) -> bool {
+        return self.held.contains(key)
+    }
+
+    /// Its held saves.
+    pub fn of(self, key: RecordKey) -> Held? {
+        if let h = self.held.find(key) { return some(h.copy()) }
+        return none
+    }
+
+    /// The revision of its newest held save, where it has one.
+    pub fn newest(self, key: RecordKey) -> Known? {
+        if let h = self.held.find(key) { return some(Known { revision: h.newest() }) }
+        return none
+    }
+
+    /// Whether `next` is among its held saves.
+    pub fn has(self, key: RecordKey, next: [u8; 16]) -> bool {
+        if let h = self.held.find(key) { return h.has(some(next)) }
+        return false
+    }
+
+    /// The first save of a record the provider refused at `now`, `base` what it builds on.
+    pub fn hold(mut self, key: RecordKey, base: [u8; 16]?, next: [u8; 16], contents: own Contents, now: u64) {
+        let size = contents.size()
+        self.put(key, Held { chain: [base, some(next)], contents: contents, journaled: size }, now)
+    }
+
+    /// `held`, from the journal, in the place of what's held of the record.
+    pub fn put(mut self, key: RecordKey, held: own Held, now: u64) {
+        if let before = self.held.remove(key) {
+            self.journaled -= before.journaled
+        } else if self.probe == some(key) {
+            self.queue.push_first(key)
+        } else {
+            self.queue.push_last(key)
+        }
+        self.journaled += held.journaled
+        self.held.insert(key, held)
+        self.taken.remove(key)
+        self.refused.insert(key)
+        self.schedule(now)
+    }
+
+    /// A later save of a held record, which joins those before it.
+    pub fn join(mut self, key: RecordKey, next: [u8; 16], contents: own Contents) {
+        let size = contents.size()
+        let h = mut self.held.find(key) else panic("a save joined a record that isn't held")
+        h.chain.push(some(next))
+        h.contents = contents
+        h.journaled += size
+        self.journaled += size
+    }
+
+    /// What a held record holds, once it could be read.
+    pub fn resolve(mut self, key: RecordKey, contents: own Contents) {
+        if let h = mut self.held.find(key) { h.contents = contents }
+    }
+
+    /// Whether the log is to say that something else changed the record: once for each.
+    pub fn name_foreign(mut self, key: RecordKey) -> bool {
+        let h = mut self.held.find(key) else return false
+        let first = not h.foreign
+        h.foreign = true
+        return first
+    }
+
+    /// The provider has `revision` of the held record with other contents than the journal, so
+    /// nothing is written over it while it does.
+    pub fn name_theirs(mut self, key: RecordKey, revision: [u8; 16]) {
+        if let h = mut self.held.find(key) { h.theirs = some(revision) }
+    }
+
+    /// Nothing of the record is held any more: a replaced provider has it all.
+    pub fn forget(mut self, key: RecordKey) {
+        if let h = self.held.remove(key) { self.journaled -= h.journaled }
+    }
+
+    /// The retry under way is over without an answer, as the provider was replaced: every held
+    /// record waits its turn again, and what the one before took is given again, from the journal.
+    pub fn restart(mut self, now: u64) {
+        self.pass = none
+        self.accepted.clear()
+        self.accepted_bytes = 0
+        self.answered()
+        var queue = Deque<RecordKey>()
+        var seen = Set<RecordKey>()
+        while let key = self.queue.pop_first() {
+            if self.held.contains(key) and not seen.contains(key) {
+                seen.insert(key)
+                queue.push_last(key)
+            }
+        }
+        for (key, _) in self.held {
+            if not seen.contains(key) { queue.push_last(key) }
+        }
+        self.queue = queue
+        self.wait = 1
+        self.due = 0
+        self.schedule(now)
+    }
+
+    /// Whether the provider is away: it refused to save several records and has taken none since.
+    pub fn away(self) -> bool {
+        return self.refused.len() >= AWAY_AFTER
+    }
+
+    /// Whether it refused to say what it has of several records, and has answered no read since.
+    pub fn unreadable(self) -> bool {
+        return self.unread.len() >= AWAY_AFTER
+    }
+
+    /// The provider refused to say what it has of the record.
+    pub fn read_refused(mut self, key: RecordKey) {
+        self.unread.insert(key)
+    }
+
+    /// The provider answered a read.
+    pub fn read_answered(mut self) {
+        self.unread.clear()
+    }
+
+    /// The provider took a save.
+    pub fn answered(mut self) {
+        self.refused.clear()
+        self.unread.clear()
+    }
+
+    // Whether the journal holds as much for refused saves as it may.
+    fn full(self) -> bool {
+        return self.journaled >= self.limit
+    }
+
+    // Whether that and what the provider took and refuses to flush come to as much.
+    fn overdue(self) -> bool {
+        return self.unflushed and self.journaled + self.accepted_bytes >= self.limit
+    }
+
+    // Whether the pass under way is the last one.
+    fn ending(self) -> bool {
+        return if let p = self.pass { p.last } else { false }
+    }
+
+    /// Whether a save of the record can go in the journal now: none can that would have to stay in
+    /// it past the limit, but for the one a pass let in, and any in the last pass.
+    pub fn may_journal(self, key: RecordKey) -> bool {
+        if self.probe == some(key) or self.ending() { return true }
+        return not self.overdue() and (not self.full() or not (self.held.contains(key) or self.away()))
+    }
+
+    // Whether what the provider has of the record is known, or can be asked now.
+    fn may_read(self, key: RecordKey) -> bool {
+        return not self.unreadable() or self.held.contains(key) or self.known(key) != none
+    }
+
+    /// Keeps `contents`, the record's newest, in memory alone, or says that there's no room.
+    pub fn put_aside(mut self, key: RecordKey, contents: own Contents, now: u64) -> bool {
+        let size = contents.size()
+        let before = if let c = self.aside.find(key) { some(c.size()) } else { none }
+        let left = self.in_memory - (before ?? 0)
+        if left + size > self.limit { return false }
+        if before == none { self.aside_queue.push_last(key) }
+        self.in_memory = left + size
+        self.aside.insert(key, contents)
+        self.schedule(now)
+        return true
+    }
+
+    /// `contents` in the place of what's in memory alone of the record, whatever room there is, as
+    /// the journal is to have them next.
+    pub fn renew_aside(mut self, key: RecordKey, contents: own Contents) {
+        let before = if let c = self.aside.find(key) { c.size() } else { return }
+        self.in_memory = self.in_memory - before + contents.size()
+        self.aside.insert(key, contents)
+    }
+
+    /// The record's save in memory alone is in the journal now, or a newer one is.
+    pub fn drop_aside(mut self, key: RecordKey) {
+        if let c = self.aside.remove(key) { self.in_memory -= c.size() }
+        if self.probe == some(key) { self.probe = none }
+    }
+
+    /// The records in memory alone that may go in the journal now, those that came first first, up
+    /// to `most` bytes of them, or one. With `force`, whatever the limit.
+    pub fn ready(mut self, force: bool, most: u64) -> List<(RecordKey, Contents)> {
+        var out = List<(RecordKey, Contents)>()
+        var size: u64 = 0
+        // One dropped and put aside again is in the queue twice, till this finds it.
+        var seen = Set<RecordKey>()
+        for _ in 0..self.aside_queue.len() {
+            let key = self.aside_queue.pop_first() else break
+            if seen.contains(key) or not self.aside.contains(key) { continue }
+            seen.insert(key)
+            self.aside_queue.push_last(key)
+            let c = self.aside.find(key) else continue
+            if not force and not self.may_journal(key) { continue }
+            if not self.may_read(key) { continue }
+            if not out.is_empty() and size + c.size() > most { continue }
+            size += c.size()
+            out.push((key, c.copy()))
+        }
+        return out
+    }
+
+    /// `revision` is what the provider has of the record, or what it was given.
+    pub fn note(mut self, key: RecordKey, revision: [u8; 16]?) {
+        if self.revisions.len() >= self.revisions_most and not self.revisions.contains(key) {
+            self.revisions_before = self.revisions.copy()
+            self.revisions = Map<RecordKey, Known>()
+        }
+        self.revisions.insert(key, Known { revision: revision })
+    }
+
+    /// The last revision given or read of the record.
+    pub fn known(self, key: RecordKey) -> Known? {
+        if let k = self.revisions.get(key) { return some(k) }
+        return self.revisions_before.get(key)
+    }
+
+    // A pass due after a refusal, unless one is.
+    fn schedule(mut self, now: u64) {
+        if self.due == 0 and self.pass == none {
+            self.wait = 1
+            self.due = now + self.unit
+        }
+    }
+
+    /// Whether the provider is to be asked again.
+    pub fn waiting(self) -> bool {
+        return not self.held.is_empty() or not self.taken.is_empty() or self.unflushed or not self.aside.is_empty()
+    }
+
+    /// How long till the next retry: none while a pass goes on.
+    pub fn left(self, now: u64) -> u64 {
+        if self.pass != none or self.due <= now { return 0 }
+        return self.due - now
+    }
+
+    pub fn in_pass(self) -> bool {
+        return self.pass != none
+    }
+
+    /// Starts a pass over every held save, from where the last one stopped. With `last`, the one
+    /// before the instance closes.
+    pub fn begin(mut self, last: bool = false) {
+        self.pass = some(Pass { left: self.held.len(), aside: self.aside.len(), last: last })
+    }
+
+    /// The next record the pass tries: none once it has tried each, or the provider refused
+    /// several in a row.
+    pub fn next(mut self) -> RecordKey? {
+        while let p = mut self.pass {
+            if p.left == 0 or p.refused >= PASS_REFUSALS { return none }
+            p.left -= 1
+            let key = self.queue.pop_first() else return none
+            if self.held.contains(key) { return some(key) }
+        }
+        return none
+    }
+
+    /// The next record in memory alone that can't go in the journal as it is, for the pass to ask
+    /// what the provider has of it and `let_in`: one a pass, or none where the provider refuses to
+    /// say for several in a row. Past the limit only a quarter more is let in, all of it refused,
+    /// and nothing while only a flush makes room.
+    pub fn next_probe(mut self) -> RecordKey? {
+        if not self.ending() and (self.overdue() or self.journaled >= self.limit + self.limit / 4) { return none }
+        if not self.spend_probe() { return none }
+        for _ in 0..self.aside_queue.len() {
+            let key = self.aside_queue.pop_first() else break
+            if not self.aside.contains(key) { continue }
+            self.aside_queue.push_last(key)
+            if self.held.contains(key) or (self.may_journal(key) and self.may_read(key)) { continue }
+            return some(key)
+        }
+        return none
+    }
+
+    fn spend_probe(mut self) -> bool {
+        let p = mut self.pass else return false
+        if p.probes == 0 { return false }
+        p.probes -= 1
+        return true
+    }
+
+    fn spend_aside(mut self) -> bool {
+        let p = mut self.pass else return false
+        if p.aside == 0 { return false }
+        p.aside -= 1
+        return true
+    }
+
+    /// The record may go in the journal, and is the next the provider is asked to take.
+    pub fn let_in(mut self, key: RecordKey) {
+        self.probe = some(key)
+        if let p = mut self.pass { p.probes = 0 }
+    }
+
+    /// The next save in memory alone for the pass to put in the store's own journal.
+    pub fn next_aside(mut self) -> (RecordKey, Contents)? {
+        if not self.spend_aside() { return none }
+        var ready = self.ready(false, 0)
+        return ready.pop()
+    }
+
+    /// The provider refused the record again.
+    pub fn refused_again(mut self, key: RecordKey) {
+        self.queue.push_last(key)
+        self.refused.insert(key)
+        if let p = mut self.pass { p.refused += 1 }
+    }
+
+    /// The record can't be given to the provider now, though the provider answers.
+    pub fn pass_over(mut self, key: RecordKey) {
+        self.queue.push_last(key)
+    }
+
+    /// The provider has the record's newest save.
+    pub fn took(mut self, key: RecordKey) {
+        if let h = self.held.remove(key) {
+            self.journaled -= h.journaled
+            self.accept(key, h.journaled)
+        }
+        self.taken.insert(key)
+        self.answered()
+        if let p = mut self.pass {
+            p.refused = 0
+            p.took = true
+        }
+    }
+
+    /// Whether a pass that tried every record it may is to end with a flush: something was taken,
+    /// or nothing is held and the flush says whether the provider answers.
+    pub fn wants_flush(self) -> bool {
+        return self.unflushed or not self.accepted.is_empty() or self.held.is_empty()
+    }
+
+    /// The provider made everything it took durable. Where it refused to before, the next pass is
+    /// due soon, as after one that took something.
+    pub fn flushed(mut self) {
+        if self.unflushed {
+            if let p = mut self.pass { p.took = true }
+        }
+        self.unflushed = false
+        self.taken.clear()
+        self.accepted.clear()
+        self.accepted_bytes = 0
+        if self.held.is_empty() { self.answered() }
+        if not self.waiting() {
+            self.pass = none
+            self.due = 0
+        }
+    }
+
+    /// The provider refused to make what it took durable.
+    pub fn flush_refused(mut self, now: u64) {
+        self.unflushed = true
+        self.schedule(now)
+    }
+
+    /// The pass is over: the next is due soon where the provider took something, or later than the
+    /// last one was.
+    pub fn end(mut self, now: u64) {
+        let p = self.pass.take() else return
+        if not self.waiting() {
+            self.due = 0
+            return
+        }
+        self.wait = if p.took { 1 } else if self.wait * 2 > RETRY_MOST { RETRY_MOST } else { self.wait * 2 }
+        self.due = now + self.wait * self.unit
+    }
+}
+
+/// What the journal's changes of a chunk's sections come to, in their order: from the last of them
+/// that has everything, from `newest`, contents that one of them or the first's base made, or as
+/// they are, for `resolved` to read once the provider says what the first builds on.
+pub fn newest_sections(entries: List<SectionEntry>, newest: Contents?) -> Contents {
+    var from: SectionState? = none
+    if let Contents.Sections(state) = newest { from = some(state.copy()) }
+    for i in (0..entries.len()).rev() {
+        if entries[i].snapshot {
+            if let state = applied(SectionState { revision: entries[i].base }, entries, i) { return Contents.Sections(state) }
+            break
+        }
+        if let state = from {
+            if state.revision == entries[i].revision {
+                if let last = applied(state.copy(), entries, i + 1) { return Contents.Sections(last) }
+                break
+            }
+        }
+    }
+    if let state = from {
+        if not entries.is_empty() and state.revision == entries[0].base {
+            if let last = applied(state.copy(), entries, 0) { return Contents.Sections(last) }
+        }
+    }
+    return Contents.Changes(entries.copy())
+}
+
+/// What `entries` come to on `current`, what the provider has, or none where they don't fit it.
+pub fn resolved(entries: List<SectionEntry>, current: SectionState) -> SectionState? {
+    if entries.is_empty() { return some(current.copy()) }
+    if current.revision == entries[0].base { return applied(current.copy(), entries, 0) }
+    for i in 0..entries.len() {
+        if entries[i].revision == current.revision { return applied(current.copy(), entries, i + 1) }
+    }
+    return none
+}
+
+// `state` with the `entries` from `at` on applied.
+fn applied(state: own SectionState, entries: List<SectionEntry>, at: usize) -> SectionState? {
+    var out = state
+    for i in at..entries.len() {
+        match out.apply(entries[i]) {
+            ok(SectionResult.Conflict) => return none,
+            ok(_) => {},
+            err(_) => return none,
+        }
+    }
+    return some(out)
+}
+
+/// The number of a section revision as the provider has it, 0 for no record, or none where it isn't
+/// one.
+pub fn section_number(revision: [u8; 16]?) -> u64? {
+    let bytes = revision else return some(0)
+    return section_revision(bytes)
+}
+
+/// The revision `number` as the provider has it, none for 0.
+pub fn section_bytes(number: u64) -> [u8; 16]? {
+    return if number == 0 { none } else { some(wire_section_revision(number)) }
+}
+
+fn test_key(i: i64) -> RecordKey {
+    return (1u8, i)
+}
+
+fn test_rev(i: u8) -> [u8; 16] {
+    var r: [u8; 16] = [0; 16]
+    r[0] = i
+    return r
+}
+
+fn test_nbt(n: usize) -> Contents {
+    return Contents.Nbt(some([7u8; n]))
+}
+
+@test
+fn a_pass_starts_where_the_last_one_stopped() {
+    var saves = HeldSaves.new(1000000, 10)
+    for i in 0..20i64 { saves.hold(test_key(i), none, test_rev(1), test_nbt(1), 0) }
+    var tried = List<i64>()
+    for _ in 0..3 {
+        saves.begin()
+        while let key = saves.next() {
+            tried.push(key.1)
+            saves.refused_again(key)
+        }
+        saves.end(0)
+    }
+    var want = List<i64>()
+    for i in 0..24i64 { want.push(i % 20) }
+    assert(tried == want)
+    // One that's taken starts the count of refusals in a row again, so the pass gets to every record.
+    saves.begin()
+    var seen: usize = 0
+    while let key = saves.next() {
+        seen += 1
+        if seen % 8 == 0 { saves.took(key) } else { saves.refused_again(key) }
+    }
+    assert(seen == 20)
+    assert(saves.count().held == 20)
+    saves.flushed()
+    assert(saves.count().held == 18)
+}
+
+@test
+fn retries_come_further_apart_and_soon_again_once_one_is_taken() {
+    var saves = HeldSaves.new(1000000, 10)
+    assert(not saves.waiting())
+    saves.hold(test_key(1), none, test_rev(1), test_nbt(1), 100)
+    saves.hold(test_key(2), none, test_rev(1), test_nbt(1), 105)
+    assert(saves.left(100) == 10)
+    assert(saves.left(200) == 0)
+    var now: u64 = 110
+    var waits = List<u64>()
+    for _ in 0..7 {
+        saves.begin()
+        assert(saves.left(now) == 0)
+        while let key = saves.next() { saves.refused_again(key) }
+        saves.end(now)
+        waits.push(saves.left(now))
+        now += saves.left(now)
+    }
+    assert(waits == [20u64, 40, 80, 160, 300, 300, 300])
+    saves.begin()
+    take_next(mut saves)
+    saves.end(now)
+    assert(saves.left(now) == 10)
+    saves.begin()
+    take_next(mut saves)
+    assert(saves.next() == none)
+    assert(saves.waiting() and saves.wants_flush())
+    saves.flushed()
+    assert(not saves.waiting() and not saves.in_pass() and saves.count() == HeldCount {})
+}
+
+@test
+fn a_later_save_joins_the_one_that_is_held() {
+    var saves = HeldSaves.new(1000000, 10)
+    saves.hold(test_key(1), some(test_rev(1)), test_rev(2), test_nbt(5), 0)
+    saves.join(test_key(1), test_rev(3), test_nbt(7))
+    let h = saves.of(test_key(1))!
+    assert(h.newest() == some(test_rev(3)))
+    assert(h.has(some(test_rev(1))) and h.has(some(test_rev(2))) and not h.has(none) and not h.has(some(test_rev(4))))
+    assert(h.contents == test_nbt(7))
+    assert(h.journaled == 12)
+    assert(saves.count().held == 1)
+}
+
+@test
+fn past_the_limit_only_what_would_be_held_stays_out_of_the_journal() {
+    var saves = HeldSaves.new(10, 10)
+    saves.hold(test_key(1), none, test_rev(1), test_nbt(6), 0)
+    assert(saves.may_journal(test_key(1)))
+    saves.join(test_key(1), test_rev(2), test_nbt(6))
+    assert(not saves.may_journal(test_key(1)))
+    assert(saves.may_journal(test_key(2)))
+    assert(saves.put_aside(test_key(1), test_nbt(6), 0))
+    assert(saves.put_aside(test_key(1), test_nbt(8), 0))
+    assert(not saves.put_aside(test_key(3), test_nbt(3), 0))
+    assert(saves.contents(test_key(1)) == some(test_nbt(8)))
+    assert(saves.ready(false, 100).is_empty())
+    assert(saves.ready(true, 100).len() == 1)
+    saves.begin()
+    take_next(mut saves)
+    assert(saves.ready(false, 100).len() == 1)
+    saves.drop_aside(test_key(1))
+    assert(saves.contents(test_key(1)) == none)
+    assert(saves.put_aside(test_key(3), test_nbt(10), 0))
+}
+
+@test
+fn a_provider_that_is_away_is_known_by_its_refusals() {
+    var saves = HeldSaves.new(1000000, 10)
+    for i in 0..7i64 { saves.read_refused(test_key(i)) }
+    saves.read_refused(test_key(0))
+    assert(not saves.unreadable())
+    assert(saves.put_aside(test_key(50), test_nbt(1), 0))
+    assert(saves.put_aside(test_key(51), test_nbt(1), 0))
+    saves.note(test_key(51), none)
+    saves.read_refused(test_key(7))
+    assert(saves.unreadable() and not saves.away())
+    let ready = saves.ready(false, 100)
+    assert(ready.len() == 1 and ready[0].0 == test_key(51))
+    // Nothing is held, so the pass's flush says whether the provider answers.
+    saves.begin()
+    assert(saves.next() == none and saves.wants_flush())
+    saves.flushed()
+    assert(not saves.unreadable() and saves.ready(false, 100).len() == 2)
+}
+
+@test
+fn a_pass_lets_one_in_past_those_refused_for_good() {
+    var saves = HeldSaves.new(100, 10)
+    for i in 0..10i64 { saves.hold(test_key(i), none, test_rev(1), test_nbt(10), 0) }
+    assert(saves.away())
+    for i in 20..24i64 { assert(saves.put_aside(test_key(i), test_nbt(10), 0)) }
+    saves.begin()
+    while let key = saves.next() { saves.refused_again(key) }
+    assert(saves.next_aside() == none)
+    let first = saves.next_probe()!
+    assert(first == test_key(20))
+    saves.let_in(first)
+    assert(saves.next_probe() == none)
+    let ready = saves.ready(false, 100)
+    assert(ready.len() == 1 and ready[0].0 == first)
+    saves.hold(first, none, test_rev(1), test_nbt(10), 0)
+    saves.drop_aside(first)
+    saves.end(0)
+    // It's the first the next pass tries, and once it's taken all the others may go in.
+    saves.begin()
+    assert(saves.next() == some(first))
+    saves.took(first)
+    saves.answered()
+    assert(not saves.away() and saves.ready(false, 100).len() == 3)
+    // Refused, each pass lets another in, till a quarter more than the limit is held.
+    var let_in: u32 = 0
+    for i in 0..10i64 { saves.refused_again(test_key(i)) }
+    for i in 24..40i64 { _ = saves.put_aside(test_key(i), test_nbt(4), 0) }
+    for _ in 0..20 {
+        saves.end(0)
+        saves.begin()
+        let key = saves.next_probe() else continue
+        saves.let_in(key)
+        saves.hold(key, none, test_rev(1), test_nbt(10), 0)
+        saves.drop_aside(key)
+        let_in += 1
+    }
+    assert(let_in == 3)
+}
+
+@test
+fn a_pass_asks_for_several_unread_records_and_goes_on_from_the_last() {
+    var saves = HeldSaves.new(1000000, 10)
+    for i in 0..20i64 {
+        saves.read_refused(test_key(i))
+        assert(saves.put_aside(test_key(i), test_nbt(1), 0))
+    }
+    var asked = List<i64>()
+    for _ in 0..3 {
+        saves.begin()
+        while let key = saves.next_probe() {
+            asked.push(key.1)
+            saves.read_refused(key)
+        }
+        saves.end(0)
+    }
+    var want = List<i64>()
+    for i in 0..24i64 { want.push(i % 20) }
+    assert(asked == want)
+}
+
+@test
+fn what_was_taken_is_kept_till_a_flush_works() {
+    var saves = HeldSaves.new(20, 10)
+    saves.accept(test_key(1), 9)
+    assert(saves.kept() == [test_key(1)])
+    assert(not saves.waiting() and saves.count() == HeldCount {})
+    // As much as the limit was taken before a flush, which is no reason to stop.
+    saves.accept(test_key(2), 11)
+    assert(saves.may_journal(test_key(3)))
+    saves.flush_refused(0)
+    assert(not saves.may_journal(test_key(3)) and saves.waiting())
+    assert(saves.put_aside(test_key(3), test_nbt(4), 0))
+    // The flush makes room, not one more save in the journal.
+    for _ in 0..3 {
+        saves.begin()
+        assert(saves.next() == none and saves.next_probe() == none and saves.next_aside() == none and saves.wants_flush())
+        saves.flush_refused(0)
+        saves.end(0)
+    }
+    assert(saves.left(0) == 80)
+    // Once it works, what waits in memory doesn't wait as long again.
+    saves.begin()
+    assert(saves.wants_flush())
+    saves.flushed()
+    saves.end(0)
+    assert(saves.left(0) == 10)
+    assert(saves.kept().is_empty() and saves.may_journal(test_key(3)) and saves.ready(false, 100).len() == 1)
+    // One held and taken in a retry, then held again: kept once, with both saves.
+    saves.hold(test_key(4), none, test_rev(1), test_nbt(5), 0)
+    saves.took(test_key(4))
+    assert(saves.kept() == [test_key(4)] and saves.count().held == 1)
+    saves.hold(test_key(4), some(test_rev(1)), test_rev(2), test_nbt(6), 0)
+    assert(saves.kept() == [test_key(4)] and saves.count().held == 1 and saves.wants_flush())
+    // A replaced provider is given everything again.
+    saves.restart(0)
+    assert(saves.accepted.is_empty() and saves.accepted_bytes == 0 and saves.kept() == [test_key(4)])
+}
+
+@test
+fn the_last_pass_puts_everything_in_the_journal() {
+    for unflushed in [false, true] {
+        var saves = HeldSaves.new(10, 10)
+        if unflushed {
+            saves.accept(test_key(1), 12)
+            saves.flush_refused(0)
+        } else {
+            saves.hold(test_key(1), none, test_rev(1), test_nbt(20), 0)
+        }
+        assert(saves.put_aside(test_key(1), test_nbt(4), 0))
+        saves.begin()
+        assert(not saves.may_journal(test_key(1)) and saves.next_aside() == none)
+        saves.begin(last: true)
+        assert(saves.next_aside() == some((test_key(1), test_nbt(4))))
+        saves.end(0)
+        assert(not saves.may_journal(test_key(1)))
+    }
+}
+
+@test
+fn what_is_in_memory_is_renewed_whatever_room_there_is() {
+    var saves = HeldSaves.new(10, 10)
+    assert(saves.put_aside(test_key(1), test_nbt(6), 0))
+    assert(not saves.put_aside(test_key(1), test_nbt(20), 0))
+    saves.renew_aside(test_key(1), test_nbt(20))
+    saves.renew_aside(test_key(2), test_nbt(1))
+    assert(saves.contents(test_key(1)) == some(test_nbt(20)) and saves.contents(test_key(2)) == none)
+    saves.drop_aside(test_key(1))
+    assert(saves.in_memory == 0)
+}
+
+@test
+fn revisions_known_are_the_latest_many() {
+    var saves = HeldSaves.new()
+    saves.revisions_most = 4
+    for i in 0..10i64 { saves.note(test_key(i), some(test_rev(u8.wrap(i)))) }
+    assert(saves.known(test_key(9))!.revision == some(test_rev(9)))
+    assert(saves.known(test_key(5))!.revision == some(test_rev(5)))
+    assert(saves.known(test_key(1)) == none)
+    assert(saves.revisions.len() + saves.revisions_before.len() <= 8)
+}
+
+@test
+fn section_changes_come_to_the_newest_sections() {
+    var first = SectionState()
+    first.sections.insert(1, [1u8])
+    first.sections.insert(2, [2u8])
+    let a = SectionState().change(first, 1, false)!
+    first.revision = 1
+    var second = first.copy()
+    second.sections.insert(1, [9u8])
+    let b = first.change(second, 2, false)!
+    second.revision = 2
+    var third = second.copy()
+    _ = third.sections.remove(2)
+    let c = second.change(third, 3, false)!
+    third.revision = 3
+    // From a change that has everything, from contents held, and not at all.
+    assert(newest_sections([a.copy(), b.copy(), c.copy()], none) == Contents.Sections(third.copy()))
+    assert(newest_sections([b.copy(), c.copy()], some(Contents.Sections(second.copy()))) == Contents.Sections(third.copy()))
+    assert(newest_sections([b.copy(), c.copy()], some(Contents.Sections(first.copy()))) == Contents.Sections(third.copy()))
+    assert(newest_sections([b.copy(), c.copy()], none) == Contents.Changes([b.copy(), c.copy()]))
+    // Then from what the provider has, at any of their revisions.
+    assert(resolved([b.copy(), c.copy()], first) == some(third.copy()))
+    assert(resolved([b.copy(), c.copy()], second) == some(third.copy()))
+    assert(resolved([b.copy(), c.copy()], third) == some(third.copy()))
+    assert(resolved([c.copy()], first) == none)
+}
+
+fn take_next(saves: mut HeldSaves) {
+    let key = saves.next()!
+    saves.took(key)
+}
