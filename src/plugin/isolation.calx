@@ -40,6 +40,7 @@ import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
+import std.env.{os}
 import std.fs.{File, FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
 import std.plugin.{Heap, Instance, Slots, Stop, set_interrupt, set_interrupt_position, set_interrupt_timing}
@@ -818,6 +819,13 @@ impl SharedCalls {
         }
         self.spent_ns = self.closed_ns + self.open_wall
         return self.spent_ns
+    }
+
+    // The CPU time since `cpu`, the reading a call joined the open group with, that takes the budget
+    // past `limit`, as `charge` counts it when the call ends: since the group began, without the time
+    // of its routed faults.
+    fn cpu_left(self, cpu: u64, limit: u64) -> u64 {
+        return (self.open_cpu + self.open_excluded_cpu + limit).saturating_sub(self.closed_ns + cpu)
     }
 
     // Spends what's left of `limit`, so the tick's later calls are skipped, not each a fault of the
@@ -1905,6 +1913,17 @@ impl Guard {
         return (limit, self.wall_ns(budget, limit))
     }
 
+    // The CPU time since `start.cpu` a call on `budget` that began at `start` may take, of the `limit`
+    // `call_limits` gives it. Where calls share a budget, `limit` leaves out the wall time of those
+    // since the last reading of the CPU clock, and `start.cpu` is from before them, so holding the
+    // call to `limit` from there would count them twice.
+    fn cpu_left(self, budget: Budget, start: Stamp, limit: u64) -> u64 {
+        let total = u64.wrap(self.budgets.tick_ms) * 1000000
+        if budget == Budget.Tick { return self.tick.cpu_left(start.cpu, total) }
+        if budget == Budget.Outbound { return self.outbound.cpu_left(start.cpu, total) }
+        return limit
+    }
+
     /// The nanoseconds a call on `budget` may take now.
     pub fn left_ns(self, budget: Budget) -> u64 {
         if budget == Budget.Tick or budget == Budget.Outbound {
@@ -2063,7 +2082,7 @@ impl Guard {
                 }
             }
             let detail = if watch_events.is_empty() { 0u64 } else { unsafe { u64(watch_events.as_mut_ptr().addr()) } }
-            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, hard_limit, cutoff, clock, nested, service_clock, wall, timing, detail) }
+            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, start.cpu, limit, self.cpu_left(budget, start, limit), backstop, hard_limit, cutoff, clock, nested, service_clock, wall, timing, detail) }
             arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
         } else if state != 0 {
             var entry = self.native_entry_stop_for_test
@@ -3009,6 +3028,67 @@ fn shared_client_pool_rotates_after_contention() {
     assert(g.client_turn == some(3u64), "a third contender never got its turn")
 }
 
+// Whether the watchdog, at its next turn, stops a call on a limit of a millisecond that began 2 ms
+// ago from `cpu`, a reading of the thread CPU clock.
+fn watchdog_stops(cpu: u64) -> bool {
+    return unsafe {
+        let now = cx_clock_ns()
+        let watch = calcite_deadline_watch_new()
+        let call = calcite_deadline_arm(watch, now - 2000000, cpu, 1000000, 1000000, now + 60000000000, 0, 0, 0, 0, 0, 0, 0, 0)
+        calcite_deadline_watch_poll(watch, 0)
+        let stopped = calcite_deadline_flag(call).read() != 0
+        calcite_deadline_disarm(watch, call)
+        calcite_deadline_watch_free(watch)
+        stopped
+    }
+}
+
+@test
+fn the_watchdog_counts_cpu_time_from_the_reading_a_call_begins_with() {
+    while unsafe { cx_clock_thread_cpu_ns() } < 1000000 {}
+    // The watchdog reads another clock than the runtime on the other systems, and takes its own.
+    let shared = os() == "linux"
+    let now = unsafe { cx_clock_thread_cpu_ns() }
+    assert(not watchdog_stops(now), "a call whose thread waited all but its first microseconds was stopped")
+    assert(watchdog_stops(now - 1000000) == shared, "a call past its limit of CPU time")
+    // Another thread's reading leaves the call its wall time, never more than it had.
+    assert(watchdog_stops(now + 60000000000) == shared, "a call that began from another thread's reading")
+}
+
+// A call on a budget the tick's calls share is held to what the verdict after it counts: short calls
+// just before it, which began from the same reading of the CPU clock, aren't counted twice.
+@test
+fn the_watchdog_and_the_verdict_count_a_shared_budget_alike() {
+    // The set clock's time and CPU time, and the clock's last reading.
+    var cells: [u64; 2] = [1000000000, 5000000]
+    var last: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cells.as_mut_ptr().addr()) }
+    let mark = unsafe { u64(last.as_mut_ptr().addr()) }
+    for budget in [Budget.Tick, Budget.Outbound] {
+        var g = Guard.new(String("shared"), Budgets {}, 5, 60, native: false)!
+        g.defer_report = true
+        unsafe { g.use_call_clock(CallClock.set_at(at).marked(mark)) }
+        set_clock(mark, 0)
+        // Work for 0.9 ms, in a call that ends before the CPU clock is read again.
+        let first = g.begin_call(budget)
+        assert(g.cpu_left(budget, first, g.call_limits(budget, 10).0) == 10000000)
+        set_clock(at, clock_ns(at) + 900000)
+        set_clock(at + 8, clock_ns(at + 8) + 900000)
+        assert(g.settle(String("net"), budget, true, 10, some(0), none, 900000, some(first)).fault == none)
+        // Then 8.5 ms in a call that's held up for 1 ms more: 9.4 ms of the 10.
+        let second = g.begin_call(budget)
+        assert(second.cpu == first.cpu)
+        let (limit, _) = g.call_limits(budget, 10)
+        let room = g.cpu_left(budget, second, limit)
+        assert(limit == 9100000 and room == 10000000, "{limit} ns of wall time and {room} ns of CPU time")
+        set_clock(at, clock_ns(at) + 9500000)
+        set_clock(at + 8, clock_ns(at + 8) + 8500000)
+        assert(clock_ns(at + 8) - second.cpu < room)
+        assert(g.settle(String("net"), budget, true, 10, some(0), none, 9500000, some(second)).fault == none)
+        assert(g.left_ns(budget) == 600000)
+    }
+}
+
 @test
 fn reserved_client_keeps_its_share_after_first_calls_exhaust_the_pool() {
     var g = Guard.new(String("rotation"), Budgets { tick_ms: 40 }, 5, 60, native: false)!
@@ -3069,7 +3149,7 @@ extern "C" fn calcite_deadline_watch_wait(watch: u64) -> i32
 extern "C" fn calcite_deadline_watch_due(watch: u64, interval: u64) -> u64
 extern "C" fn calcite_deadline_watch_poll(watch: u64, due: u64)
 extern "C" fn calcite_deadline_watch_free(watch: u64)
-extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, began_cpu: u64, limit: u64, cpu_limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
 extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
 extern "C" fn calcite_deadline_wall_expired(deadline: u64, wall: u64) -> i32
 extern "C" fn calcite_deadline_tick_cutoff(deadline: u64) -> i32
