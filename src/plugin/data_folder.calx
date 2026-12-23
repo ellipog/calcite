@@ -10,8 +10,8 @@
 ///   has one for a plugin, which the next start would build and run.
 /// - **Writing.** A file is replaced by one written beside it, as `.calcite-tmp`, and renamed over it,
 ///   so a server that stops part way leaves the old file or the new one. It isn't synced, as
-///   Java's `Files.write` isn't, so a power cut can lose the last writes. A leftover of a stop is
-///   overwritten by the folder's next write, and no plugin sees it.
+///   Java's `Files.write` isn't, so a power cut can lose the last writes. No plugin sees what a stop
+///   left of these, and the folder's later writes go over it.
 /// - **Recording and replay.** What each call came to is kept in the order they were made, as the
 ///   saved player files plugins read are (`link.PLUGIN_DATA_FOLDER`). A replay takes them from there
 ///   and touches no disk. A call it makes that the recording didn't is a difference, as is a write of
@@ -35,7 +35,7 @@ import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
-import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, remove_dir, remove_file, rename}
+import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename}
 import std.lz4.{xxh32}
 import std.path.{join}
 import std.thread.{sleep}
@@ -58,6 +58,8 @@ pub const MAX_HELD: usize = 67108864
 
 /// What a file is written as before it's renamed into place, in the same folder.
 const TEMP: str = ".calcite-tmp"
+/// What's put after the name of a file that couldn't be written and may be nowhere else.
+const KEPT: str = ".calcite-kept"
 /// The mode a new file gets, as Java's has under the usual umask.
 const NEW_FILE: u32 = 0o644
 
@@ -178,14 +180,22 @@ fn plain(name: String) -> String {
     return String.from_utf8(out) ?? String()
 }
 
+// Whether a file is one that's written before it's renamed into place: `TEMP`, or where several of a
+// folder's wait for each other, that and a number.
+fn is_temp(name: String) -> bool {
+    let folded = plain(name)
+    if not folded.starts_with(TEMP) { return false }
+    let rest = folded[TEMP.len()..]
+    return rest.is_empty() or (rest.len() > 1 and rest.starts_with("-") and rest[1..].to_bytes().all(|b| b >= b'0' and b <= b'9'))
+}
+
 fn path_problem(path: String) -> Failure? {
     // A long one isn't said back, as it's only cut off by the plugin's memory.
     if path.len() > 512 { return some(denied(String(), String("the path is over 512 bytes"))) }
     // Nor is one with a control character, which could write lines of its own in the log.
     if not valid_relative(path) or path.to_bytes().any(|b| b < 32 or b == 127) { return some(denied(path, String("not a path in the data folder"))) }
     for (i, part) in path.split("/").enumerate() {
-        let name = plain(part)
-        if name == TEMP or (i == 0 and name == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
+        if is_temp(part) or (i == 0 and plain(part) == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
     }
     return none
 }
@@ -226,6 +236,38 @@ enum Change {
 struct Held {
     changes: SortedMap<String, Change> = SortedMap<String, Change>()
     bytes: usize = 0
+    // The files whose contents were moved to where they are, and from what path on the disk.
+    moved: Map<String, String> = Map<String, String>()
+}
+
+// A file that's on the disk beside its place.
+struct Staged {
+    path: String
+    temp: String
+}
+
+// What `View.settle` has come to.
+struct Settling {
+    problems: List<Failure> = []
+    // Where what was at a path on the disk is to be.
+    takers: Map<String, String> = Map<String, String>()
+    done: Set<String> = Set<String>()
+    // How many files each folder has had beside their places.
+    temps: Map<String, usize> = Map<String, usize>()
+}
+
+impl Settling {
+    fn next_temp(mut self, path: String) -> usize {
+        let folder = parent_of(path)
+        let n = self.temps.get(folder) ?? 0
+        self.temps.insert(folder, n + 1)
+        return n
+    }
+
+    // Whether what's at `path` on the disk is still to be somewhere else.
+    fn waits(self, path: String) -> bool {
+        return if let taker = self.takers.find(path) { not self.done.contains(taker) } else { false }
+    }
 }
 
 impl Held {
@@ -234,6 +276,7 @@ impl Held {
         if let Change.File(old, _) = self.changes.find(path) { before = old.len() }
         self.bytes -= before
         if let Change.File(new, _) = change { self.bytes += new.len() }
+        _ = self.moved.remove(path)
         self.changes.insert(path.copy(), change)
     }
 }
@@ -348,17 +391,18 @@ impl View {
 
     // Writes `data` beside the file at `path` and renames it over it, keeping its mode.
     fn replace(self, path: String, data: List<u8>) ! Failure {
-        let temp = try self.stage(path, data)
+        let temp = try self.stage(path, data, 0)
         if let err(e) = rename(temp, self.at(path)) {
             discard(temp)
             fail failed(path, e)
         }
     }
 
-    // Writes `data` beside `path`, with the mode of the file there: where it is.
-    fn stage(self, path: String, data: List<u8>) -> String ! Failure {
+    // Writes `data` beside `path`, with the mode of the file there, as the `n`th file of its folder
+    // that waits there: where it is.
+    fn stage(self, path: String, data: List<u8>, n: usize) -> String ! Failure {
         let file = self.at(path)
-        let temp = join(self.at(parent_of(path)), TEMP)
+        let temp = join(self.at(parent_of(path)), if n == 0 { String(TEMP) } else { "{TEMP}-{n}" })
         var mode = NEW_FILE
         if let ok(m) = metadata(file) {
             if m.kind == Kind.File { mode = m.mode & 0o777 }
@@ -390,7 +434,9 @@ impl View {
                 _ => List<u8>(),
             }
             whole.extend(data)
+            let from = self.disk_place(path)
             try self.hold(path, Change.File(whole, now_ms()))
+            self.note_moved(path, from)
         } else if let err(e) = append(self.at(path), data) {
             fail failed(path, e)
         }
@@ -418,7 +464,7 @@ impl View {
                 err(e) => fail failed(path, e),
             }
         }
-        out.retain(|n| plain(n) != TEMP)
+        out.retain(|n| not is_temp(n))
         if let held = self.held {
             let inside = if path.is_empty() { String() } else { "{path}/" }
             for (at, change) in held.changes {
@@ -479,8 +525,9 @@ impl View {
             return
         }
         // What a stop left isn't the plugin's to see, or to be stopped by.
-        let left = join(at, TEMP)
-        if let ok(some(_)) = kind(left) { try remove_file(left) }
+        for name in try list(at) {
+            if is_temp(name) { try remove_file(join(at, name)) }
+        }
         try remove_dir(at)
     }
 
@@ -493,7 +540,8 @@ impl View {
         match (moved, try self.look(to)) {
             (_, Look.Missing) => {},
             (Look.File(_, _, _), Look.File(_, _, writable)) => if not writable { fail denied(to, String("the file is read-only")) },
-            _ => fail failed(to, FsError.Exists),
+            // `Data` to `data`, where the disk takes both for one.
+            _ => if not self.one_place(from, to) { fail failed(to, FsError.Exists) },
         }
         if self.held != none {
             // A folder too big to hold isn't left with some of it moved.
@@ -507,13 +555,25 @@ impl View {
         }
     }
 
+    // Whether two paths are one place on the disk, spelled in two ways, with nothing held for either.
+    fn one_place(self, a: String, b: String) -> bool {
+        if let held = self.held {
+            if held.changes.contains(a) or held.changes.contains(b) { return false }
+        }
+        let ok(first) = real_path(self.at(a)) else return false
+        let ok(second) = real_path(self.at(b)) else return false
+        return first == second
+    }
+
     // Moves what's at `from` to `to` in memory, everything in it too.
     fn carry(mut self, from: String, to: String) ! Failure {
         match try self.look(from) {
             Look.Missing => return,
             Look.File(_, changed, _) => {
                 let bytes = try self.read(from, u64(MAX_FILE))
+                let place = self.disk_place(from)
                 try self.hold(to, Change.File(bytes, changed))
+                self.note_moved(to, place)
             },
             Look.Folder(changed) => {
                 try self.hold(to, Change.Folder(changed))
@@ -521,6 +581,20 @@ impl View {
             },
         }
         try self.hold(from, Change.Gone)
+    }
+
+    // Where on the disk what the file at `path` holds is, if it was there before.
+    fn disk_place(self, path: String) -> String? {
+        if let held = self.held {
+            if held.changes.contains(path) { return if let place = held.moved.find(path) { some(place.copy()) } else { none } }
+        }
+        return some(path.copy())
+    }
+
+    fn note_moved(mut self, path: String, from: String?) {
+        let place = from else return
+        if place == path { return }
+        if let held = mut self.held { held.moved.insert(path.copy(), place.copy()) }
     }
 
     fn hold(mut self, path: String, change: own Change) ! Failure {
@@ -536,10 +610,16 @@ impl View {
     // removed until everything that can be written without that is on the disk, and once one of those
     // writes failed, nothing is: better a file too many than one that's nowhere. What needs something
     // out of its way, a file where a folder is or the other way round, waits for the others too.
+    //
+    // A file's place may have what was moved to another, `homes.yml` once it was renamed to
+    // `homes.yml.bak` and written anew. So all of them are written beside their places first, and
+    // each goes over what's there once that is where it was moved to.
     fn settle(mut self) -> List<Failure> {
         let held = self.held.take() else return []
-        var problems = List<Failure>()
+        var run = Settling {}
+        for (to, from) in held.moved { run.takers.insert(from.copy(), to.copy()) }
         var gone = List<String>()
+        var staged = List<Staged>()
         // In the order of the paths, so a folder comes before what's in it.
         var blocked = List<String>()
         for (path, change) in held.changes {
@@ -551,62 +631,172 @@ impl View {
                 blocked.push(path.copy())
                 continue
             }
-            if let err(e) = self.settle_one(path, change) { problems.push(e) }
+            if let Change.File(bytes, _) = change {
+                match self.stage(path, bytes, run.next_temp(path)) {
+                    ok(temp) => staged.push(Staged { path: path.copy(), temp: temp }),
+                    err(e) => run.problems.push(e),
+                }
+            } else if let err(e) = self.settle_folder(path) {
+                run.problems.push(e)
+            }
         }
+        var waiting = self.place(staged, mut run)
         // What's in a folder goes before it.
         gone.reverse()
-        if not problems.is_empty() {
-            for path in blocked { problems.push(broken(path, String("not written, as another change couldn't be"))) }
-            for path in gone { problems.push(broken(path, String("still there, as another change couldn't be written"))) }
-            return problems
+        if not run.problems.is_empty() {
+            for s in waiting {
+                discard(s.temp)
+                run.problems.push(broken(s.path, String("not written, as another change couldn't be")))
+            }
+            for path in blocked { run.problems.push(broken(path, String("not written, as another change couldn't be"))) }
+            for path in gone { run.problems.push(broken(path, String("still there, as another change couldn't be written"))) }
+            return run.problems
         }
         // A file goes in a folder's place in one step, once it's on the disk beside it.
+        var kept = self.places(held)
         var removed = List<String>()
         for path in blocked {
             let Change.File(bytes, _) = held.changes[path] else continue
             if not self.in_the_way(path, held.changes[path]) { continue }
-            match self.stage(path, bytes) {
+            match self.stage(path, bytes, run.next_temp(path)) {
                 ok(temp) => {
                     var why: Failure? = none
                     for inside in gone {
                         if inside.starts_with("{path}/") {
                             removed.push(inside.copy())
-                            if let err(e) = self.clear(inside) { why = why ?? some(e) }
+                            if let err(e) = self.clear_old(inside, kept) { why = why ?? some(e) }
                         }
                     }
                     if why == none {
                         if let err(e) = self.clear(path) { why = some(e) }
                     }
-                    if why == none {
-                        if let err(e) = rename(temp, self.at(path)) { why = some(failed(path, e)) }
-                    }
                     if let e = why {
                         discard(temp)
-                        problems.push(e)
+                        run.problems.push(e)
+                    } else {
+                        self.put(Staged { path: path.copy(), temp: temp }, mut run)
                     }
                 },
-                err(e) => problems.push(e),
+                err(e) => run.problems.push(e),
             }
             removed.push(path.copy())
         }
         for path in blocked {
             if removed.contains(path) { continue }
-            if not problems.is_empty() {
-                problems.push(broken(path, String("not written, as another change couldn't be")))
-            } else if let err(e) = self.settle_one(path, held.changes[path]) {
-                problems.push(e)
+            if not run.problems.is_empty() {
+                run.problems.push(broken(path, String("not written, as another change couldn't be")))
+            } else if let Change.File(bytes, _) = held.changes[path] {
+                match self.stage(path, bytes, run.next_temp(path)) {
+                    ok(temp) => self.put(Staged { path: path.copy(), temp: temp }, mut run),
+                    err(e) => run.problems.push(e),
+                }
+            } else if let err(e) = self.settle_folder(path) {
+                run.problems.push(e)
             }
         }
-        let written = problems.is_empty()
+        if run.problems.is_empty() { waiting = self.place(waiting, mut run) }
+        // Where these were moved from may be gone by now.
+        for s in waiting { run.problems.push(self.keep(s, String("not written, as another change couldn't be"))) }
+        let written = run.problems.is_empty()
+        kept = self.places(held)
         for path in gone {
             if removed.contains(path) { continue }
             if not written {
-                problems.push(broken(path, String("still there, as another change couldn't be written")))
-            } else if let err(e) = self.clear(path) {
-                problems.push(e)
+                run.problems.push(broken(path, String("still there, as another change couldn't be written")))
+            } else if let err(e) = self.clear_old(path, kept) {
+                run.problems.push(e)
             }
         }
-        return problems
+        return run.problems
+    }
+
+    // Puts files in their places. One whose place has what was moved to another waits till that's
+    // there, and is given back if it never was.
+    fn place(self, staged: own List<Staged>, run: mut Settling) -> List<Staged> {
+        var rest = staged
+        loop {
+            var waiting = List<Staged>()
+            var any = false
+            for s in rest {
+                if run.waits(s.path) {
+                    waiting.push(s.copy())
+                    continue
+                }
+                self.put(s, mut run)
+                any = true
+            }
+            rest = waiting
+            if rest.is_empty() { return rest }
+            if any { continue }
+            // Files that took each other's places wait in a ring. All of it is on the disk by now.
+            let paths = rest.map(|s| s.path.copy())
+            var ring = List<String>()
+            for path in paths {
+                if not ring.is_empty() { break }
+                var way: List<String> = [path.copy()]
+                while let next = run.takers.find(way[way.len() - 1]) {
+                    if next == path {
+                        ring = way.copy()
+                        break
+                    }
+                    if not paths.contains(next) or way.contains(next) { break }
+                    way.push(next.copy())
+                }
+            }
+            if ring.is_empty() { return rest }
+            var others = List<Staged>()
+            for s in rest {
+                if not ring.contains(s.path) {
+                    others.push(s.copy())
+                } else if let err(e) = rename(s.temp, self.at(s.path)) {
+                    run.problems.push(self.keep(s, "{e}"))
+                } else {
+                    run.done.insert(s.path.copy())
+                }
+            }
+            rest = others
+        }
+    }
+
+    fn put(self, s: Staged, run: mut Settling) {
+        if let err(e) = rename(s.temp, self.at(s.path)) {
+            discard(s.temp)
+            run.problems.push(failed(s.path, e))
+            return
+        }
+        run.done.insert(s.path.copy())
+    }
+
+    // Leaves what was to be at a path beside it, by a name its owner can find, as it may be nowhere
+    // else.
+    fn keep(self, s: Staged, why: String) -> Failure {
+        let beside = "{s.path}{KEPT}"
+        if let err(_) = rename(s.temp, self.at(beside)) { return broken(s.path, why) }
+        return broken(s.path, "{why}; what it was to hold is in {beside}")
+    }
+
+    // The files and folders of `held` that are on the disk, by what the disk calls them.
+    fn places(self, held: Held) -> Map<String, String> {
+        var out = Map<String, String>()
+        for (path, change) in held.changes {
+            if let Change.Gone = change { continue }
+            if let ok(real) = real_path(self.at(path)) { out.insert(real, path.copy()) }
+        }
+        return out
+    }
+
+    // Removes what was at `path`. A disk that takes `Homes.yml` and `homes.yml` for one name, as
+    // Windows' and macOS's do, may have something of `kept` there: that stays, and gets the letters
+    // it was given.
+    fn clear_old(self, path: String, kept: Map<String, String>) ! Failure {
+        if let ok(real) = real_path(self.at(path)) {
+            if let new = kept.find(real) {
+                // Only its spelling is at stake.
+                if let err(_) = rename(self.at(path), self.at(new)) {}
+                return
+            }
+        }
+        try self.clear(path)
     }
 
     // Whether what's on the disk at `path` has to go before `change` can be there.
@@ -617,14 +807,6 @@ impl View {
             Look.Folder(_) => if let Change.File(_, _) = change { true } else { false },
             Look.File(_, _, _) => if let Change.Folder(_) = change { true } else { false },
             Look.Missing => false,
-        }
-    }
-
-    fn settle_one(self, path: String, change: Change) ! Failure {
-        match change {
-            Change.Gone => {},
-            Change.Folder(_) => try self.settle_folder(path),
-            Change.File(bytes, _) => try self.replace(path, bytes),
         }
     }
 
@@ -687,6 +869,8 @@ pub struct DataFolders {
     pub tape: PlayerFileTape = PlayerFileTape {}
     /// Tests only: how long the disk takes over each call, in nanoseconds.
     pub slow_ns: u64 = 0
+    /// Tests only: what each call is taken to have waited, in place of what the clock says, or 0.
+    pub counted_ns: u64 = 0
 }
 
 impl DataFolders {
@@ -784,7 +968,8 @@ impl DataFolders {
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
         used.calls += 1
         used.bytes += u64(ask.written() + answer.data.len())
-        if not used.untimed { self.waited(unsafe { Instant.now() }.nanos_since(began)) }
+        let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }
+        if not used.untimed { self.waited(took) }
         self.used.insert(plugin.copy(), used)
         return answer
     }

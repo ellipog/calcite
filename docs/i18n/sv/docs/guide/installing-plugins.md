@@ -41,6 +41,7 @@ Bara en återställning startar om servern av sig själv. Annars använder du `/
 
 - **Andra pluginer den behöver** installeras tillsammans med den, i versioner som fungerar ihop, och nämns först. Om det inte finns versioner som passar både din server och varandra installeras ingenting.
 - **Vad den ber om** får du veta innan filen läggs in. Vid en uppdatering nämns bara det som versionen du har inte bad om.
+- **En version som behöver en nyare Calcite** installeras inte. Servern säger till och använder den nyaste versionen som din Calcite stöder, om det finns en. Använd `/update` för att få en nyare Calcite.
 - **Med `require-trusted-plugins=true`** säger servern till om pluginen inte läses in förrän du lägger till den i `trusted-plugins`, eller vilka behörigheter du måste ge den. Se [Pluginer](configuration.md#plugins).
 
 Allt kommer från den officiella butiken. Servern kontrollerar butikens signatur och filens SHA-256 innan den lägger in en plugin, och det går inte att hoppa över. Om du har angett en egen [pluginkatalog](configuration.md#the-plugin-directory) installerar `/plugin` inte från den. Använd `/update --plugins` i stället.

@@ -1,8 +1,8 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
-import { profileText, profileNumbers } from './i18n/profile';
+import { profileText, profileNumbers, unitsOf } from './i18n/profile';
 import { stepText } from './i18n/profile-steps';
-import { spacesUnits, type Locale } from './i18n/config';
+import type { Locale } from './i18n/config';
 import { t as tpl } from './i18n/client-en';
 
 export const PHASE_ORDER = [
@@ -705,7 +705,7 @@ export function fmtMs(ns: number, locale: Locale = 'en'): string {
 	if (ms >= 100) return `${fixed(ms, 1)} ms`;
 	if (ms >= 1) return `${fixed(ms, 2)} ms`;
 	if (ms >= 0.01) return `${fixed(ms, 3)} ms`;
-	return `${fixed(ns / 1e3, 1)} ${spacesUnits(locale) ? 'µs' : 'us'}`;
+	return `${fixed(ns / 1e3, 1)} ${unitsOf(locale).micro}`;
 }
 
 export function fmtRam(bytes: number, locale: Locale = 'en'): string {
@@ -717,17 +717,11 @@ export function fmtRam(bytes: number, locale: Locale = 'en'): string {
 
 export function fmtDuration(ms: number, locale: Locale = 'en'): string {
 	const s = Math.floor(ms / 1000);
-	if (spacesUnits(locale)) {
-		const h = locale === 'nb' ? 't' : 'h';
-		if (s < 60) return `${s} s`;
-		if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
-		if (s < 86400) return `${Math.floor(s / 3600)} ${h} ${Math.floor((s % 3600) / 60)} min`;
-		return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} ${h}`;
-	}
-	if (s < 60) return `${s}s`;
-	if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-	if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-	return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+	const { day, hour, minute, second, gap } = unitsOf(locale);
+	if (s < 60) return `${s}${second}`;
+	if (s < 3600) return `${Math.floor(s / 60)}${minute}${gap}${s % 60}${second}`;
+	if (s < 86400) return `${Math.floor(s / 3600)}${hour}${gap}${Math.floor((s % 3600) / 60)}${minute}`;
+	return `${Math.floor(s / 86400)}${day}${gap}${Math.floor((s % 86400) / 3600)}${hour}`;
 }
 
 /** What held a tick up, as its own CPU readings say. */
@@ -788,7 +782,7 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.35 ? 'high' : 'medium',
 				title: tpl(ui.entityTime, { type: shortId(top.type), avg: fixed(perTickMs, 2) }),
-				detail: tpl(ui.entityShare, { pct: fixed(share, 1), count: top.count || Math.round(top.calls / ticks), dim: shortId(top.dim), us: fixed(usPerCall, 1) }),
+				detail: tpl(ui.entityShare, { pct: fixed(share, 1), count: fixed(top.count || Math.round(top.calls / ticks)), dim: shortId(top.dim), us: fixed(usPerCall, 1) }),
 			});
 		}
 	}
@@ -802,7 +796,7 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.3 ? 'high' : 'medium',
 				title: tpl(ui.entityTime, { type: shortId(top.type), avg: fixed(perTickMs, 2) }),
-				detail: tpl(ui.blockShare, { pct: fixed(share, 1), count: top.count, dim: shortId(top.dim) }),
+				detail: tpl(ui.blockShare, { pct: fixed(share, 1), count: fixed(top.count), dim: shortId(top.dim) }),
 			});
 		}
 	}
@@ -818,7 +812,7 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 			findings.push({
 				severity: chunkShare >= 35 ? 'high' : 'medium',
 				title: tpl(ui.hot, { x: hot.x, z: hot.z, dim: shortId(hot.dim) }),
-				detail: tpl(ui.hotDetail, { pct: fixed(chunkShare, 1), avg: fixed(perTickMs, 2), entities: hot.entities, blocks: hot.block_entities }),
+				detail: tpl(ui.hotDetail, { pct: fixed(chunkShare, 1), avg: fixed(perTickMs, 2), entities: fixed(hot.entities), blocks: fixed(hot.block_entities) }),
 				actionCmd: `/execute in ${hot.dim} run tp @s ${bx} 100 ${bz}`,
 			});
 		}
@@ -829,10 +823,10 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 	if (overBudget.length > 0) {
 		const worst = overBudget.reduce((a, b) => (b.ns > a.ns ? b : a), overBudget[0]);
 		const autosaves = overBudget.filter((t) => (t.flags & FLAG_AUTOSAVE) !== 0).length;
-		const extra = autosaves > 0 ? tpl(ui.saved, { count: autosaves }) : '';
+		const extra = autosaves > 0 ? tpl(ui.saved, { count: fixed(autosaves) }) : '';
 		findings.push({
 			severity: worst.ns / 1e6 >= budgetMs * 2 ? 'high' : 'medium',
-			title: tpl(ui.exceeded, { count: overBudget.length, unit: overBudget.length === 1 ? 'tick' : ui.ticks, ms: fixed(budgetMs) }),
+			title: tpl(ui.exceeded, { count: fixed(overBudget.length), unit: overBudget.length === 1 ? ui.tick : ui.ticks, ms: fixed(budgetMs) }),
 			detail: tpl(ui.worst, { id: worst.t, ms: fixed(worst.ns / 1e6, 1), extra }),
 		});
 
@@ -841,11 +835,11 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 		for (const cause of ['throttled', 'short', 'waiting'] as const) {
 			const held = overBudget.filter((t) => tickCause(t, p.cpu?.processors) === cause);
 			if (held.length * 2 <= overBudget.length) continue;
-			const quotaOut = cause !== 'waiting' && p.cpu?.throttled_periods ? ` ${tpl(steps.quotaOut, { count: p.cpu.throttled_periods, total: p.cpu.periods ?? 0 })}` : '';
+			const quotaOut = cause !== 'waiting' && p.cpu?.throttled_periods ? ` ${tpl(steps.quotaOut, { count: fixed(p.cpu.throttled_periods), total: fixed(p.cpu.periods ?? 0) })}` : '';
 			const time = (key: 'ns' | 'run_ns' | 'wait_ns') => `${fixed(held.reduce((a, t) => a + (t[key] ?? 0), 0) / 1e6)} ms`;
 			findings.unshift({
 				severity: 'high',
-				title: tpl(steps[`${cause}Ticks`], { count: held.length, total: overBudget.length }),
+				title: tpl(steps[`${cause}Ticks`], { count: fixed(held.length), total: fixed(overBudget.length) }),
 				detail: tpl(steps.causeTime, { ran: time('run_ns'), took: time('ns'), waited: time('wait_ns') }) + quotaOut,
 			});
 		}

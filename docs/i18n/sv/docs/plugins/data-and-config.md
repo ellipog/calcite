@@ -154,7 +154,7 @@ De fungerar i en region, i den globala instansen och i `NetCtx`. En sökväg är
 | `not_found` | Filen, eller en mapp på vägen dit, finns inte. |
 | `denied` | Sökvägen lämnar mappen eller går genom en länk, systemet nekar, filen är skrivskyddad, eller så är det `plugin.toml` direkt i mappen. |
 | `io_error` | Allt annat: en full disk, en mapp där det ska vara en fil, en mapp som inte är tom eller en fil över 16 MiB. |
-| `budget_exceeded` | Pluginen har gjort 4 096 anrop eller flyttat 64 MiB i den här ticken, eller så har ticken väntat 15 sekunder på pluginernas filer och [chunkar](calling-the-host.md), alla tillsammans. Det är mindre när `crash-hang-seconds` är under 25. I `on_load` och `on_unload` är gränsen 65 536 anrop och 1 GiB, utan tidsgräns medan servern startar och stannar. |
+| `budget_exceeded` | Pluginen har gjort 4 096 anrop eller flyttat 64 MiB i den här ticken, eller så har ticken väntat 15 sekunder på pluginernas filer och [chunkar](calling-the-host.md), alla tillsammans. Det är mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. I `on_load` och `on_unload` är gränsen 65 536 anrop och 1 GiB, utan tidsgräns medan servern startar och stannar. |
 
 Servern väntar på disken, som Paper gör, så en långsam disk ger en långsam tick. Pluginen belastas inte för den tiden: den räknas inte mot dess [budgetar](capabilities-and-budgets.md#what-a-budget-measures) och kan inte få ett anrop att fallera.
 

@@ -49,7 +49,7 @@ Dónde difiere Calcite:
 - **`test`** ejecuta pruebas de funciones y pruebas basadas en bloques, los dos tipos de vanilla. Una prueba de cualquier otro tipo falla como una que Calcite todavía no ejecuta.
 - **`version`** termina con una línea sobre la compilación de Calcite: su versión publicada o que es una compilación de desarrollo, su commit y su plataforma.
 
-Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y similares, `flyspeed`, `dimension`, `language`, `tps`, `mspt` y `health` requieren nivel de permisos 2, `profile` nivel 3, y `pregen`, `restart`, `update`, `upgrade`, `quarantine` y `plugin` nivel 4:
+Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y similares, `flyspeed`, `dimension`, `language`, `tps`, `mspt` y `health` requieren nivel de permisos 2, `profile` nivel 3, y `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` y `plugin` nivel 4:
 
 | Comando | Qué hace |
 | --- | --- |
@@ -58,6 +58,7 @@ Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y simila
 | `mspt` | Percentiles de la duración de los ticks (media, p50, p95, p99 y máximo) en 10 s, 1 min y 5 min, y las fases del tick que más tiempo toman |
 | `health` | Estado del servidor: TPS, MSPT, CPU, RAM, recuentos por dimensión, colas de trabajo y picos de lag |
 | `profile ...` | Profiler integrado: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Perfilado](profiling.md)) |
+| `diag [full]` | Escribe un único archivo con lo necesario para investigar un problema: la versión, la máquina, los ajustes, los ticks, los últimos informes de fallo, el final del registro y un perfil ([Un archivo para entregar](profiling.md#a-file-to-hand-over)) |
 | `pregen ...` | Genera un área por adelantado ([Pregenerar chunks](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Reinicia el servidor y mantiene conectados a los jugadores cuando puede. `restart into` solo puede usarlo la consola, y RCON con `restart-into-from-rcon=true` ([Reinicios en caliente](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instala la compilación más reciente para la misma versión de Minecraft, dice si hay una o vuelve a la compilación anterior ([Actualizaciones y cambios de versión](configuration.md#updates-and-upgrades)) |

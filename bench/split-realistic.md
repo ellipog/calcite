@@ -30,7 +30,7 @@ bun run chart -- "../$out/timing/chart.json" --both --out "../$out/split-realist
 
 `run OUT FIXTURE BENCH_SERVER SWARM ROUNDS FIRST_ROUND` starts counting rounds at `FIRST_ROUND`, so one comparison can be several runs. The default is three rounds. The report takes their folders with commas between, `"100 bots=$out/timing-1,$out/timing-2"`, and can take several comparisons. Set `CALCITE_REALISTIC_BOTS` to a number of bots from 8 to 100.
 
-WHOLE uses the default tick path. The split modes run with `--live-region-actors`, which isn't finished and is off by default. The default modes are WHOLE and split pools 1, 2, 4 and 8. The first four pin the server to CPUs 0–3 and the bots to 4–7. The last, `split-8-shared`, pins both processes to 0–7, so it is not an isolated comparison with the others.
+WHOLE uses the default tick path. The split modes run with `parallel-regions` on, which is off by default. Entities tick in one pass in every mode, so results from before CAL-2804, when the split modes split them too, don't compare with these. The default modes are WHOLE and split pools 1, 2, 4 and 8. The first four pin the server to CPUs 0–3 and the bots to 4–7. The last, `split-8-shared`, pins both processes to 0–7, so it is not an isolated comparison with the others.
 
 Set `CALCITE_REALISTIC_SERVER_CPUS`, `CALCITE_REALISTIC_BOT_CPUS` and `CALCITE_REALISTIC_SHARED_CPUS` to override those CPU lists using `taskset -c` syntax. Set `CALCITE_REALISTIC_MODES` to the modes to time, up to six in all with the one to compare with first, from `whole`, `split-1`, `split-2`, `split-4`, `split-8`, `split-8-shared` and `split-16`. Only `split-8-shared` uses the shared list.
 
@@ -183,7 +183,7 @@ The workers wait for each other in two kinds of loops. "Least" is how long a loo
 | Random ticks and weather | 40 bots at 8 sites, full view | 2.6 | 1.4 | 53% |
 | Natural spawning | 40 bots at 8 sites, full view | 2.4 | 1.3 | 57% |
 
-Under the heavy load, all of it together is at most 4.5 and 4.9% of the tick, and 2.1 and 8.6% of its p95. Nearly all the waiting is in the mobs' turns, which only `--live-region-actors` splits. In random ticks and weather it's 0.4 to 0.8 ms, at most 0.7% of the tick. With natural spawning on, at 40 bots in 8 places, random ticks, weather and spawning have 2.3 ms of it together, 3% of the 72 ms tick. There were as many threads as regions there, so no order would save any of that, only cutting the largest region into parts.
+Under the heavy load, all of it together is at most 4.5 and 4.9% of the tick, and 2.1 and 8.6% of its p95. Nearly all the waiting is in the mobs' turns, which only tests split now ([D2575](../docs/decisions/D2575.md)). In random ticks and weather it's 0.4 to 0.8 ms, at most 0.7% of the tick. With natural spawning on, at 40 bots in 8 places, random ticks, weather and spawning have 2.3 ms of it together, 3% of the 72 ms tick. There were as many threads as regions there, so no order would save any of that, only cutting the largest region into parts.
 
 What makes distant players wait for each other, most first:
 

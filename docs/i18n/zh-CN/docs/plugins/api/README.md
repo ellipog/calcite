@@ -177,7 +177,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `protect_mining` | 22 | 否 | 在移除方块前否决玩家的挖掘。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 | `action_audit` | 23 | 否 | 读取操作记录中的方块实体和物品栏数据，并在模拟前否决挖掘。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 | `udp_listen` | 24 | 否 | 实时接收 UDP 数据报并回复近期的发送方。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
-| `mine_from_origin` | 25 | 否 | 允许 `try_break_as_player` 在正常触及范围外开采距最初采掘位置不超过 16 格的方块。还需要 `mine_as_player`。设为 `require-trusted-plugins=true` 时，即使是受信任的插件，这两项能力也都需要显式授权。 |
+| `mine_from_origin` | 25 | 否 | 允许 `try_break_as_player` 在正常触及范围外开采距最初采掘位置不超过 16 格，或不超过管理员为该插件设置的距离的方块。还需要 `mine_as_player`。设为 `require-trusted-plugins=true` 时，即使是受信任的插件，这两项能力也都需要显式授权。 |
 | `mining_observer` | 26 | 否 | 读取有限的挖掘记录和附近方块的显示记录。严格模式下，受信任的插件也需要显式授权。 |
 | `visibility_control` | 27 | 否 | 临时加强区域内一名玩家的可见性限制。严格模式下，受信任的插件也需要显式授权。 |
 | `whole_world` | 28 | 否 | 从任何调用中访问服务器上的所有玩家、方块和实体。插件的事件、命令、任务、消息和异步结果在 `server` 作用域中运行，于没有区域执行刻处理时在单个线程上执行。 |

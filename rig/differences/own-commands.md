@@ -9,7 +9,7 @@ cases:
 
 **Vanilla:** the commands packet a player gets is the dedicated server's command tree, copied for their permission level by `Commands.fillUsableCommands`. The whole tree has 2471 nodes.
 
-**Calcite:** vanilla's tree, in vanilla's order. After vanilla's come Calcite's own: `flyspeed`, `dimension`, `language`, `gmc`, `gms`, `gma`, `gmsp`, `tps`, `mspt` and `health` for game masters; `profile` for admins; and `pregen`, `restart`, `quarantine`, `update`, `plugin` and `upgrade` for owners ([D552](../../docs/decisions.md), [D553](../../docs/decisions.md), [D2516](../../docs/decisions.md), CAL-909, CAL-1546, CAL-1550).
+**Calcite:** vanilla's tree, in vanilla's order. After vanilla's come Calcite's own: `flyspeed`, `dimension`, `language`, `gmc`, `gms`, `gma`, `gmsp`, `tps`, `mspt` and `health` for game masters; `profile` for admins; and `diag`, `pregen`, `restart`, `quarantine`, `update`, `plugin` and `upgrade` for owners ([D552](../../docs/decisions.md), [D553](../../docs/decisions.md), [D2516](../../docs/decisions.md), CAL-909, CAL-1546, CAL-1550, CAL-2931).
 
 **Why:** a client only offers and checks the commands it's sent, so Calcite's own commands have to be in the tree for players who may use them. Players below level 2 get vanilla's packet exactly, as the `talk` session shows.
 
