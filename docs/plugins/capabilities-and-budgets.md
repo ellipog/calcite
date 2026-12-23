@@ -37,7 +37,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | Call | Budget |
 |---|---|
 | Most calls in a tick: events, commands, tasks | The tick budget, 10 ms by default, shared by the plugin's calls in the tick. Each call gets what the tick has left of it. |
-| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` where that's less |
+| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less |
 | A call for what a client sent, such as a `"player_move"` handler, or a management client's call of a plugin's [RPC method](services.md#management-rpc-methods) | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |

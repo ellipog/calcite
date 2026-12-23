@@ -46,10 +46,12 @@ enum Source {
 /// its copy removed, still gets there.
 pub struct Feed {
     source: Source
-    size: u64
-    // How much of it the system was given, how much had gone when that last changed, and when.
-    given: u64 = 0
-    gone: u64 = 0
+    // Where it starts and ends in the pack.
+    from: u64
+    end: u64
+    // How far into the pack the system was given it, how far it had gone when that last changed, and when.
+    given: u64
+    gone: u64
     moved: u64
     begun: u64
 }
@@ -57,6 +59,11 @@ pub struct Feed {
 impl Feed {
     /// Starts sending `size` bytes of `body` at `now`, in ns, or none where it can't be read.
     pub fn open(body: Body, size: u64, now: u64) -> Feed? {
+        return Feed.part(body, 0, size, now)
+    }
+
+    /// The same for what `body` has from byte `from` up to `end`.
+    pub fn part(body: Body, from: u64, end: u64, now: u64) -> Feed? {
         let source = match body {
             Body.File(path) => match open_read(path.copy()) {
                 ok(f) => Source.File(f),
@@ -64,24 +71,24 @@ impl Feed {
             },
             Body.Bytes(b) => Source.Bytes(b.copy()),
         }
-        return some(Feed { source: source, size: size, moved: now, begun: now })
+        return some(Feed { source: source, from: from, end: end, given: from, gone: from, moved: now, begun: now })
     }
 
     /// Gives the system more of it, up to `room` bytes, and says how it goes and how much it gave.
     pub fn step(mut self, net: Net, c: Conn, now: u64, room: u64) -> (Fed, u64) {
         var queued = u64(net.queued(c))
-        let gone = self.given.saturating_sub(queued)
+        let gone = self.given.saturating_sub(queued).max(self.from)
         // With nothing waiting it's the server that's behind, not the client.
         if gone > self.gone or queued == 0 {
             self.gone = gone
             self.moved = now
         }
-        if gone >= self.size and queued == 0 { return (Fed.Sent, 0) }
+        if gone >= self.end and queued == 0 { return (Fed.Sent, 0) }
         let age = now.saturating_sub(self.begun)
-        if now.saturating_sub(self.moved) > STALLED_NS or (age > STALLED_NS and gone / (age / 1000000000) < SLOWEST) { return (Fed.Stuck, 0) }
+        if now.saturating_sub(self.moved) > STALLED_NS or (age > STALLED_NS and (gone - self.from) / (age / 1000000000) < SLOWEST) { return (Fed.Stuck, 0) }
         var used: u64 = 0
-        while self.given < self.size and queued < MOST_QUEUED and used < room {
-            let n = PIECE.min(self.size - self.given)
+        while self.given < self.end and queued < MOST_QUEUED and used < room {
+            let n = PIECE.min(self.end - self.given)
             match self.source {
                 Source.File(f) => {
                     if not net.send_file(c, f, self.given, n) { return (Fed.Stuck, used) }
@@ -146,6 +153,32 @@ pub fn read_file_body(body: List<u8>) -> (String, u64)? {
     if body.len() <= 8 { return none }
     let path = String.from_utf8(body[8..].copy()) else return none
     return some((path, u64_be(body, 0)))
+}
+
+/// The body of a `PART` record: where in the file it starts and ends, and the file's path.
+pub fn part_body(path: String, from: u64, end: u64) -> List<u8> {
+    var out = List<u8>()
+    put_u64_be(mut out, from)
+    put_u64_be(mut out, end)
+    out.extend(path.to_bytes())
+    return out
+}
+
+/// What a `PART` record says to send, or none if it can't be read.
+pub fn read_part_body(body: List<u8>) -> (String, u64, u64)? {
+    if body.len() <= 16 { return none }
+    let path = String.from_utf8(body[16..].copy()) else return none
+    let (from, end) = (u64_be(body, 0), u64_be(body, 8))
+    return if from < end { some((path, from, end)) } else { none }
+}
+
+@test
+fn a_part_record_reads_back() {
+    let body = part_body("/srv/cache/packs/a/1.zip", 67043307, 67108864)
+    let (path, from, end) = read_part_body(body)!
+    assert(path == "/srv/cache/packs/a/1.zip" and from == 67043307 and end == 67108864)
+    assert(read_part_body(body[..16].copy()) == none and read_part_body(List<u8>()) == none)
+    assert(read_part_body(part_body("a", 5, 5)) == none and read_part_body(part_body("a", 6, 5)) == none, "an empty part")
 }
 
 @test
