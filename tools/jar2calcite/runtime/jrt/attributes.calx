@@ -1,0 +1,442 @@
+module jrt.attributes
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{AttributeChange, AttributeState, Modifier}
+import jrt.classes.{ATTRIBUTE_MODIFIER, ATTRIBUTE_MODIFIER_OPERATION, ATTRIBUTE_SENTIMENT, CRAFT_ATTRIBUTE, CRAFT_ATTRIBUTE_INSTANCE, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.entities.{here, uuid_of}
+import jrt.entity_enums.{item_key}
+import jrt.entity_host.{attribute, change_attribute}
+import jrt.enums_bukkit.{PLACE, find_constant, known, new_key, whole_key}
+import jrt.equipment.{slot_group_name, slot_group_ref}
+import jrt.game.{need}
+import jrt.object.{box_double, box_int, new_table, same, table_put, text_of}
+import jrt.outside.{Uuid}
+import jrt.vm.{Vm}
+import jrt.ids.{uuid_from_text}
+
+// Attributes and what changes them, an entity's and an item's. An `AttributeInstance` holds no numbers:
+// each time it's asked, the server is.
+
+/// The places of an instance's references.
+const OF: usize = 0
+const HOLDER: usize = 1
+
+/// The places of a modifier's.
+const KEY: usize = 0
+const OPERATION: usize = 1
+const SLOTS: usize = 2
+const AMOUNT: usize = 0
+
+/// Each attribute's value where nothing says another, and whether more of it is good, bad or neither
+/// for who has it: `+`, `-` or `=`. By the key without `minecraft:`.
+const FACTS: [(str, f64, str); 40] = [
+    ("air_drag_modifier", 1.0, "="),
+    ("armor", 0.0, "+"),
+    ("armor_toughness", 0.0, "+"),
+    ("attack_damage", 2.0, "+"),
+    ("attack_knockback", 0.0, "+"),
+    ("attack_speed", 4.0, "+"),
+    ("below_name_distance", 10.0, "="),
+    ("block_break_speed", 1.0, "+"),
+    ("block_interaction_range", 4.5, "+"),
+    ("bounciness", 0.0, "="),
+    ("burning_time", 1.0, "-"),
+    ("camera_distance", 4.0, "+"),
+    ("explosion_knockback_resistance", 0.0, "+"),
+    ("entity_interaction_range", 3.0, "+"),
+    ("fall_damage_multiplier", 1.0, "-"),
+    ("flying_speed", 0.4, "+"),
+    ("follow_range", 32.0, "+"),
+    ("friction_modifier", 1.0, "="),
+    ("gravity", 0.08, "="),
+    ("jump_strength", 0.41999998688697815, "+"),
+    ("knockback_resistance", 0.0, "+"),
+    ("luck", 0.0, "+"),
+    ("max_absorption", 0.0, "+"),
+    ("max_health", 20.0, "+"),
+    ("mining_efficiency", 0.0, "+"),
+    ("movement_efficiency", 0.0, "+"),
+    ("movement_speed", 0.7, "+"),
+    ("name_tag_distance", 64.0, "="),
+    ("oxygen_bonus", 0.0, "+"),
+    ("safe_fall_distance", 3.0, "+"),
+    ("scale", 1.0, "="),
+    ("sneaking_speed", 0.3, "+"),
+    ("spawn_reinforcements", 0.0, "+"),
+    ("step_height", 0.6, "+"),
+    ("submerged_mining_speed", 0.2, "+"),
+    ("sweeping_damage_ratio", 0.0, "+"),
+    ("tempt_range", 10.0, "+"),
+    ("water_movement_efficiency", 0.0, "+"),
+    ("waypoint_transmit_range", 0.0, "="),
+    ("waypoint_receive_range", 0.0, "="),
+]
+
+/// The `Attribute` with a key, `minecraft:attack_damage`, or null for one Minecraft hasn't got.
+pub fn attribute_ref(vm: mut Vm, key: String) -> Ref {
+    return find_constant(mut vm, CRAFT_ATTRIBUTE, key.trim_prefix("minecraft:").to_upper_root())
+}
+
+/// The whole key of an `Attribute`.
+pub fn attribute_key(vm: Vm, o: Ref) -> String ! Thrown {
+    return try item_key(vm, o)
+}
+
+fn facts_of(vm: Vm, o: Ref) -> (f64, str) ! Thrown {
+    let key = try attribute_key(vm, o)
+    let at = FACTS.position(|f| key.trim_prefix("minecraft:") == f.0) else return (0.0, "=")
+    return (FACTS[at].1, FACTS[at].2)
+}
+
+//@ org/bukkit/attribute/Attribute.getDefaultValue()D
+pub fn default_of(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return (try facts_of(vm, this)).0
+}
+
+//@ org/bukkit/attribute/Attribute.getSentiment()Lorg/bukkit/attribute/Attribute$Sentiment;
+pub fn sentiment_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match (try facts_of(vm, this)).1 {
+        "+" => "POSITIVE",
+        "-" => "NEGATIVE",
+        _ => "NEUTRAL",
+    }
+    return known(mut vm, ATTRIBUTE_SENTIMENT, name)
+}
+
+//@ org/bukkit/attribute/Attribute.translationKey()Ljava/lang/String;
+//@ org/bukkit/attribute/Attribute.getTranslationKey()Ljava/lang/String;
+pub fn attribute_translation(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let key = try attribute_key(vm, this)
+    return vm.new_text("attribute.name.{key.trim_prefix("minecraft:")}")
+}
+
+// Modifiers.
+
+fn operation_word(place: i32) -> String {
+    return String(match place {
+        0 => "add_value",
+        1 => "add_multiplied_base",
+        _ => "add_multiplied_total",
+    })
+}
+
+fn operation_ref(vm: mut Vm, word: String) -> Ref {
+    let name = match word {
+        "add_value" => "ADD_NUMBER",
+        "add_multiplied_base" => "ADD_SCALAR",
+        _ => "MULTIPLY_SCALAR_1",
+    }
+    return known(mut vm, ATTRIBUTE_MODIFIER_OPERATION, name)
+}
+
+/// An `AttributeModifier`.
+pub fn modifier_ref(vm: mut Vm, m: Modifier) -> Ref {
+    let (space, path) = m.id.split_once(":") ?? (String("minecraft"), m.id.copy())
+    let key = new_key(mut vm, space, path)
+    let operation = operation_ref(mut vm, m.operation)
+    let slots = slot_group_ref(mut vm, m.slot)
+    let o = vm.new_object(ATTRIBUTE_MODIFIER)
+    fill(mut vm, o, key, m.amount, operation, slots)
+    return o
+}
+
+fn fill(vm: mut Vm, o: Ref, key: Ref, amount: f64, operation: Ref, slots: Ref) {
+    vm.put_r(o, KEY, key)
+    vm.put_r(o, OPERATION, operation)
+    vm.put_r(o, SLOTS, slots)
+    vm.put_d(o, AMOUNT, amount)
+}
+
+/// What an `AttributeModifier` says.
+pub fn modifier_of(vm: Vm, o: Ref) -> Modifier ! Thrown {
+    let key = try whole_key(vm, try vm.get_r(o, KEY))
+    let operation = operation_word(try vm.get_i(vm.peek_r(o, OPERATION), PLACE))
+    let slot = try slot_group_name(vm, vm.peek_r(o, SLOTS))
+    return Modifier { id: key, amount: vm.peek_d(o, AMOUNT), operation: operation, slot: slot }
+}
+
+//@ org/bukkit/attribute/AttributeModifier.<init>(Lorg/bukkit/NamespacedKey;DLorg/bukkit/attribute/AttributeModifier$Operation;)V
+pub fn init_key(vm: mut Vm, this: Ref, key: Ref, amount: f64, operation: Ref) ! Thrown {
+    let any = slot_group_ref(mut vm, "any")
+    try init_key_slots(mut vm, this, key, amount, operation, any)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.<init>(Lorg/bukkit/NamespacedKey;DLorg/bukkit/attribute/AttributeModifier$Operation;Lorg/bukkit/inventory/EquipmentSlotGroup;)V
+pub fn init_key_slots(vm: mut Vm, this: Ref, key: Ref, amount: f64, operation: Ref, slots: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, key, "Key cannot be null")
+    try need(mut vm, operation, "Operation cannot be null")
+    try need(mut vm, slots, "EquipmentSlotGroup cannot be null")
+    fill(mut vm, this, key, amount, operation, slots)
+}
+
+// The older ones, from when a modifier went by a UUID. Its key is that UUID's text.
+fn init_uuid(vm: mut Vm, this: Ref, id: Uuid, amount: f64, operation: Ref, slots: Ref) ! Thrown {
+    let key = new_key(mut vm, "minecraft", id.text())
+    try init_key_slots(mut vm, this, key, amount, operation, slots)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.<init>(Ljava/lang/String;DLorg/bukkit/attribute/AttributeModifier$Operation;)V
+pub fn init_name(vm: mut Vm, this: Ref, _name: Ref, amount: f64, operation: Ref) ! Thrown {
+    // A random UUID, as Java makes one.
+    let most = i64.wrap(vm.host.random_bits())
+    let least = i64.wrap(vm.host.random_bits())
+    let any = slot_group_ref(mut vm, "any")
+    try init_uuid(mut vm, this, Uuid { most: (most & ~0xF000) | 0x4000, least: (least & 0x3FFFFFFFFFFFFFFF) | i64.MIN }, amount, operation, any)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.<init>(Ljava/util/UUID;Ljava/lang/String;DLorg/bukkit/attribute/AttributeModifier$Operation;)V
+pub fn init_id(vm: mut Vm, this: Ref, id: Ref, name: Ref, amount: f64, operation: Ref) ! Thrown {
+    let any = slot_group_ref(mut vm, "any")
+    try init_id_slots(mut vm, this, id, name, amount, operation, any)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.<init>(Ljava/util/UUID;Ljava/lang/String;DLorg/bukkit/attribute/AttributeModifier$Operation;Lorg/bukkit/inventory/EquipmentSlotGroup;)V
+pub fn init_id_slots(vm: mut Vm, this: Ref, id: Ref, _name: Ref, amount: f64, operation: Ref, slots: Ref) ! Thrown {
+    try need(mut vm, id, "UUID cannot be null")
+    let who = try uuid_of(vm, id)
+    try init_uuid(mut vm, this, who, amount, operation, slots)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.getKey()Lorg/bukkit/NamespacedKey;
+pub fn get_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KEY)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, KEY), 1)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.getUniqueId()Ljava/util/UUID;
+pub fn get_unique_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try get_name(vm, this)
+    return try uuid_from_text(mut vm, text)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.getAmount()D
+pub fn get_amount(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try vm.get_d(this, AMOUNT)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.getOperation()Lorg/bukkit/attribute/AttributeModifier$Operation;
+pub fn get_operation(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OPERATION)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.getSlotGroup()Lorg/bukkit/inventory/EquipmentSlotGroup;
+pub fn get_slot_group(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SLOTS)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.serialize()Ljava/util/Map;
+pub fn serialize(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let m = try modifier_of(vm, this)
+    let out = new_table(mut vm, HASH_MAP, false)
+    let place = try vm.get_i(vm.peek_r(this, OPERATION), PLACE)
+    let key = vm.new_text(m.id.copy())
+    let operation = box_int(mut vm, place)
+    let amount = box_double(mut vm, m.amount)
+    let slots = vm.new_text(m.slot.copy())
+    for (name, v) in [("key", key), ("operation", operation), ("amount", amount), ("slot", slots)] {
+        // One for every slot leaves them out.
+        if name == "slot" and m.slot == "any" {
+            continue
+        }
+        let k = vm.new_text(String(name))
+        _ = try table_put(mut vm, out, k, v)
+    }
+    return out
+}
+
+//@ org/bukkit/attribute/AttributeModifier.deserialize(Ljava/util/Map;)Lorg/bukkit/attribute/AttributeModifier;
+pub fn deserialize(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    var m = Modifier { id: "", amount: 0.0, operation: "add_value" }
+    for name in ["key", "uuid", "amount", "operation", "slot"] {
+        let k = vm.new_text(String(name))
+        let v = try (vm.hooks.map_get)(mut vm, from, k)
+        if v == NULL {
+            continue
+        }
+        let shown = try text_of(mut vm, v)
+        match name {
+            "key" => m.id = shown,
+            "uuid" => if m.id.is_empty() {
+                m.id = "minecraft:{shown}"
+            },
+            "amount" => m.amount = f64.parse(shown) ?? 0.0,
+            "operation" => m.operation = operation_word(i32.parse(shown) ?? 0),
+            _ => m.slot = shown.to_lower_root(),
+        }
+    }
+    if m.id.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Key cannot be null")
+    }
+    return modifier_ref(mut vm, m)
+}
+
+//@ org/bukkit/attribute/AttributeModifier.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, ATTRIBUTE_MODIFIER) or vm.peek_d(this, AMOUNT) != vm.peek_d(other, AMOUNT) {
+        return false
+    }
+    for at in [KEY, OPERATION, SLOTS] {
+        let a = vm.peek_r(this, at)
+        let b = vm.peek_r(other, at)
+        if not (try same(mut vm, a, b)) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ org/bukkit/attribute/AttributeModifier.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let m = try modifier_of(vm, this)
+    let bits = i64.wrap(m.amount.to_bits())
+    let place = try vm.get_i(vm.peek_r(this, OPERATION), PLACE)
+    return ((17 * 31 + m.id.java_hash()) * 31 + (i32.wrap(bits) ^ i32.wrap(bits >>> 32))) * 31 + place
+}
+
+//@ org/bukkit/attribute/AttributeModifier.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let m = try modifier_of(vm, this)
+    let name = try vm.text(try vm.get_r(vm.peek_r(this, OPERATION), 0))
+    return vm.new_text("AttributeModifier\{key={m.id}, operation={name}, amount={m.amount}, slot={m.slot}\}")
+}
+
+// An entity's.
+
+//@ org/bukkit/attribute/Attributable.getAttribute(Lorg/bukkit/attribute/Attribute;)Lorg/bukkit/attribute/AttributeInstance;
+pub fn get_attribute(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let key = try attribute_key(vm, of)
+    let who = try uuid_of(vm, this)
+    if (try here(mut vm, this)) == none or attribute(vm.host, who, key) == none {
+        return NULL
+    }
+    let o = vm.new_object(CRAFT_ATTRIBUTE_INSTANCE)
+    vm.put_r(o, OF, of)
+    vm.put_r(o, HOLDER, this)
+    return o
+}
+
+// Whose attribute it is and which, or `none` once the entity's gone.
+fn which(vm: mut Vm, this: Ref) -> (Uuid, String)? ! Thrown {
+    let holder = try vm.get_r(this, HOLDER)
+    let key = try attribute_key(vm, vm.peek_r(this, OF))
+    let who = (try here(mut vm, holder)) else return none
+    return some((who, key))
+}
+
+fn state(vm: mut Vm, this: Ref) -> AttributeState ! Thrown {
+    if let (who, key) = try which(mut vm, this) {
+        if let a = attribute(vm.host, who, key) {
+            return a
+        }
+    }
+    let usual = try default_of(vm, vm.peek_r(this, OF))
+    return AttributeState { base: usual, value: usual, modifiers: [] }
+}
+
+fn change(vm: mut Vm, this: Ref, to: AttributeChange) ! Thrown {
+    let (who, key) = (try which(mut vm, this)) else return
+    _ = change_attribute(mut vm.host, who, key, to)
+}
+
+//@ org/bukkit/attribute/AttributeInstance.getAttribute()Lorg/bukkit/attribute/Attribute;
+pub fn instance_attribute(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OF)
+}
+
+//@ org/bukkit/attribute/AttributeInstance.getBaseValue()D
+pub fn get_base(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return (try state(mut vm, this)).base
+}
+
+//@ org/bukkit/attribute/AttributeInstance.setBaseValue(D)V
+pub fn set_base(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    try change(mut vm, this, AttributeChange.Base(to))
+}
+
+//@ org/bukkit/attribute/AttributeInstance.getValue()D
+pub fn get_value(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return (try state(mut vm, this)).value
+}
+
+//@ org/bukkit/attribute/AttributeInstance.getDefaultValue()D
+pub fn instance_default(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try default_of(vm, try vm.get_r(this, OF))
+}
+
+//@ org/bukkit/attribute/AttributeInstance.getModifiers()Ljava/util/Collection;
+pub fn get_modifiers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for m in (try state(mut vm, this)).modifiers {
+        out.push(modifier_ref(mut vm, m))
+    }
+    return vm.new_list(out)
+}
+
+fn with_id(vm: mut Vm, this: Ref, id: String) -> Ref ! Thrown {
+    for m in (try state(mut vm, this)).modifiers {
+        if m.id == id {
+            return modifier_ref(mut vm, m)
+        }
+    }
+    return NULL
+}
+
+//@ org/bukkit/attribute/AttributeInstance.getModifier(Lnet/kyori/adventure/key/Key;)Lorg/bukkit/attribute/AttributeModifier;
+pub fn get_modifier(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try need(mut vm, key, "Key cannot be null")
+    let id = try text_of(mut vm, key)
+    return try with_id(mut vm, this, id)
+}
+
+//@ org/bukkit/attribute/AttributeInstance.getModifier(Ljava/util/UUID;)Lorg/bukkit/attribute/AttributeModifier;
+pub fn get_modifier_by_id(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    try need(mut vm, id, "UUID cannot be null")
+    let who = try uuid_of(vm, id)
+    return try with_id(mut vm, this, "minecraft:{who.text()}")
+}
+
+fn add(vm: mut Vm, this: Ref, modifier: Ref, is_kept: bool) ! Thrown {
+    try need(mut vm, modifier, "modifier")
+    let m = try modifier_of(vm, modifier)
+    if (try state(mut vm, this)).modifiers.any(|had| had.id == m.id) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Modifier is already applied on this attribute!")
+    }
+    try change(mut vm, this, AttributeChange.Add(m, is_kept))
+}
+
+//@ org/bukkit/attribute/AttributeInstance.addModifier(Lorg/bukkit/attribute/AttributeModifier;)V
+pub fn add_modifier(vm: mut Vm, this: Ref, modifier: Ref) ! Thrown {
+    try add(mut vm, this, modifier, true)
+}
+
+//@ org/bukkit/attribute/AttributeInstance.addTransientModifier(Lorg/bukkit/attribute/AttributeModifier;)V
+pub fn add_transient_modifier(vm: mut Vm, this: Ref, modifier: Ref) ! Thrown {
+    try add(mut vm, this, modifier, false)
+}
+
+//@ org/bukkit/attribute/AttributeInstance.removeModifier(Lorg/bukkit/attribute/AttributeModifier;)V
+pub fn remove_modifier(vm: mut Vm, this: Ref, modifier: Ref) ! Thrown {
+    try need(mut vm, modifier, "modifier")
+    let m = try modifier_of(vm, modifier)
+    try change(mut vm, this, AttributeChange.Remove(m.id))
+}
+
+//@ org/bukkit/attribute/AttributeInstance.removeModifier(Lnet/kyori/adventure/key/Key;)V
+pub fn remove_modifier_key(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    try need(mut vm, key, "Key cannot be null")
+    let id = try text_of(mut vm, key)
+    try change(mut vm, this, AttributeChange.Remove(id))
+}
+
+//@ org/bukkit/attribute/AttributeInstance.removeModifier(Ljava/util/UUID;)V
+pub fn remove_modifier_id(vm: mut Vm, this: Ref, id: Ref) ! Thrown {
+    try need(mut vm, id, "UUID cannot be null")
+    let who = try uuid_of(vm, id)
+    try change(mut vm, this, AttributeChange.Remove("minecraft:{who.text()}"))
+}

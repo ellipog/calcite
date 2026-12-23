@@ -1,0 +1,219 @@
+// What lives, against the stand-in host: damage with what protects from it and what a listener makes of
+// it, health, effects, targets, hands and lines of sight.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CREATURE_SPAWN_EVENT, ENTITY, LIVING_ENTITY, ZOMBIE, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, ENTITY_DAMAGE_EVENT_DAMAGE_MODIFIER, ENTITY_POTION_EFFECT_EVENT, ENTITY_REGAIN_HEALTH_EVENT, EVENT_PRIORITY, ILLEGAL_ARGUMENT_EXCEPTION, JAVA_PLUGIN, OBJECT}
+import jrt.damage_numbers as numbers
+import jrt.entities
+import jrt.entity_host
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.game.{listed}
+import jrt.living
+import jrt.locations.{new_location}
+import jrt.object.{text_of}
+import jrt.outside.{Place}
+import jrt.players
+import jrt.plugins
+import jrt.potions
+import jrt.stack.{Effect}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.world_entities
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+fn main() {
+    blows()
+    health()
+    effects()
+    worlds()
+    println("living: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String("name: Living\nversion: '1'\nmain: a.Main\n").to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+fn put(vm: mut Vm, kind: str, tag: str) -> Ref {
+    let who = entity_host.put_entity(mut vm.host, "minecraft:{kind}", Place { world: "minecraft:overworld", x: 10.0, y: 64.0, z: 10.0 }, parse_snbt(String(tag))!)
+    return players.entity_ref(mut vm, who)
+}
+
+fn ann(vm: mut Vm) -> Ref {
+    let who = vm.host.players[0].id
+    return players.player_ref(mut vm, who)
+}
+
+fn listen(vm: mut Vm, class: i32, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let kind = vm.class_object(class)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let name = vm.new_text("Living")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+// What the host was asked for since, with an entity's kind in place of its UUID.
+fn done(vm: mut Vm) -> List<String> {
+    var all = vm.host.done.copy()
+    for e in vm.host.bodies.all {
+        all = all.map(|l| l.replace(e.id.text(), e.kind.trim_prefix("minecraft:")))
+    }
+    vm.host.done.clear()
+    return all
+}
+
+fn same(got: List<String>, want: List<str>, what: str) {
+    assert(got == want.map(|w| String(w)), "{what}: {got}")
+}
+
+fn throws(vm: mut Vm, e: Thrown, class: i32, message: str) {
+    let o = vm.caught(e)
+    let held = vm.peek_r(o, MESSAGE)
+    let text = text_of(mut vm, held)!
+    assert(vm.is_a(o, class) and text == message, "{vm.class_name(vm.class_at(o))}: {text}")
+}
+
+fn modifier(vm: mut Vm, event: Ref, name: str) -> f64 ! Thrown {
+    let what = known(mut vm, ENTITY_DAMAGE_EVENT_DAMAGE_MODIFIER, name)
+    return try numbers.get_part(mut vm, event, what)
+}
+
+fn sees_blow(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let armor = try modifier(mut vm, event, "ARMOR")
+    let absorbed = try modifier(mut vm, event, "ABSORPTION")
+    vm.host.done.push("{try numbers.get_damage(vm, event)} armor {armor} absorption {absorbed} final {try numbers.get_final_damage(vm, event)}")
+}
+
+fn doubles(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try numbers.set_damage(mut vm, event, 20.0)
+}
+
+fn ignores_armor(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let armor = known(mut vm, ENTITY_DAMAGE_EVENT_DAMAGE_MODIFIER, "ARMOR")
+    try numbers.set_part(mut vm, event, armor, 0.0)
+}
+
+fn stops(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, true)
+}
+
+fn blows() {
+    var vm = server()
+    let z = put(mut vm, "zombie", "\{Health:20.0f,Guards:\{armor:20.0d,toughness:0.0d,absorption:2.0d\}\}")
+    let by = ann(mut vm)
+    listen(mut vm, ENTITY_DAMAGE_BY_ENTITY_EVENT, sees_blow)
+    living.damage_by(mut vm, z, 10.0, by)!
+    // Ten against twenty points of armor leaves fifteen of them, three fifths, and two more absorbed.
+    same(done(mut vm), ["10.0 armor -6.0 absorption -2.0 final 2.0", "hurt zombie 10.0 minecraft:player_attack Ann true"], "a blow and what protects from it")
+    assert(entities.get_last_damage_cause(vm, z)! != NULL, "the event is the last")
+
+    var other = server()
+    let w = put(mut other, "zombie", "\{Health:20.0f,Guards:\{armor:20.0d,toughness:0.0d,absorption:0.0d\}\}")
+    let ann_too = ann(mut other)
+    listen(mut other, ENTITY_DAMAGE_BY_ENTITY_EVENT, ignores_armor)
+    living.damage_by(mut other, w, 10.0, ann_too)!
+    same(done(mut other), ["hurt zombie 10.0 minecraft:player_attack Ann true"], "with what a listener left of the armor")
+
+    var third = server()
+    let safe = put(mut third, "zombie", "\{Health:20.0f,Invulnerable:1b\}")
+    let soft = put(mut third, "zombie", "\{Health:20.0f\}")
+    listen(mut third, ENTITY_DAMAGE_EVENT, doubles)
+    living.damage(mut third, safe, 5.0)!
+    same(done(mut third), [], "nothing's told of what can't hurt")
+    living.damage(mut third, soft, 5.0)!
+    same(done(mut third), ["hurt zombie 20.0 minecraft:generic nobody false after"], "a blow that kills waits")
+
+    var last = server()
+    let kept = put(mut last, "zombie", "\{Health:20.0f\}")
+    listen(mut last, ENTITY_DAMAGE_EVENT, stops)
+    living.damage(mut last, kept, 5.0)!
+    same(done(mut last), [], "a cancelled blow")
+}
+
+fn heals_two(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_d(event, 2, 2.0)
+}
+
+fn health() {
+    var vm = server()
+    let z = put(mut vm, "zombie", "\{Health:10.0f\}")
+    if let err(e) = living.set_health(mut vm, z, 25.0) {
+        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Health value (25.0) must be between 0 and 20.0")
+    } else {
+        panic("more health than it can have")
+    }
+    living.set_health(mut vm, z, 7.5)!
+    assert(players.get_health(mut vm, z)! == 7.5 and living.get_max_health(mut vm, z)! == 20.0, "its health")
+    listen(mut vm, ENTITY_REGAIN_HEALTH_EVENT, heals_two)
+    living.heal(mut vm, z, 9.0)!
+    assert(players.get_health(mut vm, z)! == 9.5, "what a listener left of healing")
+    living.set_max_health(mut vm, z, 5.0)!
+    assert(players.get_health(mut vm, z)! == 5.0, "no more than it can have now")
+    _ = done(mut vm)
+    living.set_health(mut vm, z, 0.0)!
+    same(done(mut vm), ["kill zombie"], "no health at all kills it")
+}
+
+fn effects() {
+    var vm = server()
+    let z = put(mut vm, "zombie", "\{Health:10.0f\}")
+    let speed = potions.effect_ref(mut vm, Effect { key: "minecraft:speed", duration: 100, amplifier: 1 })
+    assert(living.add_effect(mut vm, z, speed)! and not living.add_effect(mut vm, z, speed)!, "given once")
+    let kind = potions.effect_type_ref(mut vm, "minecraft:speed")
+    let had = living.get_effect(mut vm, z, kind)!
+    assert(potions.get_duration(vm, had)! == 100 and potions.get_amplifier(vm, had)! == 1 and living.has_effect(mut vm, z, kind)!, "and it has it")
+    let all = living.active_effects(mut vm, z)!
+    assert(listed(vm, all).len() == 1, "one of them")
+    listen(mut vm, ENTITY_POTION_EFFECT_EVENT, stops)
+    living.remove_effect(mut vm, z, kind)!
+    assert(living.has_effect(mut vm, z, kind)! and not living.clear_effects(mut vm, z)!, "a listener keeps it")
+}
+
+fn sets_up(vm: mut Vm, _setup: Ref, entity: Ref) ! Thrown {
+    vm.host.done.push("setup")
+    _ = try entities.set_value(mut vm, entity, "IsBaby", Tag.Byte(1))
+}
+
+fn counts(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let entity = try vm.get_r(event, 1)
+    let kind = try players.get_type(mut vm, entity)
+    let why = vm.peek_r(event, 2)
+    let (of, reason) = (try text_of(mut vm, kind), try text_of(mut vm, why))
+    vm.host.done.push("spawned {of} {reason}")
+}
+
+// A world's entities: made with a function that sees to them first, found by where and what they are.
+fn worlds() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let at = new_location(mut vm, world, (20.0, 64.0, 20.0), 90.0, 0.0)
+    vm.hooks.accept = sets_up
+    listen(mut vm, CREATURE_SPAWN_EVENT, counts)
+    let zombie = vm.class_object(ZOMBIE)
+    let setup = vm.new_object(OBJECT)
+    let z = world_entities.spawn_class_set(mut vm, world, at, zombie, setup)!
+    same(done(mut vm), ["spawn minecraft:zombie minecraft:overworld 20.0 64.0 20.0 90.0 0.0 \{\}", "setup", "data zombie \{IsBaby:1b\}", "spawned ZOMBIE CUSTOM"], "set up, and then told of")
+    let near = world_entities.near(mut vm, ENTITY, world, at, 1.0, 1.0, 1.0)!
+    assert(listed(vm, near) == [z], "found by where it is")
+    let far = new_location(mut vm, world, (30.0, 64.0, 20.0), 0.0, 0.0)
+    let none_there = world_entities.near(mut vm, ENTITY, world, far, 1.0, 1.0, 1.0)!
+    assert(listed(vm, none_there).is_empty(), "and nowhere else")
+    let all = world_entities.all_there(mut vm, LIVING_ENTITY, world)!
+    let me = ann(mut vm)
+    assert(listed(vm, all) == [me, z], "all that live, players first")
+    listen(mut vm, CREATURE_SPAWN_EVENT, stops)
+    let kept = world_entities.spawn_class(mut vm, world, far, zombie)!
+    assert(kept != NULL and not entities.is_valid(mut vm, kept)!, "one a listener stopped isn't there")
+}
