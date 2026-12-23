@@ -59,6 +59,8 @@ The [Web link sample](../../plugins/samples/README.md#web-link) takes the path a
 
 If nothing answers at the address, Calcite tries again for 2 seconds. After that, visitors get a 503 and a line that says the page isn't up yet. A browser that opens a page gets a small page instead, which says the same and tries again by itself. So a plugin can set the route before its program is ready, and nobody notices a quick restart. Only requests that change nothing are sent twice: `GET`, `HEAD` and `OPTIONS` without a body.
 
+The same goes for a visitor who comes when there are as many connections as there can be. An `EventSource` in a page gives up for good when it gets a 503, so have the page open a new one after a few seconds.
+
 [Resource packs](resource-packs.md) are on the same port and come first. They're asked for by their SHA-1, so they don't get in the way.
 
 ## What the program gets
@@ -97,12 +99,13 @@ Pages on the game's port come over plain HTTP. Anyone on the way can read them, 
 
 | What | Limit |
 | --- | --- |
-| Connections at once | 256 in all, and `plugin-web-connections-per-address` from one public address |
-| New connections to programs | 100 a second for all plugins together, after a first 64. A request waits at most 10 seconds for one |
+| Connections at once | 1,000 in all, and `plugin-web-connections-per-address` from one public address |
+| New connections to programs | 100 a second for all plugins together, after a first 64. A request waits at most 15 seconds for one |
 | A request's head | 16 KiB, within 10 seconds |
 | The start of an answer | 2 minutes |
 | Silence in an event stream or a WebSocket | 1 hour. Send something now and then |
 | A visitor who takes nothing | 1 minute |
+| Visitors who are behind | 256 at once with something that has waited for over a second. Whoever has been behind the longest is cut off first |
 | Memory for what waits to be sent | 64 MiB for all pages together, 16 MiB for one public address and 8 MiB for one connection |
 
 If a visitor reads slowly, the program has to wait, and a big download still arrives whole. On Windows, Calcite can't make the program wait: a visitor who falls more than 8 MiB behind is cut off. There, pages on the game's port can also wait for a running tick, which they don't with `plugin-web-bind`.

@@ -268,7 +268,7 @@ Plugins with the `web` capability can have web pages, such as a map, at the addr
 - **HTTPS:** The pages come over plain HTTP, so anyone on the way can read them, sign-ins included. For HTTPS, put a web server such as Caddy or nginx in front. Have it pass requests on to the game's port or to `plugin-web-bind`, with the `Host` header unchanged, and set `plugin-web-url` to its `https://` address. All visitors then seem to come from the web server.
 - **Velocity:** Browsers can't reach the pages through the proxy. Set `plugin-web-url` to an address that reaches this server directly, or a web server that passes requests on to it.
 - **Safety:** A plugin with `web` picks a program on this machine that visitors can then reach. With `require-trusted-plugins=true`, only plugins in `trusted-plugins` and those you grant it to get it.
-- **Load:** The pages have a thread of their own, so visitors don't slow the game down, but they share the server's bandwidth. All pages together have at most 256 connections and 64 MiB of memory for what waits to be sent.
+- **Load:** The pages have a thread of their own, so visitors don't slow the game down, but they share the server's bandwidth. All pages together have at most 1,000 connections and 64 MiB of memory for what waits to be sent. On Linux and macOS each connection takes two file descriptors. Calcite raises its own limit for them, but there's room for fewer connections where `ulimit -Hn` is below 2,512.
 - **Restarts:** With `crash-keep-players` on, the pages stay up through a crash and a hot restart, on Linux and macOS. Without it, open pages are cut, and browsers have to connect again.
 - **Windows:** Pages on the game's port can be held up by a tick that takes long. With `plugin-web-bind` they aren't.
 

@@ -28,7 +28,8 @@ import server.play.{World}
 import server.proxy.{Proxy, Said, offer_of}
 import server.status.{ServerStatus}
 import server.web_http.{waiting_page}
-import server.web_proxy.{BUDGET, MAX_PAIRS, MAX_WAITING, MOST_PAUSE_NS, NEW_BURST, NEW_NS, PAIR_BUDGET, PageServer, RETRY_NS, TOKEN, Table}
+import server.open_files.{open_files}
+import server.web_proxy.{BUDGET, MAX_PAIRS, MAX_WAITING, MOST_EXTRA, MOST_PAUSE_NS, NEW_BURST, NEW_NS, PAIR_BUDGET, PageServer, RETRY_NS, TOKEN, Table}
 import std.bytes.{find, hex}
 import std.env.{args}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
@@ -101,7 +102,7 @@ fn network(link: own Link, dir: String) -> Network {
 }
 
 fn table(routes: List<Route>) -> Table {
-    return Table { routes: routes.copy(), per_address: 0, away: "not up yet", away_page: waiting_page("en", "Not up yet", "Again soon.") }
+    return Table { routes: routes.copy(), per_address: 0, away: "not up yet", away_page: waiting_page("en", "Not up yet", "Again soon."), full: "full", full_page: "<p>full</p>" }
 }
 
 fn to(port: u16, path: str = "/") -> Route {
@@ -690,18 +691,18 @@ fn few_ports_are_taken(keeps: bool) {
     rig.end()
 }
 
-// Two hundred event streams need a connection each, and don't keep others from their pages.
-fn many_streams_leave_room_for_pages() {
+// Many event streams need a connection each, and don't keep others from their pages.
+fn many_streams_leave_room_for_pages(many: usize) {
     var rig = Rig.new(Way.Listener)
     var streams = List<usize>()
-    for _ in 0..200 {
+    for _ in 0..many {
         streams.push(rig.ask("GET /events HTTP/1.1\r\nHost: a\r\n\r\n"))
         rig.step()
     }
     let began = rig.now
     var open: usize = 0
-    while open < 200 {
-        assert(rig.now - began < 8 * SECOND, "{open} streams are open")
+    while open < many {
+        assert(rig.now - began < 12 * SECOND, "{open} streams are open")
         rig.step()
         while open < rig.asked.len() and find(rig.asked[open].got, "\r\n\r\n".to_bytes()) != none {
             rig.reply(open, String(STREAM))
@@ -709,11 +710,23 @@ fn many_streams_leave_room_for_pages() {
         }
     }
     let at = rig.ask(String(GET))
-    rig.heard(201, "GET / ")
-    rig.reply(200, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage")
+    rig.heard(many + 1, "GET / ")
+    rig.reply(many, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage")
     rig.until(at, "page")
     for s in streams { rig.until(s, "open") }
+    if let p = rig.pages { assert(p.len() == many + 1, "{p.len()} connections") }
     rig.end()
+}
+
+// As many as there may be, where this program may have the 4000 sockets that takes here.
+fn a_thousand_streams_stay_open() {
+    let files = open_files(8192)
+    if files < 5000 {
+        println("  only {files} files may be open here, so a thousand streams aren't tried")
+        return
+    }
+    many_streams_leave_room_for_pages(MAX_PAIRS - 1)
+    println("  {MAX_PAIRS - 1} streams were open at once, and a page came beside them")
 }
 
 // A page opens many connections at once, and its program may be only just starting.
@@ -753,13 +766,14 @@ fn a_program_that_is_gone_keeps_nobody_waiting() {
     let there = rig.program_port
     if let p = mut rig.pages { p.tell(table([to(port), to(there, "/there/")])) }
     var all = List<usize>()
-    for _ in 0..100 {
+    let many = MAX_WAITING + 40
+    for i in 0..many {
         all.push(rig.ask(String(GET)))
-        rig.step()
+        if i % 4 == 0 { rig.step() }
     }
     rig.settle()
     var answered = all.filter(|at| not rig.clients[at].got.is_empty()).len()
-    assert(answered == 100 - MAX_WAITING, "{answered} had their answer at once")
+    assert(answered == many - MAX_WAITING, "{answered} had their answer at once")
     // Another program's pages aren't held up by it, nor are they told it's away.
     let other = rig.ask("GET /there/ HTTP/1.1\r\nHost: a\r\n\r\n")
     rig.heard(1, "\r\n\r\n")
@@ -768,7 +782,7 @@ fn a_program_that_is_gone_keeps_nobody_waiting() {
     rig.now += RETRY_NS
     rig.settle()
     answered = all.filter(|at| find(rig.clients[at].got, "HTTP/1.1 503".to_bytes()) == some(0)).len()
-    assert(answered == 100, "{answered} have their answer")
+    assert(answered == many, "{answered} have their answer")
     // From here on it's known, so the next is told at once, till it has answered again.
     let next = rig.ask(String(GET))
     for _ in 0..10 { rig.step() }
@@ -1181,6 +1195,8 @@ fn an_address_has_so_many_downloads_here_too() {
 
 fn so_many_connections_and_no_more() {
     var rig = Rig.new(Way.Listener)
+    let most: usize = 40
+    if let p = mut rig.pages { p.most = most }
     // One that does nothing goes first, then the oldest whose request isn't whole.
     let idle = rig.ask(String(GET))
     rig.heard(1, "\r\n\r\n")
@@ -1188,20 +1204,66 @@ fn so_many_connections_and_no_more() {
     rig.until(idle, "ok")
     let slow = rig.ask("GET / HTT")
     rig.settle()
-    for _ in 0..MAX_PAIRS {
+    for _ in 0..most {
         _ = rig.ask(String(GET))
         rig.step()
     }
     let began = unsafe { Instant.now() }
-    while rig.asked.len() < MAX_PAIRS + 1 {
+    while rig.asked.len() < most + 1 {
         assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{rig.asked.len()} asked")
         rig.step()
     }
     assert(rig.clients[idle].closed and rig.clients[slow].closed)
-    if let p = rig.pages { assert(p.len() == MAX_PAIRS, "{p.len()}") }
+    if let p = rig.pages { assert(p.len() == most, "{p.len()}") }
+    // One more is told so, a browser on a page that tries again.
     let last = rig.ask(String(GET))
     rig.closes(last)
-    assert(rig.got(last).starts_with("HTTP/1.1 503 "))
+    let said = rig.got(last)
+    assert(said.starts_with("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Type: text/plain; charset=utf-8\r\n") and said.ends_with("\r\n\r\nfull\n"), said)
+    let opens = rig.ask("GET /map/ HTTP/1.1\r\nHost: a\r\nAccept: text/html\r\n\r\n")
+    rig.closes(opens)
+    let page = rig.got(opens)
+    assert(page.starts_with("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Type: text/html; charset=utf-8\r\n") and page.ends_with("\r\n\r\n<p>full</p>\n"), page)
+    // So many who ask for nothing can't keep others from that for long, and past them there's no page.
+    var quiet = List<usize>()
+    for _ in 0..MOST_EXTRA {
+        quiet.push(rig.connect())
+        rig.step()
+    }
+    rig.settle()
+    let past = rig.ask(String(GET))
+    rig.closes(past)
+    assert(rig.got(past).ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"))
+    rig.now += 3 * SECOND
+    for at in quiet { rig.closes(at) }
+    rig.settle()
+    if let p = rig.pages { assert(p.len() == most, "{p.len()}") }
+    assert(rig.asked.len() == most + 1, "the program was asked by one there was no room for")
+    // One that leaves makes room.
+    let began_again = rig.asked.len()
+    rig.browsers.close(rig.clients[slow + 1].conn, 0)
+    rig.settle()
+    _ = rig.ask(String(GET))
+    rig.heard(began_again + 1, "\r\n\r\n")
+    rig.end()
+}
+
+// Only so many may be behind at once, whatever their addresses: whoever has been the longest goes.
+fn who_is_behind_longest_goes_first() {
+    var rig = Rig.new(Way.Listener)
+    if let p = mut rig.pages { p.most_behind = 3 }
+    for _ in 0..5 { _ = rig.ask_and_sleep(String(GET)) }
+    for (first, past) in [(0usize, 2usize), (2, 5)] {
+        for i in first..past {
+            rig.reply(i, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+            rig.floods.push((i, 60 * 65536))
+        }
+        rig.settle()
+    }
+    if let p = rig.pages { assert(p.len() == 5, "{p.len()} are left at once") }
+    for _ in 0..300 { rig.step() }
+    let there = [0usize, 1, 2, 3, 4].filter(|i| not rig.asked[i].closed)
+    assert(there == [2usize, 3, 4], "{there} are left")
     rig.end()
 }
 
@@ -1364,6 +1426,7 @@ pub fn main() {
         if only.is_empty() or only.contains(String("heavy")) {
             slow_readers_get_it_all_and_hold_little(waits)
             many_who_never_read_hold_no_more_than_the_budget(waits, 100, BUDGET / 4)
+            if waits { a_thousand_streams_stay_open() }
         }
         // By name alone: with the whole budget, for a machine with nothing else to do.
         if only.contains(String("full")) { many_who_never_read_hold_no_more_than_the_budget(waits, 200, BUDGET) }
@@ -1386,11 +1449,12 @@ pub fn main() {
                 an_address_has_so_many_connections()
                 an_address_has_so_many_downloads_here_too()
                 so_many_connections_and_no_more()
+                who_is_behind_longest_goes_first()
                 only_the_server_may_use_the_pipe()
                 a_program_that_is_gone_keeps_nobody_waiting()
                 few_ports_are_taken(true)
                 few_ports_are_taken(false)
-                many_streams_leave_room_for_pages()
+                many_streams_leave_room_for_pages(200)
             },
             Way.Port => a_recording_with_pages_replays(),
             Way.Gate => the_gates_pages_outlive_a_server(),

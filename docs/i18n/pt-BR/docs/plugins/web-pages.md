@@ -59,6 +59,8 @@ O exemplo precisa das capacidades `commands` e `web`. Com `require-trusted-plugi
 
 Se nada responder no endereço, o Calcite tenta de novo por 2 segundos. Depois disso, os visitantes recebem um 503 e uma linha dizendo que a página ainda não está no ar. Um navegador que abre uma página recebe, em vez disso, uma página pequena que diz o mesmo e tenta de novo sozinha. Assim, um plugin pode definir a rota antes de o programa ficar pronto, e ninguém percebe um reinício rápido. Só são enviadas duas vezes as solicitações que não mudam nada: `GET`, `HEAD` e `OPTIONS` sem corpo.
 
+O mesmo vale para quem chega quando já há tantas conexões quantas pode haver. Um `EventSource` de uma página desiste de vez ao receber um 503, então faça a página abrir outro depois de alguns segundos.
+
 Os [pacotes de recursos](resource-packs.md) ficam na mesma porta e vêm primeiro. Eles são pedidos pelo SHA-1, então não atrapalham.
 
 ## O que o programa recebe {#what-the-program-gets}
@@ -97,12 +99,13 @@ As páginas na porta do jogo são enviadas por HTTP sem criptografia. Qualquer u
 
 | O quê | Limite |
 | --- | --- |
-| Conexões ao mesmo tempo | 256 no total, e `plugin-web-connections-per-address` de um mesmo endereço público |
-| Novas conexões com programas | 100 por segundo para todos os plugins juntos, depois das primeiras 64. Uma solicitação espera no máximo 10 segundos por uma |
+| Conexões ao mesmo tempo | 1.000 no total, e `plugin-web-connections-per-address` de um mesmo endereço público |
+| Novas conexões com programas | 100 por segundo para todos os plugins juntos, depois das primeiras 64. Uma solicitação espera no máximo 15 segundos por uma |
 | O cabeçalho de uma solicitação | 16 KiB, em até 10 segundos |
 | O começo de uma resposta | 2 minutos |
 | Silêncio em um fluxo de eventos ou WebSocket | 1 hora. Envie algo de vez em quando |
 | Um visitante que não recebe nada | 1 minuto |
+| Visitantes atrasados | 256 ao mesmo tempo com algo esperando há mais de um segundo. Quem está atrasado há mais tempo é cortado primeiro |
 | Memória para o que espera envio | 64 MiB para todas as páginas juntas, 16 MiB para um endereço público e 8 MiB para uma conexão |
 
 Se um visitante lê devagar, o programa precisa esperar, e um download grande ainda chega inteiro. No Windows, o Calcite não consegue fazer o programa esperar: um visitante que fica mais de 8 MiB para trás é desconectado. Lá, as páginas na porta do jogo também podem ter de esperar um tick, e com `plugin-web-bind` não.

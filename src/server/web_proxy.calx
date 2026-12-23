@@ -17,8 +17,9 @@
 /// - **A program that isn't there** for a moment, as while it starts, is tried again for a while. One
 ///   request at a time tries it, and the others wait for what comes of that, so many and no more.
 ///   Once it has been gone for longer they get their answer at once, till it's back.
-/// - **The limits** besides: how many connections, in all and from one address, how long and how
-///   large a request's head may be, and how long either side may be silent.
+/// - **The limits** besides: how many connections, in all and from one address, how many clients may be
+///   behind at once, how long and how large a request's head may be, and how long either side may be
+///   silent. Who comes when it's full is told so, on one of a few places more.
 /// - **A bug** met by one request ends that one's connections and nothing else: each step of a
 ///   connection is run apart from the rest. The supervisor has to outlive anything that comes here.
 /// - **Resource packs** come first, here too: a browser may ask for one on a connection it has.
@@ -38,9 +39,22 @@ import server.web_move.{Mover}
 import std.net.{Address, Conn, Event, Net, close_socket}
 import std.panic.{isolate_owned}
 
-/// The most client connections at once. Each may take two of the program's descriptors, of which a
-/// Linux service has 1024 unless it's told otherwise, and players need some.
-pub const MAX_PAIRS: usize = 256
+/// The most client connections at once.
+pub const MAX_PAIRS: usize = 1000
+/// How many files the process should be let have open for that many: each connection takes two, its
+/// client's and its program's, and a resource pack's a few more.
+pub const WANTED_FILES: u64 = 8192
+// How many of those the rest of the process needs, and the fewest connections there's always room for.
+const KEPT_FILES: u64 = 512
+const FEWEST: u64 = 16
+/// How many more there may be only to be told that it's full, and how long one's request may take.
+pub const MOST_EXTRA: usize = 32
+const EXTRA_NS: u64 = 2 * SECOND
+/// How many clients may be behind at once, with bytes that have waited for over `BEHIND_NS`. For each of
+/// them the system may hold about 1 MiB of its own on the way, which `BUDGET` knows nothing of. Whoever
+/// has been behind the longest is cut off first.
+pub const MOST_BEHIND: usize = 256
+const BEHIND_NS: u64 = SECOND
 
 /// The most bytes held for all connections together, for one address's and for one.
 pub const BUDGET: u64 = 67108864
@@ -61,7 +75,8 @@ const IDLE_NS: u64 = 60 * SECOND
 const SPARE_NS: u64 = 4 * SECOND
 /// How many connections to programs may be made at once, and how long till there may be another: 100 a
 /// second. A port stays taken for a minute at most, so they never take more than about 6000 of the 16
-/// to 28 thousand there are.
+/// to 28 thousand there are, besides those of streams that stay open. More at once would be made for
+/// requests that could soon have had another's.
 pub const NEW_BURST: u64 = 64
 pub const NEW_NS: u64 = 10000000
 // How many requests a program is to have in hand before another waits for one of their connections
@@ -70,8 +85,9 @@ pub const NEW_NS: u64 = 10000000
 const FEW: usize = 16
 const PATIENCE_NS: u64 = 50000000
 const IN_HAND_NS: u64 = SECOND
-// How long a request waits its turn for a connection.
-const TURN_NS: u64 = 10 * SECOND
+// How long a request waits its turn for a connection: `MAX_PAIRS` streams that all come back at once
+// have theirs in less.
+const TURN_NS: u64 = 15 * SECOND
 // How many connections that are done are kept for the next request, and how lately one must have been
 // used for a request that can't be sent again: the program may be about to close it.
 const MOST_SPARE: usize = 32
@@ -84,7 +100,7 @@ const QUIET_NS: u64 = 3600 * SECOND
 /// how many do at once. The program is tried again after a pause, which doubles from the first of
 /// these to the second. One that has kept a connection open for `UP_NS` is there, if it's slow.
 pub const RETRY_NS: u64 = 2 * SECOND
-pub const MAX_WAITING: usize = 64
+pub const MAX_WAITING: usize = 256
 const PAUSE_NS: u64 = 20000000
 pub const MOST_PAUSE_NS: u64 = 100000000
 const UP_NS: u64 = 100000000
@@ -101,6 +117,11 @@ pub const TOKEN: usize = 32
 
 const LINGER_MS: i64 = 5000
 const REFUSED_LINGER_MS: i64 = 1000
+
+/// How many connections there's room for where the process may have `files` open.
+pub fn room_for(files: u64) -> usize {
+    return usize.wrap((files.saturating_sub(KEPT_FILES) / 2).max(FEWEST).min(u64(MAX_PAIRS)))
+}
 
 // --- what there is to serve ----------------------------------------------------------------------
 
@@ -121,6 +142,9 @@ pub struct Table {
     /// opens one.
     pub away: String = String()
     pub away_page: String = String()
+    /// The same for one who comes when there are as many connections as there may be.
+    pub full: String = String()
+    pub full_page: String = String()
 }
 
 impl Table {
@@ -166,6 +190,8 @@ impl Table {
         w.string(self.secure_host.copy(), 32767)
         w.string(self.away.copy(), 32767)
         w.string(self.away_page.copy(), 32767)
+        w.string(self.full.copy(), 32767)
+        w.string(self.full_page.copy(), 32767)
         return w.into_bytes()
     }
 
@@ -192,6 +218,8 @@ impl Table {
         t.secure_host = try r.string(32767)
         t.away = try r.string(32767)
         t.away_page = try r.string(32767)
+        t.full = try r.string(32767)
+        t.full_page = try r.string(32767)
         return t
     }
 }
@@ -211,6 +239,8 @@ struct End {
     // When it was last seen with nothing waiting, or judged for its speed, and what had left then.
     judged: u64 = 0
     judged_gone: u64 = 0
+    // Since when something has waited for it all the time, 0 while nothing does.
+    behind: u64 = 0
 }
 
 impl End {
@@ -275,9 +305,11 @@ impl End {
         if self.socket >= 0 {
             self.moved = now
             self.judged = now
+            self.behind = 0
             return false
         }
         let waiting = self.waiting(net)
+        if waiting == 0 { self.behind = 0 } else if self.behind == 0 { self.behind = now }
         let gone = self.given.saturating_sub(waiting)
         if waiting == 0 or gone > self.gone { self.moved = now }
         self.gone = gone
@@ -326,6 +358,8 @@ struct Pair {
     begun: bool = false
     // Whether it has had a request before.
     known: bool = false
+    // Whether it came when it was full, and is here only to be told that.
+    extra: bool = false
     // What the client sent that hasn't been used, and how much of it is known not to end a head.
     inbox: List<u8> = List<u8>()
     looked: usize = 0
@@ -464,6 +498,11 @@ impl Pair {
         self.body = Body.new(r.length)
         self.keep = r.keep
         self.request = some(r.copy())
+        if self.extra {
+            self.client.send(net, away_answer(self.request, table.full, table.full_page, false))
+            self.end(net, REFUSED_LINGER_MS)
+            return false
+        }
         let reads = r.method == "GET" or r.method == "HEAD"
         if reads and self.body.done {
             if let pack = table.pack(r.target) {
@@ -774,7 +813,9 @@ impl Pair {
         let held = self.program.socket >= 0 or self.client.socket >= 0
         match self.stage {
             Stage.Head => {
-                if self.begun {
+                if self.extra and age > EXTRA_NS {
+                    self.end(net, REFUSED_LINGER_MS)
+                } else if self.begun {
                     if age > HEAD_NS { self.refuse(net, 408) }
                 } else if age > (if self.known { IDLE_NS } else { HEAD_NS }) {
                     self.end(net, REFUSED_LINGER_MS)
@@ -798,6 +839,11 @@ impl Pair {
             },
             _ => {},
         }
+    }
+
+    // Whether something waits on it, or for it, and it has to be looked at soon again.
+    fn waits(self, net: Net) -> bool {
+        return self.wants or self.client.socket >= 0 or self.program.socket >= 0 or self.client.waiting(net) > 0 or self.program.waiting(net) > 0
     }
 
     // How many bytes are held for it.
@@ -841,16 +887,22 @@ pub struct PageServer {
     pub table: Shared<Table>
     pairs: List<Pair?> = List<Pair?>()
     count: usize = 0
+    // How many of them are extra.
+    extras: usize = 0
+    /// The most there may be besides those, and how many clients may be behind at once.
+    pub most: usize
+    pub most_behind: usize = MOST_BEHIND
     // Whose each connection is, by its slot: the pair, and whether it's the client's.
     slots: List<(Conn, usize, bool)?> = List<(Conn, usize, bool)?>()
     mover: Mover
     /// Whether a connection can be taken out of the `Net` while there's no room for what comes.
     pub holds_back: bool
     allowance: Allowance = Allowance {}
-    // Those something came for since the last `step`, when all were last looked at, and whether
-    // anything waited to go then.
+    // Those something came for since the last `step`, when those something waits for were last looked
+    // at, and all of them, and whether anything waited to go then.
     touched: List<usize> = List<usize>()
     swept: u64 = 0
+    swept_all: u64 = 0
     busy: bool = false
     // Pipes from the server's main thread that haven't said whose they are, with what they've said
     // and since when; and the tokens they may say, each once, with where that client connects from.
@@ -881,10 +933,10 @@ pub struct PageServer {
 }
 
 impl PageServer {
-    pub fn new(net: Net) -> PageServer {
+    pub fn new(net: Net, most: usize = MAX_PAIRS) -> PageServer {
         let mover = Mover.new()
         let moves = mover.moves()
-        return PageServer { net: net, table: Shared(Table {}), mover: mover, holds_back: moves }
+        return PageServer { net: net, table: Shared(Table {}), mover: mover, holds_back: moves, most: most }
     }
 
     pub fn len(self) -> usize {
@@ -944,7 +996,8 @@ impl PageServer {
     /// The same for a connection of its own `Net`.
     pub fn take_conn(mut self, c: Conn, peer: Address, origin: i64, bytes: own List<u8>, now: u64) {
         let counted = if is_public(peer.ip) { origin } else { 0i64 }
-        if not self.has_room(counted, now) {
+        let extra = not self.has_room(counted, now)
+        if extra and self.extras >= MOST_EXTRA {
             self.net.write(c, own_answer(503, "Retry-After: 5\r\n", String(), false, false))
             self.net.close(c, REFUSED_LINGER_MS)
             return
@@ -960,7 +1013,8 @@ impl PageServer {
             }
         }
         if i == self.pairs.len() { self.pairs.push(none) }
-        self.pairs[i] = some(Pair { client: End.of(c, now), address: text, origin: counted, since: now, heard: now, body: Body.new(Length.Nothing), reply: Body.new(Length.Nothing) })
+        if extra { self.extras += 1 }
+        self.pairs[i] = some(Pair { client: End.of(c, now), address: text, origin: counted, extra: extra, since: now, heard: now, body: Body.new(Length.Nothing), reply: Body.new(Length.Nothing) })
         self.count += 1
         self.name(c, i, true)
         self.touched.push(i)
@@ -974,11 +1028,11 @@ impl PageServer {
         var from_it: usize = 0
         for pair in self.pairs {
             if let p = pair {
-                if p.origin == origin { from_it += 1 }
+                if p.origin == origin and not p.extra { from_it += 1 }
             }
         }
         if origin != 0 and most > 0 and from_it >= most and not self.let_go(some(origin), true, now) { return false }
-        return self.count < MAX_PAIRS or self.let_go(none, true, now) or self.let_go(none, false, now)
+        return self.count - self.extras < self.most or self.let_go(none, true, now) or self.let_go(none, false, now)
     }
 
     fn let_go(mut self, origin: i64?, idle: bool, now: u64) -> bool {
@@ -986,7 +1040,7 @@ impl PageServer {
         var since: u64 = 0
         for i in 0..self.pairs.len() {
             let p = self.pairs[i] else continue
-            if p.stage != Stage.Head or (idle and not p.idle(now)) { continue }
+            if p.extra or p.stage != Stage.Head or (idle and not p.idle(now)) { continue }
             if let o = origin {
                 if p.origin != o { continue }
             }
@@ -1017,16 +1071,9 @@ impl PageServer {
     // Runs one step of pair `i` apart from everything else.
     fn turn(mut self, i: usize, what: own What, now: u64) {
         var pair = self.pairs[i].take() else return
-        let most = self.table.value.downloads
-        if most > 0 and pair.origin != 0 and not self.table.value.packs.is_empty() {
-            var downloads: usize = 0
-            for other in self.pairs {
-                if let p = other {
-                    if p.feed != none and p.origin == pair.origin { downloads += 1 }
-                }
-            }
-            pair.may_download = downloads < most
-        }
+        // Only a request asks for a pack, one that comes now or one that has waited.
+        if not self.table.value.packs.is_empty() and (not pair.inbox.is_empty() or is_client(what)) { pair.may_download = self.may_download(pair.origin) }
+        let extra = pair.extra
         let (client, program) = (pair.client.conn, pair.program.conn)
         let (client_socket, program_socket) = (pair.client.socket, pair.program.socket)
         let step = if self.trap.is_empty() { run } else { run_trapped }
@@ -1060,6 +1107,7 @@ impl PageServer {
             err(_) => {
                 self.panics += 1
                 self.count -= 1
+                if extra { self.extras -= 1 }
                 for c in [client, program] {
                     if let had = c { self.net.abort(had) }
                 }
@@ -1068,6 +1116,22 @@ impl PageServer {
                 }
             },
         }
+    }
+
+    // Whether `origin` may download one more resource pack: a quarter of all connections may, and so many
+    // from one address.
+    fn may_download(self, origin: i64) -> bool {
+        let most = self.table.value.downloads
+        var all: usize = 0
+        var from_it: usize = 0
+        for pair in self.pairs {
+            if let p = pair {
+                if p.feed == none { continue }
+                all += 1
+                if p.origin == origin { from_it += 1 }
+            }
+        }
+        return all < (self.most / 4).max(1) and (origin == 0 or most == 0 or from_it < most)
     }
 
     // The program of `r` didn't answer: it's tried again after a pause.
@@ -1189,6 +1253,7 @@ impl PageServer {
         p.program.cut(self.net)
         if let f = p.feed.take() { f.stop() }
         self.count -= 1
+        if p.extra { self.extras -= 1 }
     }
 
     /// Takes in what a poll of its `Net` reported.
@@ -1272,14 +1337,17 @@ impl PageServer {
         let since = now.saturating_sub(self.swept)
         if since < SWEEP_NS or (not self.busy and since < REST_NS) { return }
         self.swept = now
+        let all = now.saturating_sub(self.swept_all) >= REST_NS
+        if all { self.swept_all = now }
         for i in 0..self.pairs.len() {
-            if self.pairs[i] == none { continue }
+            let soon = if let p = self.pairs[i] { all or p.waits(self.net) } else { false }
+            if not soon { continue }
             self.turn(i, What.Time, now)
             self.balance(i, now)
         }
         self.touched.clear()
         self.send_packs(now)
-        self.keep_to_budget()
+        self.keep_to_budget(now)
         let net = self.net
         for (c, _, at) in self.pipes {
             if now.saturating_sub(at) > PIPE_NS { net.abort(c) }
@@ -1399,10 +1467,12 @@ impl PageServer {
         }
     }
 
-    // Adds up what's held, and cuts off whoever holds the most till all of it fits.
-    fn keep_to_budget(mut self) {
+    // Adds up what's held, and cuts off whoever holds the most till all of it fits, and whoever has been
+    // behind the longest where too many are.
+    fn keep_to_budget(mut self, now: u64) {
         let net = self.net
         var sizes = List<(u64, i64, usize)>()
+        var behind = List<(u64, usize)>()
         var all: u64 = 0
         var busy = false
         for i in 0..self.pairs.len() {
@@ -1413,6 +1483,7 @@ impl PageServer {
                 continue
             }
             let n = p.holds(net)
+            if p.client.behind != 0 and now.saturating_sub(p.client.behind) > BEHIND_NS { behind.push((p.client.behind, i)) }
             if p.client.waiting(net) > 0 or p.program.waiting(net) > 0 { busy = true }
             if n == 0 { continue }
             all += n
@@ -1433,6 +1504,10 @@ impl PageServer {
             if origin != 0 { by_address.insert(origin, its - n) }
         }
         self.held = all
+        if behind.len() > self.most_behind {
+            behind.sort()
+            for (_, i) in behind[..behind.len() - self.most_behind] { self.cut(i) }
+        }
     }
 
     /// Ends every connection.
@@ -1444,6 +1519,17 @@ impl PageServer {
         self.pipes.clear()
         self.expected.clear()
     }
+}
+
+fn is_client(what: What) -> bool {
+    return if let What.Client(_) = what { true } else { false }
+}
+
+@test
+fn there_is_room_for_as_many_as_the_system_lets_be_open() {
+    assert(room_for(WANTED_FILES) == MAX_PAIRS and room_for(u64.MAX) == MAX_PAIRS)
+    // What a Linux service has unless it's told otherwise, and what macOS gives a program.
+    assert(room_for(1024) == 256 and room_for(256) == 16 and room_for(0) == 16)
 }
 
 // `run` for the tests, which has a request for `/panic` meet a bug.

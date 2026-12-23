@@ -59,6 +59,8 @@ Eksempelet trenger rettighetene `commands` og `web`. Med `require-trusted-plugin
 
 Svarer ingenting på adressen, prøver Calcite på nytt i 2 sekunder. Etter det får besøkende en 503 og en linje om at siden ikke er oppe ennå. En nettleser som åpner en side, får i stedet en liten side som sier det samme og prøver igjen av seg selv. En plugin kan altså sette ruten før programmet er klart, og ingen merker en rask omstart. Bare forespørsler som ikke endrer noe, sendes to ganger: `GET`, `HEAD` og `OPTIONS` uten innhold.
 
+Det samme gjelder en besøkende som kommer når det er så mange tilkoblinger som det kan være. En `EventSource` på en side gir opp for godt når den får en 503, så la siden åpne en ny etter noen sekunder.
+
 [Resource packs](resource-packs.md) er på samme port og går først. De hentes med SHA-1-en sin, så de kommer ikke i veien.
 
 ## Hva programmet får {#what-the-program-gets}
@@ -97,12 +99,13 @@ Sider på porten til spillet sendes over HTTP uten kryptering. Alle på veien ka
 
 | Hva | Grense |
 | --- | --- |
-| Tilkoblinger samtidig | 256 til sammen, og `plugin-web-connections-per-address` fra én offentlig adresse |
-| Nye tilkoblinger til programmer | 100 i sekundet for alle plugins til sammen, etter de første 64. En forespørsel venter høyst 10 sekunder på en |
+| Tilkoblinger samtidig | 1000 til sammen, og `plugin-web-connections-per-address` fra én offentlig adresse |
+| Nye tilkoblinger til programmer | 100 i sekundet for alle plugins til sammen, etter de første 64. En forespørsel venter høyst 15 sekunder på en |
 | Hodet i en forespørsel | 16 KiB, innen 10 sekunder |
 | Starten på et svar | 2 minutter |
 | Stillhet i en hendelsesstrøm eller en WebSocket | 1 time. Send noe innimellom |
 | En besøkende som ikke tar imot noe | 1 minutt |
+| Besøkende som henger etter | 256 samtidig med noe som har ventet i over et sekund. Den som har hengt etter lengst, kuttes først |
 | Minne til det som venter på å bli sendt | 64 MiB for alle sidene til sammen, 16 MiB for én offentlig adresse og 8 MiB for én tilkobling |
 
 Leser en besøkende sakte, må programmet vente, og en stor nedlasting kommer likevel hel fram. På Windows kan ikke Calcite få programmet til å vente. Der blir en besøkende som havner mer enn 8 MiB bakpå, koblet fra. Sider på porten til spillet kan der også måtte vente på en tick, noe de slipper med `plugin-web-bind`.
