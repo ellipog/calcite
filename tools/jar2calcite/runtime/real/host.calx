@@ -1,8 +1,9 @@
 module jrt.host
 
-import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, ServerCtx, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
-import calcite.kit.{IoResult, Request, arg_spec, command_spec, to_bytes}
+import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
+import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
@@ -66,6 +67,8 @@ pub struct Host {
     answers_console: bool = false
     /// A player who's leaving, whom the plugin still finds online.
     leaving: Uuid? = none
+    /// Whether the server is stopping.
+    pub stopping: bool = false
     /// The block a player is placing, which isn't in the world yet, and Bukkit says it is.
     placing: (String, (i32, i32, i32), String)? = none
     /// How often it has done something, so no two random numbers of one tick are the same.
@@ -75,6 +78,18 @@ pub struct Host {
     /// Who has the plugin's own permissions.
     nodes: Map<String, u32> = Map()
     going: List<Going> = []
+    /// The virtual objects the library made, by its names for them, and how many calls there have been.
+    huds: Map<String, u64> = Map()
+    calls: i64 = 0
+    /// The lists and settings this call has changed, which the server does once it.s over.
+    lists: Map<u32, List<Tag>> = Map()
+    set_to: Map<String, Tag> = Map()
+    /// What attachments say of players who weren't here yet.
+    owed: List<(Uuid, List<(String, bool)>)> = []
+    /// The commands the server has of the plugin's, each with its handles.
+    offered: List<(CommandSpec, List<u64>)> = []
+    /// The console's commands it asked for, until they run.
+    own_lines: List<String> = []
     /// What came of each request, by its number. One that never started has a number below zero.
     answers: Map<i64, HttpResult> = Map()
     never_started: i64 = 0
@@ -94,6 +109,9 @@ impl Host {
     /// Starts a call from the server, whose token is `token`.
     pub fn begin(mut self, token: u64, loading: bool) {
         self.token = token
+        self.calls += 1
+        self.lists.clear()
+        self.set_to.clear()
         self.loading = loading
         self.answers_console = false
         self.leaving = none
@@ -189,6 +207,159 @@ impl Host {
 
     pub fn uuid_of(self, p: Player) -> Uuid? {
         return if let ok(id) = self.ctx().player_uuid(p) { some(ours(id)) } else { none }
+    }
+
+    /// The name of the player with this handle, who may be only logging in.
+    pub fn name_with(self, raw: u64) -> String? {
+        return if let ok(name) = self.ctx().player_name(Player { raw: raw }) { some(name) } else { none }
+    }
+
+    /// Which call from the server this is, so what was read in another is read again.
+    pub fn call_number(self) -> i64 {
+        return self.calls
+    }
+
+    /// The world's scoreboard as the game saves it.
+    pub fn board_read(self) -> Tag {
+        let ok(bytes) = self.ctx().scoreboard_read() else return Tag.End
+        return if let ok(tag) = from_bytes(bytes) { tag } else { Tag.End }
+    }
+
+    /// Makes one change on it, as `scoreboard_change` takes them.
+    pub fn board_change(mut self, change: Tag) {
+        let code = abi.scoreboard_change(self.token, to_bytes(Tag.List([change.copy()])))
+        _ = self.did("the scoreboard", code)
+    }
+
+    /// One of the lists of who may do what, as `access_read` gives them, with what this call has changed.
+    pub fn access_list(self, list: u32) -> List<Tag> {
+        if let known = self.lists.find(list) {
+            return known.copy()
+        }
+        let ok(bytes) = self.ctx().access_read(list) else return []
+        let ok(tag) = from_bytes(bytes) else return []
+        return if let List(all) = tag { all.copy() } else { [] }
+    }
+
+    pub fn access_change(mut self, list: u32, entry: Tag, add: bool) {
+        let code = abi.access_change(self.token, list, to_bytes(entry), add)
+        if self.did("one of the server's lists", code) {
+            let next = changed(self.access_list(list), entry, add)
+            self.lists.insert(list, next)
+        }
+    }
+
+    /// The server's settings by their names in `server.properties`, as `server_settings` gives them, with
+    /// what this call has changed.
+    pub fn settings(self) -> Tag {
+        let ok(bytes) = self.ctx().server_settings() else return Tag.End
+        let ok(tag) = from_bytes(bytes) else return Tag.End
+        let Compound(m) = tag else return Tag.End
+        var out = m.copy()
+        for (name, to) in self.set_to {
+            out.insert(name.copy(), to.copy())
+        }
+        return Tag.Compound(out)
+    }
+
+    pub fn set_setting(mut self, name: str, to: Tag) {
+        let code = abi.server_set_setting(self.token, name, to_bytes(to))
+        if self.did("the setting {name}", code) {
+            self.set_to.insert(String(name), to.copy())
+        }
+    }
+
+    /// The world's age in ticks.
+    pub fn current_tick(self) -> i64 {
+        return if let ok(now) = self.ctx().server_tick() { now } else { 0 }
+    }
+
+    /// Makes one of the server's virtual boss bars, sidebars, teams or lists, by a name of the library's
+    /// own, or changes it, or takes it away for `none`.
+    pub fn hud(mut self, key: String, spec: Tag?) {
+        let had = self.huds.get(key)
+        let to = spec else {
+            if let raw = had {
+                _ = abi.virtual_destroy(self.token, raw)
+                _ = self.huds.remove(key)
+            }
+            return
+        }
+        if let raw = had {
+            let code = abi.virtual_update(self.token, raw, to_bytes(to))
+            _ = self.did("changing what's shown", code)
+            return
+        }
+        let kind = if key.starts_with("bar ") { VIRTUAL_KIND_BOSS_BAR } else if key.starts_with("tab ") { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
+        var raw: u64 = 0
+        let code = abi.virtual_create(self.token, kind, to_bytes(to), mut raw)
+        if self.did("something to show", code) {
+            self.huds.insert(key.copy(), raw)
+        }
+    }
+
+    /// Shows a player one of those, or hides it from them.
+    pub fn hud_show(mut self, key: String, who: Uuid, on: bool) {
+        let raw = self.huds.get(key) else return
+        let p = self.here(who) else return
+        let code = if on { abi.virtual_show(self.token, raw, p.raw) } else { abi.virtual_hide(self.token, raw, p.raw) }
+        _ = self.did("showing something", code)
+    }
+
+    /// Opens a channel for plugin messages, or lets go of it.
+    pub fn open_channel(mut self, name: String, on: bool) {
+        let code = if on { abi.channel_open(self.token, name) } else { abi.channel_close(self.token, name) }
+        _ = self.did("the channel {name}", code)
+    }
+
+    /// Sends a player's client a message on a channel, if it has it.
+    pub fn send_payload(mut self, who: Uuid, channel: String, bytes: List<u8>) {
+        let p = self.here(who) else return
+        let code = abi.player_send_payload(self.token, p.raw, channel, bytes)
+        _ = self.did("a message on {channel}", code)
+    }
+
+    // What the server knows of a player's connection.
+    fn connection_of(self, who: Uuid) -> Tag {
+        let p = self.player(who) else return Tag.End
+        let ok(connection) = self.ctx().player_connection(p) else return Tag.End
+        let ok(bytes) = self.ctx().connection_info(connection) else return Tag.End
+        return if let ok(tag) = from_bytes(bytes) { tag } else { Tag.End }
+    }
+
+    /// One of the options a player's client has, as `connection_info` names them.
+    pub fn client_option(self, who: Uuid, name: str) -> Tag {
+        return member(member(self.connection_of(who), "options"), name)
+    }
+
+    /// The channels a player's client says it has.
+    pub fn channels_of(self, who: Uuid) -> List<String> {
+        let List(all) = member(self.connection_of(who), "channels") else return []
+        var out: List<String> = []
+        for t in all {
+            if let name = t.as_str() { out.push(name) }
+        }
+        return out
+    }
+
+    /// Disconnects a player, with why as a component's JSON, once this call is over.
+    pub fn kick(mut self, who: Uuid, json: String) {
+        let p = self.here(who) else return
+        let code = abi.player_kick(self.token, p.raw, component_bytes(json))
+        _ = self.did("a kick", code)
+    }
+
+    /// Where a connection says it connected, with the port, and the address it's from.
+    pub fn connection_with(self, raw: u64) -> (String, String) {
+        var out = (String(), String())
+        let ok(bytes) = self.ctx().connection_info(Connection { raw: raw }) else return out
+        let ok(tag) = from_bytes(bytes) else return out
+        let host = member(tag, "host").as_str() ?? ""
+        if not host.is_empty() {
+            out.0 = "{host}:{member(tag, "port").as_int() ?? 0}"
+        }
+        out.1 = member(tag, "peer_ip").as_str() ?? ""
+        return out
     }
 
     pub fn uuid_of_entity(self, raw: u64) -> Uuid? {
@@ -426,6 +597,9 @@ impl Host {
     }
 
     pub fn max_players(self) -> i32 {
+        if let to = self.set_to.find("max-players") {
+            return i32.wrap(to.as_int() ?? 20)
+        }
         return if let ok(n) = self.ctx().server_max_players() { n } else { 20 }
     }
 
@@ -454,6 +628,19 @@ impl Host {
     pub fn find_player(self, name: String) -> Uuid? {
         let ok(p) = self.ctx().player_by_name(name) else return none
         return self.uuid_of(p)
+    }
+
+    /// Everybody with saved data here, and when they were last saved.
+    pub fn known_players(self) -> List<(Uuid, i64)> {
+        let ok(bytes) = self.ctx().players_known() else return []
+        let ok(tag) = from_bytes(bytes) else return []
+        let List(all) = tag else return []
+        var out: List<(Uuid, i64)> = []
+        for t in all {
+            let id = uuid_in(member(t, "uuid").as_str() ?? "") else continue
+            out.push((id, member(t, "seen").as_int() ?? 0))
+        }
+        return out
     }
 
     pub fn has_played(self, who: Uuid) -> bool {
@@ -542,7 +729,16 @@ impl Host {
 
     // Permissions.
 
+    // Whether this call put them on the operators' list or took them off, which the server does after it.
+    fn made_op(self, who: Uuid) -> bool? {
+        let now = self.lists.find(OPERATORS) else return none
+        return some(now.any(|e| whose(e) == who.text()))
+    }
+
     pub fn is_op(self, who: Uuid) -> bool {
+        if let now = self.made_op(who) {
+            return now
+        }
         return if let ok(level) = self.ctx().player_op_level(theirs(who)) { level > 0 } else { false }
     }
 
@@ -561,10 +757,44 @@ impl Host {
         }
     }
 
+    /// Tells the server what it's owed of players who have come since. Once a tick.
+    pub fn tell_owed(mut self) {
+        for (who, nodes) in self.owed.copy() {
+            if self.here(who) != none {
+                self.set_permissions(who, nodes)
+            }
+        }
+    }
+
+    /// Tells the server what the plugin's attachments give and take from a player. One who's still
+    /// logging in gets them once they're here.
+    pub fn set_permissions(mut self, who: Uuid, nodes: List<(String, bool)>) {
+        self.owed.retain(|o| o.0 != who)
+        var m = LinkedMap<String, Tag>()
+        for (name, has) in nodes {
+            // One the server can't have is the plugin's own business.
+            if name.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.') and not name.is_empty() and name.len() <= 128 and not name.starts_with(".") and not name.ends_with(".") and not name.contains("..") {
+                m.insert(name.copy(), Tag.Byte(if has { 1 } else { 0 }))
+            }
+        }
+        let bytes = to_bytes(Tag.Compound(m))
+        if let p = self.here(who) {
+            let code = abi.player_set_permissions(self.token, p.raw, bytes)
+            if code != STATUS_WRONG_SCOPE {
+                _ = self.did("a player's permissions", code)
+                return
+            }
+        }
+        self.owed.push((who, nodes.copy()))
+    }
+
     pub fn has_permission(self, who: Uuid, node: String) -> bool {
         let p = self.here(who) else return false
         // Bukkit gives a permission nobody has heard of to operators.
         let default = self.nodes.get(node) ?? PERMISSION_DEFAULT_OP_LEVEL_1
+        if default == PERMISSION_DEFAULT_OP_LEVEL_1 and self.made_op(who) == some(true) {
+            return true
+        }
         return abi.permission_check_default(self.token, p.raw, node, default) == 1
     }
 
@@ -743,7 +973,29 @@ impl Host {
 
     // Commands.
 
-    pub fn add_command(mut self, spec: CommandSpec) {
+    /// Gives the server the commands it hasn't got, and takes back those the plugin hasn't any more.
+    pub fn offer_commands(mut self, all: List<CommandSpec>) {
+        var kept: List<(CommandSpec, List<u64>)> = []
+        while let (spec, handles) = self.offered.pop() {
+            if all.contains(spec) {
+                kept.push((spec, handles))
+                continue
+            }
+            for h in handles {
+                let code = abi.command_remove(self.token, h)
+                _ = self.did("taking back the command /{spec.name}", code)
+            }
+        }
+        for spec in all {
+            if not kept.any(|k| k.0 == spec) {
+                let handles = self.add_command(spec)
+                kept.push((spec.copy(), handles))
+            }
+        }
+        self.offered = kept
+    }
+
+    fn add_command(mut self, spec: CommandSpec) -> List<u64> {
         // The server hides a command from a player without its one permission, as Paper does. One with
         // several to choose from is checked as it runs. A name vanilla has is the plugin's then.
         var needed = String()
@@ -766,16 +1018,28 @@ impl Host {
         }
         var names: List<String> = [spec.name.copy()]
         names.extend(spec.aliases)
+        var handles: List<u64> = []
         for name in names {
             let args: List<Tag> = [arg_spec("args", "greedy_string", LinkedMap<String, Tag>(), true)]
             var handle: u64 = 0
-            var made = abi.command_register(self.token, command_spec([name.copy()], args, 0, needed, "global", replace: true, namespace: owner), mut handle)
+            var made = self.register(command_spec([name.copy()], args, 0, needed, "global", replace: true, namespace: owner), mut handle)
             if made < 0 and not needed.is_empty() {
                 // A permission whose name Calcite can't take.
-                made = abi.command_register(self.token, command_spec([name.copy()], args, 0, "", "global", replace: true, namespace: owner), mut handle)
+                made = self.register(command_spec([name.copy()], args, 0, "", "global", replace: true, namespace: owner), mut handle)
             }
-            _ = self.did("the command /{name}", made)
+            if made < 0 and not owner.is_empty() {
+                // A name before it that isn't the plugin's own, which only its own ID can stand in for.
+                made = self.register(command_spec([name.copy()], args, 0, needed, "global", replace: true), mut handle)
+            }
+            if self.did("the command /{name}", made) {
+                handles.push(handle)
+            }
         }
+        return handles
+    }
+
+    fn register(self, spec: List<u8>, handle: mut u64) -> i32 {
+        return if self.loading { abi.command_register(self.token, spec, mut handle) } else { abi.command_add(self.token, spec, mut handle) }
     }
 
     /// A command's name as it was typed, with what Bukkit has before it: the plugin's name, where the
@@ -791,12 +1055,41 @@ impl Host {
 
     pub fn run_console(mut self, line: String) -> bool {
         let code = abi.command_run_console(self.token, line)
-        return self.did("a console command", code)
+        if not self.did("a console command", code) {
+            return false
+        }
+        self.own_lines.push(line.copy())
+        return true
+    }
+
+    /// Whether the console's command `line` is one the plugin asked for itself, which Bukkit tells
+    /// nobody of.
+    pub fn is_own_line(mut self, line: String) -> bool {
+        let at = self.own_lines.position(|l| l == line) else return false
+        _ = self.own_lines.remove(at)
+        return true
+    }
+
+    pub fn run_as(mut self, who: Uuid, line: String) -> bool {
+        let p = self.here(who) else return false
+        let code = abi.player_run_command(self.token, p.raw, line)
+        return self.did("a player's command", code)
     }
 }
 
 fn ours(id: ServerUuid) -> Uuid {
     return Uuid { most: i64.wrap(id.most), least: i64.wrap(id.least) }
+}
+
+// The UUID in the text the server writes one as.
+fn uuid_in(text: String) -> Uuid? {
+    let digits = text.replace("-", "")
+    if digits.len() != 32 {
+        return none
+    }
+    let most = u64.parse_radix(digits[..16], 16) else return none
+    let least = u64.parse_radix(digits[16..], 16) else return none
+    return some(Uuid { most: i64.wrap(most), least: i64.wrap(least) })
 }
 
 fn theirs(id: Uuid) -> ServerUuid {
@@ -827,4 +1120,14 @@ fn answer_of(r: IoResult) -> HttpResult {
     } else {
         HttpFailure.Failed(why)
     })
+}
+
+// What a compound has under a name.
+fn member(tag: Tag, name: str) -> Tag {
+    if let Compound(m) = tag {
+        if let t = m.find(name) {
+            return t.copy()
+        }
+    }
+    return Tag.End
 }

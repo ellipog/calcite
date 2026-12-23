@@ -1,0 +1,188 @@
+module jrt.ping_events
+
+import std.bytes
+import jrt.addresses.{address_of}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_ICON_CACHE, EXCEPTION, ILLEGAL_STATE_EXCEPTION, LISTED_PLAYER_INFO, NO_SUCH_ELEMENT_EXCEPTION, PAPER_SERVER_LIST_PING_EVENT, PING_ITERATOR}
+import jrt.events.{new_event}
+import jrt.files.{file_path, read_path}
+import jrt.game.{component, json_of, listed, need, set_listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{everyone}
+import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
+import std.nbt.{Tag}
+
+// The server list: what a client that asks is told.
+
+
+const ADDRESS: usize = 2
+const MOTD: usize = 3
+const VERSION: usize = 4
+const ICON: usize = 5
+const LISTED: usize = 6
+
+const ONLINE: usize = 2
+const MOST: usize = 3
+const PROTOCOL: usize = 4
+const HIDES: usize = 5
+const ICON_SET: usize = 6
+
+//@on status_ping org/bukkit/event/server/ServerListPingEvent com/destroystokyo/paper/event/server/PaperServerListPingEvent
+pub fn pinged(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let (host, address) = vm.host.connection_with(u64.wrap(e.long("connection") ?? 0))
+    let name = vm.new_text(host)
+    let event = new_event(mut vm, PAPER_SERVER_LIST_PING_EVENT, name)
+    let from = address_of(mut vm, address)
+    vm.put_r(event, ADDRESS, from)
+    let motd = component(mut vm, some(e.json("motd") ?? "\"\""))
+    vm.put_r(event, MOTD, motd)
+    let version = e.text("version_name") ?? ""
+    let shown = vm.new_text(version.copy())
+    vm.put_r(event, VERSION, shown)
+    let names = e.texts("sample")
+    let all = listed_players(mut vm, names)
+    vm.put_r(event, LISTED, all)
+    let numbers = [(ONLINE, "online"), (MOST, "max_players"), (PROTOCOL, "protocol")]
+    for (at, field) in numbers {
+        vm.put_i(event, at, e.int(field) ?? 0)
+    }
+    vm.put_i(event, HIDES, if e.flag("hide_players") { 1 } else { 0 })
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    if vm.peek_r(event, MOTD) != motd {
+        let json = if let ok(j) = json_of(vm, vm.peek_r(event, MOTD)) { j } else { none }
+        reply.set_json("motd", some(json ?? "\"\""))
+    }
+    for (at, field) in numbers {
+        if vm.peek_i(event, at) != (e.int(field) ?? 0) {
+            reply.set(field, Tag.Int(vm.peek_i(event, at)))
+        }
+    }
+    let version_now = text_or(vm, vm.peek_r(event, VERSION), "")
+    if version_now != version {
+        reply.set("version_name", Tag.String(version_now))
+    }
+    let left = listed(vm, vm.peek_r(event, LISTED)).filter(|p| p != NULL).map(|p| text_or(vm, vm.peek_r(p, 0), ""))
+    if left != names {
+        reply.set("sample", Tag.List(left.map(|n| Tag.String(n.copy()))))
+    }
+    let hides = vm.peek_i(event, HIDES) != 0
+    if hides != e.flag("hide_players") {
+        reply.set("hide_players", Tag.Byte(if hides { 1 } else { 0 }))
+    }
+    if vm.peek_i(event, ICON_SET) != 0 {
+        let icon = vm.peek_r(event, ICON)
+        reply.set("icon", Tag.String(if icon == NULL { "" } else { text_or(vm, vm.peek_r(icon, 0), "") }))
+    }
+}
+
+// Those the server would list, each with their UUID where they're here.
+fn listed_players(vm: mut Vm, names: List<String>) -> Ref {
+    var out: List<Ref> = []
+    let here = vm.host.online_players()
+    for name in names {
+        let info = vm.new_object(LISTED_PLAYER_INFO)
+        let held = vm.new_text(name.copy())
+        vm.put_r(info, 0, held)
+        let id = if let at = here.position(|p| vm.host.player_name(p) == some(name.copy())) { new_uuid(mut vm, here[at]) } else { new_uuid(mut vm, Uuid { most: 0, least: 0 }) }
+        vm.put_r(info, 1, id)
+        out.push(info)
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/event/server/ServerListPingEvent.setServerIcon(Lorg/bukkit/util/CachedServerIcon;)V
+pub fn set_icon(vm: mut Vm, this: Ref, icon: Ref) ! Thrown {
+    try vm.set_r(this, ICON, icon)
+    vm.put_i(this, ICON_SET, 1)
+}
+
+// Everyone who's here, and taking one out takes them off the list and the count.
+
+//@ org/bukkit/event/server/ServerListPingEvent.iterator()Ljava/util/Iterator;
+pub fn players_here(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let here = everyone(mut vm)
+    let all = vm.new_list(here)
+    let o = vm.new_object(PING_ITERATOR)
+    vm.put_r(o, 0, this)
+    vm.put_r(o, 1, all)
+    return o
+}
+
+//@ calcite/PingIterator.hasNext()Z
+pub fn has_next(vm: Vm, this: Ref) -> bool {
+    return usize.wrap(vm.peek_i(this, 0)) < listed(vm, vm.peek_r(this, 1)).len()
+}
+
+//@ calcite/PingIterator.next()Ljava/lang/Object;
+pub fn next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, vm.peek_r(this, 1))
+    let at = vm.peek_i(this, 0)
+    if usize.wrap(at) >= all.len() {
+        fail Thrown.Ex(vm.new_object(NO_SUCH_ELEMENT_EXCEPTION))
+    }
+    vm.put_i(this, 0, at + 1)
+    vm.put_i(this, 1, 1)
+    return all[usize.wrap(at)]
+}
+
+//@ calcite/PingIterator.remove()V
+pub fn remove(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_i(this, 1) == 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_STATE_EXCEPTION))
+    }
+    vm.put_i(this, 1, 0)
+    let event = vm.peek_r(this, 0)
+    let gone = listed(vm, vm.peek_r(this, 1))[usize.wrap(vm.peek_i(this, 0) - 1)]
+    let online = vm.peek_i(event, ONLINE)
+    vm.put_i(event, ONLINE, online - 1)
+    let list = vm.peek_r(event, LISTED)
+    let left = listed(vm, list).filter(|p| not is_of(vm, p, gone))
+    set_listed(mut vm, list, left)
+}
+
+fn is_of(vm: Vm, info: Ref, player: Ref) -> bool {
+    let id = if info == NULL { NULL } else { vm.peek_r(info, 1) }
+    return id != NULL and vm.peek_l(id, 0) == vm.peek_l(player, 0) and vm.peek_l(id, 1) == vm.peek_l(player, 1)
+}
+
+// Icons.
+
+//@ org/bukkit/Server.loadServerIcon(Ljava/io/File;)Lorg/bukkit/util/CachedServerIcon;
+pub fn load_icon(vm: mut Vm, _this: Ref, file: Ref) -> Ref ! Thrown {
+    try need(mut vm, file, "file cannot be null")
+    let path = try file_path(vm, file)
+    let data = try read_path(mut vm, path)
+    // A PNG starts with eight bytes of its own, and has its width and height in its first chunk.
+    if data.len() < 24 or data[..8] != [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] {
+        fail vm.raise(EXCEPTION, "{path} is not a PNG image")
+    }
+    if data[16..24] != [0, 0, 0, 64, 0, 0, 0, 64] {
+        fail vm.raise(EXCEPTION, "A server icon has to be 64 by 64 pixels")
+    }
+    let o = vm.new_object(CRAFT_ICON_CACHE)
+    let text = vm.new_text(bytes.base64(data))
+    vm.put_r(o, 0, text)
+    return o
+}
+
+//@ org/bukkit/util/CachedServerIcon.getData()Ljava/lang/String;
+pub fn icon_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try vm.text(try vm.get_r(this, 0))
+    return vm.new_text("data:image/png;base64,{text}")
+}
+
+//@ org/bukkit/util/CachedServerIcon.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, 0)) == NULL
+}
+
+fn text_or(vm: Vm, o: Ref, other: str) -> String {
+    return if let ok(t) = vm.text(o) { t } else { String(other) }
+}

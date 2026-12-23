@@ -385,7 +385,7 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String) and `peer_port` (Int).
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.21, `channels` (List of String), the custom payload channels the client announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -583,5 +583,61 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+
+Returns 0 on success.
+
+## channel_open
+
+Opens a custom payload channel in play, at any time, once the call is over. Unlike one from `channel_register`, any number of plugins can have it open. Clients are told of it in `minecraft:register`, those in the game now and those who join, and what they send on it fires `client_payload`. A plugin that's disabled or reloaded lets go of its channels. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and Velocity's.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.21 | global, server | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `channel` | `str` | The channel's ID. |
+
+Returns 0 on success.
+
+## channel_close
+
+Lets go of a channel the plugin opened with `channel_open`. Clients are told once no plugin has it open. One it hasn't open changes nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.21 | global, server | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `channel` | `str` | The channel's ID. |
+
+Returns 0 on success.
+
+## player_send_payload
+
+Sends a player a custom payload on a channel the plugin opened with `channel_open`, once the call is over. It's dropped if the client hasn't announced the channel, as `connection_info` says, or the plugin hasn't it open by then.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.21 | region, global, server | `modded_clients` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `channel` | `str` | The channel's ID. |
+| `payload` | `bytes` | The payload, up to 1 MiB. |
 
 Returns 0 on success.

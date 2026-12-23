@@ -91,7 +91,7 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_show_experience(player, level, progress)` | Shows another level and bar in that player's client alone, such as a countdown. Their experience doesn't change. It stays until their real experience is next sent. Show what `player_experience` reads to put it back. | `bad_argument` for a negative level or a progress outside 0 to 1. |
 | `player_merchant_reset(player)` | Draws new offers for the villager whose trading menu the player has open, as vanilla draws a villager's first offers for its profession and level, and shows them to the player with their prices. Applied once the call returns, if the menu is still open. Needs `world_write`. Which villagers may be reset is up to the plugin: read `player_merchant` first. | `not_found` when no trading menu is open. `bad_argument` for a wandering trader's. |
 | `player_set_abilities(player, abilities)` | Changes the abilities and sends them to the client. Needs `player_admin`. | `bad_argument` for flags above 15, flying without may fly, or a speed outside 0 to 1. |
-| `player_kick(player, reason)` | Disconnects the player with a reason. | `unsupported`. |
+| `player_kick(player, reason)` | Disconnects the player with a reason, as `/kick` does. `"player_kick"` fires once the call is over, and can change the reason or keep the player. | `denied` in a handler of that event. |
 | `player_transfer(player, server, port)` | Sends the player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `"player_transfer"` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `"player_transfer"` handler. Needs `player_admin`. | `bad_argument` for an empty `server` or one over 32767 bytes, or a port outside 1 to 65535. `denied` in a `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_connection(player)` | The player's connection, for [custom payloads and raw packets](raw-packets.md). In `player_login` and `configuration_start` handlers, also the player the event is about, who isn't online yet. | `stale_handle` for a player who isn't online or is leaving. |
 | `connection_player(connection)` | The reverse, on the network thread: the player on the connection the current call is about, such as who sent a custom payload. | `wrong_phase` outside a net call, or before the connection is in play. |
@@ -100,7 +100,6 @@ A handle for a player who is offline but has been seen before works only with `p
 
 A teleport fires `"player_teleport"` with its `cause`: a command, an ender pearl, a chorus fruit, a portal or a plugin.
 
-Not in the host yet: `player_kick`. It returns `unsupported`.
 
 ## Player bans
 
@@ -159,6 +158,33 @@ These work in a region or the global instance, on any online player.
 | `player_clear_op_level(player)` | Removes the plugin's operator level, back to the player's saved one. Needs `session_op`. | `stale_handle`. |
 
 `session_op` is granted when the manifest asks for it, unless the operator denies it. With `require-trusted-plugins=true` it needs a `grant` in `plugins/capabilities.toml`, even for a plugin in `trusted-plugins`. See [capabilities](capabilities-and-budgets.md#capabilities).
+
+## The scoreboard, the lists and the settings
+
+These need an API 1.21 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `scoreboard_read()` | The world's scoreboard as the NBT the game saves: `Objectives`, `PlayerScores`, `DisplaySlots` and `Teams`. Only for a plugin with `whole_world`. | `wrong_phase` for others. |
+| `scoreboard_change(changes)` | Makes a list of changes in order, without a word in chat. Each is a compound with an `op` from the table below. Needs `world_write`. | `bad_layout` for anything but a list of compounds. |
+| `access_read(list)` | The operators, the whitelist, the player bans or the IP bans, by `AccessList`. Needs `moderation`. | `bad_argument` for another list. |
+| `access_change(list, entry, add)` | Adds an entry, over one that's there, or takes it off, and saves the list. `uuid`, or `ip`, says whose it is. Nobody's told or disconnected. Needs `moderation`. | `bad_argument` without a valid `uuid` or `ip`. |
+| `server_settings()` | The settings the server runs with now, by their names in `server.properties`. | |
+| `server_set_setting(name, value)` | Changes a setting and writes it to `server.properties`. Needs `console`. | `not_found` for one that needs a restart. `bad_argument` for a value it can't have. |
+
+What isn't in a change stays as it is, and an objective or a team that isn't there is made. An empty compound takes a `format` or a score's `display_name` away.
+
+| `op` | Fields |
+| --- | --- |
+| `objective` | `name`, `criteria` for a new one, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, such as `sidebar`, and `objective`, empty to show none |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, and `locked` 0 to unlock a trigger |
+| `reset` | `holder`, and `objective`, empty for all of them |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` from 0 to 15 or -1 for none, `friendly_fire`, `see_friendly_invisibles`, and `name_tags`, `death_messages` and `collision` as the game numbers them, 0 for always and 1 for never |
+| `remove_team` | `name` |
+| `join` | `holder`, and the team's `name` |
+| `leave` | `holder` |
 
 ## Titles, food and books
 

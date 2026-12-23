@@ -85,3 +85,22 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | 没有任何插件注册它时谁拥有它。 |
 
 是则返回 1，否则返回 0。
+
+## player_set_permissions
+
+像 Bukkit 的附件一样，给予或收回玩家的权限，不受其等级、默认值和权限提供者的影响。所给的权限就是插件从此对该玩家的全部设定：空的复合标签会撤回之前的设定。多个插件设定同一权限时，以最后调用的为准。在玩家离开、插件被禁用或重新加载之前有效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.21 | region, global, server | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `nodes` | `bytes` | 一个 NBT 复合标签，每个权限一个字节，最多 4096 个：玩家拥有则为 1，否则为 0。 |
+
+成功时返回 0。

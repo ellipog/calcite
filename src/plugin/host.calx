@@ -24,6 +24,7 @@ import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
+import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_KICK}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_id as gear_effect_id}
@@ -59,6 +60,7 @@ import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
@@ -368,6 +370,25 @@ pub struct ConnSnapshot {
     pub plugin_state: Map<u32, List<u8>> = Map<u32, List<u8>>()
     /// Whose it is, for the server's log. The plugin isn't given it.
     pub player: String = String()
+    /// The channels the client announced, sorted.
+    pub channels: List<String> = List<String>()
+    /// Its options, what the server assumes until it says.
+    pub information: ClientInformation? = none
+}
+
+/// A client's options as plugins read them.
+pub fn options_tag(i: ClientInformation) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("locale"), Tag.Str(i.language.copy()))
+    out.insert(String("view_distance"), Tag.Int(i32(i.view_distance)))
+    out.insert(String("chat_visibility"), Tag.Str(String(match i.chat_visibility { ChatVisibility.Full => "full", ChatVisibility.System => "system", ChatVisibility.Hidden => "hidden" })))
+    out.insert(String("chat_colors"), Tag.Byte(if i.chat_colors { 1 } else { 0 }))
+    out.insert(String("skin_parts"), Tag.Int(i32(i.model_customisation)))
+    out.insert(String("main_hand"), Tag.Str(String(match i.main_hand { HumanoidArm.Left => "left", HumanoidArm.Right => "right" })))
+    out.insert(String("text_filtering"), Tag.Byte(if i.text_filtering_enabled { 1 } else { 0 }))
+    out.insert(String("server_listing"), Tag.Byte(if i.allows_listing { 1 } else { 0 }))
+    out.insert(String("particles"), Tag.Str(String(match i.particle_status { ParticleStatus.All => "all", ParticleStatus.Decreased => "decreased", ParticleStatus.Minimal => "minimal" })))
+    return Tag.Compound(out)
 }
 
 impl ConnSnapshot {
@@ -389,6 +410,8 @@ impl ConnSnapshot {
         fields.insert(String("port"), Tag.Int(i32(self.port)))
         fields.insert(String("peer_ip"), Tag.Str(self.peer_ip.copy()))
         fields.insert(String("peer_port"), Tag.Int(i32(self.peer_port)))
+        fields.insert(String("channels"), Tag.List(self.channels.map(|c| Tag.Str(c.copy()))))
+        if let i = self.information { fields.insert(String("options"), options_tag(i)) }
         var out = List<u8>()
         if let err(_) = Tag.Compound(fields).write_any(mut out) { fail STATUS_INTERNAL }
         return out
@@ -722,6 +745,10 @@ pub interface LentWorlds {
     fn edit_room(self, dim: usize, plugin: String) -> usize {
         return 0
     }
+    /// The world's scoreboard as it's saved, none where a call isn't lent it.
+    fn scoreboard(self) -> Tag? {
+        return none
+    }
 }
 
 /// Loads chunks for a call in the server scope, while it runs (CAL-2839).
@@ -894,6 +921,14 @@ pub enum PlayerChange {
     Send(u64, List<u8>, bool)
     // Sent to another server's host and port, as `/transfer` sends them (D2336).
     Transfer(u64, String, i32)
+    // Disconnected with a reason, NBT text, as `/kick` does it.
+    Kick(u64, List<u8>)
+    // The world's scoreboard changed, `scoreboard_change`'s list.
+    Board(List<Tag>)
+    // An entry added to one of the players' lists or taken off it, `access_change`.
+    Listed(u32, Tag, bool)
+    // A setting by its name in server.properties.
+    Setting(String, Tag)
     Fx(u64?, u64, Vec3, PacketFx)
     // New offers for the villager whose trading menu the player has open.
     MerchantReset(u64)
@@ -934,6 +969,40 @@ pub const MAX_TRANSFER_HOST: usize = 32767
 fn valid_experience(s: ExperienceStatus) -> bool {
     return s.level >= 0 and s.level <= MAX_XP_LEVEL and s.progress >= 0.0f32 and s.progress < 1.0f32 and s.total >= 0
 }
+
+// Whether a call has put the player `id` on the operators' list, and not taken them off again since.
+fn made_operator(changes: List<PlayerChange>, id: Uuid) -> bool {
+    let whose = ProfileId { most: i64.wrap(id.most), least: i64.wrap(id.least) }.to_string()
+    var out = false
+    for change in changes {
+        if let PlayerChange.Listed(list, entry, add) = change {
+            if list != ACCESS_LIST_OPERATORS { continue }
+            if let Tag.Compound(m) = entry {
+                if let t = m.find(String("uuid")) { if let Tag.Str(s) = t { if s == whose { out = add } } }
+            }
+        }
+    }
+    return out
+}
+
+// One unnamed tag as a plugin gave it.
+fn given_tag(bytes: List<u8>) -> Tag ! i32 {
+    if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    var at: usize = 0
+    var limit = Accounter.with_quota(16777216)
+    let ok(tag) = read_any(bytes, mut at, mut limit) else fail STATUS_BAD_LAYOUT
+    if at != bytes.len() { fail STATUS_BAD_LAYOUT }
+    return tag
+}
+
+/// The settings a plugin can change while the server runs, by their names in server.properties, each
+/// with the least and the most it can be: 0 and 1 for one that's on or off, and 0 and 0 for text.
+const SETTINGS: [(str, i32, i32); 18] = [
+    ("accepts-transfers", 0, 1), ("allow-flight", 0, 1), ("difficulty", 0, 0), ("enable-status", 0, 1), ("enforce-whitelist", 0, 1),
+    ("entity-broadcast-range-percentage", 10, 1000), ("force-gamemode", 0, 1), ("gamemode", 0, 0), ("hide-online-players", 0, 1),
+    ("max-players", 0, i32.MAX), ("motd", 0, 0), ("op-permission-level", 0, 4), ("pause-when-empty-seconds", -1, i32.MAX),
+    ("player-idle-timeout", 0, i32.MAX), ("simulation-distance", 3, 32), ("spawn-protection", 0, i32.MAX), ("view-distance", 3, 32), ("white-list", 0, 1),
+]
 
 fn valid_team(name: String) -> bool {
     if name.is_empty() or name.len() > 16 { return false }
@@ -1165,6 +1234,10 @@ pub enum Post {
     SetEncryption(u32, u64, List<u8>, List<u8>, List<u8>, List<u8>)
     SetCompression(u32, u64, i32)
     LoginComplete(u32, u64, List<u8>)
+    // `channel_open` and `channel_close`: the plugin, the channel and whether it's to be open.
+    Channel(u32, String, bool)
+    // `player_send_payload`: the plugin, the player, the channel and the payload.
+    Message(u32, u64, String, List<u8>)
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -2782,6 +2855,8 @@ fn weigh(r: Routed) -> usize {
             Post.SetEncryption(_, _, _, _, _, _) => 64,
             Post.SetCompression(_, _, _) => 0,
             Post.LoginComplete(_, _, profile) => profile.len(),
+            Post.Channel(_, channel, _) => channel.len(),
+            Post.Message(_, _, channel, payload) => channel.len() + payload.len(),
         }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
@@ -3341,6 +3416,31 @@ impl CoreHost {
             if p.name.to_lower_root() == wanted { return some(p.copy()) }
         }
         return none
+    }
+
+    // The plugin that calls, and a channel `channel_open` takes by its full ID.
+    fn channel_named(self, channel: String) -> (u32, String) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var found: (u32, String)? = none
+        if let b = s.value.bindings {
+            match b.hooks.value.openable(channel) {
+                ok(name) => { found = some((b.plugin, name)) },
+                err(e) => { status = e },
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let named = found else fail status
+        return named
+    }
+
+    fn set_channel(self, channel: String, on: bool) -> i32 {
+        let (plugin, name) = match self.channel_named(channel) { ok(found) => found, err(e) => return e }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(name.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.Channel(plugin, name, on))
+        return leave(s, e, STATUS_OK)
     }
 
     fn queue_player(self, change: own PlayerChange, bytes: usize, target: AbiHandle? = none) -> i32 {
@@ -5212,6 +5312,65 @@ impl HostV1 for CoreHost {
         return facts.value.max_players.max(0)
     }
 
+    fn server_settings(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
+        out = facts.value.settings.copy()
+        return STATUS_OK
+    }
+
+    fn server_set_setting(mut self, ctx: CtxToken, name: String, value: List<u8>) -> i32 {
+        let kind = SETTINGS.position(|s| s.0 == name) else return STATUS_NOT_FOUND
+        let tag = match given_tag(value) { ok(t) => t, err(e) => return e }
+        let (_, least, most) = SETTINGS[kind]
+        let fits = match tag {
+            Tag.Byte(b) => least == 0 and most == 1 and (b == 0 or b == 1),
+            Tag.Int(n) => most > 1 and n >= least and n <= most,
+            Tag.Str(s) => most == 0 and s.len() <= 4096 and (name != "difficulty" or ["peaceful", "easy", "normal", "hard"].any(|d| d == s)) and
+                (name != "gamemode" or ["survival", "creative", "adventure", "spectator"].any(|d| d == s)),
+            _ => false,
+        }
+        if not fits { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Setting(name.copy(), tag), value.len())
+    }
+
+
+    fn scoreboard_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let lent = if let b = s.value.bindings { b.levels.copy() ?? b.terrain_levels.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let levels = lent else return STATUS_WRONG_PHASE
+        let board = levels.scoreboard() else return STATUS_WRONG_PHASE
+        var bytes = List<u8>()
+        if let err(_) = board.write_any(mut bytes) { return STATUS_INTERNAL }
+        out = bytes
+        return STATUS_OK
+    }
+
+    fn scoreboard_change(mut self, ctx: CtxToken, changes: List<u8>) -> i32 {
+        let tag = match given_tag(changes) { ok(t) => t, err(e) => return e }
+        let Tag.List(all) = tag else return STATUS_BAD_LAYOUT
+        for c in all { if let Tag.Compound(_) = c { continue } else { return STATUS_BAD_LAYOUT } }
+        return self.queue_player(PlayerChange.Board(all.copy()), changes.len())
+    }
+
+    fn access_read(mut self, ctx: CtxToken, list: u32, out: mut List<u8>) -> i32 {
+        let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
+        if usize(list) >= facts.value.lists.len() { return STATUS_BAD_ARGUMENT }
+        out = facts.value.lists[usize(list)].value.copy()
+        return STATUS_OK
+    }
+
+    fn access_change(mut self, ctx: CtxToken, list: u32, entry: List<u8>, add: bool) -> i32 {
+        if list > ACCESS_LIST_IP_BANS { return STATUS_BAD_ARGUMENT }
+        let tag = match given_tag(entry) { ok(t) => t, err(e) => return e }
+        let Tag.Compound(m) = tag else return STATUS_BAD_LAYOUT
+        let key = if list == ACCESS_LIST_IP_BANS { "ip" } else { "uuid" }
+        let given = if let v = m.find(String(key)) { v.copy() } else { Tag.End }
+        let Tag.Str(who) = given else return STATUS_BAD_ARGUMENT
+        if who.is_empty() or (key == "uuid" and ProfileId.parse(who) == none) { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Listed(list, tag.copy(), add), entry.len())
+    }
+
     fn server_level_name(mut self, ctx: CtxToken, out: mut String) -> i32 {
         let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
         out = facts.value.level_name.copy()
@@ -5327,6 +5486,25 @@ impl HostV1 for CoreHost {
         unsafe { _ = h.into_ptr() }
         let known = played else return STATUS_IO_ERROR
         return if known { 1 } else { 0 }
+    }
+
+    fn players_known(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let all = h.value.saved_players()
+        unsafe { _ = h.into_ptr() }
+        let known = all else return STATUS_IO_ERROR
+        var tags = List<Tag>()
+        for (id, at_ms) in known {
+            var m = JavaHashMap<String, Tag>()
+            m.insert(String("uuid"), Tag.Str(id.to_string()))
+            m.insert(String("seen"), Tag.Long(at_ms))
+            tags.push(Tag.Compound(m))
+        }
+        var bytes = List<u8>()
+        if let err(_) = Tag.List(tags).write_any(mut bytes) { return STATUS_INTERNAL }
+        out = bytes
+        return STATUS_OK
     }
 
     fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
@@ -6002,6 +6180,27 @@ impl HostV1 for CoreHost {
         unsafe { _ = s.into_ptr() }
         if inside { return STATUS_DENIED }
         return self.queue_player(PlayerChange.Transfer(player.raw, server.copy(), i32.wrap(port)), server.len())
+    }
+
+    // Queued and asked about as a transfer is: `player_kick` fires as it does for `/kick`, and a
+    // handler of it can't ask for another. One in the net scope may ask for anybody, such as who's
+    // online under the name that logs in.
+    fn player_kick(mut self, ctx: CtxToken, player: AbiHandle, reason: List<u8>) -> i32 {
+        if reason.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        let found = if ctx.scope() == SCOPE_NET { self.lookup(player) } else {
+            match self.local_player(player) { ok(v) => some(v), err(e) => return e }
+        }
+        let p = found else return STATUS_STALE_HANDLE
+        if p.departing { return STATUS_STALE_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let inside = if let call = s.value.event() { call.event == EVENT_PLAYER_KICK } else { false }
+        unsafe { _ = s.into_ptr() }
+        if inside { return STATUS_DENIED }
+        let (checked, bytes) = match checked_wire(reason, self.message_codecs()) {
+            ok(c) => c,
+            err(status) => return status,
+        }
+        return self.queue_player(PlayerChange.Kick(player.raw, checked), bytes)
     }
 
     fn player_set_game_mode(mut self, ctx: CtxToken, player: AbiHandle, mode: u32) -> i32 {
@@ -8625,6 +8824,28 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    // The network opens and closes channels once the call is over, in the order it was asked (D2592).
+    fn channel_open(mut self, ctx: CtxToken, channel: String) -> i32 {
+        return self.set_channel(channel, true)
+    }
+
+    fn channel_close(mut self, ctx: CtxToken, channel: String) -> i32 {
+        return self.set_channel(channel, false)
+    }
+
+    fn player_send_payload(mut self, ctx: CtxToken, player: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        if payload.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        if p.departing { return STATUS_STALE_HANDLE }
+        let (plugin, name) = match self.channel_named(channel) { ok(found) => found, err(e) => return e }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(name.len() + payload.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
+        return leave(s, e, STATUS_OK)
+    }
+
     // A player's connection handle has the slot and generation of their player handle, as both
     // come from the connection's (CAL-2069). A net call's own player, logging in, is found too.
     fn player_connection(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
@@ -9301,6 +9522,58 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.permission_register_namespace(token, prefix, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn command_add(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        _ = ctx
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let s = unsafe { state_at(self.state) }
+        let status = h.value.add_command(token, spec, mut out, s.value.bindings!.custom.value)
+        unsafe {
+            _ = h.into_ptr()
+            _ = s.into_ptr()
+        }
+        return status
+    }
+
+    fn command_remove(mut self, ctx: CtxToken, command: AbiHandle) -> i32 {
+        _ = ctx
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.command_remove(token, command)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn player_run_command(mut self, ctx: CtxToken, player: AbiHandle, line: String) -> i32 {
+        _ = ctx
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(line.len()) { return exhausted(s) }
+        let e = s.value.changes()
+        let is_operator = if let p = self.lookup(player) { made_operator(e.value.players, Uuid { most: p.info.uuid_most, least: p.info.uuid_least }) } else { false }
+        unsafe { _ = e.into_ptr() }
+        unsafe { _ = s.into_ptr() }
+        var h = unsafe { services_at(at) }
+        let status = h.value.player_run_command(token, player, line)
+        if status == STATUS_OK and is_operator { h.value.last_typed_as_operator(token) }
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn player_set_permissions(mut self, ctx: CtxToken, player: AbiHandle, nodes: List<u8>) -> i32 {
+        _ = ctx
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if nodes.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(nodes.len()) { return exhausted(s) }
+        unsafe { _ = s.into_ptr() }
+        var h = unsafe { services_at(at) }
+        let status = h.value.player_set_permissions(token, player, nodes)
         unsafe { _ = h.into_ptr() }
         return status
     }

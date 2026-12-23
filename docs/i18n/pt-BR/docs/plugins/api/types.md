@@ -213,6 +213,17 @@ Estado da abertura de um mundo dinâmico na última barreira de tick.
 | `ready` | 1 | Publicado e disponível. |
 | `failed` | 2 | O mundo não foi aberto. |
 
+### AccessList
+
+Uma lista que diz quem pode entrar ou o que pode fazer.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `operators` | 0 | Os operadores. |
+| `whitelist` | 1 | A lista de permissões. |
+| `bans` | 2 | Os jogadores banidos. |
+| `ip_bans` | 3 | Os endereços IP banidos. |
+
 ### VirtualKind
 
 Os tipos de objetos que só existem em pacotes.

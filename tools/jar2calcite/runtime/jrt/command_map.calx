@@ -1,0 +1,242 @@
+module jrt.command_map
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_COMMAND_MAP, LINKED_HASH_MAP, STRING}
+import jrt.game.{COMMANDS, all_plugins, elements, keep_in, kept_in, named_in, text_list, texts_in}
+import jrt.object.{new_table, table_entries, table_put}
+import jrt.outside.{CommandSpec}
+import jrt.vm.{PLUGIN_NAME, Vm}
+
+// `CommandMap`: every command by each name it goes by, `name` and `plugin:name`, as Bukkit has them. The
+// server's own map is what the server is told of: after a load and once a tick, whatever changed in it,
+// so a plugin can add a command or take one out of the map at any time.
+
+/// The places of a command's references.
+pub const NAME: usize = 0
+pub const LABEL: usize = 1
+pub const ALIASES: usize = 2
+pub const USAGE: usize = 3
+pub const ABOUT: usize = 4
+pub const PERMISSION: usize = 5
+pub const PERMISSION_MESSAGE: usize = 6
+pub const NEXT_LABEL: usize = 7
+pub const GIVEN_ALIASES: usize = 8
+/// The one number: whether it's registered.
+pub const REGISTERED: usize = 0
+
+/// The server's own map. Many a plugin reads it from a private field, of the server or of the plugin
+/// manager, as Bukkit had no method for it before Paper.
+//@ org/bukkit/Server.getCommandMap()Lorg/bukkit/command/CommandMap;
+//@ org/bukkit/craftbukkit/CraftServer.commandMap:Lorg/bukkit/craftbukkit/command/CraftCommandMap;
+//@ org/bukkit/plugin/SimplePluginManager.commandMap:Lorg/bukkit/command/SimpleCommandMap;
+pub fn server_map(vm: mut Vm, _server: Ref) -> Ref {
+    let map = vm.single(CRAFT_COMMAND_MAP)
+    if vm.peek_r(map, 0) == NULL {
+        let known = new_table(mut vm, LINKED_HASH_MAP, true)
+        vm.put_r(map, 0, known)
+        keep_in(mut vm, COMMANDS, known)
+    }
+    return map
+}
+
+/// The server's commands by name.
+pub fn known_commands(vm: mut Vm) -> Ref {
+    _ = server_map(mut vm, NULL)
+    return kept_in(mut vm, COMMANDS)
+}
+
+//@ org/bukkit/command/SimpleCommandMap.<init>(Lorg/bukkit/Server;)V
+pub fn init_map(vm: mut Vm, this: Ref, _server: Ref) ! Thrown {
+    try vm.not_null(this)
+    let known = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(this, 0, known)
+}
+
+//@ org/bukkit/command/SimpleCommandMap.<init>(Lorg/bukkit/Server;Ljava/util/Map;)V
+pub fn init_map_with(vm: mut Vm, this: Ref, _server: Ref, known: Ref) ! Thrown {
+    try vm.set_r(this, 0, known)
+}
+
+//@ org/bukkit/command/CommandMap.getKnownCommands()Ljava/util/Map;
+//@ org/bukkit/command/SimpleCommandMap.knownCommands:Ljava/util/Map;
+pub fn get_known(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// The command a map has by this name, in any case, or null.
+//@ org/bukkit/command/CommandMap.getCommand(Ljava/lang/String;)Lorg/bukkit/command/Command;
+pub fn get_command(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let known = try vm.get_r(this, 0)
+    return named_in(vm, known, (try vm.text(name)).to_lower_root())
+}
+
+fn put(vm: mut Vm, known: Ref, name: String, command: Ref) ! Thrown {
+    let key = vm.new_text(name.copy())
+    _ = try table_put(mut vm, known, key, command)
+}
+
+// Gives a command one of its names in a map, and says whether it has it without the prefix. A name some
+// command has as its own stays that one's, and an alias never takes a name.
+fn put_name(vm: mut Vm, known: Ref, name: String, prefix: String, command: Ref, is_alias: bool) -> bool ! Thrown {
+    try put(mut vm, known, "{prefix}:{name}", command)
+    let there = named_in(vm, known, name)
+    if there != NULL and there != command {
+        if is_alias {
+            return false
+        }
+        if let ok(label) = vm.text(vm.peek_r(there, LABEL)) {
+            if label == name {
+                return false
+            }
+        }
+    }
+    if not is_alias {
+        let text = vm.new_text(name.copy())
+        vm.put_r(command, LABEL, text)
+    }
+    try put(mut vm, known, name, command)
+    return true
+}
+
+/// Registers a command with a map under `label` and its aliases, each with `prefix:` before it too.
+pub fn register(vm: mut Vm, map: Ref, label: String, prefix: String, command: Ref) -> bool ! Thrown {
+    try vm.not_null(command)
+    let known = try vm.get_r(map, 0)
+    let name = label.to_lower_root().trim().copy()
+    let before = prefix.to_lower_root().trim().copy()
+    let has_name = try put_name(mut vm, known, name, before, command, false)
+    let given = vm.peek_r(command, ALIASES)
+    var kept: List<String> = []
+    if given != NULL {
+        for alias in try texts_in(mut vm, given) {
+            if try put_name(mut vm, known, alias.to_lower_root(), before, command, true) {
+                kept.push(alias.copy())
+            }
+        }
+    }
+    let aliases = text_list(mut vm, kept)
+    vm.put_r(command, ALIASES, aliases)
+    if not has_name {
+        let full = vm.new_text("{before}:{name}")
+        vm.put_r(command, LABEL, full)
+    }
+    vm.put_i(command, REGISTERED, 1)
+    return has_name
+}
+
+//@ org/bukkit/command/CommandMap.register(Ljava/lang/String;Ljava/lang/String;Lorg/bukkit/command/Command;)Z
+pub fn register_label(vm: mut Vm, this: Ref, label: Ref, prefix: Ref, command: Ref) -> bool ! Thrown {
+    let name = try vm.text(label)
+    let before = try vm.text(prefix)
+    return try register(mut vm, this, name, before, command)
+}
+
+//@ org/bukkit/command/CommandMap.register(Ljava/lang/String;Lorg/bukkit/command/Command;)Z
+pub fn register_command(vm: mut Vm, this: Ref, prefix: Ref, command: Ref) -> bool ! Thrown {
+    let name = try vm.text(try vm.get_r(command, NAME))
+    let before = try vm.text(prefix)
+    return try register(mut vm, this, name, before, command)
+}
+
+//@ org/bukkit/command/CommandMap.registerAll(Ljava/lang/String;Ljava/util/List;)V
+pub fn register_all(vm: mut Vm, this: Ref, prefix: Ref, commands: Ref) ! Thrown {
+    if commands != NULL {
+        for c in try elements(mut vm, commands) {
+            _ = try register_command(mut vm, this, prefix, c)
+        }
+    }
+}
+
+//@ org/bukkit/command/CommandMap.clearCommands()V
+pub fn clear_commands(vm: mut Vm, this: Ref) ! Thrown {
+    let known = try vm.get_r(this, 0)
+    for (_, c) in try table_entries(vm, known) {
+        vm.put_i(c, REGISTERED, 0)
+    }
+    if let Table(t) = mut vm.objects[known.page()].value[known.slot()].data {
+        t.clear()
+    }
+}
+
+fn is_text(vm: Vm, o: Ref) -> bool {
+    return vm.is_a(o, STRING)
+}
+
+/// What the server is to have: each command of its map once for each plugin's name it's under, with its
+/// other names after the first.
+fn wanted(vm: mut Vm) -> List<CommandSpec> {
+    let known = known_commands(mut vm)
+    let plugins = all_plugins(mut vm)
+    // Where there's one plugin, the server knows whose they are.
+    var alone = String()
+    if plugins.len() == 1 {
+        if let ok(name) = vm.text(vm.peek_r(plugins[0], PLUGIN_NAME)) {
+            alone = name.to_lower_root()
+        }
+    }
+    var out: List<CommandSpec> = []
+    var owners: List<(u32, String)> = []
+    let ok(all) = table_entries(vm, known) else return []
+    // A name that's only there without a plugin's before it comes after those.
+    for bare in [false, true] {
+        for (key, command) in all {
+            if command == NULL or not is_text(vm, key) {
+                continue
+            }
+            let name = if let ok(t) = vm.text(key) { t } else { String() }
+            var prefix = String()
+            var short = name.copy()
+            if let (first, rest) = name.split_once(":") {
+                prefix = first
+                short = rest
+            }
+            if prefix.is_empty() != bare or short.is_empty() {
+                continue
+            }
+            if bare {
+                var is_there = false
+                for (i, o) in owners.enumerate() {
+                    is_there = is_there or (o.0 == command.id and (out[i].name == name or out[i].aliases.contains(name)))
+                }
+                if is_there {
+                    continue
+                }
+            }
+            if let at = owners.position(|o| o.0 == command.id and o.1 == prefix) {
+                out[at].aliases.push(short)
+                continue
+            }
+            owners.push((command.id, prefix.copy()))
+            let about = if let ok(t) = vm.text(vm.peek_r(command, ABOUT)) { t } else { String() }
+            let permission = if let ok(t) = vm.text(vm.peek_r(command, PERMISSION)) { t } else { String() }
+            out.push(CommandSpec { name: short, aliases: [], description: about, permission: permission, plugin: if prefix == alone { "" } else { prefix } })
+        }
+    }
+    return out
+}
+
+/// Tells the server what changed in its map since the last time.
+pub fn sync_commands(vm: mut Vm) {
+    let map = vm.single(CRAFT_COMMAND_MAP)
+    let known = vm.peek_r(map, 0)
+    if known == NULL {
+        return
+    }
+    // A plugin can hold the map and change it, so that's looked at each time.
+    var changes = 0i64
+    if let Table(t) = vm.objects[known.page()].value[known.slot()].data {
+        changes = i64(t.changes()) + 1
+    }
+    if vm.peek_l(map, 0) == changes {
+        return
+    }
+    vm.put_l(map, 0, changes)
+    let all = wanted(mut vm)
+    vm.host.offer_commands(all)
+}
+
+/// Has the server told of its commands again, as one of them is for others now.
+pub fn commands_changed(vm: mut Vm) {
+    let map = vm.single(CRAFT_COMMAND_MAP)
+    vm.put_l(map, 0, -1)
+}

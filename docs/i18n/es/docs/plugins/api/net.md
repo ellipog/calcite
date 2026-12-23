@@ -385,7 +385,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_info
 
-Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String) y `peer_port` (Int).
+Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.21, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -583,5 +583,61 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## channel_open
+
+Abre un canal de datos personalizados en juego, en cualquier momento, al terminar la llamada. A diferencia de uno de `channel_register`, puede tenerlo abierto cualquier número de plugins. Los clientes se enteran por `minecraft:register`, tanto los que están en el juego como los que entren, y lo que envían por él dispara `client_payload`. Un plugin que se desactiva o se recarga suelta sus canales. `conflict` para un canal que un plugin registró al cargar, `minecraft:register`, `minecraft:unregister` y el de Velocity.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.21 | global, server | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `channel` | `str` | El ID del canal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## channel_close
+
+Suelta un canal que el plugin abrió con `channel_open`. Los clientes se enteran cuando ningún plugin lo tiene abierto. Uno que no tenga abierto no cambia nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.21 | global, server | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `channel` | `str` | El ID del canal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_send_payload
+
+Envía a un jugador datos personalizados por un canal que el plugin abrió con `channel_open`, al terminar la llamada. Se descartan si el cliente no ha anunciado el canal, como indica `connection_info`, o si el plugin no lo tiene abierto en ese momento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.21 | region, global, server | `modded_clients` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `channel` | `str` | El ID del canal. |
+| `payload` | `bytes` | Los datos, hasta 1 MiB. |
 
 Devuelve 0 si la operación se completa correctamente.

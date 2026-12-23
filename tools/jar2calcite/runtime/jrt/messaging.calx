@@ -1,0 +1,505 @@
+module jrt.messaging
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, CHANNEL_NAME_TOO_LONG_EXCEPTION, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_PLAYER, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MESSAGE_TOO_LARGE_EXCEPTION, OUTGOING_CHANNEL, PLAYER_REGISTER_CHANNEL_EVENT, PLAYER_UNREGISTER_CHANNEL_EVENT, PLUGIN_MESSAGE_LISTENER_REGISTRATION, RESERVED_CHANNEL_EXCEPTION, STANDARD_MESSENGER}
+import jrt.data.{Data}
+import jrt.events.{full_name, new_event}
+import jrt.game.{add_to, listed, log_thrown, need, set_listed}
+import jrt.happenings.{Happening}
+import jrt.object.{new_table, same, table_put}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{everyone, player_ref, uuid_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of}
+import std.nbt.{Tag}
+
+// Plugin messages: what plugins and clients, or the proxy between them, tell each other in packets of
+// their own. The server has a channel open while some plugin of these has it, to send on or to hear.
+//
+// Bukkit's own name for the proxy's channel is `BungeeCord`, and the client's `bungeecord:main`. A
+// plugin hears of the one it registered.
+
+const OUT: usize = 0
+const IN: usize = 1
+
+// The places of a registration, and of an outgoing one the first two and the last.
+const PLUGIN: usize = 0
+const CHANNEL: usize = 1
+const LISTENER: usize = 2
+
+const LONGEST_CHANNEL: usize = 64
+const LONGEST_MESSAGE: usize = 1048576
+
+//@ org/bukkit/plugin/messaging/Messenger.MAX_CHANNEL_SIZE:I
+pub fn longest_channel() -> i32 {
+    return i32.wrap(LONGEST_CHANNEL)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.MAX_MESSAGE_SIZE:I
+pub fn longest_message() -> i32 {
+    return i32.wrap(LONGEST_MESSAGE)
+}
+
+//@ org/bukkit/Server.getMessenger()Lorg/bukkit/plugin/messaging/Messenger;
+pub fn messenger(vm: mut Vm, _server: Ref) -> Ref {
+    let o = vm.single(STANDARD_MESSENGER)
+    if vm.peek_r(o, OUT) == NULL {
+        fill(mut vm, o)
+        vm.leavers.push(leave)
+    }
+    return o
+}
+
+fn fill(vm: mut Vm, this: Ref) {
+    for at in [OUT, IN] {
+        let list = vm.new_list([])
+        vm.put_r(this, at, list)
+    }
+}
+
+//@ org/bukkit/plugin/messaging/StandardMessenger.<init>()V
+pub fn init_messenger(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    fill(mut vm, this)
+}
+
+// What a plugin that's disabled had.
+fn leave(vm: mut Vm, plugin: Ref) {
+    let this = messenger(mut vm, NULL)
+    drop_where(mut vm, this, OUT, plugin, none, NULL)
+    drop_where(mut vm, this, IN, plugin, none, NULL)
+}
+
+// The channel by the name a client has for it, or why there can't be one.
+fn checked(vm: mut Vm, channel: Ref) -> String ! Thrown {
+    try need(mut vm, channel, "Channel cannot be null")
+    let name = try vm.text(channel)
+    if name == "BungeeCord" {
+        return "bungeecord:main"
+    }
+    if name.utf16_len() > LONGEST_CHANNEL {
+        fail vm.raise(CHANNEL_NAME_TOO_LONG_EXCEPTION, "Attempted to send a Plugin Message to a channel that was too large. The maximum length a channel may be is {LONGEST_CHANNEL} chars (attempted {name.utf16_len()} - '{name}).")
+    }
+    if not name.contains(":") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Channel must contain : separator (attempted to use {name})")
+    }
+    if name.to_lower_root() != name {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Channel must be entirely lowercase (attempted to use {name})")
+    }
+    return name
+}
+
+//@ org/bukkit/plugin/messaging/StandardMessenger.validateChannel(Ljava/lang/String;)V
+pub fn validate(vm: mut Vm, channel: Ref) ! Thrown {
+    _ = try checked(mut vm, channel)
+}
+
+//@ org/bukkit/plugin/messaging/StandardMessenger.validateAndCorrectChannel(Ljava/lang/String;)Ljava/lang/String;
+pub fn corrected(vm: mut Vm, channel: Ref) -> Ref ! Thrown {
+    let name = try checked(mut vm, channel)
+    return vm.new_text(name)
+}
+
+fn is_reserved_name(name: String) -> bool {
+    return name.starts_with("minecraft:") and name != "minecraft:brand"
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.isReservedChannel(Ljava/lang/String;)Z
+pub fn is_reserved(vm: mut Vm, this: Ref, channel: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return is_reserved_name(try checked(mut vm, channel))
+}
+
+fn opened(vm: mut Vm, channel: Ref) -> String ! Thrown {
+    let name = try checked(mut vm, channel)
+    if is_reserved_name(name) {
+        fail vm.raise(RESERVED_CHANNEL_EXCEPTION, "Attempted to register for a reserved channel name ('{name}')")
+    }
+    return name
+}
+
+fn channel_of(vm: Vm, entry: Ref) -> String {
+    let name = if let ok(t) = vm.text(vm.peek_r(entry, CHANNEL)) { t } else { String() }
+    return if name == "BungeeCord" { "bungeecord:main" } else { name }
+}
+
+fn is_used(vm: Vm, this: Ref, name: String) -> bool {
+    for at in [OUT, IN] {
+        if listed(vm, vm.peek_r(this, at)).any(|e| channel_of(vm, e) == name) {
+            return true
+        }
+    }
+    return false
+}
+
+// Takes out a plugin's registrations, those for `channel` and `listener` where they're given, and
+// closes the channels that nobody has any more.
+fn drop_where(vm: mut Vm, this: Ref, at: usize, plugin: Ref, channel: String?, listener: Ref) {
+    let list = vm.peek_r(this, at)
+    var kept: List<Ref> = []
+    var gone: List<String> = []
+    for e in listed(vm, list) {
+        let name = channel_of(vm, e)
+        let is_it = vm.peek_r(e, PLUGIN) == plugin and (if let c = channel { c == name } else { true }) and (listener == NULL or vm.peek_r(e, LISTENER) == listener)
+        if is_it {
+            gone.push(name)
+        } else {
+            kept.push(e)
+        }
+    }
+    set_listed(mut vm, list, kept)
+    if this != vm.single(STANDARD_MESSENGER) {
+        return
+    }
+    for name in gone {
+        if not is_used(vm, this, name) {
+            vm.host.open_channel(name, false)
+        }
+    }
+}
+
+fn add(vm: mut Vm, this: Ref, at: usize, entry: Ref, name: String) {
+    let is_new = not is_used(vm, this, name)
+    let list = vm.peek_r(this, at)
+    add_to(mut vm, list, entry)
+    if is_new and this == vm.single(STANDARD_MESSENGER) {
+        vm.host.open_channel(name, true)
+    }
+}
+
+// To send on.
+
+fn has_outgoing(vm: Vm, this: Ref, plugin: Ref, name: String) -> bool {
+    return listed(vm, vm.peek_r(this, OUT)).any(|e| vm.peek_r(e, PLUGIN) == plugin and channel_of(vm, e) == name)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.registerOutgoingPluginChannel(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;)V
+pub fn register_outgoing(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let name = try opened(mut vm, channel)
+    if has_outgoing(vm, this, plugin, name) {
+        return
+    }
+    let e = vm.new_object(OUTGOING_CHANNEL)
+    vm.put_r(e, PLUGIN, plugin)
+    vm.put_r(e, CHANNEL, channel)
+    add(mut vm, this, OUT, e, name)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.unregisterOutgoingPluginChannel(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;)V
+pub fn unregister_outgoing(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let name = try checked(mut vm, channel)
+    drop_where(mut vm, this, OUT, plugin, some(name), NULL)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.unregisterOutgoingPluginChannel(Lorg/bukkit/plugin/Plugin;)V
+pub fn unregister_all_outgoing(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    drop_where(mut vm, this, OUT, plugin, none, NULL)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.isOutgoingChannelRegistered(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;)Z
+pub fn is_outgoing(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let name = try checked(mut vm, channel)
+    return has_outgoing(vm, this, plugin, name)
+}
+
+// To hear.
+
+//@ org/bukkit/plugin/messaging/Messenger.registerIncomingPluginChannel(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;Lorg/bukkit/plugin/messaging/PluginMessageListener;)Lorg/bukkit/plugin/messaging/PluginMessageListenerRegistration;
+pub fn register_incoming(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref, listener: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let name = try opened(mut vm, channel)
+    try need(mut vm, listener, "Listener cannot be null")
+    if listed(vm, vm.peek_r(this, IN)).any(|e| vm.peek_r(e, PLUGIN) == plugin and vm.peek_r(e, LISTENER) == listener and channel_of(vm, e) == name) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "This registration already exists")
+    }
+    let e = vm.new_object(PLUGIN_MESSAGE_LISTENER_REGISTRATION)
+    vm.put_r(e, PLUGIN, plugin)
+    vm.put_r(e, CHANNEL, channel)
+    vm.put_r(e, LISTENER, listener)
+    vm.put_r(e, 3, this)
+    add(mut vm, this, IN, e, name)
+    return e
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.unregisterIncomingPluginChannel(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;Lorg/bukkit/plugin/messaging/PluginMessageListener;)V
+pub fn unregister_incoming(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref, listener: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    try need(mut vm, listener, "Listener cannot be null")
+    let name = try checked(mut vm, channel)
+    drop_where(mut vm, this, IN, plugin, some(name), listener)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.unregisterIncomingPluginChannel(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;)V
+pub fn unregister_incoming_channel(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let name = try checked(mut vm, channel)
+    drop_where(mut vm, this, IN, plugin, some(name), NULL)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.unregisterIncomingPluginChannel(Lorg/bukkit/plugin/Plugin;)V
+pub fn unregister_all_incoming(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    drop_where(mut vm, this, IN, plugin, none, NULL)
+}
+
+// The registrations of one place, those of `plugin` and `channel` where they're given.
+fn found(vm: Vm, this: Ref, at: usize, plugin: Ref, channel: String?) -> List<Ref> {
+    return listed(vm, vm.peek_r(this, at)).filter(|e| (plugin == NULL or vm.peek_r(e, PLUGIN) == plugin) and (if let c = channel { c == channel_of(vm, e) } else { true }))
+}
+
+fn set_of(vm: mut Vm, all: List<Ref>) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for o in all {
+        _ = try table_put(mut vm, out, o, NULL)
+    }
+    return out
+}
+
+fn channel_set(vm: mut Vm, entries: List<Ref>) -> Ref ! Thrown {
+    let names = entries.map(|e| vm.peek_r(e, CHANNEL))
+    return try set_of(mut vm, names)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.getOutgoingChannels()Ljava/util/Set;
+pub fn outgoing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = found(vm, this, OUT, NULL, none)
+    return try channel_set(mut vm, all)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.getOutgoingChannels(Lorg/bukkit/plugin/Plugin;)Ljava/util/Set;
+pub fn outgoing_of(vm: mut Vm, this: Ref, plugin: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let all = found(vm, this, OUT, plugin, none)
+    return try channel_set(mut vm, all)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.getIncomingChannels()Ljava/util/Set;
+pub fn incoming(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = found(vm, this, IN, NULL, none)
+    return try channel_set(mut vm, all)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.getIncomingChannels(Lorg/bukkit/plugin/Plugin;)Ljava/util/Set;
+pub fn incoming_of(vm: mut Vm, this: Ref, plugin: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let all = found(vm, this, IN, plugin, none)
+    return try channel_set(mut vm, all)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.getIncomingChannelRegistrations(Lorg/bukkit/plugin/Plugin;)Ljava/util/Set;
+pub fn registrations_of(vm: mut Vm, this: Ref, plugin: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let all = found(vm, this, IN, plugin, none)
+    return try set_of(mut vm, all)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.getIncomingChannelRegistrations(Ljava/lang/String;)Ljava/util/Set;
+pub fn registrations_on(vm: mut Vm, this: Ref, channel: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let name = try checked(mut vm, channel)
+    let all = found(vm, this, IN, NULL, some(name))
+    return try set_of(mut vm, all)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.getIncomingChannelRegistrations(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;)Ljava/util/Set;
+pub fn registrations_of_on(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let name = try checked(mut vm, channel)
+    let all = found(vm, this, IN, plugin, some(name))
+    return try set_of(mut vm, all)
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.isIncomingChannelRegistered(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;)Z
+pub fn is_incoming(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let name = try checked(mut vm, channel)
+    return not found(vm, this, IN, plugin, some(name)).is_empty()
+}
+
+//@ org/bukkit/plugin/messaging/Messenger.isRegistrationValid(Lorg/bukkit/plugin/messaging/PluginMessageListenerRegistration;)Z
+pub fn is_valid_in(vm: mut Vm, this: Ref, registration: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, registration, "Registration cannot be null")
+    return listed(vm, vm.peek_r(this, IN)).contains(registration)
+}
+
+//@ org/bukkit/plugin/messaging/PluginMessageListenerRegistration.<init>(Lorg/bukkit/plugin/messaging/Messenger;Lorg/bukkit/plugin/Plugin;Ljava/lang/String;Lorg/bukkit/plugin/messaging/PluginMessageListener;)V
+pub fn init_registration(vm: mut Vm, this: Ref, of: Ref, plugin: Ref, channel: Ref, listener: Ref) ! Thrown {
+    try need(mut vm, of, "Messenger cannot be null!")
+    try need(mut vm, plugin, "Plugin cannot be null!")
+    try need(mut vm, channel, "Channel cannot be null!")
+    try need(mut vm, listener, "Listener cannot be null!")
+    try vm.set_r(this, PLUGIN, plugin)
+    vm.put_r(this, CHANNEL, channel)
+    vm.put_r(this, LISTENER, listener)
+    vm.put_r(this, 3, of)
+}
+
+//@ org/bukkit/plugin/messaging/PluginMessageListenerRegistration.isValid()Z
+pub fn is_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    let of = try vm.get_r(this, 3)
+    return listed(vm, vm.peek_r(of, IN)).contains(this)
+}
+
+//@ org/bukkit/plugin/messaging/PluginMessageListenerRegistration.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if this == other {
+        return true
+    }
+    if other == NULL or not vm.is_a(other, PLUGIN_MESSAGE_LISTENER_REGISTRATION) {
+        return false
+    }
+    for at in [PLUGIN, LISTENER, 3] {
+        if vm.peek_r(this, at) != vm.peek_r(other, at) {
+            return false
+        }
+    }
+    let (a, b) = (vm.peek_r(this, CHANNEL), vm.peek_r(other, CHANNEL))
+    return try same(mut vm, a, b)
+}
+
+// Messages.
+
+/// Gives a message to everyone who registered for its channel. One that throws is logged, and the rest
+/// still get it.
+//@ org/bukkit/plugin/messaging/Messenger.dispatchIncomingMessage(Lorg/bukkit/entity/Player;Ljava/lang/String;[B)V
+pub fn dispatch_message(vm: mut Vm, this: Ref, player: Ref, channel: Ref, message: Ref) ! Thrown {
+    try need(mut vm, player, "Player source cannot be null")
+    try need(mut vm, message, "Message cannot be null")
+    let name = try checked(mut vm, channel)
+    for e in found(vm, this, IN, NULL, some(name)) {
+        let listener = vm.peek_r(e, LISTENER)
+        let given = vm.peek_r(e, CHANNEL)
+        if let err(why) = (vm.hooks.hear_message)(mut vm, listener, given, player, message) {
+            if why == Thrown.Waiting {
+                fail why
+            }
+            let plugin = vm.peek_r(e, PLUGIN)
+            let about = full_name(vm, plugin)
+            log_thrown(mut vm, "WARN", "Could not pass incoming plugin message to {about}", why)
+        }
+    }
+}
+
+//@on client_payload +registerIncomingPluginChannel
+pub fn arrived(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let this = messenger(mut vm, NULL)
+    let name = e.text("channel") ?? ""
+    if found(vm, this, IN, NULL, some(name.copy())).is_empty() {
+        return
+    }
+    let player = player_ref(mut vm, who)
+    let bytes = if let ByteArray(b) = e.tag("payload") ?? Tag.End { b } else { [] }
+    let message = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+    let channel = vm.new_text(name.copy())
+    if let err(why) = dispatch_message(mut vm, this, player, channel, message) {
+        log_thrown(mut vm, "WARN", "Could not pass a plugin message", why)
+    }
+}
+
+//@ org/bukkit/plugin/messaging/StandardMessenger.validatePluginMessage(Lorg/bukkit/plugin/messaging/Messenger;Lorg/bukkit/plugin/Plugin;Ljava/lang/String;[B)V
+pub fn validate_message(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref, message: Ref) ! Thrown {
+    _ = try sendable(mut vm, this, plugin, channel, message)
+}
+
+// The channel and the bytes of a message a plugin may send, or why it may not.
+fn sendable(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref, message: Ref) -> (String, List<i8>) ! Thrown {
+    try need(mut vm, this, "Messenger cannot be null")
+    try need(mut vm, plugin, "Plugin source cannot be null")
+    if vm.peek_i(plugin, 0) == 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Plugin must be enabled to send messages")
+    }
+    try need(mut vm, message, "Message cannot be null")
+    let name = try checked(mut vm, channel)
+    if not has_outgoing(vm, this, plugin, name) {
+        fail vm.raise(CHANNEL_NOT_REGISTERED_EXCEPTION, "Attempted to send a plugin message through the unregistered channel `{name}'.")
+    }
+    var bytes: List<i8> = []
+    if let Bytes(b) = vm.objects[message.page()].value[message.slot()].data {
+        bytes = b.copy()
+    }
+    if bytes.len() > LONGEST_MESSAGE {
+        fail vm.raise(MESSAGE_TOO_LARGE_EXCEPTION, "Attempted to send a plugin message that was too large. The maximum length a plugin message may be is {LONGEST_MESSAGE} bytes (tried to send one that is {bytes.len()} bytes long).")
+    }
+    return (name, bytes)
+}
+
+/// Sends a message to a player, to everyone in a world or to everyone, whose client has the channel.
+//@ org/bukkit/plugin/messaging/PluginMessageRecipient.sendPluginMessage(Lorg/bukkit/plugin/Plugin;Ljava/lang/String;[B)V
+pub fn send_message(vm: mut Vm, this: Ref, plugin: Ref, channel: Ref, message: Ref) ! Thrown {
+    try vm.not_null(this)
+    let through = messenger(mut vm, NULL)
+    let (name, bytes) = try sendable(mut vm, through, plugin, channel, message)
+    for who in try recipients(mut vm, this) {
+        vm.host.send_payload(who, name, bytes.map(|b| u8.wrap(b)))
+    }
+}
+
+fn recipients(vm: mut Vm, this: Ref) -> List<Uuid> ! Thrown {
+    if vm.is_a(this, CRAFT_PLAYER) {
+        return [try uuid_of(vm, this)]
+    }
+    var world: String? = none
+    if let ok(id) = id_of(vm, this) {
+        world = some(id)
+    }
+    var out: List<Uuid> = []
+    for p in everyone(mut vm) {
+        let who = try uuid_of(vm, p)
+        let is_there = if let w = world { if let at = vm.host.place_of(who) { at.world == w } else { false } } else { true }
+        if is_there {
+            out.push(who)
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/plugin/messaging/PluginMessageRecipient.getListeningPluginChannels()Ljava/util/Set;
+pub fn listening(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for who in try recipients(mut vm, this) {
+        for name in vm.host.channels_of(who) {
+            let text = vm.new_text(name.copy())
+            _ = try table_put(mut vm, out, text, NULL)
+        }
+    }
+    return out
+}
+
+// A client says which channels it has.
+
+//@on client_channels org/bukkit/event/player/PlayerRegisterChannelEvent org/bukkit/event/player/PlayerUnregisterChannelEvent
+pub fn channels_changed(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let class = if e.flag("added") { PLAYER_REGISTER_CHANNEL_EVENT } else { PLAYER_UNREGISTER_CHANNEL_EVENT }
+    for name in e.texts("channels") {
+        let player = player_ref(mut vm, who)
+        let event = new_event(mut vm, class, player)
+        let text = vm.new_text(name.copy())
+        vm.put_r(event, 2, text)
+        _ = tell(mut vm, event)
+    }
+}

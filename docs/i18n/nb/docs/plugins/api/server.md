@@ -185,3 +185,106 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultat: `str`. Navnet, for eksempel `world`.
+
+## scoreboard_read
+
+Verdenens resultattavle slik den er nå, uten det dette kallet har bedt om å endre: NBT-samlingen spillet lagrer den som, med `Objectives`, `PlayerScores`, `DisplaySlots` og `Teams`, hver av dem utelatt når den er tom.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Resultattavlen.
+
+## scoreboard_change
+
+Endrer verdenens resultattavle når kallet er over, i den oppgitte rekkefølgen, slik `/scoreboard` og `/team` gjør, men uten et ord til noen. En endring som ikke kan gjøres, slik som poeng i et mål som ikke finnes, utelates.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.21 | global, server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `changes` | `bytes` | En NBT-liste med samlinger som hver har en `op`, i de formene veiledningen om spillere gir. |
+
+Returnerer 0 når kallet lykkes.
+
+## access_read
+
+En av listene som sier hvem som får bli med, og hva de får gjøre, uten det dette kallet har bedt om å endre.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.21 | region, global, net, server | `moderation` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Listen. |
+
+Resultat: `bytes`. En NBT-liste med samlinger. En operatør har `uuid`, `name`, `level` og `bypass`, en spiller på hvitelisten `uuid` og `name`, en utestengelse `uuid` og `name` eller ellers `ip`, `created` og `source`, og `expires` og `reason` der den har dem. Tider er i millisekunder siden 1970.
+
+## access_change
+
+Endrer en av disse listene når kallet er over, og lagrer den. Ingen får beskjed, og ingen som er her, kobles fra: det gjør `player_kick`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.21 | global, server | `moderation` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Listen. |
+| `entry` | `bytes` | En NBT-samling slik `access_read` gir en. `uuid`, eller `ip`, sier hvem det gjelder, og resten kan utelates. |
+| `add` | `bool` | Om den skal legges til, over en som er der, eller tas av. |
+
+Returnerer 0 når kallet lykkes.
+
+## server_settings
+
+Innstillingene serveren kjører med nå, etter navnene i `server.properties`. En kommando eller administrasjonsgrensesnittet kan ha endret en siden serveren startet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.21 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling: en byte for hver som er av eller på, en int for et tall og en streng for resten. `server-port` er 0 til serveren lytter.
+
+## server_set_setting
+
+Endrer en innstilling og det den gjør når kallet er over, og skriver den til `server.properties`, slik administrasjonsgrensesnittet gjør. `not_found` for en som ikke kan endres mens serveren kjører, og `bad_argument` for en verdi den ikke kan ha.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.21 | global, server | `console` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Navnet i `server.properties`, for eksempel `max-players` eller `white-list`. |
+| `value` | `bytes` | Verdien, slik `server_settings` gir den. |
+
+Returnerer 0 når kallet lykkes.

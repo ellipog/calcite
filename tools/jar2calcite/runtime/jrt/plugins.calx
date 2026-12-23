@@ -1,18 +1,21 @@
 module jrt.plugins
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_BREAK_EVENT, BLOCK_FACE, BLOCK_PLACE_EVENT, CRAFT_SERVER, DAMAGE_CAUSE, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_DEATH_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
+import jrt.classes.{ACTION, ASYNC_PLAYER_CHAT_EVENT, BLOCK_BREAK_EVENT, BLOCK_FACE, BLOCK_PLACE_EVENT, COMMANDS_EVENT, CRAFT_SERVER, DAMAGE_CAUSE, ENTITY_DAMAGE_BY_ENTITY_EVENT, ENTITY_DAMAGE_EVENT, EQUIPMENT_SLOT, EVENT_RESULT, FILE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_HASH_MAP, INVALID_PLUGIN_EXCEPTION, INVOCATION_TARGET_EXCEPTION, JAVA_PLUGIN, PERMISSION_DEFAULT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_DEATH_EVENT, PLAYER_INTERACT_EVENT, PLAYER_JOIN_EVENT, PLAYER_MOVE_EVENT, PLAYER_QUIT_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_TELEPORT_EVENT, PLUGIN_DESCRIPTION_FILE, PLUGIN_DISABLE_EVENT, PLUGIN_ENABLE_EVENT, QUIT_REASON, SIMPLE_PLUGIN_MANAGER, TELEPORT_CAUSE}
+import jrt.command_map.{sync_commands}
 import jrt.commands.{CommandPlan, add_command, complete_line, find_command, owner_of as command_owner, run_line}
 import jrt.enums_bukkit.{default_named, find_constant, known}
 import jrt.events.{CAUSE, FROM, MESSAGE, TO, fire, full_name, is_cancelled, is_click_cancelled, new_event, unregister_all_of}
-import jrt.game.{PERMISSIONS, PLUGINS, add_to, all_plugins, array_of, component, jar_of, json_of, list_in, listed, log_thrown, plugin_of, plugin_with, set_listed, text_list}
-import jrt.outside.{CommandSpec, Place, Uuid}
+import jrt.game.{PLUGINS, add_to, all_plugins, array_of, component, jar_of, json_of, list_in, listed, log_thrown, plugin_of, plugin_with, set_listed, text_list}
+import jrt.outside.{Place, Uuid}
 import jrt.file_systems.{at_exit}
 import jrt.lang
 import jrt.logging.{logger_name as name_of_logger, new_logger}
 import jrt.object.{new_table, same, table_put, text_of}
 import jrt.plugin_events.{tell, tell_started}
-import jrt.players.{Who, add_permission, entity_ref, everyone, find_permission, forget, new_permission, player_ref, sender}
+import jrt.permissions.{add_permission, find_permission, new_permission}
+import jrt.players.{Who, entity_ref, everyone, forget, player_ref, sender}
+import jrt.region_schedulers.{cancel_all as cancel_region_tasks}
 import jrt.scheduler.{cancel_all}
 import jrt.jobs.{run_due}
 import jrt.services
@@ -44,6 +47,7 @@ const LOADS_BEFORE: usize = 10
 const CONTRIBUTORS: usize = 11
 const MADE_PERMISSIONS: usize = 12
 const PROVIDES: usize = 13
+const OWN_COMMANDS: usize = 14
 
 // plugin.yml.
 
@@ -87,7 +91,7 @@ fn text_at(y: Yaml, key: str) -> String? {
 }
 
 // A list of texts, or one text as a list of it.
-fn texts_at(y: Yaml, key: str) -> List<String> {
+fn texts_at(y: Yaml, key: String) -> List<String> {
     let v = y.get(key) else return []
     if let one = shown(v) {
         return [one]
@@ -126,7 +130,31 @@ fn new_description(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
     }
     let made = try new_permissions(mut vm, y)
     vm.put_r(o, MADE_PERMISSIONS, made)
+    let commands = try new_commands(mut vm, y)
+    vm.put_r(o, OWN_COMMANDS, commands)
     return o
+}
+
+// The commands in it: each one's settings, which are texts, or a list for its aliases if that's how
+// they're written.
+fn new_commands(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    if let Map(all) = y.get("commands") ?? Yaml.Null {
+        for (key, about) in all {
+            let one = new_table(mut vm, LINKED_HASH_MAP, true)
+            if let Map(settings) = about {
+                for (name, value) in settings {
+                    let word = shown(name) ?? "null"
+                    let held = if let t = shown(value) { vm.new_text(t) } else { text_list(mut vm, texts_at(about, word)) }
+                    let named = vm.new_text(word)
+                    _ = try table_put(mut vm, one, named, held)
+                }
+            }
+            let called = vm.new_text(shown(key) ?? "null")
+            _ = try table_put(mut vm, out, called, one)
+        }
+    }
+    return out
 }
 
 fn new_permissions(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
@@ -136,16 +164,14 @@ fn new_permissions(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
         for (key, about) in all {
             let name = shown(key) ?? "null"
             // A permission can hold others under its children, which is where a nested one is made.
-            var children: List<String> = []
+            var children: List<(String, bool)> = []
             if let Map(given) = about.get("children") ?? Yaml.Null {
                 for (child, held) in given {
-                    if held.as_bool() ?? true {
-                        children.push((shown(child) ?? "null").to_lower_root())
-                    }
+                    children.push(((shown(child) ?? "null").to_lower_root(), held.as_bool() ?? true))
                 }
             }
             children.extend(match about.get("children") ?? Yaml.Null {
-                Seq(_) => texts_at(about, "children").map(|c| c.to_lower_root()),
+                Seq(_) => texts_at(about, "children").map(|c| (c.to_lower_root(), true)),
                 _ => [],
             })
             let word = text_at(about, "default") ?? usual.copy()
@@ -154,7 +180,7 @@ fn new_permissions(vm: mut Vm, y: Yaml) -> Ref ! Thrown {
                 vm.host.log("ERROR", "Permission node '{name}' in plugin description file has an unknown default: {word}")
                 fallback = known(mut vm, PERMISSION_DEFAULT, "OP")
             }
-            out.push(new_permission(mut vm, name, text_at(about, "description") ?? "", fallback, children))
+            out.push(try new_permission(mut vm, name, text_at(about, "description") ?? "", fallback, children))
         }
     }
     return vm.new_list(out)
@@ -241,13 +267,13 @@ pub fn is_enabled(vm: Vm, this: Ref) -> bool ! Thrown {
 pub fn get_command(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let wanted = try vm.text(name)
-    let found = try find_command(mut vm, wanted)
+    let found = find_command(mut vm, wanted)
     if found == NULL or command_owner(vm, found) == this {
         return found
     }
     // Another plugin has it by that name, and this one's is only there with its own before it.
     let own_name = try vm.text(vm.peek_r(this, PLUGIN_NAME))
-    let own_one = try find_command(mut vm, "{own_name.to_lower_root()}:{wanted}")
+    let own_one = find_command(mut vm, "{own_name.to_lower_root()}:{wanted}")
     return if own_one != NULL and command_owner(vm, own_one) == this { own_one } else { NULL }
 }
 
@@ -403,6 +429,11 @@ pub fn meta_permissions(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, MADE_PERMISSIONS)
 }
 
+//@ org/bukkit/plugin/PluginDescriptionFile.getCommands()Ljava/util/Map;
+pub fn meta_commands(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWN_COMMANDS)
+}
+
 //@ org/bukkit/plugin/PluginDescriptionFile.getFullName()Ljava/lang/String;
 //@ io/papermc/paper/plugin/configuration/PluginMeta.getDisplayName()Ljava/lang/String;
 pub fn meta_full_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
@@ -515,29 +546,6 @@ pub fn disable_plugin(vm: mut Vm, _this: Ref, plugin: Ref) ! Thrown {
     disable(mut vm, plugin)
 }
 
-//@ org/bukkit/plugin/PluginManager.getPermission(Ljava/lang/String;)Lorg/bukkit/permissions/Permission;
-pub fn get_permission(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
-    let wanted = (try vm.text(name)).to_lower_root()
-    let all = list_in(mut vm, PERMISSIONS)
-    for p in listed(vm, all) {
-        if (try vm.text(vm.peek_r(p, 0))).to_lower_root() == wanted {
-            return p
-        }
-    }
-    return NULL
-}
-
-//@ org/bukkit/plugin/PluginManager.addPermission(Lorg/bukkit/permissions/Permission;)V
-pub fn put_permission(vm: mut Vm, this: Ref, permission: Ref) ! Thrown {
-    let name = try vm.get_r(permission, 0)
-    let had = try get_permission(mut vm, this, name)
-    if had != NULL {
-        let node = (try vm.text(name)).to_lower_root()
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The permission {node} is already defined!")
-    }
-    try add_permission(mut vm, permission)
-}
-
 // Turning it on and off.
 
 fn say(vm: mut Vm, plugin: Ref, text: String) {
@@ -583,6 +591,7 @@ pub fn load_all(vm: mut Vm) {
     for p in in_turn(mut vm) {
         take_in(mut vm, p)
     }
+    sync_commands(mut vm)
 }
 
 // The plugins in the order Paper enables them: those that say `load: STARTUP` and then the rest, each in
@@ -610,7 +619,15 @@ pub fn enable_all(vm: mut Vm) {
     for p in in_turn(mut vm) {
         _ = enable(mut vm, p)
     }
+    // Those Paper registers once every plugin is enabled, where one has any.
+    let event = vm.single(COMMANDS_EVENT)
+    if vm.peek_r(event, 0) != NULL {
+        if let err(e) = (vm.hooks.run)(mut vm, event) {
+            log_thrown(mut vm, "ERROR", "Error occurred while registering commands", e)
+        }
+    }
     tell_started(mut vm)
+    sync_commands(mut vm)
 }
 
 /// Disables every plugin as the server stops or puts them away. Then come the threads they gave
@@ -636,6 +653,7 @@ pub fn disable_all(vm: mut Vm) {
 pub fn load(vm: mut Vm, plugin: Ref) {
     run_on_load(mut vm, plugin)
     take_in(mut vm, plugin)
+    sync_commands(mut vm)
 }
 
 fn run_on_load(vm: mut Vm, plugin: Ref) {
@@ -694,10 +712,8 @@ fn register(vm: mut Vm, plugin: Ref) ! Thrown {
     if is_papers {
         return
     }
-    let owner = if all_plugins(mut vm).len() > 1 { (try vm.text(vm.peek_r(plugin, PLUGIN_NAME))).to_lower_root() } else { String() }
     for plan in command_plans(y).0 {
-        vm.host.add_command(CommandSpec { name: plan.name.to_lower_root(), aliases: plan.aliases.map(|a| a.to_lower_root()), description: plan.about.copy(), permission: plan.permission.copy() ?? "", plugin: owner.copy() })
-        add_command(mut vm, plugin, plan)
+        try add_command(mut vm, plugin, plan)
     }
 }
 
@@ -716,6 +732,9 @@ pub fn disable(vm: mut Vm, plugin: Ref) {
     if let err(e) = cancel_all(mut vm, plugin) {
         log_thrown(mut vm, "ERROR", "Error occurred while cancelling tasks for {name}", e)
     }
+    if let err(e) = cancel_region_tasks(mut vm, plugin, -1) {
+        log_thrown(mut vm, "ERROR", "Error occurred while cancelling tasks for {name} (Is it up to date?)", e)
+    }
     if let err(e) = services.unregister_all(mut vm, plugin) {
         log_thrown(mut vm, "ERROR", "Error occurred while unregistering services for {name} (Is it up to date?)", e)
     }
@@ -723,6 +742,10 @@ pub fn disable(vm: mut Vm, plugin: Ref) {
         log_thrown(mut vm, "ERROR", "Error occurred while unregistering events for {name}", e)
     }
     at_exit(mut vm)
+    for i in 0..vm.leavers.len() {
+        let let_go = vm.leavers[i]
+        let_go(mut vm, plugin)
+    }
 }
 
 // What the server calls. Between two of these the machine may collect its garbage.
@@ -755,6 +778,11 @@ pub fn complete_command(vm: mut Vm, who: Who, line: String) -> List<String> {
 pub fn tick(vm: mut Vm) {
     let now = vm.host.now_millis()
     run_due(mut vm, now)
+    sync_commands(mut vm)
+    for i in 0..vm.tickers.len() {
+        let work = vm.tickers[i]
+        work(mut vm)
+    }
 }
 
 // Fires an event. Only a broken event of the plugin's own can fail here.
