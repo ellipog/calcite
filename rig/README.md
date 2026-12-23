@@ -1348,6 +1348,18 @@ calx rig/lockstep.calx --mob-ai        # with plugins that wrap mob AI loaded
 
 One flag at a time runs it with a plugin loaded, or a scene set up, that a replay has to repeat: `--terrain`, `--mob-ai`, `--hooks`, `--virtual`, `--combat`, `--block-rules`, `--redstone-power`, `--physics`, `--pathfinding`, `--fluid-rules`, `--spawning`, `--raids`, `--trades` and `--portal-riders`. The script's header says what each loads.
 
+## Regions, where vanilla can't be compared
+
+With players far apart and `parallel-regions` on, each region draws from random streams of its own, so mobs spawn and crops grow on other spots than vanilla's ([D2616](../docs/decisions/D2616.md)). Two tools check what the sessions then can't (CAL-2804).
+
+```sh
+calx run --release src/rig/region_rates.calx -- --mode off --seed 1 --out DIR   # and with --mode on
+calx run --release src/rig/region_rates.calx -- --report DIR
+calx run --release src/rig/long_run.calx -- --server PATH --dir DIR --minutes 240
+```
+
+[`region_rates.calx`](../src/rig/region_rates.calx) counts how often each kind of mob spawns, how many are alive and how many blocks change, with the setting off and on, and compares them seed by seed. [`long_run.calx`](../src/rig/long_run.calx) runs the server for hours with bots that join, leave, die and cross regions. It restarts the server in place and then stops and starts it, and fails on a crash, a stall, memory that keeps growing or a world that doesn't load again.
+
 ## Tests and CI
 ```sh
 calx test rig/runner/tests/test_runner.calx       # the runner
