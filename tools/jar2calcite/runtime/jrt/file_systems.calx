@@ -4,15 +4,19 @@ import java.glob.{glob_regex}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.buffers.{one_of}
 
-import jrt.classes.{CLOSED_WATCH_SERVICE_EXCEPTION, FILE_ARRAY, FILE_MATCHER, FILE_SYSTEM_NOT_FOUND_EXCEPTION, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINUX_FILE_SYSTEM, LINUX_FILE_SYSTEM_PROVIDER, LINUX_WATCH_KEY, LINUX_WATCH_SERVICE, LONG_ARRAY, NOT_DIRECTORY_EXCEPTION, NO_SUCH_FILE_EXCEPTION, OBJECT, PATH, STD_WATCH_EVENT, STD_WATCH_EVENT_KIND, STRING_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, URL}
+import jrt.classes.{CLOSED_WATCH_SERVICE_EXCEPTION, FILE_SYSTEM_ALREADY_EXISTS_EXCEPTION, NO_SUCH_METHOD_ERROR, PROVIDER_NOT_FOUND_EXCEPTION, ZIP_EXCEPTION, ZIP_FILE_SYSTEM, ZIP_PROVIDER, FILE_ARRAY, FILE_MATCHER, FILE_SYSTEM_NOT_FOUND_EXCEPTION, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINUX_FILE_SYSTEM, LINUX_FILE_SYSTEM_PROVIDER, LINUX_WATCH_KEY, LINUX_WATCH_SERVICE, LONG_ARRAY, NOT_DIRECTORY_EXCEPTION, NO_SUCH_FILE_EXCEPTION, OBJECT, PATH, STD_WATCH_EVENT, STD_WATCH_EVENT_KIND, STRING_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, URL}
+import jrt.calendar.{days_to}
 import jrt.data.{Data, Str}
-import jrt.files.{absolute, at_path, disk_delete_file, disk_list_folder, failure, file_path, host_path, info, new_file, new_path, path_of, path_text, resolved, tidy}
+import jrt.disk.{ZIP, is_in_zip}
+import jrt.files.{absolute, at_path, disk_delete_file, disk_list_folder, failure, file_path, host_path, info, new_file, new_path, path_of, path_text, read_file, resolved, seen, tidy}
 import jrt.jobs.{NEVER, pause, until}
 import jrt.net.{get_path as uri_path, new_uri, open_url}
-import jrt.object.{new_table}
+import jrt.object.{new_table, text_of}
 import jrt.regex.{compile_text, matcher_for, matches, wrong_syntax}
 import jrt.times.{unit_nanos}
 import jrt.vm.{Vm, Want}
+import jrt.zip_format.{content, directory}
+import std.url.{decode as percent_decode}
 
 // `FileSystem`, the patterns and the watch services it gives, and what `File` and `Path` have beyond the files
 // themselves: their addresses, and what a file may do.
@@ -51,6 +55,13 @@ pub fn file_to_uri(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ java/nio/file/Path.toUri()Ljava/net/URI;
 pub fn path_to_uri(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try path_text(vm, this)
+    if is_in_zip(given) {
+        let system = try path_system(mut vm, this)
+        let zip = absolute(vm, try vm.text(vm.peek_r(system, 0)))
+        let inside = seen(absolute(vm, given))
+        return try new_uri(mut vm, "jar:file://{escaped(zip, true)}!{escaped(inside, true)}")
+    }
     let full = full_path(vm, try path_text(vm, this))
     return try new_uri(mut vm, "file://{escaped(full, true)}")
 }
@@ -114,6 +125,15 @@ pub fn path_of_uri(vm: mut Vm, uri: Ref) -> Ref ! Thrown {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Missing scheme")
     }
     let scheme = try vm.text(named)
+    if scheme.to_lower_root() == "jar" {
+        let (zip, inside) = try jar_address(mut vm, uri)
+        let system = open_zip(vm, zip)
+        if system == NULL {
+            fail Thrown.Ex(vm.new_object(FILE_SYSTEM_NOT_FOUND_EXCEPTION))
+        }
+        let folder = zip_folder(vm, system)
+        return new_path(mut vm, "/{folder}/{inside}")
+    }
     if scheme.to_lower_root() != "file" {
         fail vm.raise(FILE_SYSTEM_NOT_FOUND_EXCEPTION, "Provider \"{scheme}\" not installed")
     }
@@ -197,8 +217,224 @@ pub fn default_system(vm: mut Vm) -> Ref {
 
 //@ java/nio/file/Path.getFileSystem()Ljava/nio/file/FileSystem;
 pub fn path_system(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
+    let path = try path_text(vm, this)
+    if is_in_zip(path) {
+        for system in zips(vm) {
+            if path.trim_prefix("/").split("/")[0] == zip_folder(vm, system) {
+                return system
+            }
+        }
+    }
     return default_system(mut vm)
+}
+
+// Zips as file systems. refs of one: the zip's path as it was given. prims: its number, which its folder on
+// `Vm.disk` has, and whether it's closed. The one object of the class that `Vm.single` gives has the list of all
+// that were opened.
+
+const Z_PATH: usize = 0
+const Z_NUMBER: usize = 0
+const Z_CLOSED: usize = 1
+
+fn zips(vm: Vm) -> List<Ref> {
+    let holder = vm.singles.get(ZIP_FILE_SYSTEM) ?? NULL
+    if holder != NULL {
+        if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
+            return xs.copy()
+        }
+    }
+    return []
+}
+
+fn zip_folder(vm: Vm, system: Ref) -> String {
+    return "{ZIP}{vm.peek_i(system, Z_NUMBER)}"
+}
+
+// The open one for this zip, or null.
+fn open_zip(vm: Vm, path: String) -> Ref {
+    for system in zips(vm) {
+        let ok(its_own) = vm.text(vm.peek_r(system, Z_PATH)) else continue
+        if vm.peek_i(system, Z_CLOSED) == 0 and host_path(vm, its_own) == host_path(vm, path) {
+            return system
+        }
+    }
+    return NULL
+}
+
+// The zip a `jar:file:/a/b.jar!/c` is in, and what it names there.
+fn jar_address(vm: mut Vm, uri: Ref) -> (String, String) ! Thrown {
+    let whole = try vm.text(vm.peek_r(uri, 0))
+    let address = whole[4..].copy()
+    let (zip, inside) = address.split_once("!") ?? (address.copy(), String("/"))
+    if not zip.starts_with("file:") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "URI scheme is not \"file\"")
+    }
+    let path = unescaped(zip[5..].copy())
+    // `file:///a` and `file:/a` are the same.
+    return (tidy(if path.starts_with("//") { path[2..].copy() } else { path }), unescaped(inside.trim_prefix("/").copy()))
+}
+
+fn unescaped(text: String) -> String {
+    return percent_decode(text)
+}
+
+fn zip_time(time: u32) -> i64 {
+    let day = days_to(1980 + i64(time >> 25), i32.wrap(time >> 21 & 15), i32.wrap(time >> 16 & 31))
+    return (day * 86400 + i64(time >> 11 & 31) * 3600 + i64(time >> 5 & 63) * 60 + i64(time & 31) * 2) * 1000
+}
+
+fn open_system(vm: mut Vm, path: String, options: Ref) -> Ref ! Thrown {
+    if at_path(vm, path) == none {
+        if options != NULL {
+            let key = vm.new_text("create")
+            let wanted = try (vm.hooks.map_get)(mut vm, options, key)
+            if wanted != NULL and (try text_of(mut vm, wanted)) == "true" {
+                fail vm.raise(NO_SUCH_METHOD_ERROR, "java.nio.file.FileSystems.newFileSystem that makes a new zip")
+            }
+        }
+        fail vm.raise(FILE_SYSTEM_NOT_FOUND_EXCEPTION, path)
+    }
+    let bytes = try read_file(mut vm, path)
+    if bytes.len() < 4 or bytes[..2] != "PK".to_bytes() {
+        fail vm.raise(PROVIDER_NOT_FOUND_EXCEPTION, "Provider not found")
+    }
+    var files: List<(String, List<u8>, i64)> = []
+    match directory(bytes) {
+        ok(all) => {
+            try vm.need(1, bytes.len())
+            for e in all.0 {
+                // A class of the plugin's own has its name there and nothing in it.
+                let held = if let ok(b) = content(bytes, e) { b } else { List<u8>() }
+                files.push((e.name.copy(), held, zip_time(e.time)))
+            }
+        },
+        err(why) => fail vm.raise(ZIP_EXCEPTION, why),
+    }
+    let holder = vm.single(ZIP_FILE_SYSTEM)
+    var all = zips(vm)
+    let made = vm.new_object(ZIP_FILE_SYSTEM)
+    let shown = vm.new_text(path.copy())
+    vm.put_r(made, Z_PATH, shown)
+    vm.put_i(made, Z_NUMBER, i32.wrap(all.len()) + 1)
+    all.push(made)
+    vm.set_data(holder, Data.Refs(all))
+    let folder = zip_folder(vm, made)
+    vm.disk.put_zip("/{folder}", files)
+    return made
+}
+
+//@ java/nio/file/FileSystems.newFileSystem(Ljava/nio/file/Path;)Ljava/nio/file/FileSystem;
+pub fn new_system(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let text = try path_text(vm, path)
+    return try open_system(mut vm, text, NULL)
+}
+
+//@ java/nio/file/FileSystems.newFileSystem(Ljava/nio/file/Path;Ljava/lang/ClassLoader;)Ljava/nio/file/FileSystem;
+pub fn new_system_by(vm: mut Vm, path: Ref, _loader: Ref) -> Ref ! Thrown {
+    return try new_system(mut vm, path)
+}
+
+//@ java/nio/file/FileSystems.newFileSystem(Ljava/nio/file/Path;Ljava/util/Map;)Ljava/nio/file/FileSystem;
+pub fn new_system_with(vm: mut Vm, path: Ref, options: Ref) -> Ref ! Thrown {
+    let text = try path_text(vm, path)
+    try vm.not_null(options)
+    return try open_system(mut vm, text, options)
+}
+
+//@ java/nio/file/FileSystems.newFileSystem(Ljava/nio/file/Path;Ljava/util/Map;Ljava/lang/ClassLoader;)Ljava/nio/file/FileSystem;
+pub fn new_system_all(vm: mut Vm, path: Ref, options: Ref, _loader: Ref) -> Ref ! Thrown {
+    return try new_system_with(mut vm, path, options)
+}
+
+//@ java/nio/file/FileSystems.newFileSystem(Ljava/net/URI;Ljava/util/Map;)Ljava/nio/file/FileSystem;
+pub fn new_system_at(vm: mut Vm, uri: Ref, options: Ref) -> Ref ! Thrown {
+    let scheme = try vm.get_r(uri, SCHEME)
+    if scheme == NULL {
+        fail Thrown.NullPointer
+    }
+    let named = try vm.text(scheme)
+    if named.to_lower_root() == "file" {
+        fail Thrown.Ex(vm.new_object(FILE_SYSTEM_ALREADY_EXISTS_EXCEPTION))
+    }
+    if named.to_lower_root() != "jar" {
+        fail vm.raise(PROVIDER_NOT_FOUND_EXCEPTION, "Provider \"{named}\" not found")
+    }
+    let (zip, _) = try jar_address(mut vm, uri)
+    if open_zip(vm, zip) != NULL {
+        fail Thrown.Ex(vm.new_object(FILE_SYSTEM_ALREADY_EXISTS_EXCEPTION))
+    }
+    return try open_system(mut vm, zip, options)
+}
+
+//@ java/nio/file/FileSystems.newFileSystem(Ljava/net/URI;Ljava/util/Map;Ljava/lang/ClassLoader;)Ljava/nio/file/FileSystem;
+pub fn new_system_at_by(vm: mut Vm, uri: Ref, options: Ref, _loader: Ref) -> Ref ! Thrown {
+    return try new_system_at(mut vm, uri, options)
+}
+
+//@ java/nio/file/FileSystems.getFileSystem(Ljava/net/URI;)Ljava/nio/file/FileSystem;
+pub fn system_at(vm: mut Vm, uri: Ref) -> Ref ! Thrown {
+    let scheme = try vm.get_r(uri, SCHEME)
+    if scheme != NULL and (try vm.text(scheme)).to_lower_root() == "jar" {
+        let (zip, _) = try jar_address(mut vm, uri)
+        let system = open_zip(vm, zip)
+        if system == NULL {
+            fail Thrown.Ex(vm.new_object(FILE_SYSTEM_NOT_FOUND_EXCEPTION))
+        }
+        return system
+    }
+    return default_system(mut vm)
+}
+
+//@ jdk/nio/zipfs/ZipFileSystem.getPath(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;
+pub fn zip_path(vm: mut Vm, this: Ref, first: Ref, more: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let plain = try path_of(mut vm, first, more)
+    let text = try path_text(vm, plain)
+    let folder = zip_folder(vm, this)
+    let slash = if text.starts_with("/") { "/" } else { "" }
+    let rest = text.trim_prefix("/")
+    return new_path(mut vm, if rest.is_empty() { "{slash}{folder}" } else { "{slash}{folder}/{rest}" })
+}
+
+//@ jdk/nio/zipfs/ZipFileSystem.isOpen()Z
+pub fn zip_is_open(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, Z_CLOSED)) == 0
+}
+
+//@ jdk/nio/zipfs/ZipFileSystem.isReadOnly()Z
+pub fn zip_read_only(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ jdk/nio/zipfs/ZipFileSystem.close()V
+pub fn zip_close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, Z_CLOSED, 1)
+    let folder = zip_folder(vm, this)
+    vm.disk.drop_zip("/{folder}")
+}
+
+//@ jdk/nio/zipfs/ZipFileSystem.getRootDirectories()Ljava/lang/Iterable;
+pub fn zip_roots(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let folder = zip_folder(vm, this)
+    let root = new_path(mut vm, "/{folder}")
+    return vm.new_list([root])
+}
+
+//@ jdk/nio/zipfs/ZipFileSystem.toString()Ljava/lang/String;
+pub fn zip_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, Z_PATH)
+}
+
+//@ jdk/nio/zipfs/ZipFileSystem.provider()Ljava/nio/file/spi/FileSystemProvider;
+pub fn zip_provider(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(ZIP_PROVIDER)
+}
+
+//@ jdk/nio/zipfs/ZipFileSystemProvider.getScheme()Ljava/lang/String;
+pub fn zip_scheme(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("jar")
 }
 
 //@ java/nio/file/FileSystem.getPath(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;
