@@ -19619,7 +19619,7 @@ impl Entities {
     // `isPassengerOfSameVehicle`. About it is 2 blocks and its speed each way, past what a tick
     // moves it.
     // The boxes of the boats about the body `b`, as far as it may move this tick and 2 more, which it
-    // collides with, `getEntityCollisions` (CAL-315).
+    // collides with, `getEntityCollisions` (CAL-315): not those that ride with it, as for a mob (CAL-3043).
     fn boat_boxes_near(self, b: Body) -> List<Aabb> {
         var out = List<Aabb>()
         if not self.any_boats {
@@ -19627,10 +19627,15 @@ impl Entities {
         }
         let reach = b.vx.abs() + b.vy.abs() + b.vz.abs() + 2.0
         let area = b.bounding_box().inflate(reach, reach, reach)
-        if let fast = self.fast_hard_boxes(area, b.id, none, false) {
+        // Its root by what it rides, as it may be lent out.
+        let root = if let v = b.vehicle { self.root_vehicle(v) } else { b.id }
+        if let fast = self.fast_hard_boxes(area, b.id, some(root), false) {
             return fast
         }
         for id in self.found(area, b.id, BOATS | 8) {
+            if self.root_vehicle(id) == root {
+                continue
+            }
             let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             if hard_box(e.value!) {
                 out.push(box_of(e.value!))
@@ -19910,6 +19915,7 @@ impl Entities {
         let has_mobs_here = not self.mob_ids.is_empty()
         let nav_spheres = if allow_land and has_mobs_here { self.nav_spheres_conservative() } else { List<(f64, f64, f64, f64)>() }
         let max_y = self.max_y
+        let hard = if self.any_boats { self.hard_boxes() } else { List<Aabb>() }
         while self.compact_cursor < self.compact_end {
             let idx = self.compact_cursor
             let alive = self.compact_falling[idx].alive
@@ -19967,13 +19973,13 @@ impl Entities {
             var (hit_y, hit_st) = blocks.collision_column_fast(bx, bz, check_hi, check_lo - 1)
             // Whether its tick is made step by step: where a chunk isn't loaded, or something other than a
             // block of the column it falls through may be in its way.
-            var by_steps = false
+            var by_steps = holds_up(hard, bx, bz, y1, y0)
             // Its move's collisions look at the chunks about it before anything loads them, so its
             // tick leaves no ticket on its own (CAL-3031). Asked once it's known to be made here.
             var looked = false
             if hit_y == i32.MAX {
                 looked = blocks.look_about(bx - 1, bz - 1, bx + 1, bz + 1)
-                by_steps = not looked
+                by_steps = by_steps or not looked
                 hit_y = i32.MIN
                 hit_st = 0u32
                 var iy = check_hi
@@ -20165,6 +20171,7 @@ impl Entities {
         var floor0_ok = false
         var floor1_st: u32 = u32.MAX
         var floor1_ok = false
+        let hard = if self.any_boats { self.hard_boxes() } else { List<Aabb>() }
         let hot_len = self.hot.len()
         let allow_land = can_fast_land and self.mob_ids.is_empty()
         var ears = Ears()
@@ -20231,6 +20238,9 @@ impl Entities {
                             last_concrete = c
                             last_land_ok = lo
                             (a, c, lo)
+                        }
+                        if holds_up(hard, bx, bz, p.body.y + p.body.vy - 0.04, p.body.y) {
+                            break
                         }
                         let (fk, ly, hst) = p.tick_air_or_land_fast(f, blocks, air, concrete, allow_land and st_land_ok, min_y, self.max_y)
                         fast_kind = fk
@@ -22283,7 +22293,14 @@ impl Entities {
             if let Entity.Tnt(p) = mut ent {
                 was_tnt = true
                 p.turn = self.tnt_now
+                // The boats and shulkers about it, which it collides with, `canBeCollidedWith` (CAL-3043).
+                if self.any_boats {
+                    p.body.others = self.boat_boxes_near(p.body)
+                }
                 let out = p.tick(f, m, t, blocks, fast_lava, mut sounds)
+                if not p.body.others.is_empty() {
+                    p.body.others.clear()
+                }
                 if let landed = p.body.farmland_fall.take() {
                     let (fell, _, _, _) = landed
                     _ = self.farmland_draw(fell)
@@ -22324,7 +22341,9 @@ impl Entities {
     // level to make before its removal's sent, after its tick's sounds.
     fn tick_tnt<B: CollisionBlocks + Rain + Gateways>(mut self, i: usize, tnt: own PrimedTnt, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = tnt
+        p.body.others = self.boat_boxes_near(p.body)
         let out = p.tick(f, m, t, blocks, fast_lava, mut sounds)
+        p.body.others.clear()
         if let landed = p.body.farmland_fall.take() {
             let (fell, _, _, _) = landed
             _ = self.farmland_draw(fell)
@@ -24643,7 +24662,14 @@ impl Entities {
                     }
                     self.landing = kept
                 }
+                // The boats and shulkers about it, which hold it up, `canBeCollidedWith` (CAL-3043).
+                if self.any_boats {
+                    p.body.others = self.boat_boxes_near(p.body)
+                }
                 p.tick(f, m, t, blocks, air, concrete, self.the_end, min_y, self.max_y, mut sounds)
+                if not p.body.others.is_empty() {
+                    p.body.others.clear()
+                }
                 if let landed = p.body.farmland_fall.take() {
                     let (fell, _, _, _) = landed
                     _ = self.farmland_draw(fell)
@@ -24737,6 +24763,7 @@ impl Entities {
     fn tick_falling<B: CollisionBlocks + Rain + Gateways>(mut self, i: usize, falling: own FallingBlock, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, min_y: i32, sounds: mut List<EntitySound>) {
         self.fell_away.clear()
         var p = falling
+        p.body.others = self.boat_boxes_near(p.body)
         let block = f.block(p.state)
         let air = f.is_air(p.state)
         let concrete = f.is_a(block, String("ConcretePowderBlock"))
@@ -24750,6 +24777,7 @@ impl Entities {
             self.landing = kept
         }
         p.tick(f, m, t, blocks, air, concrete, self.the_end, min_y, self.max_y, mut sounds)
+        p.body.others.clear()
         if let landed = p.body.farmland_fall.take() {
             let (fell, _, _, _) = landed
             _ = self.farmland_draw(fell)
@@ -37635,6 +37663,17 @@ fn ask_as_landed<B: CollisionBlocks>(blocks: B, x: i32, y: i32, z: i32) {
     _ = blocks.collision_state(x, y - 1, z)
     post_chunk_reads(blocks, String("minecraft:hit_ground"), f64(x) + 0.5, f64(z) + 0.5)
     _ = blocks.collision_state(x, y, z)
+}
+
+// Whether a box of `hard`, `hard_boxes`, is in the way of a block that falls down the column `bx`, `bz` to
+// `y1` from `y0`, a hair wider than it is so what it touches counts too (CAL-3043).
+fn holds_up(hard: List<Aabb>, bx: i32, bz: i32, y1: f64, y0: f64) -> bool {
+    for b in hard {
+        if b.intersects(f64(bx) - 0.01, y1 - 0.01, f64(bz) - 0.01, f64(bx) + 1.01, y0 + 1.0, f64(bz) + 1.01) {
+            return true
+        }
+    }
+    return false
 }
 
 // Whether `e` is collided with as a block is, `canBeCollidedWith`: a boat, or a living shulker
