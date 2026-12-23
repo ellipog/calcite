@@ -828,6 +828,24 @@ impl TerrainColumns {
         return none
     }
 
+    // As `Columns.cached_conductor`, where the chunk is full, as a spawn reads no other's blocks.
+    fn known_conductor(self, k: i64, x: i32, y: i32, z: i32) -> bool? {
+        if self.buckets.is_empty() {
+            return none
+        }
+        let ct = self.buckets[terrain_bucket_of(k)].value.chunks.find(k) else return none
+        if not ct.value.full {
+            return none
+        }
+        if let c = ct.value.live {
+            return c.value.known_conductor(x, y, z)
+        }
+        if let SlotView.Saved(c) = ct.value.slot {
+            return c.value.known_conductor(x, y, z)
+        }
+        return none
+    }
+
     // The biome at `x`, `y`, `z` of the chunk at `k`, as `column_biome` reads a loaded one's.
     fn biome_at(self, k: i64, x: i32, y: i32, z: i32) -> i32 {
         let ct = self.chunk(k) else return -1
@@ -3371,6 +3389,9 @@ pub struct Level {
     // their holders came to be full, each to take the place of what's held as it comes.
     init_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     init_bodies: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Those held as `close_decorated` handed them to be saved, each with its last hand-over, which
+    // `drained` tells the generator.
+    held_decorated: Map<i64, u64> = Map<i64, u64>()
     finish_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     // In a replay, the chunks whose next read the recording's generator handed back decorated and
     // no further (CAL-901).
@@ -5815,6 +5836,16 @@ impl Level {
         var in_fresh = Box(Level.new(0, 0))
         self.mob_view(mut in_fresh, fresh)
         return (was_stale, was_kept, in_kept.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
+    }
+
+    /// The chunks held whole and unsaved that the journal's next batch doesn't have, as no one
+    /// changed them since they were made, for tests (CAL-2917).
+    pub fn unqueued_for_test(self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for k in self.unsaved {
+            if self.saves_whole(k) and not self.journal_dirty.contains(k) { out.push(unpacked(k)) }
+        }
+        return out
     }
 
     /// How many block entities wait to be promoted in the chunk at `pos`, for tests (CAL-2916).
@@ -23079,12 +23110,8 @@ impl Level {
         self.touched_tick = -1
     }
 
-    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
-    /// every decoration that changed what's held decorated and no further, `Done.Drained`
-    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
-    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
-    /// then the IO thread writes what it's been handed and closes the region files.
-    pub fn drained(mut self) {
+    /// Each unsaved chunk held decorated and no further handed to be saved, `drained`'s first step.
+    pub fn close_decorated(mut self) {
         var keys = List<i64>()
         for k in self.unsaved {
             if self.init_bodies.contains(k) {
@@ -23098,13 +23125,26 @@ impl Level {
                 if s.init_only { held.push((k, s.handed)) }
             }
         }
-        held.sort()
+        for (k, handed) in held { self.held_decorated.insert(k, handed) }
         for k in keys {
             self.close_chunk(k)
         }
+    }
+
+    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
+    /// every decoration that changed what's held decorated and no further, `Done.Drained`
+    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
+    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
+    /// then the IO thread writes what it's been handed and closes the region files.
+    pub fn drained(mut self) {
+        self.close_decorated()
         self.columns.invalidate_rtick()
         self.post_lit.clear()
         self.finish_light()
+        var held = List<(i64, u64)>()
+        for (k, handed) in self.held_decorated { held.push((k, handed)) }
+        held.sort()
+        self.held_decorated.clear()
         var jobs = self.jobs.take() else return
         // The generator writes what it kept of any other it handed over, which never came to be
         // held (CAL-2884).
@@ -25661,10 +25701,14 @@ impl Level {
                 with_late_loaded(mut h.loaded, pieces.value)
             }
         }
+        // The last of them, queued for a storage provider before these pieces came (CAL-2917).
+        let queued = self.chunks_checkpointed
+        var again: Whole? = none
         for item in mut self.saving {
             if item.0 == k {
                 let r = with_late_rest(item.1.rest, pieces.value)
                 item.1.rest = r
+                if queued { again = some(item.1.copy()) }
             }
         }
         for shard in mut self.saving_per_shard {
@@ -25672,9 +25716,11 @@ impl Level {
                 if item.0 == k {
                     let r = with_late_rest(item.1.rest, pieces.value)
                     item.1.rest = r
+                    if queued { again = some(item.1.copy()) }
                 }
             }
         }
+        if let whole = again { self.queue_checkpoint(k, whole) }
         if self.preflush_unloaded.contains(k) {
             let r = with_late_rest(self.preflush_unloaded[k].rest, pieces.value)
             self.preflush_unloaded[k].rest = r
@@ -26708,6 +26754,7 @@ impl Level {
     // Saves the chunk at `k` with the light light has for it, if it's lit, once light gives it,
     // as it `went` or as the server stops. A read of it waits for the save.
     fn save_lit(mut self, k: i64, whole: own Whole, went: bool) {
+        if self.chunks_checkpointed { self.queue_checkpoint(k, whole) }
         if not self.lighting {
             self.save_now(k, whole, none, false)
             return
@@ -26723,18 +26770,23 @@ impl Level {
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
 
+    // The chunk at `k`, saved as `whole`, in the rescue journal's next batch, the only way to the
+    // storage provider that keeps the level. As it's handed over, not once light has given it its
+    // light, which a provider isn't given: the last batch may be taken before that, and a save that
+    // waited longer would go over a newer one (CAL-2917).
+    fn queue_checkpoint(mut self, k: i64, whole: Whole) {
+        if not self.journal_dirty.contains(k) {
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
+        if not self.saves_whole(k) {
+            self.journal_unloaded.insert(k, whole.copy())
+        }
+    }
+
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
-        if self.chunks_checkpointed {
-            if not self.journal_dirty.contains(k) {
-                self.journal_dirty.insert(k)
-                self.journal_order.push_last(k)
-            }
-            if not self.saves_whole(k) {
-                self.journal_unloaded.insert(k, whole.copy())
-            }
-        }
         let left = self.saves_waiting.get(k) ?? 0
         if let held = self.jobs.take() {
             var jobs = held
@@ -31042,6 +31094,30 @@ fn led_data(first: str, second: str, w: f32) -> Tag {
     return Tag.Compound(m)
 }
 
+// CAL-2917: a storage provider's chunk that waits for its light is in the journal's next batch again
+// once a piece of its structure comes late, though the last batch had it; an ordinary one isn't.
+@test
+fn a_late_piece_is_journaled_again() {
+    let pos = ChunkPos { x: 3, z: 5 }
+    let k = pos.pack()
+    let table = BlockStates.new([1], [1], 1)
+    for provider in [false, true] {
+        var level = Level.new(0, 0)
+        if provider { level.checkpoint_chunks() }
+        var piece = JavaHashMap<String, Tag>()
+        piece.insert("id", Tag.Str(String("minecraft:msroom")))
+        var start = JavaHashMap<String, Tag>()
+        start.insert("Children", Tag.List([Tag.Compound(piece.copy())]))
+        var starts = JavaHashMap<String, Tag>()
+        starts.insert("minecraft:mineshaft", Tag.Compound(start))
+        level.saving.push_last((k, Whole { chunk: Chunk.new(table, 0, 1, 0).into_shared(), rest: PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), starts)) }))
+        piece.insert("hps", Tag.Byte(1))
+        level.late_starts(pos, Shared([StartPatch { id: String("minecraft:mineshaft"), piece: 0, tag: Tag.Compound(piece) }]))
+        assert(level.journal_dirty.contains(k) == provider and level.journal_unloaded.contains(k) == provider)
+        if provider { assert(level.journal_unloaded[k].rest.unpack().structures.java_equals(level.saving[0].1.rest.unpack().structures) and "{level.journal_unloaded[k].rest.unpack().structures}".contains("hps")) }
+    }
+}
+
 // CAL-2560: a block entity led with values it already holds, to the bit and in its order, keeps
 // the mob waves' terrain; one whose value, a float's bits or its keys' order moves marks its
 // chunk. Each terrain is checked against the level, its tags to the bit, as it's made.
@@ -31788,9 +31864,14 @@ impl SpawnLevel for Level {
         return self.state_here(x, y, z) ?? AIR_STATE
     }
 
-    // Of the chunk being spawned in, the one `chunk_state` reads first.
+    // From the level's terrain where it has some, else from the chunk cached for reads, which
+    // `chunk_state` reads first.
     fn known_conductor(self, x: i32, y: i32, z: i32) -> bool? {
-        if self.terrain != none or self.columns.rtick_key != pack_chunk(x >> 4, z >> 4) {
+        let k = pack_chunk(x >> 4, z >> 4)
+        if let t = self.terrain {
+            return t.value.columns.known_conductor(k, x, y, z)
+        }
+        if self.columns.rtick_key != k {
             return none
         }
         return self.columns.cached_conductor(x, y, z)
