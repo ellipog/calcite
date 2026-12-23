@@ -7,7 +7,7 @@ import tools.jar2calcite.pausing.{SYNCHRONIZED, can_be_dynamic, call_waits, find
 import tools.jar2calcite.library.{LibFn, VmUse, word_parts}
 import tools.jar2calcite.loaders.{shown_text}
 import tools.jar2calcite.mirror.{mirror_of, mirrored}
-import tools.jar2calcite.program.{Program, Target, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by}
+import tools.jar2calcite.program.{Program, Target, Virtual, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
@@ -886,16 +886,10 @@ impl Writer {
     // A method the library calls only from code this plugin never gets to.
     fn dead_hook(mut self, h: usize) ! String {
         let call = self.p.virtuals[h].copy()
-        let sig = try signature(call.desc)
-        var kinds: List<Kind> = [Kind.R]
-        var names: List<String> = ["_o"]
-        for (i, p) in sig.params.enumerate() {
-            kinds.push(kind_of(p))
-            names.push("_a{i}")
-        }
-        self.header("dead_{h}", kinds, names, sig.result)
-        let c = self.absent("{call.owner}.{call.name}{call.desc}, which nothing here calls", sig.result)
-        self.arm_alone(c, sig.result)
+        let (kinds, names, result) = try hook_shape(call)
+        self.header("dead_{h}", kinds, names, result)
+        let c = self.absent("{call.owner}.{call.name}{call.desc}, which nothing here calls", result)
+        self.arm_alone(c, result)
         self.out.push_str("\}\n")
     }
 
@@ -906,16 +900,10 @@ impl Writer {
     // What the library calls a method of the plugin's by when it couldn't go on after a wait.
     fn pinned_hook(mut self, h: usize) ! String {
         let call = self.p.virtuals[h].copy()
-        let sig = try signature(call.desc)
-        var kinds: List<Kind> = [Kind.R]
-        var names: List<String> = ["_o"]
-        for (i, p) in sig.params.enumerate() {
-            kinds.push(kind_of(p))
-            names.push("_a{i}")
-        }
+        let (kinds, names, result) = try hook_shape(call)
         self.out.push_str(comment("{call.owner}.{call.name}{call.desc}, with no waits past it"))
-        self.header("pinned_{h}", kinds, names, sig.result)
-        self.pinned("call_{h}_{plain(call.name)}({with_vm(names)})", sig.result != "V")
+        self.header("pinned_{h}", kinds, names, result)
+        self.pinned("call_{h}_{plain(call.name)}({with_vm(names)})", result != "V")
         self.out.push_str("\}\n")
     }
 
@@ -1726,10 +1714,41 @@ impl Writer {
         return Call { text: "call_{v}_{plain(call.name)}({with_vm(args)})", fails: true, wrap: "", waits: v < self.p.virtual_waits.len() and self.p.virtual_waits[v] }
     }
 
+    // A hook that makes an object, or calls a static method.
+    fn exact_hook(mut self, v: usize, sig: Signature) ! String {
+        let call = self.p.virtuals[v].copy()
+        let is_new = call.name == "<init>"
+        let (kinds, names, result) = try hook_shape(call)
+        self.out.push_str(comment("{call.owner}.{call.name}{call.desc}"))
+        self.header("call_{v}_{plain(call.name)}", kinds, names, result)
+        let id = self.p.class_ids.get(call.owner) ?? 0
+        self.ready_from(-1, some(id), -1)
+        var args: List<String> = []
+        if is_new {
+            self.line("let _new = _vm.new_object({id})")
+            args.push("_new")
+        }
+        args.extend(names)
+        let (_, target) = self.p.choices(v)
+        let c = self.target_call(target, sig, args, "{call.owner}.{call.name}{call.desc}")
+        let ask = if c.fails { "try " } else { "" }
+        if is_new {
+            self.line("{if is_absent(c) { "_ = " } else { "" }}{ask}{c.text}")
+            self.line("return _new")
+        } else {
+            self.arm_alone(c, result)
+        }
+        self.out.push_str("\}\n")
+    }
+
     // One function for all the classes a call can reach.
     fn dispatcher(mut self, v: usize) ! String {
         let call = self.p.virtuals[v].copy()
         let sig = try signature(call.desc)
+        if call.is_exact {
+            try self.exact_hook(v, sig)
+            return
+        }
         let (some_of, other) = self.p.choices(v)
         var kinds: List<Kind> = [Kind.R]
         var names: List<String> = ["_o"]
@@ -2512,6 +2531,23 @@ fn with_vm(args: List<String>) -> String {
 
 fn plain_call(text: String) -> Call {
     return Call { text: text.copy(), fails: false, wrap: "" }
+}
+
+// What a hook takes besides the machine, by kind and name, and what it gives. One that calls a method of
+// an object takes that first, and one that makes an object gives it.
+fn hook_shape(call: Virtual) -> (List<Kind>, List<String>, String) ! String {
+    let sig = try signature(call.desc)
+    var kinds: List<Kind> = []
+    var names: List<String> = []
+    if not call.is_exact {
+        kinds.push(Kind.R)
+        names.push("_o")
+    }
+    for (i, p) in sig.params.enumerate() {
+        kinds.push(kind_of(p))
+        names.push("_a{i}")
+    }
+    return (kinds, names, if call.name == "<init>" { "L{call.owner};" } else { sig.result.copy() })
 }
 
 // Whether it's `Writer.absent` or `Writer.no_class` that gave a call.

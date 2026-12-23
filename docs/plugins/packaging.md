@@ -122,7 +122,7 @@ Native and WASM plugins can use `player_join` or global `tick_start`. Changes fr
 
 Issue a creator key from a signed-in directory account. HTTP clients send it as a bearer token to `POST /mcp`. For stdio, build the agent with `calx build src/directory/agent.calx -o build/directory-agent`. Give it the full MCP URL, an absolute key-file path and an absolute path to a dedicated, trusted bundle directory. Use HTTPS except on local loopback.
 
-Create a private draft with `create_project`. Read the current revision with `get_project` before editing or uploading. Use `upload_release` with a base64 archive, or `upload_file` in stdio with a `.calcite` basename. The draft does not reserve the plugin ID or change its signed listing.
+Create a private draft with `create_project`. Read the current revision with `get_project` before editing or uploading. Use `upload_release` with a base64 archive, or `upload_file` in stdio with a `.calcite` basename. An archive sent over MCP can be at most 50 MiB (52,428,800 bytes). Upload a larger one in Creator Studio. The draft does not reserve the plugin ID or change its signed listing.
 
 Use `update_project` for the listing name, summary, Markdown description, category, tags, links, and translations (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`). Use `delete_project` to remove a private draft, not a published release. `list_releases`, `get_release`, and `list_events` show review status and feedback. Only a Store admin can approve or publish a release.
 

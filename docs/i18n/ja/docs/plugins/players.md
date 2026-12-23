@@ -91,7 +91,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_show_experience(player, level, progress)` | カウントダウンなど、別のレベルとバーをそのプレイヤーのクライアントだけに表示します。経験値は変わりません。実際の経験値が次に送られるまで残ります。元に戻すには `player_experience` で読んだ値を表示します。 | レベルが負、または進行度が 0 から 1 の範囲外なら `bad_argument`。 |
 | `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
-| `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
+| `player_kick(player, reason)` | `/kick` と同じように、理由を付けてプレイヤーを切断します。呼び出しが終わると `"player_kick"` が発火し、理由を変えたりプレイヤーを残したりできます。 | そのイベントのハンドラーの中では `denied`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
@@ -100,7 +100,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
 
-まだホストにないもの：`player_kick`。これは `unsupported` を返します。
 
 ## プレイヤーの BAN {#player-bans}
 
@@ -159,6 +158,33 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
 
 `session_op` は、サーバー管理者が拒否しない限り、マニフェストで要求すれば付与されます。`require-trusted-plugins=true` の場合は、`trusted-plugins` にあるプラグインでも `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
+
+## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
+
+API 1.21 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
+
+| 呼び出し | 内容 | 失敗する場合 |
+| --- | --- | --- |
+| `scoreboard_read()` | ワールドのスコアボードを、ゲームが保存する NBT（`Objectives`、`PlayerScores`、`DisplaySlots`、`Teams`）で返します。`whole_world` を持つプラグイン専用です。 | それ以外は `wrong_phase`。 |
+| `scoreboard_change(changes)` | 変更のリストを順に行います。チャットには何も出ません。各要素は、下の表の `op` を持つ compound です。`world_write` が必要です。 | compound のリスト以外は `bad_layout`。 |
+| `access_read(list)` | `AccessList` に応じて、オペレーター、ホワイトリスト、プレイヤーの BAN、IP の BAN を返します。`moderation` が必要です。 | ほかのリストは `bad_argument`。 |
+| `access_change(list, entry, add)` | すでにあるものを置き換えてエントリーを追加するか取り除き、リストを保存します。`uuid` または `ip` が誰のものかを示します。通知も切断もしません。`moderation` が必要です。 | 有効な `uuid` または `ip` がなければ `bad_argument`。 |
+| `server_settings()` | サーバーが今使っている設定を `server.properties` の名前で返します。 | |
+| `server_set_setting(name, value)` | 設定を変更し、`server.properties` に書き込みます。`console` が必要です。 | 再起動が必要なものは `not_found`。取れない値は `bad_argument`。 |
+
+変更に含まれないものはそのまま残り、存在しない目的やチームは作られます。空の compound を渡すと、`format` やスコアの `display_name` がなくなります。
+
+| `op` | フィールド |
+| --- | --- |
+| `objective` | `name`、新しいものには `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
+| `remove_objective` | `name` |
+| `display` | `sidebar` などの `slot` と `objective`。空なら何も表示しません |
+| `score` | `holder`、`objective`、`value`、`display_name`、`format`、trigger のロックを外すには `locked` を 0 |
+| `reset` | `holder` と `objective`。空ならすべて |
+| `team` | `name`、`display_name`、`prefix`、`suffix`、0 から 15 またはなしの -1 の `color`、`friendly_fire`、`see_friendly_invisibles`、ゲームと同じ番号の `name_tags`、`death_messages`、`collision`（0 は常に、1 はなし） |
+| `remove_team` | `name` |
+| `join` | `holder` とチームの `name` |
+| `leave` | `holder` |
 
 ## タイトル、満腹度、本 {#titles-food-and-books}
 

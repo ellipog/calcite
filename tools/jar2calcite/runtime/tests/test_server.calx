@@ -3,16 +3,44 @@
 import code.{start}
 import jrt.addresses
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
+import jrt.bukkit
+import jrt.chat_events
+import jrt.data.{Data}
+import jrt.classes.{ASYNC_CHAT_EVENT, ASYNC_PLAYER_PRE_LOGIN_EVENT, ASYNC_TAB_COMPLETE_EVENT, ASYNC_TURN, BUKKIT_COMMAND, BYTE_ARRAY, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_PLAYER, CRAFT_TASK, DEFAULT_CHAT_RENDERER, EVENT_PRIORITY, FIXED_METADATA_VALUE, FUTURE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, LAZY_METADATA_VALUE, LOGIN_RESULT, OBJECT, ONCE_RENDERER, PERMISSION_DEFAULT, PLAYER_ANIMATION_EVENT, PLAYER_BUCKET_FILL_EVENT, PLAYER_CHANGED_MAIN_HAND_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_COMMAND_SEND_EVENT, PLAYER_LOCALE_CHANGE_EVENT, PLAYER_LOGIN_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, PRE_LOGIN_RESULT, REGION_TASK, REMOTE_SERVER_COMMAND_EVENT, REMOVE_ATTACHMENT, RESERVED_CHANNEL_EXCEPTION, SERVER_COMMAND_EVENT, SERVER_LIST_PING_EVENT, TAB_COMPLETE_EVENT, UNKNOWN_COMMAND_EVENT, SERVER_EXCEPTION_EVENT, SERVER_LOAD_EVENT}
+import jrt.client_events
+import jrt.command_map
+import jrt.commands
 import jrt.enums_bukkit.{known}
+import jrt.event_parts
 import jrt.events
+import jrt.files
+import jrt.game
+import jrt.game.{listed, text_list}
 import jrt.happenings.{Happening, Reply}
-import jrt.object.{text_of}
-
+import jrt.login_events
+import jrt.messaging
+import jrt.metadata
+import jrt.object.{box_bool, box_int, table_remove, text_of}
+import jrt.outside.{Uuid}
+import jrt.permissions
+import jrt.ping_events
+import jrt.player_admin
 import jrt.player_events
+import jrt.players.{Who, player_ref}
+import jrt.jobs
+import jrt.plugin_events
+import jrt.plugin_files
 import jrt.plugins
+import jrt.pools
+import jrt.region_schedulers
+import jrt.scheduler
 import jrt.server_events
+import jrt.spigot
+import jrt.text_tags.{tag_json}
+import jrt.threads
+import jrt.times.{time_unit}
 import jrt.vm.{Vm}
+import jrt.worlds.{new_block, world_ref}
 import std.nbt.{Tag}
 
 const PLUGIN_YML: str = ##"
@@ -23,8 +51,24 @@ const PLUGIN_YML: str = ##"
 
 fn main() {
     network_addresses()
+    region_tasks()
+    bukkit_tasks()
+    own_commands()
     players_events()
     server_commands()
+    logins()
+    pings()
+    chat()
+    completions()
+    messages()
+    notes()
+    attachments()
+    attached_early()
+    kicks()
+    faults()
+    descriptions()
+    chat_library()
+    clients()
     println("server: all passed")
 }
 
@@ -110,6 +154,240 @@ fn same_lines(got: List<String>, want: List<str>, about: str) {
 
 fn shown(vm: mut Vm, o: Ref) -> String {
     return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+// What a scheduled `Runnable` or `Consumer` does: its first field is its name, and one called `stops`
+// cancels its task the second time.
+fn on_run(vm: mut Vm, this: Ref) ! Thrown {
+    let class = vm.class_of(this)!
+    if class != CRAFT_PLAYER {
+        match class {
+            REGION_TASK => try region_schedulers.take_turn(mut vm, this),
+            CRAFT_TASK => try scheduler.take_turn(mut vm, this),
+            ASYNC_TURN => try scheduler.take_async_turn(mut vm, this),
+            FUTURE_TASK => try pools.task_run(mut vm, this),
+            _ => panic("nothing runs a {vm.class_name(class)}"),
+        }
+        return
+    }
+    let name = vm.text(vm.peek_r(this, 0))!
+    vm.host.done.push("{name} on {if jobs.is_server_thread(mut vm) { "the server's" } else { "another" }}")
+    if name == "throws" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no luck")
+    }
+}
+
+fn on_accept(vm: mut Vm, this: Ref, task: Ref) ! Thrown {
+    let state = region_schedulers.execution_state(mut vm, task)!
+    vm.host.done.push("{vm.text(vm.peek_r(this, 0))!} {shown(mut vm, state)}")
+    let runs = vm.peek_i(this, 0) + 1
+    vm.put_i(this, 0, runs)
+    if vm.text(vm.peek_r(this, 0))! == "stops" and runs == 2 {
+        let first = region_schedulers.cancel(mut vm, task)!
+        let second = region_schedulers.cancel(mut vm, task)!
+        vm.host.done.push("{shown(mut vm, first)} {shown(mut vm, second)}")
+    }
+}
+
+fn work(vm: mut Vm, name: str) -> Ref {
+    let o = vm.new_object(CRAFT_PLAYER)
+    let text = vm.new_text(String(name))
+    vm.put_r(o, 0, text)
+    vm.keep(o)
+    return o
+}
+
+fn ticks(vm: mut Vm, n: i32) -> List<String> {
+    for _ in 0..n {
+        plugins.tick(mut vm)
+        vm.host.clock += 50
+        vm.host.done.push("|")
+    }
+    return done(mut vm)
+}
+
+fn region_tasks() {
+    var vm = server()
+    vm.hooks.run = on_run
+    vm.hooks.accept = on_accept
+    let plugin = the_plugin(mut vm)
+    let once = work(mut vm, "once")
+    let stops = work(mut vm, "stops")
+    let throws = work(mut vm, "throws")
+    let global = region_schedulers.global_scheduler(mut vm, NULL)
+    region_schedulers.execute(mut vm, global, plugin, throws)!
+    let task = region_schedulers.run_delayed(mut vm, global, plugin, once, 2)!
+    _ = region_schedulers.run_repeating(mut vm, global, plugin, stops, 1, 2)!
+    let ran = ticks(mut vm, 5)
+    same_lines(ran, [
+        "throws on the server's", "log WARN [Server] Global task for Server v1.0 generated an exception\njava.lang.IllegalStateException: no luck", "stops RUNNING", "|",
+        "once RUNNING", "|", "stops RUNNING", "NEXT_RUNS_CANCELLED NEXT_RUNS_CANCELLED_ALREADY", "|", "|", "|",
+    ], "global tasks")
+    let late = region_schedulers.cancel(mut vm, task)!
+    assert(shown(mut vm, late) == "ALREADY_EXECUTED", "one that's over")
+    for (delay, why) in [(0i64, "Delay ticks may not be <= 0"), (-1, "Delay ticks may not be <= 0")] {
+        match region_schedulers.run_delayed(mut vm, global, plugin, once, delay) {
+            ok(_) => panic("a delay of {delay}"),
+            err(e) => {
+                let o = vm.caught(e)
+                assert(shown(mut vm, o) == "java.lang.IllegalArgumentException: {why}", "a delay of {delay}: {shown(mut vm, o)}")
+            },
+        }
+    }
+
+    // An entity's runs while it's there, and what's for after that once it isn't.
+    let who = vm.host.find_player("Bob")!
+    let bob = player_ref(mut vm, who)
+    let bobs = region_schedulers.entity_scheduler(mut vm, bob)!
+    let gone = work(mut vm, "gone")
+    _ = region_schedulers.run_repeating_for(mut vm, bobs, plugin, once, gone, 1, 1)!
+    same_lines(ticks(mut vm, 2), ["once RUNNING", "|", "once RUNNING", "|"], "an entity's task")
+    vm.host.players[1].online = false
+    same_lines(ticks(mut vm, 2), ["gone on the server's", "|", "|"], "one whose entity left")
+    assert(region_schedulers.run_for(mut vm, bobs, plugin, once, gone)! == NULL and not region_schedulers.execute_for(mut vm, bobs, plugin, once, gone, 1)!, "an entity that isn't there")
+
+    // An asynchronous one goes by time.
+    let by_time = region_schedulers.async_scheduler(mut vm, NULL)
+    let unit = time_unit(mut vm, "MILLISECONDS")!
+    let later = work(mut vm, "later")
+    _ = region_schedulers.run_delayed_async(mut vm, by_time, plugin, later, 100, unit)!
+    same_lines(ticks(mut vm, 4), ["|", "|", "later RUNNING", "|", "|"], "an asynchronous task")
+    _ = region_schedulers.run_repeating_async(mut vm, by_time, plugin, later, 0, 50, unit)!
+    region_schedulers.cancel_global(mut vm, global, plugin)!
+    same_lines(ticks(mut vm, 1), ["later RUNNING", "|"], "one the global scheduler doesn't cancel")
+    region_schedulers.cancel_async(mut vm, by_time, plugin)!
+    same_lines(ticks(mut vm, 1), ["|"], "one that's cancelled")
+    // They go with the plugin.
+    _ = region_schedulers.run(mut vm, global, plugin, once)!
+    plugins.disable(mut vm, plugin)
+    vm.host.done.clear()
+    same_lines(ticks(mut vm, 2), ["|", "|"], "a disabled plugin's")
+}
+
+// The number of tasks that run while one does.
+fn on_worker(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.class_of(this)! != CRAFT_PLAYER {
+        try on_run(mut vm, this)
+        return
+    }
+    let all = scheduler.active_workers(mut vm, NULL)
+    for w in listed(vm, all) {
+        let thread = scheduler.worker_thread(vm, w)!
+        let name = threads.thread_name(vm, thread)!
+        let number = scheduler.worker_number(vm, w)!
+        let runs = scheduler.is_currently_running(mut vm, NULL, number)
+        vm.host.done.push("{number} on {shown(mut vm, name)} {runs}")
+    }
+}
+
+fn on_call(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    return vm.new_text("called")
+}
+
+fn bukkit_tasks() {
+    var vm = server()
+    vm.hooks.run = on_worker
+    vm.hooks.callable = on_call
+    let plugin = the_plugin(mut vm)
+    let any = work(mut vm, "any")
+    let number = scheduler.schedule_soon_async(mut vm, NULL, plugin, any)!
+    same_lines(ticks(mut vm, 2), ["1 on Craft Scheduler Thread - 1 - Server true", "|", "|"], "a worker")
+    assert(number == 1 and not scheduler.is_currently_running(mut vm, NULL, 1), "one that's over")
+    let future = scheduler.call_sync(mut vm, NULL, plugin, any)!
+    vm.keep(future)
+    assert(not pools.task_is_done(vm, future)!, "a future before its tick")
+    _ = ticks(mut vm, 1)
+    let answer = pools.task_get(mut vm, future)!
+    assert(shown(mut vm, answer) == "called", "what the server's thread computed")
+}
+
+// A command of the plugin's own class: one called `throws` does, and any other says how it was run.
+fn on_own_command(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> i32 ! Thrown {
+    let name = vm.text(vm.peek_r(this, 0))!
+    if name == "throws" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no luck")
+    }
+    vm.host.done.push("{name} as {vm.text(label)!} by {shown(mut vm, who)} with {vm.array_length(args)!}")
+    return 1
+}
+
+fn own_command(vm: mut Vm, name: str, aliases: List<String>) -> Ref {
+    let o = vm.new_object(BUKKIT_COMMAND)
+    let text = vm.new_text(String(name))
+    commands.init_named(mut vm, o, text)!
+    let names = text_list(mut vm, aliases)
+    _ = commands.set_aliases(mut vm, o, names)!
+    return o
+}
+
+fn add(vm: mut Vm, prefix: str, command: Ref) -> bool {
+    let map = command_map.server_map(mut vm, NULL)
+    let before = vm.new_text(String(prefix))
+    return command_map.register_command(mut vm, map, before, command)!
+}
+
+fn as_ann(vm: mut Vm, line: str) -> List<String> {
+    let who = vm.host.find_player("Ann")!
+    let ran = plugins.run_command(mut vm, Who.Player(who), String(line))
+    vm.host.done.push("{ran}")
+    return done(mut vm)
+}
+
+fn own_commands() {
+    var vm = server()
+    vm.hooks.run_command = on_own_command
+    vm.hooks.complete_command = commands.tab_complete
+    vm.hooks.complete_command_at = commands.tab_complete_at
+    let first = own_command(mut vm, "Fly", ["wings", "soar"])
+    let second = own_command(mut vm, "soar", ["fly", "glide"])
+    // The first has its name and its aliases, and the second takes its name from the first's alias.
+    assert(add(mut vm, "Server", first) and add(mut vm, "other", second), "both have their names")
+    let aliases = commands.get_aliases(vm, second)!
+    assert(shown(mut vm, aliases) == "[glide]" and commands.is_registered(vm, first)!, "the aliases it has: {shown(mut vm, aliases)}")
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), ["command fly [wings, soar] ", "command other:soar [fly, glide] "], "what the server's told")
+    same_lines(as_ann(mut vm, "FLY a b"), ["Fly as fly by CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} with 2", "true"], "by its name")
+    same_lines(as_ann(mut vm, "soar"), ["soar as soar by CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} with 0", "true"], "the second's")
+    same_lines(as_ann(mut vm, "server:soar"), ["Fly as server:soar by CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} with 0", "true"], "the first's alias")
+    same_lines(as_ann(mut vm, "nothing"), ["false"], "one that isn't there")
+    let who = vm.host.find_player("Ann")!
+    let options = plugins.complete_command(mut vm, Who.Player(who), "fly b")
+    assert(options == [String("Bob")], "what it completes: {options}")
+
+    // One whose name is taken has it after the plugin's, and says so.
+    let third = own_command(mut vm, "fly", [])
+    assert(not add(mut vm, "other", third), "a name that's taken")
+    let label = commands.get_label(vm, third)!
+    assert(shown(mut vm, label) == "other:fly", "its label: {shown(mut vm, label)}")
+
+    // An exception shows as the plugin.yml commands' do.
+    let throws = own_command(mut vm, "throws", [])
+    _ = add(mut vm, "Server", throws)
+    plugins.tick(mut vm)
+    _ = done(mut vm)
+    let said = as_ann(mut vm, "throws")
+    assert(said[0].starts_with("log ERROR Command exception: /throws\norg.bukkit.command.CommandException: Unhandled exception executing 'throws' in org.bukkit.command.defaults.BukkitCommand(throws)\nCaused by: java.lang.IllegalStateException: no luck"), "one that throws: {said}")
+
+    // Taken out of the map, it's gone from the server too.
+    let map = command_map.server_map(mut vm, NULL)
+    let names = command_map.get_known(vm, map)!
+    for name in ["fly", "server:fly", "wings", "server:wings", "server:soar"] {
+        let key = vm.new_text(String(name))
+        _ = table_remove(mut vm, names, key)!
+    }
+    assert(commands.unregister_with(mut vm, first, map)! and not commands.is_registered(vm, first)!, "it's given up")
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), ["no command fly"], "what's taken back")
+    let text = vm.new_text("server.fly")
+    commands.set_permission(mut vm, second, text)!
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), ["no command other:soar", "command other:soar [glide] server.fly"], "one that takes a permission now")
+
+    // Others' commands, for who asks.
+    let ann = player_ref(mut vm, who)
+    let line = vm.new_text("/menu open")
+    assert(commands.perform_command(mut vm, ann, line)!, "another plugin's command")
+    same_lines(done(mut vm), ["run as Ann menu open"], "another plugin's command")
 }
 
 fn network_addresses() {
@@ -203,4 +481,633 @@ fn players_events() {
     listen(mut vm, PLAYER_ANIMATION_EVENT, on_pack)
     bring(mut vm, player_events.swung, [("player", Tag.Long(1)), ("hand", Tag.Int(1))])
     same_lines(done(mut vm), ["OFF_ARM_SWING OFF_HAND"], "a swing")
+}
+
+// Logins.
+
+fn told(reply: Reply) -> String {
+    let first = if let c = reply.cancelled { if c { "cancelled" } else { "let in" } } else { "as it was" }
+    var out: List<String> = [String(first)]
+    out.extend(reply.changes.map(|c| "{c.0}={tag_json(c.1) ?? "none"}"))
+    return out.join(" ")
+}
+
+fn on_pre_login(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r7 r4 r6 i0 i2")
+    if vm.text(vm.peek_r(event, 1))! == "Bob" {
+        let result = known(mut vm, PRE_LOGIN_RESULT, "KICK_WHITELIST")
+        let why = vm.new_text("§cNot you")
+        try login_events.disallow_pre_text(mut vm, event, result, why)
+    }
+}
+
+fn on_login(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r3 r4 r5")
+    let result_now = vm.peek_r(event, 5)
+    let was = shown(mut vm, result_now)
+    if was == "KICK_BANNED" {
+        try login_events.allow(mut vm, event)
+    } else if was == "ALLOWED" {
+        let result = known(mut vm, LOGIN_RESULT, "KICK_OTHER")
+        let why = vm.new_text("Later")
+        try login_events.disallow_text(mut vm, event, result, why)
+    }
+}
+
+fn logins() {
+    var vm = server()
+    vm.host.connections.insert(7, (String("play.example.org:25565"), String("10.0.0.1")))
+    let ann: List<(str, Tag)> = [("connection", Tag.Long(7)), ("player", Tag.Long(1)), ("address", Tag.String("203.0.113.9")), ("transferred", Tag.Byte(1)), ("reason", Tag.String(""))]
+    assert(told(ask(mut vm, login_events.logging_in, ann)) == "as it was", "nobody listens")
+    listen(mut vm, ASYNC_PLAYER_PRE_LOGIN_EVENT, on_pre_login)
+    assert(told(ask(mut vm, login_events.logging_in, ann)) == "as it was", "Ann may")
+    same_lines(done(mut vm), ["Ann /203.0.113.9 /10.0.0.1 ALLOWED play.example.org:25565 1 1"], "a pre-login")
+    let bob: List<(str, Tag)> = [("connection", Tag.Long(7)), ("player", Tag.Long(2)), ("address", Tag.String("203.0.113.9")), ("transferred", Tag.Byte(0)), ("reason", Tag.String(""))]
+    let refused = told(ask(mut vm, login_events.logging_in, bob))
+    assert(refused.starts_with("cancelled reason=") and refused.contains("Not you") and refused.contains("red"), "Bob may not: {refused}")
+    vm.host.done.clear()
+
+    var late = server()
+    late.host.connections.insert(7, (String("play.example.org:25565"), String("10.0.0.1")))
+    listen(mut late, PLAYER_LOGIN_EVENT, on_login)
+    let no = told(ask(mut late, login_events.logging_in, ann))
+    assert(no.starts_with("cancelled reason=") and no.contains("Later"), "Ann may not: {no}")
+    same_lines(done(mut late), ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} play.example.org:25565 /203.0.113.9 /10.0.0.1 ALLOWED"], "a login")
+    // One the server refuses says why, and the plugin can let them in all the same.
+    let banned = Tag.Compound(what([("translate", Tag.String("multiplayer.disconnect.banned.reason"))]).fields)
+    var reply = Reply()
+    let refusal = Happening { fields: what([("connection", Tag.Long(7)), ("player", Tag.Long(1)), ("address", Tag.String("203.0.113.9")), ("reason", banned)]).fields, is_cancelled: true }
+    login_events.logging_in(mut late, refusal, mut reply)
+    assert(told(reply) == "let in", "a ban lifted: {told(reply)}")
+    same_lines(done(mut late), ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} play.example.org:25565 /203.0.113.9 /10.0.0.1 KICK_BANNED"], "a banned login")
+}
+
+// The server list.
+
+fn on_ping(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r4 i2 i3 i4 i5")
+    let first = try event_parts.get_codes(mut vm, "3", event)
+    assert(vm.text(first)! == "Hi", "the message of the day")
+    if vm.peek_i(event, 3) == 1 {
+        try events.set_cancelled(mut vm, event, true)
+        return
+    }
+    if vm.peek_i(event, 3) == 2 {
+        return
+    }
+    let it = try ping_events.players_here(mut vm, event)
+    while ping_events.has_next(vm, it) {
+        let p = try ping_events.next(mut vm, it)
+        if vm.text(vm.peek_r(p, 0))! == "Bob" {
+            try ping_events.remove(mut vm, it)
+        }
+    }
+    let motd = vm.new_text("§aHello")
+    try event_parts.set_codes(mut vm, "3", event, motd)
+    vm.put_i(event, 3, 99)
+    let version = vm.new_text("Mine")
+    vm.put_r(event, 4, version)
+    vm.put_i(event, 5, 1)
+    vm.host.files.insert("icon.png", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8])
+    let file = files.new_file(mut vm, "icon.png")
+    let icon = try ping_events.load_icon(mut vm, NULL, file)
+    try ping_events.set_icon(mut vm, event, icon)
+}
+
+fn pings() {
+    var vm = server()
+    vm.host.connections.insert(3, (String("play.example.org:25565"), String("203.0.113.9")))
+    listen(mut vm, SERVER_LIST_PING_EVENT, on_ping)
+    ping(mut vm, 20, "as it was motd=\{\"extra\":[\{\"bold\":false,\"italic\":false,\"underlined\":false,\"strikethrough\":false,\"obfuscated\":false,\"color\":\"green\",\"text\":\"Hello\"\}],\"text\":\"\"\} online=1 max_players=99 version_name=\"Mine\" sample=[\"Ann\"] hide_players=true icon=\"iVBORw0KGgoAAAANSUhEUgAAAEAAAABACA==\"")
+    same_lines(done(mut vm), ["play.example.org:25565 /203.0.113.9 26.4.1 2 20 800 0"], "a ping")
+    ping(mut vm, 1, "cancelled")
+    ping(mut vm, 2, "as it was")
+    vm.host.files.insert("icon.png", [1, 2, 3])
+    let file = files.new_file(mut vm, "icon.png")
+    let err(why) = ping_events.load_icon(mut vm, NULL, file) else panic("not a PNG")
+    let e = vm.caught(why)
+    assert(vm.text(vm.peek_r(e, 0))!.contains("is not a PNG image"), "a file that isn't an image")
+}
+
+fn ping(vm: mut Vm, most: i32, want: str) {
+    let reply = ask(mut vm, ping_events.pinged, [("connection", Tag.Long(3)), ("protocol", Tag.Int(800)), ("motd", Tag.String("Hi")), ("online", Tag.Int(2)), ("max_players", Tag.Int(most)), ("version_name", Tag.String("26.4.1")), ("sample", Tag.List([Tag.String("Ann"), Tag.String("Bob")])), ("hide_players", Tag.Byte(0))])
+    assert(told(reply) == want, "a ping of {most}: {told(reply)}")
+}
+
+// Chat.
+
+fn on_chat(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let who = vm.peek_r(event, 2)
+    let viewers = try game.elements(mut vm, who)
+    let text = try event_parts.get_codes(mut vm, "5", event)
+    vm.host.done.push("{vm.text(text)!} to {viewers.len()} async {vm.peek_i(event, 0)}")
+    let said = vm.text(text)!
+    if said == "quiet" {
+        let bob = viewers[1]
+        let set = vm.peek_r(event, 2)
+        _ = try table_remove(mut vm, set, bob)
+    } else if said == "loud" {
+        let to = vm.new_text("§lLOUD")
+        try event_parts.set_codes(mut vm, "5", event, to)
+    } else if said == "never" {
+        try events.set_cancelled(mut vm, event, true)
+    } else if said == "mine" {
+        let inner = vm.new_object(OBJECT)
+        let renderer = try chat_events.viewer_unaware(mut vm, inner)
+        vm.put_r(event, 3, renderer)
+    }
+}
+
+// The plugin's renderer: which of the library's own it is, or its `ViewerUnaware`.
+fn on_render(vm: mut Vm, this: Ref, player: Ref, name: Ref, message: Ref, viewer: Ref) -> Ref ! Thrown {
+    return match vm.class_of(this)! {
+        DEFAULT_CHAT_RENDERER => try chat_events.render_default(mut vm, this, player, name, message, viewer),
+        ONCE_RENDERER => try chat_events.render_once(mut vm, this, player, name, message, viewer),
+        _ => panic("no such renderer"),
+    }
+}
+
+fn on_render_once(vm: mut Vm, _this: Ref, _player: Ref, _name: Ref, _message: Ref) -> Ref ! Thrown {
+    vm.host.done.push("rendered")
+    return game.component(mut vm, some("\"once\""))
+}
+
+fn say_in_chat(vm: mut Vm, text: str, want: str, lines: List<String>) {
+    let reply = ask(mut vm, chat_events.chatted, [("player", Tag.Long(1)), ("message", Tag.String(String(text)))])
+    assert(told(reply) == want, "{text}: {told(reply)}")
+    let got = done(mut vm)
+    assert(got == lines, "{text}: {got}")
+}
+
+fn chat() {
+    var vm = server()
+    vm.hooks.render_chat = on_render
+    vm.hooks.render_for_all = on_render_once
+    say_in_chat(mut vm, "hi", "as it was", [])
+    listen(mut vm, ASYNC_CHAT_EVENT, on_chat)
+    // Ann, Bob and the console see it.
+    say_in_chat(mut vm, "hi", "as it was", ["hi to 3 async 1"])
+    say_in_chat(mut vm, "quiet", "as it was excluded_recipients=[2]", ["quiet to 3 async 1"])
+    say_in_chat(mut vm, "never", "cancelled", ["never to 3 async 1"])
+    let loud = #"{"translate":"chat.type.text","with":["Ann",{"extra":[{"bold":true,"text":"LOUD"}],"text":""}]}"#
+    say_in_chat(mut vm, "loud", "cancelled", ["loud to 3 async 1", "send Ann {loud}", "send Bob {loud}", "console {loud}"])
+    say_in_chat(mut vm, "mine", "cancelled", ["mine to 3 async 1", "rendered", "send Ann \"once\"", "send Bob \"once\"", "console \"once\""])
+}
+
+// Tab completion.
+
+fn on_complete(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r3 i2")
+    let line = vm.text(vm.peek_r(event, 2))!
+    let list = vm.peek_r(event, 3)
+    let word = vm.new_text("more")
+    if line == "/own " {
+        game.add_to(mut vm, list, word)
+    } else if line == "/none " {
+        try events.set_cancelled(mut vm, event, true)
+    } else if line == "/list " and vm.is_a(event, ASYNC_TAB_COMPLETE_EVENT) {
+        let all = try server_events.completions(mut vm, event)
+        let made = server_events.completion(mut vm, word)
+        game.add_to(mut vm, all, made)
+    } else if line == "/handled " and vm.is_a(event, ASYNC_TAB_COMPLETE_EVENT) {
+        vm.put_i(event, 3, 1)
+    }
+}
+
+fn complete(vm: mut Vm, line: str, want: str, lines: List<String>) {
+    let reply = ask(mut vm, server_events.completing, [("player", Tag.Long(1)), ("command", Tag.String(String(line))), ("suggestions", Tag.List([Tag.String("a"), Tag.String("b")]))])
+    assert(told(reply) == want, "{line}: {told(reply)}")
+    let got = done(mut vm)
+    assert(got == lines, "{line}: {got}")
+}
+
+fn completions() {
+    var vm = server()
+    complete(mut vm, "own ", "as it was", [])
+    listen(mut vm, TAB_COMPLETE_EVENT, on_complete)
+    complete(mut vm, "x", "as it was", ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /x [a, b] 1"])
+    complete(mut vm, "own ", "as it was suggestions=[\"a\",\"b\",\"more\"]", ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /own  [a, b] 1"])
+    complete(mut vm, "none ", "as it was suggestions=[]", ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /none  [a, b] 1"])
+    listen(mut vm, ASYNC_TAB_COMPLETE_EVENT, on_complete)
+    complete(mut vm, "list ", "as it was suggestions=[\"more\"]", ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /list  [] 1", "CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /list  [more] 1"])
+    complete(mut vm, "handled ", "as it was suggestions=[]", ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /handled  [] 1", "CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /handled  [] 1"])
+    complete(mut vm, "x", "as it was", ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /x [] 1", "CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} /x [a, b] 1"])
+}
+
+// Plugin messages.
+
+fn on_message(vm: mut Vm, _listener: Ref, channel: Ref, player: Ref, message: Ref) ! Thrown {
+    let shown_bytes = if let Bytes(b) = vm.objects[message.page()].value[message.slot()].data { "{b}" } else { String("no bytes") }
+    let from = vm.text(vm.peek_r(player, 0))!
+    vm.host.done.push("heard {vm.text(channel)!} {from} {shown_bytes}")
+    if shown_bytes == "[1]" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no luck")
+    }
+}
+
+fn refuses(vm: mut Vm, got: Thrown, class: i32, message: str) {
+    let e = vm.caught(got)
+    let said = vm.text(vm.peek_r(e, 0))!
+    assert(vm.is_a(e, class) and said == message, "{vm.class_name(vm.class_at(e))}: {said}")
+}
+
+fn messages() {
+    var vm = server()
+    vm.hooks.hear_message = on_message
+    let ann = vm.host.players[0].id
+    vm.host.channels.insert((ann.most, ann.least), [String("bungeecord:main")])
+    let plugin = the_plugin(mut vm)
+    let of = messaging.messenger(mut vm, NULL)
+    let bungee = vm.new_text("BungeeCord")
+    let mine = vm.new_text("my:channel")
+    let listener = vm.new_object(OBJECT)
+    messaging.register_outgoing(mut vm, of, plugin, bungee)!
+    messaging.register_outgoing(mut vm, of, plugin, bungee)!
+    _ = messaging.register_incoming(mut vm, of, plugin, bungee, listener)!
+    let second = messaging.register_incoming(mut vm, of, plugin, mine, listener)!
+    same_lines(done(mut vm), ["open channel bungeecord:main", "open channel my:channel"], "opened once each")
+    let err(twice) = messaging.register_incoming(mut vm, of, plugin, mine, listener) else panic("twice")
+    refuses(mut vm, twice, ILLEGAL_ARGUMENT_EXCEPTION, "This registration already exists")
+    for (name, class, why) in [
+        ("nothing", ILLEGAL_ARGUMENT_EXCEPTION, "Channel must contain : separator (attempted to use nothing)"),
+        ("My:Channel", ILLEGAL_ARGUMENT_EXCEPTION, "Channel must be entirely lowercase (attempted to use My:Channel)"),
+        ("minecraft:register", RESERVED_CHANNEL_EXCEPTION, "Attempted to register for a reserved channel name ('minecraft:register')"),
+    ] {
+        let given = vm.new_text(String(name))
+        let err(e) = messaging.register_outgoing(mut vm, of, plugin, given) else panic(name)
+        refuses(mut vm, e, class, why)
+    }
+
+    // A client's message gets to the one who registered for it, by the name it gave.
+    for (name, bytes) in [("bungeecord:main", "2 -3"), ("my:channel", "1"), ("other:one", "5")] {
+        bring(mut vm, messaging.arrived, [("player", Tag.Long(1)), ("channel", Tag.String(String(name))), ("payload", Tag.ByteArray(bytes.split(" ").map(|b| i8.parse(b)!)))])
+    }
+    let heard = done(mut vm)
+    assert(heard.len() == 3 and heard[0] == "heard BungeeCord Ann [2, -3]" and heard[1] == "heard my:channel Ann [1]" and heard[2].starts_with("log WARN Could not pass incoming plugin message to Server v1.0\njava.lang.IllegalStateException: no luck"), "messages: {heard}")
+
+    // Only a client that has the channel gets one, on a channel the plugin registered.
+    let bob = vm_bob(vm)
+    let both = [player_ref(mut vm, ann), player_ref(mut vm, bob)]
+    let message = vm.new_with(BYTE_ARRAY, Data.Bytes([7, -1]))
+    for p in both {
+        messaging.send_message(mut vm, p, plugin, bungee, message)!
+    }
+    same_lines(done(mut vm), ["payload Ann bungeecord:main [7, 255]"], "sent")
+    let err(e) = messaging.send_message(mut vm, both[0], plugin, mine, message) else panic("not registered to send")
+    refuses(mut vm, e, CHANNEL_NOT_REGISTERED_EXCEPTION, "Attempted to send a plugin message through the unregistered channel `my:channel'.")
+    let theirs = messaging.listening(mut vm, both[0])!
+    assert(text_of(mut vm, theirs)! == "[bungeecord:main]", "Ann's channels")
+
+    assert(messaging.is_valid(vm, second)!, "it's registered")
+    messaging.unregister_incoming_channel(mut vm, of, plugin, mine)!
+    messaging.unregister_all_incoming(mut vm, of, plugin)!
+    assert(not messaging.is_valid(vm, second)!, "it isn't any more")
+    same_lines(done(mut vm), ["close channel my:channel"], "the other is open to send on still")
+    plugins.disable(mut vm, plugin)
+    assert(done(mut vm).contains("close channel bungeecord:main"), "a disabled plugin lets go of its channels")
+}
+
+fn vm_bob(vm: Vm) -> Uuid {
+    return vm.host.players[1].id
+}
+
+// Metadata.
+
+fn on_owner(vm: mut Vm, value: Ref) -> Ref ! Thrown {
+    vm.host.clock += 1
+    return try metadata.owning_plugin(vm, value)
+}
+
+fn on_value(vm: mut Vm, value: Ref) -> Ref ! Thrown {
+    return if vm.is_a(value, LAZY_METADATA_VALUE) { try metadata.lazy_value(mut vm, value) } else { try metadata.fixed_value(vm, value) }
+}
+
+fn on_make(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    vm.host.done.push("made")
+    return box_int(mut vm, 5)
+}
+
+fn notes() {
+    var vm = server()
+    vm.hooks.metadata_owner = on_owner
+    vm.hooks.metadata_value = on_value
+    vm.hooks.callable = on_make
+    let plugin = the_plugin(mut vm)
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let block = new_block(mut vm, world, 1, 2, 3)
+    let same_block = new_block(mut vm, world, 1, 2, 3)
+    let other_block = new_block(mut vm, world, 1, 2, 4)
+    let name = vm.new_text("note")
+    let text = vm.new_text("12")
+    let value = vm.new_object(FIXED_METADATA_VALUE)
+    metadata.init_fixed(mut vm, value, plugin, text)!
+    metadata.set_metadata(mut vm, ann, name, value)!
+    metadata.set_metadata(mut vm, block, name, value)!
+    assert(metadata.has_metadata(mut vm, ann, name)! and metadata.has_metadata(mut vm, same_block, name)! and not metadata.has_metadata(mut vm, other_block, name)! and not metadata.has_metadata(mut vm, world, name)!, "whose it is")
+    assert(metadata.as_int(mut vm, value)! == 12 and metadata.as_double(mut vm, value)! == 12.0 and not metadata.as_boolean(mut vm, value)!, "a text as a number")
+    let lazy = vm.new_object(LAZY_METADATA_VALUE)
+    let maker = vm.new_object(OBJECT)
+    metadata.init_lazy(mut vm, lazy, plugin, maker)!
+    metadata.set_metadata(mut vm, ann, name, lazy)!
+    let all = metadata.get_metadata(mut vm, ann, name)!
+    assert(listed(vm, all) == [lazy], "one value for each plugin")
+    assert(metadata.as_int(mut vm, lazy)! == 5 and metadata.as_boolean(mut vm, lazy)! and done(mut vm) == ["made"], "made once")
+    metadata.invalidate(mut vm, lazy)!
+    assert(metadata.as_int(mut vm, lazy)! == 5 and done(mut vm) == ["made"], "made again")
+    metadata.remove_metadata(mut vm, ann, name, plugin)!
+    assert(not metadata.has_metadata(mut vm, ann, name)!, "it's gone")
+    plugins.disable(mut vm, plugin)
+    assert(not metadata.has_metadata(mut vm, block, name)!, "a disabled plugin's are gone")
+}
+
+// Permission attachments.
+
+fn attachments() {
+    var vm = server()
+    vm.hooks.attachment_removed = on_removed
+    let plugin = the_plugin(mut vm)
+    let bob_id = vm_bob(vm)
+    let bob = player_ref(mut vm, bob_id)
+    let console = bukkit.get_console(mut vm)
+    let usual = known(mut vm, PERMISSION_DEFAULT, "OP")
+    let all = permissions.new_permission(mut vm, "kit.all", "", usual, [("kit.use", true), ("kit.never", false)])!
+    permissions.add_permission(mut vm, all)!
+    let use_it = vm.new_text("Kit.Use")
+    let never = vm.new_text("kit.never")
+    let every = vm.new_text("kit.all")
+    assert(not permissions.has_permission(mut vm, bob, use_it)! and not permissions.is_permission_set(mut vm, bob, use_it)!, "Bob has nothing")
+    // Whoever has the parent has its children, and hasn't those it takes.
+    assert(permissions.has_permission(mut vm, console, use_it)! and not permissions.has_permission(mut vm, console, never)!, "an operator's")
+
+    let one = permissions.attach_one(mut vm, bob, plugin, every, true)!
+    same_lines(done(mut vm), ["permissions Bob +kit.all +kit.use -kit.never"], "the server hears of it")
+    assert(permissions.has_permission(mut vm, bob, use_it)! and permissions.is_permission_set(mut vm, bob, never)! and not permissions.has_permission(mut vm, bob, never)!, "what's attached")
+    // A later one counts for more.
+    let two = permissions.attach_one_for(mut vm, bob, plugin, use_it, false, 2)!
+    assert(not permissions.has_permission(mut vm, bob, use_it)!, "taken again")
+    let set = permissions.effective(mut vm, bob)!
+    assert(elements_count(mut vm, set) == 3, "three are set")
+    let callback = vm.new_object(OBJECT)
+    vm.put_r(two, 3, callback)
+    vm.host.done.clear()
+    vm.hooks.run = on_attachment_run
+    _ = ticks(mut vm, 3)
+    assert(permissions.has_permission(mut vm, bob, use_it)!, "its time was up")
+    assert(permissions.attachment_remove(mut vm, one)! and not permissions.attachment_remove(mut vm, one)!, "removed once")
+    assert(not permissions.has_permission(mut vm, bob, use_it)! and done(mut vm).contains("permissions Bob "), "nothing's left")
+    let err(e) = permissions.detach(mut vm, bob, one) else panic("it's gone")
+    refuses(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Given attachment is not part of Permissible object CraftPlayer\{name=Bob, uuid=00010595-0000-4000-8000-000000000002\}")
+}
+
+fn elements_count(vm: mut Vm, set: Ref) -> usize {
+    return game.elements(mut vm, set)!.len()
+}
+
+fn on_removed(vm: mut Vm, _by: Ref, _attachment: Ref) ! Thrown {
+    vm.host.done.push("removed")
+}
+
+fn on_attachment_run(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.class_of(this)! == REMOVE_ATTACHMENT {
+        try permissions.time_is_up(mut vm, this)
+    } else {
+        try on_run(mut vm, this)
+    }
+}
+
+// Kicks.
+
+fn kicks() {
+    var vm = server()
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let why = vm.new_text("§cOut")
+    player_admin.kick(mut vm, ann)!
+    player_admin.kick_text(mut vm, ann, NULL)!
+    player_admin.kick_text(mut vm, ann, why)!
+    let all = done(mut vm)
+    assert(all.len() == 3 and all[0] == "kick Ann \{\"translate\":\"multiplayer.disconnect.kicked\"\}" and all[1] == "kick Ann \"\"" and all[2].contains("Out"), "kicks: {all}")
+}
+
+// `spigot()`, over objects as BungeeCord's chat library has them: a text, its extra pieces, and what
+// clicking it does, each in a place of its own.
+
+fn bungee_part(at: usize) -> fn(mut Vm, Ref) -> Ref ! Thrown {
+    return match at {
+        0 => first_part,
+        1 => second_part,
+        2 => third_part,
+        3 => fourth_part,
+        _ => no_part,
+    }
+}
+
+fn first_part(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, o, 0)
+}
+
+fn second_part(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, o, 1)
+}
+
+fn third_part(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, o, 2)
+}
+
+fn fourth_part(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, o, 3)
+}
+
+fn no_part(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, o, 9)
+}
+
+fn part_of(vm: mut Vm, o: Ref, at: usize) -> Ref ! Thrown {
+    vm.host.clock += 1
+    return if at > 3 { NULL } else { vm.peek_r(o, at) }
+}
+
+fn chat_library() {
+    var vm = server()
+    vm.hooks.bungee_text = bungee_part(0)
+    vm.hooks.bungee_extra = bungee_part(1)
+    vm.hooks.bungee_bold = bungee_part(2)
+    vm.hooks.bungee_click = bungee_part(3)
+    vm.hooks.bungee_color = bungee_part(9)
+    vm.hooks.bungee_obfuscated = bungee_part(9)
+    vm.hooks.bungee_strikethrough = bungee_part(9)
+    vm.hooks.bungee_underlined = bungee_part(9)
+    vm.hooks.bungee_italic = bungee_part(9)
+    vm.hooks.bungee_font = bungee_part(9)
+    vm.hooks.bungee_insertion = bungee_part(9)
+    vm.hooks.bungee_hover = bungee_part(9)
+    vm.hooks.bungee_click_action = bungee_part(0)
+    vm.hooks.bungee_click_value = bungee_part(1)
+    let class = vm.new_class("net/md_5/bungee/api/chat/TextComponent", [OBJECT], 4)
+    let outer = vm.new_object(class)
+    let inner = vm.new_object(class)
+    for (o, text) in [(outer, "Hi "), (inner, "you")] {
+        let held = vm.new_text(String(text))
+        vm.put_r(o, 0, held)
+    }
+    let extra = vm.new_list([inner])
+    vm.put_r(outer, 1, extra)
+    let yes = box_bool(mut vm, true)
+    vm.put_r(inner, 2, yes)
+    // `RUN_COMMAND` is the third of the library's actions.
+    let action = box_int(mut vm, 2)
+    let value = vm.new_text("/list")
+    let click = vm.new_object(class)
+    vm.put_r(click, 0, action)
+    vm.put_r(click, 1, value)
+    vm.put_r(inner, 3, click)
+
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let of = spigot.player_spigot(mut vm, ann)!
+    spigot.send_one(mut vm, of, outer)!
+    let bar = box_int(mut vm, 2)
+    spigot.send_one_as(mut vm, of, bar, inner)!
+    let all = done(mut vm)
+    assert(all.len() == 2 and all[0].starts_with("send Ann ") and all[1].starts_with("action bar Ann ") and all[0].contains("Hi ") and all[0].contains("\"bold\":true") and all[0].contains("run_command") and all[0].contains("/list") and all[1].contains("you"), "sent: {all}")
+}
+
+// What a client is told and tells.
+
+fn on_client(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_of(event)!
+    if class == UNKNOWN_COMMAND_EVENT {
+        let said = try event_parts.get_codes(mut vm, "3", event)
+        let sender = vm.peek_r(event, 1)
+        let typed = vm.peek_r(event, 2)
+        vm.host.done.push("{shown(mut vm, sender)} {shown(mut vm, typed)} {shown(mut vm, said)}")
+        let line = vm.text(vm.peek_r(event, 2))!
+        if line == "quiet" {
+            vm.put_r(event, 3, NULL)
+        } else if line == "other" {
+            let text = vm.new_text("§eWhat?")
+            try event_parts.set_codes(mut vm, "3", event, text)
+        }
+        return
+    }
+    if class == PLAYER_COMMAND_SEND_EVENT {
+        let all = vm.peek_r(event, 2)
+        vm.host.done.push(shown(mut vm, all))
+        let kept = listed(vm, all).filter(|n| vm.text(n)! != "secret")
+        game.set_listed(mut vm, all, kept)
+        return
+    }
+    if class == PLAYER_BUCKET_FILL_EVENT {
+        let item = vm.peek_r(event, 6)
+        try say(mut vm, event, "r1 r4 r5 r7")
+        if vm.peek_i(vm_at(vm, event, 2), 1) == 70 {
+            try events.set_cancelled(mut vm, event, true)
+        }
+        assert(item != NULL, "it has what the bucket turns into")
+        return
+    }
+    try say(mut vm, event, "r1 r2")
+}
+
+fn vm_at(vm: Vm, event: Ref, at: usize) -> Ref {
+    return vm.peek_r(event, at)
+}
+
+fn clients() {
+    var vm = server()
+    listen(mut vm, UNKNOWN_COMMAND_EVENT, on_client)
+    let message = Tag.String("Unknown")
+    for (line, want) in [("no", "as it was"), ("quiet", "as it was message=none")] {
+        let reply = ask(mut vm, client_events.unknown, [("player", Tag.Long(1)), ("command", Tag.String(String(line))), ("message", message.copy())])
+        assert(told(reply) == want, "{line}: {told(reply)}")
+    }
+    let other = ask(mut vm, client_events.unknown, [("command", Tag.String("other")), ("message", message)])
+    assert(told(other).contains("What?") and told(other).contains("yellow"), "other: {told(other)}")
+    let all = done(mut vm)
+    assert(all.len() == 3 and all[0] == "CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} no Unknown" and all[2].contains(" other Unknown") and not all[2].contains("Ann"), "unknown commands: {all}")
+
+    listen(mut vm, PLAYER_COMMAND_SEND_EVENT, on_client)
+    let sent = ask(mut vm, client_events.listing, [("player", Tag.Long(2)), ("commands", Tag.List([Tag.String("help"), Tag.String("secret")]))])
+    assert(told(sent) == "as it was commands=[\"help\"]", "the commands: {told(sent)}")
+    same_lines(done(mut vm), ["[help, secret]"], "the list")
+
+    listen(mut vm, PLAYER_LOCALE_CHANGE_EVENT, on_client)
+    listen(mut vm, PLAYER_CHANGED_MAIN_HAND_EVENT, on_client)
+    let before = what([("locale", Tag.String("en_us")), ("main_hand", Tag.String("right"))]).fields
+    let after = what([("locale", Tag.String("nb_no")), ("main_hand", Tag.String("left"))]).fields
+    bring(mut vm, client_events.options_changed, [("player", Tag.Long(1)), ("options", Tag.Compound(after)), ("before", Tag.Compound(before.copy()))])
+    same_lines(done(mut vm), ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} LEFT", "CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} nb_no"], "new options")
+    bring(mut vm, client_events.options_changed, [("player", Tag.Long(1)), ("options", Tag.Compound(before.copy())), ("before", Tag.Compound(before))])
+    assert(done(mut vm).is_empty(), "the same options")
+    let ann = vm.host.players[0].id
+    var set: Map<String, Tag> = Map()
+    set.insert("locale", Tag.String("nb_no"))
+    vm.host.options.insert((ann.most, ann.least), set)
+    let of_ann = player_ref(mut vm, ann)
+    let locale = client_events.locale(mut vm, of_ann)!
+    assert(text_of(mut vm, locale)! == "nb_NO", "a language as Java has it")
+
+    listen(mut vm, PLAYER_BUCKET_FILL_EVENT, on_client)
+    for (y, want) in [(64, "as it was"), (70, "cancelled")] {
+        let item = Tag.Compound(what([("id", Tag.String("minecraft:bucket")), ("count", Tag.Int(1))]).fields)
+        let full = Tag.Compound(what([("id", Tag.String("minecraft:water_bucket")), ("count", Tag.Int(1))]).fields)
+        let reply = ask(mut vm, client_events.bucket, [("player", Tag.Long(1)), ("world", Tag.Long(1)), ("pos", Tag.IntArray([1, y, 2])), ("clicked", Tag.IntArray([1, y, 2])), ("face", Tag.Int(1)), ("hand", Tag.Int(1)), ("fills", Tag.Byte(1)), ("item", item), ("result", full)])
+        assert(told(reply) == want, "a bucket at {y}: {told(reply)}")
+        same_lines(done(mut vm), ["CraftPlayer\{name=Ann, uuid=000101c1-0000-4000-8000-000000000001\} UP BUCKET OFF_HAND"], "a bucket")
+    }
+}
+
+// Paper's event for what a plugin throws.
+
+fn on_fault(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, SERVER_EXCEPTION_EVENT) {
+        let e = vm.peek_r(event, 1)
+        let cause = vm.peek_r(e, 1)
+        vm.host.done.push("{vm.class_name(vm.class_at(e))} for {vm.class_name(vm.class_at(cause))}, in {vm.class_name(vm.class_at(vm.peek_r(e, 5)))}")
+    }
+    // Also this one, which nobody's told of again.
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no luck")
+}
+
+fn faults() {
+    var vm = server()
+    listen(mut vm, SERVER_LOAD_EVENT, on_fault)
+    listen(mut vm, SERVER_EXCEPTION_EVENT, on_fault)
+    plugin_events.tell_started(mut vm)
+    let said = done(mut vm)
+    assert(said.len() == 3 and said[0].starts_with("log ERROR Could not pass event ServerLoadEvent to Server v1.0\njava.lang.IllegalStateException: no luck"), "logged: {said}")
+    assert(said[1] == "com.destroystokyo.paper.exception.ServerEventException for java.lang.IllegalStateException, in org.bukkit.event.server.ServerLoadEvent", "told: {said[1]}")
+    assert(said[2].starts_with("log ERROR Could not pass event ServerExceptionEvent"), "once: {said[2]}")
+}
+
+fn descriptions() {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String("name: My Plugin\nversion: 1\nmain: a.Main\ncommands:\n  go:\n    description: Goes\n    aliases: [walk, run]\n  stay: \{\}\n").to_bytes())
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    let about = plugins.get_description(vm, made)!
+    let its_own = plugins.meta_commands(vm, about)!
+    assert(text_of(mut vm, its_own)! == "\{go=\{description=Goes, aliases=[walk, run]\}, stay=\{\}\}", "its commands: {text_of(mut vm, its_own)!}")
+    let space = plugin_files.namespace(mut vm, made)!
+    assert(vm.text(space)! == "my_plugin", "its namespace: {vm.text(space)!}")
+}
+
+// Somebody who's still logging in gets what they're given once they're here.
+fn attached_early() {
+    var vm = server()
+    let plugin = the_plugin(mut vm)
+    let bob_id = vm_bob(vm)
+    let bob = player_ref(mut vm, bob_id)
+    let node = vm.new_text("kit.use")
+    vm.host.players[1].online = false
+    _ = permissions.attach_one(mut vm, bob, plugin, node, true)!
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), [], "he isn't here yet")
+    vm.host.players[1].online = true
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), ["permissions Bob +kit.use"], "he is now")
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), [], "said once")
 }

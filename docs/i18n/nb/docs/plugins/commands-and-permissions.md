@@ -89,7 +89,7 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 
 | Hjelpefunksjon | Hva den gjør |
 | --- | --- |
-| `CommandInput.read(data)` | Leser inndataene til et kommandokall. `command` er navnet kommandoen ble registrert med, `label` er navnet slik det ble skrevet, for eksempel `shop:balance`, `sender` er avsenderen (en `Source`), `args` gir argumentene etter navn og `suggest` gir argumentet og den uferdige teksten i en forespørsel om fullføring. |
+| `CommandInput.read(data)` | Leser inndataene til et kommandokall. `command` er navnet kommandoen ble registrert med, `label` er navnet slik det ble skrevet, for eksempel `shop:balance`, `path` er alle ordene i stien, `sender` er avsenderen (en `Source`), `args` gir argumentene etter navn og `suggest` gir argumentet og den uferdige teksten i en forespørsel om fullføring. |
 | `arg_text(cmd, name)` | Et `String`-argument eller råteksten i et egendefinert argument. |
 | `arg_value<T>(cmd, name)` | Et argument lest som `T`, for eksempel `i32`, `BlockPos` eller `Greedy`. |
 | `arg_player(cmd, name)` | Et `Player`-argument. |
@@ -107,7 +107,7 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 
 | Nøkkel | Innhold |
 | --- | --- |
-| `path` | En liste med de faste ordene i kommandoen, 1 til 8. |
+| `path` | En liste med de faste ordene i kommandoen, 1 til 8. Det første kan begynne med en `/`, som gir en kommando som `//set`. |
 | `args` | En liste med argumentene, opptil 16. |
 | `optional_from` | Indeksen til det første argumentet som kan utelates, eller antallet argumenter hvis ingen kan utelates. |
 | `permission` | Noden kommandoen krever, eller en tom streng. |
@@ -148,7 +148,9 @@ impl Part for KitCommand {
 }
 ```
 
-`part_call` i samme del håndterer deretter kallet, som i eksempelet Homes.
+`part_call` i samme del håndterer deretter kallet, som i eksempelet Homes. `CommandInput.read` gir alle ordene i stien i `path`, så kommandoer med samme første ord kan skilles fra hverandre. `command` er bare det første ordet. En eldre server sender ikke mer enn det, og da har `path` ett ord. Sammenlign i så fall `target` i kallet med handlet som `command_register` returnerte.
+
+En kommando som er registrert med stien `["/set"]`, eller med `@command("/set")`, er `//set` i chatten og `/<plugin>:/set` med pluginens ID. Konsollen og RCON fjerner én `/` fra starten av en linje, så der er den også `//set`. En linje i en funksjonsfil kan ikke begynne med `/`, så skriv `<plugin>:/set` der. `command_run_console` bruker linjen som den er, så der er den `/set`. En eldre server avviser et slikt navn med `bad_layout`.
 
 ## Tillatelsesnoder {#permission-nodes}
 
@@ -172,13 +174,17 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
-| `command_register(spec)` | Registrerer en kommando fra en NBT-spesifikasjon med fast kommandosti, argumenter og parsere, første valgfrie argument, tillatelsesnode og virkeområde. Returnerer kommandoens handle. Kalles av `@command`. Bare i den globale instansen ved innlasting. Krever `commands`. | `bad_layout` for en ugyldig spesifikasjon. Serverloggen viser årsaken. Stien kan ha opptil 8 ord på 1 til 64 tegn, med små bokstaver, tall, `_`, `-` eller `.`. Det kan være opptil 16 argumenter med ulike navn, og navnet på et `message`-argument kan ha opptil 16 tegn. Grenser må passe til parseren, og parserne må være tillatt for pluginkommandoer. `conflict` for en sti pluginen allerede har registrert, eller en fast tekst og et argument med samme navn på samme sted. `bad_argument` for plugin-ID-er med `.`, som ikke kan brukes som kommandoprefiks. `wrong_phase` etter innlasting. |
+| `command_register(spec)` | Registrerer en kommando fra en NBT-spesifikasjon med fast kommandosti, argumenter og parsere, første valgfrie argument, tillatelsesnode og virkeområde. Returnerer kommandoens handle. Kalles av `@command`. Bare i den globale instansen ved innlasting. Krever `commands`. | `bad_layout` for en ugyldig spesifikasjon. Serverloggen viser årsaken. Stien kan ha opptil 8 ord på 1 til 64 tegn, med små bokstaver, tall, `_`, `-` eller `.`, og det første kan ha en `/` foran. Det kan være opptil 16 argumenter med ulike navn, og navnet på et `message`-argument kan ha opptil 16 tegn. Grenser må passe til parseren, og parserne må være tillatt for pluginkommandoer. `conflict` for en sti pluginen allerede har registrert, eller en fast tekst og et argument med samme navn på samme sted. `bad_argument` for plugin-ID-er med `.`, som ikke kan brukes som kommandoprefiks. `wrong_phase` etter innlasting. |
 | `command_reply(text, failure)` | Svarer den som kjørte kommandoen, i rødt når `failure` er true. `text` er en tekstkomponent i NBT. Svar sendes i rekkefølge når kallet returnerer, og forkastes ved feil. Regional eller global instans. | `bad_argument` hvis `text` ikke er en tekstkomponent eller er større enn 1 MiB. `budget_exceeded` når endringene kallet har lagt i kø, overstiger 8 MiB. |
 | `command_run_console(line)` | Legger en kommando uten `/` i kø. Den kjøres som konsollen ved barrieren. Kommandoer fra en callback som gir feil, forkastes. Global instans. Krever `console`, som lar pluginen kjøre alle kommandoer som finnes. Med `require-trusted-plugins=true` må derfor en operatør [gi rettigheten](capabilities-and-budgets.md#capabilities) eller klarere pluginen. | `bad_argument` for tom linje eller linjeskift i kommandoen. `budget_exceeded` når kallet har brukt opp bytebudsjettet for effekter. |
+| `command_add(spec)` | Registrerer en kommando etter at pluginen er lastet inn, med spesifikasjonen `command_register` tar imot. Spillerne har den innen neste tick. En callback som gir feil, registrerer ingen. Global instans. | Som `command_register`, og `budget_exceeded` ved mer enn 4096 kommandoer. |
+| `command_remove(command)` | Tar tilbake en kommando pluginen har registrert. Global instans. | `stale_handle` for en den ikke har. |
+| `player_run_command(player, line)` | Legger en kommando uten `/` i kø. Den kjøres som spilleren ved barrieren, som om spilleren hadde skrevet den, men uten `"command_preprocess"`. Spilleren har tillatelsene fra da kommandoen ble bedt om, også om det samme kallet tar dem tilbake. Region eller global instans. Krever `player_admin`. | `bad_argument` for en tom linje eller en med linjeskift. `stale_handle` for en spiller som er borte. |
 | `permission_register(node, granted_to)` | Registrerer en node med tilhørende `PermissionDefault`. Ny registrering endrer standarden. Kalles av `@permission`. Bare i den globale instansen ved innlasting. | `bad_argument` for ugyldig node eller standardverdi over 5. `conflict` for en node en annen plugin har registrert. `wrong_phase` etter innlasting. |
 | `permission_register_namespace(prefix, granted_to)` | Angir standarden for alle noder under `prefix`, også noder som først tas i bruk senere, for eksempel `homes.warp.spawn` under `homes.warp`. Selve prefikset er ikke med. Standarden gjelder til pluginen lastes ut. Bare i den globale instansen ved innlasting. | `bad_argument` for et prefiks som ikke er plugin-ID-en eller ligger under den, et prefiks over 126 byte eller en standardverdi over 5. `wrong_phase` etter innlasting. |
 | `permission_check(player, node)` | Sjekker om spilleren har noden. 1 betyr ja og 0 betyr nei. Spør en eventuell tillatelsesleverandør, ellers brukes standarden og spillerens operatørnivå. Regional instans, global instans og nettverk. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `denied` i tillatelsesleverandørens egen sjekk. |
+| `player_set_permissions(player, nodes)` | Gir en spiller noder eller tar dem fra vedkommende, uansett hva noe annet sier. `nodes` er en NBT-samling med en byte for hver, 1 eller 0. Den erstatter alt pluginen har sagt om spilleren før, så en tom samling tar det tilbake. Er plugins uenige, gjelder det siste kallet. Det varer til spilleren forlater serveren eller pluginen lastes inn på nytt. Region eller global instans. Krever `player_admin`. | `bad_argument` for en ugyldig node. `budget_exceeded` ved mer enn 4096 noder. `stale_handle` for en spiller som er borte. |
 
-Når flere av disse gjelder, har svaret fra tillatelsesleverandøren forrang. Deretter kommer registreringen av selve noden, og så det lengste prefikset.
+Når flere av disse gjelder, har det `player_set_permissions` sier om spilleren, forrang. Deretter kommer svaret fra tillatelsesleverandøren, registreringen av selve noden, og så det lengste prefikset.
 
 Se referansen for [kommandoer](../../../../../docs/plugins/api/command.md) og [tillatelser](../../../../../docs/plugins/api/permission.md).

@@ -15,11 +15,11 @@ Los tipos de campo se asignan a etiquetas NBT: enteros, flotantes y booleanos a 
 
 ## status_ping
 
-Un cliente consultó el estado del servidor desde la lista. Cambiar los campos cambia la respuesta.
+Un cliente consultó el estado del servidor desde la lista. Cambiar los campos cambia la respuesta y, desde 1.21, cancelarlo cierra la conexión sin responder.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | no | `core` |
+| 0 | 1.0 | net | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -29,6 +29,9 @@ Un cliente consultó el estado del servidor desde la lista. Cambiar los campos c
 | `online` | `i32` | sí | El número de jugadores mostrado. |
 | `max_players` | `i32` | sí | El máximo de jugadores mostrado. |
 | `version_name` | `str` | sí | El nombre de versión mostrado. |
+| `sample` | `list:str` | sí | Los nombres que un cliente muestra al pasar el puntero sobre el número de jugadores. Se envían los primeros 100, de hasta 256 bytes cada uno. |
+| `hide_players` | `bool` | sí | Si se omiten los números y los nombres, de modo que los clientes muestran `???`. |
+| `icon` | `str` | sí | Un icono que se muestra en lugar del del servidor: un PNG de 64 por 64 en base64. Se omite hasta que un manejador da uno. Uno vacío no muestra ninguno, y uno que no sea base64 o supere 64 KiB no cambia nada. Opcional. |
 
 ## pre_auth
 
@@ -96,6 +99,7 @@ Se está expulsando a un jugador. Cancelar hace que se quede.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `reason` | `text` | sí | El motivo que verá el jugador. |
+| `by_plugin` | `bool` | no | Si lo pidió un plugin con `player_kick`, y no `/kick`. Desde 1.21. |
 
 ## player_move_block
 
@@ -182,7 +186,7 @@ Un comando está por ejecutarse: el de un jugador en su región, o el de la cons
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que envió el comando. Se omite cuando viene de la consola. Opcional. |
-| `command` | `str` | sí | El comando, sin la `/`. |
+| `command` | `str` | sí | El comando, sin la `/` que teclea un jugador. Uno cambiado para que empiece con `/` solo se ejecuta si el comando de un plugin tiene ese nombre, como `//set`. Si no, se descarta. |
 | `rcon` | `bool` | no | Si llegó por RCON. Se omite en los demás casos. Opcional. |
 
 ## player_interact_block
@@ -1232,6 +1236,96 @@ El nivel de un jugador ya no es el último que conocían los plugins, sea cual s
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `old_level` | `i32` | no | El nivel anterior. |
 | `new_level` | `i32` | no | El nivel actual. |
+
+## client_payload
+
+Un cliente en juego envió datos personalizados por un canal que los plugins abrieron con `channel_open`. Lo oyen todos los plugins, sin importar quién lo abrió.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 100 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `channel` | `str` | no | El ID del canal. |
+| `payload` | `nbt` | no | Los datos, una matriz de bytes. |
+
+## client_channels
+
+Un cliente en juego anunció canales de datos personalizados que no tenía, o retiró algunos.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 101 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `channels` | `list:str` | no | Los ID de los canales. |
+| `added` | `bool` | no | Si ahora los tiene. |
+
+## unknown_command
+
+Un jugador, la consola o RCON dio un comando que nadie conoce, o solo el principio de uno, y está a punto de saberlo. Si se cambia el mensaje, recibe ese en lugar del propio del servidor, y si se omite, no recibe nada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 102 | 1.21 | region, global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador, omitido para la consola y RCON. Opcional. |
+| `command` | `str` | no | El comando, sin la `/`. |
+| `message` | `text` | sí | Lo que se le dice. Opcional. |
+| `rcon` | `bool` | no | Si llegó por RCON. Se omite en otro caso. Opcional. |
+
+## commands_sent
+
+El cliente de un jugador está a punto de recibir los comandos que muestra y completa. Un nombre que se quita de la lista no se muestra, pero sigue funcionando para quien lo escriba y tenga permiso. Los nombres que no estaban no se añaden.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 103 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `commands` | `list:str` | sí | Los nombres de los comandos, sin la `/`. |
+
+## client_options
+
+Un jugador en el juego cambió las opciones de su cliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 104 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `options` | `nbt` | no | Las opciones, como las da `connection_info`. |
+| `before` | `nbt` | no | Las que había antes. |
+
+## bucket_use
+
+Un jugador está a punto de llenar un cubo con un bloque, o de vaciar uno.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 105 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que se vacía, o donde se vierte. |
+| `clicked` | `block_pos` | no | El bloque en el que hizo clic. |
+| `face` | [`enum:Face`](types.md#face) | no | La cara en la que hizo clic. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano en la que está. |
+| `fills` | `bool` | no | Si se llena, y no se vacía. |
+| `item` | `item` | no | El cubo. |
+| `result` | `item` | sí | Lo que recibe a cambio. Un jugador en modo creativo conserva el que vacía. |
 
 ## menu_drag
 

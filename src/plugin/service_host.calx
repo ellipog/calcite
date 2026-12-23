@@ -20,19 +20,19 @@ import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CAP_DATA_FOLDER, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
-    MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
+    MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
 import plugin.abi_v1.{Uuid as PluginUuid}
-import std.fs.{is_file, read_part}
-import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
+import std.fs.{is_file, list, metadata, read_part}
+import plugin.commands.{ArgumentParsers, CommandRegistry, Registered, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
-import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
+import plugin.permissions.{Answer, MAX_GIVEN, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
@@ -174,6 +174,22 @@ pub struct ServerFacts {
     /// The operators and their levels, online or not.
     pub ops: List<(Uuid, i32)> = []
     pub worlds: List<OwnWorld> = []
+    /// The settings as `server_settings` gives them.
+    pub settings: List<u8> = []
+    /// Each of the players' lists as `access_read` gives it, by its `AccessList`.
+    pub lists: List<Shared<List<u8>>> = []
+}
+
+/// A command a plugin asked to run as a player, and what the player could do when it asked: a plugin that
+/// gives them a permission for one command takes it back in the same call (D2592).
+pub struct TypedLine {
+    pub player: u64
+    pub line: String
+    pub plugin: String
+    /// What the plugin said of the player's permissions then.
+    pub given: Map<String, bool>
+    /// Whether it had put them on the operators' list in the same call.
+    pub as_operator: bool = false
 }
 
 /// A world as `world_uuid` needs it (CAL-2839).
@@ -279,6 +295,8 @@ impl Departures {
 // How many ticks a session record or task may wait for its chunk or entity to load, where it isn't
 // here: a hot restart carried it, or it was made as its chunk was unloading.
 const ATTACH_WAIT: i64 = 600
+/// The most commands a plugin may have once it adds them after its load.
+const MAX_COMMANDS: usize = 4096
 
 fn target_of_owner(owner: Owner) -> Target? {
     return match owner {
@@ -401,6 +419,13 @@ pub struct Call {
     sent: List<u64> = []
     config: PluginConfig? = none
     commands: List<String> = []
+    // What it runs as players, each by their handle.
+    typed: List<TypedLine> = []
+    // What it said of single players' permissions before, by their handles, put back if it fails.
+    given: List<(u64, Map<String, bool>)> = []
+    // The commands it registered and took back once its plugin had loaded, undone if it fails.
+    added: List<u64> = []
+    removed: List<(usize, Registered)> = []
     broadcasts: List<Broadcast> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
@@ -637,6 +662,8 @@ pub struct ServiceHost {
     pub logs: List<(String, u32, String)>
     /// Commands plugins asked to run as the console, run at the barrier.
     pub console: List<String>
+    /// Commands plugins asked to run as players, each by their handle, run after those.
+    pub typed: List<TypedLine> = []
     pub broadcasts: List<Broadcast> = []
     pub player_files: PlayerFileTape = PlayerFileTape {}
     /// The folder of the players' saved data, once the server knows it, and the players known to
@@ -887,6 +914,18 @@ impl ServiceHost {
         }
         self.next_command += 1
         out = h
+        return STATUS_OK
+    }
+
+    /// `command_add`: `register_command` for a plugin that has loaded, which goes if the call fails.
+    pub fn add_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
+        if self.commands.count(self.plugin_of(ctx)) >= MAX_COMMANDS { return STATUS_BUDGET_EXCEEDED }
+        let status = self.register_command(ctx, spec, mut out, definitions)
+        if status != STATUS_OK { return status }
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.added.push(out.raw)
+            c.dirty = true
+        }
         return STATUS_OK
     }
 
@@ -1720,6 +1759,9 @@ impl ServiceHost {
             if not call.commands.is_empty() {
                 self.console.extend(call.commands.copy())
             }
+            if not call.typed.is_empty() {
+                self.typed.extend(call.typed.copy())
+            }
             if not call.broadcasts.is_empty() {
                 self.broadcasts.extend(call.broadcasts.copy())
             }
@@ -1736,6 +1778,9 @@ impl ServiceHost {
         }
         if not success {
             if let staged = call.staged { self.io.discard(staged) }
+            for handle in call.added { _ = self.commands.take(call.plugin, handle) }
+            while let (at, command) = call.removed.pop() { self.commands.put_back(at, command) }
+            while let (player, before) = call.given.pop() { _ = self.permissions.give(call.plugin, player, before) }
         }
         if token.in_load() {
             if let p = mut self.plugins.find(call.plugin) {
@@ -2108,6 +2153,54 @@ impl ServiceHost {
         return some(there)
     }
 
+    /// The last command this call asked to run as a player runs with the player an operator, whom the call
+    /// had just made one.
+    pub fn last_typed_as_operator(mut self, ctx: CtxToken) {
+        if let c = mut self.calls[usize(ctx.slot())] {
+            if not c.typed.is_empty() { c.typed[c.typed.len() - 1].as_operator = true }
+        }
+    }
+
+    /// Everybody with saved data here, in the order of their UUIDs as text, and when it was last saved in
+    /// milliseconds since 1970, none where a replay can't tell (CAL-2835). What the disk says is recorded,
+    /// so a replay answers the same.
+    pub fn saved_players(mut self) -> List<(Uuid, i64)>? {
+        let key = "players/known"
+        var said = List<u8>()
+        if self.player_files.replay != none {
+            let next = self.player_files.next
+            if next >= self.player_files.replay!.len() or self.player_files.replay![next].key != key {
+                if self.player_files.mismatch == none { self.player_files.mismatch = some("the replay read {key} out of order") }
+                return none
+            }
+            said = self.player_files.replay![next].data.copy()
+            self.player_files.next += 1
+        } else if self.files.replay {
+            return none
+        } else {
+            var lines = List<String>()
+            if let folder = self.players_folder {
+                if let ok(names) = list(folder.copy()) {
+                    for name in names {
+                        if not name.ends_with(".dat") { continue }
+                        let id = name.trim_suffix(".dat")
+                        if Uuid.parse(id) == none { continue }
+                        if let ok(about) = metadata(join(folder.copy(), name)) { lines.push("{id} {about.modified.unix_ms}") }
+                    }
+                }
+            }
+            lines.sort()
+            said = lines.join("\n").to_bytes()
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: String(key), data: said.copy() }) }
+        }
+        var out = List<(Uuid, i64)>()
+        for line in (String.from_utf8(said) ?? String()).split("\n") {
+            let (id, at) = line.split_once(" ") else continue
+            if let who = Uuid.parse(id) { out.push((who, i64.parse(at) ?? 0)) }
+        }
+        return some(out)
+    }
+
     fn session(self, player: u64?) -> (u64, Uuid)? {
         let raw = player else return none
         if raw == 0 { return none }
@@ -2423,10 +2516,61 @@ impl HostV1 for ServiceHost {
         return self.stage_reply(ctx, checked, failure)
     }
 
+    fn command_add(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        return self.add_command(ctx, spec, mut out, VanillaParsers {})
+    }
+
+    fn command_remove(mut self, ctx: CtxToken, command: AbiHandle) -> i32 {
+        if not command.is(HANDLE_COMMAND) { return STATUS_BAD_HANDLE }
+        let taken = self.commands.take(self.plugin_of(ctx), command.raw) else return STATUS_STALE_HANDLE
+        if let c = mut self.calls[usize(ctx.slot())] {
+            // One it registered itself in this call is only gone.
+            if let at = c.added.position(|h| h == command.raw) { _ = c.added.remove(at) } else { c.removed.push(taken) }
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    fn player_run_command(mut self, ctx: CtxToken, player: AbiHandle, line: String) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        if self.world.player_uuid(player.raw) == none { return STATUS_STALE_HANDLE }
+        let plugin = self.plugin_of(ctx)
+        let given = self.permissions.given_by(plugin, player.raw)
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.typed.push(TypedLine { player: player.raw, line: line.copy(), plugin: plugin, given: given })
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {
         if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
         if let c = mut self.calls[usize(ctx.slot())] {
             c.commands.push(line.copy())
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    fn player_set_permissions(mut self, ctx: CtxToken, player: AbiHandle, nodes: List<u8>) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if self.world.player_uuid(player.raw) == none { return STATUS_STALE_HANDLE }
+        let ok(tag) = component_tag(nodes) else return STATUS_BAD_LAYOUT
+        let Tag.Compound(all) = tag else return STATUS_BAD_LAYOUT
+        if all.len() > MAX_GIVEN { return STATUS_BAD_ARGUMENT }
+        var said = Map<String, bool>()
+        for (node, has) in all {
+            let Tag.Byte(b) = has else return STATUS_BAD_LAYOUT
+            if not valid_node(node) { return STATUS_BAD_ARGUMENT }
+            said.insert(node.copy(), b != 0)
+        }
+        for p in self.permissions.given_players() {
+            if self.world.player_uuid(p) == none { self.permissions.forget_player(p) }
+        }
+        let before = self.permissions.give(self.plugin_of(ctx), player.raw, said)
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.given.push((player.raw, before))
             c.dirty = true
         }
         return STATUS_OK

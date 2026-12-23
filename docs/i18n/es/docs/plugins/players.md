@@ -91,7 +91,7 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_show_experience(player, level, progress)` | Muestra otro nivel y otra barra solo en el cliente del jugador, por ejemplo una cuenta atrás. Su experiencia no cambia. Permanece hasta el siguiente envío de su experiencia real. Muestra lo que lee `player_experience` para restaurarla. | `bad_argument` para un nivel negativo o un progreso fuera de 0 a 1. |
 | `player_merchant_reset(player)` | Genera ofertas nuevas para el aldeano cuyo menú de comercio tiene abierto el jugador, igual que vanilla genera las primeras ofertas de un aldeano según su profesión y nivel, y se las muestra al jugador con sus precios. Se aplica cuando la llamada termina, si el menú sigue abierto. Necesita `world_write`. Qué aldeanos se pueden reiniciar lo decide el plugin: lee antes `player_merchant`. | `not_found` si no hay ningún menú de comercio abierto. `bad_argument` para el de un comerciante ambulante. |
 | `player_set_abilities(player, abilities)` | Cambia las habilidades y las envía al cliente. Requiere `player_admin`. | `bad_argument` para flags por encima de 15, volar sin poder volar o una velocidad fuera de 0 a 1. |
-| `player_kick(player, reason)` | Desconecta al jugador con un motivo. | `unsupported`. |
+| `player_kick(player, reason)` | Desconecta al jugador con un motivo, como hace `/kick`. `"player_kick"` se dispara al terminar la llamada y puede cambiar el motivo o dejar que el jugador se quede. | `denied` en un manejador de ese evento. |
 | `player_transfer(player, server, port)` | Envía al jugador a otro servidor, como hace `/transfer`. El envío queda en cola: cuando vuelve el manejador o callback que hizo la llamada, `"player_transfer"` se dispara como con `/transfer`, y una cancelación descarta el envío. Quien llama ve el resultado en su propio manejador de `"player_transfer"`. Requiere `player_admin`. | `bad_argument` si `server` está vacío o pasa de 32767 bytes, o si el puerto no está entre 1 y 65535. `denied` dentro de un manejador de `"player_transfer"`. `stale_handle` para un jugador que se está yendo. |
 | `player_connection(player)` | La conexión del jugador, para [payloads personalizados y paquetes sin procesar](raw-packets.md). En los handlers de `player_login` y `configuration_start`, también la del jugador del evento, que aún no está conectado. | `stale_handle` para un jugador que no está conectado o se está yendo. |
 | `connection_player(connection)` | Lo contrario, en el hilo de red: el jugador de la conexión de la que trata la llamada actual, como el que envió un payload personalizado. | `wrong_phase` fuera de una llamada net, o antes de que la conexión esté en el juego. |
@@ -100,7 +100,6 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 
 Un teletransporte dispara `"player_teleport"` con su `cause`: un comando, una perla de ender, una fruta coral, un portal o un plugin.
 
-Aún no están en el host: `player_kick`. Devuelve `unsupported`.
 
 ## Bloqueos de jugadores {#player-bans}
 
@@ -159,6 +158,33 @@ Funcionan en una región o en la instancia global, con cualquier jugador conecta
 | `player_clear_op_level(player)` | Quita el nivel de operador del plugin y vuelve al guardado del jugador. Requiere `session_op`. | `stale_handle`. |
 
 `session_op` se concede cuando el manifiesto la pide, salvo que el operador la deniegue. Con `require-trusted-plugins=true` necesita un `grant` en `plugins/capabilities.toml`, incluso para un plugin que está en `trusted-plugins`. Consulta [capacidades](capabilities-and-budgets.md#capabilities).
+
+## El marcador, las listas y los ajustes {#the-scoreboard-the-lists-and-the-settings}
+
+Necesitan un manifiesto con la API 1.21. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
+
+| Llamada | Qué hace | Errores posibles |
+| --- | --- | --- |
+| `scoreboard_read()` | El marcador del mundo como el NBT que guarda el juego: `Objectives`, `PlayerScores`, `DisplaySlots` y `Teams`. Solo para un plugin con `whole_world`. | `wrong_phase` para los demás. |
+| `scoreboard_change(changes)` | Hace una lista de cambios en orden, sin decir nada en el chat. Cada uno es un compuesto con un `op` de la tabla de abajo. Necesita `world_write`. | `bad_layout` si no es una lista de compuestos. |
+| `access_read(list)` | Los operadores, la lista blanca, los bloqueos de jugadores o los de IP, según `AccessList`. Necesita `moderation`. | `bad_argument` para otra lista. |
+| `access_change(list, entry, add)` | Añade una entrada, sobre la que haya, o la quita, y guarda la lista. `uuid`, o `ip`, dice de quién es. No se avisa ni se desconecta a nadie. Necesita `moderation`. | `bad_argument` sin un `uuid` o `ip` válido. |
+| `server_settings()` | Los ajustes con los que funciona el servidor ahora, por sus nombres en `server.properties`. | |
+| `server_set_setting(name, value)` | Cambia un ajuste y lo escribe en `server.properties`. Necesita `console`. | `not_found` para uno que necesita reiniciar. `bad_argument` para un valor que no puede tener. |
+
+Lo que no está en un cambio se queda como está, y un objetivo o un equipo que no existe se crea. Un compuesto vacío quita un `format` o el `display_name` de una puntuación.
+
+| `op` | Campos |
+| --- | --- |
+| `objective` | `name`, `criteria` para uno nuevo, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, como `sidebar`, y `objective`, vacío para no mostrar ninguno |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, y `locked` 0 para desbloquear un trigger |
+| `reset` | `holder`, y `objective`, vacío para todos |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` de 0 a 15 o -1 para ninguno, `friendly_fire`, `see_friendly_invisibles`, y `name_tags`, `death_messages` y `collision` como los numera el juego, 0 para siempre y 1 para nunca |
+| `remove_team` | `name` |
+| `join` | `holder`, y el `name` del equipo |
+| `leave` | `holder` |
 
 ## Títulos, alimento y libros {#titles-food-and-books}
 

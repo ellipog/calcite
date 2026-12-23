@@ -2,12 +2,12 @@ module jrt.players
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{plain_component}
-import jrt.classes.{CRAFT_ENTITY, CRAFT_LIVING_ENTITY, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_SERVER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, OFFLINE_PLAYER, PERMISSION, PERMISSION_DEFAULT, PLAYER_TELEPORT_EVENT, TELEPORT_CAUSE, TERMINAL_CONSOLE_COMMAND_SENDER}
+import jrt.classes.{CRAFT_ENTITY, CRAFT_LIVING_ENTITY, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_SERVER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, OFFLINE_PLAYER, PLAYER_TELEPORT_EVENT, TELEPORT_CAUSE, TERMINAL_CONSOLE_COMMAND_SENDER}
 import jrt.component.{like}
-import jrt.enums_bukkit.{PLACE, default_for, entity_type_of, game_mode, game_mode_number, known, sound_key}
+import jrt.enums_bukkit.{entity_type_of, game_mode, game_mode_number, known, sound_key}
 import jrt.events.{CAUSE, FROM, SUBJECT, TO, fire, is_cancelled, new_event}
-import jrt.game.{PERMISSIONS, PLAYERS, add_to, component, json_of, list_in, listed, need, table_in, text_list, texts_in}
-import jrt.outside.{EntityInfo, Experience, Granted, Place, TitleTimes, Uuid}
+import jrt.game.{PLAYERS, component, json_of, need, table_in}
+import jrt.outside.{EntityInfo, Experience, Place, TitleTimes, Uuid}
 import jrt.locations.{check_finite, clone_location, new_vector, spot}
 import jrt.legacy.{message_json, text_json}
 import jrt.vm.{Vm}
@@ -184,7 +184,7 @@ pub fn offline_uuid(name: String) -> Uuid {
 }
 
 /// Whether a player's object is for the time they're online now.
-fn is_here(vm: Vm, player: Ref) -> bool ! Thrown {
+pub fn is_here(vm: Vm, player: Ref) -> bool ! Thrown {
     if not vm.is_a(player, CRAFT_PLAYER) {
         try vm.not_null(player)
         return false
@@ -352,8 +352,25 @@ pub fn send_text(vm: mut Vm, to: Ref, text: String) ! Thrown {
 
 //@ org/bukkit/command/CommandSender.sendMessage(Ljava/lang/String;)V
 //@ org/bukkit/command/CommandSender.sendPlainMessage(Ljava/lang/String;)V
-//@ org/bukkit/entity/Player.sendRawMessage(Ljava/lang/String;)V
 pub fn send_message(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    if keeps_out(vm, this) {
+        return
+    }
+    try send_raw(mut vm, this, text)
+}
+
+// Whether they're in a conversation of the plugin's that keeps every other message from them.
+fn keeps_out(vm: Vm, who: Ref) -> bool {
+    if vm.in_conversation.is_empty() or not vm.is_a(who, CRAFT_PLAYER) {
+        return false
+    }
+    let ok(id) = uuid_of(vm, who) else return false
+    return vm.in_conversation.any(|u| u.most == id.most and u.least == id.least)
+}
+
+//@ org/bukkit/entity/Player.sendRawMessage(Ljava/lang/String;)V
+//@ org/bukkit/conversations/Conversable.sendRawMessage(Ljava/lang/String;)V
+pub fn send_raw(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
     try vm.not_null(this)
     let shown = try vm.text(text)
     try send_text(mut vm, this, shown)
@@ -372,6 +389,9 @@ pub fn send_messages(vm: mut Vm, this: Ref, texts: Ref) ! Thrown {
 pub fn send_component(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
     try vm.not_null(this)
     try vm.not_null(message)
+    if keeps_out(vm, this) {
+        return
+    }
     let one = try like(mut vm, message)
     if let json = try json_of(vm, one) {
         try send_json(mut vm, this, json)
@@ -963,11 +983,6 @@ pub fn give_exp_levels(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
     try put_experience(mut vm, this, e)
 }
 
-// Permissions. The server has each permission of the plugin's with who has it by default, and a
-// permission plugin can say otherwise. A permission can also give others, its children.
-
-const PERMISSION_FALLBACK: usize = 2
-const CHILDREN: usize = 3
 
 //@ org/bukkit/permissions/ServerOperator.isOp()Z
 pub fn is_op(vm: Vm, this: Ref) -> bool ! Thrown {
@@ -977,146 +992,3 @@ pub fn is_op(vm: Vm, this: Ref) -> bool ! Thrown {
     return vm.host.is_op(try uuid_of(vm, this))
 }
 
-/// The permission the plugin has made with this name, or null.
-pub fn find_permission(vm: mut Vm, name: String) -> Ref {
-    let all = list_in(mut vm, PERMISSIONS)
-    for p in listed(vm, all) {
-        let held = vm.peek_r(p, 0)
-        if let Text(s) = vm.objects[held.page()].value[held.slot()].data {
-            if s.text == name {
-                return p
-            }
-        }
-    }
-    return NULL
-}
-
-// Whether whoever this is has a permission itself.
-fn holds(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
-    if (try vm.class_of(who)) == TERMINAL_CONSOLE_COMMAND_SENDER {
-        let made = find_permission(mut vm, name)
-        return made == NULL or (try default_for(vm, vm.peek_r(made, PERMISSION_FALLBACK), true))
-    }
-    if not (try is_here(vm, who)) {
-        return false
-    }
-    return vm.host.has_permission(try uuid_of(vm, who), name)
-}
-
-fn holds_somehow(vm: mut Vm, who: Ref, name: String, depth: i32) -> bool ! Thrown {
-    if try holds(mut vm, who, name) {
-        return true
-    }
-    if depth > 8 {
-        return false
-    }
-    let all = list_in(mut vm, PERMISSIONS)
-    for p in listed(vm, all) {
-        let children = vm.peek_r(p, CHILDREN)
-        let given = try texts_in(mut vm, children)
-        if given.contains(name) {
-            let parent = try vm.text(vm.peek_r(p, 0))
-            if parent != name and (try holds_somehow(mut vm, who, parent, depth + 1)) {
-                return true
-            }
-        }
-    }
-    return false
-}
-
-/// Whether a sender has a permission.
-pub fn allowed(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
-    return try holds_somehow(mut vm, who, name.to_lower_root(), 0)
-}
-
-//@ org/bukkit/permissions/Permissible.hasPermission(Ljava/lang/String;)Z
-pub fn has_permission(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    try need(mut vm, name, "Permission name cannot be null")
-    let node = try vm.text(name)
-    return try allowed(mut vm, this, node)
-}
-
-//@ org/bukkit/permissions/Permissible.hasPermission(Lorg/bukkit/permissions/Permission;)Z
-pub fn has_permission_object(vm: mut Vm, this: Ref, permission: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    try need(mut vm, permission, "Permission cannot be null")
-    let node = try vm.text(vm.peek_r(permission, 0))
-    if find_permission(mut vm, node) == NULL and (try vm.class_of(this)) == TERMINAL_CONSOLE_COMMAND_SENDER {
-        return try default_for(vm, vm.peek_r(permission, PERMISSION_FALLBACK), true)
-    }
-    return try allowed(mut vm, this, node)
-}
-
-/// A new `Permission`. `children` are the names of the ones it gives.
-pub fn new_permission(vm: mut Vm, name: String, about: String, fallback: Ref, children: List<String>) -> Ref {
-    let o = vm.new_object(PERMISSION)
-    fill_permission(mut vm, o, name, about, fallback)
-    let given = text_list(mut vm, children)
-    vm.put_r(o, CHILDREN, given)
-    return o
-}
-
-fn fill_permission(vm: mut Vm, o: Ref, name: String, about: String, fallback: Ref) {
-    let first = vm.new_text(name.copy())
-    vm.put_r(o, 0, first)
-    let second = vm.new_text(about.copy())
-    vm.put_r(o, 1, second)
-    vm.put_r(o, PERMISSION_FALLBACK, fallback)
-    let given = vm.new_list([])
-    vm.put_r(o, CHILDREN, given)
-}
-
-/// Makes a permission known to the plugin and the server.
-pub fn add_permission(vm: mut Vm, permission: Ref) ! Thrown {
-    let name = (try vm.text(try vm.get_r(permission, 0))).to_lower_root()
-    let to = match vm.peek_i(vm.peek_r(permission, PERMISSION_FALLBACK), PLACE) {
-        0 => Granted.Everyone,
-        1 => Granted.Nobody,
-        2 => Granted.Op,
-        _ => Granted.NotOp,
-    }
-    let all = list_in(mut vm, PERMISSIONS)
-    add_to(mut vm, all, permission)
-    vm.host.add_permission(name, to)
-}
-
-//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;)V
-pub fn init_permission(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
-    try init_permission_full(mut vm, this, name, NULL, NULL)
-}
-
-//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;)V
-pub fn init_permission_default(vm: mut Vm, this: Ref, name: Ref, fallback: Ref) ! Thrown {
-    try init_permission_full(mut vm, this, name, NULL, fallback)
-}
-
-//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;)V
-pub fn init_permission_about(vm: mut Vm, this: Ref, name: Ref, about: Ref) ! Thrown {
-    try init_permission_full(mut vm, this, name, about, NULL)
-}
-
-//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;)V
-pub fn init_permission_full(vm: mut Vm, this: Ref, name: Ref, about: Ref, fallback: Ref) ! Thrown {
-    try vm.not_null(this)
-    try need(mut vm, name, "Name cannot be null")
-    let node = try vm.text(name)
-    let text = if about == NULL { String() } else { try vm.text(about) }
-    let usual = known(mut vm, PERMISSION_DEFAULT, "OP")
-    fill_permission(mut vm, this, node, text, if fallback == NULL { usual } else { fallback })
-}
-
-//@ org/bukkit/permissions/Permission.getName()Ljava/lang/String;
-pub fn permission_name(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, 0)
-}
-
-//@ org/bukkit/permissions/Permission.getDescription()Ljava/lang/String;
-pub fn permission_about(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, 1)
-}
-
-//@ org/bukkit/permissions/Permission.getDefault()Lorg/bukkit/permissions/PermissionDefault;
-pub fn permission_fallback(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, PERMISSION_FALLBACK)
-}

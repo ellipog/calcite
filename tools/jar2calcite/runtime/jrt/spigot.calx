@@ -1,0 +1,281 @@
+module jrt.spigot
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chat.{BOLD, Click, Contents, Hover, HoverEntity, HoverItem, ITALIC, Node, OBFUSCATED, STRIKETHROUGH, Style, Translation, UNDERLINED, from_json}
+import jrt.classes.{CRAFT_PLAYER, PLAYER_SPIGOT, SENDER_SPIGOT, SERVER_SPIGOT}
+import jrt.game.{elements, need}
+import jrt.legacy.{text_json}
+import jrt.players.{everyone, is_here, send_json, uuid_of}
+import jrt.vm.{Vm}
+import std.json.{parse}
+
+// `spigot()`: BungeeCord's own components, which its chat library has, sent to whoever it is. The
+// library's code comes from its jar, and here its objects are read as the text they are.
+
+// The places of the library's `ChatMessageType`.
+const ACTION_BAR: i32 = 2
+
+//@ org/bukkit/command/CommandSender.spigot()Lorg/bukkit/command/CommandSender$Spigot;
+pub fn sender_spigot(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let class = if vm.is_a(this, CRAFT_PLAYER) { PLAYER_SPIGOT } else { SENDER_SPIGOT }
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+//@ org/bukkit/entity/Entity.spigot()Lorg/bukkit/entity/Entity$Spigot;
+//@ org/bukkit/entity/Player.spigot()Lorg/bukkit/entity/Player$Spigot;
+pub fn player_spigot(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try sender_spigot(mut vm, this)
+}
+
+//@ org/bukkit/Server.spigot()Lorg/bukkit/Server$Spigot;
+pub fn server_spigot(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(SERVER_SPIGOT)
+}
+
+// Reading a component.
+
+fn text_or_none(vm: Vm, text: Ref) -> String? ! Thrown {
+    return if text == NULL { none } else { some(try vm.text(text)) }
+}
+
+fn mark(vm: Vm, given: Ref) -> bool? {
+    return if given == NULL { none } else { some(vm.peek_i(given, 0) != 0) }
+}
+
+fn is_kind(vm: mut Vm, o: Ref, name: str) -> bool {
+    let class = vm.find_class("net/md_5/bungee/api/chat/{name}") else return false
+    return vm.is_a(o, class)
+}
+
+fn node_of(vm: mut Vm, c: Ref, depth: i32) -> Node ! Thrown {
+    // One that holds itself would never end.
+    if c == NULL or depth > 64 {
+        return Node { contents: Contents.Text("") }
+    }
+    var out = Node { contents: try contents_of(mut vm, c, depth) }
+    var style = Style()
+    let color = try (vm.hooks.bungee_color)(mut vm, c)
+    if color != NULL {
+        let value = vm.peek_i(color, 1)
+        // `reset` and the formats aren't colors.
+        if vm.peek_i(color, 0) < 16 {
+            style.color = some(value)
+        }
+    }
+    let marks = [
+        (OBFUSCATED, try (vm.hooks.bungee_obfuscated)(mut vm, c)), (BOLD, try (vm.hooks.bungee_bold)(mut vm, c)),
+        (STRIKETHROUGH, try (vm.hooks.bungee_strikethrough)(mut vm, c)), (UNDERLINED, try (vm.hooks.bungee_underlined)(mut vm, c)),
+        (ITALIC, try (vm.hooks.bungee_italic)(mut vm, c)),
+    ]
+    for (at, given) in marks {
+        style.marks[at] = mark(vm, given)
+    }
+    let font = try (vm.hooks.bungee_font)(mut vm, c)
+    style.font = try text_or_none(vm, font)
+    let insertion = try (vm.hooks.bungee_insertion)(mut vm, c)
+    style.insertion = try text_or_none(vm, insertion)
+    let click = try (vm.hooks.bungee_click)(mut vm, c)
+    if click != NULL {
+        let action = try (vm.hooks.bungee_click_action)(mut vm, click)
+        let value = try (vm.hooks.bungee_click_value)(mut vm, click)
+        if action != NULL and value != NULL {
+            let names = ["open_url", "open_file", "run_command", "suggest_command", "change_page", "copy_to_clipboard"]
+            let at = usize.wrap(vm.peek_i(action, 0))
+            if at < names.len() {
+                style.click = some(Click { action: String(names[at]), value: try vm.text(value) })
+            }
+        }
+    }
+    let hover = try (vm.hooks.bungee_hover)(mut vm, c)
+    if hover != NULL {
+        style.hover = try hover_of(mut vm, hover, depth)
+    }
+    out.style = style
+    let extra = try (vm.hooks.bungee_extra)(mut vm, c)
+    if extra != NULL {
+        for e in try elements(mut vm, extra) {
+            out.extra.push(try node_of(mut vm, e, depth + 1))
+        }
+    }
+    return out
+}
+
+fn contents_of(vm: mut Vm, c: Ref, depth: i32) -> Contents ! Thrown {
+    if is_kind(mut vm, c, "TextComponent") {
+        let text = try (vm.hooks.bungee_text)(mut vm, c)
+        return Contents.Text((try text_or_none(vm, text)) ?? "")
+    }
+    if is_kind(mut vm, c, "TranslatableComponent") {
+        let key = try (vm.hooks.bungee_translate)(mut vm, c)
+        let fallback = try (vm.hooks.bungee_fallback)(mut vm, c)
+        var made = Translation { key: (try text_or_none(vm, key)) ?? "", fallback: try text_or_none(vm, fallback) }
+        let with = try (vm.hooks.bungee_with)(mut vm, c)
+        if with != NULL {
+            for a in try elements(mut vm, with) {
+                made.args.push(try node_of(mut vm, a, depth + 1))
+            }
+        }
+        return Contents.Translatable(made)
+    }
+    if is_kind(mut vm, c, "KeybindComponent") {
+        let key = try (vm.hooks.bungee_keybind)(mut vm, c)
+        return Contents.Keybind((try text_or_none(vm, key)) ?? "")
+    }
+    if is_kind(mut vm, c, "ScoreComponent") {
+        let name = try (vm.hooks.bungee_score_name)(mut vm, c)
+        let objective = try (vm.hooks.bungee_score_objective)(mut vm, c)
+        return Contents.Score((try text_or_none(vm, name)) ?? "", (try text_or_none(vm, objective)) ?? "")
+    }
+    if is_kind(mut vm, c, "SelectorComponent") {
+        let selector = try (vm.hooks.bungee_selector)(mut vm, c)
+        return Contents.Selector((try text_or_none(vm, selector)) ?? "", none)
+    }
+    return Contents.Text("")
+}
+
+fn hover_of(vm: mut Vm, hover: Ref, depth: i32) -> Hover? ! Thrown {
+    let all = try (vm.hooks.bungee_hover_contents)(mut vm, hover)
+    if all == NULL {
+        return none
+    }
+    var texts: List<Node> = []
+    for content in try elements(mut vm, all) {
+        if is_kind(mut vm, content, "hover/content/Text") {
+            // Text, or an array of components.
+            let value = try (vm.hooks.bungee_hover_text)(mut vm, content)
+            if value == NULL {
+                continue
+            }
+            if let ok(text) = vm.text(value) {
+                let json = try text_json(mut vm, text)
+                if let ok(tree) = parse(json) {
+                    if let ok(node) = from_json(tree) {
+                        texts.push(node)
+                    }
+                }
+                continue
+            }
+            for i in 0..try vm.array_length(value) {
+                let part = try vm.load_r(value, i)
+                texts.push(try node_of(mut vm, part, depth + 1))
+            }
+        } else if is_kind(mut vm, content, "hover/content/Item") {
+            let id = try (vm.hooks.bungee_item_id)(mut vm, content)
+            let count = try (vm.hooks.bungee_item_count)(mut vm, content)
+            return some(Hover.Item(HoverItem { id: (try text_or_none(vm, id)) ?? "minecraft:air", count: count.max(1) }))
+        } else if is_kind(mut vm, content, "hover/content/Entity") {
+            let kind = try (vm.hooks.bungee_entity_type)(mut vm, content)
+            let id = try (vm.hooks.bungee_entity_id)(mut vm, content)
+            let name = try (vm.hooks.bungee_entity_name)(mut vm, content)
+            let shown: Box<Node>? = if name == NULL { none } else { some(Box(try node_of(mut vm, name, depth + 1))) }
+            return some(Hover.Entity(HoverEntity { kind: (try text_or_none(vm, kind)) ?? "minecraft:pig", uuid: (try text_or_none(vm, id)) ?? "", name: shown }))
+        }
+    }
+    if texts.is_empty() {
+        return none
+    }
+    if texts.len() == 1 {
+        return some(Hover.Text(Box(texts.remove(0))))
+    }
+    return some(Hover.Text(Box(Node { contents: Contents.Text(""), extra: texts })))
+}
+
+/// One of the library's components, or several one after another, as JSON.
+fn bungee_json(vm: mut Vm, parts: List<Ref>) -> String ! Thrown {
+    if parts.len() == 1 {
+        return (try node_of(mut vm, parts[0], 0)).json()
+    }
+    var all = Node { contents: Contents.Text("") }
+    for p in parts {
+        all.extra.push(try node_of(mut vm, p, 0))
+    }
+    return all.json()
+}
+
+fn parts_of(vm: Vm, array: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for i in 0..try vm.array_length(array) {
+        out.push(try vm.load_r(array, i))
+    }
+    return out
+}
+
+// Sending them.
+
+fn tell(vm: mut Vm, this: Ref, parts: List<Ref>, bar: bool) ! Thrown {
+    let to = try vm.get_r(this, 0)
+    let json = try bungee_json(mut vm, parts)
+    if not bar {
+        try send_json(mut vm, to, json)
+    } else if try is_here(vm, to) {
+        let who = try uuid_of(vm, to)
+        vm.host.action_bar(who, json)
+    }
+}
+
+//@ org/bukkit/command/CommandSender$Spigot.sendMessage(Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_one(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try need(mut vm, message, "component cannot be null")
+    try tell(mut vm, this, [message], false)
+}
+
+//@ org/bukkit/command/CommandSender$Spigot.sendMessage([Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_several(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    let parts = try parts_of(vm, message)
+    try tell(mut vm, this, parts, false)
+}
+
+//@ org/bukkit/command/CommandSender$Spigot.sendMessage(Ljava/util/UUID;Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_one_from(vm: mut Vm, this: Ref, _from: Ref, message: Ref) ! Thrown {
+    try send_one(mut vm, this, message)
+}
+
+//@ org/bukkit/command/CommandSender$Spigot.sendMessage(Ljava/util/UUID;[Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_several_from(vm: mut Vm, this: Ref, _from: Ref, message: Ref) ! Thrown {
+    try send_several(mut vm, this, message)
+}
+
+//@ org/bukkit/entity/Player$Spigot.sendMessage(Lnet/md_5/bungee/api/ChatMessageType;Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_one_as(vm: mut Vm, this: Ref, kind: Ref, message: Ref) ! Thrown {
+    let bar = (try vm.get_i(kind, 0)) == ACTION_BAR
+    try need(mut vm, message, "component cannot be null")
+    try tell(mut vm, this, [message], bar)
+}
+
+//@ org/bukkit/entity/Player$Spigot.sendMessage(Lnet/md_5/bungee/api/ChatMessageType;[Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_several_as(vm: mut Vm, this: Ref, kind: Ref, message: Ref) ! Thrown {
+    let bar = (try vm.get_i(kind, 0)) == ACTION_BAR
+    let parts = try parts_of(vm, message)
+    try tell(mut vm, this, parts, bar)
+}
+
+//@ org/bukkit/entity/Player$Spigot.sendMessage(Lnet/md_5/bungee/api/ChatMessageType;Ljava/util/UUID;Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_one_as_from(vm: mut Vm, this: Ref, kind: Ref, _from: Ref, message: Ref) ! Thrown {
+    try send_one_as(mut vm, this, kind, message)
+}
+
+//@ org/bukkit/entity/Player$Spigot.sendMessage(Lnet/md_5/bungee/api/ChatMessageType;Ljava/util/UUID;[Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn send_several_as_from(vm: mut Vm, this: Ref, kind: Ref, _from: Ref, message: Ref) ! Thrown {
+    try send_several_as(mut vm, this, kind, message)
+}
+
+//@ org/bukkit/Server$Spigot.broadcast(Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn broadcast_one(vm: mut Vm, _this: Ref, message: Ref) ! Thrown {
+    try tell_everyone(mut vm, [message])
+}
+
+fn tell_everyone(vm: mut Vm, parts: List<Ref>) ! Thrown {
+    let json = try bungee_json(mut vm, parts)
+    for p in everyone(mut vm) {
+        try send_json(mut vm, p, json)
+    }
+}
+
+//@ org/bukkit/Server$Spigot.broadcast([Lnet/md_5/bungee/api/chat/BaseComponent;)V
+pub fn broadcast_several(vm: mut Vm, _this: Ref, message: Ref) ! Thrown {
+    let parts = try parts_of(vm, message)
+    try tell_everyone(mut vm, parts)
+}

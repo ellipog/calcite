@@ -195,7 +195,7 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-理由を付けてプレイヤーを切断します。まだホストになく、`unsupported` を返します。
+`/kick` と同じように、理由を付けてプレイヤーを切断します。呼び出しが終わると `player_kick` が発生し、ハンドラーは理由を変えたりプレイヤーを残したりできます。そのイベントのハンドラーの中では `denied` です。ネットワークのスコープでは、接続中のどのプレイヤーにも使えます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1215,6 +1215,20 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 | `pitch` | `f32` | 音の高さ。通常は 1。 |
 
 成功時は 0 を返します。
+
+## players_known
+
+オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. `uuid` と、最後に保存された時刻を 1970 年からのミリ秒で示す `seen` を持つ compound の NBT リスト。
 
 ## player_select_slot
 

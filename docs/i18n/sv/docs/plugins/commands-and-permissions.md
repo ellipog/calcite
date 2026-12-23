@@ -89,7 +89,7 @@ En typ som pluginen själv har implementerar `Argument`: `READS` (`"word"`, `"ph
 
 | Hjälpfunktion | Gör |
 | --- | --- |
-| `CommandInput.read(data)` | Läser ett kommandoanrops indata: `command` (namnet det registrerades under), `label` (namnet som det skrevs, till exempel `shop:balance`), `sender` (en `Source`), `args` efter namn, och `suggest`, argumentet och den partiella texten i en kompletteringsbegäran. |
+| `CommandInput.read(data)` | Läser ett kommandoanrops indata: `command` (namnet det registrerades under), `label` (namnet som det skrevs, till exempel `shop:balance`), `path` (alla ord i dess sökväg), `sender` (en `Source`), `args` efter namn, och `suggest`, argumentet och den partiella texten i en kompletteringsbegäran. |
 | `arg_text(cmd, name)` | Ett `String`-argument, eller ett pluginarguments råa text. |
 | `arg_value<T>(cmd, name)` | Ett argument läst som `T`, som `i32`, `BlockPos` eller `Greedy`. |
 | `arg_player(cmd, name)` | Ett `Player`-argument. |
@@ -107,7 +107,7 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 
 | Nyckel | Innehåller |
 | --- | --- |
-| `path` | En lista med kommandots literala ord, 1 till 8. |
+| `path` | En lista med kommandots literala ord, 1 till 8. Det första får börja med ett `/`, vilket ger ett kommando som `//set`. |
 | `args` | En lista med dess argument, upp till 16. |
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
@@ -148,7 +148,9 @@ impl Part for KitCommand {
 }
 ```
 
-Dess `part_call` hanterar sedan anropet, som i Homes-exemplet.
+Dess `part_call` hanterar sedan anropet, som i Homes-exemplet. `CommandInput.read` ger alla ord i sökvägen i `path`, så att kommandon med samma första ord går att skilja åt. `command` är bara det första ordet. En äldre server skickar inget mer än det, och då har `path` ett enda ord. Jämför i så fall anropets `target` med handtaget som `command_register` returnerade.
+
+Ett kommando som registrerats med sökvägen `["/set"]`, eller med `@command("/set")`, är `//set` i chatten och `/<plugin>:/set` med pluginens id. Konsolen och RCON tar bort ett `/` i början av en rad, så där är det också `//set`. En rad i en funktionsfil kan inte börja med `/`, så skriv `<plugin>:/set` där. `command_run_console` använder raden som den är, så där är det `/set`. En äldre server avvisar ett sådant namn med `bad_layout`.
 
 ## Behörighetsnoder {#permission-nodes}
 
@@ -172,13 +174,17 @@ Svar cachas i varje region resten av ticken, så att kontrollera samma nod för 
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `command_register(spec)` | Registrerar ett kommando från en NBT-spec: dess literala sökväg, dess argument med deras tolkar, det första valfria argumentet, dess behörighetsnod och dess omfång. Returnerar kommandots handtag. `@command` anropar det. Global instans, bara i laddningsfasen. Kräver `commands`. | `bad_layout` för en spec som inte går att läsa, med orsaken i serverloggen: en sökväg med fler än 8 ord, ett ord som inte är 1 till 64 gemena bokstäver, siffror, `_`, `-` eller `.`, fler än 16 argument, två argument med samma namn, ett `message`-argument vars namn är över 16 tecken, gränser som inte passar tolken, eller en tolk som en plugins kommando inte kan använda. `conflict` för en sökväg som pluginen redan registrerat, eller en literal och ett argument med samma namn på ett ställe. `bad_argument` för ett plugin-id med en `.`, som inte kan inleda ett kommando. `wrong_phase` efter laddningen. |
+| `command_register(spec)` | Registrerar ett kommando från en NBT-spec: dess literala sökväg, dess argument med deras tolkar, det första valfria argumentet, dess behörighetsnod och dess omfång. Returnerar kommandots handtag. `@command` anropar det. Global instans, bara i laddningsfasen. Kräver `commands`. | `bad_layout` för en spec som inte går att läsa, med orsaken i serverloggen: en sökväg med fler än 8 ord, ett ord som inte är 1 till 64 gemena bokstäver, siffror, `_`, `-` eller `.` (det första får ha ett `/` framför sig), fler än 16 argument, två argument med samma namn, ett `message`-argument vars namn är över 16 tecken, gränser som inte passar tolken, eller en tolk som en plugins kommando inte kan använda. `conflict` för en sökväg som pluginen redan registrerat, eller en literal och ett argument med samma namn på ett ställe. `bad_argument` för ett plugin-id med en `.`, som inte kan inleda ett kommando. `wrong_phase` efter laddningen. |
 | `command_reply(text, failure)` | Svarar den som körde det aktuella kommandot, i rött när `failure` är true. `text` är en NBT-textkomponent. Svar skickas i ordning när anropet returnerar, och kastas om det misslyckas. Region eller global instans. | `bad_argument` om `text` inte är en textkomponent eller är över 1 MiB. `budget_exceeded` när anropets köade ändringar passerar 8 MiB. |
 | `command_run_console(line)` | Ställer ett kommando, utan `/`, i kö för att köras som konsolen vid barriären. Kommandon som köats av ett misslyckat återanrop kastas. Global instans. Kräver `console`, som kör vilket kommando som helst, så med `require-trusted-plugins=true` måste en operatör [bevilja den](capabilities-and-budgets.md#capabilities) eller lita på pluginen. | `bad_argument` för en tom rad eller en som innehåller en radbrytning; `budget_exceeded` när anropet får slut på effektbytes. |
+| `command_add(spec)` | Registrerar ett kommando efter att pluginen har lästs in, med specen som `command_register` tar. Spelarna har det senast nästa tick. Ett misslyckat återanrop registrerar inget. Global instans. | Som `command_register`, och `budget_exceeded` över 4096 kommandon. |
+| `command_remove(command)` | Tar tillbaka ett kommando som pluginen har registrerat. Global instans. | `stale_handle` för ett som den inte har. |
+| `player_run_command(player, line)` | Ställer ett kommando, utan `/`, i kö för att köras som spelaren vid barriären, som om spelaren hade skrivit det, men utan `"command_preprocess"`. Spelaren har behörigheterna från när det begärdes, även om samma anrop tar tillbaka dem. Region eller global instans. Kräver `player_admin`. | `bad_argument` för en tom rad eller en med radbrytning. `stale_handle` för en spelare som är borta. |
 | `permission_register(node, granted_to)` | Registrerar en nod med dess `PermissionDefault`. Att registrera den igen ändrar dess standardvärde. `@permission` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` för en nod som inte är giltig eller ett standardvärde över 5. `conflict` för en nod som en annan plugin registrerat. `wrong_phase` efter laddningen. |
 | `permission_register_namespace(prefix, granted_to)` | Sätter standardvärdet för varje nod under `prefix`, även sådana som används först senare, som `homes.warp.spawn` under `homes.warp`. Själva prefixet omfattas inte. Det gäller tills pluginen laddas ur. Global instans, bara i laddningsfasen. | `bad_argument` för ett prefix som inte är pluginens id eller under det, ett över 126 byte eller ett standardvärde över 5. `wrong_phase` efter laddningen. |
 | `permission_check(player, node)` | Om spelaren har noden: 1 för ja, 0 för nej. Den frågar behörighetsleverantören, om det finns ett anspråk på en, och går annars efter standardvärdet och spelarens operatörsnivå. Region, global instans och nät. | `bad_handle` för ett handtag som inte är en spelares. `stale_handle` för en spelare som servern inte känner till. `denied` inne i en behörighetsleverantörs egen kontroll. |
+| `player_set_permissions(player, nodes)` | Ger en spelare noder eller tar dem från spelaren, vad något annat än säger. `nodes` är en NBT-samling med en byte för varje, 1 eller 0. Den ersätter allt pluginen har sagt om spelaren tidigare, så en tom samling tar tillbaka det. Är pluginer oense gäller det senaste anropet. Det varar tills spelaren lämnar servern eller pluginen laddas om. Region eller global instans. Kräver `player_admin`. | `bad_argument` för en ogiltig nod. `budget_exceeded` vid fler än 4096 noder. `stale_handle` för en spelare som är borta. |
 
-Där flera gäller vinner behörighetsleverantörens svar, sedan nodens egen registrering, sedan det längsta prefixet.
+Där flera gäller vinner det som `player_set_permissions` säger om spelaren, sedan behörighetsleverantörens svar, sedan nodens egen registrering, sedan det längsta prefixet.
 
 Referens: [command](api/command.md), [permission](api/permission.md).

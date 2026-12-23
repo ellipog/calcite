@@ -385,7 +385,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_info
 
-Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String) og `peer_port` (Int).
+Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) og, siden 1.21, `channels` (List av String), kanalene for egne datapakker klienten har meldt fra om, og `options` (Compound), klientens egne innstillinger: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -583,5 +583,61 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+
+Returnerer 0 når kallet lykkes.
+
+## channel_open
+
+Åpner en kanal for egne datapakker i spill, når som helst, når kallet er over. I motsetning til en fra `channel_register` kan så mange plugins som helst ha den åpen. Klientene får vite om den i `minecraft:register`, både de som er i spillet nå, og de som blir med senere, og det de sender på den, utløser `client_payload`. En plugin som deaktiveres eller lastes på nytt, gir slipp på kanalene sine. `conflict` for en kanal en plugin registrerte ved innlasting, `minecraft:register`, `minecraft:unregister` og Velocitys.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.21 | global, server | `modded_clients` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `channel` | `str` | ID-en til kanalen. |
+
+Returnerer 0 når kallet lykkes.
+
+## channel_close
+
+Gir slipp på en kanal pluginen åpnet med `channel_open`. Klientene får vite om det når ingen plugin har den åpen lenger. En kanal den ikke har åpen, endrer ingenting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.21 | global, server | `modded_clients` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `channel` | `str` | ID-en til kanalen. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_send_payload
+
+Sender en spiller en egen datapakke på en kanal pluginen åpnet med `channel_open`, når kallet er over. Den forkastes hvis klienten ikke har meldt fra om kanalen, slik `connection_info` sier, eller hvis pluginen ikke har den åpen da.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.21 | region, global, server | `modded_clients` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `channel` | `str` | ID-en til kanalen. |
+| `payload` | `bytes` | Innholdet, opptil 1 MiB. |
 
 Returnerer 0 når kallet lykkes.

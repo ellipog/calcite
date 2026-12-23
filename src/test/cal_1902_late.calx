@@ -5,15 +5,16 @@
 /// itself (CAL-2914), and the pregens' cases one in a chunk made after it came there (CAL-2913).
 module test.cal_1902_late
 
+import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag}
 import resources.identifier.{Identifier}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{RestartDeadline, RestartSettle}
 import std.bytes.{u32_be}
 import std.env.{os, variable}
-import std.fs.{copy, is_dir, list, make_dir_all, read, remove_dir_all, rename, write}
+import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, write}
 import std.net.{Net}
 import std.pool.{set_workers, workers}
 import std.thread.{sleep}
@@ -24,6 +25,7 @@ import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
 import storage.rescue.{JournalSetup, Recovery, recover}
+import storage.world.{read_compressed}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on}
 import world.pos.{BlockPos, ChunkPos}
 
@@ -46,13 +48,13 @@ fn times(s: String, what: str) -> usize {
     return s.split(what).len() - 1
 }
 
-// What's saved of the entities of chunks 56 to 72, one after the other, in the region files of `folder`.
+// What's saved of the entities of chunks 56 to 76, one after the other, in the region files of `folder`.
 fn saved(folder: String) -> String {
     if not is_dir(folder.copy()) { return String() }
     var storage = RegionStorage.new(folder, false)
     var lines = List<Entry>()
     var out = String()
-    for x in 56..73 {
+    for x in 56..77 {
         if let t = storage.read(ChunkPos { x: x, z: 0 }, mut lines)! { out.push_str("chunk {x}: {t.to_snbt()}\n") }
     }
     storage.close()!
@@ -360,6 +362,135 @@ fn teleports(v: Vanilla, slow: bool) {
     c.stop()
     once(saved("{c.base}/world/dim0/entities"), [PIG, COW, "\"away\""], "stopped")
     println("ok {name}")
+}
+
+// A boat in the last chunk that's loaded has its rider over the border, in a chunk nobody asked for. The rider
+// is saved with the boat till that's killed, and then by itself in the chunk it's in (CAL-2977). Not `far`,
+// the next chunk is loaded too.
+fn dismounts(v: Vanilla, far: bool) {
+    var c = start(v, "dismounts-{far}", true)
+    let all: List<str> = [PIG, COW, "\"rider\""]
+    let edge = if far { 1008 } else { 976 }
+    // It sits 0.15 blocks before the boat's middle, to the east, which the boat has it do as it ticks.
+    c.run("summon oak_chest_boat 966.5 -60 4.5 \{Rotation:[-90f,0f],Tags:[\"boat\"],Passengers:[\{id:\"minecraft:item_display\",Tags:[\"rider\"]\}]\}")
+    c.rig.tick_n(2)
+    c.rig.console("tp @e[tag=boat] {edge - 1}.9 -60 4.5")
+    c.rig.tick_n(12)
+    // No selector finds the rider where the chunk isn't loaded, but the boat has it. Its saved place is the
+    // boat's, so where it is takes a distance.
+    let at = answer(mut c.rig, String("data get entity @e[tag=boat,limit=1] Pos[0]"))
+    let riding = answer(mut c.rig, "execute as @e[tag=boat] on passengers positioned {edge}.05 -59.8 4.5 if entity @s[distance=..0.1]")
+    assert(at.contains(" {edge - 1}.") and riding.contains("passed"), "the rider isn't alone over the border: {at} {riding}")
+    once(c.after_crash(), all, "riding")
+    if not far {
+        // Off and on again: each batch of the 10 seconds in which every chunk has its turn has it once.
+        c.run("ride @e[tag=rider,limit=1] dismount")
+        for i in 1..45 {
+            c.rig.tick_n(5)
+            once(c.after_crash(), all, "{i * 5} ticks after it got off")
+        }
+        c.run("ride @e[tag=rider,limit=1] mount @e[tag=boat,limit=1]")
+        for i in 1..45 {
+            c.rig.tick_n(5)
+            once(c.after_crash(), all, "{i * 5} ticks after it got on")
+        }
+    }
+    c.run("kill @e[tag=boat]")
+    c.rig.tick_n(12)
+    let found = c.after_crash()
+    once(found.copy(), all, "with the boat gone")
+    assert(times(found.split("chunk {edge / 16}: ")[1].copy(), "\"rider\"") == 1, "the rider isn't in chunk {edge / 16}: {found}")
+    c.stop()
+    once(saved("{c.base}/world/dim0/entities"), all, "stopped")
+    println("ok dismounts-{far}")
+}
+
+// A mount with only a player on it is saved with the player, not in its chunk. They teleport off it, and it's
+// in its chunk from then on (CAL-2977).
+fn player_dismounts(v: Vanilla, mount: str) {
+    var c = start(v, "dismounts-{mount}", true)
+    let mounted = "\"mount\""
+    let hub = c.rig.join(String("Hub"))
+    c.run("tp Hub 966.5 -60 5.5")
+    c.rig.accept_pending(hub)
+    c.rig.tick_n(10)
+    c.rig.console("summon {mount} 966.5 -60 6.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"mount\"]\}")
+    c.rig.tick_n(12)
+    c.run("ride Hub mount @e[tag=mount,limit=1]")
+    c.rig.tick_n(12)
+    let riding = c.after_crash()
+    assert(times(riding, mounted) == 0 and times(player_file(c, "Hub"), mounted) == 1, "the {mount} isn't saved with the player on it: {riding}")
+    c.run("tp Hub 200.5 -60 5.5")
+    c.rig.accept_pending(hub)
+    for i in 1..16 {
+        c.rig.tick_n(4)
+        let (there, with) = (times(c.after_crash(), mounted), times(player_file(c, "Hub"), mounted))
+        assert(there + with == 1, "{i * 4} ticks after the player left it, the {mount} is in its chunk {there} times and with them {with} times")
+    }
+    c.live("tag=mount", 1, String("left behind"))
+    c.stop()
+    println("ok dismounts-{mount}")
+}
+
+// What a start after a crash has of the player `name`, right after `after_crash`.
+fn player_file(c: Case, name: str) -> String {
+    let id = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).to_string()
+    let path = "{c.base}/crashed/players/data/{id}.dat"
+    if not is_file(path.copy()) { return String() }
+    var acc = Accounter.unlimited()
+    return Tag.Compound(read_compressed(path, mut acc)!).to_snbt()
+}
+
+// An empty server pauses with a cow teleported into a chunk nobody asked for, 5 ticks before at the first and
+// none at the last, and then others while it's paused, with a save asked for after. Then a boat's destroyed
+// in the pause, whose rider is over the border of the loaded chunks (CAL-2978).
+fn pauses(v: Vanilla) {
+    var c = start(v, String("pauses"), true)
+    for i in 0..10 { c.rig.console("summon cow {962 + i}.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{i}\"]\}") }
+    var before = 0
+    var during = 0
+    for i in 0..10 {
+        let hub = c.rig.join(String("Hub"))
+        c.rig.accept_pending(hub)
+        c.rig.server.set_pause_when_empty(1)
+        c.rig.tick_n(10)
+        c.rig.net.close(c.rig.clients[hub].conn)
+        c.rig.clients[hub].closed = true
+        while c.rig.server.players_online() > 0 { c.rig.tick() }
+        _ = c.rig.server.take_logs()
+        c.rig.tick_n(14 + i)
+        let paused = c.rig.server.take_logs().any(|e| e.message.contains("pausing"))
+        if paused { during += 1 } else { before += 1 }
+        let told = answer(mut c.rig, "tp @e[tag=cow{i}] {1060 + 16 * i}.5 -60 4.5")
+        assert(told.contains("Teleported"), "teleport {i}: {told}")
+        if paused { c.run("save-all") }
+        c.rig.tick_n(30)
+        let found = c.after_crash()
+        once(found.copy(), [PIG, COW], "teleport {i}, paused: {paused}")
+        let there = found.split("\"cow{i}\"").len() - 1
+        assert(there == 1, "teleport {i}, paused: {paused}: its cow is there {there} times:\n{found}")
+        assert(found.split("chunk {66 + i}: ")[1].split("\n")[0].contains("\"cow{i}\""), "cow {i} isn't in chunk {66 + i}: {found}")
+        c.rig.server.set_pause_when_empty(0)
+    }
+    assert(before >= 3 and during >= 3, "{before} teleports before a pause and {during} in one")
+    c.run("summon oak_chest_boat 966.5 -60 4.5 \{Rotation:[-90f,0f],Tags:[\"boat\"],Passengers:[\{id:\"minecraft:item_display\",Tags:[\"rider\"]\}]\}")
+    c.rig.tick_n(2)
+    c.run("tp @e[tag=boat] 1007.9 -60 4.5")
+    c.rig.tick_n(12)
+    // It's been empty for long enough, so it pauses again right away.
+    c.rig.server.set_pause_when_empty(1)
+    c.rig.tick_n(2)
+    let time = answer(mut c.rig, String("time query gametime"))
+    c.rig.tick_n(10)
+    assert(answer(mut c.rig, String("time query gametime")) == time, "the server isn't paused with the boat: {time}")
+    c.run("kill @e[tag=boat]")
+    c.run("save-all")
+    c.rig.tick_n(4)
+    let left = c.after_crash()
+    assert(times(left, "\"boat\"") == 0, "the boat's still there: {left}")
+    once(left, [PIG, COW, "\"rider\""], "with the boat destroyed in a pause")
+    c.stop()
+    println("ok pauses")
 }
 
 // Nothing has loaded in the Nether since the start as the cow's teleported there. What's saved in its chunk is
@@ -686,12 +817,47 @@ fn replays(v: Vanilla) {
     println("ok replays")
 }
 
+// An empty server that pauses, and what it reads first, replays the same.
+fn replays_a_pause(v: Vanilla) {
+    var c = start(v, String("replays-a-pause"), true, false, true)
+    for i in 0..10 { c.rig.console("summon cow {962 + i}.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"cow{i}\"]\}") }
+    c.rig.server.set_pause_when_empty(15)
+    // A replay counts the empty ticks from its start, so both count from when a player leaves.
+    let hub = c.rig.join(String("Hub"))
+    c.rig.tick_n(5)
+    c.rig.net.close(c.rig.clients[hub].conn)
+    c.rig.clients[hub].closed = true
+    while c.rig.server.players_online() > 0 { c.rig.tick() }
+    c.rig.tick_n(293)
+    _ = c.rig.server.take_logs()
+    var before = 0
+    var during = 0
+    for i in 0..10 {
+        c.rig.console("tp @e[tag=cow{i}] {1060 + 16 * i}.5 -60 4.5")
+        c.rig.tick()
+        if during > 0 or c.rig.server.take_logs().any(|e| e.message.contains("pausing")) { during += 1 } else { before += 1 }
+        if during > 1 { c.run("save-all") }
+    }
+    assert(before >= 2 and during >= 2, "{before} teleports before the recorded pause and {during} in it")
+    c.rig.tick_n(5)
+    _ = c.rig.join(String("Alice"))
+    c.rig.tick_n(20)
+    _ = c.rig.server.take_logs()
+    let log = c.rig.server.take_log()
+    c.stop()
+    var server = open_server_on(v, Link.replay(log)!, "{c.base}/replay", true, false)
+    server.set_pause_when_empty(15)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, "the replay of a pause: {report.to_string()}")
+    println("ok replays-a-pause")
+}
+
 pub fn main() {
     var v = load_vanilla_data()
     v.world.settings.entities_wait_ns = 5000000
     // Not an argument: CI's suite is one program, whose arguments are the names of the tests it runs.
     let only = variable("CALCITE_CAL1902_CASE") ?? String()
-    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
+    assert(only.is_empty() or ["unloads", "saves", "moves", "teleports", "dismounts", "pauses", "leaves", "stops", "restarts", "regions", "pregens", "replays"].any(|name| only == name), "there's no case {only}")
     if only.is_empty() or only == "unloads" { unloads(v) }
     if only.is_empty() or only == "saves" { saves(v) }
     if only.is_empty() or only == "moves" {
@@ -704,6 +870,13 @@ pub fn main() {
         teleports_away(v)
         teleports_each_tick(v)
     }
+    if only.is_empty() or only == "dismounts" {
+        dismounts(v, true)
+        dismounts(v, false)
+        player_dismounts(v, "pig")
+        player_dismounts(v, "oak_boat")
+    }
+    if only.is_empty() or only == "pauses" { pauses(v) }
     if only.is_empty() or only == "leaves" { leaves(v) }
     if only.is_empty() or only == "stops" {
         stops(v, false)
@@ -730,6 +903,9 @@ pub fn main() {
             pregens_unreadable(v)
         }
     }
-    if only.is_empty() or only == "replays" { replays(v) }
+    if only.is_empty() or only == "replays" {
+        replays(v)
+        replays_a_pause(v)
+    }
     println("ok")
 }

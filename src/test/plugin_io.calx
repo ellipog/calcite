@@ -30,6 +30,7 @@ import protocol.wire.{Reader, Writer}
 import std.net.{Address, Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
 import std.process.{Command, current_exe, which}
+import std.sqlite.{Database as Sqlite}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -652,6 +653,101 @@ fn confined_sql(dir: String) {
         linked.until(1, "linked database")
         check(linked.seen[0].contains("ok:0b") and not exists(outside), String("linked database refused"))
         linked.io.stop()
+    }
+}
+
+// Whether a database's file says it has a write-ahead log, by the format version at byte 18.
+fn has_wal(file: String) -> bool {
+    return read(file.copy())![18] == 2
+}
+
+// `PRAGMA journal_mode = WAL` is the one pragma a plugin may run. The file keeps the mode, and nothing
+// else about the database's confinement changes.
+fn write_ahead(dir: String) {
+    let plugins = "{dir}/ahead"
+    var host = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = host.add_plugin(String("homes"), "{plugins}/homes", 1u64 << u64(CAP_SQLITE))
+    let ctx = host.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    let file = "{plugins}/homes/plugin.sqlite"
+    let outside = "{dir}/ahead.sqlite"
+    for statement in ["CREATE TABLE t(x)", "INSERT INTO t VALUES (7)", "CREATE TEMP TABLE brief(x)"] {
+        check(sql_result(mut host, ctx, String(statement)).contains("ok:1b"), String(statement))
+    }
+    let near = [
+        "PRAGMA journal_mode", "PRAGMA journal_mode = DELETE", "PRAGMA journal_mode = OFF", "PRAGMA journal_mode = WAL2", "PRAGMA journal_mode = 'WAL'",
+        "PRAGMA journal_mode(WAL)", "PRAGMA main.journal_mode = WAL", "PRAGMA journal_mode = WAL = WAL", "PRAGMAjournal_mode = WAL",
+        "PRAGMA journal_mode = WAL; SELECT 1", "PRAGMA journal_mode = WAL; -- it", "PRAGMA journal_mode = WAL;;", "EXPLAIN PRAGMA journal_mode = WAL",
+        "PRAGMA synchronous = OFF", "PRAGMA wal_checkpoint", "PRAGMA auto_vacuum = FULL", "VACUUM", "journal_mode = WAL",
+    ]
+    for statement in near {
+        let got = sql_result(mut host, ctx, String(statement))
+        check(got.contains("ok:0b") and not has_wal(file), "`{statement}` before: {got}")
+    }
+    let wal = String("PRAGMA journal_mode = WAL")
+    let one = nbt(Tag.List([Tag.Compound(LinkedMap<String, Tag>())]))
+    check(bound_sql_result(mut host, ctx, wal, one).contains("ok:0b") and not has_wal(file), String("a parameter it has no place for"))
+    // In a transaction the plugin's connection stays as it is, with what the transaction did.
+    for statement in ["BEGIN", "INSERT INTO t VALUES (8)"] { check(sql_result(mut host, ctx, String(statement)).contains("ok:1b"), String(statement)) }
+    let within = sql_result(mut host, ctx, wal)
+    check(within.contains("ok:0b") and within.contains("transaction") and not has_wal(file), "in a transaction: {within}")
+    check(sql_result(mut host, ctx, String("SELECT count(*) FROM t")).contains("int:2L") and sql_result(mut host, ctx, String("ROLLBACK")).contains("ok:1b"), String("the transaction goes on"))
+    // Someone else reading the file keeps it from changing, and the database goes on without it.
+    let held = Sqlite.open(file.copy())!
+    held.begin()!
+    _ = held.query("SELECT * FROM t")!
+    let busy = sql_result(mut host, ctx, wal)
+    check(busy.contains("ok:0b") and not has_wal(file) and sql_result(mut host, ctx, String("SELECT x FROM t")).contains("int:7L"), "a file in use: {busy}")
+    held.rollback()!
+    held.close()!
+
+    for statement in [wal.copy(), String("\t pragma\n JOURNAL_mode=wal ; ")] {
+        let got = sql_result(mut host, ctx, statement)
+        check(got.contains("ok:1b") and got.contains(#"rows:[[{text:"wal"}]]"#) and has_wal(file), "`{statement}`: {got}")
+    }
+    check(sql_result(mut host, ctx, String("SELECT x FROM t")).contains(#"rows:[[{int:7L}]]"#), String("what was written before"))
+    check(sql_result(mut host, ctx, String("SELECT x FROM brief")).contains("ok:1b"), String("a temporary table stays"))
+    check(sql_result(mut host, ctx, String("INSERT INTO t VALUES (9)")).contains("ok:1b") and exists("{file}-wal"), String("a write goes to the log"))
+    let asked_again = sql_result(mut host, ctx, wal)
+    check(asked_again.contains("ok:1b") and asked_again.contains("last_insert_id:2L"), "asked again after an insert: {asked_again}")
+    for statement in [String("PRAGMA journal_mode = DELETE"), String("PRAGMA synchronous = OFF"), String("VACUUM"), "VACUUM INTO '{outside}'", "ATTACH DATABASE '{outside}' AS other"] {
+        let got = sql_result(mut host, ctx, statement.copy())
+        check(got.contains("ok:0b") and has_wal(file) and not exists(outside), "`{statement}` after: {got}")
+    }
+    // A database that isn't there yet, and one plugin's says nothing of another's.
+    _ = host.add_plugin(String("away"), "{plugins}/away", CAPS_GRANTED)
+    _ = host.add_plugin(String("plain"), "{plugins}/plain", CAPS_GRANTED)
+    let other = host.begin(String("away"), SCOPE_GLOBAL, none, false, [])
+    check(sql_result(mut host, other, wal).contains("ok:1b") and has_wal("{plugins}/away/plugin.sqlite"), String("a new database"))
+    let plain = host.begin(String("plain"), SCOPE_GLOBAL, none, false, [])
+    check(sql_result(mut host, plain, String("CREATE TABLE t(x)")).contains("ok:1b") and not has_wal("{plugins}/plain/plugin.sqlite"), String("one that didn't ask"))
+    // Unloaded with its last write in the log, and loaded again.
+    host.remove_plugin(String("homes"))
+    _ = host.add_plugin(String("homes"), "{plugins}/homes", CAPS_GRANTED)
+    let back = host.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    let found = sql_result(mut host, back, String("SELECT x FROM t ORDER BY x"))
+    check(found.contains(#"rows:[[{int:7L}],[{int:9L}]]"#) and has_wal(file), "after a reload: {found}")
+    check(sql_result(mut host, back, String("UPDATE t SET x = 9 WHERE x = 9")).contains("ok:1b") and exists("{file}-wal"), String("a write after a reload"))
+    host.stop()
+
+    var again = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = again.add_plugin(String("homes"), "{plugins}/homes", CAPS_GRANTED)
+    let after = again.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    check(sql_result(mut again, after, String("SELECT count(*) FROM t")).contains("int:2L") and has_wal(file), String("after a restart"))
+    check(sql_result(mut again, after, String("INSERT INTO t VALUES (10)")).contains("ok:1b") and exists("{file}-wal"), String("a write after a restart"))
+    again.stop()
+
+    let links = "{dir}/wal-links"
+    write(outside.copy(), [1u8, 2, 3])!
+    for name in ["plugin.sqlite", "plugin.sqlite-wal", "plugin.sqlite-shm"] {
+        make_dir_all("{links}/homes")!
+        if let ok = make_link(outside.copy(), "{links}/homes/{name}") {
+            var linked = Runner { io: AsyncIo.new(links.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+            linked.live(Act.Sql(wal.copy(), []))
+            linked.until(1, "a linked file")
+            check(linked.seen[0].contains("link refused") and read(outside.copy())! == [1u8, 2, 3], "a linked {name}: {linked.seen}")
+            linked.io.stop()
+        }
+        remove_dir_all(links.copy())!
     }
 }
 
@@ -1963,6 +2059,7 @@ pub fn main() {
     task_clock(dir)
     guarded_requests(dir)
     confined_sql(dir)
+    write_ahead(dir)
     sockets_gate(dir)
     canceled_results(dir)
     cut_off(dir)

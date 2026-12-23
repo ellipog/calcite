@@ -885,11 +885,78 @@ fn namespaced_commands() {
     check(asked == "bundle 2 balance vault:balance", "who completes /vault:balance: {asked}")
 }
 
+// Commands a plugin adds and takes back once it has loaded, which go or come back with a call that
+// fails, and those it runs as a player (CAL-2835).
+fn late_commands(dir: String) {
+    let root = path.join(dir, "late")
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 1, false, TestWorld {})
+    _ = h.add_plugin("homes", "{root}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("other", "{root}/plugins/other", CAPS_GRANTED)
+    let home = spec(["home"], [], -1, "", "global")
+    let warp = spec(["warp"], [], -1, "", "global")
+    var first = AbiHandle { raw: 0 }
+    var second = AbiHandle { raw: 0 }
+    let one = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_add(one, home, mut first), STATUS_OK, "a command after the load")
+    same(h.command_add(one, home, mut second), STATUS_CONFLICT, "the same again")
+    _ = h.end(one)
+    let version = h.commands.version()
+    check(h.commands.len() == 1, "it's there once the call is over")
+    // A call that fails takes back what it added, and puts back what it took.
+    let failing = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(failing, first), STATUS_OK, "taking one back")
+    same(h.command_remove(failing, first), STATUS_STALE_HANDLE, "twice")
+    same(h.command_add(failing, warp, mut second), STATUS_OK, "another")
+    check(h.commands.len() == 1 and h.commands.version() > version, "what the call sees")
+    h.abort(failing)
+    let kept = h.commands.merge(Tree.vanilla()).permissions().len()
+    let there = root_names(h.commands.merge(Tree.vanilla()).packet_for(0, Set<String>()))
+    check(kept == 0 and h.commands.len() == 1 and there.contains("home") and not there.contains("warp"), "after a call that failed: {there}")
+    // Nobody takes back another's, or something else.
+    let theirs = h.begin("other", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(theirs, first), STATUS_STALE_HANDLE, "another plugin's")
+    same(h.command_remove(theirs, AbiHandle { raw: pl(1) }), STATUS_BAD_HANDLE, "a player")
+    same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home base"), STATUS_OK, "a command as a player")
+    same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home\nstop"), STATUS_BAD_ARGUMENT, "two lines")
+    same(h.player_run_command(theirs, first, "home"), STATUS_BAD_HANDLE, "a command as a command")
+    check(h.typed.is_empty(), "not before the call is over")
+    _ = h.end(theirs)
+    check(h.typed.len() == 1 and h.typed[0].player == pl(1) and h.typed[0].line == "home base" and h.typed[0].given.is_empty() and not h.typed[0].as_operator, "what's to run")
+    // It keeps what the plugin said of the player as it asked, which the same call takes back (D2592).
+    let lends = h.begin("other", SCOPE_GLOBAL, none, false, [])
+    same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([("other.vip", true)])), STATUS_OK, "a permission")
+    same(h.player_run_command(lends, AbiHandle { raw: pl(1) }, "vip"), STATUS_OK, "a command with it")
+    h.last_typed_as_operator(lends)
+    same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([])), STATUS_OK, "and it's taken back")
+    same(h.player_run_command(lends, AbiHandle { raw: pl(1) }, "plain"), STATUS_OK, "a command without it")
+    _ = h.end(lends)
+    check(h.typed.len() == 3 and h.typed[1].line == "vip" and h.typed[1].given.get("other.vip") == some(true) and h.typed[1].as_operator, "what the first has")
+    check(h.typed[2].line == "plain" and h.typed[2].given.is_empty() and not h.typed[2].as_operator, "what the second has")
+    check(h.permissions.given_by("other", pl(1)).is_empty(), "nothing's left")
+    let last = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    same(h.command_remove(last, first), STATUS_OK, "taking it back for good")
+    _ = h.end(last)
+    check(h.commands.len() == 0, "none is left")
+}
+
+/// What `player_set_permissions` takes.
+fn said_nodes(all: List<(str, bool)>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    for (name, has) in all { m.insert(String(name), Tag.Byte(if has { 1 } else { 0 })) }
+    return nbt(Tag.Compound(m))
+}
+
 fn commands() {
     // Specs that don't read.
     for (bad, why) in [
         (spec([], [], -1, "", "region"), "no words"),
         (spec(["Home"], [], -1, "", "region"), "a capital"),
+        (spec(["/"], [], -1, "", "region"), "a slash alone"),
+        (spec(["//set"], [], -1, "", "region"), "two slashes"),
+        (spec(["set/all"], [], -1, "", "region"), "a slash inside a word"),
+        (spec(["set/"], [], -1, "", "region"), "a slash after a word"),
+        (spec(["edit", "/set"], [], -1, "", "region"), "a slash before a later word"),
+        (spec(["home"], [("/n", "word", false)], -1, "", "region"), "a slash before an argument's name"),
         (spec(["home"], [("n", "nonsense", false)], -1, "", "region"), "a parser there isn't"),
         (spec(["home"], [("n", "word", false), ("n", "word", false)], -1, "", "region"), "two arguments with one name"),
         (spec(["home"], [], -1, "", "elsewhere"), "a scope there isn't"),
@@ -936,17 +1003,24 @@ fn commands() {
     same(reg.register(String("homes"), 110, spec(["mark"], [("pos", "block_pos", false), ("at", "vec3", false), ("column", "column_pos", false), ("turn", "rotation", false)], 2, "", "region")).0, STATUS_OK, "position and rotation arguments")
     same(reg.register(String("homes"), 107, [1, 2]).0, STATUS_BAD_LAYOUT, "a spec that isn't NBT")
     same(reg.register(String("homes"), 113, spec(["note"], [("body", "greedy_string", true)], -1, "homes.use", "global")).0, STATUS_OK, "restricted text command")
+    same(reg.register(String("homes"), 114, spec(["/set"], [("block", "word", true)], -1, "homes.use", "global")).0, STATUS_OK, "a name with a slash")
+    same(reg.register(String("homes"), 115, spec(["set"], [("block", "word", false)], -1, "", "global")).0, STATUS_OK, "the same name without it")
+    same(reg.register(String("homes"), 116, spec(["/set"], [], -1, "", "global")).0, STATUS_CONFLICT, "a name with a slash twice")
     let v = reg.version()
     let merged = reg.merge(Tree.vanilla())
     // A player with every node sees each command; the first plugin by ID has the bare /home.
     var all = Set<String>()
     all.insert(String("homes.use"))
     let names = root_names(merged.packet_for(0, all))
-    for want in ["home", "alpha:home", "homes:home", "homes", "homes:homes", "homes:give", "visit", "homes:visit"] {
+    for want in ["home", "alpha:home", "homes:home", "homes", "homes:homes", "homes:give", "visit", "homes:visit", "/set", "homes:/set", "set"] {
         check(names.contains(String(want)), "the tree has {want}: {names}")
     }
     check(not names.contains(String("give")) and root_names(merged.packet_for(4, all)).contains(String("give")), String("vanilla's /give, by op level, as vanilla sends it"))
     let none_allowed = root_names(merged.packet_for(0, Set<String>()))
+    check(not none_allowed.contains(String("/set")) and none_allowed.contains(String("set")), String("a name with a slash is filtered by its node"))
+    for (line, named) in [("/set stone", true), ("/set", true), ("set stone", true), ("homes:/set x", true), ("give @s stone", true), ("/give @s stone", false), ("//set stone", false), ("/", false), ("", false)] {
+        check(merged.names(String(line)) == named, "`{line}` starts with a command's name: {not named}")
+    }
     for granted in [false, true] {
         let pkt = merged.packet_for(0, if granted { all.copy() } else { Set<String>() })
         var checked = 0
@@ -995,7 +1069,7 @@ fn commands() {
     check(call.plugin == "homes" and call.handle == 101 and not call.global, String("the call's plugin and command"))
     var at: usize = 0
     let sent = decode_any(call.input, mut at)!
-    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",label:"homes:home",player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
+    check(sent.to_snbt() == #"{args:{name:"base",times:3},command:"home",label:"homes:home",path:["home"],player:72057598332895233L,raw:{name:"base",times:"3"},sender:"player"}"#, "the input: {sent.to_snbt()}")
     if let ok(_) = finish(parse(merged.tree, String("homes:home base 11"), 0, entity_types())) {
         panic("an integer past its max parses")
     }
@@ -1009,6 +1083,24 @@ fn commands() {
     let list_ctx = parsed(merged.tree, String("homes list"), 4)
     let list_call = merged.call(list_ctx, String("homes list"), Source.Console, Names {}) ?? panic("homes list")
     check(list_call.plugin == "homes" and list_call.handle == 103, String("bare /homes list runs homes"))
+    // Each says its whole path, in a call and in a request for suggestions.
+    for (line, handle, words) in [
+        ("homes list", 103u64, #"command:"homes",label:"homes",path:["homes","list"],"#), ("homes:homes delete", 111, #"command:"homes",label:"homes:homes",path:["homes","delete"],"#),
+        ("homes", 112, #"command:"homes",label:"homes",path:["homes"],"#), ("/set stone", 114, #"command:"/set",label:"/set",path:["/set"],"#),
+        ("homes:/set stone", 114, #"command:"/set",label:"homes:/set",path:["/set"],"#), ("set stone", 115, #"command:"set",label:"set",path:["set"],"#),
+    ] {
+        let direct = parsed(merged.tree, String(line), 0)
+        let made = merged.call(direct, String(line), player, Names {}) ?? panic("{line} isn't a plugin's")
+        var from: usize = 0
+        let whole = decode_any(made.input, mut from)!.to_snbt()
+        check(made.handle == handle and whole.contains(words), "{line} ran {made.handle} with {whole}")
+        if handle == 114 {
+            let asked = merged.suggest_call(direct.command!, String("st"), player) ?? panic("{line} has no suggestions")
+            var start: usize = 0
+            let request = decode_any(asked.input, mut start)!.to_snbt()
+            check(asked.handle == 114 and request.contains(words) and request.contains(#"suggest:{arg:"block",partial:"st"}"#), "suggestions for {line}: {request}")
+        }
+    }
     let set_ctx = parsed(merged.tree, String("homes set"), 4)
     let set_call = merged.call(set_ctx, String("homes set"), Source.Console, Names {}) ?? panic("homes set")
     check(set_call.plugin == "homes" and set_call.handle == 108, String("second subcommand /homes set also reachable bare"))
@@ -1082,7 +1174,7 @@ fn commands() {
     check(r.due(pl(1), v + 1, 1, 4), String("a player who rejoins is sent it"))
     reg.unregister(String("alpha"))
     reg.unregister(String("zeta"))
-    check(reg.version() > v and reg.len() == 9, String("unloading drops a plugin's commands"))
+    check(reg.version() > v and reg.len() == 11, String("unloading drops a plugin's commands"))
 }
 
 // --- random, clock, tasks, mail ------------------------------------------------------------------
@@ -2428,6 +2520,7 @@ pub fn main() {
     commands()
     replaced_commands()
     namespaced_commands()
+    late_commands(dir)
     sibling_kinds()
     message_argument_names()
     deterministic()

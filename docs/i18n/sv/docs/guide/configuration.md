@@ -46,7 +46,7 @@ Vad varje inställning gör:
 | `bug-report-link` | Länken som spelets pausmeny erbjuder för att rapportera en bugg |
 | `region-file-compression`, `sync-chunk-writes` | Hur regionfiler skrivs |
 | `entity-broadcast-range-percentage` | Hur långt bort spelare ser entiteter, i procent av varje sorts räckvidd |
-| `max-tick-time` | En tick som ligger så här många millisekunder efter stoppar servern och skriver en kraschrapport i `crash-reports/`. 60000 som standard, `-1` stänger av det |
+| `max-tick-time` | En tick som tar så här många millisekunder för lång tid stoppar servern och skriver en kraschrapport i `crash-reports/`. En server som bara ligger efter fortsätter. 60000 som standard, `-1` stänger av det |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Fjärrkonsol. Av som standard, och av så länge lösenordet är tomt. Port 25575 |
 | `enable-query`, `query.port` | Svarar på GameSpy 4-förfrågningar, över UDP. Av som standard. Port 25565. `query-plugins` i `calcite.properties` anger om den listar pluginer |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | Hanteringsservern: dess adress, `localhost` som standard, dess port, där 0 väljer en ledig, de 40 bokstäver och siffror som en klient loggar in med, skapade när filen skrivs första gången, de webbursprung (origins) som släpps in, och sekunderna mellan de statusmeddelanden den skickar, 0 för inga. Av som standard |
@@ -124,6 +124,17 @@ Med `seed-protection=true` i `calcite.properties` placerar Calcite malmer (även
 - Världen förblir en vanlig värld: vanilla öppnar den, ignorerar nyckelfilen och genererar nya chunkar utifrån seeden.
 - `/seed` visar fortfarande seeden för operatörer.
 - Det kostar några mikrosekunder per chunk, och bara när chunkar genereras.
+
+## Stora TNT-explosioner {#big-tnt-explosions}
+
+När tusentals TNT exploderar samtidigt räknar vanilla ut varje explosion i den tick den ska ske i, och servern står still tills allt är klart. `tnt-max-tick-time=20` i `calcite.properties` håller den igång: när en tick har tagit 20 millisekunder väntar TNT som inte har haft sin tur till nästa tick.
+
+- All TNT exploderar till slut, och explosioner knuffar fortfarande TNT som väntar. Det tar längre tid innan den sista exploderar, och spelarna ser TNT som väntar hänga i luften.
+- Varje TNT väntar lika många tick som de andra, och TNT får alltid minst 5 millisekunder av en tick.
+- Resten av ticken kommer efter TNT:n, så tickarna tar längre tid än inställningen säger. Därför passar 20 de flesta servrar, inte 50.
+- Så länge all TNT får plats i den tid den har exploderar allt i samma tick som i vanilla. När den inte gör det kan en TNT-kanon missa. Låt inställningen vara av där det betyder mer än lagg.
+
+Den är av som standard och gör ingenting medan servern spelar in det den tar emot.
 
 ## Språk {#language}
 

@@ -46,7 +46,7 @@ O que cada configuração faz:
 | `bug-report-link` | O link que o menu de pausa do jogo oferece para reportar um bug |
 | `region-file-compression`, `sync-chunk-writes` | Como os arquivos de região são escritos |
 | `entity-broadcast-range-percentage` | A que distância os jogadores veem entidades, como porcentagem do alcance de cada tipo |
-| `max-tick-time` | Se um tick atrasar esse tanto de milissegundos, o servidor para e escreve um crash report em `crash-reports/`. 60000 por padrão, `-1` desliga |
+| `max-tick-time` | Se um tick demorar esse tanto de milissegundos a mais, o servidor para e escreve um crash report em `crash-reports/`. Um servidor que só está atrasado continua rodando. 60000 por padrão, `-1` desliga |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Console remoto. Desligado por padrão, e também enquanto a senha estiver vazia. Porta 25575 |
 | `enable-query`, `query.port` | Responde a consultas GameSpy 4, em UDP. Desligado por padrão. Porta 25565. `query-plugins` em `calcite.properties` define se ele lista os plugins |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | O servidor de gerenciamento: o endereço, `localhost` por padrão, a porta, em que 0 escolhe uma livre, as 40 letras e dígitos com que um cliente se autentica, criados quando o arquivo é escrito pela primeira vez, as origens web aceitas e os segundos entre os avisos de status que ele envia, 0 para nenhum. Desligado por padrão |
@@ -124,6 +124,17 @@ Com `seed-protection=true` no `calcite.properties`, o Calcite posiciona os miné
 - O mundo continua sendo um mundo comum: o vanilla o abre, ignora o arquivo da chave e gera os chunks novos a partir da semente.
 - `/seed` continua mostrando a semente aos operadores.
 - Custa alguns microssegundos por chunk, e só quando chunks são gerados.
+
+## Grandes explosões de TNT {#big-tnt-explosions}
+
+Quando milhares de TNTs explodem juntas, o vanilla calcula cada explosão no tick em que ela deve ocorrer, e o servidor fica parado até terminar. `tnt-max-tick-time=20` em `calcite.properties` mantém o servidor rodando: quando um tick já levou 20 milissegundos, a TNT que ainda não teve sua vez espera o próximo.
+
+- Toda a TNT acaba explodindo, e as explosões continuam empurrando a que espera. Demora mais até a última explodir, e os jogadores veem a TNT que espera parada no ar.
+- Cada TNT espera tantos ticks quanto as outras, e a TNT sempre tem pelo menos 5 milissegundos de cada tick.
+- O resto do tick vem depois da TNT, então os ticks duram mais do que a configuração diz. Por isso 20 serve para a maioria dos servidores, e não 50.
+- Enquanto toda a TNT couber no tempo que tem, tudo explode no mesmo tick que no vanilla. Se não couber, um canhão de TNT pode errar. Deixe a configuração desativada onde isso importar mais do que o lag.
+
+Vem desativada por padrão e não faz nada enquanto o servidor grava suas entradas.
 
 ## Idioma {#language}
 

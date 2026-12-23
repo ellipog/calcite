@@ -71,6 +71,7 @@ import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightD
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
 import server.log.{Entry}
+import server.pool_use.{TickWaits, WAIT_GENERATOR, WAIT_LIGHT, WAIT_READ, WAIT_REGION_SYNC, WaitTimes}
 import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
@@ -107,7 +108,7 @@ import world.anti_xray.{AIRY, AntiXray, Band as XrayBand, COVERS, Config as Xray
 import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Change, ChangeCause, ChangeLog, ItemNote, data_changes}
 import world.edits.{Edits}
 import world.guards.{Doer, GuardBox, GuardSet, Guards}
-import world.world_causes.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
+import world.world_causes.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, Rings, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
@@ -3429,6 +3430,8 @@ pub struct Level {
     // chunks are made with.
     opened: bool = false
     jobs: ChunkJobs? = none
+    // How long the tick thread waited in it this tick, for a profile (CAL-2870).
+    tick_waits: TickWaits = TickWaits()
     // The collision shapes a drip passes or not, read once one asks (CAL-380).
     drips: DripShapes? = none
     // What a stem's random tick reads as bone meal grows it to its last, made once it's asked
@@ -3549,7 +3552,7 @@ pub struct Level {
     // With `rig-gate`, whether light's steps wait as they come back till the level's chunk work
     // has settled, `hold_light_steps`; those waiting, in the order they came, with the asks the
     // last had taken and whether light had more after it; and how many of them are still to be
-    // taken in, now they go (CAL-1346).
+    // taken in, now they go (CAL-1346). Without it, the step `light_step_waits` found, if any.
     light_wait: bool = false
     light_held: Deque<LightDone> = Deque<LightDone>()
     held_covered: u64 = 0
@@ -3826,6 +3829,9 @@ pub struct Level {
     // chunk, each section's as its packet's encoded, or as it's found here where a block in it
     // changed since; and what finding them here is done with (D2490).
     reveals: OpenHashMap<i64, ChunkReveals> = OpenHashMap<i64, ChunkReveals>()
+    // The chunks that players a hot restart carried have from the old process, which no packet of this
+    // one may have told the hidden blocks of (CAL-3065).
+    carried_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     reveal_scratch: XrayScratch = XrayScratch()
     // The level's dimension, its whole ID, `dimension()`, which a location predicate asks
     // (CAL-164).
@@ -3988,6 +3994,9 @@ pub struct Level {
     // The chunks that came to tick before the level had its block facts, as the spawn's do at
     // the server's start, in the order they came to, post-processed once it has them (D329).
     post_waiting: LinkedSet<i64> = LinkedSet<i64>()
+    // The chunks read with block entities before the level had its block facts, which it loads by
+    // their types once it's given them (CAL-2794).
+    block_entities_waiting: LinkedSet<i64> = LinkedSet<i64>()
     // The chunks that came to tick before the level had their light, which post-processing
     // reads, post-processed as it comes (D329).
     post_lit: LinkedSet<i64> = LinkedSet<i64>()
@@ -4002,6 +4011,9 @@ pub struct Level {
     /// once they've ticked (CAL-157).
     pub sent: SentLog = SentLog()
     pub navigation_notice: (u64, fn(u64, Level))? = none
+    /// Where the level's entities are while they're out of the network and one of them presses a plate or
+    /// a tripwire, for what a plugin reads of them in the events of it (CAL-3040); 0 otherwise.
+    pub entities_out: u64 = 0
     // Its random, `Level.random`, which the server seeds from its input as it starts, and which
     // can write its draws to the RNG tape (D312); here, so what a block set does can draw from it
     // as vanilla's does, and `none` only while it's lent out (D323).
@@ -6585,12 +6597,12 @@ impl Level {
         self.causing = self.changes.on or self.guards != none
     }
 
-    /// Starts or stops keeping what changes.
-    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool = false) {
+    /// Starts or stops keeping what changes, numbered from `from` where it starts.
+    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, from: i64) {
         self.settle_changes()
         // Hoppers moving items together say nothing of each one.
         if on and data and not self.changes.data { self.flush_hoppers() }
-        self.changes.watch(on)
+        self.changes.watch(on, from)
         self.changes.items = on and items
         self.changes.placed = on and placed
         self.changes.data = on and data
@@ -6644,13 +6656,17 @@ impl Level {
     }
 
     /// Records what happened to item entities, one lost with no cause of its own laid to what the
-    /// level is doing.
+    /// level is doing. So is one a command or a plugin takes to another world, which leaves as one
+    /// that goes through a portal does.
     pub fn note_items(mut self, notes: List<ItemNote>) {
         if notes.is_empty() { return }
         self.settle_changes()
+        let by = self.changes.cause.kind
+        let taken = by == CAUSE_COMMAND or by == CAUSE_PLUGIN
         for n in notes {
             var note = n.copy()
-            if (note.what == CHANGE_ITEM_GONE or note.what >= CHANGE_ENTITY_PUT) and note.cause.kind == CAUSE_OTHER { note.cause = self.changes.cause.copy() }
+            let unlaid = note.cause.kind == CAUSE_OTHER or (taken and note.cause.kind == CAUSE_PORTAL)
+            if unlaid and (note.what == CHANGE_ITEM_GONE or note.what >= CHANGE_ENTITY_PUT) { note.cause = self.changes.cause.copy() }
             self.changes.record_item(note, self.game_time)
         }
     }
@@ -7162,6 +7178,7 @@ impl Level {
                 if xray.ray and xray.class(st) & TRACED != 0u8 and self.sight_disguise(x, y, z) != none {
                     self.withheld.push((x, y, z))
                     self.hush(x, y, z)
+                    self.find_again(x, y, z)
                 } else {
                     self.mark_shown(pos, k, x, y, z)
                 }
@@ -7336,6 +7353,7 @@ impl Level {
         if dark and xray.class(st) & TRACED != 0u8 and self.sight_disguise(px, py, pz) != none {
             self.withheld.push((px, py, pz))
             self.hush(px, py, pz)
+            self.find_again(px, py, pz)
         } else {
             self.mark_shown(pos, k, px, py, pz)
         }
@@ -7394,6 +7412,21 @@ impl Level {
     /// sent any as another.
     pub fn reveal(mut self, sx: i32, sy: i32, sz: i32) -> List<(BlockPos, u32)> {
         var out = List<(BlockPos, u32)>()
+        let k = ChunkPos { x: sx, z: sz }.pack()
+        let (x0, y0, z0) = (sx * 16, sy * 16, sz * 16)
+        for i in self.open_cells(sx, sy, sz, false) {
+            let at = i32(i)
+            let (x, y, z) = (x0 + (at & 15), y0 + (at >> 8), z0 + ((at >> 4) & 15))
+            let st = self.own_state(k, x, y, z) else continue
+            out.push((BlockPos { x: x, y: y, z: z }, st))
+        }
+        return out
+    }
+
+    // The blocks `reveal` gives, by their index in the section; with `lit`, those daylight reaches
+    // too.
+    fn open_cells(mut self, sx: i32, sy: i32, sz: i32, lit: bool) -> List<u16> {
+        let out = List<u16>()
         let xray = self.xray.copy() else return out
         if xray.value.near <= 0 or sy < self.min_section or sy >= self.min_section + self.sections {
             return out
@@ -7407,18 +7440,120 @@ impl Level {
             around.push(self.chunk_snapshot(side))
             edges.push(if let l = self.light_data.find(side.pack()) { some(l.copy()) } else { none })
         }
-        let mine = if let l = self.light_data.find(pos.pack()) { some(l.copy()) } else { none }
-        let sky = LevelSky { mine: mine, edges: edges, around: around.copy(), has_sky: self.has_sky }
-        let found = chunk.value.exposed(usize.wrap(sy - self.min_section), xray.value, around, mut self.reveal_scratch, sky)
-        let k = pos.pack()
-        let (x0, y0, z0) = (sx * 16, sy * 16, sz * 16)
-        for i in found {
-            let at = i32(i)
-            let (x, y, z) = (x0 + (at & 15), y0 + (at >> 8), z0 + ((at >> 4) & 15))
-            let st = self.own_state(k, x, y, z) else continue
-            out.push((BlockPos { x: x, y: y, z: z }, st))
+        // Without its own light every block is dark.
+        var mine: Shared<CompactLight>? = none
+        if not lit {
+            if let l = self.light_data.find(pos.pack()) { mine = some(l.copy()) }
         }
-        return out
+        let sky = LevelSky { mine: mine, edges: edges, around: around.copy(), has_sky: self.has_sky }
+        return chunk.value.exposed(usize.wrap(sy - self.min_section), xray.value, around, mut self.reveal_scratch, sky)
+    }
+
+    // What's kept of the section the block at x, y, z is in let go, and the watches near it told to
+    // find its hidden blocks again, as what a packet sends them as changed though none of them was
+    // set: one uncovered from the section beside it, or the daylight at them (CAL-2830).
+    fn find_again(mut self, x: i32, y: i32, z: i32) {
+        self.forget_reveals(x, y, z)
+        if self.ray_terrain == none {
+            return
+        }
+        // Most often the block that uncovered it, just told of, is in the same section.
+        if not self.ray_changes.is_empty() {
+            let (lx, ly, lz, _) = self.ray_changes[self.ray_changes.len() - 1]
+            if lx >> 4 == x >> 4 and ly >> 4 == y >> 4 and lz >> 4 == z >> 4 {
+                return
+            }
+        }
+        self.ray_changes.push((x, y, z, false))
+    }
+
+    // The sections the sky's light changed in, `moved`, each its chunk and its place from the one
+    // below the world, with ray tracing: what a packet hides there and in the sections beside each,
+    // as light beside a block counts for it, may have changed with it, though no block did (CAL-2830).
+    fn daylight_moved(mut self, moved: List<(i64, i32)>) {
+        let xray = self.xray.copy() else return
+        // As while a world's made with no player in it.
+        if self.reveals.is_empty() and self.carried_chunks.is_empty() {
+            return
+        }
+        let start = unsafe { Instant.now() }
+        var looked = OpenHashSet<i64>()
+        for (k, at) in moved {
+            let pos = unpacked(k)
+            let sy = self.min_section - 1 + at
+            for i in 0usize..=SIDES.len() {
+                let (dx, dy, dz) = if i == 0 { (0, 0, 0) } else { SIDES[i - 1] }
+                let (cx, cy, cz) = (pos.x + dx, sy + dy, pos.z + dz)
+                if cy < self.min_section or cy >= self.min_section + self.sections or cy * 16 >= xray.value.max_y {
+                    continue
+                }
+                let key = section_key(cx, cy, cz)
+                if not looked.contains(key) {
+                    looked.insert(key)
+                    self.daylight_in(xray.value, cx, cy, cz)
+                }
+            }
+        }
+        self.xray_ns += unsafe { Instant.now() }.nanos_since(start)
+    }
+
+    /// Takes the `chunks` a hot restart's players keep as sent, with their hidden blocks hidden as this
+    /// level hides them (CAL-3065).
+    pub fn carry_chunks(mut self, chunks: List<i64>) {
+        for k in chunks { self.carried_chunks.insert(k) }
+    }
+
+    // As `daylight_moved`, of the section at sx, sy, sz: a hidden block daylight now reaches is sent
+    // as it is to everyone, as a packet would send it, and where any is hidden or no longer is, the
+    // section's found again.
+    fn daylight_in(mut self, xray: AntiXray, sx: i32, sy: i32, sz: i32) {
+        let pos = ChunkPos { x: sx, z: sz }
+        let k = pos.pack()
+        // Nothing's hidden in a chunk no packet was made of, here or by the process before a hot
+        // restart, nor where none of the kinds is. What's kept of a chunk the level no longer holds
+        // stays.
+        if not (self.reveals.contains(k) or self.carried_chunks.contains(k)) or not self.body_ready(k) {
+            return
+        }
+        let index = usize.wrap(sy - self.min_section)
+        if let li = self.columns.live_idx.get(k) {
+            if self.columns.live_chunks[li].section_palette_has(index, xray.classes, TRACED) == some(false) {
+                return
+            }
+        }
+        // Those hidden till now, where they're known; else any that may have been.
+        let known = self.reveal_cells(sx, sy, sz)
+        let now = self.open_cells(sx, sy, sz, false)
+        if known == some(now.copy()) {
+            return
+        }
+        let (x0, y0, z0) = (sx * 16, sy * 16, sz * 16)
+        for c in known ?? self.open_cells(sx, sy, sz, true) {
+            let at = i32(c)
+            let (x, y, z) = (x0 + (at & 15), y0 + (at >> 8), z0 + ((at >> 4) & 15))
+            if self.sight_disguise(x, y, z) == none {
+                self.mark_shown(pos, k, x, y, z)
+            }
+        }
+        // Its light may have changed only in the chunk beside it, whose packet alone was let go.
+        _ = self.packets.remove(k)
+        self.find_again(x0, y0, z0)
+        // Read now, so light that changes there again isn't taken as reaching them all anew.
+        self.read_reveals(xray, sx, sy, sz)
+    }
+
+    // What's kept of the section at sx, sy, sz made as it is now.
+    fn read_reveals(mut self, xray: AntiXray, sx: i32, sy: i32, sz: i32) {
+        let k = ChunkPos { x: sx, z: sz }.pack()
+        let found = self.reveal(sx, sy, sz)
+        let index = usize.wrap(sy - self.min_section)
+        var made: SectionReveal? = none
+        if not found.is_empty() {
+            made = some(section_reveal(index, section_key(sx, sy, sz), found, xray))
+        }
+        var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
+        e.set(index, made)
+        self.reveals.insert(k, e)
     }
 
     /// What the sections of the chunk at cx, cz from y `lo` to `hi`, in sections, sent as another
@@ -7457,15 +7592,7 @@ impl Level {
                     return false
                 }
                 budget -= 1
-                let found = self.reveal(cx, sy, cz)
-                let index = usize.wrap(sy - self.min_section)
-                var made: SectionReveal? = none
-                if not found.is_empty() {
-                    made = some(section_reveal(index, section_key(cx, sy, cz), found, xray.value))
-                }
-                var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
-                e.set(index, made)
-                self.reveals.insert(k, e)
+                self.read_reveals(xray.value, cx, sy, cz)
             }
         }
         for r in self.reveals[k].found {
@@ -7684,16 +7811,17 @@ impl Level {
     /// The blocks a player's watch found to send them as they are, `show`, and as another again,
     /// `hide`, each section's as one `SectionReveal`: shown as they are now, hidden as the
     /// chunk's packet would send them now, `sight_disguise`. One no longer hidden at all is left
-    /// out of either: the block changes already sent it as it is (D2490).
+    /// out of either: the block changes already sent it as it is (D2490). But a hidden kind a packet
+    /// of its chunk hid before the light beside it came is shown (CAL-2830).
     pub fn ray_updates(self, show: List<(i32, i32, i32)>, hide: List<(i32, i32, i32)>) -> List<SectionReveal> {
         var out = List<SectionReveal>()
         let xray = self.xray.copy() else return out
         var by = SortedMap<i64, List<(BlockPos, u32)>>()
         for (x, y, z) in show {
-            if self.sight_disguise(x, y, z) == none {
+            let st = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else continue
+            if xray.value.class(st) & TRACED == 0u8 and self.sight_disguise(x, y, z) == none {
                 continue
             }
-            let st = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else continue
             let key = section_key(x >> 4, y >> 4, z >> 4)
             if not by.contains(key) {
                 by.insert(key, List<(BlockPos, u32)>())
@@ -7906,6 +8034,20 @@ impl Level {
                 self.ray_changes_quiet += 1
             }
         }
+        // Hidden blocks this one now covers from the section beside theirs: their own section's list
+        // has them as open still (CAL-2830).
+        if xray.value.ray and xray.value.uncovers(now, old) {
+            for (dx, dy, dz) in SIDES {
+                let (px, py, pz) = (x + dx, y + dy, z + dz)
+                if (px >> 4 == x >> 4 and py >> 4 == y >> 4 and pz >> 4 == z >> 4) or not self.in_height(py) {
+                    continue
+                }
+                let st = self.own_state(ChunkPos { x: px >> 4, z: pz >> 4 }.pack(), px, py, pz) else continue
+                if xray.value.class(st) & TRACED != 0u8 {
+                    self.find_again(px, py, pz)
+                }
+            }
+        }
         // A hidden block's own state changed, as a redstone ore lit or a trial spawner woken.
         if xray.value.hides(old) and xray.value.hides(now) {
             mark_cell(mut self.restated, x, y, z)
@@ -8090,7 +8232,7 @@ impl Level {
             if (cover ?? real) == was {
                 // Sent to no one, so where it's another vein's now, no chunk sent before says so.
                 if traced and self.sparse_anchor(made.value, x, y, z) != anchor {
-                    if let e = mut self.presentation_edits { e.value.doubt(x, z, 0) }
+                    if let e = mut self.presentation_edits { e.value.changed_vein(x, y, z) }
                 }
                 continue
             }
@@ -8731,7 +8873,7 @@ impl Level {
     pub fn loopback_work_for_test(self) -> String {
         let (chunks, regions, spawn) = if let j = self.jobs { j.away_by_kind_for_test() } else { (0usize, 0usize, 0usize) }
         let pois = if let j = self.poi_jobs { j.reads_away() } else { 0usize }
-        let light_asks = if let pool = self.light_pool { pool.in_flight_count() } else if self.light_to != none and self.light_handed > self.light_covered { self.light_handed - self.light_covered } else { 0u64 }
+        let light_asks = self.light_not_taken()
         let light_more = if let pool = self.light_pool { pool.any_more() } else { self.light_to != none and self.light_more }
         return "chunk_requests={chunks}, region_reads={regions}, spawn={spawn}, poi_reads={pois}, terrain_batches={self.terrain_batches.len()}, terrain_backlog={self.terrain_backlog != none}, light_asks={light_asks}, light_more={light_more}"
     }
@@ -10051,10 +10193,12 @@ impl Level {
             }
         } else if let held = self.poi_jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             got = match only {
                 some(chunks) => jobs.read_now(chunks),
                 none => jobs.recorded(),
             }
+            self.tick_waits.end(WAIT_READ, began)
             self.poi_jobs = some(jobs)
         }
         self.saved_pois_read.push(got.copy())
@@ -13462,6 +13606,16 @@ impl Level {
         // Made here and not with the first chunk's packet: a player a hot restart carried may be sent
         // none before they dig a hidden block free (D2624).
         _ = self.anti_xray()
+        // The block entities of the chunks that came before, in the order they came, before
+        // anything reads them (CAL-2794).
+        var unloaded = List<i64>()
+        for k in self.block_entities_waiting {
+            unloaded.push(k)
+        }
+        self.block_entities_waiting.clear()
+        for k in unloaded {
+            self.load_held_block_entities(k)
+        }
         // The points of interest of the chunks that came before, in the order they came.
         let came = self.poi_waiting.copy()
         self.poi_waiting.clear()
@@ -20703,6 +20857,28 @@ impl Level {
         return self.light_held.pop_first()
     }
 
+    /// Whether light has done a step the server hasn't taken in, which `take_light` or
+    /// `take_shard_light` gives next (CAL-3068). Not for a level whose steps are held,
+    /// `hold_light_steps`.
+    pub fn light_step_waits(mut self) -> bool {
+        if self.light_stalled {
+            return false
+        }
+        if let pool = mut self.light_pool {
+            return pool.step_waits()
+        }
+        if self.light_held.is_empty() {
+            var back = self.light_back.take() else return false
+            if let d = back.next() {
+                self.held_covered = d.covered
+                self.held_more = d.more
+                self.light_held.push_last(d)
+            }
+            self.light_back = some(back)
+        }
+        return not self.light_held.is_empty()
+    }
+
     /// With `rig-gate`, has light's steps wait as they come back till the level's chunk work has
     /// settled, then go together, `take_light`, and what they'd let happen of the chunks around
     /// them wait with them, `light_steps_held`: a chunk ready to tick its entities, a wave's
@@ -23397,12 +23573,12 @@ impl Level {
         return 0
     }
 
-    /// Toggles bulk idle pregeneration mode on the chunk generator and light service (CAL-1512).
     /// Whether its chunks are being pregenerated in bulk now.
     pub fn in_gen_bulk(self) -> bool {
         return self.gen_bulk
     }
 
+    /// Toggles bulk idle pregeneration mode on the chunk generator and light service (CAL-1512).
     pub fn set_gen_bulk(mut self, on: bool) {
         let changed = self.gen_bulk != on
         self.gen_bulk = on
@@ -23460,6 +23636,14 @@ impl Level {
         return (sky, block, true)
     }
 
+    pub fn split_light_for_test(mut self, shards: usize) {
+        if shards > 1 {
+            self.enable_light_pool(shards)
+        } else {
+            self.disable_light_pool()
+        }
+    }
+
     fn enable_light_pool(mut self, shards: usize) {
         let setup = self.light_setup.copy() else return
         var exported = OpenHashMap<i64, SavedLight>()
@@ -23468,7 +23652,9 @@ impl Level {
             if let held = self.light_back.take() {
                 var back = held
                 while self.light_covered < self.light_sent or not self.light_held.is_empty() or self.light_more or not self.saving.is_empty() {
+                    let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                     let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                    self.tick_waits.end(WAIT_LIGHT, began)
                     let d = got else break
                     self.take_in(d)
                     self.wake_light()
@@ -23500,7 +23686,9 @@ impl Level {
                 if let held = self.light_back.take() {
                     var back = held
                     while self.light_covered < self.light_sent or not self.light_held.is_empty() or self.light_more {
+                        let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                         let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                        self.tick_waits.end(WAIT_LIGHT, began)
                         var d = got else break
                         while let (ek, sl) = d.exported.pop() {
                             exported.insert(ek, sl)
@@ -23586,7 +23774,9 @@ impl Level {
                 }
                 return
             }
+            let began = self.tick_waits.start()
             let got = pool.wait()
+            self.tick_waits.end(WAIT_LIGHT, began)
             self.light_pool = some(pool)
             let sd = got else return
             self.apply_light_done(sd.shard, true, sd.done)
@@ -23631,7 +23821,9 @@ impl Level {
                     }
                     break
                 }
+                let began = self.tick_waits.start()
                 let got = pool.wait()
+                self.tick_waits.end(WAIT_LIGHT, began)
                 self.light_pool = some(pool)
                 var sd = got else break
                 while let (ek, sl) = sd.done.exported.pop() {
@@ -23806,6 +23998,7 @@ impl Level {
 
     pub fn sync_saves_checked(mut self) -> bool {
         var durable = true
+        let began = self.tick_waits.start()
         if let held = self.jobs.take() {
             var jobs = held
             if let r = jobs.sync_probe() {
@@ -23819,7 +24012,27 @@ impl Level {
             durable = jobs.sync_checked() and durable
             self.poi_jobs = some(jobs)
         }
+        self.tick_waits.end(WAIT_REGION_SYNC, began)
         return durable
+    }
+
+    /// Adds how long the tick thread waited in the level since this was last asked to `waited`, by
+    /// `WAIT_*`, for a profile, and times the waits from here on where `on` (CAL-2870).
+    pub fn take_waits(mut self, waited: mut List<WaitTimes>, on: bool) {
+        self.tick_waits.take_into(mut waited, on)
+        if let pois = mut self.pois { pois.waits.take_into(mut waited, on) }
+    }
+
+    /// How many chunks the level has asked for that aren't back, and how many asks its light has yet to
+    /// take, for a profile (CAL-2870).
+    pub fn work_asked(self) -> (usize, usize) {
+        return (if let j = self.jobs { j.chunks_asked() } else { 0 }, usize.wrap(self.light_not_taken()))
+    }
+
+    // How many asks its light has been handed and hasn't taken.
+    fn light_not_taken(self) -> u64 {
+        if let pool = self.light_pool { return pool.in_flight_count() }
+        return if self.light_to != none { self.light_handed.saturating_sub(self.light_covered) } else { 0 }
     }
 
     /// For a test: the chunk IO thread, if it's started, takes nothing more till a message comes
@@ -24023,7 +24236,9 @@ impl Level {
         let known = self.starts_for_search()
         if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             let found = jobs.locate(wanted, x, y, z, reach, known)
+            self.tick_waits.end(WAIT_GENERATOR, began)
             self.jobs = some(jobs)
             self.took_scans(found.scans)
             return found
@@ -24073,7 +24288,9 @@ impl Level {
         var got = List<i32>()
         if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             got = jobs.noise_biomes(asked)
+            self.tick_waits.end(WAIT_GENERATOR, began)
             self.jobs = some(jobs)
         } else {
             self.make_generator(mut lines)
@@ -24567,7 +24784,9 @@ impl Level {
             }
         } else if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             back = jobs.place(job)
+            self.tick_waits.end(WAIT_GENERATOR, began)
             self.jobs = some(jobs)
         } else {
             self.make_generator(mut lines)
@@ -26644,7 +26863,7 @@ impl Level {
                     if keep_for_journal or keep_for_preflush {
                         if let w = self.body_to_whole(k, gone, ticks) {
                             if keep_for_journal {
-                                self.journal_unloaded.insert(k, w.copy())
+                                self.journal_gone(k, w)
                             }
                             if keep_for_preflush {
                                 self.preflush_unloaded.insert(k, w)
@@ -26656,7 +26875,7 @@ impl Level {
                 if keep_for_journal or keep_for_preflush {
                     if let w = save {
                         if keep_for_journal {
-                            self.journal_unloaded.insert(k, w.copy())
+                            self.journal_gone(k, w)
                         }
                         if keep_for_preflush {
                             self.preflush_unloaded.insert(k, w.copy())
@@ -26667,7 +26886,7 @@ impl Level {
             } else if keep_for_journal or keep_for_preflush {
                 if let w = self.body_to_whole(k, gone, ticks) {
                     if keep_for_journal {
-                        self.journal_unloaded.insert(k, w.copy())
+                        self.journal_gone(k, w)
                     }
                     if keep_for_preflush {
                         self.preflush_unloaded.insert(k, w)
@@ -26820,9 +27039,32 @@ impl Level {
             self.journal_dirty.insert(k)
             self.journal_order.push_last(k)
         }
-        if not self.saves_whole(k) {
-            self.journal_unloaded.insert(k, whole.copy())
-        }
+        if not self.saves_whole(k) { self.journal_gone(k, whole) }
+    }
+
+    // Keeps `whole`, the unloaded chunk at `k`, for the rescue journal's next batch. Where only the
+    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017).
+    fn journal_gone(mut self, k: i64, whole: Whole) {
+        self.journal_unloaded.insert(k, whole.copy())
+        self.hold_unstored(k, whole, true, false)
+    }
+
+    fn hold_unstored(mut self, k: i64, whole: Whole, gone: bool, ready: bool) {
+        if not self.chunks_checkpointed { return }
+        if let jobs = mut self.jobs { jobs.hold_unstored(unpacked(k), whole.copy(), gone, ready) }
+    }
+
+    /// What the rescue journal's saver tells the chunk IO thread with what came of the chunks it takes to
+    /// the storage provider that keeps the level (CAL-3017).
+    pub fn keep_unstored(mut self) -> ChunkGate? {
+        let jobs = mut self.jobs else return none
+        return some(jobs.keep_unstored())
+    }
+
+    /// The rescue journal's batch numbered `batch` has each chunk `journal_snapshots` gave so far. Told
+    /// before the saver has the batch.
+    pub fn batched(mut self, batch: u64) {
+        if let jobs = mut self.jobs { jobs.batched(batch) }
     }
 
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
@@ -27760,6 +28002,7 @@ impl Level {
                 // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
                 if let unloaded = self.journal_unloaded.remove(k) {
+                    self.hold_unstored(k, unloaded, true, true)
                     out.push((unpacked(k), some(unloaded)))
                 }
             } else if not self.waiting_places(k).is_empty() {
@@ -27772,6 +28015,7 @@ impl Level {
             } else if let whole = self.snapshot(k) {
                 self.journal_dirty.remove(k)
                 _ = self.journal_unloaded.remove(k)
+                self.hold_unstored(k, whole, false, true)
                 out.push((unpacked(k), some(whole)))
             } else {
                 self.journal_dirty.remove(k)
@@ -28540,7 +28784,10 @@ impl Level {
     fn load_block_entities(mut self, k: i64, saved: mut SavedChunk) -> JavaHashMap<BlockPos, Tag> {
         var waiting = JavaHashMap<BlockPos, Tag>()
         let some_env = self.env.copy()
-        let shared = some_env else return waiting
+        let shared = some_env else {
+            self.block_entities_waiting.insert(k)
+            return waiting
+        }
         let Env { facts: f, .. } = shared.value
         if self.block_entity_ids.is_empty() {
             self.block_entity_ids = block_entity_ids()
@@ -28605,6 +28852,45 @@ impl Level {
         }
         saved.rest = redone
         return waiting
+    }
+
+    // Loads the block entities of the chunk at `k`, which came before the level had its block
+    // facts, as `load_block_entities` would have as it came (CAL-2794). A chunk let go of since
+    // has none, and one read again is loaded once. A map a look has made of them since goes, made
+    // again from what they load as.
+    fn load_held_block_entities(mut self, k: i64) {
+        if not self.columns.rests.has_block_entities(k) {
+            return
+        }
+        var held: SavedChunk? = none
+        if let Body.Saved(s) = self.columns.slots.find(k) {
+            held = some(s.copy())
+        }
+        var saved = held else return
+        // One changed since is read as it is now: its slot has only a stand-in for it.
+        if let now = self.chunk_snapshot(unpacked(k)) {
+            saved.chunk = now
+        }
+        var rest = self.columns.rests.take(k) else return
+        let order = self.columns.save_orders.remove(k)
+        if let map = self.columns.block_entities.remove(k) {
+            rest = rest.with_block_entities(saved_in_order(map, order))
+        }
+        saved.rest = some(rest)
+        let waiting = self.load_block_entities(k, mut saved)
+        self.columns.clear_chunk_hoppers_held(k)
+        if let loaded = saved.rest.take() {
+            for t in loaded.block_entities() {
+                if let pos = place_of(t) {
+                    self.columns.set_held_hopper(k, pos, is_hopper_tag(t))
+                }
+            }
+            self.columns.rests.put(k, loaded)
+        }
+        self.columns.listeners.forget(k)
+        self.mark_terrain_dirty(k)
+        _ = self.packets.remove(k)
+        self.wait_to_promote(k, waiting)
     }
 
     // The block entities the generator left waiting in the chunk it made, `saved`, taken out of
@@ -29215,7 +29501,7 @@ impl Level {
         }
         if self.light_to != none {
             while not self.light_data.contains(k) {
-                // Those waiting for the chunk work to settle first, as they came (CAL-1346).
+                // Those held here first, as they came (CAL-1346).
                 var got: LightDone? = none
                 if not self.light_held.is_empty() {
                     got = self.light_held.pop_first()
@@ -29515,6 +29801,9 @@ impl Level {
                 _ = self.light_wanted(unpacked(k))
             }
         }
+        // With ray tracing, those the sky's light changed in, looked at once it's here.
+        let traces = if let x = self.xray { x.value.ray } else { false }
+        var sky_moved = List<(i64, i32)>()
         for (k, at, sky) in d.light_sections {
             if self.current(k, covered) and (not check_relight or not self.relighting.contains(k)) and (not check_seeding or not self.light_seeding.contains(k)) {
                 if let rs = relit {
@@ -29523,6 +29812,9 @@ impl Level {
                     }
                 }
                 self.section_light_changed(k, at, sky)
+                if traces and sky {
+                    sky_moved.push((k, at))
+                }
             }
         }
         if let ss = seeded_lit {
@@ -29548,6 +29840,9 @@ impl Level {
                     self.columns.terrain_dirty.insert(k)
                 }
             }
+        }
+        if not sky_moved.is_empty() {
+            self.daylight_moved(sky_moved)
         }
         // The chunks that came to tick before their light was here, post-processed now it is,
         // in the order they came to, each that still ticks (D329).
@@ -29789,7 +30084,9 @@ impl Level {
                     self.light_pool = some(pool)
                     break
                 }
+                let began = self.tick_waits.start()
                 let got = pool.wait()
+                self.tick_waits.end(WAIT_LIGHT, began)
                 self.light_pool = some(pool)
                 let sd = got else break
                 self.apply_light_done(sd.shard, true, sd.done)
@@ -29805,7 +30102,9 @@ impl Level {
             var steps = List<u64>()
             var lost = List<List<Entry>>()
             while self.waiting_on_light_saves(all) and (self.light_covered < self.light_sent or not self.light_held.is_empty() or (all and self.light_more)) {
+                let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                 let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                self.tick_waits.end(WAIT_LIGHT, began)
                 let d = got else break
                 if d.reset {
                     steps.push(d.covered | RESET_STEP)
@@ -29877,8 +30176,10 @@ impl Level {
             var steps = List<u64>()
             var lost = List<List<Entry>>()
             while self.light_covered < self.light_sent or not self.light_held.is_empty() {
-                // Those waiting for the chunk work to settle first, as they came (CAL-1346).
+                // Those held here first, as they came (CAL-1346).
+                let began = if self.light_held.is_empty() { self.tick_waits.start() } else { none }
                 let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                self.tick_waits.end(WAIT_LIGHT, began)
                 let d = got else break
                 if d.reset {
                     steps.push(d.covered | RESET_STEP)
@@ -32791,7 +33092,9 @@ impl Level {
         let pos = unpacked(key)
         if let held = self.jobs.take() {
             var jobs = held
+            let began = self.tick_waits.start()
             let proto = jobs.read_starts_now(pos)
+            self.tick_waits.end(WAIT_READ, began)
             self.jobs = some(jobs)
             if proto.unavailable {
                 let failure = Tag.Str(String("StorageProviderException"))
@@ -38022,7 +38325,6 @@ impl Level {
                     if self.exp_cache.l1_stamp[lidx] >= self.exp_cache.l1_cur_stamp {
                         self.exp_cache.l1_state[lidx] = state
                     }
-                    self.exp_cache.l1_mask_stamp[(usize.wrap(lly) << 4) | usize.wrap(llz)] = 0u32
                     if state != AIR_STATE {
                         self.exp_cache.placed_non_air = true
                         self.exp_cache.l1_all_air_cube = false
@@ -38696,10 +38998,15 @@ impl CollisionBlocks for Level {
 
     // What `swept_state` and `swept_edge` ask of the chunks of `box`, all of them full.
     fn ask_swept(self, box: Swept) {
+        self.ask_swept_to(box, (box.x1, box.y1, box.z1))
+    }
+
+    // `ask_swept` of the blocks up to `last` (CAL-2897).
+    fn ask_swept_to(self, box: Swept, last: (i32, i32, i32)) {
         if box.x0 >> 4 == box.x1 >> 4 and box.z0 >> 4 == box.z1 >> 4 {
             _ = self.peek_block_chunk(box.x0, box.z0)
         } else {
-            _ = self.ask_across(box.x0, box.y0, box.z0, box.x1, box.y1, box.z1)
+            _ = self.ask_across_to(box.x0, box.y0, box.z0, box.x1, box.y1, box.z1, last)
         }
     }
 
@@ -39127,6 +39434,11 @@ impl Level {
     // row asked for as the row comes to it, whether or not a row before had it, as others may have
     // pushed it out since. False, with nothing asked, where it remembers one of them as none.
     fn ask_across(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        return self.ask_across_to(x0, y0, z0, x1, y1, z1, (x1, y1, z1))
+    }
+
+    // `ask_across` of the blocks up to `last`, x, y and z, and none past it (CAL-2897).
+    fn ask_across_to(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, last: (i32, i32, i32)) -> bool {
         for cz in (z0 >> 4)..=(z1 >> 4) {
             for cx in (x0 >> 4)..=(x1 >> 4) {
                 if self.read_cache_peek_full(pack_chunk(cx, cz)) == HELD_NONE {
@@ -39134,16 +39446,19 @@ impl Level {
                 }
             }
         }
-        for cz in (z0 >> 4)..=(z1 >> 4) {
+        let (last_x, last_y, last_z) = last
+        for cz in (z0 >> 4)..=(last_z >> 4) {
             var found = false
-            for z in (cz << 4).max(z0)..=((cz << 4) + 15).min(z1) {
+            for z in (cz << 4).max(z0)..=((cz << 4) + 15).min(last_z) {
+                let end_y = if z == last_z { last_y } else { y1 }
                 var y = y0
-                while y <= y1 and not found {
+                while y <= end_y and not found {
                     // A row on two edges has none of the box's corners, `Cursor3D`'s, asked for.
                     let on_edges = (z == z0 or z == z1) and (y == y0 or y == y1)
                     let inset = if on_edges { 1 } else { 0 }
+                    let end_x = if z == last_z and y == last_y { (x1 - inset).min(last_x) } else { x1 - inset }
                     var missed = false
-                    for cx in ((x0 + inset) >> 4)..=((x1 - inset) >> 4) {
+                    for cx in ((x0 + inset) >> 4)..=(end_x >> 4) {
                         if self.ask_missed(pack_chunk(cx, cz), true) {
                             missed = true
                         }
@@ -40313,7 +40628,7 @@ impl Level {
     /// What a chunk's packet would send the block at x, y, z as now, as `Chunk.write_sections_hidden`
     /// works it out, by `AntiXray.sent_as`: the dimension's stone where it's covered, or, where
     /// it's traced and isn't, that stone, air or water; none where it's sent as it is: not hidden,
-    /// or in the sky's light, `lit` of it, in its block or one beside it in its chunk.
+    /// or in the sky's light, `lit` of it, in its block or one beside it, in its chunk or the next.
     pub fn sight_disguise(self, x: i32, y: i32, z: i32) -> u32? {
         let made = self.xray.copy() else return none
         if y >= made.value.max_y or not self.in_height(y) {
@@ -40343,16 +40658,41 @@ impl Level {
                 return none
             }
             for (dx, dy, dz) in SIDES {
-                let (px, py, pz) = (x + dx, y + dy, z + dz)
-                if (dx != 0 and px >> 4 != x >> 4) or (dz != 0 and pz >> 4 != z >> 4) {
-                    continue
-                }
-                if self.light_at(true, px, py, pz) >= made.value.lit {
+                if self.sky_beside(k, x + dx, y + dy, z + dz) >= made.value.lit {
                     return none
                 }
             }
         }
         return some(made.value.sent_as(c, y, not covered))
+    }
+
+    // The sky's light at x, y, z, beside a block of the chunk at `k`, as that chunk's packet takes
+    // it: of a chunk beside it the level holds no light for, by its heightmap, as `side_sky`.
+    fn sky_beside(self, k: i64, x: i32, y: i32, z: i32) -> i32 {
+        let light = self.light_at(true, x, y, z)
+        let n = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        // `light_at` gives 15 where there's none.
+        if n == k or light < 15 {
+            return light
+        }
+        // Of one held that isn't full too, as one just come beside this one is.
+        var held = self.light_data.contains(n)
+        var top: i32? = none
+        if let t = self.terrain {
+            if let c = t.value.columns.chunk(n) { held = c.value.light != none }
+            top = t.value.columns.height_at(n, MOTION_BLOCKING_NO_LEAVES, x, z)
+        } else if self.columns.live_idx.contains(n) or self.columns.slots.contains(n) {
+            top = self.columns.height_at(n, MOTION_BLOCKING_NO_LEAVES, x, z)
+        } else if self.far.contains(n) {
+            if let Body.Saved(s) = self.far[n].body {
+                top = some(s.chunk.value.height(MOTION_BLOCKING_NO_LEAVES, x & 15, z & 15))
+            }
+        }
+        if held {
+            return light
+        }
+        let from = top else return light
+        return if y >= from { 15 } else { 0 }
     }
 }
 
@@ -41303,6 +41643,30 @@ fn l1_air_part(w: mut L1Worker, j: L1Job, sx: List<f64>, sy: List<f64>, sz: List
     w.n_ev = n_ev
 }
 
+// The last part of the way along a box that `getSeenPercent` looks from, `step` apart from 0 to 1.
+fn last_part(step: f64) -> f64 {
+    var at = 0.0
+    while at + step <= 1.0 {
+        at += step
+    }
+    return at
+}
+
+// Whether each point `getSeenPercent` looks from along a box from `low` to `high`, `step` of it
+// apart and `offset` in, is more than 1.0E-4 from where a block begins.
+fn off_edges(low: f64, high: f64, step: f64, offset: f64) -> bool {
+    var at = 0.0
+    while at <= 1.0 {
+        let p = low + at * (high - low) + offset
+        let part = p - p.floor()
+        if part < 1.0e-4 or part > 1.0 - 1.0e-4 {
+            return false
+        }
+        at += step
+    }
+    return true
+}
+
 struct ExplosionCache {
     ready: bool = false
     valid: bool = false
@@ -41339,6 +41703,7 @@ struct ExplosionCache {
     mask_stamp: List<u32> = List<u32>()
     known_mask: List<u32> = List<u32>()
     solid_mask: List<u32> = List<u32>()
+    part_mask: List<u32> = List<u32>()
     chunk_kind: List<u8> = List<u8>()
     chunk_live: List<usize> = List<usize>()
     chunk_saved: List<Shared<Chunk>?> = List<Shared<Chunk>?>()
@@ -41355,9 +41720,6 @@ struct ExplosionCache {
     l1_stamp: List<u32> = List<u32>()
     l1_wear: List<f32> = List<f32>()
     l1_state: List<u32> = List<u32>()
-    l1_mask_stamp: List<u32> = List<u32>()
-    l1_known_mask: List<u16> = List<u16>()
-    l1_solid_mask: List<u16> = List<u16>()
     l1_chunk_ci: List<usize> = List<usize>()
     l1_chunk_key: List<i64> = List<i64>()
     air_bits: List<u64> = List<u64>()
@@ -41420,10 +41782,12 @@ impl ExplosionCache {
         self.mask_stamp.reserve(EXP_ROWS)
         self.known_mask.reserve(EXP_ROWS)
         self.solid_mask.reserve(EXP_ROWS)
+        self.part_mask.reserve(EXP_ROWS)
         for _ in 0..EXP_ROWS {
             self.mask_stamp.push(0u32)
             self.known_mask.push(0u32)
             self.solid_mask.push(0u32)
+            self.part_mask.push(0u32)
         }
         for _ in 0..9 {
             self.chunk_kind.push(EXP_CHUNK_NONE)
@@ -41468,14 +41832,6 @@ impl ExplosionCache {
         for _ in 0..64 {
             self.air_bits.push(0u64)
         }
-        self.l1_mask_stamp.reserve(256)
-        self.l1_known_mask.reserve(256)
-        self.l1_solid_mask.reserve(256)
-        for _ in 0..256 {
-            self.l1_mask_stamp.push(0u32)
-            self.l1_known_mask.push(0u16)
-            self.l1_solid_mask.push(0u16)
-        }
         self.unique.reserve(1024)
         self.ready = true
     }
@@ -41498,9 +41854,6 @@ impl ExplosionCache {
         if self.l1_cur_stamp >= 0xFFFF_FFFCu32 {
             for i in 0..EXP_L1_CELLS {
                 self.l1_stamp[i] = 0u32
-            }
-            for i in 0usize..256 {
-                self.l1_mask_stamp[i] = 0u32
             }
             self.l1_cur_stamp = 0u32
         }
@@ -43271,18 +43624,16 @@ impl Level {
             return seen_percent(f, m, self, mover, center, bb)
         }
         let (cx, cy, cz) = center
-        let bx_lo = if bb.min_x + x_offset < cx { bb.min_x + x_offset } else { cx }
-        let bx_hi = if bb.max_x + x_offset > cx { bb.max_x + x_offset } else { cx }
-        let by_lo = if bb.min_y < cy { bb.min_y } else { cy }
-        let by_hi = if bb.max_y > cy { bb.max_y } else { cy }
-        let bz_lo = if bb.min_z + z_offset < cz { bb.min_z + z_offset } else { cz }
-        let bz_hi = if bb.max_z + z_offset > cz { bb.max_z + z_offset } else { cz }
-        let rx0 = mth_floor(bx_lo - 1.0e-4)
-        let rx1 = mth_floor(bx_hi + 1.0e-4)
-        let ry0 = mth_floor(by_lo - 1.0e-4)
-        let ry1 = mth_floor(by_hi + 1.0e-4)
-        let rz0 = mth_floor(bz_lo - 1.0e-4)
-        let rz1 = mth_floor(bz_hi + 1.0e-4)
+        // Where the points it looks from are, which the last of each way is short of the box's end.
+        let (px0, px1) = (bb.min_x + x_offset, bb.min_x + last_part(xs) * (bb.max_x - bb.min_x) + x_offset)
+        let (pz0, pz1) = (bb.min_z + z_offset, bb.min_z + last_part(zs) * (bb.max_z - bb.min_z) + z_offset)
+        let py1 = bb.min_y + last_part(ys) * (bb.max_y - bb.min_y)
+        let rx0 = mth_floor((if px0 < cx { px0 } else { cx }) - 1.0e-4)
+        let rx1 = mth_floor((if px1 > cx { px1 } else { cx }) + 1.0e-4)
+        let ry0 = mth_floor((if bb.min_y < cy { bb.min_y } else { cy }) - 1.0e-4)
+        let ry1 = mth_floor((if py1 > cy { py1 } else { cy }) + 1.0e-4)
+        let rz0 = mth_floor((if pz0 < cz { pz0 } else { cz }) - 1.0e-4)
+        let rz1 = mth_floor((if pz1 > cz { pz1 } else { cz }) + 1.0e-4)
         let min_x = self.exp_cache.min_x
         let min_y = self.exp_cache.min_y
         let min_z = self.exp_cache.min_z
@@ -43318,136 +43669,28 @@ impl Level {
                 }
             }
         }
-        let in_l1 = all_asked and self.exp_cache.l1_valid and rx0 >= self.exp_cache.l1_min_x and rx1 < self.exp_cache.l1_min_x + 15 and ry0 >= self.exp_cache.l1_min_y and ry1 < self.exp_cache.l1_min_y + 15 and rz0 >= self.exp_cache.l1_min_z and rz1 < self.exp_cache.l1_min_z + 15
-        if in_l1 {
-            if self.exp_cache.l1_all_air_cube {
+        if all_asked {
+            if self.exp_cache.l1_all_air_cube and rx0 >= self.exp_cache.l1_min_x and rx1 < self.exp_cache.l1_min_x + 15 and ry0 >= self.exp_cache.l1_min_y and ry1 < self.exp_cache.l1_min_y + 15 and rz0 >= self.exp_cache.l1_min_z and rz1 < self.exp_cache.l1_min_z + 15 {
                 return 1.0f32
             }
-            let l1_min_x = self.exp_cache.l1_min_x
-            let l1_min_y = self.exp_cache.l1_min_y
-            let l1_min_z = self.exp_cache.l1_min_z
-            let ne_y = u32(self.exp_cache.l1_non_empty_y)
-            let ly0 = usize.wrap(ry0 - l1_min_y)
-            let ly1 = usize.wrap(ry1 - l1_min_y)
-            let want_l1_y = ((1u32 << u32.wrap(ly1 - ly0 + 1)) - 1u32) << u32.wrap(ly0)
-            if (ne_y & want_l1_y) == 0u32 {
-                return 1.0f32
-            }
-            let lx0 = usize.wrap(rx0 - l1_min_x)
-            let lx1 = usize.wrap(rx1 - l1_min_x)
-            let lz0 = usize.wrap(rz0 - l1_min_z)
-            let lz1 = usize.wrap(rz1 - l1_min_z)
-            let x_mask = u16.wrap(((1u32 << u32.wrap(lx1 - lx0 + 1)) - 1u32) << u32.wrap(lx0))
-            let cur = self.exp_cache.l1_cur_stamp
-            var any_solid = false
-            unsafe {
-                let ms_p = self.exp_cache.l1_mask_stamp.as_mut_ptr()
-                let km_p = self.exp_cache.l1_known_mask.as_mut_ptr()
-                let sm_p = self.exp_cache.l1_solid_mask.as_mut_ptr()
-                let st_p = self.exp_cache.l1_stamp.as_mut_ptr()
-                let bs_p = self.exp_cache.l1_state.as_mut_ptr()
-                for ly in ly0..=ly1 {
-                    if ((ne_y >> u32.wrap(ly)) & 1u32) == 0u32 {
-                        continue
+            // What stands on whole blocks looks from their tops, up to a middle higher than that, so
+            // none of its lines comes back to one of them: only what isn't a whole block counts there.
+            let grazes = cy - bb.min_y > 0.02 and mth_floor(bb.min_y) != ry0 and off_edges(bb.min_x, bb.max_x, xs, x_offset) and off_edges(bb.min_z, bb.max_z, zs, z_offset)
+            let want = ((1u32 << u32.wrap(rx1 - rx0 + 1)) - 1u32) << u32.wrap(rx0 - min_x)
+            var clear = true
+            for y in ry0..=ry1 {
+                for z in rz0..=rz1 {
+                    let row = usize.wrap(y - min_y) * EXP_SIDE_U + usize.wrap(z - min_z)
+                    if self.exp_cache.mask_stamp[row] != self.exp_cache.cur_stamp or self.exp_cache.known_mask[row] & want != want {
+                        self.exp_fill_row(f, m, row, y, z, want)
                     }
-                    let row_hi = ly << 4
-                    for lz in lz0..=lz1 {
-                        let row = row_hi | lz
-                        if ms_p.add(row).read() == cur and (sm_p.add(row).read() & x_mask) != 0u16 {
-                            any_solid = true
-                            break
-                        }
-                    }
-                    if any_solid {
-                        break
-                    }
-                }
-                if not any_solid {
-                    let l1_cx0 = self.exp_cache.l1_cx0
-                    let l1_cz0 = self.exp_cache.l1_cz0
-                    for ly in ly0..=ly1 {
-                        if ((ne_y >> u32.wrap(ly)) & 1u32) == 0u32 {
-                            continue
-                        }
-                        let wy = l1_min_y + i32.wrap(ly)
-                        let row_hi = ly << 4
-                        for lz in lz0..=lz1 {
-                            let row = row_hi | lz
-                            var known: u16 = 0u16
-                            var solid: u16 = 0u16
-                            if ms_p.add(row).read() == cur {
-                                known = km_p.add(row).read()
-                                solid = sm_p.add(row).read()
-                            } else {
-                                ms_p.add(row).write(cur)
-                                km_p.add(row).write(0u16)
-                                sm_p.add(row).write(0u16)
-                            }
-                            if (known & x_mask) != x_mask {
-                                let wz = l1_min_z + i32.wrap(lz)
-                                let lcz_bit = usize.wrap((wz >> 4) - l1_cz0) << 1
-                                let cell_hi = row << 4
-                                var miss = u32(x_mask & ~known)
-                                while miss != 0u32 {
-                                    let lx = usize.wrap(miss.trailing_zeros())
-                                    let bit = u16.wrap(1u32 << u32.wrap(lx))
-                                    miss = miss & (miss - 1u32)
-                                    let lidx = cell_hi | lx
-                                    var bstate: u32 = AIR_STATE
-                                    if st_p.add(lidx).read() >= cur {
-                                        bstate = bs_p.add(lidx).read()
-                                    } else {
-                                        let wx = l1_min_x + i32.wrap(lx)
-                                        let lci = lcz_bit | usize.wrap((wx >> 4) - l1_cx0)
-                                        bstate = self.exp_slot_block(self.exp_cache.l1_chunk_ci[lci], wx, wy, wz)
-                                        bs_p.add(lidx).write(bstate)
-                                        st_p.add(lidx).write(cur)
-                                    }
-                                    known = known | bit
-                                    if bstate != AIR_STATE and not m.is_plain_empty(f, bstate) {
-                                        solid = solid | bit
-                                        any_solid = true
-                                        break
-                                    }
-                                }
-                                km_p.add(row).write(known)
-                                sm_p.add(row).write(solid)
-                            }
-                            if any_solid {
-                                break
-                            }
-                        }
-                        if any_solid {
-                            break
-                        }
+                    let met = if grazes and y == ry0 { self.exp_cache.part_mask[row] } else { self.exp_cache.solid_mask[row] }
+                    if met & want != 0u32 {
+                        clear = false
                     }
                 }
             }
-            if not any_solid {
-                return 1.0f32
-            }
-        } else if all_asked {
-            let rsy0 = ry0 >> 4
-            let rsy1 = ry1 >> 4
-            var secs_all_air = true
-            for rcz in rcz0..=rcz1 {
-                for rcx in rcx0..=rcx1 {
-                    let ci = usize.wrap(rcz - cz0) * 3 + usize.wrap(rcx - cx0)
-                    for rsy in rsy0..=rsy1 {
-                        if (self.exp_slot_section_y_mask(ci, rsy) & want_y_mask(rsy, ry0, ry1)) != 0u16 {
-                            secs_all_air = false
-                            break
-                        }
-                    }
-                    if not secs_all_air {
-                        break
-                    }
-                }
-                if not secs_all_air {
-                    break
-                }
-            }
-            if secs_all_air {
+            if clear {
                 return 1.0f32
             }
         }
@@ -43461,11 +43704,7 @@ impl Level {
                 var zz = 0.0
                 while zz <= 1.0 {
                     let from = (bb.min_x + xx * (bb.max_x - bb.min_x) + x_offset, bb.min_y + yy * (bb.max_y - bb.min_y), bb.min_z + zz * (bb.max_z - bb.min_z) + z_offset)
-                    if in_l1 {
-                        if self.exp_ray_misses_l1(f, m, mover, from, center) {
-                            hits += 1
-                        }
-                    } else if self.exp_ray_misses(f, m, mover, from, center, mut last_ci, true) {
+                    if self.exp_ray_misses(f, m, mover, from, center, mut last_ci, not all_asked) {
                         hits += 1
                     }
                     count += 1
@@ -43478,107 +43717,50 @@ impl Level {
         return f32.nearest(hits) / f32.nearest(count)
     }
 
-    fn exp_ray_misses_l1(mut self, f: Facts, m: MovementStates, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64)) -> bool {
-        let (ax, ay, az) = from
-        let (bx, by, bz) = to
-        if from == to {
-            return true
+    // The blocks of `want` in the `row` of the explosion's cube at `y` and `z` read into its masks:
+    // `solid_mask` those with a shape, `part_mask` those of them that aren't whole blocks.
+    fn exp_fill_row(mut self, f: Facts, m: MovementStates, row: usize, y: i32, z: i32, want: u32) {
+        if self.exp_cache.mask_stamp[row] != self.exp_cache.cur_stamp {
+            self.exp_cache.mask_stamp[row] = self.exp_cache.cur_stamp
+            self.exp_cache.known_mask[row] = 0u32
+            self.exp_cache.solid_mask[row] = 0u32
+            self.exp_cache.part_mask[row] = 0u32
         }
-        let to_x = exp_lerp(-1.0e-7, bx, ax)
-        let to_y = exp_lerp(-1.0e-7, by, ay)
-        let to_z = exp_lerp(-1.0e-7, bz, az)
-        let from_x = exp_lerp(-1.0e-7, ax, bx)
-        let from_y = exp_lerp(-1.0e-7, ay, by)
-        let from_z = exp_lerp(-1.0e-7, az, bz)
-        var x = i32.saturate(from_x.floor())
-        var y = i32.saturate(from_y.floor())
-        var z = i32.saturate(from_z.floor())
-        let l1_min_x = self.exp_cache.l1_min_x
-        let l1_min_y = self.exp_cache.l1_min_y
-        let l1_min_z = self.exp_cache.l1_min_z
-        let cur = self.exp_cache.l1_cur_stamp
-        let ne_y = u32(self.exp_cache.l1_non_empty_y)
-        unsafe {
-            let st_p = self.exp_cache.l1_stamp.as_mut_ptr()
-            let bs_p = self.exp_cache.l1_state.as_mut_ptr()
-            let ux0 = u32.wrap(x - l1_min_x)
-            let uy0 = u32.wrap(y - l1_min_y)
-            let uz0 = u32.wrap(z - l1_min_z)
-            if ux0 >= 15u32 or uy0 >= 15u32 or uz0 >= 15u32 {
-                var last_ci: usize = 99
-                return self.exp_ray_misses(f, m, mover, from, to, mut last_ci, true)
+        var solid = 0u32
+        var part = 0u32
+        var miss = want & ~self.exp_cache.known_mask[row]
+        let czi = usize.wrap((z >> 4) - self.exp_cache.cz0) * 3
+        let lly = y - self.exp_cache.l1_min_y
+        let llz = z - self.exp_cache.l1_min_z
+        let in_l1 = self.exp_cache.l1_valid and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE
+        let l1_row = if in_l1 { (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) } else { 0usize }
+        while miss != 0u32 {
+            let lx = miss.trailing_zeros()
+            miss = miss & (miss - 1u32)
+            let x = self.exp_cache.min_x + lx
+            let llx = x - self.exp_cache.l1_min_x
+            let state = if in_l1 and llx >= 0 and llx < EXP_L1_SIDE and self.exp_cache.l1_stamp[l1_row | usize.wrap(llx)] >= self.exp_cache.l1_cur_stamp {
+                self.exp_cache.l1_state[l1_row | usize.wrap(llx)]
+            } else {
+                self.exp_slot_block(czi + usize.wrap((x >> 4) - self.exp_cache.cx0), x, y, z)
             }
-            let ly0 = usize(uy0)
-            if ((ne_y >> uy0) & 1u32) != 0u32 {
-                let lidx0 = (ly0 << 8) | (usize(uz0) << 4) | usize(ux0)
-                var b0: u32 = AIR_STATE
-                if st_p.add(lidx0).read() >= cur {
-                    b0 = bs_p.add(lidx0).read()
-                } else {
-                    let lci = usize.wrap(((z >> 4) - self.exp_cache.l1_cz0) << 1) | usize.wrap((x >> 4) - self.exp_cache.l1_cx0)
-                    b0 = self.exp_slot_block(self.exp_cache.l1_chunk_ci[lci], x, y, z)
-                    bs_p.add(lidx0).write(b0)
-                    st_p.add(lidx0).write(cur)
-                }
-                if b0 != AIR_STATE and m.clip_collider_state_hits(f, self, b0, x, y, z, mover, from, to) {
-                    return false
-                }
-            }
-            let dx = to_x - from_x
-            let dy = to_y - from_y
-            let dz = to_z - from_z
-            let sx = exp_sign(dx)
-            let sy = exp_sign(dy)
-            let sz = exp_sign(dz)
-            let sx_step = if sx == 0 { f64.MAX } else { f64(sx) / dx }
-            let sy_step = if sy == 0 { f64.MAX } else { f64(sy) / dy }
-            let sz_step = if sz == 0 { f64.MAX } else { f64(sz) / dz }
-            var tx = sx_step * (if sx > 0 { 1.0 - exp_frac(from_x) } else { exp_frac(from_x) })
-            var ty = sy_step * (if sy > 0 { 1.0 - exp_frac(from_y) } else { exp_frac(from_y) })
-            var tz = sz_step * (if sz > 0 { 1.0 - exp_frac(from_z) } else { exp_frac(from_z) })
-            while tx <= 1.0 or ty <= 1.0 or tz <= 1.0 {
-                if tx < ty {
-                    if tx < tz {
-                        x += sx
-                        tx = tx + sx_step
-                    } else {
-                        z += sz
-                        tz = tz + sz_step
-                    }
-                } else if ty < tz {
-                    y += sy
-                    ty = ty + sy_step
-                } else {
-                    z += sz
-                    tz = tz + sz_step
-                }
-                let ux = u32.wrap(x - l1_min_x)
-                let uy = u32.wrap(y - l1_min_y)
-                let uz = u32.wrap(z - l1_min_z)
-                if ux >= 15u32 or uy >= 15u32 or uz >= 15u32 {
-                    var last_ci: usize = 99
-                    return self.exp_ray_misses(f, m, mover, from, to, mut last_ci, true)
-                }
-                let ly = usize(uy)
-                if ((ne_y >> uy) & 1u32) == 0u32 {
-                    continue
-                }
-                let lidx = (ly << 8) | (usize(uz) << 4) | usize(ux)
-                var bstate: u32 = AIR_STATE
-                if st_p.add(lidx).read() >= cur {
-                    bstate = bs_p.add(lidx).read()
-                } else {
-                    let lci = usize.wrap(((z >> 4) - self.exp_cache.l1_cz0) << 1) | usize.wrap((x >> 4) - self.exp_cache.l1_cx0)
-                    bstate = self.exp_slot_block(self.exp_cache.l1_chunk_ci[lci], x, y, z)
-                    bs_p.add(lidx).write(bstate)
-                    st_p.add(lidx).write(cur)
-                }
-                if bstate != AIR_STATE and m.clip_collider_state_hits(f, self, bstate, x, y, z, mover, from, to) {
-                    return false
+            if state != AIR_STATE and not m.is_plain_empty(f, state) {
+                solid = solid | (1u32 << u32.wrap(lx))
+                if not m.is_whole(state) {
+                    part = part | (1u32 << u32.wrap(lx))
                 }
             }
         }
-        return true
+        self.exp_cache.known_mask[row] = self.exp_cache.known_mask[row] | want
+        self.exp_cache.solid_mask[row] = self.exp_cache.solid_mask[row] | solid
+        self.exp_cache.part_mask[row] = self.exp_cache.part_mask[row] | part
+    }
+
+    // Whether the masks say the block at x, y, z of the explosion's cube has no shape.
+    fn exp_cell_open(self, x: i32, y: i32, z: i32) -> bool {
+        let row = usize.wrap(y - self.exp_cache.min_y) * EXP_SIDE_U + usize.wrap(z - self.exp_cache.min_z)
+        let bit = 1u32 << u32.wrap(x - self.exp_cache.min_x)
+        return self.exp_cache.mask_stamp[row] == self.exp_cache.cur_stamp and self.exp_cache.known_mask[row] & bit != 0u32 and self.exp_cache.solid_mask[row] & bit == 0u32
     }
 
     fn exp_ray_misses(mut self, f: Facts, m: MovementStates, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), last_ci: mut usize, touch: bool) -> bool {
@@ -43596,7 +43778,7 @@ impl Level {
         var x = i32.saturate(from_x.floor())
         var y = i32.saturate(from_y.floor())
         var z = i32.saturate(from_z.floor())
-        if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci, touch) {
+        if (touch or not self.exp_cell_open(x, y, z)) and self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci, touch) {
             return false
         }
         let dx = to_x - from_x
@@ -43627,7 +43809,7 @@ impl Level {
                 z += sz
                 tz = tz + sz_step
             }
-            if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci, touch) {
+            if (touch or not self.exp_cell_open(x, y, z)) and self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci, touch) {
                 return false
             }
         }

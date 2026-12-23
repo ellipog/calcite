@@ -77,7 +77,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 `connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
 
@@ -194,6 +194,9 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | `custom_payload_channel()` | 读取当前收到的消息的完整频道名称。数字目标和字节内容保持不变。 | 在此插件自身频道的网络消息之外调用时返回 `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | 在插件的某个通道上发送负载。在 net 调用中，负载在调用返回后发出。 | 超过 1 MiB 时返回 `bad_argument`。没有任何插件注册该通道时返回 `not_found`。通道属于其他插件时返回 `denied`。在 net 调用中，通道在连接当前状态中未开放时返回 `wrong_phase`，其他连接返回 `stale_handle`。 |
 | `connection_player(connection)` | 返回游戏阶段当前连接上的玩家，例如发送负载的人。 | 不在游戏阶段时返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
+| `channel_open(channel)` | 随时打开一个游戏阶段的通道，与 Bukkit 的插件消息相同。任意数量的插件都可以打开同一个通道。客户端会得知，它们发送的内容会在玩家所在区域触发 `"client_payload"`。插件被禁用或重新加载时会释放其通道。 | 名称不是 ID 时返回 `bad_argument`。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 和 `velocity:player_info`，返回 `conflict`。 |
+| `channel_close(channel)` | 释放插件打开的通道。不再有插件打开它时会通知客户端。 | 与 `channel_open` 相同。 |
+| `player_send_payload(player, channel, payload)` | 在调用结束后，通过插件打开的通道向玩家发送数据。如果客户端未声明该通道，则会丢弃。 | 超过 1 MiB 返回 `bad_argument`。玩家已离开时返回 `stale_handle`。 |
 
 在区域或全局实例中，成功表示负载已排入队列。网络会在调用之后发送它；如果连接已断开、连接状态不是该通道开放的状态，或者在游戏状态中客户端尚未公布该通道，则会丢弃它。这些调用需要连接的有效句柄，`player_connection` 会为在线玩家给出它。当前连接句柄在那里会以 `stale_handle` 失败。
 
@@ -232,7 +235,7 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 - 在登录阶段的 `CALL_KIND_FRAME` 调用（不含 `closed` 和 `accepted`）中，协议转换插件可以发起 `async_http` 和 `async_sql` 操作。传入 `TRANSLATE_FLAG_OWN_LOGIN` 会把整个登录交互交给插件：Calcite 将登录帧转发给 `CALL_KIND_FRAME`，并由插件控制 `connection_set_encryption`、`connection_set_compression`（按与 `frame_emit` 的准确调用顺序生效）以及 `connection_login_complete`。
 - 同时指定 `TRANSLATE_FLAG_OWN_LOGIN` 和 `TRANSLATE_FLAG_NOTIFY_ACCEPTED` 可以推迟登录成功回复。调用 `connection_login_complete` 后，待准入检查通过且旧会话退出，插件在登录阶段收到一次包 ID 为零的 `FRAME_DIRECTION_ACCEPTED` 通知。用 `packet_read()` 读取最终档案（无名 NBT，含 `name`、四个整数表示的 `uuid` 和可选的 `properties`）。进入配置或等待确认前用 `clientbound` 方向的 `frame_emit` 回复。该通知没有对应的数据包（`serverbound` 方向的 `frame_emit`、`packet_cancel`、`packet_replace` 和 `frame_replace` 返回 `wrong_phase`）。拒绝登录或中途断开时不发送通知。
 - 对于 1.8 至 26.3 的正式版，协议转换插件可以在登录握手时指定 `TRANSLATE_FLAG_LEGACY_LOGIN`。协议号必须与客户端最初发送的握手一致。在线模式下，Calcite 负责密钥交换、加密和会话验证。请原样传递双向的 `key` 数据包。对于 1.19 至 1.19.2，Calcite 会在转换 `hello` 前读取凭据，并验证质询签名和证书。插件仍需处理压缩切换和登录成功响应的格式转换。此选项不能与 `own_login` 同时使用。设置 `velocity-forwarding=true` 时不进行密钥交换，Calcite 会像对待原生客户端一样，通过 `velocity:player_info` 上的 `custom_query` 向代理询问玩家信息，请原样传递该数据包及其应答。1.13 之前的客户端没有这种数据包，会在握手阶段被拒绝。
-- 使用 `TRANSLATE_FLAG_RESUME` 时，玩家在热重启期间保持连接（次版本 21）。旧进程中的插件会继续转换，直到新进程接管，包括在它的 `on_unload` 之后。随后新进程把客户端最初的握手交给自己的插件，由使用此选项认领连接的插件接管。它最先收到的是 `play` 状态下发往客户端的帧，用于清除客户端的 Boss 栏（`boss_event`）和玩家列表（`player_info_remove`），然后是 `start_configuration`。对于此前的情况，它只知道 ID 相同的插件在旧进程中最后一次用 `connection_state_write` 保存的内容：从 `handshake` 调用起即可用 `connection_state_read` 读取。这些内容可能来自该插件的另一个版本。之后像玩家加入时一样，依次是配置阶段、`login` 和世界数据。对于没有配置阶段的 1.20.2 之前的客户端，插件需要自行应答 `start_configuration` 及后续数据包，并让客户端在收到新的 `login` 时从头开始。如果没有插件认领，连接会被关闭。没有此选项时，玩家会在服务端冻结时被要求重新加入。
+- 使用 `TRANSLATE_FLAG_RESUME` 时，玩家在热重启期间保持连接（次版本 21）。旧进程中的插件会继续转换，直到新进程接管，包括在它的 `on_unload` 之后。随后新进程把客户端最初的握手交给自己的插件，由使用此选项认领连接的插件接管。它最先收到的是 `play` 状态下发往客户端的帧，用于清除客户端的 Boss 栏（`boss_event`）和玩家列表（`player_info_remove`），然后是 `start_configuration`。对于此前的情况，它只知道 ID 相同的插件在旧进程中最后一次用 `connection_state_write` 保存的内容：从 `handshake` 调用起即可用 `connection_state_read` 读取。这些内容可能来自该插件的另一个版本。之后像玩家加入时一样，依次是配置阶段、`login` 和世界数据。对于没有配置阶段的 1.20.2 之前的客户端，插件需要自行应答 `start_configuration` 及后续数据包，并让客户端在收到新的 `login` 时从头开始。如果没有插件认领，连接会被关闭。没有此选项时，玩家会在服务端冻结时被要求重新加入。无论有没有此选项，服务端崩溃时已认领的连接都会关闭，玩家可以重新加入。
 - `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
 - 一些旧版客户端（例如 1.8）由服务器移动其所骑乘的对象，而当前客户端会自行移动并发送 `move_vehicle`。`connection_server_steers(connection, true)` 让 Calcite 为已接管的连接完成移动：玩家驾驭的马、骆驼、猪、炽足兽、鹦鹉螺、快乐恶魂、船或竹筏会按其最近一次 `player_input` 的按键、视线和骑乘跳跃（`player_command`）移动，与当前客户端移动它的方式相同。该玩家会像其他能看到它的人一样收到这些移动，其针对它的 `move_vehicle` 会被忽略。请在 play 状态下调用，例如在 clientbound `login` 的帧中。默认关闭，设置后一直保持，直到再次设置或连接关闭。其他连接不受影响。
 - `connection_clicks_by_item(connection, true)` 用于物品组件无法像服务器那样描述的已接管客户端。`container_click` 会说明客户端在其更改的每个槽位中有什么，Calcite 会重新发送每个不同的槽位。启用后，点击中没有组件（既未设置也未移除）的物品堆仅按物品和数量比较，因此附魔或已命名的物品堆不会在每次点击后重新发送。组件哈希正确时请照常传递，无法正确时请全部省略：带有任何组件的物品堆仍会完整比较。无论哪种情况，服务器移动的都是自己的物品堆，状态 ID 过期的点击仍会收到整个菜单。请在 play 状态下调用。默认关闭，设置后一直保持，直到再次设置或连接关闭。

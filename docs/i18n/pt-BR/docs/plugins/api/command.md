@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `spec` | `bytes` | Um composto NBT: `path`, as palavras literais; `args`, os argumentos com seus analisadores do Brigadier; `optional_from`, o índice do primeiro opcional; `permission`, o nó; e `scope`, `region` para jogadores ou `global` também para o console. Além disso, `replace` (um bool, para tomar um nome que o vanilla tem, o que exige `whole_world`) e `namespace` (uma das pastas de dados do plugin em minúsculas, que fica antes do nome no lugar do ID do plugin). |
+| `spec` | `bytes` | Um composto NBT: `path`, as palavras literais, a primeira das quais pode começar com uma `/` própria; `args`, os argumentos com seus analisadores do Brigadier; `optional_from`, o índice do primeiro opcional; `permission`, o nó; e `scope`, `region` para jogadores ou `global` também para o console. Além disso, `replace` (um bool, para tomar um nome que o vanilla tem, o que exige `whole_world`) e `namespace` (uma das pastas de dados do plugin em minúsculas, que fica antes do nome no lugar do ID do plugin). |
 
 Resultado: [`handle:command`](README.md#handles). O comando.
 
@@ -61,5 +61,60 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `line` | `str` | O comando sem a `/`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## command_add
+
+Registra um comando, como `command_register`, depois que o plugin foi carregado. Os jogadores o têm nos próximos comandos que recebem, no máximo no próximo tick. Se a chamada falhar, ele não é registrado. Um plugin pode ter 4096 comandos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.21 | global, server | `commands` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `spec` | `bytes` | A especificação do comando, como `command_register` a recebe. |
+
+Resultado: [`handle:command`](README.md#handles). O comando.
+
+## command_remove
+
+Retira um comando que o plugin registrou. Retorna `stale_handle` se ele não o tiver.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.21 | global, server | `commands` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `command` | [`handle:command`](README.md#handles) | O comando. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_run_command
+
+Executa um comando como um jogador, com as permissões dele, na barreira. É como se ele o tivesse digitado, mas `command_preprocess` não é disparado. Um que assina a mensagem, como `/msg`, não é executado em um servidor que exige assinaturas. O jogador tem o que `player_set_permissions` e a lista de operadores lhe davam quando foi pedido, mesmo que a mesma chamada retire isso.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.21 | region, global, server | `player_admin` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `line` | `str` | O comando, sem a `/`. |
 
 Retorna 0 se a operação for bem-sucedida.

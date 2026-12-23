@@ -22,7 +22,7 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Child, Command, Stdio, current_exe}
-import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes}
 
 const REACH: str = #"
@@ -328,10 +328,10 @@ pub fn on_damage(ctx: ServerCtx, e: Event) ! AbiError {
 // It reaches everyone as `reach` does, but hears no hits or heals, so the regions' mobs still
 // take their turns on workers.
 const WIDE: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, Player, ServerCtx, World}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, ServerCtx, Uuid, World}
 import calcite.attrs.{command, every, on, plugin}
-import calcite.kit.{Event, Text}
-import std.nbt.{Tag, decode_any}
+import calcite.kit.{Event, Text, to_bytes}
+import std.nbt.{Tag, decode_any, parse_snbt}
 
 @plugin(id: "wide", api: "1.20")
 pub struct Wide {
@@ -378,20 +378,63 @@ fn stands(ctx: ServerCtx, name: String) -> String ! AbiError {
     return "{name} {x}"
 }
 
+// The cows about the player `name`, each found again by its handle and its saved data read, or why none
+// can be; the health of any pig there, whether its saved data can be read and whether its UUID leads to it;
+// and the stack in their last hotbar slot.
+fn about(ctx: ServerCtx, name: String) -> String ! AbiError {
+    let p = try ctx.player_by_name(name.copy())
+    let at = try ctx.player_location(p)
+    let kind = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:cow")).raw
+    let pig = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")).raw
+    let (x, z) = (i32.saturate(at.x.floor()), i32.saturate(at.z.floor()))
+    var cows = String()
+    match ctx.entities_in_box(World { raw: at.world }, BlockBox { min_x: x - 48, min_y: -64, min_z: z - 48, max_x: x + 48, max_y: 0, max_z: z + 48 }) {
+        ok(near) => {
+            var n = 0
+            var pigs = String()
+            for s in near {
+                let one = Entity { raw: s.entity }
+                if s.kind == pig {
+                    let saved = if let err(refused) = ctx.entity_nbt_read(one) { refused.name() } else { "saved" }
+                    let same = (try ctx.entity_by_uuid(Uuid { most: s.uuid_most, least: s.uuid_least })).raw == s.entity
+                    pigs = " a pig with {(try ctx.entity_snapshot(one)).health:.0} {saved} {same},"
+                }
+                if s.kind != kind { continue }
+                if (try ctx.entity_snapshot(one)).entity == s.entity and not (try ctx.entity_nbt_read(one)).is_empty() { n += 1 }
+            }
+            cows = "{pigs} {n}"
+        },
+        err(refused) => cows = " {refused.name()}",
+    }
+    let item = try ctx.inventory_get(try ctx.player_inventory(p), 8)
+    return "{name}{cows} cows {if item.is_empty() { "nothing" } else { "a stack" }}"
+}
+
+// What the call reads past its region and world (CAL-3040), and what it does there: glowstone in the
+// nether, and a stack for Bob, which its next call sees.
+fn beyond(ctx: ServerCtx) -> String ! AbiError {
+    let nether = try ctx.world_by_name("minecraft:the_nether")
+    let seen = try ctx.block_state_name(try ctx.block_get(nether, BlockPos { x: 3, y: 120, z: 3 }))
+    let line = "{seen}, {try about(ctx, "Ann")}, {try about(ctx, "Bob")}"
+    try ctx.block_set(nether, BlockPos { x: 3, y: 121, z: 3 }, try ctx.block_state_resolve("minecraft:glowstone"), 3)
+    try ctx.inventory_set(try ctx.player_inventory(try ctx.player_by_name("Bob")), 8, to_bytes(parse_snbt("\{id:'minecraft:emerald',count:7\}")!))
+    return line
+}
+
 @on("block_physics")
 pub fn on_physics(ctx: ServerCtx, _e: Event) ! AbiError {
-    try ctx.log(LOG_LEVEL_INFO, "wide physics: {try stands(ctx, "Ann")}, {try stands(ctx, "Bob")}")
+    try ctx.log(LOG_LEVEL_INFO, "wide physics: {try beyond(ctx)}: {try stands(ctx, "Ann")}, {try stands(ctx, "Bob")}")
 }
 
 @on("redstone_change")
 pub fn on_wire(ctx: ServerCtx, _e: Event) ! AbiError {
-    try ctx.log(LOG_LEVEL_INFO, "wide wire: {try stands(ctx, "Ann")}, {try stands(ctx, "Bob")}")
+    try ctx.log(LOG_LEVEL_INFO, "wide wire: {try beyond(ctx)}: {try stands(ctx, "Ann")}, {try stands(ctx, "Bob")}")
 }
 "#
 
 // It hears the block events `wide` does, held to the region they happen in, Bob's.
 const NEAR: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.{AbiError, BlockBox, LOG_LEVEL_INFO, RegionCtx, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
 
@@ -401,22 +444,32 @@ pub struct Near {
     on_wire: OnWire
 }
 
-fn read(ctx: RegionCtx) -> String ! AbiError {
-    let body = try ctx.player_entity(try ctx.player_by_name("Bob"))
+fn read(ctx: RegionCtx, e: Event) -> String ! AbiError {
+    let p = try ctx.player_by_name("Bob")
+    let world: u64? = e.get("world")
+    let mobs = match ctx.entities_in_box(World { raw: world ?? 0 }, BlockBox { min_x: 2000, min_y: -64, min_z: -30, max_x: 2030, max_y: 0, max_z: 30 }) {
+        ok(near) => "{near.len()}",
+        err(refused) => String(refused.name()),
+    }
+    let bag = match ctx.player_inventory(p) {
+        ok(_) => "read",
+        err(refused) => refused.name(),
+    }
+    let body = try ctx.player_entity(p)
     return match ctx.entity_nbt_read(body) {
         ok(_) => "read",
-        err(e) => String(e.name()),
+        err(refused) => "mobs {mobs}, inventory {bag}, {refused.name()}",
     }
 }
 
 @on("block_physics")
-pub fn on_physics(ctx: RegionCtx, _e: Event) ! AbiError {
-    try ctx.log(LOG_LEVEL_INFO, "near physics: {try read(ctx)}")
+pub fn on_physics(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "near physics: {try read(ctx, e)}")
 }
 
 @on("redstone_change")
-pub fn on_wire(ctx: RegionCtx, _e: Event) ! AbiError {
-    try ctx.log(LOG_LEVEL_INFO, "near wire: {try read(ctx)}")
+pub fn on_wire(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "near wire: {try read(ctx, e)}")
 }
 "#
 
@@ -679,20 +732,30 @@ fn logged(rig: mut Rig) -> List<String> {
     return out
 }
 
-// Whether `wide` read the NBT of both players in each of the block events in `lines`, and `near`
-// that of neither, each hearing both kinds.
-fn read_players(lines: List<String>, label: str) {
+// Whether `wide` read the nether, the cows and the inventories of both regions and the NBT of both
+// players in each of the block events in `lines`, and `near` none of them, each hearing both kinds.
+// `cows` is what `wide` said of the cows: how many, or why it can't read them; and `pig` what it said of
+// the pig in Bob's region.
+fn read_players(lines: List<String>, cows: str, pig: str, label: str) {
+    let whole = "minecraft:gold_block, Ann {cows} cows nothing, Bob{pig} {cows} cows a stack: Ann 4.5, Bob 2004.5"
+    let held = "mobs unsupported, inventory wrong_phase, unsupported"
     for kind in ["physics", "wire"] {
-        assert(lines.contains("wide {kind}: Ann 4.5, Bob 2004.5"), "{label}, whole_world: {lines}")
-        assert(lines.contains("near {kind}: unsupported"), "{label}, its region: {lines}")
+        assert(lines.contains("wide {kind}: {whole}"), "{label}, whole_world: {lines}")
+        assert(lines.contains("near {kind}: {held}"), "{label}, its region: {lines}")
     }
-    assert(lines.all(|l| l.ends_with(": Ann 4.5, Bob 2004.5") or l.ends_with(": unsupported")), "{label}: {lines}")
+    assert(lines.all(|l| l.ends_with(": {whole}") or l.ends_with(": {held}")), "{label}: {lines}")
 }
 
-// A block's update and a wire's power read the players' NBT from a plugin with `whole_world` alone
-// (CAL-3033): as the console sets a block in Bob's region, and as a pig there steps on a plate in
-// its turn, which that region takes on a worker.
+// A block's update and a wire's power read the whole server from a plugin with `whole_world` alone
+// (CAL-3033, CAL-3040): as the console sets a block in Bob's region, and as a pig there steps on a plate
+// in its turn, which that region takes on a worker. What it changes there is done.
 fn wires(rig: mut Rig, log: mut List<String>) {
+    rig.console("execute in minecraft:the_nether run forceload add 0 0")
+    rig.tick_n(40)
+    rig.console("execute in minecraft:the_nether run setblock 3 120 3 minecraft:gold_block")
+    rig.console("execute in minecraft:the_nether run setblock 3 121 3 minecraft:air")
+    rig.tick()
+    _ = logged(mut rig)
     rig.console("setblock 2020 -60 -20 minecraft:stone_pressure_plate")
     rig.console("setblock 2021 -60 -20 minecraft:redstone_wire")
     rig.tick()
@@ -701,7 +764,7 @@ fn wires(rig: mut Rig, log: mut List<String>) {
     rig.console("setblock 2022 -60 -20 minecraft:air")
     let set = logged(mut rig)
     log.push("set {set}")
-    read_players(set, "a set block")
+    read_players(set, "6", "", "a set block")
     let turns = rig.server.live_actor_turns()
     rig.console("summon minecraft:pig 2020.5 -60 -19.5")
     _ = logged(mut rig)
@@ -710,7 +773,45 @@ fn wires(rig: mut Rig, log: mut List<String>) {
     assert(ran > 20, "only {ran} mob turns ran in the regions' waves")
     let stepped = logged(mut rig)
     log.push("stepped {stepped}")
-    read_players(stepped, "a stepped on plate")
+    let pig = " a pig with 10 saved true,"
+    read_players(stepped, "6", pig, "a stepped on plate")
+    rig.console("setblock 2020 -60 -16 minecraft:oak_pressure_plate")
+    rig.console("setblock 2021 -60 -16 minecraft:redstone_wire")
+    rig.tick()
+    rig.console("summon minecraft:item 2020.5 -59.9 -15.5 \{Item:\{id:'minecraft:stone',count:1\}\}")
+    _ = logged(mut rig)
+    rig.tick_n(3)
+    let dropped = logged(mut rig)
+    log.push("dropped {dropped}")
+    read_players(dropped, "6", pig, "an item on a plate")
+    // The level's entities are out of reach as an arrow presses a button.
+    rig.console("setblock 2020 -60 -8 minecraft:oak_button[face=floor]")
+    rig.console("setblock 2021 -60 -8 minecraft:redstone_wire")
+    rig.tick()
+    rig.console("summon minecraft:arrow 2020.5 -58.5 -7.5 \{Motion:[0.0,-1.0,0.0]\}")
+    _ = logged(mut rig)
+    rig.tick_n(5)
+    let shot = logged(mut rig)
+    log.push("shot {shot}")
+    read_players(shot, "wrong_phase", "", "an arrow in a button")
+    // A tripwire between two hooks, one of which powers the wire behind its block.
+    rig.console("setblock 2017 -60 -12 minecraft:stone")
+    rig.console("setblock 2021 -60 -12 minecraft:stone")
+    rig.console("setblock 2022 -60 -12 minecraft:redstone_wire")
+    rig.console("setblock 2018 -60 -12 minecraft:tripwire_hook[facing=east]")
+    rig.console("setblock 2020 -60 -12 minecraft:tripwire_hook[facing=west]")
+    rig.console("setblock 2019 -60 -12 minecraft:tripwire")
+    rig.tick()
+    rig.console("summon minecraft:item 2019.5 -59.95 -11.5 \{Item:\{id:'minecraft:stone',count:1\}\}")
+    _ = logged(mut rig)
+    rig.tick_n(3)
+    let tripped = logged(mut rig)
+    log.push("tripped {tripped}")
+    read_players(tripped, "6", pig, "an item in a tripwire")
+    let lit = answer(mut rig, "execute in minecraft:the_nether run execute if block 3 121 3 minecraft:glowstone")
+    assert(lit.contains("Test passed"), "no glowstone in the nether: {lit}")
+    let bag = answer(mut rig, "data get entity Bob Inventory[\{Slot:8b\}]")
+    assert(bag.contains("minecraft:emerald") and bag.contains("count: 7"), "Bob's slot 8: {bag}")
 }
 
 // With `wide` and `near`, the mobs of two regions take their turns on workers, the timer of `wide`
@@ -770,7 +871,7 @@ pub fn main() {
             let wasm = runtime == "wasm"
             assert(build_plugin(dir.copy(), "reach", String(REACH), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.20"), "building reach needs calx")
             assert(build_plugin(dir.copy(), "plain", String(PLAIN), "\"commands\"", wasm), "building plain needs calx")
-            assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"commands\", \"events\", \"whole_world\"", wasm, "1.20"), "building wide needs calx")
+            assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"commands\", \"events\", \"whole_world\", \"world_write\"", wasm, "1.20"), "building wide needs calx")
             assert(build_plugin(dir.copy(), "near", String(NEAR), "\"events\"", wasm), "building near needs calx")
         }
         if let root = variable(publish) {

@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）或 `global`（控制台也可运行）。另有 `replace`（布尔值，用于占用原版已有的名称，需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 |
+| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）或 `global`（控制台也可运行）。另有 `replace`（布尔值，用于占用原版已有的名称，需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 |
 
 结果： [`handle:command`](README.md#handles). 命令。
 
@@ -61,5 +61,60 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `line` | `str` | 命令，不含 `/`。 |
+
+成功时返回 0。
+
+## command_add
+
+在插件加载完成后注册命令，方式与 `command_register` 相同。玩家最迟在下一个 tick 收到的命令列表中即可使用。如果调用出错，则不会注册。一个插件最多可有 4096 条命令。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.21 | global, server | `commands` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `spec` | `bytes` | 命令的规格，与 `command_register` 接受的相同。 |
+
+结果： [`handle:command`](README.md#handles). 命令。
+
+## command_remove
+
+撤回插件注册的命令。如果插件没有该命令，返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.21 | global, server | `commands` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `command` | [`handle:command`](README.md#handles) | 命令。 |
+
+成功时返回 0。
+
+## player_run_command
+
+在屏障处以玩家身份、按其权限执行命令。效果如同玩家亲自输入，但不会触发 `command_preprocess`。对消息签名的命令（例如 `/msg`）在强制签名的服务器上不会执行。玩家拥有请求时 `player_set_permissions` 和管理员名单所给予的权限，即使同一次调用随后将其收回。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.21 | region, global, server | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `line` | `str` | 命令，不含开头的 `/`。 |
 
 成功时返回 0。

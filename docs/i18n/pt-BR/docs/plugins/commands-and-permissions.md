@@ -89,7 +89,7 @@ Um tipo do próprio plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` 
 
 | Função auxiliar | Faz |
 | --- | --- |
-| `CommandInput.read(data)` | Lê a entrada de uma chamada de comando: `command` (o nome com que foi registrado), `label` (o nome como foi digitado, como `shop:balance`), `sender` (um `Source`), `args` por nome, e `suggest`, o argumento e o texto parcial de um pedido de sugestões. |
+| `CommandInput.read(data)` | Lê a entrada de uma chamada de comando: `command` (o nome com que foi registrado), `label` (o nome como foi digitado, como `shop:balance`), `path` (todas as palavras do caminho dele), `sender` (um `Source`), `args` por nome, e `suggest`, o argumento e o texto parcial de um pedido de sugestões. |
 | `arg_text(cmd, name)` | Um argumento `String`, ou o texto bruto de um argumento do plugin. |
 | `arg_value<T>(cmd, name)` | Um argumento lido como `T`, como `i32`, `BlockPos` ou `Greedy`. |
 | `arg_player(cmd, name)` | Um argumento `Player`. |
@@ -107,7 +107,7 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 
 | Chave | Contém |
 | --- | --- |
-| `path` | Uma lista das palavras literais do comando, de 1 a 8. |
+| `path` | Uma lista das palavras literais do comando, de 1 a 8. A primeira pode começar com uma `/`, o que dá um comando como `//set`. |
 | `args` | Uma lista dos argumentos dele, até 16. |
 | `optional_from` | O índice do primeiro argumento que pode ser omitido, ou o número de argumentos se nenhum puder. |
 | `permission` | O nó de que ele precisa, ou uma string vazia. |
@@ -148,7 +148,9 @@ impl Part for KitCommand {
 }
 ```
 
-Depois, o `part_call` dela trata a chamada, como no exemplo Homes.
+Depois, o `part_call` dela trata a chamada, como no exemplo Homes. `CommandInput.read` traz em `path` todas as palavras do caminho, o que permite distinguir comandos com a mesma primeira palavra. `command` é só a primeira. Um servidor mais antigo não envia mais do que ela, e `path` fica com uma palavra só. Nesse caso, compare o `target` da chamada com o handle que `command_register` retornou.
+
+Um comando registrado com o caminho `["/set"]`, ou com `@command("/set")`, é `//set` no chat e `/<plugin>:/set` com o ID do plugin. O console e o RCON tiram uma `/` do início da linha, então lá também é `//set`. Uma linha de um arquivo de função não pode começar com `/`, então escreva `<plugin>:/set` ali. `command_run_console` usa a linha como está, então nela é `/set`. Um servidor mais antigo recusa um nome assim com `bad_layout`.
 
 ## Nós de permissão {#permission-nodes}
 
@@ -172,13 +174,17 @@ As respostas ficam em cache em cada região até o fim do tick, então verificar
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `command_register(spec)` | Registra um comando a partir de uma especificação em NBT: seu caminho literal, seus argumentos com os parsers, o primeiro argumento opcional, seu nó de permissão e seu escopo. Retorna o handle do comando. `@command` a chama. Instância global, só na fase de carregamento. Exige `commands`. | `bad_layout` para uma especificação que não pode ser lida, com o motivo no log do servidor: um caminho com mais de 8 palavras, uma palavra que não tem de 1 a 64 letras minúsculas, dígitos, `_`, `-` ou `.`, mais de 16 argumentos, dois argumentos com o mesmo nome, um argumento `message` cujo nome passa de 16 caracteres, limites que não servem para o parser, ou um parser que o comando de um plugin não pode usar. `conflict` para um caminho que o plugin já registrou, ou um literal e um argumento com o mesmo nome no mesmo lugar. `bad_argument` para um ID de plugin com `.`, que não pode prefixar um comando. `wrong_phase` depois do carregamento. |
+| `command_register(spec)` | Registra um comando a partir de uma especificação em NBT: seu caminho literal, seus argumentos com os parsers, o primeiro argumento opcional, seu nó de permissão e seu escopo. Retorna o handle do comando. `@command` a chama. Instância global, só na fase de carregamento. Exige `commands`. | `bad_layout` para uma especificação que não pode ser lida, com o motivo no log do servidor: um caminho com mais de 8 palavras, uma palavra que não tem de 1 a 64 letras minúsculas, dígitos, `_`, `-` ou `.` (a primeira pode ter uma `/` na frente), mais de 16 argumentos, dois argumentos com o mesmo nome, um argumento `message` cujo nome passa de 16 caracteres, limites que não servem para o parser, ou um parser que o comando de um plugin não pode usar. `conflict` para um caminho que o plugin já registrou, ou um literal e um argumento com o mesmo nome no mesmo lugar. `bad_argument` para um ID de plugin com `.`, que não pode prefixar um comando. `wrong_phase` depois do carregamento. |
 | `command_reply(text, failure)` | Responde a quem executou o comando atual, em vermelho quando `failure` é true. `text` é um componente de texto em NBT. As respostas são enviadas em ordem quando a chamada retorna, e descartadas se ela falhar. Região ou instância global. | `bad_argument` se `text` não for um componente de texto ou passar de 1 MiB. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. |
 | `command_run_console(line)` | Enfileira um comando, sem a `/`, para execução como o console na barreira. Os comandos de uma chamada que falha são descartados. Instância global. Exige `console`, que executa qualquer comando que exista, então com `require-trusted-plugins=true` um operador precisa [concedê-la](capabilities-and-budgets.md#capabilities) ou confiar no plugin. | `bad_argument` para uma linha vazia ou com quebra de linha; `budget_exceeded` se a chamada esgotar o orçamento de efeitos. |
+| `command_add(spec)` | Registra um comando depois que o plugin foi carregado, com a especificação que `command_register` recebe. Os jogadores o têm no máximo no próximo tick. Uma chamada que falha não registra nenhum. Instância global. | Como `command_register`, e `budget_exceeded` acima de 4096 comandos. |
+| `command_remove(command)` | Retira um comando que o plugin registrou. Instância global. | `stale_handle` se ele não o tiver. |
+| `player_run_command(player, line)` | Enfileira um comando, sem a `/`, para execução como o jogador na barreira, como se ele o tivesse digitado, mas sem `"command_preprocess"`. Ele tem as permissões que tinha quando foi pedido, mesmo que a mesma chamada as retire. Região ou instância global. Exige `player_admin`. | `bad_argument` para uma linha vazia ou com quebra de linha. `stale_handle` para um jogador que já saiu. |
 | `permission_register(node, granted_to)` | Registra um nó com seu `PermissionDefault`. Registrá-lo de novo muda o padrão dele. `@permission` a chama. Instância global, só na fase de carregamento. | `bad_argument` para um nó inválido ou um padrão acima de 5. `conflict` para um nó que outro plugin registrou. `wrong_phase` depois do carregamento. |
 | `permission_register_namespace(prefix, granted_to)` | Define o padrão de todo nó abaixo de `prefix`, incluindo os usados pela primeira vez depois, como `homes.warp.spawn` abaixo de `homes.warp`. O prefixo em si não é coberto. Vale até o plugin ser descarregado. Instância global, só na fase de carregamento. | `bad_argument` para um prefixo que não é o ID do plugin nem fica abaixo dele, um com mais de 126 bytes ou um padrão acima de 5. `wrong_phase` depois do carregamento. |
 | `permission_check(player, node)` | Se o jogador tem o nó: 1 para sim, 0 para não. Pergunta ao provedor de permissões, se algum foi reivindicado, e senão segue o padrão e o nível de operador do jogador. Região, instância global e net. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `denied` dentro da própria verificação de um provedor de permissões. |
+| `player_set_permissions(player, nodes)` | Dá nós a um jogador ou os tira dele, não importa o que mais diga algo sobre eles. `nodes` é um composto NBT com um byte para cada um, 1 ou 0. Ele substitui tudo o que o plugin disse do jogador antes, então um composto vazio retira isso. Quando os plugins discordam, vale o último a chamar. Dura até o jogador sair ou o plugin ser recarregado. Região ou instância global. Precisa de `player_admin`. | `bad_argument` para um nó inválido. `budget_exceeded` acima de 4096 nós. `stale_handle` para um jogador que saiu. |
 
-Quando vários se aplicam, vale primeiro a resposta do provedor de permissões, depois o registro do próprio nó e por fim o prefixo mais longo.
+Quando vários se aplicam, vale primeiro o que `player_set_permissions` diz do jogador, depois a resposta do provedor de permissões, depois o registro do próprio nó e por fim o prefixo mais longo.
 
 Referência (em inglês): [command](../../../../../docs/plugins/api/command.md), [permission](../../../../../docs/plugins/api/permission.md).

@@ -15,11 +15,11 @@ Fälttyper motsvarar NBT-taggar: heltal, flyttal och bools motsvarar sina taggar
 
 ## status_ping
 
-En klient pingade serverlistan. Att ändra fälten ändrar svaret.
+En klient pingade serverlistan. Att ändra fälten ändrar svaret, och sedan 1.21 stänger avbrytning anslutningen utan svar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 0 | 1.0 | net | nej | `core` |
+| 0 | 1.0 | net | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -29,6 +29,9 @@ En klient pingade serverlistan. Att ändra fälten ändrar svaret.
 | `online` | `i32` | ja | Antalet spelare som visas. |
 | `max_players` | `i32` | ja | Det maximala antalet som visas. |
 | `version_name` | `str` | ja | Versionsnamnet som visas. |
+| `sample` | `list:str` | ja | Namnen som en klient visar under pekaren på spelarantalet. De första 100 skickas, på upp till 256 byte var. |
+| `hide_players` | `bool` | ja | Om antalen och namnen ska utelämnas, så att klienterna visar `???`. |
+| `icon` | `str` | ja | En ikon som visas i stället för serverns egen: en PNG på 64 × 64 i base64. Den utelämnas tills en hanterare ger en. En tom visar ingen, och en som inte är base64 eller är över 64 KiB ändrar ingenting. Valfritt. |
 
 ## pre_auth
 
@@ -96,6 +99,7 @@ En spelare sparkas ut. Att avbryta behåller spelaren.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `reason` | `text` | ja | Orsaken som spelaren ser. |
+| `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.21. |
 
 ## player_move_block
 
@@ -182,7 +186,7 @@ Ett kommando ska just köras, från en spelare i spelarens region eller från ko
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skickade det, utelämnad för konsolen. Valfritt. |
-| `command` | `str` | ja | Kommandot, utan `/`. |
+| `command` | `str` | ja | Kommandot, utan det `/` som en spelare skriver. Ett som ändrats till att börja med `/` körs bara om en plugins kommando har det namnet, till exempel `//set`. Annars kastas det. |
 | `rcon` | `bool` | nej | Om det kom över RCON. Utelämnas annars. Valfritt. |
 
 ## player_interact_block
@@ -1232,6 +1236,96 @@ En spelares nivå är inte längre den som plugins senast kände till, oavsett o
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `old_level` | `i32` | nej | Nivån innan. |
 | `new_level` | `i32` | nej | Nivån nu. |
+
+## client_payload
+
+En klient i spel skickade ett eget datapaket på en kanal som plugins har öppnat med `channel_open`. Alla plugins hör det, vem som än öppnade kanalen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 100 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `channel` | `str` | nej | Kanalens ID. |
+| `payload` | `nbt` | nej | Innehållet, en rad byte. |
+
+## client_channels
+
+En klient i spel anmälde kanaler för egna datapaket som den inte hade, eller tog tillbaka några.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 101 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `channels` | `list:str` | nej | Kanalernas ID:n. |
+| `added` | `bool` | nej | Om den har dem nu. |
+
+## unknown_command
+
+En spelare, konsolen eller RCON gav ett kommando som ingen känner till, eller bara början på ett, och är på väg att få veta det. Ändras meddelandet får de det i stället för serverns eget, och utelämnas det får de inget.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 102 | 1.21 | region, global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, utelämnad för konsolen och RCON. Valfritt. |
+| `command` | `str` | nej | Kommandot utan `/`. |
+| `message` | `text` | ja | Det de får veta. Valfritt. |
+| `rcon` | `bool` | nej | Om det kom över RCON. Utelämnas annars. Valfritt. |
+
+## commands_sent
+
+En spelares klient är på väg att få kommandona som den visar och kompletterar. Ett namn som tas bort från listan visas inte, men fungerar fortfarande för en spelare som skriver det och får det. Namn som inte fanns där läggs inte till.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 103 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `commands` | `list:str` | ja | Kommandonas namn, utan `/`. |
+
+## client_options
+
+En spelare i spelet ändrade inställningarna i sin klient.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 104 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `options` | `nbt` | nej | Inställningarna, som `connection_info` ger dem. |
+| `before` | `nbt` | nej | Vad de var. |
+
+## bucket_use
+
+En spelare är på väg att fylla en hink från ett block, eller tömma en.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 105 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som töms, eller där det hälls. |
+| `clicked` | `block_pos` | nej | Blocket som spelaren klickade på. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan som spelaren klickade på. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen den är i. |
+| `fills` | `bool` | nej | Om den fylls, och inte töms. |
+| `item` | `item` | nej | Hinken. |
+| `result` | `item` | ja | Det spelaren får för den. En spelare i kreativt läge behåller den som töms. |
 
 ## menu_drag
 
