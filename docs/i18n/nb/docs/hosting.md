@@ -11,7 +11,7 @@ Se [Drift av butikken](../../../store-operations.md) for informasjon om pluginka
 
 ## Hot restart {#hot-restarts}
 
-Ved en hot restart tar en ny prosess over for serveren som kjører – med en ny versjon eller den samme – og spillerne blir værende pålogget. De ser ingen lasteskjerm og får ikke tilsendt chunkene sine på nytt. Verdenen står stille et øyeblikk, omtrent like lenge som en lag spike, og så fortsetter spillet.
+Ved en hot restart tar en ny prosess over for serveren som kjører – med en ny versjon eller den samme – og spillerne blir værende pålogget. De ser ingen lasteskjerm og får ikke tilsendt chunkene sine på nytt, med mindre falsk malm (`hide-ores-decoys`) er slått på. Verdenen står stille et øyeblikk, omtrent like lenge som en lag spike, og så fortsetter spillet.
 
 Slik starter du en:
 
@@ -22,7 +22,7 @@ Slik starter du en:
 
 SIGTERM, SIGINT og SIGHUP stopper fortsatt serveren.
 
-Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), gjør `restart` i stedet en omstart med overføring (se under). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, får beskjed om å koble til igjen, og alle andre forblir tilkoblet.
+Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), gjør `restart` i stedet en omstart med overføring (se under). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, forblir også tilkoblet hvis pluginen kan ta over tilkoblingen igjen. Ellers får de beskjed om å koble til igjen.
 
 ### Hva som skjer {#what-happens}
 
@@ -119,6 +119,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `bug-report-link` | Serverlenkene |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Den gamle resource packen fjernes, og den nye tilbys. Avslår spilleren en påkrevd pakke, blir spilleren koblet fra, slik som ved innlogging |
 | `max-world-size`, world borderen | World borderen |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
 | Alt annet i spillet | Tab-listen, tiden, været, spawnpunktet, tick-raten, helsen, erfaringen, effektene, attributtene, boss bars, kommandoene og inventaret sendes på nytt |
 
@@ -186,7 +187,8 @@ Kontrollkanalen er et socketpar, ikke en fil eller en navngitt socket, så ingen
 - Ting vanilla ikke lagrer, tilbakestilles slik de ville blitt ved stopp og start: et item som er i bruk, for eksempel en bue som spennes eller mat som spises, og `/tick freeze`. Klientene får vite tick-raten til den nye prosessen, og at den ikke er frosset.
 - Andre entiteter enn spillerne får nye ID-er, siden verdenen lastes inn på nytt, så de sendes til klientene igjen. De kan hoppe tilbake til den nøyaktige posisjonen sin.
 - Tilkoblinger som fortsatt holder på å logge inn eller konfigureres, får beskjed om å koble til igjen.
-- Det samme gjelder spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, siden det pluginen vet om tilkoblingen, ligger i den gamle prosessen. De går ut når serveren fryser, lagret som ved enhver frakobling, og mislykkes omstarten etter det, må de likevel koble til igjen.
+- En spiller som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, ser verdenen lastes på nytt et øyeblikk. Det pluginen visste om tilkoblingen, ligger i den gamle prosessen, så den nye sender klienten gjennom konfigurasjonen igjen og slipper spilleren inn der hen var.
+- Det krever en plugin som kan begynne midt i en tilkobling. Med en som ikke kan det, får spillerne beskjed om å koble til igjen. De går ut når serveren fryser, lagret som ved enhver frakobling, og mislykkes omstarten etter det, må de likevel koble til igjen.
 
 ## Omstart med overføring {#restarting-by-transfer}
 
@@ -207,7 +209,8 @@ Hva det krever:
 Hvem som får meldingen i stedet for en overføring:
 
 - spillere som fortsatt holder på å logge inn, fordi innloggingsprotokollen ikke har noen overføringspakke;
-- spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, når en ny prosess tar over, fordi den pluginen stopper når serveren fryser, før noen overføring sendes;
+- spillere med en eldre versjon enn 1.20.5, koblet til gjennom en plugin som oversetter den, fordi de versjonene ikke har noen overføringspakke;
+- spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten og ikke kan ta over tilkoblingen igjen, når en ny prosess tar over, fordi de går ut når serveren fryser, før noen overføring sendes;
 - alle, når `accepts-transfers` er av;
 - alle, bak en Velocity-proxy (`velocity-forwarding=true`), fordi en overføring ville ført dem utenom proxyen.
 
