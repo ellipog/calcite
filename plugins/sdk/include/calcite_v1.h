@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 20u
-#define CALCITE_V1_ABI_VERSION 0x10014u
+#define CALCITE_V1_ABI_MINOR 21u
+#define CALCITE_V1_ABI_VERSION 0x10015u
 #define CALCITE_V1_FN_COUNT 301u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -314,6 +314,7 @@ extern "C" {
 #define CALCITE_V1_TRANSLATE_FLAG_CONNECTION_HEAP 2u
 #define CALCITE_V1_TRANSLATE_FLAG_NOTIFY_ACCEPTED 4u
 #define CALCITE_V1_TRANSLATE_FLAG_LEGACY_LOGIN 8u
+#define CALCITE_V1_TRANSLATE_FLAG_RESUME 16u
 #define CALCITE_V1_EVENT_FLAG_CANCELLABLE 1u
 #define CALCITE_V1_EVENT_FLAG_WRITABLE 2u
 #define CALCITE_V1_EVENT_FLAG_CANCELLED 4u
@@ -2709,7 +2710,10 @@ CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(
 /* Reads a page of the changes kept for a watched world, oldest first, without using them up for
  * another plugin. Asking for changes from a number on says this plugin is done with those before
  * it, which the server forgets once every plugin watching the world is. It keeps at most 262,144
- * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed.
+ * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed. A new
+ * log begins when the server starts, when the world is loaded again and when a plugin starts
+ * watching a world none was watching. A number from an earlier log gives a page from the oldest
+ * change kept and 9,223,372,036,854,775,807 missed, as nobody counted what changed in between.
  * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
  * can't read the world. (ID 259)
  */
@@ -2734,17 +2738,19 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
  * vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations,
  * 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41
  * hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure
- * plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal
- * or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or
- * chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport,
- * joining or respawning. Someone who would join or respawn there goes to the world's spawn, even
- * if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that
- * plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning
- * where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for
- * members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
+ * plates, tripwires and big dripleaves, 45 going into the box and 46 out of it, on foot, riding,
+ * through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an
+ * ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's
+ * teleport, joining or respawning. Someone who would join or respawn there goes to the world's
+ * spawn, even if a box refuses that too. A player's shot at a block counts as their own act, even
+ * after they leave, and so does what they ride going over one of 44. A dispenser's or a mob's shot
+ * and a dropped item are nobody's. Members are spared 2 and 3 as well, and no plugin's box stops
+ * that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters
+ * spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these
+ * for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
  * players, and changing their data and items. An explosion a box refuses also leaves the item
  * frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a
- * malformed box or any other cause. (ID 260)
+ * malformed box, a message too long to show or any other cause. (ID 260)
  */
 CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
 /* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with

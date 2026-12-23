@@ -63,6 +63,14 @@ const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
 // The status a child ends with where it's cut off.
 const KILLED: u8 = 77
 
+// A bound on calls so long that no machine is too slow for it, and that a batch is as large as it can
+// be after one record.
+const PATIENT_NS: u64 = 600000000000
+
+// The bound on a call that's blocked on purpose, so it's given up on soon. All else keeps
+// `PATIENT_NS`: a replacement opens, replays and reads back within one bound (CAL-2925).
+const BLOCKED_NS: u64 = 600000000
+
 // The entity thread's log's prefix, the Overworld's.
 const LOG_PREFIX: str = "entities-minecraft_overworld"
 
@@ -834,7 +842,9 @@ fn release_held_file(handle: usize) {
 fn retry_renames(dir: String, want: Recovered) {
     let stamp = "2026-12-14_10-00-00"
     for final_move in [false, true] {
-        for failures in [2u32, 9u32] {
+        // The last move is tried for longer.
+        let tries: u32 = if final_move { 21 } else { 5 }
+        for failures in [2u32, 99u32] {
             let case = "{dir}/retry-renames-{final_move}-{failures}"
             cut_world(case.copy())
             let journals = tree("{case}/rescue")
@@ -850,7 +860,7 @@ fn retry_renames(dir: String, want: Recovered) {
                 check(stores.rename_attempts == 3, "transient rename took {stores.rename_attempts} attempts")
             } else {
                 let Recovery.Retry(why) = result else panic("cal_1876: recovery did not stop after persistent rename failures: {lines}")
-                check(why.replace("\\", "/").contains(stores.rename_suffix.copy()) and stores.rename_attempts == 5, "persistent rename: {stores.rename_attempts} attempts: {why}")
+                check(why.replace("\\", "/").contains(stores.rename_suffix.copy()) and stores.rename_attempts == tries, "persistent rename: {stores.rename_attempts} attempts: {why}")
                 let kept = if final_move { attempt_dir(case.copy(), String("persistent rename")) } else { "{case}/rescue" }
                 for (name, bytes) in journals {
                     check(read("{kept}/{name}")! == bytes, "persistent rename did not keep {name} intact")
@@ -1997,7 +2007,7 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
     let resume = Receiver<bool>()
     var release = resume.sender()
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let factory = StoredFactory { case: case.copy(), resume: Shared(resume), die_at: die_at, fails: fails, block_flush: block_flush }
     var stores = if let world = pinned {
         owners.open_pinned(folder.copy(), world.copy(), id.dimension.copy(), factory, source.copy())!
@@ -2031,6 +2041,7 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
     }
     let world_before = tree("{case}/world")
     let committed = tree("{case}/rescue")
+    chunk_store.set_call_bound_for_test(BLOCKED_NS)
     if block_flush {
         check(chunk_store.sync() != none, String("the blocked provider flush did not time out"))
         for line in chunk_store.untold() { lines.push(line.copy()) }
@@ -2040,6 +2051,7 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
             _ => panic("the blocked provider read did not time out"),
         }
     }
+    chunk_store.set_call_bound_for_test(PATIENT_NS)
     let opened = "open {id.world} {id.dimension}"
     check(calls_in("{case}/old") == [opened.copy(), String("blocked")], String("old call must still be running at its timeout"))
     check(calls_in("{case}/replacement").is_empty(), String("replacement opened beside the old call"))
@@ -2128,17 +2140,19 @@ fn poi_journal(dir: String) {
     let resume = Receiver<bool>()
     var release = resume.sender()
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let factory = StoredFactory { case: case.copy(), resume: Shared(resume), die_at: 0, fails: false }
     var stores = owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, source.copy())!
     var store = stores.take(RecordKind.Poi) else panic("no pinned POI store")
     let first = source.snapshot(id.copy())!
     check(first.len() == 1 and first[0].kind == RecordKind.Poi, String("the synced POI was not published"))
     check(store.write_journaled(first[0].copy(), mut lines) == none, String("the buffered POI save failed"))
+    store.set_call_bound_for_test(BLOCKED_NS)
     match store.read_chunk(pos_at(99), mut lines) {
         ChunkRead.Failed(e) => check(e.from_provider(), String("the POI fault did not come from the provider")),
         _ => panic("the blocked POI read did not time out"),
     }
+    store.set_call_bound_for_test(PATIENT_NS)
     let synced = tree("{case}/rescue")
     release.send(true)
     check(store.read(a, mut lines)! == some(tag.copy()), String("worker replacement lost the synced POI"))
@@ -2325,15 +2339,17 @@ fn provider_recovery(dir: String) {
     let resume = Receiver<bool>()
     var release = resume.sender()
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let factory = StoredFactory { case: case.copy(), resume: Shared(resume), die_at: 0, fails: false }
     var stores = owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, source)!
     var store = stores.take(RecordKind.Entities)!
     check(store.write_journaled(snapshot[0].copy(), mut lines) == none, "buffered provider save failed")
+    store.set_call_bound_for_test(BLOCKED_NS)
     match store.read_chunk(pos_at(99), mut lines) {
         ChunkRead.Failed(e) => check(e.from_provider(), "not a provider timeout"),
         _ => panic("blocked provider read did not time out"),
     }
+    store.set_call_bound_for_test(PATIENT_NS)
     let before = tree("{case}/rescue")
     check(calls_in("{case}/replacement").is_empty(), "replacement broke the writer fence")
     release.send(true)
@@ -2434,7 +2450,7 @@ fn section_provider_recovery(dir: String) {
     var lines = List<Entry>()
     let journal = LiveProviderJournal.open(setup, folder, id.dimension, source.copy(), mut lines)!
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let resume = Receiver<bool>()
     var release = resume.sender()
     var stores = owners.open_pinned(folder, pin.world, id.dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, hold_first: some(Shared(resume)) }, journal)!
@@ -2460,10 +2476,12 @@ fn section_provider_recovery(dir: String) {
     write(record_file.copy(), prior)!
     let journal_tree = tree("{case}/rescue")
     let calls_before = calls_in("{case}/live-calls").len()
+    chunk_store.set_call_bound_for_test(BLOCKED_NS)
     match chunk_store.read_revision(pos_at(99), mut lines) {
         RevisionRead.Failed(true, _) => {},
         got => panic("expected a provider read timeout: {got}"),
     }
+    chunk_store.set_call_bound_for_test(PATIENT_NS)
     check(calls_in("{case}/live-calls").len() == calls_before + 1, "replacement opened before the timed-out call returned")
     release.send(true)
     let applied = read_section_state(expected.copy())!
@@ -2609,10 +2627,6 @@ fn provider_checkpoint(dir: String, fail_sync: bool) {
     if fail_sync { check(entities_store.read_revision(pos, mut lines) == RevisionRead.Absent, "failed checkpoint changed provider data") }
     check(entities_store.close() == none and stores.drain_rest().is_empty(), "checkpoint stores did not close")
 }
-
-// A bound on calls so long that a batch is as large as it can be after one record, however slow
-// the machine is.
-const PATIENT_NS: u64 = 600000000000
 
 fn live_provider_batched_mutations(dir: String) {
     let case = "{dir}/live-provider-batch"

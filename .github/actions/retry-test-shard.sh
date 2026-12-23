@@ -54,10 +54,19 @@ if [ "$can_target" = "ok" ] && [ -s "$log_dir/failed.txt" ]; then
     arg2="${2:-}"
     arg2="${arg2//\\//}"
     is_suite_runner="false"
+    is_stack_runner="false"
     is_inline_runner="false"
     case "$prog_base" in
         run|run.exe|ci-run|ci-run.exe)
             is_suite_runner="true"
+            ;;
+        ci-stack-depth)
+            # The tests that passed had their stacks measured too. Only once all of those are under
+            # the limit is what's left to repeat just the tests that failed.
+            if grep -q '^deepest: ' "$log_dir/first" && ! grep -Eq '^stack_depth: [0-9]+ over ' "$log_dir/first"; then
+                is_suite_runner="true"
+                is_stack_runner="true"
+            fi
             ;;
         run_inline_tests|run_inline_tests.exe)
             is_inline_runner="true"
@@ -127,7 +136,10 @@ if [ "$can_target" = "ok" ] && [ -s "$log_dir/failed.txt" ]; then
             esac
         done
         if [ "$has_positional" = "false" ]; then
-            retry_cmd=("${rebuilt[@]}" --shard 1/1 --no-docs --no-builds)
+            retry_cmd=("${rebuilt[@]}" --shard 1/1)
+            if [ "$is_stack_runner" = "false" ]; then
+                retry_cmd+=(--no-docs --no-builds)
+            fi
             if [ "$had_no_packets" = "true" ]; then
                 retry_cmd+=(--no-packets)
             fi

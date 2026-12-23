@@ -62,7 +62,7 @@ pub const ACT_HURT_ANIMAL: i32 = 41
 pub const ACT_HURT_MONSTER: i32 = 42
 /// Farmland, turtle eggs and ice broken underfoot.
 pub const ACT_TRAMPLE: i32 = 43
-/// Pressure plates and tripwires.
+/// Pressure plates, tripwires and big dripleaves.
 pub const ACT_STEP: i32 = 44
 /// Going in or out of the box, refused only as its edge is crossed.
 pub const ACT_ENTER: i32 = 45
@@ -111,7 +111,7 @@ pub const CHANGE_BLOCK: i32 = 0
 pub const CHANGE_DATA: i32 = 1
 pub const CHANGE_SLOT: i32 = 2
 /// A dropped item came into the world, was taken by a player, mob or hopper, went into another
-/// one, or was lost. `ItemIds.of` reads whose it's about, and `after` is the stack.
+/// one, or was lost. `ItemIds.of` reads which it's about and who threw it, and `after` is the stack.
 pub const CHANGE_ITEM_MADE: i32 = 3
 pub const CHANGE_ITEM_TAKEN: i32 = 4
 pub const CHANGE_ITEM_JOINED: i32 = 5
@@ -127,6 +127,10 @@ pub const CHANGE_ENTITY_GONE: i32 = 8
 pub struct ItemIds {
     pub item: Uuid
     pub into: Uuid? = none
+    /// For `CHANGE_ITEM_MADE`, the player or mob who threw it. Where the cause is another player, it's
+    /// a mob that threw it because of them. None for loot, what a broken block or container drops and
+    /// all else nobody threw, whose cause may still be a player.
+    pub thrower: Uuid? = none
 }
 
 impl ItemIds {
@@ -134,8 +138,11 @@ impl ItemIds {
     pub fn of(change: Change) -> ItemIds? {
         let b = change.before.copy()
         if change.kind < CHANGE_ITEM_MADE or b.len() != 32 { return none }
-        let into = Uuid { most: u64.wrap(i64_le(b, 16)), least: u64.wrap(i64_le(b, 24)) }
-        return some(ItemIds { item: Uuid { most: u64.wrap(i64_le(b, 0)), least: u64.wrap(i64_le(b, 8)) }, into: if change.kind == CHANGE_ITEM_JOINED { some(into) } else { none } })
+        let item = Uuid { most: u64.wrap(i64_le(b, 0)), least: u64.wrap(i64_le(b, 8)) }
+        let other = Uuid { most: u64.wrap(i64_le(b, 16)), least: u64.wrap(i64_le(b, 24)) }
+        if change.kind == CHANGE_ITEM_JOINED { return some(ItemIds { item: item, into: some(other) }) }
+        let thrown = change.kind == CHANGE_ITEM_MADE and (other.most != 0 or other.least != 0)
+        return some(ItemIds { item: item, thrower: if thrown { some(other) } else { none } })
     }
 }
 
@@ -168,11 +175,18 @@ pub struct Change {
     pub after: List<u8>
 }
 
+/// What `ChangePage.missed` is where the number read from is an earlier log's, from before the server
+/// started, the world was loaded again or every plugin had stopped watching it. Nobody counted what
+/// changed in between.
+pub const MISSED_UNKNOWN: i64 = 9223372036854775807
+
 pub struct ChangePage {
     /// Where to read from next. Pass it only once this page is safely stored.
     pub next: i64
     pub first: i64
-    /// How many were dropped before this page because no one read them in time.
+    /// How many were dropped before this page because no one read them in time, or
+    /// `MISSED_UNKNOWN`. A number kept over a restart always gives that, even if everything had been
+    /// read, and the page then starts at the oldest change kept.
     pub missed: i64
     pub waiting: i64
     pub changes: List<Change>
@@ -207,8 +221,8 @@ fn text(bytes: List<u8>, at: mut usize) -> String ! AbiError {
     return s
 }
 
-/// The changes from number `from` on, 0 for the oldest kept. Reading on from a page's `next` lets
-/// the server forget what came before it.
+/// The changes from number `from` on, 0 for the oldest kept, with nothing `missed`. Reading on from
+/// a page's `next` lets the server forget what came before it.
 pub fn read_changes<C: TickCtx>(c: C, world: World, from: i64 = 0, most: i32 = 4096) -> ChangePage ! AbiError {
     var b = List<u8>()
     _ = try checked(abi.world_changes_read(c.tick_token(), world.raw, from, most, mut b))
@@ -269,7 +283,7 @@ pub struct Guard {
     pub members: usize? = none
     /// The x and z of each corner of a polygon it's cut down to, in order, or none for all of it.
     pub corners: List<(i32, i32)> = []
-    /// What a refused player reads above their hotbar.
+    /// What a refused player reads above their hotbar, at most 65,535 bytes in Modified UTF-8.
     pub message: String = ""
     /// A number `player_boxes_changed` tells this plugin as a player goes in or out, or 0 for
     /// neither. Boxes may share one, and are then one place.
@@ -599,6 +613,8 @@ pub fn copy_area<C: TickCtx>(c: C, world: World, min: BlockPos, max: BlockPos, b
 
 /// Queues the rows of a copy, moved by `by`, at most 1 MiB as `read_edit` gives them. Biomes fill
 /// whole 4 by 4 by 4 cells, so they line up with the blocks where `by` is a multiple of 4 each way.
+/// Paintings and item frames in a world don't fall for want of a wall while an edit or a copy goes on
+/// there, so what's pasted before its wall is still there after it.
 pub fn paste<C: TickCtx>(c: C, world: World, rows: List<u8>, by: BlockPos, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2) -> i64 ! AbiError {
     var moved = rows.copy()
     var at: usize = 0

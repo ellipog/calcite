@@ -11,7 +11,7 @@ För pluginkatalogen och publiceringswebbplatsen, se [Drift av butiken](../../..
 
 ## Hot restart {#hot-restarts}
 
-En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
+En hot restart ersätter den körande servern med en ny process, ett nytt bygge eller samma, och spelarna förblir anslutna. De ser ingen laddningsskärm och får inte sina chunkar skickade igen, om inte falska malmer (`hide-ores-decoys`) är på. Världen stannar ett ögonblick, ungefär lika länge som en lagspik, och sedan fortsätter spelet.
 
 Sätt att starta en:
 
@@ -22,7 +22,7 @@ Sätt att starta en:
 
 SIGTERM, SIGINT och SIGHUP stoppar fortfarande servern.
 
-Hot restart kräver Linux eller macOS och testas på Linux. På Windows, och när servern spelar in sina indata (`record-inputs`), startar `restart` om genom överföring i stället (nedan). Spelare som är anslutna genom en plugin som översätter deras protokollversion ombeds ansluta igen, och alla andra förblir anslutna.
+Hot restart kräver Linux eller macOS och testas på Linux. På Windows, och när servern spelar in sina indata (`record-inputs`), startar `restart` om genom överföring i stället (nedan). Spelare som är anslutna genom en plugin som översätter deras protokollversion förblir också anslutna om pluginen kan ta över anslutningen igen. Annars ombeds de ansluta igen.
 
 ### Vad som händer {#what-happens}
 
@@ -53,7 +53,7 @@ Ett program som laddats upp utan sin körbit får tillbaka den innan omstarten s
 | `EPERM` | En säkerhetspolicy som SELinux, AppArmor eller en containers seccomp-profil, eller filens attribut, förbjuder att den körs |
 | `ETXTBSY` | Filen är fortfarande öppen för skrivning, som under en uppladdning |
 
-Om barnet avslutas, eller inte säger att det kör inom 60 sekunder, efter att det fått klartecken, tar den gamla servern tillbaka servern: den dödar barnet, tar tillbaka världens lås, lyssnar igen och startar RCON och query-lyssnaren igen. Hanteringsservern förblir av till nästa omstart. Spelarnas anslutningar hade redan gått vidare i barnet, och den gamla servern kan inte fortsätta därifrån, så de stängs och spelarna kan ansluta igen direkt. När supervisorn håller anslutningarna ([Spelare genom en krasch](#players-through-a-crash)) stängs de inte: den håller spelarna som genom en krasch, och den gamla servern konfigurerar dem igen och loggar in dem. Konsolen säger varför på en rad som börjar med `**** RESTART FAILED after the new process took over`.
+Om barnet avslutas, eller inte säger att det kör inom 60 sekunder, efter att det fått klartecken, tar den gamla servern tillbaka servern: den dödar barnet, tar tillbaka världens lås, lyssnar igen och startar RCON och query-lyssnaren igen. Hanteringsservern förblir av till nästa omstart. Spelarnas anslutningar hade redan gått vidare i barnet, och den gamla servern kan inte fortsätta därifrån, så de stängs och spelarna kan ansluta igen direkt. När supervisorn håller anslutningarna ([Spelare genom en krasch](#players-through-a-crash)) stängs de inte: den håller spelarna som genom en krasch, och den gamla servern konfigurerar dem igen och loggar in dem. Bara anslutningarna för spelare vars protokollversion en plugin översätter stängs. Konsolen säger varför på en rad som börjar med `**** RESTART FAILED after the new process took over`.
 
 När den gamla servern släppt taget avslutas den antingen eller, om den är den process som det som startade Calcite väntar på, blir en hållare (nedan). Den nya processen fortsätter skriva samma `logs/latest.log`. Ett nytt bygge som kraschar efter att det sagt att det kör är en krasch som vilken annan som helst: se [Spelare genom en krasch](#players-through-a-crash).
 
@@ -119,6 +119,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `bug-report-link` | Serverns länkar |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Det gamla paketet tas bort och det nya erbjuds. Att tacka nej till ett obligatoriskt paket kopplar bort spelaren, som vid inloggning |
 | `max-world-size`, världsgränsen | Världsgränsen |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sina chunkar igen, de närmaste först, lika mycket data som när de ansluter. Med `hide-ores-decoys` på händer det vid varje hot restart, eftersom varje process lägger ut sina egna falska malmer |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
 | Allt annat i spelet | Spelarlistan, tid, väder, spawnpunkt, tickhastighet, hälsa, erfarenhet, effekter, attribut, boss bars, kommandon och inventarium skickas igen |
 
@@ -186,7 +187,8 @@ Kontrollkanalen är ett socketpar, inte en fil eller en namngiven socket, så in
 - Saker som vanilla inte sparar nollställs som vid ett stopp och en start: ett föremål som används, som en båge som spänns eller mat som äts, `/tick freeze`. Klienterna får veta den nya processens tickhastighet och att den inte är fryst.
 - Andra entiteter än spelarna får nya id:n, eftersom världen läses in på nytt, så klienterna får dem skickade igen. De kan hoppa tillbaka till sin exakta position.
 - Anslutningar som fortfarande loggar in eller konfigureras ombeds ansluta igen.
-- Det gör också spelare som är anslutna genom en plugin som översätter deras protokollversion, eftersom det pluginen vet om anslutningen finns i den gamla processen. De lämnar när servern fryser, sparade som vid varje frånkoppling, och om omstarten sedan misslyckas måste de ändå ansluta igen.
+- En spelare som är ansluten genom en plugin som översätter protokollversionen ser världen laddas igen ett ögonblick. Det pluginen visste om anslutningen finns i den gamla processen, så den nya skickar klienten genom konfigurationen igen och släpper in spelaren där hen var.
+- Det kräver en plugin som kan börja mitt i en anslutning. Med en som inte kan det ombeds spelarna ansluta igen. De lämnar när servern fryser, sparade som vid varje frånkoppling, och om omstarten sedan misslyckas måste de ändå ansluta igen.
 
 ## Omstart genom överföring {#restarting-by-transfer}
 
@@ -207,7 +209,8 @@ Vad det kräver:
 Vem som får meddelandet i stället för en överföring:
 
 - spelare som fortfarande loggar in, eftersom inloggningsprotokollet inte har något överföringspaket
-- spelare som är anslutna genom en plugin som översätter deras protokollversion, när en ny process tar över, eftersom den pluginen stannar när servern fryser, innan någon överföring skickas
+- spelare med en äldre version än 1.20.5, anslutna genom en plugin som översätter den, eftersom de versionerna inte har något överföringspaket
+- spelare som är anslutna genom en plugin som översätter deras protokollversion och inte kan ta över anslutningen igen, när en ny process tar över, eftersom de lämnar när servern fryser, innan någon överföring skickas
 - alla, när `accepts-transfers` är av
 - alla, bakom en Velocity-proxy (`velocity-forwarding=true`), eftersom en överföring skulle ta dem förbi proxyn.
 
@@ -320,7 +323,7 @@ Varje kvarts sekund, i slutet av en tick, skriver servern det som ändrats till 
 
 Varje skrivning är en omgång med en kontrollsumma, synkad till disken. Eftersom en spelare och kistan eller de släppta föremål som spelaren lämnat föremål till ligger i samma omgång, tar en krasch tillbaka dem tillsammans. På en hårt belastad server eller en långsam disk kan en skrivning komma några sekunder senare, eftersom den väntar tills allt den behöver kan gå i en och samma omgång. Varje vanligt sparande av en spelare eller världens data går in i journalen innan det når sin fil, och varje dimensions sparande av entiteter loggas först till en egen journal, så journalen är aldrig äldre än världen. Själva världsmappen skrivs exakt som vanilla skriver den. Ett rent stopp tar bort journalen, och det gör också en hot restart när dess sparande ligger på disken. Om något inte kunde sparas behåller stoppet journalen och säger till i loggen, och nästa start återställer från den.
 
-Nästa start, innan världen läses, lägger tillbaka journalen i världen om varje omgång i den går att läsa felfritt: kontrollsummorna, varje fil och chunk som går att tolka, varje spelares fil som är spelarens egen, varje chunk som ligger där den säger, den här serverns dataversion, och att världens `level.dat` är en som journalen har sett, så att en värld som återställts från en säkerhetskopia inte skrivs över. En sista omgång som kraschen klippte av utelämnas. Om något misslyckas, och ingen tidigare start hade börjat använda journalen (nedan), flyttas hela journalen till `rescue/<level-name>/refused-<time>/`, ett fel loggas, och servern startar från världen som den senast sparades. Det som redan hade ändrats läggs först tillbaka. Går det inte, som när disken är full, ligger journalen kvar och servern startar inte: frigör plats på disken och starta den sedan igen. Filer och regionfiler som journalen ersätter kopieras först till `rescue/<level-name>/applied-<time>/replaced/`, och de 3 senast använda journalerna behålls. Chunkar kommer tillbaka utan sitt ljus, som räknas ut igen när de läses in. Loggen säger vad som kom tillbaka:
+Nästa start, innan världen läses, lägger tillbaka journalen i världen om varje omgång i den går att läsa felfritt: kontrollsummorna, varje fil och chunk som går att tolka, varje spelares fil som är spelarens egen, varje chunk som ligger där den säger, den här serverns dataversion, och att världens `level.dat` är en som journalen har sett, så att en värld som återställts från en säkerhetskopia inte skrivs över. En sista omgång som kraschen klippte av utelämnas. Om något misslyckas, och ingen tidigare start hade börjat använda journalen (nedan), flyttas hela journalen till `rescue/<level-name>/refused-<time>/`, ett fel loggas, och servern startar från världen som den senast sparades. Det som redan hade ändrats läggs först tillbaka. Går det inte, som när disken är full, eller om starten avbryts halvvägs, som av en ny krasch, ligger journalen kvar och nästa start fortsätter med den. Servern startar inte förrän hela journalen har använts, så om disken är full: frigör plats och starta servern igen. Filer och regionfiler som journalen ersätter kopieras först till `replaced/` i `rescue/<level-name>/recovering-<id>/`, som blir `rescue/<level-name>/applied-<time>/` när återställningen är klar, och de 3 senast använda journalerna behålls. Chunkar kommer tillbaka utan sitt ljus, som räknas ut igen när de läses in. Loggen säger vad som kom tillbaka:
 
 ```
 Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 saved data files, 3 advancements and stats files, 9 chunks and 105 entity chunks, as of tick 800, 3 of the chunks put back from a save after the last batch. What they replaced is in ./rescue/world/applied-2026-12-05_16-19-52/replaced
@@ -332,7 +335,7 @@ Där en plugin håller världens chunkar eller entiteter i en egen lagring skriv
 
 Redigera inte posterna i en sådan lagring medan servern körs, eller efter att den stoppat och lämnat kvar en journal. Om något annat än servern ändrar en post, som när någon redigerar den för hand i en databas, skriver servern inte över den. Serverns egna ändringar av posten ligger kvar i journalen, loggen anger världen och posten, och servern kan inte starta igen så länge de finns där. Loggen från en start som avbryts av detta anger också posten. Det finns två lösningar. För att spara serverns ändringar återställer du posten som den var, även dess revision. En server som körs försöker igen inom ungefär 30 sekunder, och en som är stoppad när den startar. För att behålla den andra ändringen stoppar du servern och flyttar `rescue/<level-name>/` till en annan plats. Efter ett vanligt stopp förlorar du då bara det som lagringen inte hade tagit emot. Efter en krasch förlorar du allt sedan det senaste sparandet.
 
-Om en start före den här började använda journalen, så att den kan ha ändrat världen, och journalen inte kan användas nu, eftersom en av dess journaler är borta eller ändrad, världens `level.dat` inte är en som journalen har sett, eller serverns dataversion har ändrats, flyttas eller läggs ingenting undan heller, och loggen säger vad som är fel. För att starta servern, lägg tillbaka journalerna som den starten använde, oförändrade, eller återställ världsmappen, pluginens lagring och `rescue/<level-name>/` tillsammans från en och samma säkerhetskopia. Låt `recovering-<id>/` ligga kvar där den är: det är så nästa start vet att världen kan vara halvvägs mot journalens.
+Om en start före den här började använda journalen, så att den kan ha ändrat världen, och journalen inte kan användas nu, eftersom en av dess journaler är borta eller ändrad, världens `level.dat` inte är en som journalen har sett, eller serverns dataversion har ändrats, flyttas eller läggs ingenting undan heller, och loggen säger vad som är fel. För att starta servern, lägg tillbaka journalerna som den starten använde, oförändrade, eller återställ världsmappen, pluginens lagring och `rescue/<level-name>/` tillsammans från en och samma säkerhetskopia. Låt `recovering-<id>/` ligga kvar där den är: det är så nästa start vet att världen kan vara halvvägs mot journalens. Bara om säkerhetskopian saknar `rescue/<level-name>/`, och du återställer hela världen och pluginens lagring från den, ska du flytta undan den mappen. Då är inget i världen halvvägs.
 
 Vilken journal som helst i en uppsättning kan innehålla någon chunks nyaste post, så journalerna släpps tillsammans. Innan den flyttar den första skriver servern `rescue/<level-name>/retiring.bin`, som anger varje journal med dess storlek och SHA-256 och vart de ska, och den tar bort filen när den sista är flyttad. En start som hittar den slutför flytten av de journalerna före allt annat och loggar att den gjorde det; en journal som ändrats sedan dess behålls och återställs som vilken annan som helst. En journal som inte kan flyttas tas bort, och loggen säger det. Om `retiring.bin` inte går att läsa eller tillhör en annan värld startar servern inte och flyttar ingenting. Om en journal som den anger inte går att läsa, eller varken kan flyttas eller tas bort, startar servern inte: de journaler som redan flyttats förblir flyttade, `retiring.bin` stannar, och nästa start slutför resten. I båda fallen säger loggen vad du ska göra.
 
@@ -470,6 +473,7 @@ Vissa anslutningar kan inte hållas, eftersom klienten är mitt i något som int
 | I spelet | Hålls, och loggas sedan in igen |
 | Loggar in eller konfigureras, servern har inte svarat än | Lämnas till den nya servern som en ny anslutning |
 | Loggar in eller konfigureras, servern har svarat | Får `crash-message-rejoin` och stängs. Spelaren kan ansluta igen direkt |
+| Genom en plugin som översätter klientens protokollversion, servern har svarat | Stängs utan meddelande, eftersom supervisorn inte känner till den versionens paket. Spelaren kan ansluta igen direkt |
 | Ping från serverlistan | Besvaras med den senaste status som servern skickade medan ingen server är igång |
 | Ansluter medan ingen server är igång | Väntar, på klientens inloggningsskärm, tills servern är igång |
 
@@ -477,7 +481,7 @@ Om servern kraschar `crash-loop-limit` gånger och lämnas stoppad får alla som
 
 Ett häng räknas också som en krasch. Hängskyddet dödar en server som hänger sig efter `crash-hang-seconds`, 25 som standard. Klienterna har inte hört något från servern på så lång tid, och ger upp efter 30 sekunder, så håll det under 28.
 
-Om en hot restarts nya process dör efter att den tagit över spelarna håller supervisorn dem på samma sätt, och den gamla servern, som tar tillbaka servern, konfigurerar dem igen och loggar in dem.
+Om en hot restarts nya process dör efter att den tagit över spelarna håller supervisorn dem på samma sätt, och den gamla servern, som tar tillbaka servern, konfigurerar dem igen och loggar in dem. Spelare vars protokollversion en plugin översätter kopplas från även här.
 
 ### Kraschloopar {#crash-loops}
 
@@ -490,7 +494,17 @@ Om servern kraschar `crash-loop-limit` gånger inom `crash-loop-minutes`, 3 på 
 
 ### Häng {#hangs}
 
-En server som inte har tickat på `crash-hang-seconds`, 25 som standard, medan spelare är i spelet, dödas: först SIGQUIT, så att systemet kan behålla en kärndump, och sedan SIGKILL 2 sekunder senare, eller upp till en minut senare medan systemet skriver dumpen. Dess rapport är ”Watching Server”, som vakthundens, och den startas igen som vid varje krasch. En sekund före SIGQUIT frågar supervisorn servern vad varje dimensions chunkgenerator arbetar med och vad dimensionens läsningar och sparanden av chunkar väntar på, och rapporten listar svaren under ”Chunk generator”. Om SIGQUIT redan är aktuell när supervisorn börjar bevaka, som när `stop` skrivs till en server som hänger sig utan spelare i spelet, frågar den då, och SIGQUIT väntar upp till en sekund på svaret. Klienter ger upp en server efter 30 sekunders tystnad. En hot restart berättar för supervisorn att den kan ta upp till 150 sekunder, så att ett långsamt sparande inte tas för ett häng. Utan spelare i spelet, eller med `crash-hang-seconds=0`, lämnas häng till `max-tick-time`, som i vanilla. Efter att `stop` eller `/stop` skrivits i konsolen avslutar ett häng i stället supervisorn, även utan spelare i spelet: se [När servern kraschar](#when-the-server-crashes).
+En server som inte har tickat på `crash-hang-seconds`, 25 som standard, medan spelare är i spelet, dödas: först SIGQUIT, så att systemet kan behålla en kärndump, och sedan SIGKILL 2 sekunder senare, eller upp till en minut senare medan systemet skriver dumpen. Dess rapport är ”Watching Server”, som vakthundens, och den startas igen som vid varje krasch. En sekund före SIGQUIT frågar supervisorn servern vad den håller på med, och svaret kommer med i rapporten. Om SIGQUIT redan är aktuell när supervisorn börjar bevaka, som när `stop` skrivs till en server som hänger sig utan spelare i spelet, frågar den då, och SIGQUIT väntar upp till en sekund på svaret. Klienter ger upp en server efter 30 sekunders tystnad. En hot restart berättar för supervisorn att den kan ta upp till 150 sekunder, så att ett långsamt sparande inte tas för ett häng. Utan spelare i spelet, eller med `crash-hang-seconds=0`, lämnas häng till `max-tick-time`, som i vanilla. Efter att `stop` eller `/stop` skrivits i konsolen avslutar ett häng i stället supervisorn, även utan spelare i spelet: se [När servern kraschar](#when-the-server-crashes).
+
+Rapporten säger var servern fastnade, och det gör även den som `max-tick-time` skriver:
+
+- Efter felet kommer anropen som serverns tråd var i, det innersta först, vart och ett med fil och rad. Anrop i en plugin är också med.
+- ”Server thread” säger vad den arbetade med, till exempel en entitet, ett kommando eller en plugin, och hur mycket processortid den använde medan den undersöktes. Nästan ingen alls betyder att den väntade.
+- ”Chunk generator” och ”Light and entities” säger vad varje dimensions trådar hade kvar att göra och vad dess läsningar och sparanden av chunkar väntade på.
+- ”Calcite” har version och bygge, minne, trådar, inställningarna som påverkar hastigheten, avstånd, ändrade chunkar, vilka som spelade var, och plugins.
+- ”Thread Dump” har alla trådars anrop.
+
+Du kan lägga ut rapporten offentligt. Calcite skriver inga spelares adresser i den, inga sökvägar utanför serverns mapp och bara namnet på kommandon som någon skrivit. Däremot har den spelarnas namn och var de var, världens seed, som rapporterna i vanilla har, och i den från supervisorn de sista raderna som servern eller en plugin skrev till standard error. Om anropens namn inte hinner komma inom den sekunden står det i stället var i Calcites filer anropen i serverns tråd finns, tillsammans med bygg-ID:t som behövs för att slå upp dem.
 
 ### Inställningar för krascher {#crash-settings}
 
@@ -512,3 +526,5 @@ I calcite.properties, lästa när servern startar och igen före varje start eft
 ### Docker och systemd {#docker-and-systemd}
 
 Behåll `restart: unless-stopped` eller `Restart=on-failure`. Supervisorn hanterar krascher själv. Den avslutas bara när servern stoppas, med serverns status, eller med status 1 när den ombeds stoppa medan den har lämnat servern stoppad. Ge `docker stop` tid att spara, som förut: `--stop-timeout 60`.
+
+Precis som Java höjer Calcite sin gräns för öppna filer så långt systemet tillåter. Är den ändå under 4096 varnar loggen när servern startar. Höj den med `LimitNOFILE=` i systemd-enheten eller med `docker run --ulimit nofile=`.
